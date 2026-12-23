@@ -3,9 +3,17 @@ use super::*;
 /// What the person is told when a close of `card` was refused: the pane, by
 /// its title, closed here and may still show in other windows.
 fn closed_here_notice(app: &Cagents, card: CardId) -> String {
-    let title = app
-        .pane_notice_title(card)
-        .expect("a closed pane keeps the title it is named by");
+    closed_notice(app.pane_notice_title(card))
+}
+
+/// [`closed_here_notice`] for a chat named, as its tab was, for the channel it
+/// closed out of.
+fn closed_out_of_notice(app: &Cagents, card: CardId, scope: &Scope) -> String {
+    closed_notice(app.closed_pane_notice_title(card, scope))
+}
+
+fn closed_notice(title: Option<String>) -> String {
+    let title = title.expect("a closed pane keeps the title it is named by");
     let notice = pane_closed_here_kept_elsewhere(Some(&title));
     assert!(notice.starts_with(&format!("The pane \u{201c}{title}\u{201d} closed here")));
     notice
@@ -1151,7 +1159,7 @@ fn a_stopped_returned_chat_that_becomes_fenced_settles_its_removal_once() {
                 _ => true,
             })
         );
-        assert_eq!(notices(&app), [closed_here_notice(&app, pane.id)]);
+        assert_eq!(notices(&app), [closed_out_of_notice(&app, pane.id, &scope)]);
         assert!(!app.card_state(pane.id).unwrap().existence.is_open());
         assert!(view_holding(&app, &scope).panes.contains(&pane));
     }
@@ -1428,7 +1436,7 @@ fn a_stopped_shared_chat_retries_removal_once_and_reports_only_the_final_refusal
         assert!(notices(&app).is_empty());
 
         refuse(&mut app, retry, change);
-        assert_eq!(notices(&app), [closed_here_notice(&app, pane.id)]);
+        assert_eq!(notices(&app), [closed_out_of_notice(&app, pane.id, &scope)]);
         assert!(view_holding(&app, &scope).panes.contains(&pane));
         assert!(!app.card_state(pane.id).unwrap().existence.is_open());
         assert!(!app.workspace.order().any(|card| card == pane.id));

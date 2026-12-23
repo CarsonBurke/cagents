@@ -969,7 +969,7 @@ fn removed_or_replaced_home_can_only_adopt_the_exact_helper_for_close() {
             ),
             Err(Rejection::Refused(_))
         ));
-        assert!(close.0.interrupt(None, true).is_err());
+        assert!(close.0.interrupt(None, true, true).is_err());
         assert!(close.0.preserve().is_err());
         assert!(close.0.commit_installation().is_err());
         assert!(
@@ -2092,6 +2092,35 @@ fn resident_naming_does_not_need_a_helper_socket() {
     assert_eq!(actor.conversation_title().unwrap(), (None, None));
     assert!(!actor.0.socket.exists());
 }
+/// Muse's own names and a title a provider withdrew were saved as the
+/// channel's, which gives them up only when told there is none.
+#[test]
+fn a_helper_says_that_the_provider_withdrew_its_title() {
+    let fixture = resident_fixture();
+    let report = || {
+        let reply = serde_json::to_value(fixture.server.resident().unwrap()).unwrap();
+        serde_json::from_value::<Resident>(reply).unwrap()
+    };
+    assert!(!RemoteActor::naming_of(&report()).provider_cleared);
+    fixture
+        .server
+        .actor
+        .0
+        .state
+        .lock()
+        .unwrap()
+        .provider_title_cleared = true;
+    let naming = RemoteActor::naming_of(&report());
+    assert!(naming.provider_cleared && naming.provider.is_none());
+
+    let mut older = serde_json::to_value(report()).unwrap();
+    older
+        .as_object_mut()
+        .unwrap()
+        .remove("provider_title_cleared");
+    let older = serde_json::from_value::<Resident>(older).unwrap();
+    assert!(!RemoteActor::naming_of(&older).provider_cleared);
+}
 /// The daemon asks for this state after every update of a conversation, so
 /// wording notices for it would read the response's Markdown each time.
 #[test]
@@ -2152,6 +2181,7 @@ fn a_delayed_waiting_sample_cannot_undo_an_exact_resolution() {
     let working = Update::Activity {
         state: ActivityState::Working,
         generation: 0,
+        background: None,
     };
     let initial = fixture.server.resident().unwrap();
     assert_eq!(initial.waiting_attention, Some(WaitingAttention::Unknown));
@@ -3251,6 +3281,7 @@ fn synchronous_refresh_publishes_all_transitions_and_rejects_a_delayed_observer_
         Update::Activity {
             state: next.activity,
             generation: next.generation,
+            background: None,
         },
         Update::Schedule {
             generation: next.generation,
@@ -4870,6 +4901,102 @@ fn resident_background_stop_capabilities_default_true_for_legacy_helpers_and_rou
     let decoded: Resident = serde_json::from_value(encoded).unwrap();
     assert!(!decoded.stop_subagent);
     assert!(!decoded.interrupt_stops_background);
+}
+
+/// What a retained conversation left running reaches the daemon beside a
+/// state that a daemon from before background work can read, since one can
+/// adopt a newer helper.
+#[test]
+fn a_retained_helper_reports_what_was_left_running_in_states_older_daemons_read() {
+    use crate::agent::{
+        ActivityState,
+        background::{Task, Tasks},
+    };
+    let fixture = resident_fixture();
+    let resident = |change: &dyn Fn(&mut chat::Snapshot)| {
+        change(&mut fixture.server.actor.0.state.lock().unwrap());
+        let sent = serde_json::to_value(fixture.server.resident().unwrap()).unwrap();
+        let read: Resident = serde_json::from_value(sent.clone()).unwrap();
+        (sent, read)
+    };
+    let (sent, idle) = resident(&|state| state.busy = false);
+    assert_eq!(idle.status(), (ActivityState::Idle, None));
+    assert!(sent.get("background").is_none());
+
+    let build = Tasks::new([Task::new(None, "cargo build", true)]);
+    let (sent, finished) = resident(&|state| state.left_running = build.clone());
+    assert_eq!(sent["activity"], "Idle");
+    assert_eq!(sent["close"]["activity"], "Idle");
+    let (activity, background) = finished.status();
+    assert_eq!(activity, ActivityState::LeftRunning);
+    assert_eq!(background.unwrap().tasks, build);
+
+    // Its own turn is held open by the build, so what was asked goes on.
+    let (sent, waits) = resident(&|state| {
+        state.busy = true;
+        state.detail = chat::WAITING_ON_BACKGROUND_WORK.into();
+    });
+    assert_eq!(sent["activity"], "Working");
+    let (activity, background) = waits.status();
+    assert_eq!(activity, ActivityState::Background);
+    assert_eq!(background.unwrap().tasks, build);
+
+    // A helper from before the field says only what it always did.
+    let mut older = sent;
+    older.as_object_mut().unwrap().remove("background");
+    let older: Resident = serde_json::from_value(older).unwrap();
+    assert_eq!(older.status(), (ActivityState::Working, None));
+}
+
+/// A command that ends, or a different one that starts, changes what a
+/// conversation says though its state stays the same.
+#[test]
+fn a_change_to_what_was_left_running_is_told_though_the_state_is_not() {
+    use crate::agent::{
+        ActivityState,
+        background::{Task, Tasks},
+    };
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let sink = told.clone();
+    let mut actor = RemoteActor::fixture();
+    Arc::get_mut(&mut actor.0).unwrap().notify = Arc::new(move |update| {
+        if let Update::Activity {
+            state, background, ..
+        } = update
+        {
+            let says = background.map(|left| left.sentence(state, 0));
+            sink.lock().unwrap().push((state, says));
+        }
+    });
+    let mut next = actor.state().as_ref().clone();
+    next.completed = false;
+    next.activity = ActivityState::Idle;
+    for command in ["cargo build", "cargo test"] {
+        next.changed += 1;
+        next.background = Some(Background {
+            tasks: Tasks::new([Task::new(None, command, true)]),
+            ..Default::default()
+        });
+        assert!(actor.publish_resident(next.clone()));
+    }
+    next.changed += 1;
+    next.background = None;
+    assert!(actor.publish_resident(next));
+    let runs = |command: &str| {
+        (
+            ActivityState::LeftRunning,
+            Some(format!("A background command is still running: {command}")),
+        )
+    };
+    let told = told.lock().unwrap();
+    assert_eq!(
+        told[told.len() - 3..],
+        [
+            runs("cargo build"),
+            runs("cargo test"),
+            (ActivityState::Idle, None)
+        ]
+    );
 }
 
 #[test]

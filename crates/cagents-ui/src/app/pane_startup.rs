@@ -493,7 +493,7 @@ impl Cagents {
                 self.resolve_terminal_notices(card);
                 let unsaved = started.save_failure.is_some();
                 if let Some(failure) = started.save_failure {
-                    self.record_terminal_save_failure(card, failure);
+                    self.record_terminal_save_failure(Raised::asked_if(requested), card, failure);
                 }
                 self.startup_terminal_attempt_settled(card);
                 if let Some(proof) = started.session.continuity.live_proof().filter(|_| !unsaved) {
@@ -585,6 +585,7 @@ impl Cagents {
                 ) {
                     let pane = self.terminal_notice_pane(card);
                     self.status = Some(super::settings_persistence::terminal_theme_failure(
+                        Raised::Background,
                         Some((card, &pane)),
                         error,
                     ));
@@ -611,8 +612,12 @@ impl Cagents {
                     Err(error) => {
                         let error =
                             format!("could not apply restored terminal visibility: {error}");
-                        self.status =
-                            Some(self.fail_runtime_notice(card, error, PaneFailure::Open));
+                        self.status = Some(self.fail_runtime_notice(
+                            Raised::asked_if(requested),
+                            card,
+                            error,
+                            PaneFailure::Open,
+                        ));
                         tasks.push(cosmic::task::message(Message::LifecycleSweep));
                     }
                 }
@@ -631,9 +636,13 @@ impl Cagents {
             }
             Err(error) => {
                 self.status = Some(
-                    self.fail_runtime_notice(card, error, PaneFailure::Open)
-                        .with_key(NoticeKey::TerminalStart(card))
-                        .answering_request_if(requested),
+                    self.fail_runtime_notice(
+                        Raised::asked_if(requested),
+                        card,
+                        error,
+                        PaneFailure::Open,
+                    )
+                    .with_key(NoticeKey::TerminalStart(card)),
                 );
                 tasks.push(cosmic::task::message(Message::LifecycleSweep));
             }
@@ -821,7 +830,10 @@ impl Cagents {
             return Task::none();
         }
         let Some(key) = self.editor_worktree() else {
-            self.status = Some(TransientNotice::warning(self.editor_unavailable_reason()));
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                self.editor_unavailable_reason(),
+            ));
             return Task::none();
         };
         if self.refuse_project_elsewhere(key.project_id)
@@ -910,16 +922,18 @@ impl Cagents {
         session: TerminalSession,
         slot: Option<(usize, usize)>,
     ) -> Task<Message> {
-        self.insert_filed_terminal_card(session, slot, None)
+        self.insert_filed_terminal_card(session, slot, None, None)
     }
 
     /// Opens a terminal pane, filed where `home` says when it replaces a
-    /// pane of the window's workspace, and as any new pane is otherwise.
+    /// pane of the window's workspace, and as any new pane is otherwise. It
+    /// is titled `title`, or for its directory until its program reports one.
     pub(super) fn insert_filed_terminal_card(
         &mut self,
         session: TerminalSession,
         slot: Option<(usize, usize)>,
         home: Option<slots::Home>,
+        title: Option<String>,
     ) -> Task<Message> {
         if (session.continuity.live_proof().is_none() && self.refuse_workspace_write())
             || self.refuse_in_deleting_worktree(&session.launch.working_directory)
@@ -935,9 +949,11 @@ impl Cagents {
             // A directory name is chosen outside the application, so it needs
             // the same normalisation a reported title gets: it reaches the card
             // header, the accessibility strings and the window title.
-            title: working_directory
-                .file_name()
-                .and_then(|name| normalize_card_name(&name.to_string_lossy()))
+            title: title
+                .or_else(|| {
+                    let name = working_directory.file_name()?;
+                    normalize_card_name(&name.to_string_lossy())
+                })
                 .unwrap_or_else(|| "Terminal".into()),
             width_fraction: self.new_pane_fraction(self.settings.default_column_fraction),
             existence: Existence::Open,
@@ -1084,7 +1100,8 @@ impl Cagents {
                     let Some(recipe) = crate::model::agent_recovery::fresh_recipe(&session.launch)
                     else {
                         self.status = Some(TransientNotice::error(
-                            "Cannot clone this agent's launch options safely.",
+                            Raised::Asked,
+                            "Can't duplicate this agent: it was started with options that can't be used twice.",
                         ));
                         return Task::none();
                     };
@@ -1110,7 +1127,8 @@ impl Cagents {
                     crate::model::agent_recovery::fresh_recipe(&session.launch.recipe)
                 else {
                     self.status = Some(TransientNotice::error(
-                        "Cannot clone this conversation's launch options safely.",
+                        Raised::Asked,
+                        "Can't duplicate this conversation: it was started with options that can't be used twice.",
                     ));
                     return Task::none();
                 };
@@ -1255,10 +1273,11 @@ impl Cagents {
         );
         runtime.set_syntax_theme(self.settings.syntax_theme());
         drop(runtime.set_diff_hide_unchanged(self.settings.diff_hide_unchanged));
-        let mut review =
-            pull_request_review::State::with_git(api, git).with_cache(self.session.as_ref().map(
-                |session| session.operation_store() as Arc<dyn pull_request_review::cache::Store>,
-            ));
+        let mut review = pull_request_review::State::with_git(api, git)
+            .with_descriptions(self.settings.expand_description_sections)
+            .with_cache(self.session.as_ref().map(|session| {
+                session.operation_store() as Arc<dyn pull_request_review::cache::Store>
+            }));
         review.set_syntax_theme(self.settings.syntax_theme());
         review.set_review_requests_tracked(self.tracks_review_requests(&view.repository));
         review.set_checkout_device(crate::device::selected().map(|device| device.name.clone()));
@@ -1344,8 +1363,9 @@ impl Cagents {
                 && let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card)
             {
                 pane.pending_number = None;
-                return self.apply_pull_request_review(
+                return self.resume_pull_request_review(
                     card,
+                    number,
                     pull_request_review::Action::OpenNumber(number),
                 );
             }
@@ -1354,7 +1374,22 @@ impl Cagents {
         if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
             pane.pending_number = None;
         }
-        self.apply_pull_request_review(card, pull_request_review::Action::Open(target))
+        self.resume_pull_request_review(card, number, pull_request_review::Action::Open(target))
+    }
+
+    /// Opens pull request `number` with `open`, on the file its review was
+    /// left on.
+    fn resume_pull_request_review(
+        &mut self,
+        card: CardId,
+        number: u64,
+        open: pull_request_review::Action,
+    ) -> Task<Message> {
+        let resume = pull_request_review::Action::ResumeReview(number);
+        Task::batch([
+            self.apply_pull_request_review(card, open),
+            self.apply_pull_request_review(card, resume),
+        ])
     }
 
     /// Every restored pull request card still waiting on this project.
@@ -1380,7 +1415,14 @@ impl Cagents {
 
     /// Shows a pull request in the review pane for its project: the open
     /// pull request card for that repository in this workspace, or a new one.
-    pub(super) fn review_pull_request(&mut self, project: ProjectId, number: u64) -> Task<Message> {
+    /// It opens on its description, or with `changes` on its first file not
+    /// viewed yet.
+    pub(super) fn review_pull_request(
+        &mut self,
+        project: ProjectId,
+        number: u64,
+        changes: bool,
+    ) -> Task<Message> {
         // A review runs this computer's gh and Git in the project's checkout.
         if self.refuse_project_elsewhere(project) {
             return Task::none();
@@ -1414,9 +1456,16 @@ impl Cagents {
         if let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card)
             && let Some(reason) = pane.review.refused(number)
         {
-            self.status = Some(TransientNotice::warning(reason.to_owned()).answering_gesture());
+            self.status = Some(TransientNotice::warning(Raised::Asked, reason.to_owned()));
         }
-        Task::batch([created, focus, source, open])
+        // One that was open already may be on any of its files.
+        let page = if changes {
+            pull_request_review::Action::ReviewChanges(number)
+        } else {
+            pull_request_review::Action::ShowDescription(number)
+        };
+        let page = self.apply_pull_request_review(card, page);
+        Task::batch([created, focus, source, open, page])
     }
 
     pub(super) fn open_link(&mut self, url: Url) -> Task<Message> {
@@ -1632,7 +1681,8 @@ impl Cagents {
             },
         );
         if let Some(error) = startup_error {
-            self.status = Some(self.fail_runtime_notice(card_id, error, PaneFailure::Open));
+            self.status =
+                Some(self.fail_runtime_notice(Raised::Asked, card_id, error, PaneFailure::Open));
         }
         if !shown {
             if let Some(opener) = opener {
@@ -1689,6 +1739,7 @@ impl Cagents {
 /// read again on every attempt, so changing it is enough.
 fn no_shell_notice(error: crate::model::LoginShellError) -> TransientNotice {
     TransientNotice::failure(
+        Raised::Asked,
         "Couldn't open a terminal: your login shell can't run, and neither can /bin/sh. Install your login shell, or change it with chsh, then try again.",
         error,
     )

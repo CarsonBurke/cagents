@@ -734,7 +734,10 @@ fn refused_initial_prompt(
     {
         return Ok(None);
     }
-    if !matches!(&original.destination, Destination::New(spec) if spec.provider == agent.spec.provider)
+    if original
+        .destination
+        .launch()
+        .is_none_or(|spec| spec.provider != agent.spec.provider)
     {
         return Ok(None);
     }
@@ -2194,7 +2197,7 @@ fn failure_notice(
     let title = stopped
         .title
         .clone()
-        .unwrap_or_else(|| stopped.provider.chat_title().to_owned());
+        .unwrap_or_else(|| crate::workspace_model::NEW_CHAT.to_owned());
     let reason = reason.trim();
     let reason = if reason.is_empty() || reason.ends_with(['.', '!', '?', '…']) {
         reason.to_owned()
@@ -2572,7 +2575,7 @@ mod tests {
             );
         }
 
-        // An untitled one is named by its provider.
+        // One nothing named yet is a new chat.
         let (source, stopped) = saved(None);
         let event = failure_notice(&boot, &source, &stopped, "gone");
         assert!(
@@ -2580,7 +2583,7 @@ mod tests {
                 .content
                 .unwrap()
                 .conversation
-                .starts_with(crate::agent::Provider::Claude.chat_title())
+                .starts_with(crate::workspace_model::NEW_CHAT)
         );
     }
 

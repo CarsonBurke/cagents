@@ -16029,6 +16029,77 @@ fn a_background_shell_that_outlives_its_turn_counts_as_a_live_task() {
     assert!(lead.snapshot.background_commands.is_empty());
 }
 
+/// An agent whose turn is over while a command it started runs says so, and
+/// which command, rather than that it is idle. Once Claude Code's level
+/// leaves the command out it is over, though nothing ever said how it ended.
+#[test]
+fn a_turn_that_ends_before_its_command_says_which_command_goes_on() {
+    use crate::agent::ActivityState;
+    let mut lead = Lead::default();
+    let says = |lead: &Lead| {
+        let state = lead.snapshot.activity();
+        let background = lead.snapshot.background();
+        (state, background.map(|left| left.sentence(state, 0)))
+    };
+    lead.receive(
+        json!({"type":"assistant","uuid":"a","message":{"id":"m","role":"assistant","content":[
+        {"type":"tool_use","id":"cmd","name":"Bash","input":{"command":"cargo build","description":"Build the workspace","run_in_background":true}}]}}),
+    );
+    lead.receive(
+        json!({"type":"system","subtype":"task_started","uuid":"s","session_id":"00000000-0000-4000-8000-000000000001","task_id":"bcmd",
+        "tool_use_id":"cmd","task_type":"local_bash","description":"Build the workspace"}),
+    );
+    lead.receive(background_level(
+        json!([{"task_id":"bcmd","task_type":"local_bash","description":"Build the workspace"}]),
+    ));
+    lead.receive(json!({"type":"result","subtype":"success","is_error":false,"uuid":"turn"}));
+    assert_eq!(
+        says(&lead),
+        (
+            ActivityState::LeftRunning,
+            Some("A background command is still running: Build the workspace".into())
+        )
+    );
+    // What the person asked for is done all the same.
+    assert!(lead.snapshot.has_finished());
+    // Where it was started, for a view that leads there.
+    assert_eq!(
+        lead.snapshot.left_running.listed[0].item.as_deref(),
+        Some("cmd")
+    );
+
+    // A monitor is no command, and a watcher Claude Code runs for itself
+    // is nothing the agent left running.
+    lead.receive(background_level(json!([
+        {"task_id":"watch","task_type":"monitor","description":"Watch the log"},
+        {"task_id":"tail","task_type":"local_bash","description":"Follow it","ambient":true}
+    ])));
+    assert_eq!(
+        says(&lead).1.as_deref(),
+        Some("A background task is still running: Watch the log")
+    );
+
+    lead.receive(background_level(json!([])));
+    assert_eq!(says(&lead), (ActivityState::Idle, None));
+}
+
+/// A subagent that ended its turn while its command runs leaves the
+/// conversation waiting for that command, its own work still open.
+#[test]
+fn an_agents_command_is_what_its_conversation_waits_for() {
+    let mut lead = lead_with_agent_waiting_on_its_command();
+    lead.receive(json!({"type":"result","subtype":"success","is_error":false,"uuid":"turn"}));
+    let state = lead.snapshot.activity();
+    assert_eq!(state, crate::agent::ActivityState::Background);
+    let left = lead.snapshot.background().unwrap();
+    assert_eq!(left.subagents, 1);
+    assert_eq!(
+        left.sentence(state, 0),
+        "Waiting for a background command: Watch CI"
+    );
+    assert!(!lead.snapshot.has_finished());
+}
+
 /// Until Claude Code reports its level, the commands seen to start in the
 /// background and not yet to end are what is live.
 #[test]
@@ -18452,10 +18523,16 @@ fn a_claude_send_now_handover_waits_for_the_replacement_commands_result() {
         .unwrap();
     assert_eq!(adapter.outcome_deadline(), None);
 
-    for _ in 0..2 {
+    // The first Stop also takes the waiting message back, once, and Claude
+    // Code starts it before it hears so.
+    for requests in [&["cancel_async_message", "interrupt"][..], &["interrupt"]] {
         let stop = adapter.interrupt_by_reader().unwrap();
-        assert_eq!(stop.writes.len(), 1);
-        assert_eq!(stop.writes[0]["request"]["subtype"], "interrupt");
+        let subtypes: Vec<_> = stop
+            .writes
+            .iter()
+            .map(|write| write["request"]["subtype"].as_str().unwrap())
+            .collect();
+        assert_eq!(subtypes, requests);
     }
     adapter.receive(lifecycle(replacement, "started")).unwrap();
     assert!(adapter.interrupt_by_reader().unwrap().writes.is_empty());

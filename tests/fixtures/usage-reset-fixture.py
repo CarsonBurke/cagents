@@ -378,12 +378,16 @@ def server(root):
                 self.response(404, {})
                 return
             with state_file(home, readonly=True) as state:
+                refused = any(f"{read}=1" in self.path for read in state.get("refused_reads", ()))
                 usage = state["usage"]["rate_limits"]
                 if "anytime_grants" in state and self.path.endswith("?cedar_ember=1&skip_spend=1"):
                     usage = copy.deepcopy(usage)
                     usage["cedar_ember"]["grants"] = state["anytime_grants"]
                     usage["cedar_ember"]["at_limit"] = False
                 limits = served_usage(usage, self.headers.get("User-Agent"))
+            if refused:
+                self.response(429, {"error": "fixture is limiting this read"})
+                return
             self.response(200, limits)
 
         def do_POST(self):
@@ -419,17 +423,24 @@ def server(root):
 
 
 def configure(root, provider, mode):
-    usage_modes = ("depleted", "limited", "fable-unused", "availability", "weekly-fable")
+    usage_modes = ("depleted", "limited", "fable-unused", "availability", "weekly-fable",
+                   "many-limits")
+    # Modes for a reset inventory that can't be read, wholly or in part.
+    refused_reads = {"unread": ["cedar_ember", "at_wall"], "partly-unread": ["cedar_ember"]}
     if provider not in ("claude", "codex") or mode not in (
-            "success", "error", "disconnect", "unconfirmed", *usage_modes):
+            "success", "error", "disconnect", "unconfirmed", *usage_modes, *refused_reads):
         raise ValueError("unknown reset fixture provider or mode")
-    if mode in ("unconfirmed", "fable-unused", "availability", "weekly-fable") and provider != "claude":
+    if mode in ("unconfirmed", "fable-unused", "availability", "weekly-fable", "many-limits",
+                *refused_reads) and provider != "claude":
         raise ValueError(f"{mode} is a Claude-only mode")
     root = private_directory(root)
     marker = root / ".cagents-reset-fixture"
     if not marker.is_file() or marker.is_symlink():
         raise ValueError("reset mode requires the private fixture marker")
     with state_file(root / "home" / ("." + provider)) as state:
+        state["refused_reads"] = refused_reads.get(mode, [])
+        if mode in refused_reads:
+            return
         state["mode"] = "success" if mode in usage_modes else mode
         if mode in ("fable-unused", "availability"):
             # Fable unused: its reset has nothing to refill and is held.
@@ -455,7 +466,7 @@ def configure(root, provider, mode):
                 program["grants"] = [item for item in program["grants"]
                                      if item["id"] not in extra_ids] + extra
             return
-        if mode not in ("depleted", "limited", "weekly-fable"):
+        if mode not in ("depleted", "limited", "weekly-fable", "many-limits"):
             return
         if provider == "claude":
             limits = state["usage"]["rate_limits"]
@@ -468,6 +479,17 @@ def configure(root, provider, mode):
             if mode == "weekly-fable":
                 account = next(item for item in program["grants"] if item["id"] == "account-fixture")
                 account["clears"] = ["seven_day", "seven_day_overage_included"]
+                return
+            if mode == "many-limits":
+                # One reset clearing every weekly limit, on an account out of usage.
+                limits["seven_day"]["utilization"] = 100
+                account = next(item for item in program["grants"] if item["id"] == "account-fixture")
+                account["clears"] = ["seven_day", "seven_day_cowork", "seven_day_overage_included",
+                                     "seven_day_oauth_apps"]
+                program["grants"] = [account]
+                program["next_grant_id"] = account["id"]
+                program["exhausted"] = ["seven_day", "seven_day_overage_included"]
+                limits.pop("juniper_tide", None)
                 return
             if mode == "limited":
                 return

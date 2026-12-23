@@ -6,6 +6,7 @@ use super::saved_plan::SavedPlan;
 use super::{Adapter, EmbeddedFrame, ProcessSpec, QueuedInput, Step};
 use crate::account::{self, LiveReport};
 use crate::agent::Provider;
+use crate::agent::background::{Task, Tasks};
 use crate::agent::claude::attribution::{launch_attribution_argument, managed_attribution};
 use crate::agent::claude::{element, model_only_note, stop_record, without_preface};
 use crate::chat;
@@ -47,6 +48,15 @@ const SIDE_QUESTIONS_SINCE: semver::Version = semver::Version::new(2, 1, 268);
 
 fn supports_side_questions(version: &str) -> bool {
     semver::Version::parse(version).is_ok_and(|version| version >= SIDE_QUESTIONS_SINCE)
+}
+
+/// The first Claude Code release seen to read `spare_background_tasks` on an
+/// interrupt: the turn ends and background agents and workflows run on. No
+/// capability says so, and an older release ends them with the turn.
+const SPARES_BACKGROUND_SINCE: semver::Version = semver::Version::new(2, 1, 323);
+
+fn spares_background(version: &str) -> bool {
+    semver::Version::parse(version).is_ok_and(|version| version >= SPARES_BACKGROUND_SINCE)
 }
 const MAX_PENDING: usize = 64;
 const MAX_TOOLS: usize = 512;
@@ -373,6 +383,7 @@ fn create_inner(
             forced_history,
             turn_unsupported_content: false,
             turn_visible_content: false,
+            login: login::Login::new(&launch.recipe),
             cwd: launch.recipe.working_directory.clone(),
             history,
             history_error,
@@ -885,6 +896,25 @@ struct Submission {
     /// the conversation busy, though it is still shown should Claude Code
     /// say it started.
     released: bool,
+    /// A Stop is taking this message out of Claude Code's queue, which would
+    /// otherwise start it once the turn ends. It is then [held](Held) here.
+    hold: Option<Hold>,
+}
+
+/// What becomes of a message a Stop is taking out of Claude Code's queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hold {
+    /// It waits for the reader.
+    ForReader,
+    /// The reader has written since, so it goes again.
+    Released,
+}
+
+/// A message a Stop took out of Claude Code's queue. It stays
+/// listed, and goes only once the reader sends something or says so.
+struct Held {
+    input: QueuedInput,
+    bytes: usize,
 }
 
 /// A written request to send what is queued now.
@@ -1283,6 +1313,8 @@ struct Claude {
     async_input: bool,
     /// The CLI answers `side_question`; see [`SIDE_QUESTIONS_SINCE`].
     side_questions: bool,
+    /// See [`SPARES_BACKGROUND_SINCE`].
+    spares_background: bool,
     /// The CLI's `system/init` advertises `interrupt_send_now_v1`. Any other
     /// CLI reads the same request as a plain interrupt, which would stop the
     /// turn and its background agents.
@@ -1297,6 +1329,8 @@ struct Claude {
     hand_over: Option<String>,
     submissions: HashMap<String, Submission>,
     queued: Vec<chat::QueuedMessage>,
+    /// What a Stop took out of `queued`, in the order it waited.
+    held: Vec<Held>,
     /// What became of the courier's last steer, once Claude Code said:
     /// taken as it starts the message, refused as it drops it.
     courier_steer: Option<Result<(), crate::chat::runtime::Rejection>>,
@@ -1541,6 +1575,16 @@ struct Claude {
     /// The tasks in that level that are activity, unlike a watcher: what an
     /// agent can be waiting on.
     level_activity: HashSet<String>,
+    /// Those that are not agents, whose rows already say how they go, with
+    /// what Claude Code calls each.
+    level_tasks: Vec<(String, Task)>,
+    /// Whether [`Self::level_tasks`] or the calls they came from may have
+    /// changed since they were last published.
+    level_tasks_due: bool,
+    published_tasks: Tasks,
+    /// Every command among them, by what it does, as last published: what
+    /// an exit would lose.
+    published_commands: Vec<String>,
     /// The task that started each task Claude Code reported, oldest first, at
     /// any depth, so work started by a waiting agent's helper still counts as
     /// that agent's.
@@ -1555,11 +1599,6 @@ struct Claude {
     /// The live background task count last published; see
     /// [`Self::background_tasks`].
     published_background_tasks: usize,
-    /// The commands in the background level that are not watchers, by what
-    /// each does, oldest first.
-    background_commands: Vec<String>,
-    /// Those last published.
-    published_background_commands: Vec<String>,
     /// What Claude Code will run in this conversation by itself.
     schedule: schedule::Tracker,
     restore_durable_schedule: bool,
@@ -1630,6 +1669,7 @@ struct Claude {
     turn_unsupported_content: bool,
     /// The running main turn produced something the transcript can show.
     turn_visible_content: bool,
+    login: login::Login,
 }
 
 impl Claude {
@@ -2949,6 +2989,7 @@ impl Claude {
                 // own, which never names this; only `system/init` speaks for
                 // the input transport.
                 if subtype == "init" {
+                    self.login.keyed_by(string(frame, "apiKeySource"));
                     self.send_now_advertised =
                         frame["capabilities"]
                             .as_array()
@@ -3538,6 +3579,7 @@ mod history;
 mod history_branches;
 #[cfg(test)]
 mod history_tests;
+mod login;
 mod narration;
 mod oversized_result;
 mod plan;
@@ -3555,6 +3597,8 @@ mod tool_bodies;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod held_tests;
 #[cfg(test)]
 mod send_now_tests;
 

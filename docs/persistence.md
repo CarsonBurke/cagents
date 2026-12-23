@@ -101,7 +101,9 @@ pane JSON, in `pending_chat_admissions`, and in `.final` receipts.
 | Closed-pane history (resume, reopen, identity fences) | daemon | yes | `workspace-model.sqlite3` |
 | Chat drafts and draft attachments | daemon | yes | `workspace-model.sqlite3` |
 | Filed candidates, and what the person did with the Work board's items: comments, last look | daemon | yes | `candidates.sqlite3` |
-| Which chats are at work, and what stopped ones left unfinished | daemon | yes | `chats.sqlite3` |
+| What every conversation used: counts by quarter of an hour, model, directory and account | daemon | yes | `usage.sqlite3` |
+| Which chats are at work, what stopped ones left unfinished, and whose last turn failed | daemon | yes | `chats.sqlite3` |
+| What each agent was last asked and how it last ended, a line each, with the times | daemon | yes | `chats.sqlite3` |
 | Active channel/worktree, focused pane, per-worktree focus | window | no | window store |
 | Window layout (`window_view_v1`), workspace history | window | no | window store |
 | Per-pane presentation: browser scroll, editor caret and file, residency | window | no | window store |
@@ -129,6 +131,28 @@ Rules:
   an index.
 - `card_scopes` (which worktree a pane is filed under) is shared state today
   stored per window; it becomes the pane's `filing` column.
+
+## What conversations used
+
+`usage.sqlite3`, in the data directory, holds counts read from the records each
+provider keeps: tokens, responses, model, directory, time, account and
+conversation ID. It never holds a prompt, a reply or a title. It is not a
+cache: Claude Code deletes its records after about a month, and what was
+counted from them can't be read again.
+
+- The daemon's `cagents-usage` thread is its only writer. It runs at idle
+  priority, first a minute after the daemon started, in steps of at most 4 MiB
+  with a rest four times as long after each.
+- The place reached in a record is saved in one transaction with what was
+  counted up to it. A restart goes on from there, and later reads take only
+  what was added. A record that was rewritten is read again from its start,
+  which counts nothing twice: each response's ID is remembered.
+- The report reads this file alone, never the providers' records.
+- Deleting a chat, a worktree or a project keeps its counts, because the use
+  was real and still counts against an account's limits. Its title goes with
+  the chat, and its project is then named by its folder.
+- A later version's file is left alone: an older daemon neither reads nor
+  writes it.
 
 ## Daemon schema
 

@@ -194,7 +194,8 @@ impl Cagents {
                     })
                 {
                     self.status = Some(TransientNotice::error(
-                        "The shared conversation did not confirm its saved upgrade lineage.",
+                        attempt.raised(),
+                        "This chat didn't open: what came back wasn't your saved conversation. The saved one is untouched.",
                     ));
                     return Task::none();
                 }
@@ -209,7 +210,8 @@ impl Cagents {
                         || handle.snapshot().session_id != replacement.launch.session_id
                     {
                         self.status = Some(TransientNotice::error(
-                            "The provider did not confirm the exact upgraded conversation. Its saved identity is retained.",
+                            attempt.raised(),
+                            "This chat didn't open: what came back wasn't your saved conversation. The saved one is untouched.",
                         ));
                         return Task::none();
                     }
@@ -253,7 +255,8 @@ impl Cagents {
                         })
                     {
                         self.status = Some(TransientNotice::error(
-                            "The reopened conversation did not match the saved one. Its saved identity is retained.",
+                            attempt.raised(),
+                            "This chat didn't reopen: what came back wasn't your saved conversation. The saved one is untouched.",
                         ));
                         return self.retire_chat(target.card, Some(handle), None);
                     }
@@ -287,7 +290,10 @@ impl Cagents {
                         || handle.snapshot().session_id != source.launch.session_id
                     {
                         self.status = Some(TransientNotice::error(
-                            "The provider did not confirm the saved conversation. Its original account and identity are retained.",
+                            // Without a send to carry over, the person chose
+                            // the account.
+                            Raised::asked_if(automatic_submit.is_none()),
+                            "This chat didn't continue on the other account: what came back wasn't your saved conversation. It stays on its own account.",
                         ));
                         return self.retire_chat(target.card, Some(handle), None);
                     }
@@ -361,8 +367,9 @@ impl Cagents {
                     (Vec::new(), Vec::new())
                 };
                 let channel_name = self.observe_channel_name(target, &snapshot);
-                let title = channel_name.as_ref().map(|(title, _)| title.clone());
-                let activity = Activity::new(session.launch.provider, handle.take_activity());
+                let title = channel_name.clone();
+                let (state, background) = handle.take_activity();
+                let activity = Activity::new(session.launch.provider, state);
                 handle.take_observed();
                 let visible =
                     self.workspace.visibility(target.card) == Some(VisibilityClass::Visible);
@@ -586,7 +593,7 @@ impl Cagents {
                     self.restore_completed_chat_queues(target.card, completed, true);
                 // The draft that now holds them and the queue saved
                 // without them are written together.
-                if title.is_some_and(|title| self.apply_reported_title(target.card, title))
+                if title.is_some_and(|title| self.adopt_conversation_title(target, title))
                     || restored_waiting
                     || draft_echo_settled
                 {
@@ -600,7 +607,7 @@ impl Cagents {
                     Some(CardRuntime::Chat(runtime)) => runtime.observed_activity(activity.state),
                     _ => activity,
                 };
-                self.observe_agent_activity_for_card(target.card, Some(activity));
+                self.observe_agent_status_for_card(target.card, Some(activity), background);
                 // The client may have cached a limit or agent addresses
                 // before it attached, or their wakes were discarded while
                 // startup was pending. Read both from the installed handle
@@ -1036,9 +1043,12 @@ impl Cagents {
                             "reopen"
                         };
                         self.status = Some(
-                            TransientNotice::error(format!("Could not {verb} {pane}."))
-                                .with_details(failure.message)
-                                .with_key(NoticeKey::ChatAttach(target.card)),
+                            TransientNotice::error(
+                                attempt.raised(),
+                                format!("Could not {verb} {pane}."),
+                            )
+                            .with_details(failure.message)
+                            .with_key(NoticeKey::ChatAttach(target.card)),
                         );
                     }
                     Task::none()

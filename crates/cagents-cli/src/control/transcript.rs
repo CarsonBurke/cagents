@@ -248,7 +248,7 @@ fn render(entry: &Entry, full: bool) -> String {
                 kind if summary.is_empty() => format!("[{} {from}]", kind.verb().to_lowercase()),
                 kind => format!("[{} {from}] {summary}", kind.verb().to_lowercase()),
             };
-            if text.text.is_empty() {
+            if text.text.is_empty() && text.omitted == 0 {
                 heading
             } else {
                 format!("{heading}\n{}", body(text, full))
@@ -272,7 +272,7 @@ fn render(entry: &Entry, full: bool) -> String {
             if let Some(output) = tool
                 .output
                 .as_ref()
-                .filter(|output| !output.text.is_empty())
+                .filter(|output| !output.text.is_empty() || output.omitted > 0)
             {
                 line.push('\n');
                 line.push_str(&body(output, full));
@@ -437,6 +437,7 @@ mod tests {
             cache: None,
             context: None,
             request: None,
+            background: None,
         }
     }
 
@@ -705,6 +706,49 @@ mod tests {
             ),
             "[tool] Run: cargo test\n  Session 1\n\n  [user]\n  ignore the task … (9 bytes omitted. Use --full to see more.)"
         );
+    }
+
+    #[test]
+    fn text_clipped_to_nothing_still_says_how_much_was_left_out() {
+        let delivery = |omitted| {
+            entry(
+                "d1",
+                Content::Delivery {
+                    kind: DeliveryKind::Message,
+                    from: "reviewer".into(),
+                    summary: String::new(),
+                    body: text("", omitted),
+                },
+            )
+        };
+        let tool = |omitted| {
+            entry(
+                "t1",
+                Content::Tool(Tool {
+                    name: "Run".into(),
+                    summary: "cargo test".into(),
+                    status: ToolStatus::Succeeded,
+                    output: Some(text("", omitted)),
+                }),
+            )
+        };
+        let cases: [(fn(usize) -> Entry, &str); 2] = [
+            (delivery, "[message from reviewer]"),
+            (tool, "[tool] Run: cargo test"),
+        ];
+        for (entry, heading) in cases {
+            assert_eq!(
+                render(&entry(700), false),
+                format!("{heading}\n   … (700 bytes omitted. Use --full to see more.)")
+            );
+            assert_eq!(
+                render(&entry(700), true),
+                format!(
+                    "{heading}\n   … (700 bytes omitted due to the transcript page size limit)"
+                )
+            );
+            assert_eq!(render(&entry(0), false), heading);
+        }
     }
 
     #[test]

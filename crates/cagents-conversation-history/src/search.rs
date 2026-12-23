@@ -1,0 +1,561 @@
+//! Which listed conversations a query finds, and how well: one ranking for the
+//! app's Resume conversation and for a client that asks the daemon
+//! ([`crate::conversation_search`]).
+use crate::Summary;
+use crate::agent::Provider;
+#[cfg(feature = "host")]
+use crate::{
+    Cache, Found, Listing,
+    account::{Account, home::Homes, registry::Store},
+    chat,
+    conversation_search::{self as wire, Hit, Search},
+    model::TerminalId,
+};
+use std::path::Path;
+#[cfg(feature = "host")]
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex, atomic::AtomicBool},
+    time::{Duration, Instant},
+};
+
+/// What a query is matched against, lowercased once: the title and place
+/// first, each on its own so that where a word falls in one does not depend on
+/// the other, then everything else a reader may remember a conversation by.
+#[derive(Debug, Clone, Default)]
+pub struct Keys {
+    title: String,
+    place: String,
+    content: String,
+}
+
+impl Keys {
+    pub fn new(
+        title: &str,
+        place: &str,
+        provider: Provider,
+        account: &str,
+        directory: &Path,
+        summary: Option<&Summary>,
+    ) -> Self {
+        Self {
+            title: title.to_lowercase(),
+            place: place.to_lowercase(),
+            content: [
+                provider.label(),
+                summary
+                    .and_then(|summary| summary.model.as_deref())
+                    .unwrap_or_default(),
+                summary
+                    .and_then(|summary| summary.branch.as_deref())
+                    .unwrap_or_default(),
+                account,
+                &directory.to_string_lossy(),
+                summary.map_or("", |summary| summary.asked.as_str()),
+                summary
+                    .and_then(|summary| summary.last_reply.as_deref())
+                    .unwrap_or_default(),
+            ]
+            .join("\n")
+            .to_lowercase(),
+        }
+    }
+}
+
+/// What the reader typed. Every word is looked for on its own: in the title
+/// and place, where a loose match counts, or anywhere in what was said, where
+/// it must appear whole.
+pub struct Query {
+    words: Vec<String>,
+}
+
+impl Query {
+    pub fn new(text: &str) -> Self {
+        Self {
+            words: text
+                .to_lowercase()
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect(),
+        }
+    }
+
+    /// How well `keys` match, lower being better, or `None` when some word
+    /// is nowhere in them.
+    pub fn score(&self, keys: &Keys) -> Option<usize> {
+        self.words.iter().try_fold(0, |total, word| {
+            let score = match named(keys, word) {
+                // A loose title match is weaker than the word itself
+                // anywhere in the conversation.
+                Some(score) if score < 4_000 => score,
+                loose => {
+                    if keys.content.contains(word) {
+                        3_999
+                    } else {
+                        loose? + 1_000
+                    }
+                }
+            };
+            Some(total + score)
+        })
+    }
+
+    /// What `said` holds around the first word that `keys` don't already
+    /// show in the title or place, in one line.
+    #[cfg(feature = "host")]
+    fn passage(&self, keys: &Keys, said: &[&str]) -> Option<String> {
+        self.words
+            .iter()
+            .filter(|word| named(keys, word).is_none_or(|score| score >= 4_000))
+            .find_map(|word| said.iter().find_map(|text| around(text, word)))
+    }
+}
+
+fn named(keys: &Keys, word: &str) -> Option<usize> {
+    [&keys.title, &keys.place]
+        .into_iter()
+        .filter_map(|key| crate::search_match::score(key, word))
+        .min()
+}
+
+/// Characters of a passage before the word it was found by, and in all.
+#[cfg(feature = "host")]
+const LEAD: usize = 40;
+#[cfg(feature = "host")]
+const PASSAGE: usize = 200;
+
+/// The line of words around the first `word`, which is lowercase, in `text`.
+#[cfg(feature = "host")]
+fn around(text: &str, word: &str) -> Option<String> {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Lowercasing can change a character's length, so the match is placed by
+    // counting characters rather than bytes.
+    let lower: Vec<(usize, char)> = line
+        .chars()
+        .enumerate()
+        .flat_map(|(index, c)| c.to_lowercase().map(move |c| (index, c)))
+        .collect();
+    let word: Vec<char> = word.chars().collect();
+    let at = lower
+        .windows(word.len())
+        .find(|window| window.iter().map(|(_, c)| c).eq(word.iter()))?
+        .first()?
+        .0;
+    let start = at.saturating_sub(LEAD);
+    let mut passage: String = line.chars().skip(start).take(PASSAGE).collect();
+    if start > 0 {
+        // Begins at a word rather than inside one.
+        if let Some(space) = passage.find(' ').filter(|space| *space < LEAD) {
+            passage.drain(..=space);
+        }
+        passage.insert(0, '…');
+    }
+    if line.chars().count() > start + PASSAGE {
+        passage.push('…');
+    }
+    Some(passage)
+}
+
+/// How long one search reads transcripts before it answers with what it has.
+#[cfg(feature = "host")]
+const READING: Duration = Duration::from_millis(1_200);
+/// How long a finished reading serves searches before the histories are
+/// looked through again. What changed since is read from where it left off.
+#[cfg(feature = "host")]
+const FRESH: Duration = Duration::from_secs(20);
+/// How long the daemon keeps a reading nobody searches.
+#[cfg(feature = "host")]
+const IDLE: Duration = Duration::from_secs(300);
+
+/// One reading of the histories of this computer's accounts.
+#[cfg(feature = "host")]
+struct Index {
+    accounts: Vec<Account>,
+    labels: Vec<String>,
+    listing: Listing,
+    read: usize,
+    found: Vec<Found>,
+    seen: std::collections::HashSet<(Provider, String)>,
+    opened: Instant,
+    used: Instant,
+}
+
+#[cfg(feature = "host")]
+impl Index {
+    fn open(accounts: Vec<(Account, String)>, store: Option<PathBuf>, cache: Arc<Cache>) -> Self {
+        // A history is found by its account's home; the directory a session
+        // would start in plays no part.
+        let (accounts, launches): (Vec<_>, Vec<_>) = accounts
+            .into_iter()
+            .filter_map(|(account, label)| {
+                let session = chat::fresh_session(
+                    account.provider,
+                    TerminalId::new(),
+                    PathBuf::from("/"),
+                    &account,
+                )
+                .ok()?;
+                Some(((account, label), session.launch))
+            })
+            .unzip();
+        let (accounts, labels) = accounts.into_iter().unzip();
+        let cancel = AtomicBool::new(false);
+        let (listing, _) = Listing::open(launches, cache, store, &[], &cancel);
+        let now = Instant::now();
+        Self {
+            accounts,
+            labels,
+            listing: listing.shared(),
+            read: 0,
+            found: Vec::new(),
+            seen: Default::default(),
+            opened: now,
+            used: now,
+        }
+    }
+
+    fn reading(&self) -> bool {
+        self.read < self.listing.total()
+    }
+
+    /// Reads on until every transcript was read or `until` passes.
+    fn read_on(&mut self, until: Instant) {
+        let cancel = AtomicBool::new(false);
+        while self.reading() && Instant::now() < until {
+            let limit = if self.read == 0 {
+                crate::FIRST_PAGE
+            } else {
+                crate::PAGE
+            };
+            let page = self.listing.read(self.read, limit, None, &cancel);
+            if page.read <= self.read {
+                break;
+            }
+            self.read = page.read;
+            for found in page.conversations {
+                let Some(account) = self.accounts.get(found.seed) else {
+                    continue;
+                };
+                // Accounts that share a history list it once.
+                if self.seen.insert((account.provider, found.id().to_owned())) {
+                    self.found.push(found);
+                }
+            }
+        }
+    }
+
+    fn search(&self, search: &Search) -> wire::Found {
+        let query = Query::new(&search.query);
+        let mut ranked: Vec<(usize, &Found, Option<usize>, Keys)> = self
+            .found
+            .iter()
+            .filter_map(|found| {
+                let account = self.accounts.get(found.seed)?;
+                if let Some((id, conversation)) = &search.exact
+                    && (account.id() != *id || found.id() != conversation)
+                {
+                    return None;
+                }
+                let place = place(search, found.directory());
+                if search.placed_only && place.is_none() {
+                    return None;
+                }
+                let keys = Keys::new(
+                    &found.title,
+                    place.map_or("", |place| &search.places[place].name),
+                    account.provider,
+                    &self.labels[found.seed],
+                    found.directory(),
+                    Some(&found.summary),
+                );
+                Some((query.score(&keys)?, found, place, keys))
+            })
+            .collect();
+        // Newest first among equally good matches. Transcripts are read
+        // newest first by file, which a copied history can disagree with.
+        ranked.sort_by_key(|(score, found, ..)| {
+            (*score, std::cmp::Reverse(found.updated_at_unix_ms))
+        });
+        let hits = ranked
+            .iter()
+            .skip(search.from)
+            .take(search.limit.min(wire::MAX_HITS))
+            .map(|(_, found, place, keys)| self.hit(found, *place, keys, &query))
+            .collect();
+        wire::Found {
+            hits,
+            matched: ranked.len(),
+            reading: self.reading(),
+        }
+    }
+
+    fn hit(&self, found: &Found, place: Option<usize>, keys: &Keys, query: &Query) -> Hit {
+        let account = &self.accounts[found.seed];
+        let summary = &found.summary;
+        let said = [
+            summary.last_reply.as_deref().unwrap_or_default(),
+            summary.asked.as_str(),
+        ];
+        Hit {
+            provider: account.provider,
+            account: account.id(),
+            conversation: found.id().to_owned(),
+            transcript: found.path.clone(),
+            directory: found.directory().to_owned(),
+            directory_gone: !found.directory().is_dir(),
+            place,
+            title: found.title.clone(),
+            branch: summary.branch.clone(),
+            model: summary.model.clone(),
+            updated_at_unix_ms: found.updated_at_unix_ms,
+            messages: summary.messages(),
+            last_prompt: shown(summary.last_prompt.as_deref()),
+            last_reply: shown(summary.last_reply.as_deref()),
+            passage: query.passage(keys, &said),
+        }
+    }
+}
+
+/// An excerpt as the app's picker cuts it.
+#[cfg(feature = "host")]
+fn shown(excerpt: Option<&str>) -> Option<String> {
+    let (text, limit) = crate::scan::shown_excerpt(excerpt?);
+    let mut shown: String = text.chars().take(limit).collect();
+    if text.chars().nth(limit).is_some() {
+        shown.push('…');
+    }
+    Some(shown)
+}
+
+/// The innermost of the search's places that holds `directory`, unless a
+/// directory elsewhere holds it further in.
+#[cfg(feature = "host")]
+fn place(search: &Search, directory: &Path) -> Option<usize> {
+    let depth = |root: &Path| {
+        directory
+            .starts_with(root)
+            .then(|| root.components().count())
+    };
+    let elsewhere = search.elsewhere.iter().filter_map(|root| depth(root)).max();
+    search
+        .places
+        .iter()
+        .enumerate()
+        .filter_map(|(index, place)| Some((depth(&place.root)?, index)))
+        .max()
+        .filter(|(place, _)| elsewhere.is_none_or(|elsewhere| *place >= elsewhere))
+        .map(|(_, index)| index)
+}
+
+/// Searches the histories of the accounts this computer has, keeping what
+/// it read for the next search.
+#[cfg(feature = "host")]
+pub(crate) fn installation(search: Search, store: Option<PathBuf>) -> Result<wire::Found, String> {
+    static INDEX: Mutex<Option<Index>> = Mutex::new(None);
+    let mut index = INDEX.lock().unwrap_or_else(|poison| poison.into_inner());
+    let now = Instant::now();
+    // Held across a new reading, which then reads only what changed.
+    let cache = crate::device::cache();
+    if index.as_ref().is_some_and(|index| {
+        !index.reading() && now.duration_since(index.opened) > FRESH
+            || now.duration_since(index.used) > IDLE
+    }) {
+        *index = None;
+    }
+    if index.is_none() {
+        let registry = Store::installation()
+            .ok_or("This computer's accounts can't be read")?
+            .load()
+            .map_err(|error| error.to_string())?;
+        let homes = Homes::installation();
+        let accounts = registry
+            .accounts(homes.as_ref())
+            .into_iter()
+            .map(|account| {
+                let label = registry.label(&account).unwrap_or_default().to_owned();
+                (account, label)
+            })
+            .collect();
+        *index = Some(Index::open(accounts, store, cache));
+    }
+    let index = index.as_mut().expect("opened above");
+    index.used = now;
+    index.read_on(now + READING);
+    Ok(index.search(&search))
+}
+
+#[cfg(all(test, feature = "host"))]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn keys(title: &str, place: &str, asked: &str) -> Keys {
+        Keys::new(
+            title,
+            place,
+            Provider::Claude,
+            "",
+            Path::new("/work"),
+            Some(&Summary {
+                asked: asked.into(),
+                ..Default::default()
+            }),
+        )
+    }
+
+    #[test]
+    fn a_title_ranks_over_what_was_said_and_every_word_must_match() {
+        let query = Query::new(" Invoice  ROUNDING ");
+        let titled = query
+            .score(&keys("Fix invoice rounding", "shop", ""))
+            .unwrap();
+        let said = query
+            .score(&keys("Tidy up", "shop", "why is invoice rounding off"))
+            .unwrap();
+        assert!(titled < said, "{titled} {said}");
+        assert_eq!(query.score(&keys("Fix invoice totals", "shop", "")), None);
+        assert_eq!(Query::new("  ").score(&keys("Anything", "", "")), Some(0));
+    }
+
+    #[test]
+    fn a_passage_shows_the_words_around_a_match_the_title_does_not_show() {
+        let query = Query::new("invoice İzmir");
+        let keys = keys("Fix invoice rounding", "", "");
+        let said = format!(
+            "{} the office in İzmir sends {}",
+            "a ".repeat(60),
+            "b ".repeat(200)
+        );
+        let passage = query.passage(&keys, &["nothing", &said]).unwrap();
+        assert!(
+            passage.starts_with('…') && passage.ends_with('…'),
+            "{passage}"
+        );
+        assert!(passage.contains("office in İzmir sends"), "{passage}");
+        assert!(passage.chars().count() <= PASSAGE + 2);
+        assert_eq!(Query::new("invoice").passage(&keys, &["the invoice"]), None);
+    }
+
+    /// A client without this crate spells the request and reads the reply on
+    /// its own.
+    #[test]
+    fn a_client_without_the_catalog_speaks_this_services_wire() {
+        let search = Search {
+            query: "invoice".into(),
+            limit: 3,
+            ..Default::default()
+        };
+        let asked = serde_json::from_str(&search.request().unwrap()).unwrap();
+        assert!(matches!(asked, crate::wire::Request::Search(read) if read == search));
+        let found = wire::Found {
+            matched: 7,
+            ..Default::default()
+        };
+        let reply = serde_json::to_string(&crate::wire::Reply::Search(found.clone())).unwrap();
+        assert_eq!(wire::Found::of_reply(&reply).unwrap(), found);
+    }
+
+    #[test]
+    fn a_search_reads_an_accounts_history_and_says_where_each_ran() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("claude");
+        let project = root.path().join("shop");
+        let transcripts = home.join("projects/shop");
+        std::fs::create_dir_all(&transcripts).unwrap();
+        std::fs::create_dir_all(project.join("linked")).unwrap();
+        let ids = [
+            "f0e49307-af96-4edd-b23f-60b185fe4fea",
+            "0b9c5a55-5cc0-4cf4-9b2a-0f5f7a4c6f11",
+            "7d0a0b5e-3f5e-4f0b-8f8c-2f6f0a1f9b22",
+        ];
+        for (id, directory, asked) in [
+            (ids[0], project.clone(), "Fix the invoice rounding drift"),
+            (ids[1], project.join("linked"), "Write the release notes"),
+            (
+                ids[2],
+                root.path().join("gone"),
+                "Rename the invoice module",
+            ),
+        ] {
+            let record = json!({
+                "type": "user", "sessionId": id, "cwd": directory,
+                "timestamp": "2026-07-01T10:00:00Z",
+                "message": {"role": "user", "content": asked},
+            });
+            std::fs::write(
+                transcripts.join(format!("{id}.jsonl")),
+                format!("{record}\n"),
+            )
+            .unwrap();
+        }
+        let account = Account::linked(Provider::Claude, uuid::Uuid::new_v4(), home);
+        let id = account.id();
+        let mut index = Index::open(vec![(account, "Work".into())], None, Arc::default());
+        index.read_on(Instant::now() + Duration::from_secs(10));
+        assert!(!index.reading());
+
+        let places = vec![
+            wire::Place {
+                root: project.clone(),
+                name: "shop".into(),
+            },
+            wire::Place {
+                root: project.join("linked"),
+                name: "shop notes".into(),
+            },
+        ];
+        let search = |query: &str, placed_only| Search {
+            query: query.into(),
+            places: places.clone(),
+            placed_only,
+            limit: 10,
+            ..Default::default()
+        };
+        let found = index.search(&search("invoice", false));
+        let mut hits: Vec<_> = found
+            .hits
+            .iter()
+            .map(|hit| hit.conversation.as_str())
+            .collect();
+        hits.sort_unstable();
+        assert_eq!(hits, [ids[2], ids[0]]);
+        assert_eq!(found.matched, 2);
+
+        let placed = index.search(&search("", true));
+        assert_eq!(placed.matched, 2);
+        let linked = placed
+            .hits
+            .iter()
+            .find(|hit| hit.conversation == ids[1])
+            .unwrap();
+        assert_eq!((linked.place, linked.directory_gone), (Some(1), false));
+
+        // Leaving the inner project out doesn't make its conversations the
+        // outer one's, while a directory that is both is still searched.
+        let outer = |elsewhere: PathBuf, exact: Option<&str>| {
+            let found = index.search(&Search {
+                places: places[..1].to_vec(),
+                elsewhere: vec![elsewhere],
+                exact: exact.map(|exact| (id.clone(), exact.into())),
+                ..search("", true)
+            });
+            assert_eq!(found.matched, found.hits.len());
+            found
+                .hits
+                .into_iter()
+                .map(|hit| hit.conversation)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(outer(project.join("linked"), None), [ids[0]]);
+        assert!(outer(project.join("linked"), Some(ids[1])).is_empty());
+        assert_eq!(outer(project.clone(), None).len(), 2);
+
+        let exact = index.search(&Search {
+            exact: Some((id.clone(), ids[2].into())),
+            ..search("", false)
+        });
+        assert_eq!(exact.hits.len(), 1);
+        assert!(exact.hits[0].directory_gone);
+        assert_eq!(exact.hits[0].account, id);
+    }
+}

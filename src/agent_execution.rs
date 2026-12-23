@@ -27,6 +27,7 @@ use crate::{
     agent::Provider,
     chat,
     model::{AgentId, ChannelId, RunId, TerminalId, TerminalSession},
+    workspace_model::request_title,
 };
 
 pub const MAX_PROMPT_BYTES: usize = 256 * 1024;
@@ -38,18 +39,27 @@ pub const MAX_PARENT_DEPTH: usize = 8;
 /// The identity shown for a delegated agent, before or after its conversation
 /// loads. The accepted task supplies a stable preview, independent of provider
 /// titles; individual surfaces truncate this shared label to their own width.
-/// An agent spawned without a name goes by its task alone.
+/// An agent spawned without a name goes by its task alone, as does one whose
+/// name is its task in the same words, such as `fix-login` for "Fix login".
 pub fn agent_label(name: &str, task: Option<&str>) -> String {
+    fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_lowercase)
+    }
+
     let (name, task) = agent_label_parts(name, task);
     match task {
+        Some(task) if words(&name).eq(words(&task)) => task,
         Some(task) => format!("{name} · {task}"),
         None => name,
     }
 }
 
 /// The name and task line shared by pane titles and coordination rows.
-/// An agent without a name is named by its task line ([`task_line`]), with no task
-/// after it; "an agent" names only an agent with neither.
+/// An agent without a name is named by its task's short form
+/// ([`request_title`]), as its conversation is, with no task after it; "an
+/// agent" names only an agent with neither.
 pub fn agent_label_parts(name: &str, task: Option<&str>) -> (String, Option<String>) {
     fn preview(text: &str, limit: usize) -> Option<String> {
         let text = crate::names::normalize_card_name(text)?;
@@ -61,47 +71,13 @@ pub fn agent_label_parts(name: &str, task: Option<&str>) -> (String, Option<Stri
         Some(preview)
     }
 
-    // A conversation title, already normalized and bounded.
-    let task = task.and_then(task_line);
+    // Already normalized and bounded.
+    let task = task.and_then(request_title);
     match (preview(name, 60), task) {
         (Some(name), task) => (name, task),
         (None, Some(task)) => (task, None),
         (None, None) => ("an agent".into(), None),
     }
-}
-
-/// The line of a task that names it: its first line that could title a
-/// conversation, shaped as that title would be. It passes over headings of one
-/// word such as "# Task", fences, greetings and commands. A task with no such
-/// line, such as a single word or a title in a script written without spaces,
-/// is named by its first line with words, less any heading marker.
-pub fn task_line(task: &str) -> Option<String> {
-    crate::workspace_model::first_title_line(task).or_else(|| {
-        task.lines().take(32).find_map(|line| {
-            let line = line.trim();
-            if line.starts_with("```") || line.starts_with("~~~") {
-                return None;
-            }
-            let unmarked = line.trim_start_matches('#');
-            let line = if line.len() - unmarked.len() <= 6
-                && (unmarked.is_empty() || unmarked.starts_with(char::is_whitespace))
-            {
-                unmarked.trim()
-            } else {
-                line
-            };
-            let line = ["**", "__"]
-                .iter()
-                .find_map(|marker| line.strip_prefix(marker)?.strip_suffix(marker))
-                .unwrap_or(line)
-                .trim_end_matches(':')
-                .trim();
-            line.chars()
-                .any(char::is_alphanumeric)
-                .then(|| crate::workspace_model::channel_title(line))
-                .flatten()
-        })
-    })
 }
 
 /// How the daemon begins refusing a follow-up run for an agent that a usage
@@ -440,6 +416,34 @@ impl Spec {
 pub enum Destination {
     New(Spec),
     Existing(AgentId),
+    /// A new agent that goes on with a conversation its provider keeps in its
+    /// history, which the prompt continues. `Spec::account` names the account
+    /// that keeps it. Only the person may ask, and only for a conversation
+    /// nothing else has open: one a pane shows reopens there, with
+    /// [`Operation::Resume`]. Since protocol
+    /// [`crate::terminal_ipc::SAVED_CONVERSATIONS`].
+    Saved(Spec, Saved),
+}
+
+/// A conversation in a provider's history, as its catalog lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Saved {
+    /// The provider's own ID for the conversation.
+    pub conversation: String,
+    /// The transcript it was found in.
+    pub transcript: PathBuf,
+    /// What the catalog calls it, which names the channel it opens in.
+    pub title: Option<String>,
+}
+
+impl Destination {
+    /// How the agent this starts launches; `None` for one that exists.
+    pub fn launch(&self) -> Option<&Spec> {
+        match self {
+            Self::New(spec) | Self::Saved(spec, _) => Some(spec),
+            Self::Existing(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -520,13 +524,13 @@ impl Submit {
     pub fn validate(&self) -> Result<(), String> {
         // Every agent runs as a native conversation, even one shown in a
         // terminal.
-        if let Destination::New(spec) = &self.destination
+        if let Some(spec) = self.destination.launch()
             && !spec.provider.has_native_chat()
         {
             return Err(spec.provider.native_chat_refusal());
         }
         if let Some(name) = &self.name {
-            if !matches!(&self.destination, Destination::New(_)) {
+            if self.destination.launch().is_none() {
                 return Err("Only a new agent can be named".into());
             }
             if uuid::Uuid::parse_str(name).is_ok() {
@@ -558,7 +562,27 @@ impl Submit {
         {
             return Err("An idempotency key must be 1–256 bytes without control characters".into());
         }
-        if let Destination::New(spec) = &self.destination {
+        if let Destination::Saved(spec, saved) = &self.destination {
+            // The ID becomes one argument of the provider's command line.
+            if saved.conversation.len() > 256
+                || !saved
+                    .conversation
+                    .starts_with(|c: char| c.is_ascii_alphanumeric())
+                || saved
+                    .conversation
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err("Invalid saved conversation".into());
+            }
+            if !saved.transcript.is_absolute() {
+                return Err("A saved conversation's transcript must be absolute".into());
+            }
+            if spec.account.is_none() {
+                return Err("Name the account that keeps the saved conversation".into());
+            }
+        }
+        if let Some(spec) = self.destination.launch() {
             if !spec.target.repository.is_absolute() || !spec.target.directory.is_absolute() {
                 return Err("Agent repository and working directory must be absolute".into());
             }
@@ -857,6 +881,14 @@ pub struct Accepted {
     pub created: bool,
 }
 
+/// A request that was accepted, as it was made, and its agent and run as they
+/// are now.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Submitted {
+    pub request: Submit,
+    pub accepted: Accepted,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Operation {
     Submit(Submit),
@@ -955,6 +987,11 @@ pub enum Operation {
     /// [`Reply::Hook`]. Since protocol
     /// [`crate::terminal_ipc::TERMINAL_HOOKS`].
     Hook(mailbox::Hook),
+    /// Read what the caller submitted under this idempotency key, for one
+    /// whose answer was lost and that can't, or shouldn't, build the same
+    /// request again. Answered with [`Reply::Submitted`]. Since protocol
+    /// [`crate::terminal_ipc::SAVED_CONVERSATIONS`].
+    Submitted(String),
 }
 
 /// The model, reasoning effort and fast mode an owner asks of its agent's
@@ -1109,6 +1146,9 @@ pub enum Reply {
     /// delivered to the caller; `None` when none wait or the caller is not a
     /// provider in a terminal.
     Hook(Option<String>),
+    /// What [`Operation::Submitted`] found; `None` when nothing was accepted
+    /// under the key.
+    Submitted(Option<Box<Submitted>>),
 }
 
 /// The state of a compaction request for the selected session.
@@ -1284,13 +1324,22 @@ mod tests {
             ),
             "Fix the token refresh race"
         );
+        // One named for its task says it once, in the task's spelling.
+        assert_eq!(
+            agent_label("check-expiry-alerts", Some("Check expiry alerts")),
+            "Check expiry alerts"
+        );
+        assert_eq!(
+            agent_label("check-expiry", Some("Check expiry alerts")),
+            "check-expiry · Check expiry alerts"
+        );
         let label = agent_label(&"界".repeat(100), Some(&"界".repeat(300)));
         assert_eq!(label.chars().count(), 60 + 1 + 3 + 80);
         assert!(!label.chars().any(char::is_control));
     }
 
     #[test]
-    fn a_task_is_named_by_the_line_a_conversation_title_would_take() {
+    fn a_task_is_named_as_its_conversation_is() {
         for (task, line) in [
             ("Fix the race\nThen test", Some("Fix the race")),
             (
@@ -1306,7 +1355,7 @@ mod tests {
                 Some("Fix the race"),
             ),
             ("Steps:\n1. Fix the race\n2. Test it", Some("Fix the race")),
-            ("Task: fix the race", Some("fix the race")),
+            ("Task: fix the race", Some("Fix the race")),
             ("**Task:**", Some("Task")),
             ("```rust\n```", None),
             ("Instructions:", Some("Instructions")),
@@ -1327,18 +1376,12 @@ mod tests {
             ("", None),
             ("#\n\n```\n**\n", None),
         ] {
-            assert_eq!(task_line(task).as_deref(), line, "{task:?}");
+            assert_eq!(request_title(task).as_deref(), line, "{task:?}");
         }
-        // The first line that could title the task, not the best one.
+        // The first of two tasks.
         assert_eq!(
-            task_line("Review the one-row cards\nCheck the narrow layout too").as_deref(),
+            request_title("Review the one-row cards\nCheck the narrow layout too").as_deref(),
             Some("Review the one-row cards")
-        );
-        // Shaped as a conversation title, so one named for it matches.
-        let task = "# Task\n\nPlease fix the token refresh race.";
-        assert_eq!(
-            task_line(task),
-            crate::workspace_model::channel_title_from_prompt(task)
         );
     }
 
@@ -1444,6 +1487,39 @@ mod tests {
         assert!(request.validate().unwrap_err().contains("Only a new agent"));
         request.name = None;
         request.validate().unwrap();
+    }
+
+    #[test]
+    fn a_saved_conversation_names_its_account_and_only_one_plain_argument() {
+        let saved = |account, conversation: &str, transcript: &str| Submit {
+            name: None,
+            destination: Destination::Saved(
+                Spec { account, ..spec() },
+                Saved {
+                    conversation: conversation.into(),
+                    transcript: transcript.into(),
+                    title: None,
+                },
+            ),
+            prompt: "Go on".into(),
+            idempotency_key: "resume".into(),
+        };
+        let account = Some(crate::account::Account::system(spec().provider).id());
+        let id = "f0e49307-af96-4edd-b23f-60b185fe4fea";
+        let request = saved(account.clone(), id, "/history/one.jsonl");
+        request.validate().unwrap();
+        let decoded: Submit =
+            postcard::from_bytes(&postcard::to_allocvec(&request).unwrap()).unwrap();
+        assert_eq!(decoded, request);
+        for refused in [
+            saved(None, id, "/history/one.jsonl"),
+            saved(account.clone(), "", "/history/one.jsonl"),
+            saved(account.clone(), "--dangerous", "/history/one.jsonl"),
+            saved(account.clone(), "one two", "/history/one.jsonl"),
+            saved(account, id, "history/one.jsonl"),
+        ] {
+            refused.validate().unwrap_err();
+        }
     }
 
     #[test]

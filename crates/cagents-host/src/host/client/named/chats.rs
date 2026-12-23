@@ -1,0 +1,158 @@
+//! Saved, unfinished and waiting chats.
+
+use super::*;
+
+pub(super) fn unfinished(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::chat::unfinished::Request;
+    let ChatUnfinished(request) = payload::<ChatUnfinished>(frame)?;
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // Read as the window's notifications are, and settled as the
+    // person acknowledging one.
+    admit_shared_request(
+        host,
+        client_id,
+        &match request {
+            Request::Read => ClientRequest::ReadNotifications,
+            Request::Settle(_) => ClientRequest::AcknowledgeNotification {
+                id: uuid::Uuid::nil(),
+            },
+        },
+    )?;
+    let answer = host
+        .services()
+        .unfinished()
+        .map(|unfinished| unfinished.serve(host, request))
+        .unwrap_or_default();
+    reply::<ChatUnfinished>(frame, proof, ChatUnfinishedReply(answer), Vec::new())
+}
+
+pub(super) fn latest(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let ChatLatest(request) = payload::<ChatLatest>(frame)?;
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // The words of every chat, which only what may read the window's
+    // notifications of them may read.
+    admit_shared_request(host, client_id, &ClientRequest::ReadNotifications)?;
+    let answer = host
+        .services()
+        .unfinished()
+        .map(|record| record.latest_since(request));
+    reply::<ChatLatest>(frame, proof, ChatLatestReply(answer), Vec::new())
+}
+
+pub(super) fn open_history(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let request = frame.decode_payload::<ChatOpenHistory>().map_err(|_| {
+        ProtocolError::new(
+            ProtocolErrorCode::InvalidRequest,
+            "invalid saved-history request payload",
+            false,
+        )
+    })?;
+    // Use ordinary chat-start admission to reserve the allocation and
+    // check its scope. The request itself can only open a reader.
+    let admission = ClientRequest::ChatStart {
+        session: request.session.clone(),
+        source: None,
+        terminate_source: false,
+        execution_environment: Default::default(),
+    };
+    ensure_request_open(host, &admission)?;
+    ensure_startup_recovery_request(host, &admission)?;
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    ensure_request_open(host, &admission)?;
+    ensure_startup_recovery_request(host, &admission)?;
+    crate::host::agent_execution::terminals::admit(host, client_id, &admission)?;
+    crate::host::account_lifecycle::ensure_idle(host)?;
+    crate::host::worktree_removal::admit(host, &admission)?;
+    let response = crate::host::chat::open_saved_history(host, client_id, request.session)?;
+    let ServerResponse::ChatAttached { session, snapshot } = response else {
+        return Err(ProtocolError::new(
+            ProtocolErrorCode::Internal,
+            "saved-history request returned an unexpected reply",
+            false,
+        ));
+    };
+    reply::<ChatOpenHistory>(
+        frame,
+        proof,
+        ChatOpenHistoryReply { session, snapshot },
+        Vec::new(),
+    )
+}
+
+pub(super) fn resolve_existing(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let ResolveExistingChat { source } = payload::<ResolveExistingChat>(frame)?;
+    let admission = ClientRequest::ResolveUpgradeChat {
+        source: source.clone(),
+    };
+    ensure_request_open(host, &admission)?;
+    ensure_startup_recovery_request(host, &admission)?;
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    admit_shared_request(host, client_id, &admission)?;
+    let session =
+        crate::host::chat::upgrade_resolution::resolve_existing(host, client_id, &source)?;
+    reply::<ResolveExistingChat>(frame, proof, session, Vec::new())
+}
+
+pub(super) fn answer(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let answer = payload::<ChatAnswerPending>(frame)?;
+    let answered = answer_pending(host, client_id, answer);
+    // Taking an answer can let a conversation's retention go, as any
+    // baseline chat request can.
+    crate::daemon::wake();
+    answered?;
+    reply::<ChatAnswerPending>(frame, proof, ChatAnswerPendingReply, Vec::new())
+}
+
+pub(super) fn pending_requests(
+    host: &SharedHost,
+    client_id: ClientId,
+    stream: &UnixStream,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let request = payload::<ChatPendingRequests>(frame)?;
+    let requests = mobile_members(host, client_id, stream, request.authority)?
+        .into_iter()
+        .filter_map(|member| {
+            let id = member.session.id;
+            member
+                .request
+                .map(|request| PendingRequestLine::new(id, request))
+        })
+        .collect();
+    reply::<ChatPendingRequests>(
+        frame,
+        proof,
+        ChatPendingRequestsReply { requests },
+        Vec::new(),
+    )
+}

@@ -29,16 +29,17 @@ const READ_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 /// What the window says when it can't follow `project`'s Git state as it
 /// changes, and falls back to reading it once a minute.
 fn git_watch_unavailable(project: &str, error: impl std::fmt::Display) -> TransientNotice {
-    TransientNotice::warning(format!(
-        "Changes to {project}'s files may take up to a minute to show here."
-    ))
+    TransientNotice::warning(
+        Raised::Background,
+        format!("Changes to {project}'s files may take up to a minute to show here."),
+    )
     .with_cause(error)
 }
 
 /// What the window says when reading `project`'s Git status failed; it reads
 /// it again shortly on its own.
 fn git_read_failed(project: &str, error: impl std::fmt::Display) -> TransientNotice {
-    TransientNotice::warning(format!(
+    TransientNotice::warning(Raised::Background, format!(
         "Couldn't read {project}'s Git status, so its changes may be out of date. cagents keeps trying."
     ))
     .with_cause(error)

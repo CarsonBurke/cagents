@@ -606,7 +606,7 @@ impl Renderer {
         } else {
             // Not expected; columns then want about the width they all had
             // before they were measured.
-            unmeasured = vec![prose_document::Measure { line: 30, word: 12 }; columns.len()];
+            unmeasured = vec![table_layout::Measure { line: 30, word: 12 }; columns.len()];
             &unmeasured
         };
         let widths = table_layout::Columns::new(measures, settings.text_size.0, 2.0 * padding[1]);

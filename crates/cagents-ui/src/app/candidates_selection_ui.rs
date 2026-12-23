@@ -191,7 +191,7 @@ impl Cagents {
             return Task::none();
         };
         match action {
-            Action::Dismiss => Task::none(),
+            Action::Dismiss => self.focus_after_dialog(),
             Action::DeleteWorktrees(delete) => {
                 dialog.delete_worktrees = delete;
                 let check = if delete && !dialog.checked {
@@ -236,10 +236,12 @@ impl Cagents {
                     };
                 }
                 let ids = dialog.members.iter().map(|member| member.id).collect();
-                self.update_candidates_ui(crate::candidates_ui::Action::DismissConfirmed {
-                    ids,
-                    delete_worktrees: dialog.delete_worktrees,
-                })
+                let dismissal =
+                    self.update_candidates_ui(crate::candidates_ui::Action::DismissConfirmed {
+                        ids,
+                        delete_worktrees: dialog.delete_worktrees,
+                    });
+                Task::batch([self.focus_after_dialog(), dismissal])
             }
         }
     }
@@ -291,11 +293,12 @@ impl Cagents {
         }
         // The dismissal's summary leads, with any worktree kept after it.
         let notice = match kept.first() {
-            None if warning => TransientNotice::warning(text),
-            None => TransientNotice::success(text),
-            Some(first) => {
-                TransientNotice::warning(format!("{text}. Kept {}. {first}", worktrees(kept.len())))
-            }
+            None if warning => TransientNotice::warning(Raised::Asked, text),
+            None => TransientNotice::success(Raised::Asked, text),
+            Some(first) => TransientNotice::warning(
+                Raised::Asked,
+                format!("{text}. Kept {}. {first}", worktrees(kept.len())),
+            ),
         };
         self.status = Some(match details {
             Some(details) => notice.with_details(details),

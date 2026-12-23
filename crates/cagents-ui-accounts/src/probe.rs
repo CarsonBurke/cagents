@@ -294,6 +294,12 @@ impl ProbeOwner {
         self.invalidate_profile();
     }
 
+    /// A sign-in to this account finished, so it is read again at once
+    /// however recently it was read for another reason.
+    pub fn sign_in_finished(&mut self) {
+        self.schedule.login_finished();
+    }
+
     fn invalidate_profile(&mut self) {
         if self.account().provider == Provider::Claude {
             self.profile_pending = true;
