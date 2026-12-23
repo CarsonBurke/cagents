@@ -1,6 +1,7 @@
 //! The Work board's shared-library session and settings adapters.
 
 pub mod holders;
+pub mod next_step;
 pub mod show;
 
 use serde::{Deserialize, Serialize};
