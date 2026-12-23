@@ -11,7 +11,7 @@ use cagents::device_service::{MAX_DEVICE_IMAGE_BYTES, Reply, mutation_lock};
 use cagents::fs_safety;
 use cagents::process::{CommandSpec, ProcessFailure, ProcessOutput, SystemProcessExecutor};
 use cagents::repository::{
-    MentionFilesRead, MentionFilesUnavailable, ReviewFailure, editor_file::SaveExpectation,
+    MentionFilesRead, MentionFilesUnavailable, PullHow, ReviewFailure, editor_file::SaveExpectation,
 };
 use std::{os::fd::BorrowedFd, path::PathBuf};
 
@@ -264,6 +264,20 @@ pub(crate) fn confined(command: &cagents::process::CommandSpec) -> cagents::proc
 /// What a pull keeps back to undo joining the branches when that is cut off.
 const UNDO_JOIN: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// Whether `command` is a pull's second step, joining the branches.
+fn is_join(command: &CommandSpec) -> bool {
+    [PullHow::FastForward, PullHow::Merge, PullHow::Rebase]
+        .into_iter()
+        .any(|how| {
+            command.arguments.ends_with(
+                &crate::upstream::join_arguments(how)
+                    .iter()
+                    .map(std::ffi::OsString::from)
+                    .collect::<Vec<_>>(),
+            )
+        })
+}
+
 impl DeadlineExecutor {
     /// The limits for `request`, when it waits on the network. Each fits
     /// within the window's two-minute wait for the device's answer.
@@ -308,7 +322,7 @@ impl cagents::process::ProcessExecutor for DeadlineExecutor {
             .saturating_duration_since(std::time::Instant::now());
         // A join that is cut off has to be undone, so it doesn't start without
         // time for that.
-        let join = crate::upstream::is_join(command);
+        let join = is_join(command);
         if remaining.is_zero() || (join && remaining < 2 * UNDO_JOIN) {
             return Err(process_failure(
                 command,

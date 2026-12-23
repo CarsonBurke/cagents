@@ -376,7 +376,6 @@ fn an_expired_device_push_does_not_start_another_git_command() {
 #[test]
 fn a_device_pull_joins_nothing_it_would_have_no_time_to_undo() {
     use cagents::process::{CancellationToken, CommandSpec, ProcessExecutor, ProcessFailureKind};
-    use cagents::repository::PullHow;
     let executor = DeadlineExecutor {
         deadline: std::time::Instant::now() + UNDO_JOIN,
         per_command: std::time::Duration::from_secs(60),

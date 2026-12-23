@@ -92,7 +92,8 @@ use project_list::{
 use project_list::{
     FileMenus, Listing, ProjectMenus, WorktreeRowState, file_context_controls, folder_root, footer,
     lists_kept_attention_rows, member_is_grouped, ordered_members, pinned_header_fill,
-    primary_worktree_id, scheduled_line, sidebar_scroll_direction, worktree_group_focus_id,
+    primary_worktree_id, pull_how_focus_id, scheduled_line, sidebar_scroll_direction,
+    worktree_group_focus_id,
 };
 pub use project_list::{
     PanelScope, ProjectCommand, RowInk, ScheduledRow, WindowControls, WindowControlsEdge,

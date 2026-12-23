@@ -10,7 +10,6 @@ use cagents::{
     worktree_cleanup,
 };
 use std::{
-    ffi::OsString,
     path::Path,
     sync::{LazyLock, mpsc},
     time::{Duration, Instant},
@@ -242,20 +241,6 @@ pub(crate) fn join_arguments(how: PullHow) -> &'static [&'static str] {
             "@{upstream}",
         ],
     }
-}
-
-/// Whether `command` is a pull's second step, joining the branches.
-pub(crate) fn is_join(command: &CommandSpec) -> bool {
-    [PullHow::FastForward, PullHow::Merge, PullHow::Rebase]
-        .into_iter()
-        .any(|how| {
-            command.arguments.ends_with(
-                &join_arguments(how)
-                    .iter()
-                    .map(OsString::from)
-                    .collect::<Vec<_>>(),
-            )
-        })
 }
 
 fn rejected(reason: String) -> MutationOutcome {
