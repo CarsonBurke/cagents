@@ -6,6 +6,7 @@ use super::work_ui::transport;
 use super::*;
 use crate::agent_execution::concurrency::{Change, Places};
 use crate::live_read::{LiveRead, Ticket};
+use crate::model::AgentId;
 use cagents_ui_settings::{AgentPlaces, AgentPlacesAction};
 use std::collections::VecDeque;
 
