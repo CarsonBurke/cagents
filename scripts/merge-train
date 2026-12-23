@@ -483,12 +483,13 @@ def built_on(root, directory, number, head):
     def own(commit):
         return set(git(root, "rev-list", commit, f"^{MAIN}").stdout.split())
 
-    def pushed_by(pull, commit):
-        """Whether it is, or was, that pull request's head: CI runs on each."""
-        return commit == pull["head"]["sha"] or any(run["head_branch"] == pull["head"]["ref"] for run in land.api(
-            f"{repository}/actions/runs?head_sha={commit}&event=pull_request&per_page=100")["workflow_runs"])
+    def pushed_to(commit):
+        """The branches it is, or was, the head of: CI runs on each."""
+        return {run["head_branch"] for run in land.api(
+            f"{repository}/actions/runs?head_sha={commit}&event=pull_request&per_page=100")["workflow_runs"]}
 
     mine, below = own(head), []
+    branch = next((pull["head"]["ref"] for pull in pulls if pull["number"] == number), None)
     for pull in pulls:
         other = pull["head"]["sha"]
         # Of two at one head, the older goes first.
@@ -497,10 +498,14 @@ def built_on(root, directory, number, head):
         theirs = own(other)
         if not mine & theirs or other != head and head in theirs:
             continue
-        # Both may be built on a third instead, which is looked at by itself.
-        shared = git(root, "merge-base", "--all", head, other).stdout.split()
-        if any(commit in mine and pushed_by(pull, commit) for commit in shared):
-            below.append((len(theirs), pull["number"]))
+        if other not in mine:
+            # Both may be built on a third, which is looked at by itself, or
+            # each on the other, when the older goes first too.
+            shared = git(root, "merge-base", "--all", head, other).stdout.split()
+            branches = set().union(*(pushed_to(commit) for commit in shared if commit in mine))
+            if pull["head"]["ref"] not in branches or branch in branches and pull["number"] > number:
+                continue
+        below.append((len(theirs), pull["number"]))
     names = [f"#{other}" for _, other in sorted(below)]
     return names and (f"#{number} contains commits of {' and '.join(names)}, which "
                       f"{'has' if len(names) == 1 else 'have'} to land first; then add it again")
@@ -563,8 +568,9 @@ def fetch_change(root, directory, number=None):
         fcntl.flock(lock, fcntl.LOCK_EX)
         if number is not None:
             change = Change(root, str(number))
-            # Merging it says what it needs, as for CI and land-pr. Its own diff
+            # Merging it says what it touches, as for CI and land-pr. Its own diff
             # also has what it was made from, which main may hold by now.
+            change.files.clear()
             change.lanes.clear()
             return change
         fetch(root, f"+refs/heads/{land.BASE}:{MAIN}")
@@ -814,6 +820,7 @@ def assemble(root, directory, unreadable=()):
 
     for change in changes:
         merge(root, base, [change])  # Adds the lanes it reaches by itself.
+    alone = {id(change): set(change.lanes) for change in changes}
     # Only what still needs a lane rides, so that a lane runs for no one else,
     # each followed by what will land beside it, so that every union gets
     # something further.
@@ -854,20 +861,22 @@ def assemble(root, directory, unreadable=()):
                 board(other)
     # A lane that one change reaches with a file it moved also tests what
     # another did to that file, wherever that was.
-    needed = set()
     lanes = {id(change): set(change.lanes) for change, _ in riding}
     for change, _ in riding:
         for other, _ in riding:
             if other is not change and any(git(root, "cat-file", "-e", f"{union}:{path}", check=False).returncode
                                            for path in change.files & other.files):
                 lanes[id(change)] |= other.lanes
+    needed = set()
     for change, _ in riding:
         needed.update(lacks(state, entries[id(change)], lanes[id(change)]))
-    chain = [{"number": change.entry["number"], "head": change.head, "at": at, "lanes": sorted(lanes[id(change)])}
-             for change, at in riding]
+    # Nothing could pass a lane that none of them reaches here.
+    needed &= set().union(*lanes.values())
+    chain = [{"number": change.entry["number"], "head": change.head, "at": at, "lanes": sorted(lanes[id(change)]),
+              "gained": sorted(lanes[id(change)] - alone[id(change)])} for change, at in riding]
     with recorded(directory) as state:
         state["union"] = {"base": base, "sha": union, "changes": chain, "lanes": dict.fromkeys(sorted(needed)),
-                          "unclear": [], "probes": {}} if chain else None
+                          "unclear": [], "probes": {}} if needed else None
 
 
 def plain(log):
@@ -1107,9 +1116,13 @@ def test_union(root, directory):
                 return
             state["union"]["lanes"][lane] = result
             if result == PASSED:
-                tested = [[change["number"], change["head"]] for change in union["changes"] if lane in change["lanes"]]
-                reached = {str(change["number"]): change["lanes"] for change in union["changes"]
-                           if lane in change["lanes"]}
+                # One that gained a lane here owes it to another that reaches it.
+                aboard = [change for change in union["changes"] if lane in change["lanes"]]
+                for change in aboard:
+                    aboard += [other for other in union["changes"]
+                               if other not in aboard and set(change["gained"]) & set(other["lanes"])]
+                tested = [[change["number"], change["head"]] for change in aboard]
+                reached = {str(change["number"]): change["lanes"] for change in aboard}
                 for change in riding(state):
                     entry = queued(state, change["number"])
                     beside = [other for other in tested if other[0] != change["number"]]

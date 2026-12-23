@@ -657,6 +657,14 @@ class Queue(Fixture):
         self.assertEqual(self.add(4), 0, self.output)
         self.assertEqual((self.landed(), self.commands()), ([4], ["test:host"]))
 
+    def test_what_main_already_holds_needs_no_screenshots(self):
+        self.git("switch", "-q", "--detach", self.pull(3, "website/three.md", "three\n"))
+        self.git("push", "-q", "origin", f"{self.commit('docs/four.md', 'four')}:refs/pull/4/head")
+        self.closed = {3}
+        self.onto_main("docs/main.md", "main\n")
+        self.onto_main("website/three.md", "three\n")
+        self.assertEqual(self.run_train("add", "4", "--reviewed", self.head(4)), 0, self.output)
+
     def test_a_skipped_lane_is_waited_for_once_its_run_starts_again(self):
         self.pull(3, "src/cli_three.rs", "cli\n")
         self.checks[self.head(3)], self.runs[self.head(3)] = {"Rust cli": "skip"}, ["success", None]
@@ -695,6 +703,22 @@ class Queue(Fixture):
         self.onto(4, 3, "docs/four.md", "four\n")
         self.pushed[self.head(3)] = "pr-4"
         self.assertEqual(self.add(3), 0, self.output)
+
+    def test_of_two_that_hold_each_other_s_earlier_heads_the_older_goes_first(self):
+        first = self.pull(3, "docs/three.md", "three\n")
+        self.pushed[first] = "pr-3"
+        for number, below, path in ((4, 3, "docs/four.md"), (3, 3, "docs/more.md")):
+            self.onto(number, below, path, "text\n")
+        merged = {}
+        for number, other in ((3, 4), (4, 3)):
+            self.pushed[self.head(number)] = f"pr-{number}"
+            self.git("switch", "-q", "--detach", self.head(number))
+            self.git("merge", "-q", "--no-edit", self.head(other))
+            merged[number] = self.commit(f"docs/own-{number}.md", "own\n")
+        for number, head in merged.items():
+            self.git("push", "-q", "--force", "origin", f"{head}:refs/pull/{number}/head")
+        self.assertEqual(self.add(4), train.land.REFUSED, self.output)
+        self.assertEqual((self.add(3), self.add(4)), (0, 0), self.output)
 
     def test_two_built_on_the_same_one_do_not_wait_for_each_other(self):
         self.pull(3, "docs/three.md", "three\n")
@@ -978,6 +1002,40 @@ class Queue(Fixture):
         self.assertEqual(self.run_train("run"), 0, self.output)
         self.assertLeft(3, train.LEFT_QUEUE, "ui ended without a result")
         self.assertEqual(self.landed(), [4])
+
+    def test_a_lane_reached_only_beside_one_that_left_is_needed_no_more(self):
+        # #4 has ui build what #3 edits, without touching a file of #3's.
+        self.pull(3, "src/three.rs", "three\n")
+        self.pull(4, "src/a_four.rs", "four\n")
+        real = train.land.touched_lanes
+
+        def lanes(root, base, head):
+            found = real(root, base, head)
+            wired = self.holds(base, "src/a_four.rs") and "src/three.rs" in self.git("diff", "--name-only", base, head)
+            return found | {"ui"} if wired else found
+
+        self.patch(train.land, "touched_lanes", lanes)
+        self.pull(5, "src/five.rs", "five\n")
+        self.queue(4, 3, 5)
+        train.assemble(self.repo, self.directory)
+        self.settled("host")
+        self.assertEqual(train.lacks(state := train.look(self.directory), train.queued(state, 3)), {"ui"})
+        with train.recorded(self.directory) as state:
+            train.leave(state, 4, self.head(4), train.LEFT_QUEUE, "dropped")
+            state["union"] = None
+            # #5 was tested with #3 as #4 made it.
+            self.assertEqual([train.passes(state, train.queued(state, number)) for number in (3, 5)], [{}, {}])
+        train.assemble(self.repo, self.directory)
+        self.assertEqual(train.look(self.directory)["union"]["lanes"], {"host": None})
+
+    def test_a_union_whose_lanes_nobody_aboard_reaches_is_not_made(self):
+        self.pull(3, "src/three.rs", "three\n")
+        self.queue(3)
+        self.passed(3, "host")
+        with train.recorded(self.directory) as state:
+            train.queued(state, 3)["passed"]["host"]["reached"] = {"3": ["host", "ui"]}
+        train.assemble(self.repo, self.directory)
+        self.assertIsNone(train.look(self.directory)["union"])
 
     def test_a_pass_that_rests_on_what_has_landed_is_kept(self):
         self.pull(3, "src/a_three.rs", "three\n", also="src/three.rs")
