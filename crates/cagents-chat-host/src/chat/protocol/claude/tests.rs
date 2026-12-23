@@ -17718,8 +17718,7 @@ fn a_confirmed_stop_survives_reopening_without_a_provider_record() {
     assert_eq!(earlier[earlier.len() - 2].id, "toolu_stop");
 }
 
-/// Claude Code records an update's interruption as it does the person's own,
-/// after the input the update knew the turn by.
+/// Claude Code records an update's interruption as it does the person's own.
 #[test]
 fn a_saved_stop_says_whether_an_update_or_the_person_made_it() {
     const STOP: &str = "[Request interrupted by user]";
@@ -17737,7 +17736,7 @@ fn a_saved_stop_says_whether_an_update_or_the_person_made_it() {
             4096,
             16,
             receipts,
-            &HashSet::from(["updated".to_owned()]),
+            &HashSet::from(["update".to_owned()]),
             None,
         )
         .unwrap();
@@ -17773,23 +17772,25 @@ fn a_saved_stop_says_whether_an_update_or_the_person_made_it() {
         ]
     );
 
-    // A stop only cagents recorded is told apart alike.
+    // Nothing says when a stop only cagents recorded was made.
     let receipt = StopReceipt {
         id: "saved:stopped".into(),
         anchors: vec!["answer".into()],
     };
     assert_eq!(
         stops(&[prompt("updated"), answer], vec![receipt]),
-        [shown("saved:stopped", chat::STOPPED_BY_UPDATE_NOTICE)]
+        [shown("saved:stopped", chat::STOPPED_NOTICE)]
     );
 
-    // Work without input ran after it and was stopped too. One of the two
-    // stops was the person's, and nothing says which.
-    frames.remove(5);
-    assert!(
-        stops(&frames, Vec::new())
-            .iter()
-            .all(|(_, summary)| summary == chat::STOPPED_NOTICE)
+    // So does their stop of work that ran later without a prompt, where the
+    // update left no record of its own.
+    frames.drain(4..6);
+    assert_eq!(
+        stops(&frames, Vec::new()),
+        [
+            shown("theirs:0", chat::STOPPED_NOTICE),
+            shown("theirs-later:0", chat::STOPPED_NOTICE),
+        ]
     );
 }
 

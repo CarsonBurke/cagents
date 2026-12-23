@@ -197,7 +197,6 @@ impl History {
         let mut queued_sources = HashMap::<String, String>::new();
         let mut task_notices = Vec::new();
         let mut user_prompts = HashSet::new();
-        let mut inputs_stopped_by_updates = HashSet::new();
         let mut turn_starts = HashMap::new();
         let mut node_plan_calls: HashMap<String, Vec<usize>> = HashMap::new();
         let mut provider_stops = HashMap::new();
@@ -320,10 +319,6 @@ impl History {
             let Some(uuid) = value["uuid"].as_str() else {
                 continue;
             };
-            if main && stopped_by_updates.contains(value["message"]["id"].as_str().unwrap_or(uuid))
-            {
-                inputs_stopped_by_updates.insert(record_offset);
-            }
             let mut asks = (main && opens_turn(&value)).then(|| {
                 turn_starts.insert(uuid.to_owned(), record_offset);
                 user_prompt
@@ -888,13 +883,11 @@ impl History {
             .max();
         let stop_markers =
             index_stop_markers(stops, &nodes, &chain, &provider_stops, &refused_results);
-        let update_stops = index_update_stops(
-            &chain,
-            &inputs_stopped_by_updates,
-            &user_prompts,
-            &provider_stops,
-            &stop_markers,
-        );
+        let update_stops = provider_stops
+            .iter()
+            .filter(|(_, uuid)| stopped_by_updates.contains(*uuid))
+            .map(|(offset, _)| *offset)
+            .collect();
         let stopped_tools =
             index_stopped_tools(&nodes, &stop_markers, &provider_stops, &result_calls);
         let active_offsets: HashSet<u64> = seen

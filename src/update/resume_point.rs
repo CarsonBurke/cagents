@@ -40,6 +40,30 @@ pub struct ResumePoint {
     turn: String,
 }
 
+/// Shows `found` the whole records at the end of a provider's file of `len`
+/// bytes, the latest first, until it returns true.
+#[cfg(any(feature = "ui", feature = "host"))]
+pub(super) fn latest_records(
+    file: &File,
+    len: u64,
+    found: impl FnMut(&[u8]) -> bool,
+) -> Option<()> {
+    const TAIL_BYTES: u64 = 4 * 1024 * 1024;
+    let start = len.saturating_sub(TAIL_BYTES);
+    let mut bytes = vec![0; (len - start) as usize];
+    file.read_exact_at(&mut bytes, start).ok()?;
+
+    // A writer can be in the middle of appending its next record.
+    let end = bytes.iter().rposition(|byte| *byte == b'\n')?;
+    let first = if start == 0 {
+        0
+    } else {
+        bytes[..end].iter().position(|byte| *byte == b'\n')? + 1
+    };
+    bytes[first..end].rsplit(|byte| *byte == b'\n').any(found);
+    Some(())
+}
+
 impl ResumePoint {
     pub fn capture(provider: Provider, snapshot: &Snapshot) -> Option<Self> {
         let session = snapshot.session_id.as_ref()?;
@@ -49,6 +73,11 @@ impl ResumePoint {
             session: session.clone(),
             turn: turn.to_owned(),
         })
+    }
+
+    #[cfg(feature = "host")]
+    pub(super) fn session(&self) -> &str {
+        &self.session
     }
 
     pub fn matches_launch(&self, launch: &crate::chat::Launch) -> bool {
@@ -238,26 +267,6 @@ impl ResumePoint {
         })
     }
 
-    /// Whether a stop of the conversation's last turn is one of the turn
-    /// this names. A turn is known here by its input, and Codex can run one
-    /// without any after it, as to compact. Claude's transcript doesn't name
-    /// its turns, so its stops are told apart where it is read.
-    #[cfg(feature = "host")]
-    pub(super) fn names_last_turn(&self, launch: &crate::chat::Launch) -> bool {
-        if self.provider != Provider::Codex {
-            return self.provider == launch.provider;
-        }
-        // A conversation begun in the window has no session at its launch.
-        let mut launch = launch.clone();
-        launch.session_id = Some(self.session.clone());
-        Self::saved(&launch).as_ref() == Some(self)
-    }
-
-    #[cfg(feature = "host")]
-    pub(super) fn into_turn(self) -> String {
-        self.turn
-    }
-
     fn codex_history_advanced(&self, file: &File, len: u64) -> Option<bool> {
         let mut advanced = None;
         let mut seen_later = false;
@@ -279,7 +288,6 @@ impl ResumePoint {
         len: u64,
         mut found: impl FnMut(&str) -> bool,
     ) -> Option<()> {
-        const TAIL_BYTES: u64 = 4 * 1024 * 1024;
         let mut header = Vec::new();
         BufReader::new(file.take(64 * 1024))
             .read_until(b'\n', &mut header)
@@ -288,23 +296,9 @@ impl ResumePoint {
         if header["type"] != "session_meta" || header["payload"]["id"] != session {
             return None;
         }
-        let start = len.saturating_sub(TAIL_BYTES);
-        let mut bytes = vec![0; (len - start) as usize];
-        file.read_exact_at(&mut bytes, start).ok()?;
-
-        // A writer can be in the middle of appending its next record.
-        let end = bytes.iter().rposition(|byte| *byte == b'\n')?;
-        let first = if start == 0 {
-            0
-        } else {
-            bytes[..end].iter().position(|byte| *byte == b'\n')? + 1
-        };
-        for line in bytes[first..end].rsplit(|byte| *byte == b'\n') {
-            if Self::saved_codex_turn(line).is_some_and(|turn| found(&turn)) {
-                break;
-            }
-        }
-        Some(())
+        latest_records(file, len, |line| {
+            Self::saved_codex_turn(line).is_some_and(|turn| found(&turn))
+        })
     }
 
     fn saved_codex_turn(line: &[u8]) -> Option<String> {
@@ -314,13 +308,7 @@ impl ResumePoint {
         }
         let row = serde_json::from_slice::<serde_json::Value>(line).ok()?;
         let payload = &row["payload"];
-        // A turn whose output fills the tail still says how it ended.
-        if row["type"] != "event_msg"
-            || !matches!(
-                payload["type"].as_str(),
-                Some("task_started" | "turn_aborted")
-            )
-        {
+        if row["type"] != "event_msg" || payload["type"] != "task_started" {
             return None;
         }
         let turn = payload["turn_id"].as_str()?;

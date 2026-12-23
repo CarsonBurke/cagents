@@ -548,48 +548,6 @@ pub(super) fn index_stop_markers(
     markers
 }
 
-/// The records that show the stop of a turn an update interrupted. The turn
-/// is known by its `inputs`, the last the conversation had before the update.
-/// Claude Code also works without input, as on a schedule, so the person's
-/// stop of that turn can come before the update's of another. Which is which
-/// isn't recorded, so two stops before the next prompt are left as they are.
-pub(super) fn index_update_stops(
-    chain: &[Link],
-    inputs: &HashSet<u64>,
-    user_prompts: &HashSet<u64>,
-    provider_stops: &HashMap<u64, String>,
-    markers: &HashMap<u64, Vec<String>>,
-) -> HashSet<u64> {
-    let mut found = HashSet::new();
-    if inputs.is_empty() {
-        return found;
-    }
-    // The stops since such an input, while no prompt has followed it.
-    let mut stops: Option<Vec<u64>> = None;
-    let mut settle = |stops: Option<Vec<u64>>| {
-        if let Some([stop]) = stops.as_deref() {
-            found.insert(*stop);
-        }
-    };
-    for offset in chain.iter().filter_map(Link::offset) {
-        let provider_stop = provider_stops.contains_key(&offset);
-        if inputs.contains(&offset) {
-            settle(stops.replace(Vec::new()));
-        } else if user_prompts.contains(&offset) && !provider_stop {
-            settle(stops.take());
-        }
-        if let Some(stops) = &mut stops {
-            let saved = markers.get(&offset).map_or(0, Vec::len);
-            stops.extend(std::iter::repeat_n(
-                offset,
-                saved + usize::from(provider_stop),
-            ));
-        }
-    }
-    settle(stops);
-    found
-}
-
 /// Project a stop onto the calls of its saved turn. Walking the original
 /// ancestry keeps sibling resumes out of the stop, and indexing exact blocks
 /// lets a call, its result and the marker be read on different pages.
