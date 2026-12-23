@@ -1286,6 +1286,9 @@ struct AccountState {
     /// This window's explicit re-login intent lasts through its terminal,
     /// including browser handoffs that outlive the usual polling grace.
     sign_in_terminal: Option<TerminalId>,
+    /// Whether that sign-in ended without a reading since that found the
+    /// account signed in.
+    sign_in_unread: bool,
     confirmed: LoginConfirmed,
     reset: resets::State,
 }
@@ -1333,6 +1336,7 @@ impl AccountState {
             limit_wake: None,
             next_limit_wake: 0,
             sign_in_terminal: None,
+            sign_in_unread: false,
             confirmed: LoginConfirmed::default(),
             reset: resets::State::default(),
         }
@@ -1345,6 +1349,12 @@ impl AccountState {
 
     fn usage(&self) -> &Usage {
         self.probe.usage()
+    }
+
+    /// Lets go of the sign-in this window started, whose end the next reading
+    /// answers for.
+    fn end_sign_in(&mut self) {
+        self.sign_in_unread |= self.sign_in_terminal.take().is_some();
     }
 
     fn login_confirmed(&self) -> bool {

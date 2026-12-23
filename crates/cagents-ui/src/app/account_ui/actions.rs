@@ -2458,11 +2458,12 @@ impl Cagents {
             return self.routing_probe_finished(&id);
         };
         if effects.clear_login_terminal {
-            state.sign_in_terminal = None;
+            state.end_sign_in();
         }
         if state.login_confirmed() {
+            let signed_in = std::mem::take(&mut state.sign_in_unread) || !was_confirmed;
             state.confirmed.readings += 1;
-            state.confirmed.sign_ins += u64::from(!was_confirmed || effects.clear_login_terminal);
+            state.confirmed.sign_ins += u64::from(signed_in);
         }
         let present = state.probe.present();
         let registry_key = state.account.registry_key();
@@ -2753,7 +2754,7 @@ impl Cagents {
         if let Some(state) = self.account_ui.account_mut(id)
             && state.probe.watch_login(watch, now)
         {
-            state.sign_in_terminal = None;
+            state.end_sign_in();
         }
     }
 

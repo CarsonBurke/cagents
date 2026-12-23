@@ -81,7 +81,7 @@ fn offers_to_send_again(app: &Cagents, card: CardId) -> bool {
         &tree,
         iced::mouse::Cursor::Unavailable,
     );
-    button_bounds(&nodes, "Send your last message again").is_some()
+    button_bounds(&nodes, "Send again").is_some()
 }
 
 fn labels(app: &Cagents, card: CardId) -> Vec<String> {
