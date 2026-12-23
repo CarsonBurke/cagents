@@ -3778,7 +3778,7 @@ impl Runtime {
         // What the reader sees first: the rows around the place they asked
         // for, or those their saved window showed.
         let reading = is_parent
-            .then(|| self.landing_rows())
+            .then(|| self.landing_rows(snapshot))
             .flatten()
             .unwrap_or_else(|| self.scroll_memory.reading_rows(context.as_deref()));
         let mut dirty_parent_all =

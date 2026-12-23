@@ -1,5 +1,21 @@
 use super::*;
 
+/// The row each item of a window starts at. History counts a long message
+/// once, where the window has a row for each of its parts; the first row
+/// stands for its item even when it is a later part.
+fn item_rows(rows: &[Arc<chat::Item>]) -> impl Iterator<Item = usize> + '_ {
+    // The item the rows so far belong to; a part of it continues it.
+    let mut current = None;
+    rows.iter().enumerate().filter_map(move |(row, item)| {
+        let part = chat::TranscriptPart::parse(&item.id);
+        if part.as_ref().is_some_and(|part| current == Some(part.item)) {
+            return None;
+        }
+        current = Some(part.map_or(item.id.as_str(), |part| part.item));
+        Some(row)
+    })
+}
+
 impl Runtime {
     /// The space standing for the main transcript's history outside the
     /// loaded window, so its scrollbar spans the whole conversation.
@@ -128,42 +144,34 @@ impl Runtime {
     /// The loaded item the reader asked to land on in history that was not
     /// loaded, once the window holds it.
     pub(in crate::app::chat_ui) fn landing_item(&self) -> Option<&str> {
-        let index = self.scroll_memory.landing()?;
-        let offset = index.checked_sub(self.snapshot.history.before)?;
-        let row = self.window_items().nth(usize::try_from(offset).ok()?)?;
+        let row = self.landing_row(&self.snapshot)?;
         Some(self.snapshot.items[row].id.as_str())
     }
 
-    /// The rows around the item the reader is waiting to land on, which they
-    /// see first: a few above it and about a screen below.
-    pub(in crate::app::chat_ui) fn landing_rows(&self) -> Option<HashSet<String>> {
-        const ABOVE: usize = 8;
-        const BELOW: usize = 16;
-        let landing = self.landing_item()?;
-        let items = &self.snapshot.items;
-        let row = items.iter().position(|item| item.id == landing)?;
-        let rows = row.saturating_sub(ABOVE)..(row + BELOW).min(items.len());
-        Some(items[rows].iter().map(|item| item.id.clone()).collect())
+    /// The row of `snapshot` that [`Self::landing_item`] is once it is shown.
+    fn landing_row(&self, snapshot: &Snapshot) -> Option<usize> {
+        let index = self.scroll_memory.landing()?;
+        let offset = index.checked_sub(snapshot.history.before)?;
+        item_rows(&snapshot.items).nth(usize::try_from(offset).ok()?)
     }
 
-    /// The row each of the window's items starts at. History counts a long
-    /// message once, where the window has a row for each of its parts; the
-    /// first row stands for its item even when it is a later part.
+    /// The rows of `snapshot` around the item the reader is waiting to land
+    /// on, which they see first: a few above it and about a screen below.
+    pub(in crate::app::chat_ui) fn landing_rows(
+        &self,
+        snapshot: &Snapshot,
+    ) -> Option<HashSet<String>> {
+        const ABOVE: usize = 8;
+        const BELOW: usize = 16;
+        let row = self.landing_row(snapshot)?;
+        let rows = row.saturating_sub(ABOVE)..(row + BELOW).min(snapshot.items.len());
+        let items = &snapshot.items[rows];
+        Some(items.iter().map(|item| item.id.clone()).collect())
+    }
+
+    /// The row each of the window's items starts at; see [`item_rows`].
     pub(in crate::app::chat_ui) fn window_items(&self) -> impl Iterator<Item = usize> + '_ {
-        // The item the rows so far belong to; a part of it continues it.
-        let mut current = None;
-        self.snapshot
-            .items
-            .iter()
-            .enumerate()
-            .filter_map(move |(row, item)| {
-                let part = chat::TranscriptPart::parse(&item.id);
-                if part.as_ref().is_some_and(|part| current == Some(part.item)) {
-                    return None;
-                }
-                current = Some(part.map_or(item.id.as_str(), |part| part.item));
-                Some(row)
-            })
+        item_rows(&self.snapshot.items)
     }
 
     pub(in crate::app::chat_ui) fn document_link_origin(&self) -> Option<PathBuf> {
