@@ -32,7 +32,7 @@ pub(super) fn execute(arguments: UsageArgs) -> Result<CommandOutput, AppError> {
         .ok_or_else(|| {
             AppError::new(
                 "usage_unsupported",
-                "The running daemon doesn't count usage yet. Update cagents there first.",
+                "The running background service doesn't count usage yet. Update cagents there first.",
             )
         })?;
     if !human_output() {
@@ -71,7 +71,7 @@ fn text(
     width: usize,
 ) -> String {
     let Some(at_ms) = report.coverage.at_ms else {
-        return "Nothing has been counted yet. The daemon starts reading what agents recorded a minute after it starts.".into();
+        return "Nothing has been counted yet. The background service starts reading what agents recorded a minute after it starts.".into();
     };
     let mut sections = vec![heading(query)];
     let what = match query.by {

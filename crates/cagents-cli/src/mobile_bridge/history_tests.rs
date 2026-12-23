@@ -437,7 +437,7 @@ fn a_conversation_open_in_a_closed_project_says_where_instead_of_offering_to_go_
 
     // Asked all the same, as by a list from before it was opened there.
     let (done, asked) = computer.ask("history.resume", resume_params());
-    let error = done.expect_err("a conversation open elsewhere");
+    let error = done.expect_err("a chat open elsewhere");
     assert_eq!(
         (error.code, error.message),
         (api::ErrorCode::BadRequest, reason)

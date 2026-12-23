@@ -67,7 +67,7 @@ fn fixed_permission_mode(
         return Err(AppError::new(
             "agent_request",
             format!(
-                "{} can't start in {mode}, the permission mode set for new chats. Choose --permission-mode",
+                "{} can't start in {mode}, the permissions set for new chats. Choose --permission-mode",
                 provider.label()
             ),
         ));
@@ -753,11 +753,11 @@ fn with_requested_settings(mut output: CommandOutput) -> CommandOutput {
     };
     let line = match spec["permission_mode"].as_str() {
         Some(mode) if cagents::agent_execution::permission::asks(provider, mode) == Some(true) => {
-            format!("Permission mode requested: {mode}, which asks for approval beyond it")
+            format!("Permissions requested: {mode}, which asks for approval beyond it")
         }
-        Some(mode) => format!("Permission mode requested: {mode}"),
+        Some(mode) => format!("Permissions requested: {mode}"),
         None => format!(
-            "Permission mode requested: none, so {}'s configured default",
+            "Permissions requested: none, so {}'s configured default",
             provider.label()
         ),
     };
@@ -925,7 +925,7 @@ impl Session {
             .ok_or_else(|| {
                 AppError::new(
                     "daemon_incompatible",
-                    "The running cagents daemon is older than this command and can't change an agent's model, effort or fast mode. Restart cagents so the daemon updates, then run the command again",
+                    "The running cagents background service is older than this command and can't change an agent's model, effort or fast mode. Restart cagents so the background service updates, then run the command again",
                 )
             })
     }
@@ -1704,7 +1704,7 @@ fn settings_line(name: &str, applied: &cagents::agent_execution::AppliedSettings
     };
     line.push_str(match (applied.busy, applied.reopened) {
         (true, _) => ". A turn is under way; its next turn uses these",
-        (false, true) => ". Its stopped conversation was reopened to take them",
+        (false, true) => ". Its stopped chat was reopened to take them",
         (false, false) => "",
     });
     line
@@ -1808,7 +1808,7 @@ fn limits(
     let path = concurrency::path().map_err(|error| refused(error.to_string()))?;
     let unreadable = |error| {
         refused(format!(
-            "{}: {error}. The daemon is using the defaults; `--per-caller N --total N` together replace the file",
+            "{}: {error}. The background service is using the defaults; `--per-caller N --total N` together replace the file",
             path.display()
         ))
     };
@@ -1827,7 +1827,7 @@ fn limits(
         command: "agent.limits",
         human: if changed {
             format!(
-                "Each session or automation may now have {} agent runs at once; all runs together, yours included, may be {}. The daemon applies this at its next submission.",
+                "Each session or automation may now have {} agent runs at once; all runs together, yours included, may be {}. The background service applies this at its next submission.",
                 limits.per_caller, limits.total
             )
         } else {
@@ -1911,7 +1911,7 @@ fn limit_message(
             "Agent limit reached: you have {running} agent runs active or unconfirmed, and may have {limit} at once. Nothing was started."
         ),
         Scope::Global => format!(
-            "Agent limit reached: {running} agent runs are active or unconfirmed across all callers, and the daemon allows {limit} at once. Nothing was started."
+            "Agent limit reached: {running} agent runs are active or unconfirmed across all callers, and the background service allows {limit} at once. Nothing was started."
         ),
     };
     if !refusal.holders.is_empty() {
@@ -1945,7 +1945,7 @@ fn limit_message(
         .any(|holder| holder.state == State::Interrupted)
     {
         text.push_str(&format!(
-            " Use `{program} agent close --interrupted` to close your interrupted agents, or inspect a conversation and transfer its slot to a new run with `{program} agent send --acknowledge-interrupted`."
+            " Use `{program} agent close --interrupted` to close your interrupted agents, or inspect a chat and transfer its slot to a new run with `{program} agent send --acknowledge-interrupted`."
         ));
     }
     let flag = match refusal.scope {
@@ -1993,7 +1993,7 @@ fn start_phrase(start: &cagents::agent_execution::Start, handles: Handles) -> St
     use cagents::agent_execution::Start;
     match start {
         Start::Sent { resumed: false } => "; sending it to the agent".into(),
-        Start::Sent { resumed: true } => "; reopened the agent's conversation to send it".into(),
+        Start::Sent { resumed: true } => "; reopened the agent's chat to send it".into(),
         // The daemon holds prompts for a confirmed update without saying so;
         // this computer's update is the one it holds them for.
         Start::Queued { behind: None }
@@ -2522,7 +2522,7 @@ impl ObservedStatus {
             lines.push_str("\n\n");
             lines.push_str(&show.result(&run.result.text));
             if run.result.truncated {
-                lines.push_str("\n(result truncated by the daemon)");
+                lines.push_str("\n(result truncated by the background service)");
             }
         }
         lines
@@ -2550,10 +2550,7 @@ fn run_steps(
         State::Failed | State::Cancelled | State::Interrupted
             if provider != cagents::agent::Provider::Omp =>
         {
-            vec![(
-                format!("{program} transcript {agent}"),
-                "reads its conversation",
-            )]
+            vec![(format!("{program} transcript {agent}"), "reads its chat")]
         }
         _ => Vec::new(),
     }

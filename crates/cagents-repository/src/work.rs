@@ -55,7 +55,7 @@ impl Column {
     pub fn label(self) -> &'static str {
         match self {
             Self::Active => "Active",
-            Self::InProgress => "In progress",
+            Self::InProgress => "Started",
             Self::InReview => "In review",
             Self::Landed => "Landed",
             Self::Stale => "Stale",
@@ -84,9 +84,13 @@ impl FromStr for Column {
     type Err = String;
 
     /// Accepts the identifier with either separator, so `in-review` and
-    /// `in_review` both name the same column.
+    /// `in_review` both name the same column, and `started`, as the board
+    /// shows the column whose identifier is `in_progress`.
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         let normalized = value.trim().to_ascii_lowercase().replace('-', "_");
+        if normalized == "started" {
+            return Ok(Self::InProgress);
+        }
         Self::ALL
             .into_iter()
             .find(|column| column.as_str() == normalized)
@@ -1221,7 +1225,7 @@ pub fn last_activity(
 /// 4. **Stale** when neither the work here nor its pull request was touched
 ///    for `stale_after_days`.
 /// 5. **In review** with an open, non-draft pull request.
-/// 6. **In progress** otherwise: commits, changes, drafts and closed drafts.
+/// 6. **Started** otherwise: commits, changes, drafts and closed drafts.
 pub fn derive_column<S: WorkSession>(
     item: &Item<S>,
     now_unix_ms: u64,

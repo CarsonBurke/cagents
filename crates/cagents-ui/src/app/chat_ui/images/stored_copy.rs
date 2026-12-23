@@ -61,7 +61,7 @@ impl Failure {
                 "It's larger than the {} MiB an image may be",
                 limit.div_ceil(1024 * 1024)
             ),
-            Self::Altered => "It doesn't match the image the conversation stored".into(),
+            Self::Altered => "It doesn't match the image the chat stored".into(),
             Self::NotImage => "It isn't a PNG, JPEG, GIF or WebP image".into(),
             Self::Cache(_) => "This computer's cache couldn't keep a copy".into(),
             Self::Stopped(_) => "The copy stopped before it finished".into(),

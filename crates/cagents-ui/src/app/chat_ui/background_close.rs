@@ -244,7 +244,7 @@ fn named(title: &str, unnamed: &str) -> String {
 /// `answering`, the computer is connected and its health says it answers,
 /// but it couldn't be reached, so the window keeps trying.
 fn stops_when_connected(title: &str, on: &str, asked: bool, answering: bool) -> String {
-    let conversation = named(title, "This conversation");
+    let conversation = named(title, "This chat");
     let (state, until) = if answering {
         ("didn't answer", "once that computer answers")
     } else {
@@ -504,7 +504,7 @@ impl Cagents {
                     Ok(Some(client)) => client,
                     Ok(None) if waits => {
                         return Ok(CloseHandoff::Unreachable(
-                            "That computer's daemon isn't running.".to_owned(),
+                            "That computer's background service isn't running.".to_owned(),
                         ));
                     }
                     Ok(None) => return Ok(CloseHandoff::AlreadyStopped),
@@ -1362,7 +1362,7 @@ impl Cagents {
                 .map_or("", |stopping| stopping.title.as_str());
             self.status = Some(TransientNotice::success(
                 Raised::Asked,
-                format!("Stopped {}.", named(title, "the conversation")),
+                format!("Stopped {}.", named(title, "the chat")),
             ));
         }
         // A shared view put the closed pane back while its conversation
@@ -1400,7 +1400,7 @@ impl Cagents {
                 }
             }
             CloseSettled::Refused(reason) => {
-                tracing::warn!(%reason, "the daemon refused a closed chat's close");
+                tracing::warn!(%reason, "the background service refused a closed chat's close");
                 self.chat_ui.close_refused.insert(id);
                 if let Some(stopping) = durable
                     .stopping_chats
@@ -1496,7 +1496,7 @@ impl Cagents {
                 } else if self.reopen_awaits_stop(card) {
                     tasks.push(self.fail_reopening(
                         card,
-                        "The shared workspace changed. Review this conversation before reopening it.",
+                        "The shared workspace changed. Review this chat before reopening it.",
                     ));
                 }
             }
@@ -2689,7 +2689,7 @@ impl Cagents {
                 .then(|| {
                     NoticeAction::new(
                         "Keep it running",
-                        "Stop waiting for its computer and leave the conversation running there",
+                        "Stop waiting for its computer and leave the chat running there",
                         format!("chat-close-parked.keep.{id}"),
                         Message::ChatUi(Action::KeepRunningParkedStop(id)),
                     )
@@ -2719,14 +2719,14 @@ impl Cagents {
             .filter(|_| self.refused_close_focus_while_held(failure).is_none());
         let mut actions = vec![NoticeAction::new(
             "Stop it",
-            "Ask again to stop the conversation",
+            "Ask again to stop the chat",
             format!("chat-close-failure.stop.{id}"),
             Message::ChatUi(Action::StopRefusedChat(id)),
         )];
         if hold.is_none() {
             actions.push(NoticeAction::new(
                 "Open",
-                "Open the conversation that couldn't be stopped",
+                "Open the chat that couldn't be stopped",
                 format!("chat-close-failure.reopen.{id}"),
                 Message::ChatUi(Action::ReopenRefusedClose(id)),
             ));
@@ -2761,7 +2761,7 @@ fn under_way_stop_notice(
             true,
         )
     } else {
-        format!("Stopping {}.", named(&stopping.title, "the conversation"))
+        format!("Stopping {}.", named(&stopping.title, "the chat"))
     };
     let notice = NoticeContent {
         severity: under_way_severity(unanswered),
@@ -3135,7 +3135,7 @@ mod tests {
         );
         assert_eq!(
             stops_when_connected("", "another computer", true, false),
-            "This conversation is stopping on another computer, which isn't connected. Cagents will confirm it stopped once that computer is connected again."
+            "This chat is stopping on another computer, which isn't connected. Cagents will confirm it stopped once that computer is connected again."
         );
         // This computer is never away: what runs on it may be at work.
         assert_eq!(
@@ -4466,7 +4466,7 @@ mod tests {
         std::fs::remove_dir(&checkout).unwrap();
         let entry = SavedConversation {
             card: original,
-            title: "Saved conversation".into(),
+            title: "Saved chat".into(),
             session: source.clone(),
             open: false,
             updated_at_unix_ms: 1,

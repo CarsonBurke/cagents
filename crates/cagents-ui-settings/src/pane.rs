@@ -2324,6 +2324,7 @@ fn keyboard_groups<'a>(
                         invalid,
                         warnings.get(&action).map(String::as_str),
                     )
+                    .keywords(former_shortcut_words(field))
                 })
             })
             .collect();
@@ -2376,6 +2377,15 @@ fn keyboard_groups<'a>(
 /// The Record button of a shortcut row.
 pub fn record_shortcut_button(field: SettingsField) -> widget::Id {
     widget::Id::new(format!("settings.shortcut.record.{field:?}"))
+}
+
+/// Words a shortcut's row was known by, which still find it.
+fn former_shortcut_words(field: SettingsField) -> &'static str {
+    match field {
+        SettingsField::ShortcutNewThread => "thread conversation",
+        SettingsField::ShortcutChatPermissions => "permission mode conversation",
+        _ => "",
+    }
 }
 
 fn shortcut_input<'a>(
@@ -3206,6 +3216,29 @@ mod keyboard_table_tests {
                 "candidates {enabled}: {keyboard:#?}"
             );
             assert!(keyboard.iter().any(|name| name.contains("Open worktrees")));
+        }
+    }
+
+    /// Someone who knows a row by its older name still finds it.
+    #[test]
+    fn shortcuts_are_found_by_their_older_names() {
+        for (query, label) in [
+            ("new thread", "New chat"),
+            ("permission mode", "Choose chat permissions"),
+        ] {
+            let controls = announced(
+                SettingsCategory::Keyboard,
+                query,
+                DictationSettings::default(),
+            );
+            assert!(
+                controls.iter().any(|control| control.name.contains(label)),
+                "{query:?}: {:?}",
+                controls
+                    .iter()
+                    .map(|control| &control.name)
+                    .collect::<Vec<_>>()
+            );
         }
     }
 

@@ -1125,7 +1125,7 @@ fn standalone_lists_show_headers_or_explicit_empty_states_without_debug_values()
         ),
         (
             Listing::Work,
-            "IN PROGRESS (1)\nCARD ",
+            "STARTED (1)\nCARD ",
             "No cards in project Fixture",
             "fixture/branch",
         ),
@@ -1255,7 +1255,7 @@ fn work_alone_lists_the_board_in_its_json_envelope() {
                 "forge": "not_github"
             }],
             "stale_after_days": 7,
-            "holders_unavailable": "the running daemon is older than this command. \
+            "holders_unavailable": "the running background service is older than this command. \
                                     Restart cagents to update it",
             "cards": [{
                 "card": "fixture/branch",

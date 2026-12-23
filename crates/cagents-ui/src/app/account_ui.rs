@@ -3069,24 +3069,24 @@ impl StartsNewWork {
             // only a terminal is sure to start here.
             None => used.then_some((
                 "Automatic",
-                "cagents picks the account for each new conversation by what every account has left. Terminals start on this one until it runs out. Set an account as the default to start on it first.",
+                "cagents picks the account for each new chat by what every account has left. Terminals start on this one until it runs out. Set an account as the default to start on it first.",
             )),
             Some(default) if default == id => Some((
                 "Default",
                 if used {
-                    "New conversations start on this account. While it is out, they start on another."
+                    "New chats start on this account. While it is out, they start on another."
                 } else if self.default_signed_out {
-                    "This account isn't signed in, so new conversations start on another until it is."
+                    "This account isn't signed in, so new chats start on another until it is."
                 } else {
-                    "This account is out, so new conversations start on another until it has usage again."
+                    "This account is out, so new chats start on another until it has usage again."
                 },
             )),
             Some(_) => used.then_some((
                 USED,
                 if self.default_signed_out {
-                    "Your default account isn't signed in, so new conversations start here until it is."
+                    "Your default account isn't signed in, so new chats start here until it is."
                 } else {
-                    "Your default account is out, so new conversations start here until it has usage again."
+                    "Your default account is out, so new chats start here until it has usage again."
                 },
             )),
         }

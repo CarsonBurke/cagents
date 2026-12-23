@@ -332,7 +332,7 @@ impl Cagents {
     fn own_daemon_health_banner(&self) -> Option<Element<'_, Message>> {
         let (detail, alike) = health_details(&self.daemon_health_ui.health)?;
         let restart = (!crate::device::is_remote()).then(|| {
-            crate::ui_controls::button::secondary("Restart daemon")
+            crate::ui_controls::button::secondary("Restart background service")
                 .instead(
                     if self.daemon_health_ui.starting_only {
                         "Starting…"
@@ -359,37 +359,39 @@ impl Cagents {
             matches!(state.target, Some(PreparedTarget::StartOnly)) || state.starting_only;
         let mut rows: Vec<Element<'_, Message>> = if start_only {
             vec![
-                design::title("Start the cagents daemon?").into(),
+                design::title("Start the background service?").into(),
                 notice_body(
-                    "No cagents daemon is currently running. Starting it lets this window reconnect and show live agents, candidates, and hosted terminals.",
+                    "No background service is currently running. Starting it lets this window reconnect and show live agents, candidates, and hosted terminals.",
                 ),
             ]
         } else {
             vec![
                 design::title(
                     if matches!(state.health, daemon_health::State::Incompatible { .. }) {
-                        "Restart the incompatible daemon?"
+                        "Restart the incompatible background service?"
                     } else {
-                        "Restart the unresponsive daemon?"
+                        "Restart the unresponsive background service?"
                     },
                 )
                 .into(),
                 notice_body(
-                    "Active native turns and their background subagents and commands will stop. Hosted terminals can close; conversations without durable provider state cannot be resumed. Saved files and drafts remain on disk.",
+                    "Active native turns and their background subagents and commands will stop. Hosted terminals can close; chats without durable provider state cannot be resumed. Saved files and drafts remain on disk.",
                 ),
                 notice_detail(
-                    "The exact daemon shown by this confirmation will receive a stop request. If it cannot exit within five seconds, that same process will be forcibly stopped. No restart happens automatically.",
+                    "The exact background service shown by this confirmation will receive a stop request. If it cannot exit within five seconds, that same process will be forcibly stopped. No restart happens automatically.",
                 ),
             ]
         };
         if state.preparing {
-            rows.push(notice_detail("Verifying daemon process ownership…"));
+            rows.push(notice_detail(
+                "Verifying background service process ownership…",
+            ));
         }
         if state.restarting {
             rows.push(notice_detail(if state.starting_only {
-                "Starting the cagents daemon…"
+                "Starting the background service…"
             } else {
-                "Restarting the confirmed daemon…"
+                "Restarting the confirmed background service…"
             }));
         }
         if let Some(error) = &state.error {
@@ -398,18 +400,18 @@ impl Cagents {
         let available_action = state.available_action();
         let confirm = if matches!(available_action, Some(Action::CheckAgain { .. })) {
             rows.push(notice_detail(if start_only {
-                "Check again to verify the daemon state. Starting or restarting still requires a separate confirmation."
+                "Check again to verify the background service state. Starting or restarting still requires a separate confirmation."
             } else {
-                "Check again to verify the current daemon. Restarting still requires a separate confirmation."
+                "Check again to verify the current background service. Restarting still requires a separate confirmation."
             }));
             crate::ui_controls::button::secondary("Check again")
-                .keep_room_for(["Restart daemon", "Start daemon"])
+                .keep_room_for(["Restart background service", "Start background service"])
         } else if start_only {
-            crate::ui_controls::button::primary("Start daemon")
-                .keep_room_for(["Restart daemon", "Check again"])
+            crate::ui_controls::button::primary("Start background service")
+                .keep_room_for(["Restart background service", "Check again"])
         } else {
-            crate::ui_controls::button::destructive("Restart daemon")
-                .keep_room_for(["Start daemon", "Check again"])
+            crate::ui_controls::button::destructive("Restart background service")
+                .keep_room_for(["Start background service", "Check again"])
         };
         let actions = dialog_ui::confirmation_actions(
             crate::ui_controls::button::secondary("Cancel")
@@ -537,16 +539,16 @@ fn health_detail_in(
             moment(*since),
         ),
         (daemon_health::State::Unresponsive { since, timeout }, None) => format!(
-            "The cagents daemon has not answered since {}. A reply timed out after {}.",
+            "The background service has not answered since {}. A reply timed out after {}.",
             moment(*since),
             reply_wait(*timeout),
         ),
         (daemon_health::State::Incompatible { actual, .. }, _) => format!(
-            "This window requires protocol {} of the cagents daemon, but its last reply used protocol {actual}, so the two cannot communicate.",
+            "This window requires protocol {} of the background service, but its last reply used protocol {actual}, so the two cannot communicate.",
             crate::terminal_ipc::PROTOCOL_VERSION,
         ),
         (daemon_health::State::Unreachable { since }, None) => format!(
-            "The cagents daemon has been unreachable since {}. Reconnecting…",
+            "The background service has been unreachable since {}. Reconnecting…",
             moment(*since),
         ),
     })
@@ -730,7 +732,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             detail,
-            "The cagents daemon has not answered since 13:15. A reply timed out after 30 s."
+            "The background service has not answered since 13:15. A reply timed out after 30 s."
         );
         let detail = health_detail_in(
             &daemon_health::State::Unreachable { since },
@@ -741,7 +743,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             detail,
-            "The cagents daemon has been unreachable since Tue Nov 17, 13:15. Reconnecting…"
+            "The background service has been unreachable since Tue Nov 17, 13:15. Reconnecting…"
         );
     }
 
@@ -818,7 +820,8 @@ mod tests {
                 timeout: std::time::Duration::from_secs(300),
             },
         ];
-        let restart = || Some(crate::ui_controls::button::secondary("Restart daemon").into());
+        let restart =
+            || Some(crate::ui_controls::button::secondary("Restart background service").into());
         for device in [None, Some("nvidia-desktop")] {
             let banner = |state: &daemon_health::State, width, alike: bool| {
                 let detail = health_detail_in(state, device, now, &zone).unwrap();
@@ -1630,13 +1633,15 @@ mod tests {
         );
         let controls = dialog_texts(&app);
         assert!(
-            controls.iter().any(|text| text == "Start daemon"),
-            "stopped daemon should offer Start daemon: {controls:?}"
+            controls
+                .iter()
+                .any(|text| text == "Start background service"),
+            "stopped background service should offer Start background service: {controls:?}"
         );
         assert!(
             controls
                 .iter()
-                .any(|text| text.contains("Start the cagents daemon?")),
+                .any(|text| text.contains("Start the background service?")),
             "stopped daemon should frame the dialog as Start: {controls:?}"
         );
         assert!(
@@ -1664,7 +1669,7 @@ mod tests {
         assert!(
             controls
                 .iter()
-                .any(|text| text.contains("Start the cagents daemon?")),
+                .any(|text| text.contains("Start the background service?")),
             "failed start must keep Start framing rather than destructive Restart copy: {controls:?}"
         );
 

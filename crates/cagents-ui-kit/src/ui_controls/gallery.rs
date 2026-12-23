@@ -369,7 +369,7 @@ impl GalleryState {
             widget::column::with_children(vec![
                 header.into(),
                 tabs,
-                widget::container(design::popover_section_label("Permission mode"))
+                widget::container(design::popover_section_label("Permissions"))
                     .padding(iced::Padding {
                         top: space::XXS,
                         right: design::POPOVER_ROW_INSET_X,

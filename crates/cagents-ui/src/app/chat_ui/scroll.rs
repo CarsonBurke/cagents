@@ -115,7 +115,7 @@ pub(super) const LOADING_LABEL_DELAY: std::time::Duration = std::time::Duration:
 
 /// What a conversation says in its place until the messages the reader will
 /// see first can be drawn together.
-pub(super) const LOADING_LABEL: &str = "Loading conversation…";
+pub(super) const LOADING_LABEL: &str = "Loading chat…";
 
 impl Memory {
     /// Monotonic revision bumped whenever external model code mutates scroll

@@ -28,7 +28,7 @@ pub(super) fn terminal_switch_progress_view() -> Element<'static, Message> {
     widget::container(
         widget::row::with_children(vec![
             crate::ui_controls::activity_spinner(16.0, design::accent_color),
-            design::body("Switching to native chat…").into(),
+            design::body("Switching to chat…").into(),
         ])
         .spacing(space::S)
         .align_y(Alignment::Center),
@@ -50,11 +50,11 @@ pub(super) const WAITING_FOR_WORKSPACE: &str = "Waiting for the shared workspace
 /// Why a Codex CLI running on its own in a terminal can't switch to chat, and
 /// what the person can do instead. The daemon gives the same reason when
 /// such a switch reaches it.
-pub(super) const CODEX_TERMINAL_KEEPS_CONVERSATION: &str = "Chat can't take over Codex while it runs in this terminal. To continue in chat, quit Codex and open the conversation from Resume conversation.";
+pub(super) const CODEX_TERMINAL_KEEPS_CONVERSATION: &str = "Chat can't take over Codex while it runs in this terminal. To continue in chat, quit Codex and open the chat from Resume chat.";
 /// What a conversation's controls say while the shared workspace holds
 /// what they start or change back.
 const WORKSPACE_HOLDS_START: &str =
-    "This conversation can start once the shared workspace is ready. Try again then.";
+    "This chat can start once the shared workspace is ready. Try again then.";
 /// Why an automatic account switch refused at admission left the message
 /// unsent, in place of the daemon's internal reason.
 const SWITCH_WAITED_FOR_WORKSPACE: &str =
@@ -63,7 +63,7 @@ const WORKSPACE_HOLDS_CHANGE: &str =
     "This draft can change once the shared workspace is ready. Try again then.";
 /// What Enter and Send say while the shared workspace holds a first
 /// message back.
-const WORKSPACE_REFUSAL: &str = "The conversation can start once the shared workspace is ready. Try sending then; your message is kept.";
+const WORKSPACE_REFUSAL: &str = "The chat can start once the shared workspace is ready. Try sending then; your message is kept.";
 const STALE_COMPOSER: &str =
     "This draft changed before it could be sent. Check it and send it again.";
 pub(super) const DIALOG_OPEN_REFUSAL: &str =
@@ -71,7 +71,7 @@ pub(super) const DIALOG_OPEN_REFUSAL: &str =
 const FIRST_MESSAGE_PENDING: &str =
     "Your first message is still being sent. Send this one after it.";
 const STARTING_REFUSAL: &str =
-    "This conversation is still starting. Your message is kept. Try sending in a moment.";
+    "This chat is still starting. Your message is kept. Try sending in a moment.";
 
 /// A value the whole application shares, such as an admission queue. Each
 /// libtest thread is its own application, so a concurrent test can neither
@@ -880,7 +880,7 @@ const REPLACED_DRAFT: &str = "This draft changed in another window. Nothing was 
 
 const PANE_MOVING: &str = "This pane is still moving to another channel. Nothing was started; your draft is retained, so send it again once the pane has moved.";
 
-const ALREADY_STARTED: &str = "This conversation has already started, so it can't start again here. Copy your draft into a new chat and send it there.";
+const ALREADY_STARTED: &str = "This chat has already started, so it can't start again here. Copy your draft into a new chat and send it there.";
 const FIRST_SEND_WORKSPACE_UNAVAILABLE: &str =
     "The workspace was unavailable. Your draft is still here. Send it again after reconnecting.";
 
@@ -958,14 +958,14 @@ fn draft_start_backend() -> Option<(String, String, String)> {
 /// reopen it; [`blocked_recovery::Reopen::UnnamedAgent`] says what to do.
 fn unnamed_agent_conversation(session: &chat::Session) -> String {
     format!(
-        "{} hadn't reported this agent's conversation ID when cagents' background service stopped, so this tab has no saved conversation to reconnect to.",
+        "{} hadn't reported this agent's chat ID when cagents' background service stopped, so this tab has no saved chat to reconnect to.",
         session.launch.provider.label()
     )
 }
 
 const ANTIGRAVITY_ORIGINAL_HOME_NOTE: &str =
-    "Your message wasn’t sent. Antigravity keeps this conversation in its original account home.";
-const ANTIGRAVITY_NEW_CHAT_NOTE: &str = "Your message wasn’t sent. Antigravity keeps this conversation in its original account home. You can copy your draft to a new chat on another account.";
+    "Your message wasn’t sent. Antigravity keeps this chat in its original account home.";
+const ANTIGRAVITY_NEW_CHAT_NOTE: &str = "Your message wasn’t sent. Antigravity keeps this chat in its original account home. You can copy your draft to a new chat on another account.";
 const ANTIGRAVITY_ASK: &str = "default";
 /// The button that links an Antigravity conversation's account home again.
 const RELINK_HOME: &str = "Relink original home";
@@ -980,7 +980,7 @@ fn account_switch_hold(snapshot: &chat::Snapshot) -> Option<String> {
     let held = hold.subagents();
     (!held.is_empty()).then(|| {
         format!(
-            "Sending would move this conversation to another account, but it can't move while background work is still going. {} Stop {}, then send again.",
+            "Sending would move this chat to another account, but it can't move while background work is still going. {} Stop {}, then send again.",
             held.detail(),
             held.where_to_stop()
         )
@@ -3469,7 +3469,7 @@ fn run_chat_command(
                     })
                 })
             }
-            None => Err("The conversation disconnected before this was sent.".into()),
+            None => Err("The chat disconnected before this was sent.".into()),
         };
         let action = if prompt
             && result.as_ref().err().is_some_and(|failure| {
@@ -4106,9 +4106,9 @@ impl RestoredWaiting {
             (RecoveredDelivery::Undelivered, count) =>
                 format!("The agent didn’t receive {count} queued messages. They’re back in your draft."),
             (RecoveredDelivery::Uncertain, 1) =>
-                "Back in your draft: a message that was still queued when this conversation stopped. It has not been resent; the agent may already have received it.".to_owned(),
+                "Back in your draft: a message that was still queued when this chat stopped. It has not been resent; the agent may already have received it.".to_owned(),
             (RecoveredDelivery::Uncertain, count) =>
-                format!("Back in your draft: {count} messages that were still queued when this conversation stopped. They have not been resent; the agent may already have received some of them."),
+                format!("Back in your draft: {count} messages that were still queued when this chat stopped. They have not been resent; the agent may already have received some of them."),
         };
         if !self.whole {
             text.push_str(
@@ -4120,7 +4120,7 @@ impl RestoredWaiting {
 }
 
 const CAPACITY_GUIDANCE: &str =
-    "Close a chat you have finished with, then retry. Your message and conversation are kept.";
+    "Close a chat you have finished with, then retry. Your message and chat are kept.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum IdleResumeAction {
@@ -4886,7 +4886,7 @@ fn succession_root(session: &chat::Session) -> TerminalId {
 }
 
 fn return_terminal(session: &chat::Session) -> Result<TerminalSession, String> {
-    session.launch.session_id.as_ref().ok_or_else(|| "This chat can't go back to a terminal yet: its agent hasn't said which conversation to resume. Try again in a moment.".to_owned())?;
+    session.launch.session_id.as_ref().ok_or_else(|| "This chat can't go back to a terminal yet: its agent hasn't said which chat to resume. Try again in a moment.".to_owned())?;
     if session.launch.provider == Provider::Codex
         && let Some(source) = &session.terminal
         && source.continuity.live_proof().is_some()
@@ -4896,7 +4896,7 @@ fn return_terminal(session: &chat::Session) -> Result<TerminalSession, String> {
     let recipe = session
         .launch
         .terminal_recipe()
-        .ok_or_else(|| "Can't return this chat to a terminal: cagents couldn't build a command that resumes exactly this conversation.".to_owned())?;
+        .ok_or_else(|| "Can't return this chat to a terminal: cagents couldn't build a command that resumes exactly this chat.".to_owned())?;
     let id = TerminalId::new();
     let mut terminal = session
         .terminal
@@ -4996,8 +4996,8 @@ fn close_fresh_conversation(
     source: Option<chat::Session>,
 ) -> Result<(), String> {
     // Even abandoned Fresh cleanup must not follow an ID-only live handle.
-    let source = source
-        .ok_or_else(|| "The hosted chat does not match the exact saved conversation".to_owned())?;
+    let source =
+        source.ok_or_else(|| "The hosted chat does not match the exact saved chat".to_owned())?;
     super::channel_ui::close_captured_chat(endpoint?, source)
 }
 
@@ -5035,7 +5035,7 @@ type ConversationEnd =
 /// Why a conversation doesn't start or resume in a pane on another device:
 /// such a start is recorded under the window's registry, the primary's.
 pub(super) const PANE_START_ELSEWHERE: &str =
-    "A conversation can't start in a pane on another computer from this window yet.";
+    "A chat can't start in a pane on another computer from this window yet.";
 
 /// Why a pane on `on`, another computer than the window's primary, shows no
 /// image: the window reads images only from the primary's files and store.
@@ -5098,7 +5098,7 @@ fn live_codex_source(
         {
             return Ok(None);
         }
-        Err(error) => return Err(format!("Cannot reach the daemon: {error}")),
+        Err(error) => return Err(format!("Cannot reach the background service: {error}")),
     };
     Ok(client
         .list()

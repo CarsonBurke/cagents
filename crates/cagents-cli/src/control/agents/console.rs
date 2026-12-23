@@ -40,7 +40,7 @@ impl ConsoleStartup {
                 if paths.socket != socket {
                     return Err(AppError::new(
                         "agent_console",
-                        "The console startup owner belongs to another terminal service",
+                        "The console startup owner belongs to another background service",
                     ));
                 }
                 Ok((paths.lock, proof))

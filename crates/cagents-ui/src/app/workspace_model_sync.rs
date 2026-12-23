@@ -980,10 +980,10 @@ fn run_observer(
                     return ObserverExit::Split(carried);
                 }
                 pending_workspace = carried;
-                tracing::debug!(%error, "daemon window observation ended");
+                tracing::debug!(%error, "background service window observation ended");
             }
             Err(ObserveFailure::Connection(error)) => {
-                tracing::debug!(%error, "daemon window observation ended");
+                tracing::debug!(%error, "background service window observation ended");
             }
         }
         sleep_unless_closed(reconnect.after(failures.max(1)), model, inventory);
@@ -1179,7 +1179,7 @@ fn watch_inventory(
             .try_send(InventoryObservation::Snapshot(listed))
             .is_ok()),
         Err(error @ ControlError::Remote { .. }) => {
-            tracing::debug!(%error, "daemon terminal inventory watch refused");
+            tracing::debug!(%error, "background service terminal inventory watch refused");
             Ok(false)
         }
         Err(error) => Err(error),
@@ -1231,7 +1231,7 @@ impl WorkspaceObservation {
                     if message == crate::workspace_model::REGISTRY_UNAVAILABLE {
                         let _ = sender.try_send(ModelUpdate::Unavailable(message.clone()));
                     }
-                    tracing::debug!(%message, "daemon workspace watch refused");
+                    tracing::debug!(%message, "background service workspace watch refused");
                     if pending_workspace.is_none() {
                         return Ok(None);
                     }
@@ -1528,7 +1528,7 @@ fn publish_with_mirror(
                 ) {
                     "The pane move timed out while waiting for cagents. Check where the pane is before trying again."
                 } else {
-                    "The pane change waited too long for the daemon to be resent"
+                    "The pane change waited too long for the background service to be resent"
                 };
                 let _ = updates.send_blocking(ModelUpdate::ViewRefused {
                     scope: scope.clone(),

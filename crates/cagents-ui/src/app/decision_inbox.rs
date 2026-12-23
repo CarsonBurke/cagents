@@ -1481,14 +1481,11 @@ impl Cagents {
                 if remaining_here == 0 {
                     "Loading pending decision…".to_owned()
                 } else if remaining_here > 1 {
-                    format!("Decision · {remaining_here} requests in this conversation")
+                    format!("Decision · {remaining_here} requests in this chat")
                 } else if other_pending > 0 {
-                    format!(
-                        "Decision · {} conversations awaiting a decision",
-                        other_pending + 1
-                    )
+                    format!("Decision · {} chats awaiting a decision", other_pending + 1)
                 } else {
-                    "Decision · 1 conversation awaiting a decision".to_owned()
+                    "Decision · 1 chat awaiting a decision".to_owned()
                 }
             }
             TriagePhase::Answered => {

@@ -237,7 +237,9 @@ fn update(
                 return;
             }
             Step::Installing => format!("Unpacking cagents {version} on {name}…"),
-            Step::Upgrading => format!("Handing {name}'s daemon over to cagents {version}…"),
+            Step::Upgrading => {
+                format!("Handing {name}'s background service over to cagents {version}…")
+            }
             Step::Verifying => format!("Connecting to {name}…"),
             Step::Note(text) => {
                 note = Some(text.to_owned());
@@ -254,7 +256,7 @@ fn update(
             "compatible",
             None,
             format!(
-                "{name} already runs a daemon this computer can use (protocol {protocol}). Nothing changed."
+                "{name} already runs a background service this computer can use (protocol {protocol}). Nothing changed."
             ),
         ),
         Outcome::AlreadyCompatible { running: false } => (
@@ -276,7 +278,9 @@ fn update(
         Outcome::Installed { sent } => (
             "installed",
             Some(sent),
-            format!("Installed cagents {version} on {name}. Its daemon starts when you connect."),
+            format!(
+                "Installed cagents {version} on {name}. Its background service starts when you connect."
+            ),
         ),
     };
     Ok(CommandOutput {

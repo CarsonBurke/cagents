@@ -228,7 +228,7 @@ out of memory, create `fixture-stop-on-prompt`. The next prompt gets the start
 of an answer, then the provider kills itself with SIGKILL; the file is removed
 first, so a resumed provider answers normally. Create an empty
 `fixture-launches` as well to record each provider start: a line holds the
-conversation ID it resumed, or `new`. After pressing **Resume conversation**
+conversation ID it resumed, or `new`. After pressing **Resume chat**
 on the stopped card, the file ends with exactly one line naming the
 conversation that stopped, and no prompt is sent until you send one.
 To see a resume that fails, create `fixture-fail-resume` too: the next

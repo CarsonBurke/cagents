@@ -1029,7 +1029,7 @@ impl Cagents {
             )
         } else if self.shared_views.blocked.contains(&scope) {
             Some(
-                "This pane opens once cagents finishes restoring another view that shares a conversation with this channel.",
+                "This pane opens once cagents finishes restoring another view that shares a chat with this channel.",
             )
         } else {
             None

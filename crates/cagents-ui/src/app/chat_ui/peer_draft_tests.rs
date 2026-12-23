@@ -451,7 +451,7 @@ fn a_start_given_up_elsewhere_returns_an_attaching_window_to_the_draft() {
     drop(peer.app.handle_chat_ui(Action::Ready(
         target,
         Ready(Arc::new(Mutex::new(Some(Err(chat::StartFailure::retry(
-            "the conversation ended".to_string(),
+            "the chat ended".to_string(),
         )))))),
     )));
     assert!(peer.app.chat_ui.retiring.is_empty());

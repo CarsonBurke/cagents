@@ -181,7 +181,7 @@ fn blocked_recovery_actions_are_enabled_and_dispatch_for_every_settled_surface()
                     let (_, mut messages) = frame(
                         app.card_view(card, true, false),
                         width,
-                        Some("Start a new conversation"),
+                        Some("Start a new chat"),
                     );
                     let message = messages.pop().unwrap();
                     assert!(
@@ -201,7 +201,7 @@ fn blocked_recovery_actions_are_enabled_and_dispatch_for_every_settled_surface()
                     );
                 } else {
                     let (tree, _) = frame(app.card_view(card, true, false), width, None);
-                    assert!(!labels(&tree).contains(&"Start a new conversation"));
+                    assert!(!labels(&tree).contains(&"Start a new chat"));
                     assert!(labels(&tree).contains(&blocked_recovery::CLOSE_GUIDANCE));
                     drop(app.handle_chat_ui(Action::StartFresh(card)));
                     assert!(!app.chat_start_pending(card));
@@ -220,16 +220,14 @@ fn blocked_failed_card_leads_with_fresh_and_disables_it_while_closing() {
             .filter(|node| node.node().role() == Role::Button && !node.node().is_hidden())
             .filter_map(|node| {
                 let label = node.node().label()?;
-                (label == "Start a new conversation"
-                    || label == "Close Chat"
-                    || label.starts_with("Retry"))
-                .then(|| {
-                    (
-                        label.to_owned(),
-                        node.node().is_disabled(),
-                        node.node().bounds().map_or(0.0, |bounds| bounds.x0),
-                    )
-                })
+                (label == "Start a new chat" || label == "Close Chat" || label.starts_with("Retry"))
+                    .then(|| {
+                        (
+                            label.to_owned(),
+                            node.node().is_disabled(),
+                            node.node().bounds().map_or(0.0, |bounds| bounds.x0),
+                        )
+                    })
             })
             .collect::<Vec<_>>();
         buttons.sort_by(|a, b| a.2.total_cmp(&b.2));
@@ -244,7 +242,7 @@ fn blocked_failed_card_leads_with_fresh_and_disables_it_while_closing() {
     assert_eq!(
         buttons(&tree),
         [
-            ("Start a new conversation".to_owned(), false),
+            ("Start a new chat".to_owned(), false),
             ("Close Chat".to_owned(), false)
         ],
         "Fresh leads, Close follows, and no Retry is offered"
@@ -255,7 +253,7 @@ fn blocked_failed_card_leads_with_fresh_and_disables_it_while_closing() {
     assert_eq!(
         buttons(&tree),
         [
-            ("Start a new conversation".to_owned(), true),
+            ("Start a new chat".to_owned(), true),
             ("Close Chat".to_owned(), true)
         ],
         "Close owns the card until it settles"
@@ -364,7 +362,7 @@ fn blocked_fresh_keeps_source_and_draft_until_checked_close_and_rejects_stale_me
         assert_eq!(app.card_state(card).unwrap().kind, CardKind::Chat(changed));
         let (tree, _) = frame(app.card_view(card, true, false), 900.0, None);
         assert!(
-            !labels(&tree).contains(&"Start a new conversation"),
+            !labels(&tree).contains(&"Start a new chat"),
             "the shared policy must remove a stale enabled offer"
         );
         if runtime {
@@ -399,7 +397,7 @@ fn local_fresh_records_its_draft_before_showing_it_and_keeps_the_composer() {
             id: TerminalId::new(),
             ..source.fresh_start().unwrap()
         };
-        let refusal = "This conversation is still starting or running.";
+        let refusal = "This chat is still starting or running.";
         let result = if refused {
             Err(refusal.to_owned())
         } else {
@@ -525,7 +523,7 @@ fn failed_pane_explains_why_fresh_waits_for_its_first_registry() {
 
     let (tree, _) = frame(app.card_view(card, true, false), 1200.0, None);
     assert!(labels(&tree).contains(&WAITING_FOR_WORKSPACE));
-    for (label, disabled) in [("Start a new conversation", true), ("Close Chat", false)] {
+    for (label, disabled) in [("Start a new chat", true), ("Close Chat", false)] {
         assert!(a11y_nodes(&tree).any(|node| {
             node.node().role() == Role::Button
                 && node.node().label() == Some(label)
@@ -538,7 +536,7 @@ fn failed_pane_explains_why_fresh_waits_for_its_first_registry() {
     let (tree, messages) = frame(
         app.card_view(card, true, false),
         1200.0,
-        Some("Start a new conversation"),
+        Some("Start a new chat"),
     );
     assert!(!labels(&tree).contains(&WAITING_FOR_WORKSPACE));
     assert!(
@@ -580,7 +578,7 @@ fn fresh_start_waits_for_the_first_registry_in_a_scoped_pane() {
         let (_, mut messages) = frame(
             app.card_view(card, true, false),
             1200.0,
-            Some("Start a new conversation"),
+            Some("Start a new chat"),
         );
         drop(app.update(messages.pop().unwrap()));
         assert!(!app.chat_ui.phases.contains_key(&card));
@@ -852,7 +850,7 @@ fn a_superseded_start_cannot_reinstate_an_update_hold() {
         &mut app,
         target,
         Err(chat::StartFailure {
-            message: "The daemon was restoring conversations".into(),
+            message: "The background service was restoring chats".into(),
             recovery: chat::Recovery::UpdateRecovery,
         }),
     );
@@ -1872,9 +1870,7 @@ fn each_blocked_refusal_kind_renders_its_own_headline_and_caption() {
                     assert!(labels.contains(&headline), "{case}");
                     assert!(labels.contains(&caption), "{case}");
                     assert!(
-                        labels
-                            .iter()
-                            .all(|label| !label.contains("Resume conversation")),
+                        labels.iter().all(|label| !label.contains("Resume chat")),
                         "{case}"
                     );
                 }
@@ -2010,7 +2006,7 @@ fn blocked_fresh_abandoned_cleanup_keeps_captured_pair_receipt_required() {
         entry
             .notice
             .message
-            .starts_with("Couldn't confirm that a closed conversation stopped")
+            .starts_with("Couldn't confirm that a closed chat stopped")
     }));
     assert!(!app.card_state(card).unwrap().existence.is_open());
     assert!(
@@ -2048,11 +2044,7 @@ fn a_blocked_agent_pane_offers_close_but_not_fresh() {
                 .filter(|node| node.node().role() == Role::Button && !node.node().is_hidden())
                 .filter_map(|node| node.node().label().map(str::to_owned))
                 .collect::<Vec<_>>();
-            assert!(
-                !labels
-                    .iter()
-                    .any(|label| label == "Start a new conversation")
-            );
+            assert!(!labels.iter().any(|label| label == "Start a new chat"));
             assert!(
                 labels.iter().any(|label| label.starts_with("Close")),
                 "{labels:?}"
@@ -2070,7 +2062,7 @@ fn a_blocked_agent_pane_offers_close_but_not_fresh() {
 /// invite a first message, as if the conversation were simply empty.
 #[test]
 fn a_failed_empty_pane_does_not_invite_a_first_message() {
-    const INVITATION: &str = "Your conversation appears here. Send a message to begin.";
+    const INVITATION: &str = "Your chat appears here. Send a message to begin.";
     let (mut app, card) = blocked_app(true, true, true);
     let target = chat_runtime(&app, card).target;
     let runtime = app.chat_runtime_mut(target).unwrap();
@@ -2178,11 +2170,7 @@ fn a_pending_paste_disables_fresh_in_place() {
     let stopped = chat_runtime(&app, card).stopped(false, false);
     assert!(matches!(
         stopped.primary,
-        Some((
-            "Start a new conversation",
-            stopped::Press::StartFresh,
-            false
-        ))
+        Some(("Start a new chat", stopped::Press::StartFresh, false))
     ));
     assert!(matches!(
         stopped.secondary,
@@ -2376,7 +2364,7 @@ fn a_conversation_refused_by_the_update_restore_says_which_and_reopens_after_it(
             assert!(
                 buttons.iter().all(|(label, _)| !label.starts_with("Retry")
                     && label != "Try again"
-                    && label != "Start a new conversation"),
+                    && label != "Start a new chat"),
                 "{case}: {buttons:?}"
             );
             assert!(
@@ -2610,7 +2598,10 @@ fn update_recovery_rearms_and_releases_waiting_panes_under_a_dialog_or_menu() {
             app.window_exit.update_prepared = prepared;
             let due = executor.block_on(recovery_message(&mut watch));
             assert!(matches!(&due, Message::ChatUi(Action::UpdateRecoveryDue)));
-            assert!(into_stream(app.update(due)).is_some(), "ask the daemon");
+            assert!(
+                into_stream(app.update(due)).is_some(),
+                "ask the background service"
+            );
             assert!(
                 into_stream(app.watch_update_recovery()).is_none(),
                 "a question is already in flight"
@@ -2744,7 +2735,7 @@ fn a_conversation_the_update_stopped_offers_reopen_and_reopens_on_request() {
         assert!(
             buttons.iter().all(|(label, _)| !label.starts_with("Retry")
                 && label != "Try again"
-                && label != "Start a new conversation"),
+                && label != "Start a new chat"),
             "{case}: {buttons:?}"
         );
         assert!(

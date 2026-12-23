@@ -21,7 +21,7 @@ use holders::{holder_cell, holder_json};
 const PLAN_TIMEOUT: Duration = Duration::from_secs(90);
 /// Why a daemon that predates the answer doesn't say who holds a card.
 const HOLDERS_NEED_UPDATE: &str =
-    "the running daemon is older than this command. Restart cagents to update it";
+    "the running background service is older than this command. Restart cagents to update it";
 const FETCHED_PLAN_TIMEOUT: Duration = Duration::from_secs(150);
 /// Removal inspects twice, or inspects and snapshots, then gives Git up to
 /// ten minutes to delete the files.
@@ -285,7 +285,7 @@ fn setup(
             let trusted = cagents::worktree_setup::is_trusted(&primary, &plan, &cancel)
                 .map_err(setup_error)?;
             let mut lines = vec![
-                format!("Primary checkout: {}", primary.display()),
+                format!("Main checkout: {}", primary.display()),
                 format!("Fingerprint: {}", plan.fingerprint),
                 format!(
                     "Trust: {}",
@@ -1445,7 +1445,7 @@ fn board_human(board: &Board, listing: &Listing<'_>, now_ms: u64) -> String {
             )
         }))
         .chain(listing.holders.reading.then(|| {
-            "The daemon is still reading what earlier sessions did, so a card may miss its holder."
+            "The background service is still reading what earlier sessions did, so a card may miss its holder."
                 .to_owned()
         }))
         .collect::<Vec<_>>();

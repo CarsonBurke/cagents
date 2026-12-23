@@ -183,7 +183,10 @@ fn absolute_path(path: Option<PathBuf>) -> Result<PathBuf, AppError> {
 }
 
 fn unexpected() -> AppError {
-    AppError::new("protocol", "Unexpected candidate response from the daemon")
+    AppError::new(
+        "protocol",
+        "Unexpected candidate response from the background service",
+    )
 }
 
 fn description(arguments: Description) -> Result<Option<String>, AppError> {

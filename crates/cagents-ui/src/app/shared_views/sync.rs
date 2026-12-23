@@ -1989,7 +1989,7 @@ impl Cagents {
         // These local chats still need membership published. An unrelated
         // draft explicitly retained by this window is not such an obligation.
         if self.holds_unpublished_local_chat() {
-            return Err("an unpublished local conversation needs reconciliation");
+            return Err("an unpublished local chat needs reconciliation");
         }
         match pending_operation {
             Some(operation)

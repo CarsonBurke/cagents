@@ -162,7 +162,7 @@ pub(super) fn move_pane(
     let moved = client.move_pane(pane, to).map_err(|error| match error {
         ControlError::UnsupportedVersion { .. } => AppError::new(
             "unsupported",
-            "The running daemon is older than this command and can't make a channel in another project. Restart cagents to update it, or move the pane with `--to CHANNEL`",
+            "The running background service is older than this command and can't make a channel in another project. Restart cagents to update it, or move the pane with `--to CHANNEL`",
         ),
         error => refusal(error),
     })?;
@@ -304,7 +304,7 @@ pub(super) fn arrange(
         .ok_or_else(|| {
             AppError::new(
                 "unsupported",
-                "The running daemon is older than this command. Restart cagents to update it",
+                "The running background service is older than this command. Restart cagents to update it",
             )
         })?;
     let human = arranged_line(&arranged, kind, own, width);
@@ -381,7 +381,7 @@ pub(super) fn remove_agent_name(
         .ok_or_else(|| {
             AppError::new(
                 "unsupported",
-                "The running daemon is older than this command. Restart cagents to update it",
+                "The running background service is older than this command. Restart cagents to update it",
             )
         })?;
     let (command, which) = match target {
@@ -486,7 +486,7 @@ fn rename_pane(
     let shown = renamed.pane.as_ref().ok_or_else(|| {
         AppError::new(
             "protocol",
-            "the daemon named the pane but did not report it",
+            "the background service named the pane but did not report it",
         )
     })?;
     let human = pane_renamed_line(
@@ -522,7 +522,7 @@ pub(super) fn rename_channel(
     let shown = renamed.channel.as_ref().ok_or_else(|| {
         AppError::new(
             "protocol",
-            "the daemon named the channel but did not report it",
+            "the background service named the channel but did not report it",
         )
     })?;
     let human = channel_renamed_line(
@@ -597,7 +597,7 @@ fn versioned_refusal(error: ControlError) -> AppError {
     match error {
         ControlError::UnsupportedVersion { .. } => AppError::new(
             "unsupported",
-            "The running daemon is older than this command. Restart cagents to update it",
+            "The running background service is older than this command. Restart cagents to update it",
         ),
         error => refusal(error),
     }

@@ -671,23 +671,26 @@ mod tests {
             .instead("Loading…", false)
             .instead("Retry", false);
         assert!(names(neither).iter().any(|name| name == "Load more"));
-        let kept = secondary("Check again").keep_room_for(["Restart daemon"]);
+        let kept = secondary("Check again").keep_room_for(["Restart background service"]);
         let shown = names(kept);
         assert!(shown.iter().any(|name| name == "Check again"), "{shown:?}");
         assert!(
-            !shown.iter().any(|name| name == "Restart daemon"),
+            !shown
+                .iter()
+                .any(|name| name == "Restart background service"),
             "{shown:?}"
         );
 
         let mut tree = Tree::empty();
         let mut kept: Element<'_, ()> = widget::row::with_children(vec![
             secondary("Check again")
-                .keep_room_for(["Restart daemon"])
+                .keep_room_for(["Restart background service"])
                 .into(),
         ])
         .into();
         let mut wide: Element<'_, ()> =
-            widget::row::with_children(vec![destructive("Restart daemon").into()]).into();
+            widget::row::with_children(vec![destructive("Restart background service").into()])
+                .into();
         assert_eq!(
             laid_out_row(&mut kept, &mut tree, 900.0).0[0].width,
             laid_out_row(&mut wide, &mut Tree::empty(), 900.0).0[0].width,
