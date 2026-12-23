@@ -5357,7 +5357,10 @@ fn refused_removal_survives_periodic_refresh_until_the_user_changes_subject() {
         Action::Field(Field::Name, "Retained editor callback".into()),
         Action::CancelEdit,
         Action::CloseRun,
-        Action::CancelRun,
+        Action::CancelRun {
+            automation: owner.id,
+            firing: firing.id,
+        },
         Action::OpenSession,
         Action::Confirm(generation),
     ] {
@@ -5498,13 +5501,14 @@ fn active_detached_chat_disables_cancellation_in_run_history() {
     let mut detail = run_of(&automation());
     detail.firing.state = crate::automations::FiringState::Running;
     detail.chat_detached = true;
+    let cancelled = cancel_action(&detail);
     let mut state = State {
         run: Some(detail),
         ..Default::default()
     };
     assert!(buttons(&state, 900.0).contains(&("Cancel run".into(), false)));
     Outline::of(&state, 900.0, 700.0).text("This chat is now managed from the workspace.");
-    assert!(state.update(Action::CancelRun).is_none());
+    assert!(state.update(cancelled).is_none());
     assert!(state.pending.is_none());
 }
 
@@ -5521,7 +5525,7 @@ fn refused_cancellation_survives_run_polling_until_an_explicit_retry() {
     let Some(Effect::Request {
         sequence,
         request: Request::Cancel { firing, .. },
-    }) = state.update(Action::CancelRun)
+    }) = state.update(cancel_action(&detail))
     else {
         panic!("the user cancels the displayed run");
     };
@@ -5541,11 +5545,11 @@ fn refused_cancellation_survives_run_polling_until_an_explicit_retry() {
     assert_eq!(id, detail.firing.id);
     state.update(Action::Received {
         sequence,
-        result: std::sync::Arc::new(Ok(Response::Detail(Box::new(detail)))),
+        result: std::sync::Arc::new(Ok(Response::Detail(Box::new(detail.clone())))),
     });
     assert_eq!(state.error.as_deref(), Some(refusal));
     assert!(matches!(
-        state.update(Action::CancelRun),
+        state.update(cancel_action(&detail)),
         Some(Effect::Request {
             request: Request::Cancel { .. },
             ..
@@ -5928,7 +5932,7 @@ fn cancellation_notice_retires_only_when_accepted_navigation_leaves_its_run() {
                     id,
                     firing: requested,
                 },
-        }) = state.update(Action::CancelRun)
+        }) = state.update(cancel_action(&firing))
         else {
             panic!("explicit cancel")
         };
@@ -6205,44 +6209,208 @@ fn lifecycle_activation_preserves_edits_consent_and_foreground_request_ownership
     assert!(selecting.lifecycle_notice.is_none());
 }
 
+type Ui<'a> = cosmic::iced::runtime::UserInterface<'a, Action, cosmic::Theme, cosmic::Renderer>;
+
+/// Draws `state`, keeping what `cache` remembers of a press under way.
+fn frame<'a>(
+    state: &'a State,
+    cache: cosmic::iced::runtime::user_interface::Cache,
+    renderer: &mut cosmic::Renderer,
+) -> Ui<'a> {
+    use cosmic::iced::{Size, mouse, runtime::UserInterface};
+    let mut ui = UserInterface::build(state.view(), Size::new(900.0, 700.0), cache, renderer);
+    ui.draw(
+        renderer,
+        &cosmic::theme::active(),
+        &cosmic::iced::advanced::renderer::Style::default(),
+        mouse::Cursor::Unavailable,
+    );
+    ui
+}
+
+/// Where the control labelled `label` is drawn.
+fn bounds(ui: &Ui<'_>, label: &str) -> cosmic::iced::Rectangle {
+    use cosmic::iced::{Point, Rectangle, Size, mouse};
+    let nodes = ui.a11y_nodes(mouse::Cursor::Unavailable);
+    let rect = nodes
+        .root()
+        .iter()
+        .chain(nodes.children())
+        .find(|node| node.node().label() == Some(label))
+        .unwrap_or_else(|| panic!("mounted control {label}"))
+        .node()
+        .bounds()
+        .unwrap();
+    assert!(rect.x1 > rect.x0 && rect.y1 > rect.y0);
+    Rectangle::new(
+        Point::new(rect.x0 as f32, rect.y0 as f32),
+        Size::new((rect.x1 - rect.x0) as f32, (rect.y1 - rect.y0) as f32),
+    )
+}
+
+/// An active run of its own automation, alike but for the two identities.
+fn active_run() -> RunDetail {
+    let mut detail = run_of(&automation());
+    detail.firing.id = Uuid::new_v4();
+    detail.firing.automation = Uuid::new_v4();
+    detail.firing.state = crate::automations::FiringState::Running;
+    detail
+}
+
+fn cancel_action(run: &RunDetail) -> Action {
+    Action::CancelRun {
+        automation: run.firing.automation,
+        firing: run.firing.id,
+    }
+}
+
+/// Opens `run` in place of whatever run is shown.
+fn show_run(state: &mut State, run: &RunDetail) {
+    let Some(Effect::Request {
+        sequence,
+        request: Request::ShowFiring { id },
+    }) = state.update(Action::Run(run.firing.id))
+    else {
+        panic!("open the run")
+    };
+    assert_eq!(id, run.firing.id);
+    state.update(Action::Received {
+        sequence,
+        result: std::sync::Arc::new(Ok(Response::Detail(Box::new(run.clone())))),
+    });
+    assert_eq!(state.run.as_ref().unwrap().firing.id, run.firing.id);
+}
+
+#[test]
+fn a_late_cancel_does_not_reach_the_run_that_replaced_its_own() {
+    let (first, second) = (active_run(), active_run());
+    let mut state = State::default();
+    show_run(&mut state, &first);
+    show_run(&mut state, &second);
+    state.error = Some("The last command failed".into());
+    state.error_is_command = true;
+    let mixed = Action::CancelRun {
+        automation: first.firing.automation,
+        firing: second.firing.id,
+    };
+    for stale in [cancel_action(&first), mixed] {
+        assert!(state.update(stale).is_none());
+        assert!(state.pending.is_none());
+        assert_eq!(state.error.as_deref(), Some("The last command failed"));
+    }
+    let Some(Effect::Request {
+        request: Request::Cancel { id, firing },
+        ..
+    }) = state.update(cancel_action(&second))
+    else {
+        panic!("the run shown can be cancelled")
+    };
+    assert_eq!((id, firing), (second.firing.automation, second.firing.id));
+}
+
+#[test]
+fn a_late_pause_does_not_reach_the_automation_that_replaced_its_own() {
+    let mut first = automation();
+    first.id = Uuid::new_v4();
+    let mut second = automation();
+    second.id = Uuid::new_v4();
+    let mut state = State {
+        selected: Some(second.clone()),
+        ..Default::default()
+    };
+    assert!(state.update(Action::Pause(first.id)).is_none());
+    assert!(state.pending.is_none());
+    let Some(Effect::Request {
+        request: Request::SetEnabled { id, enabled, .. },
+        ..
+    }) = state.update(Action::Pause(second.id))
+    else {
+        panic!("the automation shown can be paused")
+    };
+    assert_eq!((id, enabled), (second.id, false));
+}
+
+#[test]
+fn a_press_held_on_cancel_run_does_not_cancel_the_run_that_replaces_it() {
+    use cosmic::iced::runtime::user_interface::Cache;
+    use cosmic::iced::{Event, Rectangle, Size, mouse};
+    for replace in [false, true] {
+        let first = active_run();
+        let shown = if replace { active_run() } else { first.clone() };
+        let mut state = State::default();
+        show_run(&mut state, &first);
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut ui = frame(&state, Cache::new(), &mut renderer);
+        let point = bounds(&ui, "Cancel run").center();
+        assert!(Rectangle::with_size(Size::new(900.0, 700.0)).contains(point));
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[
+                Event::Mouse(mouse::Event::CursorMoved { position: point }),
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            ],
+            mouse::Cursor::Available(point),
+            &mut renderer,
+            &mut cosmic::iced::advanced::clipboard::Null,
+            &mut messages,
+        );
+        assert!(messages.is_empty(), "press is not an activation");
+        let cache = ui.into_cache();
+
+        // No frame is drawn between the two runs, so no disabled button
+        // ends the press.
+        show_run(&mut state, &shown);
+        let mut ui = frame(&state, cache, &mut renderer);
+        assert!(
+            bounds(&ui, "Cancel run").contains(point),
+            "release is over the button"
+        );
+        let _ = ui.update(
+            &[Event::Mouse(mouse::Event::ButtonReleased(
+                mouse::Button::Left,
+            ))],
+            mouse::Cursor::Available(point),
+            &mut renderer,
+            &mut cosmic::iced::advanced::clipboard::Null,
+            &mut messages,
+        );
+        if replace {
+            assert!(
+                messages.is_empty(),
+                "a press on one run cannot cancel another: {messages:?}"
+            );
+            let _ = ui.update(
+                &[
+                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                ],
+                mouse::Cursor::Available(point),
+                &mut renderer,
+                &mut cosmic::iced::advanced::clipboard::Null,
+                &mut messages,
+            );
+        }
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [Action::CancelRun { automation, firing }]
+                    if (*automation, *firing) == (shown.firing.automation, shown.firing.id)
+            ),
+            "a press begun on the run shown cancels it: {messages:?}"
+        );
+    }
+}
+
 #[test]
 fn retained_history_press_cannot_open_a_replacement_after_explicit_refresh() {
-    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::runtime::user_interface::Cache;
     use cosmic::iced::{Event, Point, Rectangle, Size, mouse};
-    type Ui<'a> = UserInterface<'a, Action, cosmic::Theme, cosmic::Renderer>;
-    fn frame<'a>(state: &'a State, cache: Cache, renderer: &mut cosmic::Renderer) -> Ui<'a> {
-        let mut ui = UserInterface::build(state.view(), Size::new(900.0, 700.0), cache, renderer);
-        ui.draw(
-            renderer,
-            &cosmic::theme::active(),
-            &cosmic::iced::advanced::renderer::Style::default(),
-            mouse::Cursor::Unavailable,
-        );
-        ui
-    }
     fn row_label(firing: &Firing) -> String {
         format!(
             "{} · {} · Manual · {}",
             firing.name,
             ago(&Calendar::now(), firing.created_ms),
             firing_state_label(firing, &Calendar::now()),
-        )
-    }
-    fn bounds(ui: &Ui<'_>, label: &str) -> Rectangle {
-        let nodes = ui.a11y_nodes(mouse::Cursor::Unavailable);
-        let rect = nodes
-            .root()
-            .iter()
-            .chain(nodes.children())
-            .find(|node| node.node().label() == Some(label))
-            .unwrap_or_else(|| panic!("mounted history row {label}"))
-            .node()
-            .bounds()
-            .unwrap();
-        assert!(rect.x1 > rect.x0 && rect.y1 > rect.y0);
-        Rectangle::new(
-            Point::new(rect.x0 as f32, rect.y0 as f32),
-            Size::new((rect.x1 - rect.x0) as f32, (rect.y1 - rect.y0) as f32),
         )
     }
 
