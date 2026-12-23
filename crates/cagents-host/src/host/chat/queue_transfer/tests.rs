@@ -705,7 +705,55 @@ fn archive_reaps_corrupt_receipts_and_old_quarantine() {
         successor.read(&source, Some(good)).unwrap(),
         ReceiptLookup::Found(b"good".to_vec())
     );
-    successor.commit(&source, [0; 32]).unwrap();
+    successor.commit(&source, None, [0; 32]).unwrap();
+    assert_eq!(
+        successor.read(&source, None).unwrap(),
+        ReceiptLookup::MissingSource
+    );
+}
+
+/// The conversation's description can change between its exit and the window
+/// taking its queue back, as when its paired terminal is released. The
+/// receipt still goes, by the execution that wrote it, so a restarted daemon
+/// doesn't return the queue again.
+#[test]
+fn a_returned_queues_receipt_goes_though_its_chat_is_described_anew() {
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let archive = Archive::new(root.path(), "b".into());
+    let source = archived_source();
+    let execution = Uuid::new_v4();
+    archive
+        .retain(
+            source.clone(),
+            source.clone(),
+            execution,
+            [1; 32],
+            b"queued",
+        )
+        .unwrap();
+    let mut described_anew = source.clone();
+    described_anew
+        .launch
+        .recipe
+        .arguments
+        .push("changed".into());
+    for (execution, identity) in [
+        (None, [1; 32]),
+        (Some(Uuid::new_v4()), [1; 32]),
+        (Some(execution), [2; 32]),
+    ] {
+        archive
+            .commit(&described_anew, execution, identity)
+            .unwrap();
+        assert!(matches!(
+            archive.read(&source, None).unwrap(),
+            ReceiptLookup::Found(_)
+        ));
+    }
+    archive
+        .commit(&described_anew, Some(execution), [1; 32])
+        .unwrap();
+    let successor = Archive::new(root.path(), "b".into());
     assert_eq!(
         successor.read(&source, None).unwrap(),
         ReceiptLookup::MissingSource
@@ -1165,7 +1213,7 @@ fn archive_acknowledgement_and_resident_return_race_publication() {
                 }
                 assert!(archive.writer.try_lock().is_err());
                 started.send(()).unwrap();
-                archive.commit(source, [0; 32]).unwrap();
+                archive.commit(source, None, [0; 32]).unwrap();
             });
             ready.recv().unwrap();
             archive.publish(storage, staged, receipt, offset).unwrap();
