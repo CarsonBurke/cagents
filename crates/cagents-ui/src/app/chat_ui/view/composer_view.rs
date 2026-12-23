@@ -562,6 +562,7 @@ impl Runtime {
                 }
                 choices.push(
                     crate::ui_controls::button::secondary("Back")
+                        .id(card_control_id(target.card, FORK_BACK_CONTROL))
                         .on_press(action(Action::BranchPicker(target, false)))
                         .into(),
                 );
