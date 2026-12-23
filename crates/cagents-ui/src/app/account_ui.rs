@@ -160,7 +160,7 @@ pub(super) struct State {
     /// function of the state and a test can state the time.
     now_ms: Millis,
     popover: Option<AccountId>,
-    cache: Option<Cache>,
+    pub(super) cache: Option<Cache>,
     logins: Vec<Login>,
     /// A dismissed preparation may still return a newly created pending home.
     cancelled_code_preparations: BTreeSet<BlockedCodeRecovery>,
@@ -188,6 +188,14 @@ pub(super) struct State {
     /// The models each provider last listed, which a new conversation offers
     /// before any provider's CLI is started for it.
     catalogs: BTreeMap<Provider, CatalogObservation>,
+    /// The models each account's own CLI listed to a probe. Accounts of one
+    /// provider can be offered different models and defaults, so `catalogs`
+    /// only stands in for an account without a list here.
+    account_catalogs: AccountCatalogs,
+    /// Accounts whose list is being read again for a draft.
+    pub(super) models_reading: BTreeSet<AccountId>,
+    /// When the last read of an account's models failed, until one works.
+    pub(super) models_failed: BTreeMap<AccountId, Millis>,
     /// Providers whose running conversation listed models the cache has not
     /// been given yet.
     catalogs_unsaved: BTreeSet<Provider>,
@@ -409,6 +417,9 @@ impl State {
             login_changes_reported: BTreeMap::new(),
             login_changes_unconfirmed: BTreeSet::new(),
             catalogs: BTreeMap::new(),
+            account_catalogs: BTreeMap::new(),
+            models_reading: BTreeSet::new(),
+            models_failed: BTreeMap::new(),
             catalogs_unsaved: BTreeSet::new(),
             saving_live: false,
             omp: OmpRecord::default(),
@@ -1079,6 +1090,20 @@ impl State {
         self.catalogs.get(&provider)
     }
 
+    /// The models a conversation of `provider` on `account` can choose from:
+    /// what that account's CLI listed, or the provider's latest list while
+    /// the account, or its list, is unknown.
+    pub(super) fn catalog_for(
+        &self,
+        provider: Provider,
+        account: Option<&AccountId>,
+    ) -> Option<&CatalogObservation> {
+        CatalogObservation::for_account(
+            account.and_then(|account| self.account_catalogs.get(&provider)?.get(account)),
+            self.catalog_observation(provider),
+        )
+    }
+
     /// Whether the last discovery found no CLI for `provider` where this
     /// window's conversations run: on its device, for a device window.
     /// Unknown until discovery answers on the shell's `PATH`, which is not
@@ -1112,7 +1137,37 @@ impl State {
         catalog: impl Into<CatalogObservation>,
         now: Millis,
     ) -> bool {
-        CatalogObservation::record(&mut self.catalogs, provider, catalog.into(), now)
+        let catalog = catalog.into();
+        let learned = CatalogObservation::learn_reasoning(
+            self.account_catalogs
+                .get_mut(&provider)
+                .into_iter()
+                .flat_map(BTreeMap::values_mut),
+            provider,
+            &catalog,
+            now,
+        );
+        CatalogObservation::record(&mut self.catalogs, provider, catalog, now) || learned
+    }
+
+    /// Takes the list a probe of `account` read, for that account and as its
+    /// provider's latest.
+    pub(super) fn take_account_catalog(
+        &mut self,
+        account: &AccountId,
+        provider: Provider,
+        catalog: CatalogObservation,
+        now: Millis,
+    ) -> bool {
+        let listed = CatalogObservation::record_account(
+            self.account_catalogs.entry(provider).or_default(),
+            account.clone(),
+            provider,
+            self.catalogs.get(&provider),
+            catalog.clone(),
+            now,
+        );
+        self.take_catalog(provider, catalog, now) || listed
     }
 
     /// Why Omp's usage record could not be read, when it could not.
@@ -1379,14 +1434,14 @@ impl AccountState {
 
     /// The window every summary of this account leads with as of `now`,
     /// while its figures are figures rather than a state: see
-    /// [`lead_window`].
+    /// [`UsageSnapshot::lead_window`].
     fn headline(&self, now: Millis) -> Option<&UsageWindow> {
         let snapshot = self.usage().snapshot.as_ref()?;
         matches!(
             snapshot.status,
             UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
         )
-        .then(|| lead_window(snapshot, now))
+        .then(|| snapshot.lead_window(now))
         .flatten()
     }
 
@@ -1397,8 +1452,8 @@ impl AccountState {
             matches!(
                 snapshot.status,
                 UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
-            ) && summary_status(snapshot, now) != UsageStatus::Limited
-                && all_refilled(snapshot, now)
+            ) && snapshot.summary_status(now) != UsageStatus::Limited
+                && snapshot.refilled(now)
         })
     }
 
@@ -1420,12 +1475,12 @@ impl AccountState {
                 // 80% left is not running low because the session is. A
                 // warning another window's own figure already explains, such
                 // as a model's allowance, is that window's, not the lead's.
-                let status = summary_status(snapshot, now);
+                let status = snapshot.summary_status(now);
                 let warned = snapshot
                     .windows
                     .iter()
                     .find(|warned| warned.binding && warned.kind != account::WindowKind::Scoped)
-                    .or_else(|| lead_window(snapshot, now));
+                    .or_else(|| snapshot.lead_window(now));
                 // A window the provider marked keeps its warning; otherwise
                 // another current window over the line explains it.
                 let explained_elsewhere = !warned.is_some_and(|warned| warned.binding)
@@ -1564,6 +1619,27 @@ impl Login {
 
 pub use crate::account::remote::Settled;
 
+/// The models each account's own CLI listed.
+type AccountCatalogs = BTreeMap<Provider, BTreeMap<AccountId, CatalogObservation>>;
+
+/// The lists the cache keeps by account key, by the account each belongs to.
+fn account_catalogs<'a>(
+    cached: &BTreeMap<String, CatalogObservation>,
+    accounts: impl IntoIterator<Item = (Provider, AccountId, Option<&'a str>)>,
+) -> AccountCatalogs {
+    let mut catalogs = AccountCatalogs::new();
+    for (provider, id, key) in accounts {
+        // Accounts that share a home share its list.
+        if let Some(catalog) = key.and_then(|key| cached.get(key)) {
+            catalogs
+                .entry(provider)
+                .or_default()
+                .insert(id, catalog.clone());
+        }
+    }
+    catalogs
+}
+
 /// What the startup load found.
 #[derive(Debug, Clone)]
 pub struct Loaded {
@@ -1571,6 +1647,7 @@ pub struct Loaded {
     registry: Result<Registry, String>,
     restored: Vec<Restored>,
     catalogs: BTreeMap<Provider, CatalogObservation>,
+    account_catalogs: AccountCatalogs,
     installed: BTreeMap<Provider, bool>,
     /// Whether presence was judged on the interface's own `PATH` because the
     /// shell had not yet said what a terminal would search.
@@ -1621,6 +1698,8 @@ pub enum Action {
         installed: BTreeMap<Provider, bool>,
     },
     ProbeFinished(Reply),
+    /// The models a draft's account can choose from were looked up.
+    ModelsRead(AccountId, Provider, Option<CatalogObservation>),
     /// Omp's usage record was read.
     OmpRead(History),
     /// Checks an account again now, whatever its figures' age: a failed
@@ -2062,76 +2141,6 @@ struct Chip {
     tooltip: RichTip<'static>,
 }
 
-/// The window every summary of an account leads with as of `now` - the chat
-/// footer's ring, the status bar's chip, each row of the account pickers -
-/// so that one account never shows two figures at once: the account-wide
-/// window with the least left.
-///
-/// Providers can omit the binding mark even at 99% of a week used. One
-/// model's own allowance leads only where the account has
-/// nothing else, as Antigravity's pools are, since running out of it leaves
-/// every other model working. A window whose reset time has passed since its
-/// figure was read has been refilled, so its old figure does not lead; with
-/// every window refilled, none does.
-fn lead_window(snapshot: &UsageSnapshot, now: Millis) -> Option<&UsageWindow> {
-    account::tightest(
-        leading_windows(snapshot).filter(|window| !snapshot.window_has_reset(window, now)),
-    )
-}
-
-/// The windows that can lead a summary of `snapshot`: the account-wide ones,
-/// or, for an account with nothing else, its models' own allowances.
-fn leading_windows(snapshot: &UsageSnapshot) -> impl Iterator<Item = &UsageWindow> {
-    let account_wide = snapshot
-        .windows
-        .iter()
-        .any(|window| window.kind != account::WindowKind::Scoped);
-    snapshot
-        .windows
-        .iter()
-        .filter(move |window| !account_wide || window.kind != account::WindowKind::Scoped)
-}
-
-/// Whether every window that could lead `snapshot` has reset since it was
-/// read, as of `now`: refilled, though only the next check can give the
-/// figures. One model's allowance still running does not hold the account.
-fn all_refilled(snapshot: &UsageSnapshot, now: Millis) -> bool {
-    let mut leading = leading_windows(snapshot).peekable();
-    leading.peek().is_some() && leading.all(|window| snapshot.window_has_reset(window, now))
-}
-
-/// Once an account window refills, the remaining figures determine urgency.
-/// Keep an explicit denial unless an exhausted account-wide window refilled.
-fn summary_status(snapshot: &UsageSnapshot, now: Millis) -> UsageStatus {
-    if matches!(
-        snapshot.status,
-        UsageStatus::NeedsLogin | UsageStatus::Unavailable
-    ) {
-        return snapshot.status;
-    }
-    if snapshot.ordinary_usage_allowed == Some(false) {
-        return if snapshot.account_limit_has_reset(now) {
-            UsageStatus::Ok
-        } else {
-            UsageStatus::Limited
-        };
-    }
-    if leading_windows(snapshot).any(|window| snapshot.window_has_reset(window, now)) {
-        UsageStatus::Ok
-    } else {
-        snapshot.status
-    }
-}
-
-fn report_limit(
-    snapshot: &UsageSnapshot,
-    status: UsageStatus,
-    window: Option<&UsageWindow>,
-) -> bool {
-    status == UsageStatus::Limited
-        && (snapshot.ordinary_usage_allowed == Some(false) || window.is_none())
-}
-
 /// Why a working account of a provider that always reports limits has none
 /// to show, as a sentence for the reader: its last check confirmed the
 /// sign-in, plan and models, but could not read what is left.
@@ -2182,7 +2191,8 @@ fn preview_row_included(
 ) -> bool {
     selected.map_or_else(
         || {
-            lead_window(snapshot, now)
+            snapshot
+                .lead_window(now)
                 .is_some_and(|window| preview_window_key(provider, window) == key)
         },
         |rows| rows.iter().any(|row| row == key),
@@ -2311,10 +2321,10 @@ fn preview_chips(
             account,
             name,
             now,
-            |snapshot| lead_window(snapshot, now),
+            |snapshot| snapshot.lead_window(now),
             mode,
         );
-        if let Some(window) = lead_window(snapshot, now) {
+        if let Some(window) = snapshot.lead_window(now) {
             summary.text = format!("{}: {}", window.label, summary.text);
         }
         chips.push(summary);
@@ -2332,7 +2342,7 @@ fn chip(account: &AccountState, name: &str, now: Millis, mode: AccountUsageDispl
         account,
         name,
         now,
-        |snapshot| lead_window(snapshot, now),
+        |snapshot| snapshot.lead_window(now),
         mode,
     );
     // An account-wide figure needs no name. One model's allowance leads only
@@ -2356,7 +2366,7 @@ fn choice_chip(account: &AccountState, now: Millis, mode: AccountUsageDisplay) -
         account,
         account.name(),
         now,
-        |snapshot| lead_window(snapshot, now),
+        |snapshot| snapshot.lead_window(now),
         mode,
     );
     if summary.usage_fraction.is_some()
@@ -2416,7 +2426,7 @@ fn chip_with_window(
         };
     };
     let window = window_of(snapshot);
-    let status = summary_status(snapshot, now);
+    let status = snapshot.summary_status(now);
     match snapshot.status {
         UsageStatus::NeedsLogin => Chip {
             text: "Sign in".into(),
@@ -2438,7 +2448,7 @@ fn chip_with_window(
             ),
         },
         UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
-            if report_limit(snapshot, status, window) =>
+            if snapshot.limited_beyond(window, now) =>
         {
             Chip {
                 // A provider that reports no limits is limited only by a
@@ -2468,7 +2478,7 @@ fn chip_with_window(
             }
         }
         UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
-            if window.is_none() && all_refilled(snapshot, now) =>
+            if window.is_none() && snapshot.refilled(now) =>
         {
             refilled_chip(account, name, mode)
         }
@@ -2692,7 +2702,7 @@ impl AccountGauge {
 /// its provider reports no windows.
 ///
 /// The ring takes the window every summary of the account leads with (see
-/// [`lead_window`]); the rest are listed beneath it. A window whose reset
+/// [`UsageSnapshot::lead_window`]); the rest are listed beneath it. A window whose reset
 /// time has passed since its figure was read is listed as refilled.
 fn account_gauge(
     account: &AccountState,
@@ -2707,12 +2717,12 @@ fn account_gauge(
         return None;
     }
     let now_seconds = unix_seconds(now);
-    let lead = lead_window(snapshot, now);
+    let lead = snapshot.lead_window(now);
     // As the status bar's chip reads it: a provider that says ordinary use is
     // not allowed, or a limit with no window to show, is limited whatever
     // the figures say. A window that could lead and has refilled since then
     // may have lifted either.
-    let limited = report_limit(snapshot, summary_status(snapshot, now), lead);
+    let limited = snapshot.limited_beyond(lead, now);
     let old = lead.map_or_else(
         || usage_is_old(snapshot, now),
         |window| window_is_stale(snapshot, window, now),
@@ -2720,7 +2730,7 @@ fn account_gauge(
     // Every window refilled since the check leaves no current figure: they
     // are as good as unused, but only the next check can say so.
     let stale = old || account.usage().failure.is_some() || (lead.is_none() && !limited);
-    if lead.is_none() && !limited && !all_refilled(snapshot, now) {
+    if lead.is_none() && !limited && !snapshot.refilled(now) {
         return None;
     }
     let tone = if stale {
@@ -3219,9 +3229,11 @@ impl ProviderChoices {
                 detail.push(plan);
             }
             let window = account.headline(state.now_ms);
-            let limited = account.usage().snapshot.as_ref().is_some_and(|snapshot| {
-                report_limit(snapshot, summary_status(snapshot, state.now_ms), window)
-            });
+            let limited = account
+                .usage()
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.limited_beyond(window, state.now_ms));
             // Windows that have all refilled read as unused, as the chip and
             // the ring read them, until the next check gives their figures.
             let refilled = window.is_none() && account.refilled(state.now_ms);
@@ -3660,6 +3672,31 @@ impl State {
             state.probe.initialize_presence(true);
         }
         id
+    }
+
+    /// Links an account that new work in `repository` starts on.
+    pub(super) fn link_project_default_fixture(
+        &mut self,
+        provider: Provider,
+        repository: &Path,
+        home: &Path,
+    ) -> AccountId {
+        let key = uuid::Uuid::new_v4();
+        let mut registry = self.registry.clone();
+        registry
+            .link(
+                provider,
+                key,
+                home.to_path_buf(),
+                None,
+                self.homes.as_ref(),
+                1,
+            )
+            .expect("a fixture account is new");
+        let linked = Account::linked(provider, key, home.to_path_buf());
+        registry.set_project_default(repository, &linked);
+        self.set_registry(registry);
+        linked.id()
     }
 
     /// Changes only the synthetic in-memory registry; never writes a Store.

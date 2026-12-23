@@ -15,6 +15,8 @@
  *                          starts one
  *   agy --conversation ID  (or --resume/-r ID) continues ID at once
  *   /clear                 moves to a new conversation at once
+ *   /release               lets go of its conversation but keeps running, as
+ *                          an agent on its way out briefly does
  *   /exit, Ctrl+D          exits
  *
  * Like an agent that delegates, each message also starts subagent
@@ -337,6 +339,13 @@ int main(int argc, char **argv)
             new_id(id);
             enter(id);
             printf("Started a new conversation.\n");
+            continue;
+        }
+        if (!strcmp(line, "/release")) {
+            if (presence >= 0)
+                close(presence);
+            presence = -1;
+            printf("Released the conversation.\n");
             continue;
         }
         if (presence < 0) {

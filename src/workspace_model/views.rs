@@ -402,7 +402,8 @@ fn pane_resource(kind: &CardKind) -> Option<(u8, crate::model::TerminalId)> {
 }
 
 /// An observed terminal exit may be displayed without granting live process
-/// authority. Every issued descriptor field except that end state must match.
+/// authority. It must be the terminal the agent was issued; the conversation
+/// and transcript it reported while it ran can differ from the agent's copy.
 pub fn ended_managed_terminal_matches(
     agent: &crate::agent_execution::Agent,
     current: &crate::model::TerminalSession,
@@ -419,18 +420,16 @@ pub fn ended_managed_terminal_matches(
     if !ended {
         return false;
     }
-    let matches = |original: &crate::model::TerminalSession| {
-        let mut original = original.clone();
-        original.continuity = current.continuity.clone();
-        original == *current
-    };
-    agent.console.as_ref().is_some_and(matches)
-        || matches!(agent.session.as_ref(), Some(HostedSession::Terminal(original)) if matches(original))
+    agent
+        .console
+        .as_ref()
+        .is_some_and(|issued| issued.same_terminal(current))
+        || matches!(agent.session.as_ref(), Some(HostedSession::Terminal(issued)) if issued.same_terminal(current))
 }
 
 /// An ended automation console is display evidence only: its closed owner may
 /// convert it to a saved native read view, never hydrate or relaunch the console.
-/// All descriptor fields except the observed terminal end state must match.
+/// It must be the terminal the agent was issued.
 pub fn archived_console_matches(
     agent: &crate::agent_execution::Agent,
     current: &crate::model::TerminalSession,
@@ -451,11 +450,10 @@ pub fn archived_console_matches(
     {
         return false;
     }
-    let Some(mut original) = agent.console.clone() else {
-        return false;
-    };
-    original.continuity = current.continuity.clone();
-    original == *current
+    agent
+        .console
+        .as_ref()
+        .is_some_and(|issued| issued.same_terminal(current))
 }
 
 pub(crate) fn managed_pane_matches(agent: &crate::agent_execution::Agent, pane: &Pane) -> bool {
@@ -2230,6 +2228,46 @@ mod managed_display_tests {
         assert!(
             managed_display(&model, &agent).is_none(),
             "live actor lookup always requires its exact live proof"
+        );
+    }
+
+    #[test]
+    fn an_ended_managed_terminal_is_shown_whatever_it_reported_while_it_ran() {
+        let (agent, _, mut pane) = fixture();
+        let CardKind::Terminal(console) = &mut pane.kind else {
+            unreachable!()
+        };
+        console.continuity = TerminalContinuity::RelaunchAvailable {
+            recipe: console.launch.clone(),
+            last_exit: Some(TerminalExit {
+                code: Some(0),
+                signal: None,
+                occurred_at_unix_ms: 1,
+            }),
+        };
+        // The last conversation its agent ran, which the agent's own record
+        // of the terminal need not have.
+        console.resume_hint = Some("claude --resume reported-later".into());
+        console.transcript_path = Some("/transcripts/reported-later.log".into());
+        let model = super::super::WorkspaceModel {
+            views: vec![View {
+                scope: Scope::Channel(ChannelId::new()),
+                revision: 1,
+                panes: vec![pane.clone()],
+                retired: vec![],
+                chat_pane_successions: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        assert!(ManagedDisplayIndex::new(&model).permits_projection(&agent, &pane));
+
+        let CardKind::Terminal(console) = &mut pane.kind else {
+            unreachable!()
+        };
+        console.id = TerminalId::new();
+        assert!(
+            !ManagedDisplayIndex::new(&model).permits_projection(&agent, &pane),
+            "another terminal is never the one the agent was issued"
         );
     }
 

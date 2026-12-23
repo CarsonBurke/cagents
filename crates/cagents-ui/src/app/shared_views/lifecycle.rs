@@ -420,7 +420,11 @@ impl Cagents {
         }
     }
 
-    pub(super) fn retained_editor_blocker(&self, card: CardId) -> Option<RetainedEditorBlocker> {
+    /// What keeps `card`'s editor from being put away, if anything does.
+    pub(in crate::app) fn retained_editor_blocker(
+        &self,
+        card: CardId,
+    ) -> Option<RetainedEditorBlocker> {
         let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
             return None;
         };

@@ -734,6 +734,8 @@ fn paused_record(
     Ok(paused)
 }
 
+/// Stops recovery when the whole restore is in doubt. A terminal held by
+/// itself does not: its owner is adopted, and nothing after it depends on it.
 fn ensure_no_ambiguous_adoption(host: &SharedHost) -> Result<(), String> {
     if let Some(reason) = host
         .lock()

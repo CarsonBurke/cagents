@@ -10,7 +10,7 @@ mod ignored_worktree_files;
 #[path = "../tests/support/isolated_git.rs"]
 mod isolated_git;
 mod managed_worktrees;
-pub use ignored_worktree_files::default_disposable_ignored_directories;
+pub use ignored_worktree_files::{default_disposable_ignored_directories, ignored_beyond};
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use isolated_git::IsolatedGitChild;
@@ -23,8 +23,9 @@ mod parse;
 use parse::split_once_space;
 use parse::{
     BatchObject, SYMLINK_MODE, classify_bytes, file_inventory_digest, measure_untracked,
-    merge_diff_numstat, nul_fields, parse_batch_blobs, parse_index_paths, push_refused_everywhere,
-    read_worktree_side, remote_records, repo_path_field, snapshot_digest,
+    merge_diff_numstat, nul_fields, parse_batch_blobs, parse_index_paths, push_may_have_sent,
+    push_never_connected, push_refused_everywhere, read_worktree_side, remote_records,
+    repo_path_field, snapshot_digest,
 };
 pub use parse::{
     GITLINK_MODE, IndexEntry, NumstatRecord, TreeEntry, line_change_counts, merge_numstat,
@@ -1096,6 +1097,10 @@ pub struct WorkingFiles {
     /// their own and duplicating the listing of a large worktree to answer one
     /// number would not be free.
     pub tracked_count: usize,
+    /// Where in `paths` the untracked ones are, in order: a file browser marks
+    /// them even when the status read beside it left untracked files out.
+    #[serde(default)]
+    pub untracked: Vec<u32>,
     /// Ignored entries for file browsing, read separately from source control.
     #[serde(default)]
     pub ignored: Vec<RepoPath>,
@@ -2501,6 +2506,8 @@ pub struct RepositoryService<E = SystemProcessExecutor> {
     /// [`PrivateIndexes`]. Never set for an executor that runs Git
     /// elsewhere, whose checkouts this process cannot copy.
     indexes: Option<Arc<PrivateIndexes>>,
+    /// See [`RepositoryService::waits_for_hooks`].
+    waits_for_hooks: bool,
 }
 
 /// The ten NUL-separated fields [`parse_history`] expects, in order.
@@ -2510,7 +2517,7 @@ const HISTORY_FORMAT: &str = "%H%x00%P%x00%an%x00%ae%x00%ad%x00%cn%x00%ce%x00%cd
 /// oversize object still reports its true size before being rejected.
 const BATCH_HEADER_SLACK: usize = 4096;
 
-/// Bytes of a failed Git command's standard error carried into the log. Room
+/// Characters of a failed Git command's standard error carried into the log. Room
 /// for Git's own `fatal:` line and the hint under it, far short of the
 /// megabytes a failing command is allowed to print.
 const LOG_STDERR_EXCERPT: usize = 512;
@@ -2519,7 +2526,7 @@ const LOG_STDERR_EXCERPT: usize = 512;
 ///
 /// Every caller that reads a non-zero exit as a real failure goes through here
 /// so that the argv behind it is recorded exactly once. Without that record,
-/// `git: process exited with status 128` on a banner is unattributable:
+/// `git: fatal: bad revision 'HEAD'` on a banner is unattributable:
 /// identifying which command of a repository load returned it needed a shim on
 /// `PATH`.
 #[doc(hidden)]
@@ -2542,14 +2549,12 @@ pub fn log_git_failure(command: &CommandSpec, failure: &ProcessFailure) {
         return;
     }
     let argv = argv_summary(command);
-    let excerpt =
-        String::from_utf8_lossy(&failure.stderr[..failure.stderr.len().min(LOG_STDERR_EXCERPT)]);
     tracing::warn!(
         argv = %argv,
         kind = ?failure.kind,
         status = ?failure.exit_code,
         signal = ?failure.signal,
-        stderr = %excerpt.trim_end(),
+        stderr = %failure.stderr_excerpt(LOG_STDERR_EXCERPT),
         "git command failed"
     );
 }

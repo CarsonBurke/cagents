@@ -13,6 +13,7 @@
 use super::coordination::Coordinated;
 use super::*;
 use crate::chat::{ChangeKind, ToolStatus};
+use crate::interaction::Watch;
 
 /// The surface's spacing rhythm.
 ///
@@ -105,6 +106,16 @@ pub(super) fn group_line_id(target: Target, key: &str) -> widget::Id {
 /// rows that counts the rows it leaves out; see [`earlier_rows`].
 pub(super) fn earlier_line_id(target: Target, key: &str) -> widget::Id {
     card_control_id(target.card, &format!("chat-group-earlier-{key}"))
+}
+
+/// The keyboard's stop on the line that opens `row`, by which it keeps focus
+/// when its item is replaced, as a step's is once it finishes, or the row
+/// joins a group. A row that shares its ID with another has none.
+pub(super) fn row_line_id(target: Target, row: &RowTarget) -> Option<widget::Id> {
+    row.unique.then(|| {
+        let child = row.child.as_deref().unwrap_or_default();
+        card_control_id(target.card, &format!("chat-row-{child}-{}", row.id))
+    })
 }
 
 /// `content` set on the timeline's left edge; see [`TIMELINE_EDGE`].
@@ -1046,10 +1057,50 @@ impl Runtime {
         // losing focus with it and starting again from the window's top. A
         // pointer press hands nothing on. The wrapper stays whatever the
         // strip shows, so the header keeps its tree path.
+        let watch = match body {
+            StripBody::Preview { .. } => Watch::Leaving,
+            // The line gives way to its step's row; see [`Self::flat_view`].
+            StripBody::Closed if self.strip_stands_for_step(turn) => Watch::Leaving,
+            // A step at work is rebuilt as it finishes.
+            StripBody::Open if turn.live => Watch::Rebuilt,
+            StripBody::Closed | StripBody::Open => Watch::Off,
+        };
         crate::interaction::region_focus_fallback(
             strip,
-            matches!(body, StripBody::Preview { .. }),
+            watch,
             earlier_line.unwrap_or_else(|| group_line_id(target, key)),
+        )
+    }
+
+    /// The rows of a group drawn flat on the timeline, without a strip; see
+    /// [`Self::flat_steps`]. `line` is the row of its work step.
+    ///
+    /// While the agent is at work on it, a second step can put the strip in
+    /// their place, and so can thinking after the only one. The strip and
+    /// this are the same wrapper in the same place, so a reader whose
+    /// keyboard was on the step stays on it in the strip, or on the strip's
+    /// line while that stands for the step, and is back on the step when it
+    /// no longer does.
+    pub(super) fn flat_view(
+        &self,
+        turn: &turn::Turn,
+        rows: Vec<Element<'static, Message>>,
+        line: Option<widget::Id>,
+    ) -> Element<'static, Message> {
+        // A column even for one row, which so keeps its place in the widget
+        // tree as others join it.
+        let body = widget::column::with_children(rows)
+            .spacing(GAP_XS)
+            .width(Length::Fill);
+        let watch = if turn.live {
+            Watch::Leaving
+        } else {
+            Watch::Off
+        };
+        crate::interaction::region_focus_fallback(
+            body,
+            watch,
+            line.unwrap_or_else(|| group_line_id(self.target, &turn.key)),
         )
     }
 

@@ -27,7 +27,7 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
         if request.message.trim().is_empty() {
             return Err(ValidationError::EmptyCommitMessage);
         }
-        Ok(self
+        let command = self
             .repository
             .git_mutation(
                 &request.worktree,
@@ -43,7 +43,8 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
                 // such lines would be committed as empty.
                 ["commit", "--file=-", "--cleanup=whitespace"],
             )
-            .stdin(request.message.clone().into_bytes()))
+            .stdin(request.message.clone().into_bytes());
+        Ok(self.repository.running_hooks(command))
     }
 
     /// Abandons the operation the worktree stopped in, restoring what it
@@ -138,7 +139,7 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
                 .env("CAGENTS_CONTINUE_MESSAGE", path.as_os_str()),
             None => command.env("GIT_EDITOR", "true"),
         };
-        self.run_step(worktree, &command, cancellation)
+        self.run_step(worktree, command, cancellation)
     }
 
     /// Drops the step a cherry-pick, revert or rebase stopped at and goes on
@@ -168,7 +169,7 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
             .git_mutation(worktree, [expected.command(), "--skip"])
             .env("GIT_EDITOR", "true")
             .env("GIT_SEQUENCE_EDITOR", "true");
-        self.run_step(worktree, &command, cancellation)
+        self.run_step(worktree, command, cancellation)
     }
 
     /// Runs a command that advances a stopped operation. One that exits
@@ -177,12 +178,13 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
     fn run_step(
         &self,
         worktree: &Path,
-        command: &CommandSpec,
+        command: CommandSpec,
         cancellation: &CancellationToken,
     ) -> Result<MutationOutcome, RepositoryError> {
+        let command = self.repository.running_hooks(command);
         let before = self.repository.resolve_head(worktree, cancellation)?;
         let outcome = self.repository.run_mutation(
-            command,
+            &command,
             Vec::new(),
             MutationScope::AllOrNothing,
             cancellation,
@@ -190,6 +192,8 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
         if matches!(outcome, MutationOutcome::Applied { .. }) {
             return Ok(outcome);
         }
+        // A cancelled step still learns how far it got.
+        let cancellation = &CancellationToken::new();
         if !matches!(self.repository.resolve_head(worktree, cancellation), Ok(after) if after != before)
         {
             return Ok(outcome);

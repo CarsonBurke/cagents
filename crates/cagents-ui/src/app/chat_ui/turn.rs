@@ -148,16 +148,20 @@ pub(super) struct Turn {
 /// A group's part in a finished exchange that folds: the narration and
 /// groups between a prompt and the agent's answer go under one "Worked for"
 /// line once a later message follows, so a long conversation reads as what
-/// was asked and what came of it. The exchange just answered never folds,
-/// so what the reader is reading does not spring shut.
+/// was asked and what came of it. What the reader said to steer the work
+/// stays in view beneath the line, above the answer. The exchange just
+/// answered never folds, so what the reader is reading does not spring shut.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct Fold {
     /// What the reader's choice to open the fold is stored under, beside
     /// the groups' own: the exchange's first group's key, marked as its fold.
     pub(super) key: String,
     /// The fold's line, on the exchange's first group, beneath its prompt.
-    /// The other groups' prompts, which other agents sent, fold with them.
     pub(super) line: Option<FoldLine>,
+    /// Whether the group opens with the reader's own words, which stay in
+    /// view: the exchange's prompt, or a steer. What another agent sent
+    /// folds with the work it is part of.
+    pub(super) asked: bool,
     /// Where among this group's prose the answer starts, which stays in
     /// view while the fold is closed. Only the exchange's last group holds
     /// the answer; `None` folds all of a group's prose.
@@ -1287,62 +1291,62 @@ pub(super) fn group<'c, T: Borrow<Item>>(
 /// between its prompt and the agent's answer goes under one line counting it.
 ///
 /// An exchange is a group the reader's own message opened and the groups
-/// after it, up to the next such group. It folds only once that next message
-/// exists, which is when the reader has moved on from it, and only when there
-/// is more than a single row to fold: a group's line alone already says as
-/// much as the fold's would. Work still under way never folds, nor work
-/// waiting on the background, nor work holding the row of a helper still at
-/// it, which is where the reader sees how that helper stands; nor, while the
-/// agent works, work that the messages since were all steers into: the
-/// reader steered the work in progress rather than leaving it behind, and
-/// the agent is still at it; nor, while it works, the newest exchange before
-/// it has answered. What other agents send, such as a helper's
-/// report, opens a group but not an exchange: the agent goes on with the
-/// work it is part of, which folds with it up to the answer; what came after
-/// the answer stays in view.
+/// after it, up to the next such group. A message that steered the work, as
+/// the daemon placed it, begins no exchange: it is part of the one it
+/// steered, and stays in view while the work around it folds. An exchange
+/// folds only once the next message exists, which is when the reader has
+/// moved on from it, and only when there is more than a single row to fold:
+/// a group's line alone already says as much as the fold's would. Work still
+/// under way never folds, nor work waiting on the background, nor work
+/// holding the row of a helper still at it, which is where the reader sees
+/// how that helper stands; nor, while the agent works, the newest exchange
+/// before its work that has not answered. An exchange already folded stays
+/// so when the agent goes back to work, unless that work is its own. What
+/// other agents send, such as a helper's report, opens a group but not an
+/// exchange: the agent goes on with the work it is part of, which folds with
+/// it up to the answer; what came after the answer stays in view.
+///
+/// This says what each exchange's state should be; one the reader has in
+/// view keeps the state it had, see [`super::Runtime::keep_folds_in_view`].
 fn fold_exchanges<'c, T: Borrow<Item>>(
     turns: &mut [Turn],
     items: &[T],
     presented: &impl Presented<'c>,
 ) {
-    let heads: Vec<usize> = turns
+    // The groups the reader's own message opened.
+    let asked: Vec<bool> = turns
         .iter()
-        .enumerate()
-        .filter(|(_, turn)| {
+        .map(|turn| {
             turn.prompt.iter().any(|&index| {
                 let item = items[index].borrow();
                 item.role == Role::User && !matches!(item.content, ItemContent::Delivery { .. })
             })
         })
-        .map(|(at, _)| at)
         .collect();
-    // While the agent works, the turn under way began at the newest message
-    // that was not a steer; the exchanges since lead into the work it is
-    // doing.
-    let under_way = presented.working().then(|| {
-        heads
-            .iter()
-            .rposition(|&at| !steers(&turns[at], items))
-            .unwrap_or(0)
-    });
-    for (opened, pair) in heads.windows(2).enumerate() {
-        if under_way.is_some_and(|begun| opened >= begun) {
-            continue;
+    // The first loaded message opens an exchange whatever it did, as the one
+    // that began its turn is not loaded.
+    let mut heads: Vec<usize> = Vec::new();
+    for at in (0..turns.len()).filter(|&at| asked[at]) {
+        if heads.is_empty() || !steers(&turns[at], items) {
+            heads.push(at);
         }
+    }
+    for (opened, pair) in heads.windows(2).enumerate() {
         let exchange = &turns[pair[0]..pair[1]];
+        let key = fold_key(&exchange[0].key);
         if exchange.iter().any(|turn| {
             turn.running
                 || turn.live
                 || turn.outcome == Some(ToolStatus::Waiting)
-                || turn.helpers.iter().any(|agent| {
-                    presented
-                        .helper(agent)
-                        .is_some_and(chat::SubagentPhase::is_live)
-                })
+                || turn
+                    .helpers
+                    .iter()
+                    .any(|agent| presented.helper(agent).is_some_and(at_work))
         }) {
             continue;
         }
-        let (answering, shown) = answer_of(exchange, items);
+        let steered = exchange.iter().rposition(|turn| steers(turn, items));
+        let (answering, shown) = answer_of(exchange, steered.unwrap_or(0), items);
         // The answer, where the agent gave one, as against what the harness
         // said at the end.
         let answer = shown
@@ -1352,8 +1356,14 @@ fn fold_exchanges<'c, T: Borrow<Item>>(
         // answer yet: the message after it may have reached that work, as
         // one sent from a client that could not say so or before the daemon
         // restarted would, unmarked. One the harness said had ended, as with
-        // a stop, is over.
-        if shown.is_none() && under_way.is_some() && opened + 2 == heads.len() {
+        // a stop, is over, and so is one that had folded before: what set
+        // the agent to work again without the reader, such as a helper's
+        // report, does not open what they last saw closed.
+        if shown.is_none()
+            && opened + 2 == heads.len()
+            && presented.working()
+            && !presented.settled(&key)
+        {
             continue;
         }
         let folded = &exchange[..=answering];
@@ -1367,7 +1377,11 @@ fn fold_exchanges<'c, T: Borrow<Item>>(
             .enumerate()
             .map(|(at, turn)| {
                 // What another agent sent folds with the work it is part of.
-                let delivered = if at == 0 { 0 } else { turn.prompt.len() };
+                let delivered = if asked[pair[0] + at] {
+                    0
+                } else {
+                    turn.prompt.len()
+                };
                 delivered + usize::from(!turn.steps.is_empty()) + worked_prose(at, turn)
             })
             .sum();
@@ -1436,16 +1450,25 @@ fn fold_exchanges<'c, T: Borrow<Item>>(
             .start
             .zip(end)
             .map(|(start, end)| end.saturating_sub(start));
-        let key = fold_key(&folded[0].key);
         let mut line = Some(line);
         for (at, turn) in turns[pair[0]..=pair[0] + answering].iter_mut().enumerate() {
             turn.fold = Some(Fold {
                 key: key.clone(),
                 line: line.take(),
+                asked: asked[pair[0] + at],
                 answer: if at == answering { shown } else { None },
             });
         }
     }
+}
+
+/// Whether a helper may still be at work, as far as anything here knows:
+/// working, waiting on its own background work or asking; or known only from
+/// its provider's listing, which last saw it running. Its exchange does not
+/// fold while it is, so that its row, which says how it stands, stays in
+/// view rather than going under a line that reads as finished.
+pub(super) fn at_work(helper: &chat::Subagent) -> bool {
+    helper.is_live() || helper.last_seen_running()
 }
 
 /// How a card under a fold went, where its row would say it went wrong:
@@ -1461,23 +1484,28 @@ fn card_setback<'c>(item: &Item, presented: &impl Presented<'c>) -> Option<ToolS
         _ => presented
             .launches(item)
             .and_then(|agent| presented.helper(agent))
-            .filter(|&phase| phase == chat::SubagentPhase::Failed)
+            .filter(|helper| helper.phase() == chat::SubagentPhase::Failed)
             .map(|_| ToolStatus::Failed),
     }
 }
 
-/// Whether the reader's messages that open `turn` all reached work already
-/// under way, as the daemon placed each when it arrived, rather than one of
-/// them beginning a turn. Only a message's words are placed, so a group of
-/// images alone is taken to begin one.
+/// Whether the reader's message that opens `turn` reached work already under
+/// way, as the daemon placed it when it arrived, rather than beginning a
+/// turn. Every part of it says so, but for an image from a daemon that could
+/// not place one, which its words then speak for.
 fn steers<T: Borrow<Item>>(turn: &Turn, items: &[T]) -> bool {
-    let mut words = turn
-        .prompt
-        .iter()
-        .map(|&index| items[index].borrow())
-        .filter(|item| item.reader_message() && matches!(item.content, ItemContent::Text { .. }))
-        .peekable();
-    words.peek().is_some() && words.all(Item::steered)
+    let sent = || {
+        turn.prompt
+            .iter()
+            .map(|&index| items[index].borrow())
+            .filter(|item| item.reader_message())
+    };
+    let words = |item: &&Item| matches!(item.content, ItemContent::Text { .. });
+    if sent().any(|item| words(&item)) {
+        sent().filter(words).all(Item::steered)
+    } else {
+        sent().next().is_some() && sent().all(Item::steered)
+    }
 }
 
 /// Which of an exchange's groups holds the agent's answer, and where among
@@ -1491,9 +1519,16 @@ fn steers<T: Borrow<Item>>(turn: &Turn, items: &[T]) -> bool {
 /// time runs to those words, as the work it counts ends there. Without any
 /// words, as where the reader stopped the work before it said anything,
 /// what the harness said at the end, such as that the turn was stopped,
-/// stays.
-fn answer_of<T: Borrow<Item>>(exchange: &[Turn], items: &[T]) -> (usize, Option<usize>) {
-    let answered = exchange.iter().enumerate().rev().find_map(|(at, turn)| {
+/// stays. Words said before `steered`, the group of the last message that
+/// steered the exchange, answer nothing: the agent was still at work, and
+/// the steer often overruled them.
+fn answer_of<T: Borrow<Item>>(
+    exchange: &[Turn],
+    steered: usize,
+    items: &[T],
+) -> (usize, Option<usize>) {
+    let mut since = exchange.iter().enumerate().skip(steered).rev();
+    let answered = since.find_map(|(at, turn)| {
         let answer = turn
             .prose
             .iter()
@@ -1596,6 +1631,11 @@ pub(super) trait Presented<'c> {
     fn working(&self) -> bool {
         false
     }
+    /// Whether the exchange whose fold is stored under `key` was already
+    /// folded when the turn under way began.
+    fn settled(&self, _key: &str) -> bool {
+        false
+    }
     /// The agent `item` launched, by the ID its conversation lists it under,
     /// when it is a launch drawn as one agent's row: the row a report from
     /// that agent folds into.
@@ -1619,9 +1659,9 @@ pub(super) trait Presented<'c> {
     fn reported_by(&self, _item: &Item) -> Option<&'c str> {
         None
     }
-    /// Where the agent a launch started, as [`Self::launches`] names it,
-    /// stands now, where this conversation lists it.
-    fn helper(&self, _agent: &str) -> Option<chat::SubagentPhase> {
+    /// The agent a launch started, as [`Self::launches`] names it, as this
+    /// conversation lists it now.
+    fn helper(&self, _agent: &str) -> Option<&'c chat::Subagent> {
         None
     }
     /// Whether `item` is the agent publishing its plan, which the pinned

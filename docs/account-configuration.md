@@ -213,22 +213,36 @@ using the current account until its provider reports it exhausted, then open
 on the eligible account with the most reported allowance left.
 
 Selecting an account in a chat pins that conversation, even if it was already
-using that account. Selecting a provider default or a project account pins
-new work in that scope. Choose **Automatic** in Settings → Accounts to restore
-automatic provider routing; clear a project choice to inherit it. Existing
-saved conversations retain their previous account.
+using that account. Selecting an account for a project keeps the project's work
+on it. A provider's default is where new work starts first. While it is
+exhausted or signed out, agents, commands and chats started from the phone
+start on another account, and on the default again once it has usage. New chats
+and terminals in the window stay on it, and an automation is saved with it.
+Choose **Automatic** in Settings → Accounts to have cagents compare every
+account for each new conversation; clear a project choice to inherit the
+provider's. Existing saved conversations retain their previous account.
 
 For an automatic Claude or Codex chat, the next unsent message can switch
-accounts between turns. The daemon fences the exact idle actor, transfers only that
-conversation's transcript to the alternate home, and requires the provider
-to confirm the same conversation before saving the change and sending the
-untouched message. Busy conversations, queued work, approvals and other live
-owners prevent switching. A background subagent that is still running, or
-waiting on its own background work, also prevents it: the message stays unsent,
-and the conversation names the subagent to stop first, from its row in the inspector's Agents section or its transcript's header. A failed or partially executed turn is never replayed.
+accounts between turns. An agent's chat is automatic unless its launch or its
+project named an account; one started before cagents recorded this stays put.
+The daemon fences the exact idle actor, transfers only that conversation's
+transcript to the alternate home, and requires the provider to confirm the same
+conversation before saving the change and sending the untouched message. Busy
+conversations, queued work, approvals and other live owners prevent switching.
+A background subagent that is still running, or waiting on its own background
+work, also prevents it: the message stays unsent, and the conversation names
+the subagent to stop first, from its row in the inspector's Agents section or
+its transcript's header. A failed or partially executed turn is never replayed.
 Missing, divergent or unsupported history pauses the switch and preserves the
 unsent message and original saved conversation. Omp handles its own account
 rotation. Shell terminals retain their launch homes for their lifetime.
+
+A Claude conversation takes along the directory Claude keeps beside its
+transcript too, which holds its subagents, so you can still open them on the
+new account. If both accounts went on with the same subagent, the newer
+transcript is used, and the older one is kept beside it with `.replaced-` and
+the time it was written after its name. Codex saves each subagent as a thread of
+its own, and those stay in the original home.
 
 Device windows read quota and account configuration from their selected
 daemon, save account preferences there, and run sign-in on that device.
@@ -254,6 +268,19 @@ linked. Provider login data and project trust state are not copied. User-authore
 settings and MCP definitions can themselves include environment values or headers;
 those configuration values remain in the private local account home.
 
+Claude sessions that cagents starts keep their subagents' prompt cache for an
+hour instead of Claude Code's five minutes, so a subagent that waits on a build
+or another agent doesn't write its whole context again. Each write costs 2x the
+input price instead of 1.25x, on usage credits too. If your subagents rarely
+wait more than five minutes, or your provider refuses the hour, set
+`"subagentPromptCacheTtl": "5m"` in `~/.claude/settings.json`, which covers
+every account from the next session you start. cagents asks for the hour with
+`CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL`, which overrides an agent definition's
+own `cacheTtl`. It leaves the variable out where your environment already sets
+it, `FORCE_PROMPT_CACHING_5M` or `ENABLE_PROMPT_CACHING_1H`, where a settings file
+chooses a lifetime or runs a policy helper, and where either points Claude Code at
+a gateway or cloud provider.
+
 Claude's default user MCP file is `~/.claude.json`. With `CLAUDE_CONFIG_DIR` set,
 it is `.claude.json` inside that directory. Only the top-level `mcpServers` map
 is deserialized into the new file. Missing configuration is fine; unreadable or
@@ -278,6 +305,7 @@ Provider references checked against the installed CLI versions:
 
 - [Claude settings and configuration locations](https://code.claude.com/docs/en/settings)
 - [Claude user-scoped MCP configuration](https://code.claude.com/docs/en/mcp)
+- [Claude prompt cache lifetimes](https://code.claude.com/docs/en/prompt-caching#choose-the-ttl-yourself)
 - [Codex 0.157.1 keyring storage implementation](https://github.com/openai/codex/blob/rust-v0.157.1/codex-rs/login/src/auth/storage.rs)
 
 ## Antigravity's sign-in

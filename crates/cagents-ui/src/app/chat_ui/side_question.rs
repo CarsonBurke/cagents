@@ -279,7 +279,7 @@ impl Cagents {
             return Task::none();
         }
         runtime.side_question = Some(thread);
-        runtime.replace_draft(text_editor::Content::new());
+        runtime.finish_history_walk_after_send(&[]);
         let id = request.id.clone();
         cosmic::task::future(async move {
             let result =

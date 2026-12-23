@@ -4167,6 +4167,39 @@ fn turned_off_providers_merge_per_key_and_keep_unknown_ones() {
 }
 
 #[test]
+fn usage_history_choices_merge_per_provider_and_start_unchosen() {
+    use crate::agent::Provider;
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    // A file from before the setting names no choice.
+    let mut legacy = toml::Value::try_from(AppSettings::default()).unwrap();
+    legacy.as_table_mut().unwrap().remove("usage_history");
+    let base: AppSettings = legacy.try_into().unwrap();
+    assert_eq!(base.usage_history_shown(Provider::Claude), None);
+    save(&path, &base).unwrap();
+
+    // Two windows each choose for a different provider from the same base.
+    let mut claude = base.clone();
+    claude.set_usage_history_shown(Provider::Claude, Some(false));
+    save_merged(&path, &base, &claude).unwrap();
+    let mut codex = base.clone();
+    codex.set_usage_history_shown(Provider::Codex, Some(true));
+    save_merged(&path, &base, &codex).unwrap();
+    let saved = load(&path).unwrap();
+    assert_eq!(saved.usage_history_shown(Provider::Claude), Some(false));
+    assert_eq!(saved.usage_history_shown(Provider::Codex), Some(true));
+    assert_eq!(saved.usage_history_shown(Provider::Antigravity), None);
+
+    // Taking one back leaves the other.
+    let mut unchosen = saved.clone();
+    unchosen.set_usage_history_shown(Provider::Claude, None);
+    save_merged(&path, &saved, &unchosen).unwrap();
+    let saved = load(&path).unwrap();
+    assert_eq!(saved.usage_history_shown(Provider::Claude), None);
+    assert_eq!(saved.usage_history_shown(Provider::Codex), Some(true));
+}
+
+#[test]
 fn chosen_permission_modes_survive_a_save_and_merge_per_provider() {
     use crate::agent::Provider;
     let directory = tempfile::tempdir().unwrap();
@@ -4434,6 +4467,32 @@ fn candidates_are_on_by_default_and_their_choice_round_trips() {
     settings.set_candidates_enabled(true);
     save(&path, &settings).unwrap();
     assert!(load(&path).unwrap().candidates_enabled);
+}
+
+/// Candidates opens on pull requests, for a file from before the setting too,
+/// and remembers another choice without touching the Worktrees view's.
+#[test]
+fn candidates_open_on_pull_requests_and_remember_another_choice() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+    assert!(document.remove("candidates_pull_request_filter").is_some());
+    fs::write(&path, toml::to_string_pretty(&document).unwrap()).unwrap();
+    let mut settings = load(&path).unwrap();
+    assert_eq!(
+        settings.candidates_pull_request_filter,
+        PullRequestFilter::With
+    );
+    assert_eq!(settings.work_pull_request_filter, PullRequestFilter::Any);
+
+    settings.candidates_pull_request_filter = PullRequestFilter::Without;
+    save(&path, &settings).unwrap();
+    let loaded = load(&path).unwrap();
+    assert_eq!(
+        loaded.candidates_pull_request_filter,
+        PullRequestFilter::Without
+    );
+    assert_eq!(loaded.work_pull_request_filter, PullRequestFilter::Any);
 }
 
 /// Open candidates has a chord of its own on each platform that no other

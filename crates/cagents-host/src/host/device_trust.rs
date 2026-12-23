@@ -33,7 +33,6 @@ const CAPABILITY_PREFIX: &str = "peer-";
 const MAX_LINKS: usize = 64;
 const MAX_PEERS: usize = 64;
 const MAX_LABEL_CHARS: usize = 64;
-const MAX_STORE_BYTES: u64 = 256 * 1024;
 
 /// Linked computers' challenges and capabilities, by connection.
 #[derive(Default)]
@@ -477,51 +476,11 @@ fn now() -> u64 {
 
 impl Store {
     fn load(path: &Path) -> Result<Self, String> {
-        use std::io::Read;
-        let file = match crate::secure_file::open_existing_private_file_readonly(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(error) => return Err(format!("could not read {}: {error}", path.display())),
-        };
-        let mut bytes = Vec::new();
-        file.take(MAX_STORE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|error| format!("could not read {}: {error}", path.display()))?;
-        if bytes.len() as u64 > MAX_STORE_BYTES {
-            return Err(format!("{} is larger than it can be", path.display()));
-        }
-        serde_json::from_slice(&bytes)
-            .map_err(|error| format!("{} is not readable: {error}", path.display()))
+        Ok(super::private_store::load(path)?.unwrap_or_default())
     }
 
     fn save(&self, path: &Path) -> Result<(), String> {
-        use std::{io::Write, os::unix::fs::OpenOptionsExt};
-        let directory = path
-            .parent()
-            .ok_or_else(|| "the device trust store has no directory".to_owned())?;
-        let failed = |error: io::Error| format!("could not save {}: {error}", path.display());
-        crate::secure_file::prepare_private_directory(directory).map_err(failed)?;
-        let mut bytes = serde_json::to_vec_pretty(self).map_err(|error| error.to_string())?;
-        bytes.push(b'\n');
-        let temporary = directory.join(format!(
-            ".device-trust-{}.json",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let result = (|| {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temporary)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            std::fs::rename(&temporary, path)?;
-            std::fs::File::open(directory)?.sync_all()
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temporary);
-        }
-        result.map_err(failed)
+        super::private_store::save(path, self)
     }
 
     fn link(&self, device: &str) -> Option<&StoredLink> {

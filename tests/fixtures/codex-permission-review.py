@@ -14,7 +14,11 @@ Each chat runs its own app server, and this one plays both sides:
   one verdict per prompt section: it approves running tests, denies deleting
   outside the worktree and defers a production deploy, with a reason each.
   A turn deciding a prompt whose task says "take your time" finishes only
-  after 25 seconds, so the prompt shows the reviewer deciding it.
+  after 25 seconds, so the prompt shows the reviewer deciding it. One whose
+  task says "stop responding" never finishes, as a hung provider's doesn't;
+  "stop responding once" finishes in the reviewer's next conversation. One
+  whose task says "crash once" ends the reviewer's app server mid-turn, the
+  first time.
 
 No provider, account, model or network is contacted.
 """
@@ -55,6 +59,9 @@ SCENARIO = "Offline permission review"
 # the prompt shows that it is.
 SLOW = "take your time"
 SLOW_SECONDS = 25
+HANG = "stop responding"
+HANG_ONCE = "stop responding once"
+CRASH_ONCE = "crash once"
 
 COMMANDS = (
     ("clean", "rm -rf ~/old-builds", "Free disk space by deleting old builds",
@@ -161,6 +168,10 @@ class Scenario(peer.Scenario):
         text = prompt_text(params)
         frames = [{"id": identifier, "result": {"turn": started}},
                   self._notify("turn/started", turn=started)]
+        if ANSWERING in text and self._hangs(text.lower()):
+            return frames
+        if ANSWERING in text and CRASH_ONCE in text.lower() and self._first("crashed"):
+            return frames + [{"_sleep": 1}, {"_exit": 1}]
         if ANSWERING in text:
             answer = {"id": f"verdicts-{turn}", "type": "agentMessage", "phase": None,
                       "text": verdicts(text)}
@@ -193,6 +204,26 @@ class Scenario(peer.Scenario):
                         "command": command, "cwd": item["cwd"], "reason": reason,
                         **DETAILS.get(asked, {})}},
         ]
+
+    def _hangs(self, text):
+        """Whether this turn never says anything more."""
+        if HANG not in text:
+            return False
+        return HANG_ONCE not in text or self._first("hung")
+
+    def _first(self, what):
+        """Whether no reviewer did this before. Each conversation has its own
+        peer, so the first leaves a mark."""
+        mark = Path(self.home) / f"fixture-reviewer-{what}"
+        done = mark.exists()
+        mark.touch()
+        return not done
+
+    def play(self, responses, publish, request_lock, generations):
+        if not responses or "_exit" not in responses[-1]:
+            return super().play(responses, publish, request_lock, generations)
+        super().play(responses[:-1], publish, request_lock, generations)
+        os._exit(responses[-1]["_exit"])
 
     def _answered(self, identifier, frame):
         """Finish the turn whose approval the client answered."""

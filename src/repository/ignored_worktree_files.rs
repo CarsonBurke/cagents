@@ -29,6 +29,28 @@ pub fn default_disposable_ignored_directories() -> Vec<String> {
     .collect()
 }
 
+/// The ignored entries of a removal's inspection that a person may have made,
+/// and how many of the `total` the inspection counted without listing. Only a
+/// wholly ignored directory by a `disposable` name is left out. An ignored
+/// file listed by itself, such as `build/.env`, is in a directory that also
+/// holds something Git doesn't ignore, so no tool is known to fill it.
+pub fn ignored_beyond<'a>(
+    disposable: &[String],
+    ignored: &'a [crate::worktree_content::IgnoredEntry],
+    total: u32,
+) -> (Vec<&'a str>, usize) {
+    let made = ignored
+        .iter()
+        .filter(|entry| {
+            let name = Path::new(&entry.path).file_name();
+            !(entry.directory
+                && name.is_some_and(|name| disposable.iter().any(|other| name == other.as_str())))
+        })
+        .map(|entry| entry.path.as_str())
+        .collect();
+    (made, (total as usize).saturating_sub(ignored.len()))
+}
+
 /// Names refer only to directories, at any nesting depth; an ignored file with
 /// the same name is user data. Invalid configuration fails closed.
 fn validate_disposable_directories(names: &[String]) -> Result<(), ValidationError> {

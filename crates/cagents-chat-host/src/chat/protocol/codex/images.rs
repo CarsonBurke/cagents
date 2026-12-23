@@ -31,6 +31,7 @@ pub(super) fn tool_result(
             reference: None,
             path,
             description: "Tool image".into(),
+            steered: false,
         },
     }));
     items

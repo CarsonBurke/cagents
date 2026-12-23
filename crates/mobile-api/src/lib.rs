@@ -174,6 +174,17 @@ pub enum Call {
     WatchTerminal { session: String },
     #[serde(rename = "terminal.unwatch")]
     UnwatchTerminal { session: String },
+    /// Read what the watched terminal agent printed above its screen: answered
+    /// with the reply's `history`. Without `above` it is the newest rows, the
+    /// screen's included; with a [`TerminalHistory::above`], the rows above
+    /// that page. The screen this connection watches and the computer's own
+    /// views stay where they are. Under [`Feature::TerminalHistory`].
+    #[serde(rename = "terminal.history")]
+    ReadTerminalHistory {
+        session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        above: Option<String>,
+    },
     /// Send a fresh presentation and its checkpoint without reopening the watch.
     #[serde(rename = "conversation.read_checkpoint")]
     RefreshReadCheckpoint { session: String },
@@ -401,6 +412,11 @@ pub enum Call {
         /// The provider's own name for a reasoning effort, such as `high`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reasoning: Option<String>,
+        /// One of the provider's [`StartProvider::accounts`], by its ID,
+        /// which the agent then stays on. Absent starts it on the account
+        /// the desktop would. Under [`Feature::StartChoices`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
         prompt: String,
         idempotency_key: String,
     },
@@ -422,6 +438,7 @@ impl Call {
         "conversation.unwatch",
         "terminal.watch",
         "terminal.unwatch",
+        "terminal.history",
         "conversation.read_checkpoint",
         "conversation.read",
         "conversation.load_earlier",
@@ -447,6 +464,70 @@ impl Call {
         "channel.create",
         "session.start",
     ];
+
+    /// What this call may do on the computer. Classified without a fallback
+    /// arm, so a new op doesn't compile until someone decides who may ask
+    /// for it.
+    pub const fn access(&self) -> Access {
+        match self {
+            Self::Ping {}
+            | Self::WatchSessions {}
+            | Self::UnwatchSessions {}
+            | Self::WatchNotifications {}
+            | Self::UnwatchNotifications {}
+            | Self::WatchConversation { .. }
+            | Self::UnwatchConversation { .. }
+            | Self::WatchTerminal { .. }
+            | Self::UnwatchTerminal { .. }
+            | Self::RefreshReadCheckpoint { .. }
+            | Self::LoadEarlier { .. }
+            | Self::ReadOutput { .. }
+            | Self::ReadDiff { .. }
+            | Self::ReadImage { .. }
+            | Self::ReadTerminalHistory { .. }
+            | Self::ListCommands {} => Access::Read,
+            Self::AcknowledgeNotification { .. }
+            | Self::RegisterPush { .. }
+            | Self::UnregisterPush { .. }
+            | Self::ReadConversation { .. } => Access::Attend,
+            Self::Send { .. }
+            | Self::SendImage { .. }
+            | Self::SendImages { .. }
+            | Self::Interrupt { .. }
+            | Self::RemoveQueued { .. }
+            | Self::SendQueuedNow { .. }
+            | Self::SetModel { .. }
+            | Self::SetPermissionMode { .. }
+            | Self::SetFastMode { .. }
+            | Self::Compact { .. }
+            | Self::Answer { .. }
+            | Self::AnswerRequest { .. } => Access::Direct,
+            // A saved command starts a conversation of its own.
+            Self::RunCommand { .. }
+            | Self::WorkOptions { .. }
+            | Self::CreateWorktree { .. }
+            | Self::CreateChannel { .. }
+            | Self::StartSession { .. } => Access::StartWork,
+        }
+    }
+}
+
+/// What a [`Call`] may do on the computer, which the connection must be
+/// allowed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// Reads, and what this connection watches.
+    Read,
+    /// Records what the person has seen and where to notify them.
+    Attend,
+    /// Speaks and decides as the person in a session that exists: messages,
+    /// answers to its requests, its settings and stopping it. A session that
+    /// runs tools without asking runs what it is told, so this can run
+    /// commands on the computer.
+    Direct,
+    /// Starts new work: a worktree, a channel or an agent, and what there is
+    /// to start. Under [`Feature::StartWork`].
+    StartWork,
 }
 
 /// How a message reaches a conversation that is already working.
@@ -494,30 +575,8 @@ pub enum ServerLine {
     Welcome(Welcome),
     Ok {
         id: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        page: Option<DetailPage>,
-        /// The `list_commands` result, including an empty list when applicable.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        commands: Option<Vec<CommandSummary>>,
-        /// The conversation UUID for a started or replayed `run_command`,
-        /// or the session a `session.start` began, when the computer has
-        /// made it by the time it answers.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        session: Option<String>,
-        /// The `work.options` result.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        start: Option<Box<StartOptions>>,
-        /// The worktree `worktree.create` made or found, as
-        /// [`Channel::worktree`] names it.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        worktree: Option<String>,
-        /// The channel `channel.create` made, by [`Channel::id`].
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        channel: Option<String>,
-        /// The agent `session.start` started, as a session's
-        /// [`Agent::id`] names it once the session is listed.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        agent: Option<String>,
+        #[serde(flatten)]
+        reply: Reply,
     },
     /// `id` is absent for an error that answers no request, such as a line
     /// that isn't JSON or a refused `hello`.
@@ -527,6 +586,39 @@ pub enum ServerLine {
         error: Error,
     },
     Event(Event),
+}
+
+/// What an answered request returns beside its `id`: at most what its op
+/// says it answers with, and nothing for most.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<Box<DetailPage>>,
+    /// The `list_commands` result, including an empty list when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commands: Option<Vec<CommandSummary>>,
+    /// The conversation UUID for a started or replayed `run_command`,
+    /// or the session a `session.start` began, when the computer has
+    /// made it by the time it answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// The `work.options` result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<Box<StartOptions>>,
+    /// The worktree `worktree.create` made or found, as
+    /// [`Channel::worktree`] names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    /// The channel `channel.create` made, by [`Channel::id`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    /// The agent `session.start` started, as a session's
+    /// [`Agent::id`] names it once the session is listed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// The `terminal.history` result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<Box<TerminalHistory>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -637,6 +729,13 @@ pub enum Feature {
     /// summary, the first lines an edit changed, and how a settled
     /// conversation's last turn ended.
     StepTitles,
+    /// The `terminal.history` op and [`TerminalScreen::earlier`]: reading what
+    /// a watched terminal agent printed above its screen.
+    TerminalHistory,
+    /// Choosing what a new agent runs on: each provider's
+    /// [`StartOffer::models`] and [`StartProvider::accounts`] in
+    /// `work.options`, and the `account` of `session.start`.
+    StartChoices,
     /// A feature from a newer server.
     #[serde(other)]
     Unknown,
@@ -687,7 +786,7 @@ pub enum ErrorCode {
     UnsupportedApi,
     /// The server doesn't know this request's `op`.
     UnknownOp,
-    /// The session or notice no longer exists.
+    /// The session, the notice or what is read no longer exists.
     NotFound,
     /// The request needs a `conversation.watch` of that session first.
     NotWatching,
@@ -852,6 +951,31 @@ pub struct StartProvider {
     pub label: String,
     /// The surfaces `session.start` can start it on.
     pub surfaces: Vec<Surface>,
+    /// What it can start with when the start names no account.
+    #[serde(flatten)]
+    pub offer: StartOffer,
+    /// The provider's accounts on the computer, in the order the desktop
+    /// lists them. Empty where there are fewer than two to choose from, and
+    /// from a server without [`Feature::StartChoices`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<StartAccount>,
+    /// The [`StartAccount::id`] an agent runs on, and stays on, when the
+    /// start names none: the one the person chose for the project. Absent
+    /// beside `accounts` when the computer picks one as the agent starts,
+    /// and can move a Claude or Codex agent to another between turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_account: Option<String>,
+    /// Without `default_account`, the [`StartAccount::id`] the computer
+    /// picks for as long as that account can take work: the person's default
+    /// for the provider. Absent when they have none, and the computer
+    /// compares the accounts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_account: Option<String>,
+}
+
+/// What an agent can start with, and what the desktop would start it with.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartOffer {
     /// The permission modes it can start in, in its picker's order, without
     /// those policy on the computer forbids. Empty when the provider takes
     /// none.
@@ -862,16 +986,63 @@ pub struct StartProvider {
     /// still offered. Absent leaves it to the provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_permission_mode: Option<String>,
+    /// The models it can start on, as the provider last listed them. Empty
+    /// while the computer hasn't seen its list, and from a server without
+    /// [`Feature::StartChoices`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<ModelChoice>,
+    /// The [`ModelChoice::id`] among `models` an agent runs on when the
+    /// start names no model, where the provider says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
     /// The model the desktop would start a new conversation on: the one
     /// last chosen for this provider, while the provider still lists it, by
     /// its ID. Absent leaves it to the provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// The reasoning effort the desktop would start [`StartProvider::model`]
+    /// The reasoning effort the desktop would start [`StartOffer::model`]
     /// at: the one last chosen, while the model is known to take it. Only
     /// with `model`. Absent leaves it to the provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<String>,
+}
+
+/// An account an agent can start on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartAccount {
+    /// What `session.start` names.
+    pub id: String,
+    /// What the desktop calls it: the name the person gave it, or else the
+    /// address it is signed in as.
+    pub label: String,
+    /// Such as `Max 20x`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    /// How much of its allowance is left, where the computer has read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowance: Option<Allowance>,
+    /// It has run out: the provider takes no more work until it resets.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub limited: bool,
+    /// It needs signing in again on the computer before it can work.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub signed_out: bool,
+    /// What an agent on it can start with. Absent when that is the same as
+    /// the provider's own [`StartProvider::offer`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer: Option<StartOffer>,
+}
+
+/// The limit an account is closest to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Allowance {
+    /// The limit's name, such as `Weekly`.
+    pub label: String,
+    /// What is left of it, from 0 to 100, rounded down.
+    pub left_percent: u8,
+    /// Unix milliseconds at which it resets, where the provider said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<u64>,
 }
 
 /// A provider conversation: a native chat, or a provider CLI in a terminal.
@@ -1064,6 +1235,22 @@ pub struct TerminalScreen {
     pub lines: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clipped: bool,
+    /// Whether `terminal.history` has rows above these. A program that draws
+    /// the whole screen itself keeps none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub earlier: bool,
+}
+
+/// Rows a terminal printed, from top to bottom, as they stood when read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalHistory {
+    pub columns: u16,
+    pub lines: Vec<String>,
+    /// Where these start, while there are more above: what to send as
+    /// [`Call::ReadTerminalHistory::above`] for the page that ends there, on
+    /// this connection or a later one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub above: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1268,16 +1455,20 @@ pub enum SendNow {
     Unknown,
 }
 
-/// A model a conversation can switch to.
+/// A model a conversation can switch to, or an agent start on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelChoice {
-    /// What `conversation.set_model` names.
+    /// What `conversation.set_model` and `session.start` name.
     pub id: String,
     pub label: String,
     /// The reasoning levels it offers, lowest first; empty when it offers no
     /// choice of level.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasoning: Vec<String>,
+    /// The one of `reasoning` it runs at unless another is chosen, where
+    /// the provider says. Only in [`StartOffer::models`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reasoning: Option<String>,
 }
 
 /// A permission mode, named and described as the desktop names it.

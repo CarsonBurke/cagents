@@ -42,6 +42,10 @@ pub(super) const BYTES: usize = 96 << 20;
 /// A chat retaining more than this goes cold as soon as it hides.
 pub(super) const CHAT_BYTES: usize = 32 << 20;
 
+/// How many more hidden chats, waiting on the person, keep their transcript
+/// but no presentation. Their connections bound each one's size.
+pub(super) const WAITING: usize = 8;
+
 thread_local! {
     static NEXT: Cell<u64> = const { Cell::new(1) };
     static DIRTY: Cell<bool> = const { Cell::new(false) };
@@ -56,7 +60,7 @@ pub(super) fn stamp() -> u64 {
     NEXT.with(Cell::get)
 }
 
-/// Whether a chat went warm since the budget was last applied. Taking it
+/// Whether a stamp was given since the budget was last applied. Taking it
 /// closes the current hide, so chats hidden after it are newer.
 pub(super) fn take_dirty() -> bool {
     let dirty = DIRTY.with(|dirty| dirty.replace(false));
@@ -103,7 +107,8 @@ pub(super) fn over_budget(warm: &[(u64, usize)]) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::super::*;
-    use super::{CHAT_BYTES, CHATS, over_budget};
+    use super::{CHAT_BYTES, CHATS, WAITING, over_budget};
+    use crate::agent::ActivityState;
 
     fn answer(id: &str, text: String) -> Arc<chat::Item> {
         Arc::new(chat::Item {
@@ -168,6 +173,25 @@ mod tests {
             crate::settings::SyntaxTheme::default(),
         );
         (runtime, handle)
+    }
+
+    /// The next publication, in which the agent asks for permission.
+    fn asking(handle: &ClientHandle) -> Snapshot {
+        Snapshot {
+            ready: true,
+            generation: handle.snapshot().generation + 1,
+            waiting: true,
+            items: items(),
+            requests: vec![chat::Request {
+                kind: chat::RequestKind::Approval,
+                id: "approval".into(),
+                title: "Allow Bash?".into(),
+                description: String::new(),
+                fields: Vec::new(),
+                actions: Vec::new(),
+            }],
+            ..Snapshot::default()
+        }
     }
 
     fn revisions(runtime: &Runtime) -> Vec<(String, u64)> {
@@ -355,6 +379,80 @@ mod tests {
         assert!(runtime.cache.is_empty(), "nothing is prepared while hidden");
         assert!(!runtime.preparation.waiting());
         assert_eq!(runtime.snapshot.generation, 2, "its metadata still follows");
+    }
+
+    #[test]
+    fn a_warm_chat_waiting_on_the_person_shows_its_request_as_it_opens() {
+        let (mut runtime, handle) = shown(items());
+        runtime.set_visible(false).unwrap();
+        let before = revisions(&runtime);
+        runtime.follow_waiting(ActivityState::Approval);
+
+        handle.deliver_snapshot_for_test(asking(&handle));
+        runtime.refresh();
+        assert!(runtime.warm_stamp().is_some(), "it keeps its presentation");
+        assert_eq!(revisions(&runtime), before, "nothing is prepared hidden");
+
+        runtime.set_visible(true).unwrap();
+        assert_eq!(runtime.snapshot.requests.len(), 1);
+        assert_eq!(revisions(&runtime), before, "its messages are kept");
+    }
+
+    #[test]
+    fn a_cold_chat_waiting_on_the_person_opens_without_a_read() {
+        let (mut runtime, handle) = shown(items());
+        runtime.set_visible(false).unwrap();
+        runtime.cool();
+        assert!(handle.resident_snapshot_with_clock().is_none());
+
+        runtime.follow_waiting(ActivityState::Approval);
+        handle.deliver_snapshot_for_test(asking(&handle));
+        runtime.refresh();
+        assert!(runtime.cache.is_empty(), "nothing is prepared hidden");
+        assert!(handle.resident_snapshot_with_clock().is_some());
+
+        runtime.set_visible(true).unwrap();
+        assert_eq!(runtime.snapshot.requests.len(), 1);
+        assert_eq!(runtime.snapshot.items.len(), items().len());
+
+        // Answered from elsewhere while hidden, it is an ordinary cold chat.
+        runtime.set_visible(false).unwrap();
+        runtime.cool();
+        assert!(handle.resident_snapshot_with_clock().is_some());
+        runtime.follow_waiting(ActivityState::Working);
+        assert!(handle.resident_snapshot_with_clock().is_none());
+    }
+
+    #[test]
+    fn only_the_chats_waiting_least_long_are_held_for_their_answer() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let mut chats = Vec::new();
+        for _ in 0..WAITING + 2 {
+            let (mut runtime, handle) = shown(items());
+            runtime.set_visible(false).unwrap();
+            runtime.cool();
+            runtime.follow_waiting(ActivityState::Question);
+            handle.deliver_snapshot_for_test(asking(&handle));
+            let card = runtime.target.card;
+            app.cards.insert(card, CardRuntime::Chat(Box::new(runtime)));
+            chats.push(handle);
+            app.trim_warm_chats();
+        }
+        let held: Vec<_> = chats
+            .iter()
+            .map(|handle| handle.resident_snapshot_with_clock().is_some())
+            .collect();
+        assert_eq!(held[..2], [false, false]);
+        assert!(held[2..].iter().all(|held| *held));
+
+        // Whatever else one of those let go publishes, it stays let go.
+        let released = app.cards.values_mut().find_map(|card| match card {
+            CardRuntime::Chat(runtime) if runtime.waiting_stamp().is_none() => Some(runtime),
+            _ => None,
+        });
+        let released = released.unwrap();
+        released.follow_snapshot(ActivityState::Question);
+        assert!(released.waiting_stamp().is_none());
     }
 
     #[test]

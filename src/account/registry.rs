@@ -28,7 +28,9 @@ use std::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{Account, AccountHome, AccountId, Identity, home::Homes, remote::ListHeld};
+use super::{
+    Account, AccountHome, AccountId, Identity, home::Homes, remote::ListHeld, routing::Hold,
+};
 use crate::agent::Provider;
 use crate::model::ProjectId;
 
@@ -498,18 +500,44 @@ impl Registry {
     }
 
     /// The account a new agent of `provider` in `repository` runs on when
-    /// nobody names one, if that is settled before it launches: the
-    /// project's default, unless automatic switching may move it to another
-    /// account at launch, as it does when the person chose no account for
-    /// the project and left switching on.
+    /// nobody names one, if that is settled before it launches: the one the
+    /// person chose for the project. The provider's default is only where
+    /// new work starts first; it goes to another account once that one can
+    /// take no more.
     pub fn fixed_account(
         &self,
         repository: &Path,
         provider: Provider,
         homes: Option<&Homes>,
     ) -> Option<Account> {
-        (!self.automatic(provider) || self.project_choice(repository, provider).is_some())
+        self.project_choice(repository, provider)
+            .is_some()
             .then(|| self.project_default_account(repository, provider, homes))
+    }
+
+    /// How firmly a conversation of `provider` in `repository` holds to the
+    /// account it runs on, given what its launch `recorded`. `account` is
+    /// that account, if it is listed.
+    pub fn hold(
+        &self,
+        repository: Option<&Path>,
+        provider: Provider,
+        account: Option<&Account>,
+        recorded: Option<Hold>,
+    ) -> Hold {
+        if repository.is_some_and(|path| self.project_choice(path, provider).is_some()) {
+            return Hold::Pinned;
+        }
+        recorded.unwrap_or_else(|| {
+            // Launched before cagents kept this. Only the reader's default
+            // can be told from an account picked for the conversation.
+            if !self.automatic(provider) && account.is_some_and(|account| self.is_default(account))
+            {
+                Hold::Preferred
+            } else {
+                Hold::Pinned
+            }
+        })
     }
 
     /// The account used for new work in `project`, inheriting the global
@@ -563,6 +591,13 @@ impl Registry {
             .get(&project_key(repository))?
             .get(provider.executable())
             .map(String::as_str)
+    }
+
+    /// Whether any project chose an account of `provider` for its own work.
+    pub fn projects_choose(&self, provider: Provider) -> bool {
+        self.project_defaults
+            .values()
+            .any(|choices| choices.contains_key(provider.executable()))
     }
 
     pub fn is_project_default(&self, repository: &Path, account: &Account) -> bool {

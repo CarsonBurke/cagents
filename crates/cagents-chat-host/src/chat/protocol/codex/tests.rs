@@ -166,7 +166,7 @@ fn unverified_owned_image_history_never_reads_or_replays_a_coincident_device_pat
             assert_eq!(items.len(), 2, "unverified marker remains literal");
             assert!(matches!(&items[0].content, ItemContent::Text { text, .. } if text == &marker));
             assert!(
-                matches!(&items[1].content, ItemContent::Image { path, reference: None, description } if path.is_empty() && description.contains("originating device")),
+                matches!(&items[1].content, ItemContent::Image { path, reference: None, description, .. } if path.is_empty() && description.contains("originating device")),
                 "even a real coincident local file is not preview authority"
             );
             let mut step = Step::default();
@@ -258,7 +258,7 @@ fn referenced_image_is_real_provider_input_and_survives_history_and_queue() {
             matches!(&items[0].content, ItemContent::Text { text: restored, .. } if restored == &text)
         );
         assert!(
-            matches!(&items[1].content, ItemContent::Image { reference: Some(restored), path, description } if restored == &reference && path == attachment.path.to_str().unwrap() && description == &reference.label())
+            matches!(&items[1].content, ItemContent::Image { reference: Some(restored), path, description, .. } if restored == &reference && path == attachment.path.to_str().unwrap() && description == &reference.label())
         );
         let mut step = Step::default();
         adapter

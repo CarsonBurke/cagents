@@ -4,7 +4,7 @@
 //! only when a free conditional probe says it may have changed; a checked-out
 //! branch whose pull request someone else opened costs one cached lookup.
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -27,9 +27,11 @@ const AUTHORED: u16 = 100;
 /// Their open pull requests, read again with review and check state, which
 /// GitHub computes per pull request and so is asked for only where it shows.
 const OPEN: u16 = 50;
-/// Someone else's open pull requests read again per poll with every check,
-/// which the batched branch lookup doesn't list; the rest wait their turn.
-const OTHERS_DETAILED_PER_POLL: usize = 4;
+/// How long one request for the checks of someone else's open pull requests
+/// may take.
+const OTHERS_CHECKS_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long one whose checks went unread waits to be asked about again.
+const OTHERS_UNREAD_FOR: Duration = Duration::from_secs(5 * 60);
 /// How long someone else's open pull request stands. A merged one stands
 /// while its branch stays at the commit it was found for.
 const OTHERS_FOUND_FOR: Duration = Duration::from_secs(15 * 60);
@@ -41,6 +43,8 @@ const REPOSITORY_FOR: Duration = Duration::from_secs(60 * 60);
 /// Checks GitHub doesn't date are read again at least this often while
 /// someone reads the project, such as a rerun of a finished check.
 const RELIST_WATCHED: Duration = Duration::from_secs(5 * 60);
+/// How many readings in a row wait for GitHub to say what merges cleanly.
+const MERGES_SETTLE_IN: u8 = 3;
 const RELIST_UNWATCHED: Duration = Duration::from_secs(30 * 60);
 /// A probe GitHub refused, such as for a repository with issues disabled, is
 /// asked again after this.
@@ -134,22 +138,25 @@ impl Snapshot {
     /// The pull request a local branch is for: the one at its exact commit,
     /// else an open one, else the most recently updated.
     pub fn for_branch(&self, branch: &str, local_oid: Option<&str>) -> Option<&PullRequest> {
-        let candidates = || {
-            self.pull_requests
-                .iter()
-                .chain(self.others.get(branch))
-                .filter(move |pull_request| {
-                    pull_request.head_ref_name == branch
-                        && self
-                            .remotes
-                            .iter()
-                            .any(|remote| pull_request.belongs_to_head(remote))
-                })
-        };
+        let candidates = || self.of_branch(branch);
         candidates()
             .find(|pull_request| local_oid.is_some_and(|oid| pull_request.head_ref_oid == oid))
             .or_else(|| candidates().find(|pull_request| pull_request.state.0 == "OPEN"))
             .or_else(|| candidates().next())
+    }
+
+    /// The pull requests opened from `branch` of one of the project's remotes.
+    pub fn of_branch<'a>(&'a self, branch: &str) -> impl Iterator<Item = &'a PullRequest> {
+        self.pull_requests
+            .iter()
+            .chain(self.others.get(branch))
+            .filter(move |pull_request| {
+                pull_request.head_ref_name == branch
+                    && self
+                        .remotes
+                        .iter()
+                        .any(|remote| pull_request.belongs_to_head(remote))
+            })
     }
 
     /// Someone else's pull request for a checked-out branch, as read.
@@ -235,6 +242,8 @@ pub(super) struct Memory {
     /// Branch to when someone else's pull request was last looked up, at
     /// which head, and what was found.
     others: BTreeMap<String, OtherLookup>,
+    /// Which of those pull requests' checks went unread, and when.
+    unread: BTreeMap<u64, Instant>,
     listings: Listings,
     listing: Option<ListingLease>,
 }
@@ -244,6 +253,7 @@ impl Memory {
         Self {
             repository: None,
             others: BTreeMap::new(),
+            unread: BTreeMap::new(),
             listings,
             listing: None,
         }
@@ -266,6 +276,7 @@ impl Memory {
             .is_some_and(|(previous, _, _)| *previous != repository)
         {
             self.others.clear();
+            self.unread.clear();
             self.listing = None;
         }
         self.repository = Some((repository, remotes, Instant::now()));
@@ -320,6 +331,7 @@ impl Memory {
                 read_at,
                 pull_requests: snapshot.pull_requests.clone(),
                 failed_check_pages: HashSet::new(),
+                unsettled_merges: u8::from(snapshot.pull_requests.iter().any(merge_unsettled)),
                 viewer: validator.viewer.clone(),
                 probe: Probe::from_etag(validator.etag.clone()),
                 probed_at: None,
@@ -426,6 +438,10 @@ struct Listing {
     pull_requests: Vec<PullRequest>,
     /// Page failures inform refresh cadence only and are never persisted.
     failed_check_pages: HashSet<u64>,
+    /// How many readings in a row GitHub was still working out whether some
+    /// open pull request merges cleanly. Reading that is what sets it to work,
+    /// and the answer moves nothing the probe watches.
+    unsettled_merges: u8,
     /// Who `@me` was, whose pull requests the probe asks about.
     viewer: String,
     probe: Probe,
@@ -457,6 +473,44 @@ impl Listing {
             pull_request.checks_settling(!self.failed_check_pages.contains(&pull_request.number))
         })
     }
+
+    /// Whether GitHub should know by the next poll what it was still working
+    /// out. One that never says is not asked again before the listing is old.
+    fn merges_settling(&self) -> bool {
+        (1..=MERGES_SETTLE_IN).contains(&self.unsettled_merges)
+    }
+
+    /// Follows `previous`, whose answers on merging stand for the same commits
+    /// while GitHub works them out again, as it does once the base moves.
+    fn follow(&mut self, previous: &Self) {
+        if self.unsettled_merges == 0 {
+            return;
+        }
+        self.unsettled_merges = previous.unsettled_merges.saturating_add(1);
+        let known = previous
+            .pull_requests
+            .iter()
+            .filter(|known| known.merges_cleanly().is_some())
+            .map(|known| (known.number, known))
+            .collect::<BTreeMap<_, _>>();
+        for pull_request in &mut self.pull_requests {
+            if merge_unsettled(pull_request)
+                && let Some(known) = known.get(&pull_request.number)
+                && known.head_ref_oid == pull_request.head_ref_oid
+            {
+                pull_request.mergeable.clone_from(&known.mergeable);
+            }
+        }
+    }
+}
+
+/// Whether GitHub is still working out if a pull request merges cleanly.
+fn merge_unsettled(pull_request: &PullRequest) -> bool {
+    pull_request.state.0 == "OPEN"
+        && pull_request
+            .mergeable
+            .as_ref()
+            .is_some_and(|mergeable| mergeable.0 == "UNKNOWN")
 }
 
 impl Listing {
@@ -722,56 +776,133 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
             None => {}
         }
     }
-    if ask.is_empty() {
-        return;
-    }
-    let reading = crate::github::Reading::start();
-    let answers = gh.resolve_branch_heads(&snapshot.repository, &ask, cancellation);
-    let read = reading.finish();
-    let mut detailed = 0;
-    for (head, answer) in ask.into_iter().zip(answers) {
-        let found = match answer {
-            // The board counts an open pull request's checks, so it is read
-            // again with them when the batch answer omitted check details.
-            // A shared cross-process cache hit populated by `gh pr view` or
-            // a sibling listing already carries `status_check_rollup`.
-            crate::github::BranchPullRequest::Found(found) if needs_detailed_view(&found) => {
-                if detailed == OTHERS_DETAILED_PER_POLL {
-                    // Shown as the batch read it until its turn comes.
-                    snapshot.insert_other(&head.branch, *found, read);
-                    continue;
+    if !ask.is_empty() {
+        let reading = crate::github::Reading::start();
+        let answers = gh.resolve_branch_heads(&snapshot.repository, &ask, cancellation);
+        let read = reading.finish();
+        for (head, answer) in ask.into_iter().zip(answers) {
+            let found = match answer {
+                crate::github::BranchPullRequest::Found(mut found) => {
+                    found.summarize();
+                    if let Some((_, _, Some((held, _)))) = memory.others.get(&head.branch) {
+                        keep_details(&mut found, held);
+                    }
+                    Some((*found, read))
                 }
-                detailed += 1;
-                let reading = crate::github::Reading::start();
-                // A read that fails is retried next poll, showing what the
-                // batch read meanwhile.
-                let Ok(full) =
-                    crate::github::PullRequestKey::new(snapshot.repository.clone(), found.number)
-                        .map_err(crate::github::GitHubError::from)
-                        .and_then(|key| gh.view(&key, cancellation))
-                else {
-                    snapshot.insert_other(&head.branch, *found, read);
-                    continue;
-                };
-                Some((full, reading.finish()))
+                crate::github::BranchPullRequest::Missing => None,
+                // Asked again next poll; the cards stand.
+                crate::github::BranchPullRequest::Unanswered => continue,
+            };
+            memory.others.insert(
+                head.branch.clone(),
+                (Instant::now(), head.head_oid, found.clone()),
+            );
+            if let Some((found, read)) = found {
+                snapshot.insert_other(&head.branch, found, read);
             }
-            crate::github::BranchPullRequest::Found(found) => Some((*found, read)),
-            crate::github::BranchPullRequest::Missing => None,
-            // Asked again next poll; the cards stand.
-            crate::github::BranchPullRequest::Unanswered => continue,
-        };
-        memory.others.insert(
-            head.branch.clone(),
-            (Instant::now(), head.head_oid, found.clone()),
+        }
+    }
+    list_other_checks(gh, memory, snapshot, cancellation);
+}
+
+/// Reads each check of someone else's open pull requests, which the board
+/// counts and a branch's answer only sums up: a batch of them per poll, and
+/// one whose checks went unread before, alone, since it may be what fails a
+/// batch. Until read, each shows what its branch's answer said.
+fn list_other_checks<E: crate::repository::ProcessExecutor>(
+    gh: &GitHubService<E>,
+    memory: &mut Memory,
+    snapshot: &mut Snapshot,
+    cancellation: &CancellationToken,
+) {
+    let lacking = snapshot
+        .others
+        .values()
+        .filter(|found| lacks_checks(found))
+        .map(|found| found.number)
+        .collect::<BTreeSet<_>>();
+    memory.unread.retain(|number, _| lacking.contains(number));
+    let first = lacking
+        .into_iter()
+        .filter(|number| !memory.unread.contains_key(number))
+        .take(crate::github::PULL_REQUEST_CHECKS_BATCH)
+        .collect::<Vec<_>>();
+    let again = memory
+        .unread
+        .iter()
+        .min_by_key(|(_, at)| **at)
+        .filter(|(_, at)| at.elapsed() >= OTHERS_UNREAD_FOR)
+        .map(|(number, _)| *number)
+        .into_iter()
+        .collect::<Vec<_>>();
+    for numbers in [first, again] {
+        if numbers.is_empty() || cancellation.is_cancelled() {
+            continue;
+        }
+        let reading = crate::github::Reading::start();
+        let (answers, _) = gh.view_numbered_with_checks(
+            &snapshot.repository,
+            &numbers,
+            OTHERS_CHECKS_TIMEOUT,
+            cancellation,
         );
-        if let Some((found, read)) = found {
-            snapshot.insert_other(&head.branch, found, read);
+        let read = reading.finish();
+        for (number, answer) in numbers.into_iter().zip(answers) {
+            let crate::github::Numbered::PullRequest(full) = answer else {
+                memory.unread.insert(number, Instant::now());
+                continue;
+            };
+            memory.unread.remove(&number);
+            for (branch, (_, _, found)) in &mut memory.others {
+                if found
+                    .as_ref()
+                    .is_some_and(|(found, _)| found.number == number)
+                {
+                    *found = Some(((*full).clone(), read));
+                    snapshot.insert_other(branch, (*full).clone(), read);
+                }
+            }
         }
     }
 }
 
-fn needs_detailed_view(found: &PullRequest) -> bool {
-    found.state.0 == "OPEN" && found.status_check_rollup.is_none()
+/// Leaves `found`, a branch's answer, what `held` has beyond it until that is
+/// read again: what its description says, and the list of its checks while
+/// they are the same commit's and come to the same. A list that lacks some
+/// could lack the one that failed, which only the summary would then say.
+fn keep_details(found: &mut PullRequest, held: &PullRequest) {
+    if found.number != held.number {
+        return;
+    }
+    if found.summary.is_none() {
+        found.summary.clone_from(&held.summary);
+    }
+    let summed = found
+        .check_summaries()
+        .first()
+        .map(|check| check.state.clone());
+    if lacks_checks(found)
+        && found.head_ref_oid == held.head_ref_oid
+        && summed.is_some()
+        && summed == held.status_check_state
+        && !held.has_unlisted_checks()
+    {
+        found
+            .status_check_rollup
+            .clone_from(&held.status_check_rollup);
+    }
+}
+
+/// Whether `found` is open and says at most what its checks come to, as a
+/// branch's answer does. An answer that names them has their state too, or an
+/// empty list when there are none.
+fn lacks_checks(found: &PullRequest) -> bool {
+    found.state.0 == "OPEN"
+        && found.status_check_state.is_none()
+        && found
+            .status_check_rollup
+            .as_ref()
+            .is_none_or(|checks| !checks.is_empty())
 }
 
 /// The user's pull requests, read again only when GitHub says they may have
@@ -859,6 +990,7 @@ fn listing<E: crate::repository::ProcessExecutor>(
         && freshness != Freshness::Fresh
         && previous.at.elapsed() < relist_after(freshness)
         && !previous.checks_settling()
+        && !previous.merges_settling()
     {
         previous.probe = probe.clone();
         let pull_requests = previous.pull_requests.clone();
@@ -882,6 +1014,7 @@ fn listing<E: crate::repository::ProcessExecutor>(
             Ok((read.pull_requests, None, None))
         }
         Ok(mut read) => {
+            read.follow(&previous);
             // A validator is for one viewer's pull requests, and one read
             // that shows what the probe saw.
             if read.viewer != previous.viewer
@@ -961,10 +1094,12 @@ fn read_listing<E: crate::repository::ProcessExecutor>(
     if cancellation.is_cancelled() {
         return Err("GitHub listing was cancelled".to_owned().into());
     }
+    let pull_requests = merge(read.all, read.open);
     Ok(Listing {
         at: Instant::now(),
         read_at,
-        pull_requests: merge(read.all, read.open),
+        unsettled_merges: u8::from(pull_requests.iter().any(merge_unsettled)),
+        pull_requests,
         failed_check_pages: read.failed_check_pages,
         viewer: read.viewer,
         probe,
@@ -1040,7 +1175,6 @@ pub(super) fn interval(watched: bool, failures: u32) -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
 
     use std::sync::Arc;
 
@@ -1078,8 +1212,9 @@ mod tests {
     }
 
     /// Answers branch lookups from merged pull request 1 on `merged-*`
-    /// branches and open pull request 2 on `open`, and a `gh pr view` of
-    /// the open one with its checks, naming each request.
+    /// branches and an open pull request on each `open-*`, with what its
+    /// checks come to, and a read by number with each check, unless it asks
+    /// about 90, naming each request.
     #[derive(Default)]
     struct Others(Mutex<Vec<String>>);
 
@@ -1103,34 +1238,52 @@ mod tests {
                     "headRepository": {"name": "repo", "owner": {"login": "me"}},
                 })
             };
-            let stdout = if arguments.iter().any(|argument| argument == "view") {
-                self.0.lock().unwrap().push("view".into());
-                let mut open = node(2, "open", "OPEN");
-                open["headRepositoryOwner"] = serde_json::json!({"login": "me"});
-                open["statusCheckRollup"] = serde_json::json!([
-                    {"__typename": "StatusContext", "context": "a", "state": "SUCCESS"},
-                    {"__typename": "StatusContext", "context": "b", "state": "FAILURE"},
-                ]);
-                open
-            } else {
-                let mut repository = serde_json::Map::new();
-                for (name, branch) in arguments.iter().filter_map(|argument| {
-                    let (name, branch) = argument.split_once('=')?;
-                    name[1..].parse::<usize>().is_ok().then_some((name, branch))
-                }) {
-                    let nodes = match branch {
-                        "open" => vec![node(2, branch, "OPEN")],
-                        _ if branch.starts_with("merged-") => vec![node(1, branch, "MERGED")],
-                        _ => vec![],
-                    };
-                    repository.insert(name.into(), serde_json::json!({ "nodes": nodes }));
-                }
-                self.0
-                    .lock()
-                    .unwrap()
-                    .push(format!("lookup {}", repository.len()));
-                serde_json::json!({"data": {"repository": repository}})
-            };
+            let checks = arguments
+                .iter()
+                .any(|argument| argument.contains("contexts("));
+            let mut repository = serde_json::Map::new();
+            for (name, value) in arguments.iter().filter_map(|argument| {
+                let (name, value) = argument.split_once('=')?;
+                name[1..].parse::<usize>().is_ok().then_some((name, value))
+            }) {
+                let answer = if checks {
+                    let mut open = node(value.parse().unwrap(), &format!("open-{value}"), "OPEN");
+                    open["__typename"] = "PullRequest".into();
+                    open["body"] = "What it does. The rest of it.".into();
+                    open["commits"] = serde_json::json!({"nodes": [{"commit": {"statusCheckRollup": {
+                    "state": "FAILURE", "contexts": {
+                        "totalCount": 2, "pageInfo": {"hasNextPage": false}, "nodes": [
+                            {"__typename": "StatusContext", "context": "a", "state": "SUCCESS"},
+                            {"__typename": "StatusContext", "context": "b", "state": "FAILURE"},
+                        ]}}}}]});
+                    open
+                } else if let Some(number) = value.strip_prefix("open-") {
+                    let mut open = node(number.parse().unwrap(), value, "OPEN");
+                    open["headRef"] = serde_json::json!({"target": {
+                        "oid": "a", "statusCheckRollup": {"state": "FAILURE"}}});
+                    serde_json::json!({"nodes": [open]})
+                } else if value.starts_with("merged-") {
+                    serde_json::json!({"nodes": [node(1, value, "MERGED")]})
+                } else {
+                    serde_json::json!({"nodes": []})
+                };
+                repository.insert(name.into(), answer);
+            }
+            self.0.lock().unwrap().push(format!(
+                "{} {}",
+                if checks { "checks" } else { "lookup" },
+                repository.len()
+            ));
+            if checks && arguments.iter().any(|argument| argument.ends_with("=90")) {
+                return Ok(ProcessOutput {
+                    success: false,
+                    exit_code: Some(1),
+                    signal: None,
+                    stdout: vec![],
+                    stderr: b"HTTP 502".to_vec(),
+                });
+            }
+            let stdout = serde_json::json!({"data": {"repository": repository}});
             Ok(ProcessOutput {
                 success: true,
                 exit_code: Some(0),
@@ -1155,7 +1308,10 @@ mod tests {
                 )
             })
             .collect::<Vec<_>>();
-        checked_out.push(("/w/open".into(), "open".into(), "a".into()));
+        for number in 2..8 {
+            let branch = format!("open-{number}");
+            checked_out.push((format!("/w/{branch}").into(), branch, "a".into()));
+        }
         checked_out.push(("/w/none".into(), "none".into(), "a".into()));
         let mut memory = Memory::default();
         let poll = |memory: &mut Memory| {
@@ -1184,19 +1340,83 @@ mod tests {
         assert_eq!(requests, ["lookup 50"]);
         assert_eq!(snapshot.others.len(), 50);
         let (requests, snapshot) = poll(&mut memory);
-        assert_eq!(requests, ["lookup 12", "view"]);
-        assert_eq!(snapshot.others.len(), 61);
-        // The open one is read with each of its checks.
-        assert_eq!(snapshot.others["open"].check_summaries().len(), 2);
-        // Finished ones stand however long; the open one and the branch
+        assert_eq!(requests, ["lookup 17", "checks 6"]);
+        assert_eq!(snapshot.others.len(), 66);
+        // The open ones are read with each of their checks, together, though
+        // their branches' answers say what those come to.
+        for number in 2..8 {
+            let open = &snapshot.others[&format!("open-{number}")];
+            assert_eq!(open.check_summaries().len(), 2);
+            // Of its description, only what a card says is kept.
+            assert_eq!(open.summary.as_deref(), Some("What it does."));
+            assert_eq!(open.body, None);
+        }
+        // Finished ones stand however long; the open ones and the branch
         // without one are asked again once theirs expire.
         for (at, ..) in memory.others.values_mut() {
             *at = at.checked_sub(OTHERS_MISSING_FOR).unwrap_or(*at);
         }
         let (requests, snapshot) = poll(&mut memory);
-        assert_eq!(requests, ["lookup 2", "view"]);
-        assert_eq!(snapshot.others.len(), 61);
+        assert_eq!(requests, ["lookup 7", "checks 6"]);
+        assert_eq!(snapshot.others.len(), 66);
         assert!(poll(&mut memory).0.is_empty());
+    }
+
+    /// One pull request GitHub can't list the checks of keeps no other's from
+    /// being listed, and is not asked about every poll.
+    #[test]
+    fn checks_that_cannot_be_read_hold_up_no_others() {
+        let executor = Arc::new(Others::default());
+        let gh = GitHubService::new("gh", executor.clone());
+        let checked_out = [2, 3, 90].map(|number| {
+            let branch = format!("open-{number}");
+            (
+                PathBuf::from(format!("/w/{branch}")),
+                branch,
+                "a".to_owned(),
+            )
+        });
+        let mut memory = Memory::default();
+        let mut poll = |waited: bool| {
+            if waited {
+                for at in memory.unread.values_mut() {
+                    *at -= OTHERS_UNREAD_FOR;
+                }
+            }
+            let mut snapshot = Snapshot {
+                repository: key("me"),
+                remotes: vec![key("me")],
+                pull_requests: vec![],
+                others: BTreeMap::new(),
+                read: None,
+                others_read: BTreeMap::new(),
+                validator: None,
+            };
+            look_up_others(
+                &gh,
+                &checked_out,
+                &mut memory,
+                &mut snapshot,
+                |_, _| Some(key("me")),
+                &CancellationToken::new(),
+            );
+            let counts = [2, 3, 90].map(|number| {
+                snapshot.others[&format!("open-{number}")]
+                    .check_summaries()
+                    .len()
+            });
+            (std::mem::take(&mut *executor.0.lock().unwrap()), counts)
+        };
+        // Each still shows what its checks come to.
+        assert_eq!(
+            poll(false),
+            (vec!["lookup 3".into(), "checks 3".into()], [1, 1, 1])
+        );
+        assert_eq!(poll(false), (vec![], [1, 1, 1]));
+        assert_eq!(poll(true), (vec!["checks 1".into()], [2, 1, 1]));
+        assert_eq!(poll(true), (vec!["checks 1".into()], [2, 2, 1]));
+        assert_eq!(poll(true), (vec!["checks 1".into()], [2, 2, 1]));
+        assert_eq!(poll(false), (vec![], [2, 2, 1]));
     }
 
     #[test]
@@ -1279,6 +1499,8 @@ mod tests {
         updated: std::sync::Mutex<String>,
         lagging: std::sync::atomic::AtomicBool,
         pending: std::sync::atomic::AtomicBool,
+        /// Whether the pull request merges, as GitHub puts it.
+        mergeable: std::sync::Mutex<&'static str>,
         /// How the probe fails, if it does: a status line.
         probe_fails: std::sync::Mutex<Option<&'static str>>,
         listing_fails: std::sync::atomic::AtomicBool,
@@ -1302,6 +1524,7 @@ mod tests {
                 updated: std::sync::Mutex::new(FIRST.into()),
                 lagging: false.into(),
                 pending: false.into(),
+                mergeable: std::sync::Mutex::new("MERGEABLE"),
                 probe_fails: Default::default(),
                 listing_fails: false.into(),
                 cancel_after_listing: false.into(),
@@ -1382,6 +1605,7 @@ mod tests {
                 let listed = self.listed.lock().unwrap().clone();
                 let mut open =
                     serde_json::to_value(pull_request(1, "feature", "a", "OPEN", &listed)).unwrap();
+                open["mergeable"] = (*self.mergeable.lock().unwrap()).into();
                 let mut contexts = serde_json::json!({"nodes": [
                     {"__typename": "CheckRun", "name": "ci", "status": checks, "conclusion": "SUCCESS"}
                 ]});
@@ -1506,6 +1730,54 @@ mod tests {
                 "a check seen running still calls for a fast refresh",
             );
         });
+    }
+
+    /// GitHub works out whether a pull request merges cleanly only once asked,
+    /// again after its base moves, and the probe doesn't see the answer.
+    #[test]
+    fn a_merge_github_is_working_out_is_asked_about_again_a_few_times() {
+        let forge = Forge::new();
+        let gh = GitHubService::new("gh", forge.clone());
+        let repository = key("me");
+        let cancellation = CancellationToken::new();
+        let mut memory = Memory::default();
+        let mut poll = |freshness| {
+            let key = ListingKey {
+                repository: repository.clone(),
+                credential: crate::github_status::credential_fingerprint().unwrap(),
+            };
+            memory.listings.listing_mut(&key, |listing| {
+                listing.probed_at = Some(Instant::now().checked_sub(PROBE_FOR).unwrap());
+            });
+            let (pull_requests, ..) =
+                listing(&gh, &repository, &mut memory, freshness, &cancellation).unwrap();
+            (forge.take(), pull_requests[0].merges_cleanly())
+        };
+        let says = |mergeable| *forge.mergeable.lock().unwrap() = mergeable;
+
+        says("UNKNOWN");
+        assert_eq!(poll(Freshness::Watched), (vec!["listing"], None));
+        says("CONFLICTING");
+        assert_eq!(
+            poll(Freshness::Watched),
+            (vec!["probe", "listing"], Some(false))
+        );
+        assert_eq!(poll(Freshness::Watched), (vec!["probe"], Some(false)));
+
+        // Until GitHub knows better its last answer stands, and one that never
+        // comes is not waited for every poll.
+        says("UNKNOWN");
+        assert_eq!(
+            poll(Freshness::Fresh),
+            (vec!["probe", "listing"], Some(false))
+        );
+        for _ in 0..MERGES_SETTLE_IN {
+            assert_eq!(
+                poll(Freshness::Watched),
+                (vec!["probe", "listing"], Some(false))
+            );
+        }
+        assert_eq!(poll(Freshness::Watched), (vec!["probe"], Some(false)));
     }
 
     #[test]
@@ -1967,6 +2239,7 @@ mod tests {
                 .map(|&(number, updated)| pull_request(number, "a", "a", "OPEN", updated))
                 .collect(),
             failed_check_pages: HashSet::new(),
+            unsettled_merges: 0,
             viewer: "me".into(),
             probed_at: Some(Instant::now()),
             failed: None,
@@ -2191,12 +2464,46 @@ mod tests {
     }
 
     #[test]
-    fn detailed_open_branch_head_skips_redundant_pr_view() {
+    fn a_new_summary_keeps_the_list_held_until_it_is_read_again() {
+        let check = |context: &str, state: &str| serde_json::json!({"__typename": "StatusContext", "context": context, "state": state});
+        let with = |checks: Vec<serde_json::Value>, head: &str| {
+            let mut open = pull_request(7, "feature", head, "OPEN", "2026-10-03T00:00:00Z");
+            open.status_check_rollup =
+                Some(serde_json::from_value(serde_json::Value::Array(checks)).unwrap());
+            open
+        };
+        let mut held = with(vec![check("a", "SUCCESS"), check("b", "FAILURE")], "a");
+        held.status_check_state = Some(RemoteValue("FAILURE".into()));
+        held.summary = Some("What it does.".into());
+        for (state, head, listed) in [
+            ("FAILURE", "a", 2),
+            // It now comes to something else, or is another commit's.
+            ("SUCCESS", "a", 1),
+            ("FAILURE", "b", 1),
+        ] {
+            let mut found = with(vec![check("All checks", state)], head);
+            keep_details(&mut found, &held);
+            assert_eq!(found.check_summaries().len(), listed);
+            assert_eq!(found.summary, held.summary);
+            assert!(lacks_checks(&found), "it is still to be read again");
+        }
+        // The failure is among those not listed, so the summary says it.
+        let mut partial = with(vec![check("a", "SUCCESS")], "a");
+        partial.status_check_state = held.status_check_state.clone();
+        partial.status_check_count = Some(2);
+        let mut found = with(vec![check("All checks", "FAILURE")], "a");
+        keep_details(&mut found, &partial);
+        assert_eq!(found.check_summaries()[0].state.0, "FAILURE");
+    }
+
+    #[test]
+    fn a_shared_answer_that_names_its_checks_is_not_read_again() {
         let mut open = pull_request(7, "feature", "a", "OPEN", "2026-10-03T00:00:00Z");
-        assert!(needs_detailed_view(&open));
+        assert!(lacks_checks(&open));
+        // Listed, there are none.
         open.status_check_rollup = Some(Vec::new());
-        assert!(!needs_detailed_view(&open));
+        assert!(!lacks_checks(&open));
         let merged = pull_request(8, "done", "b", "MERGED", "2026-10-03T00:00:00Z");
-        assert!(!needs_detailed_view(&merged));
+        assert!(!lacks_checks(&merged));
     }
 }
