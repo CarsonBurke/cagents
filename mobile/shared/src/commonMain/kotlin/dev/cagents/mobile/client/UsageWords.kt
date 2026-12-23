@@ -83,7 +83,8 @@ fun limitNotice(wait: LimitWait, provider: String, allowed: Boolean, clock: Loca
         wait.own -> "${wait.account ?: "This chat’s account"} is out of usage."
         // Only while it waits has the computer looked for one with room.
         !allowed || wait.state != LimitWaitState.Waiting -> "This chat ran out of usage."
-        else -> "Every $provider account is out of usage."
+        wait.allOut -> "Every $provider account is out of usage."
+        else -> "No $provider account is known to have usage left."
     }
     fun start(label: String) = LimitOffer(label, LimitWaitChange.Start)
     val stop = LimitOffer("Don’t continue", LimitWaitChange.Stop)

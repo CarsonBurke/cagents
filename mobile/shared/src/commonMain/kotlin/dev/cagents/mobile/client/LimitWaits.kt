@@ -49,6 +49,10 @@ class LimitWaits(
     private var reading: Job? = null
     private var started: TimeMark? = null
 
+    /** When the computer last refused something, and whether it has said since how it goes on. */
+    private var refusedAt: TimeMark? = null
+    private var lookedSince = false
+
     /** Asks how it goes on now. What the person asked for is answered before anything else. */
     fun read() {
         if (_state.value.changing != null) return
@@ -62,6 +66,9 @@ class LimitWaits(
                 // What it last said stays: the screen says when it isn't current.
                 return@launch
             }
+            // The look just after a refusal shows what it was about; a change after that ends it, as time does.
+            val looked = lookedSince
+            lookedSince = true
             _state.update { shown ->
                 if (wait == null) {
                     // It went on, or is about to.
@@ -71,8 +78,10 @@ class LimitWaits(
                         wait = wait,
                         starting = shown.starting && started?.let { it.elapsedNow() < STARTS } == true,
                         unsure = shown.unsure.takeIf { it == LimitWaitChange.Start },
-                        // Connected again; what it said of itself stays until something else is asked.
-                        refused = shown.refused.takeUnless { it is ConnectionLost },
+                        // Connected again, or what it said of itself no longer holds.
+                        refused = shown.refused.takeUnless {
+                            it is ConnectionLost || looked && wait != shown.wait || refusedAt?.let { at -> at.elapsedNow() >= REFUSED } == true
+                        },
                     )
                 }
             }
@@ -94,6 +103,8 @@ class LimitWaits(
                 throw e
             } catch (e: Exception) {
                 val lost = mayHaveBeenDone(e)
+                refusedAt = time.markNow()
+                lookedSince = false
                 _state.value = LimitWaiting(shown.wait, unsure = change.takeIf { lost }, refused = e.takeUnless { lost })
                 // What was refused may be why the answer it had is old, and a lost one may have been carried out.
                 read()
@@ -104,5 +115,8 @@ class LimitWaits(
     private companion object {
         /** How long a conversation asked to go on may take to. */
         val STARTS = 45.seconds
+
+        /** How long a refusal is shown while nothing changes: the computer may do it by now. */
+        val REFUSED = 45.seconds
     }
 }

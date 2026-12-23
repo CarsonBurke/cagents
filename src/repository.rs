@@ -87,6 +87,8 @@ mod discard_checkout;
 pub use discard_checkout::DiscardCheckout;
 #[cfg(feature = "host")]
 pub use discard_checkout::check_checkout_location;
+mod push_preview;
+pub use push_preview::{PushPreview, RemoteBranch};
 mod mention_files;
 pub use mention_files::{
     MAX_MENTION_FILES_BYTES, MENTION_FILES_ARGUMENTS, MentionFilesDigest, MentionFilesRead,

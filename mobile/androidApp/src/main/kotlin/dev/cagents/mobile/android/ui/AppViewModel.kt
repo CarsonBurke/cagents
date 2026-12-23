@@ -35,6 +35,9 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+/** A short message for the person, and the web page it is about, if there is one to open. */
+data class ShortMessage(val text: String, val link: String? = null)
+
 data class PhoneKeyInfo(val openSsh: String, val fingerprint: String, val hardwareBacked: Boolean)
 
 /**
@@ -54,10 +57,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** The computers, in the order they were added. */
     val computers: StateFlow<List<MainViewModel>> = _computers.asStateFlow()
 
-    private val _messages = Channel<String>(Channel.BUFFERED)
+    private val _messages = Channel<ShortMessage>(Channel.BUFFERED)
 
     /** Short messages for a snackbar, such as why an action failed, and with several computers on which. */
-    val messages: Flow<String> = _messages.receiveAsFlow()
+    val messages: Flow<ShortMessage> = _messages.receiveAsFlow()
 
     init {
         // At once for those there are, so the first screen has its computer.
@@ -99,7 +102,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val messages = viewModelScope.launch {
             vm.messages.collect { message ->
                 val name = vm.name.value
-                _messages.send(if (computers.value.size > 1 && name !in message) "$name: $message" else message)
+                _messages.send(if (computers.value.size > 1 && name !in message.text) message.copy(text = "$name: ${message.text}") else message)
             }
         }
         return Held(link, vm, store, messages)
@@ -181,7 +184,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Shared before there is a computer, it waits for one. */
     fun sharedTooEarly() {
-        _messages.trySend("Pair with a computer first. Then choose which chat this goes to.")
+        _messages.trySend(ShortMessage("Pair with a computer first. Then choose which chat this goes to."))
     }
 
     /** The person wants [shared] nowhere. */
@@ -277,7 +280,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 _phoneKey.value = result.map { PhoneKeyInfo(it.key.openSsh, it.key.fingerprint, it.key.hardwareBacked) }
                 val replacement = result.getOrNull() ?: return@launch
                 if (replacement.made) {
-                    _messages.trySend("Made a new key. Pair again with each of your computers, or add the new key there.")
+                    _messages.trySend(ShortMessage("Made a new key. Pair again with each of your computers, or add the new key there."))
                     _newPhoneKeys.trySend(Unit)
                     graph.exportPublicKeyForDevelopment()
                 }

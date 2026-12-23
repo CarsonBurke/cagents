@@ -8,6 +8,7 @@ import dev.cagents.mobile.android.data.ConnectionSettings
 import dev.cagents.mobile.android.data.DismissedProblems
 import dev.cagents.mobile.android.data.Draft
 import dev.cagents.mobile.android.data.DraftKeeper
+import dev.cagents.mobile.android.data.KeptMoves
 import dev.cagents.mobile.android.data.PreferencesSetStore
 import dev.cagents.mobile.android.data.PreferencesTextStore
 import dev.cagents.mobile.android.data.SettledRequests
@@ -28,6 +29,7 @@ import dev.cagents.mobile.client.ConnectFailure
 import dev.cagents.mobile.client.ConnectionLost
 import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.HistorySearch
+import dev.cagents.mobile.client.DefaultChoice
 import dev.cagents.mobile.client.LimitWaits
 import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.client.RequestFailed
@@ -144,9 +146,10 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
-    private val _moved = MutableStateFlow<Map<String, String>>(emptyMap())
+    private val keptMoves = KeptMoves(PreferencesTextStore(app.getSharedPreferences("moves", android.content.Context.MODE_PRIVATE)))
+    private val _moved = MutableStateFlow(keptMoves.of(settings.value.computer).moved)
 
-    /** Sessions that went on under another id while the app ran, oldest first: from the old one to the new. */
+    /** Sessions that went on under another id, also before the app last ended, oldest first: from the old one to the new. */
     internal val moved: StateFlow<Map<String, String>> = _moved.asStateFlow()
 
     /** What writes the draft of each conversation open now, by session. */
@@ -159,7 +162,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
     internal val unconfirmed = UnconfirmedMessages(
         graph.sends,
         graph.drafts,
-    ) { _messages.trySend(it) }
+    ) { _messages.trySend(ShortMessage(it)) }
 
     /** The id [session] goes by now; null when it hasn't changed. */
     internal fun wentTo(session: String): String? = generateSequence(moved.value[session]) { moved.value[it] }.lastOrNull()
@@ -169,14 +172,21 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
 
     /** Follows sessions to their new ids, each with the draft written to it. */
     private suspend fun followMoves() {
-        val moves = SessionMoves()
         var computer = remote.value.computerChanges
+        var moves = SessionMoves(keptMoves.of(settings.value.computer))
+        // A screen shown again after the app restarted may still be of the old one.
+        fun known() {
+            _moved.value = moves.kept.moved
+            _moved.value.forEach { (from, to) -> outgoing.moved(from, to) }
+        }
+        known()
         remote.map { it.sessions to it.computerChanges }.distinctUntilChanged().collect { (sessions, changes) ->
             if (changes != computer) {
                 computer = changes
-                moves.clear()
-                _moved.value = emptyMap()
+                moves = SessionMoves(keptMoves.of(settings.value.computer))
+                known()
             }
+            val before = moves.kept
             val gone = moves.follow(sessions ?: return@collect)
             gone.forEach { (from, to) ->
                 // What was typed a moment ago goes along.
@@ -185,8 +195,8 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
                 outgoing.moved(from, to)
                 unconfirmed.moved(from, to)
             }
-            // One that is back under an earlier id is there, so following never leads round in a circle.
-            if (gone.isNotEmpty()) _moved.update { it - gone.values.toSet() + gone }
+            if (moves.kept != before) keptMoves.keep(settings.value.computer, moves.kept)
+            _moved.value = moves.kept.moved
         }
     }
 
@@ -310,16 +320,15 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
                 .awaitAll()
                 .mapNotNull { it?.ifEmpty { null } }
             if (failures.isEmpty()) {
-                if (unsure > 0) _messages.send("The answer was lost. What wasn’t cleared shows here once the computer is back.")
+                if (unsure > 0) _messages.send(ShortMessage("The answer was lost. What wasn’t cleared shows here once the computer is back."))
                 return@launch
             }
             val why = failures.first()
-            _messages.send(if (notices.size == 1) why else "Couldn't clear ${failures.size} of ${notices.size}. $why")
+            _messages.send(ShortMessage(if (notices.size == 1) why else "Couldn't clear ${failures.size} of ${notices.size}. $why"))
         }
     }
 
     init {
-        viewModelScope.launch { followMoves() }
         // However the computer changes, by hand or by pairing, its own
         // groups and Attention show once its sessions do.
         remote
@@ -335,6 +344,8 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
                 unconfirmed.load(computer)
             }
             .launchIn(viewModelScope)
+        // After those, as what moved meanwhile takes its messages along.
+        viewModelScope.launch { followMoves() }
         // Asked on each connection, until none is left that the computer can say of.
         remote
             .map { it.live && it.supports(Feature.MessageKeys) }
@@ -368,12 +379,12 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
         settings.hosts.mapNotNull { host -> graph.hostKeys.pinned(settings.hostKeyId(host))?.let { host to it } }.toMap()
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
 
-    /** Shows [message] briefly, as for a control the computer can't serve yet. */
-    fun tell(message: String) {
-        _messages.trySend(message)
+    /** Shows [message] briefly, as for a control the computer can't serve yet, with a way to open the web page at [link]. */
+    fun tell(message: String, link: String? = null) {
+        _messages.trySend(ShortMessage(message, link))
     }
 
-    private val _messages = Channel<String>(Channel.BUFFERED)
+    private val _messages = Channel<ShortMessage>(Channel.BUFFERED)
     /** Short messages for a snackbar, such as why an action failed. */
     val messages = _messages.receiveAsFlow()
 
@@ -575,10 +586,10 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
             done(Sending.Failed)
             when {
                 maybe && !looking -> {}
-                maybe -> _messages.send("Your message may have been sent: the computer didn’t confirm it. Check the chat before sending it again.")
+                maybe -> _messages.send(ShortMessage("Your message may have been sent: the computer didn’t confirm it. Check the chat before sending it again."))
                 draft.files.isNotEmpty() && e is RequestFailed && wentTo(session) != null ->
-                    _messages.send("The chat moved while your files were on their way, so your message wasn’t sent. Send it again.")
-                else -> _messages.send(explain(e))
+                    _messages.send(ShortMessage("The chat moved while your files were on their way, so your message wasn’t sent. Send it again."))
+                else -> _messages.send(ShortMessage(explain(e)))
             }
             return@launch
         }
@@ -689,7 +700,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _messages.send(answerFailure(e, computer()))
+                _messages.send(ShortMessage(answerFailure(e, computer())))
             } finally {
                 _answering.update { it - key }
             }
@@ -805,8 +816,16 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
         get() {
             val changes = remote.value.computerChanges
             return accounts?.takeIf { it.first == changes }?.second
-                ?: AccountsReading(viewModelScope, controller::readAccounts).also { accounts = changes to it }
+                ?: AccountsReading(viewModelScope, controller::setDefaultAccount, controller::readAccounts).also { accounts = changes to it }
         }
+
+    /** Has new agents start as [choice] says. */
+    internal fun chooseDefault(choice: DefaultChoice) {
+        val reading = accountsReading
+        act(explain = { e ->
+            if (mayHaveBeenDone(e)) "The answer was lost, so the default account may have changed. Look at which one it is before you choose again." else explain(e)
+        }) { reading.choose(choice) }
+    }
 
     /** Follows how [session]'s conversation goes on once it ran out of usage. A change asked for is seen through, whatever shows meanwhile. */
     internal fun limitWaits(session: String): LimitWaits = LimitWaits(
@@ -909,7 +928,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
             onSuccess()
         } else {
             onFailure()
-            _messages.send(failure)
+            _messages.send(ShortMessage(failure))
         }
     }
 

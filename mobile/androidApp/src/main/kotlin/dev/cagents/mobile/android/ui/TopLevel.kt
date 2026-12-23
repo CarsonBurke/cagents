@@ -84,7 +84,7 @@ fun DestinationScaffold(
 ) {
     val remote by vm.link.collectAsStateWithLifecycle()
     val computer by vm.name.collectAsStateWithLifecycle()
-    CompositionLocalProvider(LocalLive provides remote.live) {
+    CompositionLocalProvider(LocalLive provides remote.live, LocalClockAhead provides remote.clockAhead) {
         DestinationFrame(
             title, "On $computer", snackbar, onChooseComputer, onNewChat, newChatInFull,
             actions = { actions(remote) },
@@ -241,6 +241,10 @@ data class Link(
     val history: Boolean,
     /** Whether the computer tells what its accounts have left, to a phone that may start work. */
     val usage: Boolean,
+    /** Whether the person can choose the account new agents start on. */
+    val accountDefault: Boolean,
+    /** How far the computer's clock is ahead of the phone's; see [RemoteState.clockAhead]. */
+    val clockAhead: Long,
 ) {
     constructor(remote: RemoteState) : this(
         remote.connection,
@@ -257,6 +261,8 @@ data class Link(
         remote.withholds(Feature.Publish),
         remote.supports(Feature.History) && remote.projects != null,
         remote.supports(Feature.Usage),
+        remote.supports(Feature.AccountDefault) && remote.supports(Feature.StartWork),
+        remote.clockAhead,
     )
 }
 

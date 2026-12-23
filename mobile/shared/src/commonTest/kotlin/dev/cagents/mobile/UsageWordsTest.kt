@@ -124,11 +124,16 @@ class UsageWordsTest {
 
     @Test
     fun aWaitingConversationSaysWhenItGoesOn() {
-        val wait = LimitWait(LimitWaitState.Waiting, until = at("2026-11-30T23:30:00Z"), account = "Work")
+        val wait = LimitWait(LimitWaitState.Waiting, until = at("2026-11-30T23:30:00Z"), account = "Work", allOut = true)
         val berlin = clock("2026-11-30T21:00:00Z", hours = 1)
         assertEquals(
             "Every Codex account is out of usage. Continues by itself tomorrow at 00:30, when Work resets.",
             limitNotice(wait, "Codex", allowed = true, berlin).text,
+        )
+        // One that wasn't read may have usage.
+        assertEquals(
+            "No Codex account is known to have usage left. Continues by itself tomorrow at 00:30, when Work resets.",
+            limitNotice(wait.copy(allOut = false), "Codex", allowed = true, berlin).text,
         )
         // A phone that isn't told the accounts can't say every one is out, nor change anything.
         val told = limitNotice(wait.copy(account = null), "Codex", allowed = false, berlin)

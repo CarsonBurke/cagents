@@ -82,6 +82,11 @@ fn the_accounts_are_those_the_desktop_lists_with_every_limit() {
         panic!("{listed:?}");
     };
     assert_eq!((claude.id.as_str(), claude.automatic), ("claude", false));
+    // What the phone chooses a default from, and what following it means.
+    assert_eq!(listed.revision, Some(registry.revision()));
+    assert!(claude.shells);
+    let system = Account::system(Provider::Claude).id().to_string();
+    assert_eq!(claude.accounts[0].id.as_deref(), Some(system.as_str()));
     let [own, side] = &claude.accounts[..] else {
         panic!("{claude:?}");
     };
@@ -153,6 +158,114 @@ fn a_phone_that_cant_start_work_isnt_told_whose_account_a_conversation_waits_for
     let told = limit_wait(wait, false);
     assert_eq!(told.account, None);
     assert_eq!(told.until, Some(NOW + HOUR));
+}
+
+#[test]
+fn every_account_is_out_only_when_each_was_read_so() {
+    let home = tempfile::tempdir().unwrap();
+    let spent = |resets_at| {
+        reading(
+            UsageStatus::Limited,
+            vec![window(WindowKind::Session, "5-hour", 1.0, resets_at)],
+        )
+    };
+    let with_side = |side: &Entry| {
+        let own = spent(NOW + HOUR);
+        let mut registry = Registry::default();
+        all_out(
+            &computer(home.path(), &mut registry, &own, side),
+            Provider::Claude,
+            NOW,
+        )
+    };
+    assert!(with_side(&spent(NOW + 2 * HOUR)));
+    // It may have usage: nobody could say.
+    assert!(!with_side(&reading(UsageStatus::Unavailable, Vec::new())));
+    assert!(!with_side(&reading(UsageStatus::NeedsLogin, Vec::new())));
+    assert!(!with_side(&reading(
+        UsageStatus::Ok,
+        vec![window(WindowKind::Session, "5-hour", 0.4, NOW + HOUR)],
+    )));
+
+    let mut registry = Registry::default();
+    let own = spent(NOW + HOUR);
+    let mut unread = computer(home.path(), &mut registry, &own, &own);
+    unread
+        .entries
+        .retain(|id, _| *id == Account::system(Provider::Claude).id());
+    assert!(!all_out(&unread, Provider::Claude, NOW));
+    // There is none to speak of.
+    assert!(!all_out(&unread, Provider::Codex, NOW));
+}
+
+#[test]
+fn a_default_is_chosen_by_the_accounts_own_id_or_left_to_the_computer() {
+    let chosen = DefaultChoice::of("claude", Some("claude/system"), None, 7).unwrap();
+    assert_eq!(chosen.provider, Provider::Claude);
+    assert_eq!(chosen.revision, 7);
+    assert_eq!(
+        chosen.selection,
+        DefaultSelection::Account(Account::system(Provider::Claude).id())
+    );
+    let automatic = DefaultChoice::of("codex", None, None, 7).unwrap();
+    assert_eq!(automatic.selection, DefaultSelection::Automatic);
+    for (provider, account) in [("telepathy", None), ("claude", Some("Work"))] {
+        let refused = DefaultChoice::of(provider, account, None, 7).err().unwrap();
+        assert_eq!(refused.code, api::ErrorCode::BadRequest);
+    }
+}
+
+/// The CLI's own login keeps its ID and the list its revision.
+#[test]
+fn a_default_chosen_by_one_login_is_not_set_to_another() {
+    let home = tempfile::tempdir().unwrap();
+    let mut registry = Registry::default();
+    let side = reading(UsageStatus::Ok, Vec::new());
+    let signed_in = |email: &str| {
+        let mut own = side.clone();
+        own.identity = Some(Identity {
+            email: Some(email.into()),
+            ..Identity::default()
+        });
+        own
+    };
+    let mut accounts = computer(
+        home.path(),
+        &mut registry,
+        &signed_in("ada@example.com"),
+        &side,
+    );
+    let shown = listed(&accounts, NOW).unwrap();
+    let own = shown.providers[0].accounts[0].clone();
+    let login = own.login.unwrap();
+    assert!(!login.contains("ada"));
+    let revision = shown.revision.unwrap();
+    let choose = |account: Option<&str>, login: Option<&str>, revision| {
+        DefaultChoice::of("claude", account, login.map(str::to_owned), revision).unwrap()
+    };
+    let id = own.id.as_deref();
+    let chosen = choose(id, Some(login.as_str()), revision);
+    assert!(chosen.check(Some(&accounts)).is_ok());
+
+    accounts.entries.insert(
+        Account::system(Provider::Claude).id(),
+        signed_in("grace@example.com"),
+    );
+
+    let refused = chosen.check(Some(&accounts)).unwrap_err();
+    assert_eq!(refused.code, api::ErrorCode::BadRequest);
+    assert_eq!(refused.message, CHANGED);
+    // An older phone doesn't say whom it showed, and is held to the list.
+    let unsaid = choose(id, None, revision);
+    assert!(unsaid.check(Some(&accounts)).is_ok());
+    assert!(unsaid.check(None).is_ok(), "the daemon checks it");
+    let earlier = choose(id, None, revision + 1);
+    assert_eq!(earlier.check(Some(&accounts)).unwrap_err().message, CHANGED);
+    // Leaving it to the computer names nobody.
+    let automatic = choose(None, None, revision);
+    assert!(automatic.check(Some(&accounts)).is_ok());
+    let unread = chosen.check(None).unwrap_err();
+    assert_eq!(unread.code, api::ErrorCode::Unavailable);
 }
 
 #[test]
