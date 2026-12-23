@@ -617,6 +617,20 @@ mod tests {
         assert_eq!(runtime.composer.text().trim_end(), "Other words");
     }
 
+    /// Closed in another window, the chat no longer has the line that keeps
+    /// its reason, so the transcript has it again with the error unchanged.
+    #[test]
+    fn a_reason_returns_to_the_transcript_once_its_line_is_gone() {
+        let (mut app, card, _) = unconnected(Provider::Claude);
+        assert!(chat_runtime(&app, card).connection_failure().is_some());
+        chat_runtime_mut(&mut app, card).closed_elsewhere = true;
+        app.reconcile_chat_failure_presentations();
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.failure_ui.incidents.len(), 1);
+        assert!(!runtime.failure_ui.incidents[0].active_recovery);
+        assert_eq!(runtime.reported_errors().next(), Some(REASON));
+    }
+
     /// Nobody reads a pane off screen, so it opens nothing until shown.
     #[test]
     fn a_hidden_chat_waits_to_be_shown() {

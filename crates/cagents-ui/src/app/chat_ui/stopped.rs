@@ -532,6 +532,12 @@ impl Runtime {
             && self.auth_error().is_none()
     }
 
+    /// Whether that line has the conversation's own error to disclose, so
+    /// the transcript leaves it out.
+    pub(super) fn connection_offer_discloses_error(&self) -> bool {
+        self.own_error().is_some() && self.connection_offer_stands()
+    }
+
     /// Why this chat isn't connected, where the pane's line speaks for it.
     pub(super) fn connection_failure(&self) -> Option<&failure::Incident> {
         self.connection_offer_stands()

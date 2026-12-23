@@ -470,6 +470,9 @@ pub(super) struct State {
     /// for it while the window rejoins the conversation (see
     /// `Runtime::own_error`).
     local_withheld: bool,
+    /// Whether the pane's line above the composer disclosed the local error
+    /// (see `Runtime::connection_offer_discloses_error`).
+    local_disclosed: bool,
     /// The item that closed the transcript when the local error was first
     /// reported, with that error: where a local error that no note places
     /// happened. Kept while the error stands, so later work is drawn after
@@ -1280,6 +1283,7 @@ impl State {
             })
             .map_or(context.as_str(), |index| note_contexts[index].as_str());
         state.local_withheld = runtime.error_withheld();
+        state.local_disclosed = runtime.connection_offer_discloses_error();
         state.local_error = if runtime.failure_ui.local_error.as_deref() == runtime.error.as_deref()
         {
             runtime.failure_ui.local_error.clone()
@@ -1723,6 +1727,7 @@ impl Runtime {
     pub(super) fn reconcile_failure_ui(&mut self) -> bool {
         if self.failure_ui.local_error.as_deref() == self.error.as_deref()
             && self.failure_ui.local_withheld == self.error_withheld()
+            && self.failure_ui.local_disclosed == self.connection_offer_discloses_error()
         {
             return false;
         }
