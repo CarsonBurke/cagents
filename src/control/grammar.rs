@@ -1315,6 +1315,26 @@ mod tests {
         assert!(checked > 100, "only {checked} commands were reached");
     }
 
+    /// Clap writes a required argument group before the positional arguments,
+    /// even one that holds the last of them.
+    #[test]
+    fn what_a_message_is_about_comes_before_it_in_usage() {
+        for (command, usage) in [
+            ("work comments add", "[OPTIONS] <ITEM> [MESSAGE]"),
+            ("work comments edit", "[OPTIONS] <ID> [MESSAGE]"),
+            ("candidates comment", "[OPTIONS] <ID> [MESSAGE]"),
+            (
+                "candidates feedback",
+                "[OPTIONS] <--author|--new-session> <ID> [MESSAGE]",
+            ),
+        ] {
+            let arguments = ["cagents"].into_iter().chain(command.split(' '));
+            let help = Cli::try_parse_from(arguments.chain(["--help"])).unwrap_err();
+            let usage = format!("Usage: cagents {command} {usage}\n");
+            assert!(help.to_string().contains(&usage), "{help}");
+        }
+    }
+
     /// The global options are listed in `cagents --help` alone, yet every
     /// command still takes them in any position and they reach `Cli`.
     #[test]
