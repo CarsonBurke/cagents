@@ -56,10 +56,9 @@ pub enum Goal {
     Answer,
     /// It shows how something would look.
     Mockup,
-    DraftPullRequest,
-    /// Its pull request is ready to merge, which the person does. Only a
-    /// batch offers this.
-    Ready,
+    /// Its pull request is ready to merge, which the person does, or is a
+    /// draft with nothing else against it, which waits for them to look.
+    PullRequest,
     /// Its pull request is merged. The agent merges it; cagents never does.
     Landed,
     /// This version does not know the word, so it starts nothing for it.
@@ -121,20 +120,18 @@ impl Request {
     }
 
     /// Whether the person has yet to look at a result that came at
-    /// `result_at_unix_ms`. A later result asks for another look.
+    /// `result_at_unix_ms`. A later result asks for another look. A pull
+    /// request that is ready to merge waits for that instead.
     pub fn awaits_look(&self, result_at_unix_ms: u64) -> bool {
-        self.goal.ends_with_a_look()
-            && self
-                .seen_at_unix_ms
-                .is_none_or(|seen| seen < result_at_unix_ms)
+        self.seen_at_unix_ms
+            .is_none_or(|seen| seen < result_at_unix_ms)
     }
 }
 
 impl Goal {
-    /// Whether what the agent leaves when it rests is the result, which waits
-    /// for the person to look at it.
-    pub const fn ends_with_a_look(self) -> bool {
-        matches!(self, Self::Answer | Self::Mockup | Self::DraftPullRequest)
+    /// Whether the agent's ended turn is the result, whatever GitHub says.
+    pub const fn ends_with_its_turn(self) -> bool {
+        matches!(self, Self::Answer | Self::Mockup)
     }
 }
 
@@ -180,7 +177,7 @@ mod tests {
             project: "/app/.git".into(),
             words: "Fix this".into(),
             added: None,
-            goal: Goal::Ready,
+            goal: Goal::PullRequest,
             subject: Some(Subject::Issue(key(812))),
             agent: None,
             start: Start::Waiting { until: None },
@@ -197,7 +194,7 @@ mod tests {
             "id": "00000000-0000-0000-0000-000000000001",
             "project": "/app/.git",
             "words": "Fix this",
-            "goal": "ready",
+            "goal": "pull_request",
             "subject": {"issue": {
                 "repository": {
                     "host": "github.com", "port": null, "owner": "acme", "name": "app"
@@ -216,8 +213,7 @@ mod tests {
         for (goal, json) in [
             (Goal::Answer, "answer"),
             (Goal::Mockup, "mockup"),
-            (Goal::DraftPullRequest, "draft_pull_request"),
-            (Goal::Ready, "ready"),
+            (Goal::PullRequest, "pull_request"),
             (Goal::Landed, "landed"),
         ] {
             assert_eq!(serde_json::to_value(goal).unwrap(), json);
@@ -274,9 +270,6 @@ mod tests {
     #[test]
     fn a_result_waits_until_the_person_looked_at_the_latest() {
         let mut request = request();
-        // Whether a pull request is ready is for GitHub to say, not a look.
-        assert!(!request.awaits_look(10));
-        request.goal = Goal::Answer;
         assert!(request.awaits_look(10));
         request.seen_at_unix_ms = Some(10);
         assert!(!request.awaits_look(10));
