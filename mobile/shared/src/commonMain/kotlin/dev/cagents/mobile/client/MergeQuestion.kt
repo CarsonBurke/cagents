@@ -28,8 +28,10 @@ data class MergeQuestion(
     val leftOut: List<String> = emptyList(),
     /** Merge despite what stands against it. */
     val anyway: Boolean = false,
-    /** Why the last attempt, or the last look, came to nothing. */
+    /** Why the last attempt to merge came to nothing. */
     val problem: String? = null,
+    /** Why the computer couldn't be asked, until it answers. */
+    val unasked: String? = null,
     /** The answer to a merge was lost, and nothing since has said that it merged. */
     val lost: Boolean = false,
 ) {
@@ -67,6 +69,7 @@ data class MergeQuestion(
         return copy(
             shown = shown ?: offer.commit,
             doing = Doing.Waiting,
+            unasked = null,
             offer = offer,
             title = message?.title ?: title,
             body = message?.body ?: body,
@@ -102,10 +105,7 @@ data class MergeQuestion(
     }
 }
 
-/**
- * Has the computer ask GitHub where the pull request stands. Why a merge
- * before it failed is kept: it says more than why asking after it did.
- */
+/** Has the computer ask GitHub where the pull request stands. */
 suspend fun askAboutMerge(
     held: MergeQuestion,
     ask: suspend (shown: String?) -> MergeOffer,
@@ -119,7 +119,7 @@ suspend fun askAboutMerge(
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        asking.copy(doing = MergeQuestion.Doing.Unanswered, anyway = false, problem = asking.problem ?: explain(e))
+        asking.copy(doing = MergeQuestion.Doing.Unanswered, anyway = false, unasked = explain(e))
     }
     show(answered)
 }

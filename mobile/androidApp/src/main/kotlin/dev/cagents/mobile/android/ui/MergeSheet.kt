@@ -90,7 +90,8 @@ internal fun MergeSheet(model: WorkItemModel, question: MergeQuestion, number: L
             Heading(mergeHeading(question, number))
             offer?.let { Subject(it) }
             if (unpushed && offer?.merged != true) SheetNote("The computer has commits this pull request lacks. They won't be merged.")
-            question.problem?.let { SheetProblem(it) }
+            // Why a merge failed says more than why asking after it did.
+            (question.problem ?: question.unasked)?.let { SheetProblem(it) }
             Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
                 when {
                     offer == null -> if (question.doing == Doing.Asking) {

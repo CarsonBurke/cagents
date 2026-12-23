@@ -93,6 +93,15 @@ class MergeQuestionTest {
         }
     }
 
+    @Test
+    fun whyItCouldNotBeAskedGoesOnceItCan() = runTest {
+        askAboutMerge(MergeQuestion(), { error("GitHub is away.") }, { it.message.orEmpty() }) { shown += it }
+        assertEquals("GitHub is away.", shown.last().unasked)
+        askAboutMerge(shown.last(), { offer }, { it.message.orEmpty() }) { shown += it }
+        assertNull(shown.last().unasked)
+        assertNotNull(shown.last().confirmed("i"))
+    }
+
     private suspend fun merge(take: suspend () -> WorkDone, ask: suspend () -> MergeOffer): WorkDone? {
         val held = MergeQuestion(anyway = true).taking(offer).copy(anyway = true)
         return mergeConfirmed(assertNotNull(held.confirmed("i")), held, { take() }, { ask() }, { it.message.orEmpty() }) { shown += it }
