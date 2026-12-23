@@ -24,6 +24,7 @@ pub(super) mod account_info;
 pub(super) mod account_selection;
 pub(super) mod account_workload;
 pub(super) mod candidates;
+pub(super) mod usage;
 pub(super) use account_selection::selected_account;
 mod commands;
 pub(super) use commands::{command_recipient_mode, submit_command};
@@ -3503,7 +3504,7 @@ fn suspend_for_update(
         return Ok(());
     }
     let interrupted = super::unfinished::stopping(host, Some(chat), &handle, || {
-        handle.interrupt_owned(run, false)
+        handle.interrupt_for_daemon(run)
     });
     let Err(refusal) = interrupted.map_err(String::from) else {
         return Ok(());

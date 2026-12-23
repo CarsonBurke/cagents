@@ -6,6 +6,11 @@ impl Application for Editor {
     type Message = Message;
     const APP_ID: &'static str = crate::APPLICATION_ID;
 
+    /// Tab brings the control it reaches into view, whichever list holds it.
+    fn on_focus_step(&mut self) -> Task<Message> {
+        cagents_ui_kit::interaction::reveal_focused()
+    }
+
     fn init(mut core: Core, flags: Flags) -> (Self, Task<Message>) {
         core.window.border_padding = Some(0);
         // Before any system theme is applied, so the desktop's theme takes the

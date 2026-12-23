@@ -1017,6 +1017,14 @@ impl Actor {
                 ActorCommand::Interrupt { run, .. } => *run,
                 _ => None,
             };
+            let owner_interrupt = match command {
+                ActorCommand::Interrupt {
+                    by_owner: true,
+                    including_subagents,
+                    ..
+                } => Some(including_subagents),
+                _ => None,
+            };
             // A steer the agent refuses, such as one that reaches a turn
             // before the provider has named it, is the courier's to retry,
             // not the conversation's error.
@@ -1269,6 +1277,7 @@ impl Actor {
                         ActorCommand::Interrupt {
                             run,
                             including_subagents,
+                            by_owner: _,
                         } => {
                             if run.is_some_and(|run| self.execution.active() != Some(run)) {
                                 let _ = refuse(RUN_NO_LONGER_ACTIVE.into());
@@ -1452,6 +1461,8 @@ impl Actor {
             let was_selecting_first_model = self.adapter.first_model_pending();
             let prepared = if scoped_interrupt {
                 self.adapter.interrupt_interactive_turn()
+            } else if let Some(subagents) = owner_interrupt {
+                self.adapter.interrupt_by_owner(interrupted_run, subagents)
             } else if let Some(run) = interrupted_run {
                 self.adapter.interrupt_run(run)
             } else if reader_interrupt {

@@ -1,5 +1,5 @@
 use super::*;
-use crate::interaction::{RowKind, RowMark};
+use crate::interaction::{RowKind, RowMark, focus_row};
 
 /// The selected worktree's Git surface, independent of the focused card kind.
 ///
@@ -2616,28 +2616,37 @@ fn branch_changes_section<'a>(
             rows.push(crate::sticky_tree::Row {
                 depth: file.depth,
                 directory: true,
-                element: panel_row(
-                    format!(
-                        "{} folder {}",
-                        if folded { "Expand" } else { "Collapse" },
-                        file.path.display()
+                element: RowInteraction::listed(
+                    panel_row(
+                        format!(
+                            "{} folder {}",
+                            if folded { "Expand" } else { "Collapse" },
+                            file.path.display()
+                        ),
+                        file.depth,
+                        widget::row::with_children(vec![
+                            crate::file_icon::folder(!folded).into(),
+                            crate::ui_controls::file_label(&*file.chrome.label)
+                                .width(Length::Fill)
+                                .into(),
+                        ])
+                        .spacing(space::XS)
+                        .align_y(Alignment::Center),
+                        Some(SidebarAction::ToggleChangeDirectory {
+                            key: source.key.clone(),
+                            scope,
+                            path: file.path.clone(),
+                        }),
+                        false,
+                        modal_open,
                     ),
-                    file.depth,
-                    widget::row::with_children(vec![
-                        crate::file_icon::folder(!folded).into(),
-                        crate::ui_controls::file_label(&*file.chrome.label)
-                            .width(Length::Fill)
-                            .into(),
-                    ])
-                    .spacing(space::XS)
-                    .align_y(Alignment::Center),
-                    Some(SidebarAction::ToggleChangeDirectory {
-                        key: source.key.clone(),
-                        scope,
-                        path: file.path.clone(),
-                    }),
-                    false,
-                    modal_open,
+                    review_row_mark(
+                        &source.key,
+                        &ReviewScope::Branch,
+                        RowKind::Folder,
+                        &file.path,
+                    ),
+                    None,
                 ),
             });
             continue;
@@ -2654,45 +2663,55 @@ fn branch_changes_section<'a>(
             ChangeKind::Deleted => BadgeTone::Danger,
             _ => BadgeTone::Neutral,
         };
+        let button = panel_row(
+            &*row.label,
+            if flat { 0 } else { file.depth },
+            widget::row::with_children(vec![
+                crate::file_icon::icon(row.entry.path.as_path()).into(),
+                if row.entry.old_path.is_some() {
+                    crate::ui_controls::file_label(&*row.label)
+                        .width(Length::Fill)
+                        .into()
+                } else if flat {
+                    flat_file_label(&row.entry.path, false)
+                } else {
+                    crate::ui_controls::file_label(row.entry.path.file_name())
+                        .width(Length::Fill)
+                        .into()
+                },
+                semantic_caption(&*row.status, tone),
+                design::caption(&*row.counts).into(),
+            ])
+            .spacing(space::XS)
+            .align_y(Alignment::Center),
+            Some(SidebarAction::OpenBranchFile {
+                key: source.key.clone(),
+                path: row.entry.path.clone(),
+                old_path: row.entry.old_path.clone(),
+                base_ref: branch.base_ref.clone(),
+                head: branch.head.clone(),
+                merge_base: branch.merge_base.clone(),
+            }),
+            matches!(&state.panel_selection,
+                Some(PanelSelection {
+                    path, basis: Some(DiffBasis::MergeBaseToHead { base_ref, head, merge_base })
+                }) if path == &row.entry.path && base_ref == &branch.base_ref
+                    && head == &branch.head && merge_base == &branch.merge_base
+            ),
+            modal_open,
+        );
         rows.push(crate::sticky_tree::Row {
             depth: file.depth,
             directory: false,
-            element: panel_row(
-                &*row.label,
-                if flat { 0 } else { file.depth },
-                widget::row::with_children(vec![
-                    crate::file_icon::icon(row.entry.path.as_path()).into(),
-                    if row.entry.old_path.is_some() {
-                        crate::ui_controls::file_label(&*row.label)
-                            .width(Length::Fill)
-                            .into()
-                    } else if flat {
-                        flat_file_label(&row.entry.path, false)
-                    } else {
-                        crate::ui_controls::file_label(row.entry.path.file_name())
-                            .width(Length::Fill)
-                            .into()
-                    },
-                    semantic_caption(&*row.status, tone),
-                    design::caption(&*row.counts).into(),
-                ])
-                .spacing(space::XS)
-                .align_y(Alignment::Center),
-                Some(SidebarAction::OpenBranchFile {
-                    key: source.key.clone(),
-                    path: row.entry.path.clone(),
-                    old_path: row.entry.old_path.clone(),
-                    base_ref: branch.base_ref.clone(),
-                    head: branch.head.clone(),
-                    merge_base: branch.merge_base.clone(),
-                }),
-                matches!(&state.panel_selection,
-                    Some(PanelSelection {
-                        path, basis: Some(DiffBasis::MergeBaseToHead { base_ref, head, merge_base })
-                    }) if path == &row.entry.path && base_ref == &branch.base_ref
-                        && head == &branch.head && merge_base == &branch.merge_base
+            element: RowInteraction::listed(
+                button,
+                review_row_mark(
+                    &source.key,
+                    &ReviewScope::Branch,
+                    RowKind::Item,
+                    &row.entry.path,
                 ),
-                modal_open,
+                None,
             ),
         });
     }
@@ -2975,10 +2994,8 @@ pub(super) fn change_row_mark(
     kind: RowKind,
     path: impl std::hash::Hash,
 ) -> RowMark {
-    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
-    let hasher = BuildHasherDefault::<DefaultHasher>::default();
     RowMark {
-        scope: hasher.hash_one(key),
+        scope: mark_hash(key),
         list: section as u8,
         // Space stages from either of these.
         group: match section {
@@ -2986,9 +3003,64 @@ pub(super) fn change_row_mark(
             section => section,
         } as u8,
         kind,
-        key: hasher.hash_one(path),
+        key: mark_hash(path),
         control: 0,
     }
+}
+
+fn mark_hash(value: impl std::hash::Hash) -> u64 {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    BuildHasherDefault::<DefaultHasher>::default().hash_one(value)
+}
+
+/// [`change_row_mark`] for a row of any list a diff steps through.
+fn review_row_mark(
+    key: &ActiveWorktreeKey,
+    scope: &ReviewScope,
+    kind: RowKind,
+    path: impl std::hash::Hash,
+) -> RowMark {
+    // Apart from every section's own number.
+    const BRANCH: u8 = u8::MAX;
+    const COMMIT: u8 = u8::MAX - 1;
+    let (scope, list) = match scope {
+        ReviewScope::Changes(area) => {
+            return change_row_mark(key, PanelSection::for_area(*area), kind, path);
+        }
+        ReviewScope::Branch => (mark_hash(key), BRANCH),
+        ReviewScope::Commit(oid) => (mark_hash((key, oid)), COMMIT),
+    };
+    RowMark {
+        scope,
+        list,
+        group: list,
+        kind,
+        key: mark_hash(path),
+        control: 0,
+    }
+}
+
+/// Gives the keyboard to the row of `path` in the list named by `scope`, in
+/// the panel whose scrollable is `within`, and brings it into view. While the
+/// row isn't drawn, as in a collapsed folder or on another page, the nearest
+/// folder around it takes the keyboard, or else its list's heading.
+pub fn focus_review_row<T: Send + 'static>(
+    within: Id,
+    key: &ActiveWorktreeKey,
+    scope: &ReviewScope,
+    path: &RepoPath,
+) -> cosmic::iced::Task<T> {
+    let folders = path
+        .as_path()
+        .ancestors()
+        .skip(1)
+        .filter_map(|folder| RepoPath::parse(folder).ok())
+        .map(|folder| review_row_mark(key, scope, RowKind::Folder, folder));
+    let wanted = std::iter::once(review_row_mark(key, scope, RowKind::Item, path))
+        .chain(folders)
+        .chain([review_row_mark(key, scope, RowKind::Heading, ())])
+        .collect();
+    focus_row(within, wanted)
 }
 
 /// The keys a changed file's row answers, as its commands' tips name them.
@@ -3345,7 +3417,7 @@ fn commit_description_style(
 /// Whether the working tree offers a commit: it has changes, or a commit
 /// draft is under way, which stays on screen rather than vanishing with the
 /// last change it was written for.
-fn offers_commit(state: &SidebarState, source: &SourceControlModel) -> bool {
+pub fn offers_commit(state: &SidebarState, source: &SourceControlModel) -> bool {
     let draft = state.commit_draft_for(&source.key);
     source.has_uncommitted_changes()
         || source.concludes_operation()
@@ -4120,6 +4192,7 @@ fn commit_changes_section<'a>(
         }
         Some(Ok(entries)) => {
             column = column.push(design::caption(format!("{} changed files", entries.len())));
+            let scope = ReviewScope::Commit(commit.oid.clone());
             for entry in entries.iter().take(changes.visible_files) {
                 let label = entry.old_path.as_ref().map_or_else(
                     || entry.path.display().into_owned(),
@@ -4130,12 +4203,13 @@ fn commit_changes_section<'a>(
                     ChangeKind::Deleted => BadgeTone::Danger,
                     _ => BadgeTone::Neutral,
                 };
-                column = column.push(panel_row(
+                let button = panel_row(
                     label.clone(),
                     0,
                     widget::row::with_children(vec![
                         crate::file_icon::icon(entry.path.as_path()).into(),
-                        crate::ui_controls::file_label(label).width(Length::Fill)
+                        crate::ui_controls::file_label(label)
+                            .width(Length::Fill)
                             .into(),
                         semantic_caption(change_kind_label(entry.kind), tone),
                         design::caption(crate::repository::line_change_counts(
@@ -4153,6 +4227,11 @@ fn commit_changes_section<'a>(
                     }),
                     matches!(&state.panel_selection, Some(PanelSelection { path, basis: Some(DiffBasis::CommitToParent { oid, .. }) }) if oid == &commit.oid && path == &entry.path),
                     modal_open,
+                );
+                column = column.push(RowInteraction::listed(
+                    button,
+                    review_row_mark(key, &scope, RowKind::Item, &entry.path),
+                    None,
                 ));
             }
             if entries.len() > changes.visible_files {

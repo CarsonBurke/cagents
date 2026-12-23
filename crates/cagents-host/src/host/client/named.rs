@@ -13,8 +13,8 @@ use crate::terminal_ipc::named::{
     MobileSessionsV2, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
     PhoneWatchingReply, PrepareTerminalTranscript, Recorded, RecoverTerminal, RemoveAgentName,
     ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
-    SessionListing, SessionListingV2, TerminalHookActivity, UpdateInterruptionImpact,
-    WorkspaceSequence, WorkspaceSequenceReply,
+    SessionListing, SessionListingV2, TerminalHookActivity, UpdateInterruptionImpact, UsageReport,
+    UsageReportReply, WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 mod accounts;
@@ -24,6 +24,7 @@ mod candidates;
 mod chats;
 mod device;
 mod terminals;
+mod usage;
 mod workspace;
 mod worktrees;
 
@@ -193,6 +194,7 @@ fn dispatch(
         Some(SessionListingV2::CAPABILITY) => {
             agents::list_sessions_v2(host, client_id, frame, proof)
         }
+        Some(UsageReport::CAPABILITY) => usage::report(host, client_id, frame, proof),
         Some(CandidateRevision::CAPABILITY) => candidates::revision(host, client_id, frame, proof),
         Some(CandidateList::CAPABILITY) => candidates::list(host, client_id, frame, proof),
         Some(CandidateSteward::CAPABILITY) => candidates::steward(host, client_id, frame, proof),

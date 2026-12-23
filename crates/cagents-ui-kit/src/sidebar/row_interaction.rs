@@ -722,6 +722,7 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
                     .size()
                     .height
             });
+            let group = layout.bounds();
             for (index, ((child, tree), layout)) in self
                 .children
                 .iter_mut()
@@ -733,9 +734,11 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
                 ))
                 .enumerate()
             {
-                let inset = header_height.filter(|_| index == 1);
-                if let Some(height) = inset {
-                    operation.custom(None, layout.bounds(), &mut RevealInset::Enter(height));
+                let mut inset = header_height.and_then(|height| {
+                    RevealInset::around(index == 0, height, layout.bounds(), group)
+                });
+                if let Some(inset) = &mut inset {
+                    operation.custom(None, layout.bounds(), inset);
                 }
                 child
                     .as_widget_mut()

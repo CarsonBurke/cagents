@@ -1955,6 +1955,7 @@ fn compact_attention_failed_news_is_distinct_from_working_and_unconfirmed_loss()
     let activity = |state| crate::agent::Activity::new(crate::agent::Provider::Codex, state);
     app.sidebar_state
         .set_card_activity(card, activity(crate::agent::ActivityState::Idle));
+    app.refresh_sidebar_channels();
     let summary = app.sidebar_state.project_attention(project);
     assert_eq!((summary.failed, summary.unread), (1, 1));
     assert_eq!(summary.state(), Some(sidebar::AttentionState::Failed));
@@ -1974,6 +1975,7 @@ fn compact_attention_failed_news_is_distinct_from_working_and_unconfirmed_loss()
     assert_eq!((summary.unconfirmed, summary.unread), (1, 1));
     app.sidebar_state
         .set_card_activity(card, activity(crate::agent::ActivityState::Working));
+    app.refresh_sidebar_channels();
     let summary = app.sidebar_state.project_attention(project);
     assert_eq!((summary.unconfirmed, summary.unread), (0, 1));
     assert_eq!(summary.state(), Some(sidebar::AttentionState::Working));

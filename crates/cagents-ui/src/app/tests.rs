@@ -10151,6 +10151,267 @@ mod repository_clone_navigation {
         );
     }
 
+    /// The file whose row in `card`'s inspector has the keyboard once `task`
+    /// has run, and its group, as Enter there says. Drawing the pane blocks on
+    /// an executor of its own, so the test's has to have another thread.
+    fn focused_file(
+        app: &Cagents,
+        card: CardId,
+        size: iced::Size,
+        cache: &mut cosmic::iced::runtime::user_interface::Cache,
+        task: Task<Message>,
+    ) -> Option<(String, ChangeArea)> {
+        use cosmic::iced::futures::FutureExt;
+        use cosmic::iced::runtime::user_interface::UserInterface;
+
+        tokio::task::block_in_place(|| {
+            let mut renderer = headless_renderer();
+            let mut ui = UserInterface::build(
+                app.card_view(card, true, false),
+                size,
+                std::mem::take(cache),
+                &mut renderer,
+            );
+            let mut actions = iced::runtime::task::into_stream(task).expect("a task");
+            // What is left is timers that outlive the test.
+            while let Some(Some(action)) = actions.next().now_or_never() {
+                let iced::runtime::Action::Widget(mut walk) = action else {
+                    continue;
+                };
+                loop {
+                    ui.operate(&renderer, walk.as_mut());
+                    match walk.finish() {
+                        iced::advanced::widget::operation::Outcome::Chain(next) => walk = next,
+                        _ => break,
+                    }
+                }
+            }
+            *cache = ui.into_cache();
+            let enter = KeyPress::named(keyboard::key::Named::Enter).event();
+            let (messages, _) = super::super::pane_inspector::tests::pane_keyboard(
+                app,
+                card,
+                size,
+                cache,
+                Task::none(),
+                &[iced::Event::Keyboard(enter)],
+            );
+            messages.into_iter().find_map(|message| match message {
+                Message::InspectorSidebar(_, SidebarAction::OpenChange { path, area, .. }) => {
+                    Some((path.display().into_owned(), area))
+                }
+                _ => None,
+            })
+        })
+    }
+
+    /// Escape in a comparison opened from the keyboard goes back to its
+    /// file's row in the panel. Once that file is staged, that is its row
+    /// under Staged, or until the pane knows, the row after where it was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn escape_in_a_comparison_returns_to_its_files_row() {
+        use cosmic::iced::runtime::user_interface::Cache;
+
+        let fixture = Fixture::new().await;
+        let (mut app, card) = fixture.app(false, false).await;
+        let size = iced::Size::new(1200.0, 900.0);
+        drop(app.update(Message::Viewport {
+            generation: app.workspace_view_generation,
+            event: WorkspaceViewportEvent::Resized(size.width),
+        }));
+        for name in ["current.txt", "other.txt"] {
+            std::fs::write(fixture.root.join(name), "changed\n").unwrap();
+        }
+        let key = bind_sidebar(&mut app, &fixture, card);
+        app.open_pane_inspector_now(card);
+        assert_eq!(app.sidebar_state.active_worktree(), Some(&key));
+        let read = |app: &mut Cagents| {
+            let snapshot = RepositoryService::system("git")
+                .snapshot_with_options(
+                    &fixture.root,
+                    crate::repository::SnapshotOptions::default(),
+                    &CancellationToken::default(),
+                )
+                .unwrap();
+            app.sidebar_model.source_control =
+                Some(SourceControlModel::ready(key.clone(), &snapshot));
+        };
+        read(&mut app);
+        let mut cache = Cache::new();
+        let mut focused_file =
+            |app: &Cagents, task: Task<Message>| focused_file(app, card, size, &mut cache, task);
+        let open = |path: &str| {
+            Message::InspectorSidebar(
+                card,
+                SidebarAction::OpenChange {
+                    key: key.clone(),
+                    path: RepoPath::parse(path).unwrap(),
+                    area: ChangeArea::Unstaged,
+                },
+            )
+        };
+        let escape = || KeyPress::named(keyboard::key::Named::Escape).message(false);
+        let row = |path: &str, area| Some((path.to_owned(), area));
+        let unstaged = ChangeArea::Unstaged;
+        let stage = |path: &str| {
+            let staged = std::process::Command::new("/usr/bin/git")
+                .env_clear()
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .current_dir(&fixture.root)
+                .args(["add", path])
+                .status()
+                .unwrap();
+            assert!(staged.success());
+        };
+
+        let task = app.update(open("current.txt"));
+        settle(&mut app, task).await;
+        assert_eq!(app.workspace.focused(), Some(card));
+        assert_shows(&app, card, "current.txt", &DiffBasis::IndexToWorktree);
+        let task = app.update(escape());
+        assert_eq!(focused_file(&app, task), row("current.txt", unstaged));
+        assert!(app.input_focus.reviewed.is_none(), "it returns once");
+
+        let task = app.update(open("current.txt"));
+        settle(&mut app, task).await;
+        stage("current.txt");
+        read(&mut app);
+        let task = app.update(escape());
+        assert_eq!(focused_file(&app, task), row("other.txt", unstaged));
+
+        // Once the pane has read the staging too, it compares what was
+        // staged, whose row is under Staged.
+        let task = app.update(open("other.txt"));
+        settle(&mut app, task).await;
+        stage("other.txt");
+        read(&mut app);
+        let refresh = repository_runtime_mut(&mut app, card).refresh_after_mutation(card);
+        settle(&mut app, repository_task(refresh)).await;
+        assert_shows(&app, card, "other.txt", &DiffBasis::HeadToIndex);
+        let task = app.update(escape());
+        assert_eq!(
+            focused_file(&app, task),
+            row("other.txt", ChangeArea::Staged)
+        );
+    }
+
+    /// Escape goes back to the pane a comparison was opened from, but not
+    /// into an inspector closed since.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn escape_in_a_comparison_returns_to_the_pane_it_came_from() {
+        for closed in [false, true] {
+            let fixture = Fixture::new().await;
+            let (mut app, ids, key) = four_panes_first_focused(&fixture);
+            let CardKind::Terminal(session) = &mut app.card_state_mut(ids[0]).unwrap().kind else {
+                unreachable!("the fixture's panes are terminals")
+            };
+            session.launch.working_directory = fixture.root.clone();
+            let source = app.sidebar_model.source_control.clone();
+            app.open_pane_inspector_now(ids[0]);
+            assert_eq!(app.sidebar_state.active_worktree(), Some(&key));
+            app.sidebar_model.source_control = source;
+
+            let task = app.update(Message::InspectorSidebar(
+                ids[0],
+                SidebarAction::OpenChange {
+                    key: key.clone(),
+                    path: RepoPath::parse("other.txt").unwrap(),
+                    area: ChangeArea::Unstaged,
+                },
+            ));
+            let diff = app.workspace.focused().unwrap();
+            assert!(!ids.contains(&diff), "it opened beside the pane");
+            settle(&mut app, task).await;
+            if closed {
+                drop(app.set_pane_inspector_open(ids[0], false));
+                app.settle_pane_inspectors();
+            }
+            let task = app.update(KeyPress::named(keyboard::key::Named::Escape).message(false));
+            assert_eq!(
+                app.workspace.focused(),
+                Some(if closed { diff } else { ids[0] })
+            );
+            if !closed {
+                let row = focused_file(
+                    &app,
+                    ids[0],
+                    iced::Size::new(1200.0, 900.0),
+                    &mut cosmic::iced::runtime::user_interface::Cache::new(),
+                    task,
+                );
+                assert_eq!(row, Some(("other.txt".to_owned(), ChangeArea::Unstaged)));
+            }
+        }
+    }
+
+    /// Escape goes back only from the comparison that was opened with the
+    /// keyboard and those stepped to from it: not from a file opened in the
+    /// same pane since, nor from a comparison something else opened there.
+    #[tokio::test]
+    async fn only_the_comparison_opened_from_the_panel_returns_to_it() {
+        let fixture = Fixture::new().await;
+        let (mut app, card) = fixture.app(false, false).await;
+        for name in ["current.txt", "other.txt"] {
+            std::fs::write(fixture.root.join(name), "changed\n").unwrap();
+        }
+        let key = bind_sidebar(&mut app, &fixture, card);
+        app.open_pane_inspector_now(card);
+        let snapshot = RepositoryService::system("git")
+            .snapshot_with_options(
+                &fixture.root,
+                crate::repository::SnapshotOptions::default(),
+                &CancellationToken::default(),
+            )
+            .unwrap();
+        app.sidebar_model.source_control = Some(SourceControlModel::ready(key.clone(), &snapshot));
+        let path = |name: &str| RepoPath::parse(name).unwrap();
+        let area = ChangeArea::Unstaged;
+        let open = |name: &str| {
+            Message::InspectorSidebar(
+                card,
+                SidebarAction::OpenChange {
+                    key: key.clone(),
+                    path: path(name),
+                    area,
+                },
+            )
+        };
+
+        let task = app.update(open("current.txt"));
+        settle(&mut app, task).await;
+        assert_eq!(app.review_opener(card), Some(card));
+        let task = app.step_review_file(card, true);
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "other.txt", &DiffBasis::IndexToWorktree);
+        assert_eq!(app.review_opener(card), Some(card), "stepped to");
+        // Two presses before the pane shows what the first one opened.
+        drop(app.step_review_file(card, false));
+        let task = app.step_review_file(card, false);
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "current.txt", &DiffBasis::IndexToWorktree);
+        assert_eq!(app.review_opener(card), Some(card), "stepped to twice");
+
+        for name in ["other.txt", "current.txt"] {
+            let task = app.update(open("other.txt"));
+            settle(&mut app, task).await;
+            assert_eq!(app.review_opener(card), Some(card));
+            let task = app.update(Message::Sidebar(SidebarAction::OpenFile {
+                key: key.clone(),
+                path: path(name),
+            }));
+            settle(&mut app, task).await;
+            assert!(app.return_to_review_row().is_none(), "{name} to edit");
+        }
+
+        let task = app.update(open("other.txt"));
+        settle(&mut app, task).await;
+        let task = app.open_working_change(key.clone(), path("other.txt"), area, Some(card));
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "other.txt", &DiffBasis::IndexToWorktree);
+        assert!(app.return_to_review_row().is_none(), "opened from a chat");
+    }
+
     /// Four panes, none of them a repository browser, with the first focused
     /// and Source control bound to the fixture worktree showing other.txt
     /// modified.
@@ -14395,6 +14656,14 @@ fn sidebar_checkouts_wait_for_their_experiment() {
     let mut app = context_inspector_test_app(false);
     let path = writable_settings(&mut app, directory.path());
     let project = ProjectId::new();
+    app.sidebar_model.projects.push(SidebarProject::new(
+        project,
+        RepositoryId::new(),
+        "Fixture".into(),
+        "/fixture".into(),
+        Vec::new(),
+        Vec::new(),
+    ));
     let offers_toggle = |app: &Cagents| {
         app.palette_entries().iter().any(|(_, _, message)| {
             matches!(
@@ -15929,6 +16198,7 @@ fn attention_keeps_channels_the_user_dealt_with_until_hidden() {
         "answering a waiting agent keeps its channel"
     );
     drop(app.update(hide()));
+    app.sidebar_state.unfold_in_progress();
     assert_eq!(
         sidebar::visible_selection_rows(&app.sidebar_model, &app.sidebar_state, false),
         vec![sidebar::SelectionRow::Channel(channel)],

@@ -201,9 +201,13 @@ enum InputPayload {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         steer: bool,
     },
+    /// `by_owner` says someone asked for it; a helper that predates it stops
+    /// the turn and leaves the queue as it did.
     Interrupt {
         run: Option<crate::model::RunId>,
         including_subagents: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        by_owner: bool,
     },
     /// An answer given in the person's place. A helper that predates it
     /// refuses it as unsupported, which leaves the request for the person.

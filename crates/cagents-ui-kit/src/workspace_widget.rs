@@ -1845,7 +1845,11 @@ where
     // when its requested ID changes. Key its entire subtree by worktree so
     // programmatic scroll operations cannot keep targeting the departed strip.
     WorkspaceSurface::new(
-        cosmic::widget::id_container(scrollable, scroll_id.clone()),
+        // Where the panes are scrolled to is the camera's to say.
+        cosmic::widget::id_container(
+            crate::interaction::holds_place(scrollable),
+            scroll_id.clone(),
+        ),
         shortcuts,
         focused_pane,
         viewport_width,

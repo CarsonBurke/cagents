@@ -63,6 +63,7 @@ pub enum Capability {
     SessionListingV2,
     ChatLatest,
     DeviceAccountModels,
+    UsageReport,
 }
 
 impl Capability {
@@ -117,6 +118,7 @@ impl Capability {
         Self::SessionListingV2,
         Self::ChatLatest,
         Self::DeviceAccountModels,
+        Self::UsageReport,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -171,6 +173,7 @@ impl Capability {
             Self::SessionListingV2 => "agent.session_listing.v2",
             Self::ChatLatest => "chat.latest.v1",
             Self::DeviceAccountModels => "device.accounts.models.v1",
+            Self::UsageReport => "usage.report.v1",
         }
     }
 

@@ -3492,7 +3492,9 @@ fn fresh_codex_execution_uses_owned_listener_and_correlated_provider_result() {
                 // The adapter reads Codex's effective configuration for where it compacts.
                 "config/read" => json!({"config":{}}),
                 "model/list" | "skills/list" => json!({"data":[]}),
-                "thread/queue/list" | "thread/list" => json!({"data":[],"nextCursor":null}),
+                "thread/queue/list" | "thread/backgroundTerminals/list" | "thread/list" => {
+                    json!({"data":[],"nextCursor":null})
+                }
                 "turn/start" => {
                     prompts += 1;
                     json!({"turn":{"id":"owned-turn"}})
@@ -3623,7 +3625,9 @@ fn undisplayed_codex_agent_saves_confirmed_thread_before_restart() {
                 // The adapter reads Codex's effective configuration for where it compacts.
                 "config/read" => json!({"config":{}}),
                 "model/list" | "skills/list" => json!({"data":[]}),
-                "thread/queue/list" | "thread/list" => json!({"data":[],"nextCursor":null}),
+                "thread/queue/list" | "thread/backgroundTerminals/list" | "thread/list" => {
+                    json!({"data":[],"nextCursor":null})
+                }
                 "turn/start" => json!({"turn":{"id":"owned-turn"}}),
                 "thread/read" => json!({"thread":{"id":THREAD,"turns":[]}}),
                 method => panic!("unexpected Codex request {method}"),
@@ -4076,7 +4080,10 @@ fn codex_upgrade_relaunch(relaunch: CodexUpgradeRelaunch) {
                     // The adapter reads Codex's effective configuration for where it compacts.
                     "config/read" => json!({"config":{}}),
                     "model/list" | "skills/list" => json!({"data":[]}),
-                    "thread/queue/list" | "thread/list" | "thread/turns/list" => {
+                    "thread/queue/list"
+                    | "thread/backgroundTerminals/list"
+                    | "thread/list"
+                    | "thread/turns/list" => {
                         json!({"data":[],"nextCursor":null})
                     }
                     "turn/start" => {
