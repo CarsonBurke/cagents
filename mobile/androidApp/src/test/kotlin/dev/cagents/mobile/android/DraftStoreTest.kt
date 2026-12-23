@@ -9,15 +9,20 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.time.Duration.Companion.days
 
 private const val HOME = "desk\u0000me"
+
+/** Of "warning: unused". */
+private const val SHA = "129831a9aa9711d9aff794e6049fef4809c47502938bcb9a785957eae01eed02"
 
 class DraftStoreTest {
     private val dir: File = Files.createTempDirectory("drafts").toFile()
@@ -67,6 +72,53 @@ class DraftStoreTest {
         assertEquals(1, files().size)
     }
 
+    private fun DraftStore.takes(name: String, content: String, limit: Long = 1000) =
+        take(name, limit, content.byteInputStream())
+
+    @Test
+    fun aPickedFileIsReadInPartsUntilNoDraftNamesIt() {
+        val drafts = store()
+        val log = drafts.takes("build.log", "warning: unused")!!
+        val notes = drafts.takes("notes.pdf", "%PDF")!!
+        assertEquals(SHA, log.sha256)
+        drafts.save(HOME, "s", Draft("Look", files = listOf(log, notes)))
+        // Typing, and the app ending, keep them.
+        drafts.save(HOME, "s", Draft("Look at", files = listOf(log, notes)))
+        val later = store()
+        assertEquals(Draft("Look at", files = listOf(log, notes)), later.load(HOME, "s"))
+        assertEquals("unused", later.read(log, 9, 6).decodeToString())
+        // One is taken off, and the other goes with the message.
+        later.save(HOME, "s", Draft("Look at", files = listOf(log)))
+        assertFailsWith<IOException> { later.read(notes, 0, 1) }
+        later.forget(HOME, "s", Draft("Look at", files = listOf(log)))
+        assertEquals(emptyList<String>(), files())
+    }
+
+    @Test
+    fun aFileMovedToAnotherConversationsDraftStays() {
+        val drafts = store()
+        val log = drafts.takes("build.log", "warning")!!
+        val draft = Draft("Look", files = listOf(log))
+        drafts.save(HOME, "a", draft)
+        drafts.save(HOME, "b", draft)
+        drafts.forget(HOME, "a", draft)
+        assertEquals("warning", drafts.read(log, 0, 7).decodeToString())
+    }
+
+    @Test
+    fun aFileTooLargeOrEmptyLeavesNothingAndOneNoDraftKeptGoesInTime() {
+        val drafts = store()
+        assertNull(drafts.takes("core.bin", "12345", limit = 4))
+        assertEquals(0L, drafts.takes("empty.txt", "")!!.size)
+        assertEquals(emptyList<String>(), files())
+        val stray = drafts.takes("build.log", "warning")!!
+        drafts.save(HOME, "s", Draft("a"))
+        assertEquals("w", drafts.read(stray, 0, 1).decodeToString())
+        clock += 2.days.inWholeMilliseconds
+        drafts.save(HOME, "s", Draft("ab"))
+        assertFailsWith<IOException> { drafts.read(stray, 0, 1) }
+    }
+
     @Test
     fun aDraftKeepsSeveralPhotosInOrderAndLetsOneGo() {
         val drafts = store()
@@ -80,7 +132,7 @@ class DraftStoreTest {
         assertEquals(Draft("two", two), store().load(HOME, "s"))
         assertEquals(3, files().size)
         drafts.save(HOME, "s", Draft())
-        assertEquals(emptyList(), files())
+        assertEquals(emptyList<String>(), files())
     }
 
     @Test
@@ -106,7 +158,7 @@ class DraftStoreTest {
         store().save(HOME, "s", Draft("half a thought", listOf(ImageAttachment("p.png", "AAAA"))))
         store().save(HOME, "s", Draft())
         assertNull(store().load(HOME, "s"))
-        assertEquals(emptyList(), files())
+        assertEquals(emptyList<String>(), files())
     }
 
     @Test

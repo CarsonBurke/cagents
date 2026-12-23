@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import dev.cagents.mobile.android.data.CollapsedGroups
 import dev.cagents.mobile.android.data.ConnectionSettings
 import dev.cagents.mobile.android.data.DismissedProblems
+import dev.cagents.mobile.android.data.DraftFile
 import dev.cagents.mobile.android.data.DraftKeeper
 import dev.cagents.mobile.android.data.PreferencesSetStore
 import dev.cagents.mobile.android.data.PreferencesStartStore
@@ -505,7 +506,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Sends a message; [done] says whether the computer took it. */
     fun send(session: String, text: String, mode: SendMode, images: List<ImageAttachment>, done: (Boolean) -> Unit) =
-        act(onSuccess = { done(true) }, onFailure = { done(false) }) { controller.send(session, text, mode, images) }
+        act(onSuccess = { done(true) }, onFailure = { done(false) }, explain = ::explainUnsent) { controller.send(session, text, mode, images) }
+
+    /** [send] with [files], which go to the computer first; see [RemoteController.sendFiles]. */
+    fun sendFiles(
+        session: String,
+        text: String,
+        mode: SendMode,
+        images: List<ImageAttachment>,
+        files: List<DraftFile>,
+        progress: (Float?) -> Unit,
+        done: (Boolean) -> Unit,
+    ) = act(onSuccess = { done(true) }, onFailure = { done(false) }, explain = ::explainUnsent) {
+        controller.sendFiles(session, text, mode, images, files.map(drafts::outgoing), progress)
+    }
+
+    /** Why a message is still a draft: one the connection was lost under may have arrived. */
+    private fun explainUnsent(e: Exception): String =
+        if (e is ConnectionLost && !e.unsent) {
+            "The connection was lost before the computer answered. Your message may have arrived: check the conversation before sending it again."
+        } else {
+            explain(e)
+        }
 
     /** Where drafts are kept: for each conversation of each computer, in order, outliving screens. */
     val drafts get() = graph.drafts

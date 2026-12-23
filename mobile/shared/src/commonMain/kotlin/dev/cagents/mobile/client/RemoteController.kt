@@ -7,6 +7,8 @@ import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.RemoteError
 import dev.cagents.mobile.protocol.Event
 import dev.cagents.mobile.protocol.Feature
+import dev.cagents.mobile.protocol.MAX_STAGED_BYTES
+import dev.cagents.mobile.protocol.MAX_UPLOAD_FILES
 import dev.cagents.mobile.protocol.MAX_UPLOAD_IMAGES
 import dev.cagents.mobile.protocol.FieldAnswer
 import dev.cagents.mobile.protocol.QuickAnswer
@@ -61,6 +63,8 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
+import kotlin.uuid.ExperimentalUuidApi
+import kotlin.uuid.Uuid
 
 sealed interface ConnectionState {
     /** Not connecting: not started, or stopped while the app is in the background. */
@@ -517,6 +521,51 @@ class RemoteController(
         )
     }
 
+    /**
+     * Sends [text] with [files], and [images], in one message. The files go
+     * first, in parts, which [progress] follows from 0 to 1; until it is null
+     * nothing has been said to the agent, and cancelling leaves nothing on
+     * the computer. The message itself goes once, over the connection that
+     * took the files: when that ends first, it isn't tried again here.
+     */
+    @OptIn(ExperimentalUuidApi::class)
+    suspend fun sendFiles(
+        session: String,
+        text: String,
+        mode: SendMode,
+        images: List<ImageAttachment>,
+        files: List<OutgoingFile>,
+        progress: (Float?) -> Unit,
+    ) {
+        val bridge = current
+        if (bridge == null || _state.value.welcome == null) {
+            throw ConnectionLost("Not connected to the computer.", unsent = true)
+        }
+        if (!_state.value.supports(Feature.AttachFiles)) {
+            throw RequestFailed(RemoteError(ErrorCode.UnknownOp, "This computer's cagents takes no files. Update it to send them."))
+        }
+        if (images.size > MAX_UPLOAD_IMAGES || files.size > MAX_UPLOAD_FILES || files.sumOf { it.size } > MAX_STAGED_BYTES) {
+            throw RequestFailed(RemoteError(ErrorCode.BadRequest, "That is more than goes with one message. Remove a photo or file."))
+        }
+        // Fresh each time: what an earlier try left on the computer is dropped there.
+        val uploads = files.map { Uuid.random().toString() }
+        holding(session) {
+            try {
+                try {
+                    stageFiles(files, uploads, timeSource, { bridge.call(it) }, progress)
+                } catch (e: ConnectionLost) {
+                    throw ConnectionLost(e.message.orEmpty(), unsent = true)
+                }
+                progress(null)
+                bridge.call(Call.SendFiles(session, text, mode, images, uploads))
+            } catch (e: Exception) {
+                // Those the message took are no longer the computer's to drop.
+                scope.launch { runCatching { bridge.call(Call.DiscardFiles(uploads)) } }
+                throw e
+            }
+        }
+    }
+
     suspend fun readDetail(request: Call.ReadDetail): DetailPage {
         // Reads can end with their watch when the app goes to the background.
         val bridge = current ?: throw ConnectionLost("Not connected to the computer.")
@@ -636,10 +685,14 @@ class RemoteController(
     private suspend fun answer(call: Call): ServerLine.Ok {
         val bridge = current ?: throw ConnectionLost("Not connected to the computer.", unsent = true)
         if (call !is Call.OnSession) return bridge.call(call)
-        val session = call.session
+        return holding(call.session) { bridge.call(call) }
+    }
+
+    /** Runs [block], keeping [session]'s conversation watched meanwhile, also in the background. */
+    private suspend fun <T> holding(session: String, block: suspend () -> T): T {
         locked { inFlight[session] = (inFlight[session] ?: 0) + 1 }
         try {
-            return bridge.call(call)
+            return block()
         } finally {
             val last = locked {
                 val left = inFlight.getValue(session) - 1

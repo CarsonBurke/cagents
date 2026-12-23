@@ -1,9 +1,11 @@
 package dev.cagents.mobile.android.data
 
+import dev.cagents.mobile.client.OutgoingFile
 import dev.cagents.mobile.protocol.ImageAttachment
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
@@ -12,18 +14,30 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.RandomAccessFile
 import java.security.MessageDigest
+import java.util.UUID
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.days
 
-/** What the person was writing to a conversation and hasn't sent: its words and the photos going with them. */
+/**
+ * A file going with a message: the copy the app took when it was picked, as
+ * the app that has it may not hand it over again. [id] names the copy.
+ */
+@Serializable
+data class DraftFile(val id: String, val name: String, val size: Long, val sha256: String)
+
+/** What the person was writing to a conversation and hasn't sent: its words and the photos and files going with them. */
 data class Draft(
     val text: String = "",
     val images: List<ImageAttachment> = emptyList(),
     /** The key it went out under, while nobody has said whether it arrived: it may have. */
     val sentAs: String? = null,
+    val files: List<DraftFile> = emptyList(),
 ) {
-    val isEmpty: Boolean get() = text.isEmpty() && images.isEmpty()
+    val isEmpty: Boolean get() = text.isEmpty() && images.isEmpty() && files.isEmpty()
 }
 
 /**
@@ -32,7 +46,8 @@ data class Draft(
  * the [limit] most recently written are kept, and none older than [maxAge].
  * Each of a draft's photos, up to about 700 KB, is a file of its own,
  * written only when that photo changes, so saving as the person types stays
- * small.
+ * small. Its other files, up to 32 MB, are copied here once, by
+ * [take], and removed once no draft names them.
  * Blocking: call it off the main thread. Safe to call from any thread.
  */
 class DraftStore(
@@ -51,6 +66,7 @@ class DraftStore(
         val imageDigest: String? = null,
         val images: List<StoredImage>? = null,
         val sentAs: String? = null,
+        val files: List<DraftFile>? = null,
     ) {
         /** The draft's photos in order, however it was written. */
         fun photos(): List<StoredImage> = images ?: listOfNotNull(imageName?.let { StoredImage(it, imageDigest.orEmpty()) })
@@ -84,7 +100,8 @@ class DraftStore(
             photos[photoKey(key, index)] = digest
             ImageAttachment(photo.name, content)
         }
-        return Draft(stored.text, images, stored.sentAs).takeUnless { it.isEmpty }
+        val files = stored.files.orEmpty().filter { copyOf(it.id).length() == it.size }
+        return Draft(stored.text, images, stored.sentAs, files).takeUnless { it.isEmpty }
     }
 
     /** Keeps [draft] for [session] on [computer], or forgets the one kept when it is empty, as once it is sent. */
@@ -96,6 +113,7 @@ class DraftStore(
             return
         }
         dir.mkdirs()
+        val before = filesOf(key)
         val stored = draft.images.mapIndexed { index, image ->
             val digest = digest(image.pngBase64)
             val photo = imageFile(key, index)
@@ -110,7 +128,8 @@ class DraftStore(
             imageIndex(key, file.name)?.let { photos -= photoKey(key, it) }
             file.delete()
         }
-        writeWhole(textFile(key), json.encodeToString(Stored(computer, session, draft.text, images = stored, sentAs = draft.sentAs)))
+        writeWhole(textFile(key), json.encodeToString(Stored(computer, session, draft.text, images = stored, sentAs = draft.sentAs, files = draft.files.ifEmpty { null })))
+        release(before)
         prune()
     }
 
@@ -127,8 +146,70 @@ class DraftStore(
         photos.clear()
     }
 
+    /**
+     * Copies [input], a file called [name], for a draft to keep, without
+     * holding it in memory. Null once it proves larger than [limit]; an empty
+     * one has a size of 0 and leaves no copy. [active] throws to stop it.
+     */
+    fun take(name: String, limit: Long, input: InputStream, active: () -> Unit = {}): DraftFile? {
+        dir.mkdirs()
+        val id = UUID.randomUUID().toString()
+        val partial = File(dir, id + COPYING)
+        try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            var size = 0L
+            FileOutputStream(partial).use { out ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    active()
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    size += read
+                    if (size > limit) return null
+                    digest.update(buffer, 0, read)
+                    out.write(buffer, 0, read)
+                }
+                out.fd.sync()
+            }
+            if (size > 0) {
+                partial.setLastModified(now())
+                if (!partial.renameTo(copyOf(id))) throw IOException("Couldn't move the file into place")
+            }
+            return DraftFile(id, name, size, hex(digest.digest()))
+        } finally {
+            partial.delete()
+        }
+    }
+
+    /** The [count] bytes from [offset] of the copy of [file]; throws when they are no longer there. */
+    fun read(file: DraftFile, offset: Long, count: Int): ByteArray = try {
+        RandomAccessFile(copyOf(file.id), "r").use { copy ->
+            copy.seek(offset)
+            ByteArray(count).also { copy.readFully(it) }
+        }
+    } catch (e: IOException) {
+        throw IOException("${file.name} is no longer on this phone. Remove it and attach it again.", e)
+    }
+
+    /** The files the draft kept under [key] names. */
+    private fun filesOf(key: String): List<String> =
+        runCatching { json.decodeFromString<Stored>(textFile(key).readText()) }.getOrNull()?.files.orEmpty().map { it.id }
+
+    /** Every file a kept draft names. */
+    private fun named(): Set<String> = dir.listFiles().orEmpty().filter { it.name.endsWith(TEXT) }
+        .flatMapTo(HashSet()) { filesOf(it.name.removeSuffix(TEXT)) }
+
+    /** Removes the copies of [files] that no kept draft names any more. */
+    private fun release(files: List<String>) {
+        if (files.isEmpty()) return
+        val kept = named()
+        files.filterNot { it in kept }.forEach { copyOf(it).delete() }
+    }
+
     private fun forget(key: String) {
+        val files = filesOf(key)
         textFile(key).delete()
+        release(files)
         imageFiles(key).forEach(File::delete)
         photos.keys.removeAll { it.startsWith("$key#") }
     }
@@ -155,12 +236,19 @@ class DraftStore(
         val names = files.mapTo(HashSet()) { it.name }
         files.filter { it.name.endsWith(PARTIAL) || (it.name.endsWith(IMAGE) && ownerOf(it.name) + TEXT !in names) }
             .forEach { it.delete() }
+        // Picked for a draft that never kept them, or being copied when the app ended.
+        val stray = files.filter { (it.name.endsWith(COPY) || it.name.endsWith(COPYING)) && it.lastModified() < now() - STRAY.inWholeMilliseconds }
+        if (stray.isNotEmpty()) {
+            val kept = named()
+            stray.filterNot { it.name.removeSuffix(COPY) in kept }.forEach(File::delete)
+        }
         files.filter { it.name.endsWith(TEXT) }.sortedByDescending { it.lastModified() }.forEachIndexed { i, file ->
             if (i >= limit || file.lastModified() < oldest) forget(file.name.removeSuffix(TEXT))
         }
     }
 
     private fun textFile(key: String) = File(dir, key + TEXT)
+    private fun copyOf(id: String) = File(dir, id + COPY)
     /** The file of a draft's photo at [index]: the first keeps the name a draft of one photo had. */
     private fun imageFile(key: String, index: Int) = File(dir, if (index == 0) key + IMAGE else "$key.$index$IMAGE")
 
@@ -185,13 +273,19 @@ class DraftStore(
     /** A file name for [session] on [computer], whatever characters they hold. */
     private fun keyFor(computer: String, session: String) = digest("$computer\u0000$session").take(32)
 
-    private fun digest(text: String) =
-        MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).joinToString("") { "%02x".format(it) }
+    private fun digest(text: String) = hex(MessageDigest.getInstance("SHA-256").digest(text.toByteArray()))
+
+    private fun hex(bytes: ByteArray) = bytes.joinToString("") { "%02x".format(it) }
 
     private companion object {
         const val TEXT = ".json"
         const val IMAGE = ".image"
         const val PARTIAL = ".partial"
+        const val COPY = ".file"
+        const val COPYING = ".copying"
+
+        /** How long a file may wait for a draft to name it, which one does as soon as it is written. */
+        val STRAY = 1.days
     }
 }
 
@@ -216,6 +310,19 @@ class Drafts(
         withContext(writer) { runCatching { store.load(computer, session) }.onFailure(failed).getOrNull() }
 
     fun save(computer: String, session: String, draft: Draft) = write(computer) { save(computer, session, draft) }
+
+    /** Copies the file [name] that [open] reads for a draft; see [DraftStore.take]. */
+    suspend fun take(name: String, limit: Long, open: () -> InputStream): DraftFile? = withContext(Dispatchers.IO) {
+        open().use { store.take(name, limit, it) { ensureActive() } }
+    }
+
+    /** [file] as a message sends it. */
+    fun outgoing(file: DraftFile): OutgoingFile = object : OutgoingFile {
+        override val name get() = file.name
+        override val size get() = file.size
+        override val sha256 get() = file.sha256
+        override suspend fun read(offset: Long, count: Int) = withContext(Dispatchers.IO) { store.read(file, offset, count) }
+    }
 
     /** Each draft the computer has had, so a screen open on it since it was sent can let it go too. */
     val deliveries: SharedFlow<Delivery> get() = delivered
