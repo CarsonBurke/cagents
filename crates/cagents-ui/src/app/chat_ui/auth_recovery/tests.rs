@@ -485,3 +485,18 @@ fn going_elsewhere_after_signing_in_ends_the_way_back() {
     assert_eq!(app.settle_sign_in_return().units(), 0);
     assert_eq!(app.workspace.focused(), elsewhere);
 }
+
+/// Pressing in the chat, as to write in its empty message box, keeps the
+/// keyboard there once the message can be sent again.
+#[test]
+fn a_press_in_the_chat_after_signing_in_keeps_the_keyboard() {
+    let (mut app, card, target, handle, id) = expired();
+    let sign_in = open_sign_in(&mut app, target, &id);
+    end_sign_in(&mut app, sign_in, 0);
+    drop(app.focus_pane_keyboard_after_press(card));
+    read(&mut app, &id, UsageStatus::Ok);
+    check_answered(&mut app, card, target, Ok(()));
+    publish(&mut app, target, &handle, |snapshot| snapshot.error = None);
+    assert!(offers_to_send_again(&app, card));
+    assert_eq!(app.settle_sign_in_return().units(), 0);
+}

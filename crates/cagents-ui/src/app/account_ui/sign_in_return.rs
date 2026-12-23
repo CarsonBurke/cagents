@@ -185,7 +185,8 @@ impl Cagents {
             && !self.workspace_inputs_blocked()
             && let Some(origin) = self.sign_in_origin(card)
         {
-            tasks.push(self.return_from_sign_in(card, origin));
+            tasks.push(self.go_back_to(origin));
+            tasks.push(self.tidy_ended_terminal(card));
         }
         Task::batch(tasks)
     }
@@ -197,12 +198,23 @@ impl Cagents {
             return Task::none();
         }
         match self.sign_in_origin(card) {
-            Some(origin) => self.return_from_sign_in(card, origin),
+            Some(origin) => {
+                let back = self.go_back_to(origin);
+                // Asked for, so what keeps the tab open is said. Where the
+                // conversation took its slot, there is no tab left to close.
+                let close = if self.workspace.order().any(|id| id == card) {
+                    self.begin_card_close(card)
+                } else {
+                    self.tidy_ended_terminal(card)
+                };
+                Task::batch([back, close])
+            }
             None => self.begin_card_close(card),
         }
     }
 
-    fn return_from_sign_in(&mut self, card: CardId, origin: CardId) -> Task<Message> {
+    /// Brings `origin` forward for a reader whose sign-in started there.
+    fn go_back_to(&mut self, origin: CardId) -> Task<Message> {
         let shown = self.open_in_slot(origin).unwrap_or_else(Task::none);
         let focus = match self.workspace.focus(origin) {
             Ok(update) => {
@@ -223,7 +235,6 @@ impl Cagents {
             focus,
             self.note_chosen(origin),
             self.focus_pane_keyboard_unless_held_outside(origin),
-            self.tidy_ended_terminal(card),
         ];
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&origin) {
             let target = runtime.target;
@@ -278,13 +289,21 @@ impl Cagents {
         }
     }
 
+    /// Leaves the keyboard to a reader who pressed somewhere in a pane, as in
+    /// the message box, rather than move it once there is a message to offer.
+    pub(in crate::app) fn end_sign_in_return(&mut self) {
+        self.sign_ins.returned = None;
+    }
+
     /// Ends [`Self::settle_sign_in_return`]: focuses the control `card` was
     /// found to show, or leaves the keyboard where the reader has put it.
     pub(super) fn send_again_shown(&mut self, card: Option<CardId>) -> Task<Message> {
         let returned = self.sign_ins.returned.take();
         match (card, returned) {
             (Some(card), Some(returned))
-                if returned.card == card && self.remembered_focus() == Some(card) =>
+                if returned.card == card
+                    && self.remembered_focus() == Some(card)
+                    && !self.workspace_inputs_blocked() =>
             {
                 iced::widget::operation::focus(chat_ui::send_again_id(card))
                     .map(cosmic::Action::App)

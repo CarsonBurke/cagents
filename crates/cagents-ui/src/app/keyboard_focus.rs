@@ -227,6 +227,7 @@ impl Cagents {
     /// terminal or editor puts the keyboard in that pane's own control,
     /// with the draft and caret as they were.
     pub(super) fn focus_pane_keyboard_after_press(&mut self, card: CardId) -> Task<Message> {
+        self.end_sign_in_return();
         if !self.card_holds_keyboard(card)
             || !matches!(
                 self.cards.get(&card),
