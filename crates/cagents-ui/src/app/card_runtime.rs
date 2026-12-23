@@ -11,7 +11,7 @@ use url::Url;
 use crate::browser::{BrowserHandle, BrowserLifecycle, InputMethodState};
 #[cfg(target_os = "linux")]
 use crate::location::SanitizedLocation;
-use crate::model::{CardId, CardKind, ProjectId, WorkspaceDestination};
+use crate::model::{CardId, CardKind, WorkspaceDestination};
 use crate::pull_request_review;
 use crate::repository_widget::RepositoryRuntime;
 use crate::sidebar::{self, SidebarAction};
@@ -369,7 +369,7 @@ pub(super) struct PullRequestPane {
     pub(super) file_panel_collapsed: Option<bool>,
     /// What the pane says in place of a pull request, as the page of a card
     /// without one to show here.
-    pub(super) note: Option<candidate_page::PageNote>,
+    pub(super) note: Option<super::candidate_page::PageNote>,
     /// Being turned to another pull request, which is saved once it has been.
     pub(super) turning: bool,
 }

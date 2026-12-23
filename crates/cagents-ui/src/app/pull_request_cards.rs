@@ -1,6 +1,7 @@
 //! Pull-request review cards, repository-pane attachment, and PR submission for [`Cagents`].
 
 use super::*;
+use crate::device::DeviceKey;
 use cosmic::app::Task;
 
 impl Cagents {

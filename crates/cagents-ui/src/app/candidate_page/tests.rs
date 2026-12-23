@@ -2,6 +2,7 @@ use super::super::tests::{
     open_pull_request, pull_request_cards, pull_request_test_app, ready_app_messages,
 };
 use super::*;
+use crate::model::WorktreeId;
 use crate::work::{Board, Item, ItemKey};
 
 const HERE: &str = "/repo";

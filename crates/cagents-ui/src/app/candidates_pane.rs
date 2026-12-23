@@ -900,7 +900,7 @@ mod tests {
     /// one press, whether or not the page shows it yet.
     #[test]
     fn enter_on_a_pull_request_goes_into_its_page() {
-        let (mut app, card) = crate::app::candidate_page::listed_pull_request();
+        let (mut app, card) = crate::app::candidate_page::tests::listed_pull_request();
         for _ in 0..2 {
             let entered = crate::app::tests::ready_app_messages(app.open_candidate(card.clone()));
             let page = app.list_page().expect("the page is open");
