@@ -91,8 +91,10 @@ fn watched(signals: &[(Reference, Relation, bool)]) -> Watched {
             signal: Signal {
                 reference: reference.clone(),
                 relation: *relation,
+                directory: None,
             },
             by_subagent: *by_subagent,
+            origin: Default::default(),
         });
     }
     watched
@@ -1608,8 +1610,10 @@ fn work_on_the_current_branch_stays_with_that_branch_after_a_switch() {
                 directory: directory.map(str::to_owned),
             },
             relation: Relation::Pushed,
+            directory: None,
         },
         by_subagent: false,
+        origin: Default::default(),
     };
     watched.apply(
         Scanned {
@@ -1634,8 +1638,10 @@ fn edited_worktrees_are_listed_most_recent_first_and_outside_ones_dropped() {
                 directory: Some(directory.to_owned()),
             },
             relation: Relation::Edited,
+            directory: None,
         },
         by_subagent,
+        origin: Default::default(),
     };
     watched.apply(
         Scanned {
@@ -1759,8 +1765,10 @@ fn an_edit_stays_with_the_pull_request_it_was_made_for_and_not_with_a_reused_nam
                             directory: Some(".worktrees/old/src".to_owned()),
                         },
                         relation: Relation::Edited,
+                        directory: None,
                     },
                     by_subagent: false,
+                    origin: Default::default(),
                 }],
                 coverage: TranscriptCoverage::Complete,
                 caught_up: false,
@@ -1869,8 +1877,10 @@ fn merged_branch_list(
         signal: Signal {
             reference,
             relation,
+            directory: None,
         },
         by_subagent: true,
+        origin: Default::default(),
     };
     watched.apply(
         Scanned {
@@ -2495,8 +2505,10 @@ fn a_joining_watch_publishes_its_changed_list_to_earlier_watchers() {
         signal: Signal {
             reference: Reference::PullRequest(key("me", 8)),
             relation: Relation::Mentioned,
+            directory: None,
         },
         by_subagent: false,
+        origin: Default::default(),
     };
     work.conversations()
         .watched
@@ -2858,8 +2870,10 @@ fn closing_projects_and_watches_releases_branch_history_but_keeps_reads_before_r
                     signal: Signal {
                         reference,
                         relation: Relation::Mentioned,
+                        directory: None,
                     },
                     by_subagent: false,
+                    origin: Default::default(),
                 });
             }
         }
@@ -3702,8 +3716,10 @@ fn rework(state: &str, ahead: u32) -> (Watched, Facts, BTreeMap<PullRequestKeyOr
                         directory: Some(".worktrees/rework/src".to_owned()),
                     },
                     relation: Relation::Edited,
+                    directory: None,
                 },
                 by_subagent: false,
+                origin: Default::default(),
             }],
             coverage: TranscriptCoverage::Complete,
             caught_up: false,
@@ -3838,8 +3854,10 @@ fn a_pull_request_listed_with_its_worktree_says_whether_its_head_holds_the_workt
                         directory: Some(".worktrees/feat/src".to_owned()),
                     },
                     relation: Relation::Edited,
+                    directory: None,
                 },
                 by_subagent: false,
+                origin: Default::default(),
             }],
             coverage: TranscriptCoverage::Complete,
             caught_up: false,
@@ -4269,8 +4287,10 @@ fn a_branch_heading_its_own_pull_request_is_not_asked_about_another() {
                         directory: Some(".worktrees/feat".to_owned()),
                     },
                     relation: Relation::Edited,
+                    directory: None,
                 },
                 by_subagent: false,
+                origin: Default::default(),
             }],
             coverage: TranscriptCoverage::Complete,
             caught_up: false,
@@ -4310,8 +4330,10 @@ fn of_two_pull_requests_a_branch_builds_on_the_nearest_is_its_work() {
         signal: Signal {
             reference: Reference::Number(4),
             relation: Relation::Mentioned,
+            directory: None,
         },
         by_subagent: false,
+        origin: Default::default(),
     });
     let mut contained = contains(bases::Containment::Answered {
         ahead: 4,

@@ -829,6 +829,7 @@ mod tests {
                 "agent_run_update_suspensions",
                 "agent_run_update_resumptions",
                 "agent_run_update_forgone",
+                "agent_run_limits",
                 "scope_retired_panes",
                 "detached_view_operations",
                 "project_close_sequences",
@@ -842,7 +843,6 @@ mod tests {
                 "automation_builtins_added",
                 "automation_merge_arms",
                 "automation_merge_starts",
-                "automation_steward_receipts",
             ]
             .into_iter()
             .chain(super::super::command_schema::TABLE_NAMES)

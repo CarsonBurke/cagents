@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::{
     candidates::{
         AuthorIdentity, Candidate, CandidateId, DiffStat, Event, EventKind, FeedbackDelivery,
-        FeedbackReceipt, ListFilter, ListPage, ListState, TimelinePage,
+        FeedbackReceipt, ListFilter, ListPage, ListState, State, TimelinePage,
     },
     model::ChannelId,
 };
@@ -133,7 +133,7 @@ impl Store {
              );",
         )
         .map_err(database)?;
-        super::steward_store::migrate(&tx)?;
+        reopen_queued(&tx)?;
         super::item_store::migrate(&tx)?;
         tx.commit().map_err(database)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
@@ -381,13 +381,6 @@ impl Store {
             }
         }
         save(&tx, &candidate)?;
-        super::steward_store::reconcile_candidate_transition(
-            &tx,
-            candidate.id,
-            &original.state,
-            &candidate.state,
-            candidate.updated_ms,
-        )?;
         commit_change(tx, &mut self.1)?;
         Ok(candidate)
     }
@@ -688,26 +681,38 @@ fn read_event(row: &Row<'_>) -> rusqlite::Result<Event> {
     })
 }
 
-pub(super) fn candidate_in_tx(db: &Connection, id: CandidateId) -> Result<Candidate> {
-    candidate(db, id)
-}
-
-pub(super) fn save_candidate(tx: &Transaction<'_>, candidate: &Candidate) -> Result<()> {
-    save(tx, candidate)
-}
-
-pub(super) fn touch_candidate(candidate: &mut Candidate) {
-    touch(candidate)
-}
-
-pub(super) fn record_event(
-    tx: &Transaction<'_>,
-    candidate: &Candidate,
-    kind: &EventKind,
-    oid: Option<&str>,
-    feedback: Option<Uuid>,
-) -> Result<Option<i64>> {
-    event(tx, candidate, kind, oid, feedback)
+/// Opens every candidate that was queued for an agent to steward, which nothing
+/// does any more, and drops what the queue kept of them. An older daemon can
+/// have queued more since this last ran. Its history says so now, while the
+/// candidate keeps when it last changed: its work is as old as it was, so it
+/// neither moves up the list nor reads as unseen.
+fn reopen_queued(tx: &Transaction<'_>) -> Result<()> {
+    let queued = tx
+        .prepare(&format!("SELECT record FROM candidates WHERE {QUEUED}"))
+        .map_err(database)?
+        .query_map([], |row| decode::<Candidate>(row, 0))
+        .map_err(database)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(database)?;
+    for mut candidate in queued {
+        let State::Queued { attempt, .. } = candidate.state else {
+            continue;
+        };
+        candidate.state = State::Open;
+        save(tx, &candidate)?;
+        touch(&mut candidate);
+        for kind in [
+            EventKind::StewardingFinished {
+                attempt,
+                detail: Some("the queue was removed before an agent took it".into()),
+            },
+            EventKind::StateChanged(State::Open),
+        ] {
+            event(tx, &candidate, &kind, None, None)?;
+        }
+    }
+    tx.execute_batch("DROP TABLE IF EXISTS candidate_steward_attempts;")
+        .map_err(database)
 }
 
 fn candidate(db: &Connection, id: CandidateId) -> Result<Candidate> {

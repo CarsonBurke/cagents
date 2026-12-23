@@ -1444,7 +1444,7 @@ fn ended_console(
 }
 
 /// A message to `agent`, bound to `source`, and the run it becomes.
-fn message_run(
+pub(super) fn message_run(
     registry: &mut Registry,
     agent: &Agent,
     source: &HostedSession,
@@ -1523,9 +1523,15 @@ fn hand_message(
 }
 
 /// An agent bound to a provider, whose first run is in a turn.
-fn agent_in_a_turn(registry: &mut Registry, request: &Submit) -> (Accepted, HostedSession) {
+pub(super) fn agent_in_a_turn(
+    registry: &mut Registry,
+    request: &Submit,
+) -> (Accepted, HostedSession) {
     let accepted = registry.submit_agent(&Origin::User, request, 1).unwrap();
-    let source = source();
+    let mut source = source();
+    if let HostedSession::Chat(chat) = &mut source {
+        chat.launch.provider = accepted.agent.spec.provider;
+    }
     registry
         .bind_agent(accepted.agent.id, None, source.clone())
         .unwrap();
@@ -1543,7 +1549,7 @@ fn agent_in_a_turn(registry: &mut Registry, request: &Submit) -> (Accepted, Host
     (accepted, source)
 }
 
-fn follow_up(agent: AgentId, key: &str) -> Submit {
+pub(super) fn follow_up(agent: AgentId, key: &str) -> Submit {
     Submit {
         name: None,
         destination: Destination::Existing(agent),
@@ -1867,7 +1873,7 @@ fn an_agent_holds_at_most_max_queued_prompts_behind_its_run() {
     assert_eq!(message_state(&registry, &message), Mail::Pending);
 }
 
-fn message_state(
+pub(super) fn message_state(
     registry: &Registry,
     message: &crate::agent_execution::mailbox::Message,
 ) -> crate::agent_execution::mailbox::State {
@@ -4135,7 +4141,7 @@ fn other_channel(
     crate::workspace_model::views::Scope::Channel(id)
 }
 
-fn fixture() -> (Registry, tempfile::TempDir, Submit) {
+pub(super) fn fixture() -> (Registry, tempfile::TempDir, Submit) {
     let parent = std::env::temp_dir().canonicalize().unwrap();
     let directory = tempfile::tempdir_in(parent).unwrap();
     let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
@@ -5397,7 +5403,7 @@ fn turn_an_update_stopped(
 
 /// Checks `run` went back to the head of its agent's queue, unfinished,
 /// to carry on its turn, keeping the queue behind it.
-fn assert_carries_on(registry: &Registry, run: &Run, queued: RunId) {
+pub(super) fn assert_carries_on(registry: &Registry, run: &Run, queued: RunId) {
     assert_eq!(run.state, State::Accepted, "{run:?}");
     assert_eq!(run.started_ms, Some(2));
     assert_eq!(run.provider_key.as_deref(), Some("turn"));
@@ -6815,6 +6821,38 @@ fn going_on(request: &Submit, conversation: &str, key: &str) -> Submit {
         ),
         idempotency_key: key.into(),
         ..request.clone()
+    }
+}
+
+/// A conversation gone on with keeps its own title in the window and in every
+/// listing, rather than being headed by the message that goes on with it.
+#[test]
+fn an_agent_going_on_with_a_saved_conversation_is_named_by_its_title() {
+    for (title, named) in [
+        (Some("Quarterly revenue report"), "Quarterly revenue report"),
+        (None, "Round the totals"),
+        (Some(" "), "Round the totals"),
+    ] {
+        let (mut registry, _directory, mut request) = fixture();
+        request.prompt = "Round the totals".into();
+        let mut request = going_on(&request, "a-conversation", "the phone");
+        let Destination::Saved(_, saved) = &mut request.destination else {
+            unreachable!()
+        };
+        saved.title = title.map(str::to_owned);
+        let agent = registry
+            .submit_agent(&Origin::User, &request, 1)
+            .unwrap()
+            .agent
+            .id;
+        let session = source();
+        registry.reserve_agent_launch(agent, &session).unwrap();
+        registry.bind_agent(agent, None, session.clone()).unwrap();
+        assert_eq!(registry.agent_labels().unwrap(), [(agent, named.into())]);
+        assert_eq!(
+            registry.saved_names(session.id()).unwrap().name(None),
+            Some(named.into())
+        );
     }
 }
 

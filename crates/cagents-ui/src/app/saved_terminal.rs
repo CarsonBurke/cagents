@@ -22,6 +22,12 @@ struct Waiting {
     relaunch: bool,
 }
 
+/// The tab of a saved terminal whose check failed. Its pane offers Reconnect.
+const COULD_NOT_RECONNECT: &str = "Couldn't reconnect. Open it to try again.";
+/// Why a check that finished says nothing of the terminal: the pane, or the
+/// daemon it asks, is no longer the one it began with.
+const CHANGED_DURING_CHECK: &str = "the pane or its connection changed during the check; open it and choose Reconnect to check again";
+
 pub(super) struct Entry {
     source: TerminalSession,
     request: uuid::Uuid,
@@ -751,11 +757,7 @@ impl Cagents {
                 && entry.request == request
             {
                 entry.disposition = Disposition::Unavailable;
-                self.startup_attach_failed(
-                    card,
-                    source.id,
-                    "it changed while it was being checked".into(),
-                );
+                self.startup_attach_failed(card, source.id, CHANGED_DURING_CHECK.into());
             }
             return self.finish_terminal_start(card);
         }
@@ -846,7 +848,7 @@ impl Cagents {
         match self.saved_terminal_current(card)?.disposition {
             Disposition::Pending => Some(("Checking saved terminal", true)),
             Disposition::Dormant => None,
-            Disposition::Unavailable => Some(("Reconnect unavailable", false)),
+            Disposition::Unavailable => Some((COULD_NOT_RECONNECT, false)),
         }
     }
 

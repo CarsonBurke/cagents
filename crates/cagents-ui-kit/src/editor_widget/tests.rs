@@ -2962,6 +2962,55 @@ fn a_shown_hover_waits_for_the_pointer_to_rest_before_it_is_replaced() {
     );
 }
 
+/// The horizontal range follows the widest line anyone has looked at: it
+/// survives scrolling away and edits elsewhere, and goes with the line.
+#[test]
+fn the_horizontal_range_goes_when_its_widest_line_does() {
+    let renderer = headless_renderer();
+    let range = |content: &Content| {
+        let mut widget = wheel_editor(content, Wrapping::None);
+        let mut tree =
+            widget::Tree::new(&widget as &dyn Widget<Action, cosmic::Theme, cosmic::Renderer>);
+        widget.layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, WHEEL_VIEWPORT),
+        );
+        widget
+            .scroll_geometry(Rectangle::new(Point::ORIGIN, WHEEL_VIEWPORT))
+            .horizontal
+            .map(|scroll| scroll.maximum)
+    };
+    let at = |line, column| Position { line, column };
+    let wide = "abcdefghij".repeat(30);
+    let mut content = Content::with_text(&format!("one\ntwo\n{wide}\n{}", "short\n".repeat(400)));
+    let full = range(&content).expect("a wide line on screen can be panned to");
+
+    // Edits beside and above the wide line leave its range alone, including
+    // once it is far off screen and nothing would measure it again.
+    content.replace_range_with_breaks(at(1, 0), at(1, 3), "2", &[]);
+    assert_eq!(range(&content), Some(full));
+    content.set_cursor(Cursor {
+        position: at(390, 0),
+        selection: None,
+    });
+    assert_eq!(range(&content), Some(full));
+    content.replace_range_with_breaks(at(0, 0), at(0, 0), "zero\nhalf\n", &[]);
+    content.replace_range_with_breaks(at(392, 0), at(392, 5), "", &[]);
+    assert_eq!(range(&content), Some(full));
+    content.replace_range_with_breaks(at(0, 0), at(2, 0), "", &[]);
+    assert_eq!(range(&content), Some(full));
+
+    // Shortened, it is measured again; deleted, it leaves no range and no
+    // offset into empty space.
+    content.replace_range_with_breaks(at(2, 0), at(2, 100), "", &[]);
+    let shorter = range(&content).expect("the rest of the line is still wide");
+    assert!(shorter < full, "{shorter} < {full}");
+    content.replace_range_with_breaks(at(2, 0), at(3, 0), "", &[]);
+    assert_eq!(range(&content), None);
+    assert_eq!(content.scroll_position().horizontal, 0.0);
+}
+
 #[test]
 fn shift_wheel_pans_the_unwrapped_canvas_to_both_bounds() {
     let renderer = headless_renderer();
