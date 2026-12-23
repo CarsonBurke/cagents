@@ -26,7 +26,7 @@ pub(super) const DONE_SHOWN: usize = 10;
 /// What the window knows of a session it has open, which the daemon doesn't.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Pane {
-    /// The name someone gave its pane, which its tab shows.
+    /// What its tab calls it, when it was given a name or started with one.
     pub name: Option<String>,
     /// It has news the person has not read.
     pub unread: bool,

@@ -43,27 +43,48 @@ impl Cagents {
             .map_or_else(Task::none, fetch_agents)
     }
 
-    /// Hands the view the names given to this window's panes and which hold
-    /// unread news, while it is on screen: a row says what its tab does.
+    /// Hands the view what this window calls its panes and which hold unread
+    /// news, while it is on screen: a row says what its tab does.
     pub(super) fn sync_agents_panes(&mut self) {
         if !self.work_ui.shows_agents() || !self.work_pane_visible() {
             return;
         }
-        let panes = self
-            .durable
+        let panes = self.agents_panes();
+        self.agents_ui.set_panes(panes);
+    }
+
+    /// The daemon titles a chat its provider has not named after its channel,
+    /// so an agent started by another would read as the one it helps. Its tab
+    /// says what it was started as.
+    pub(super) fn agents_panes(&self) -> HashMap<crate::model::TerminalId, Pane> {
+        let mut titled_channels = HashMap::new();
+        for channel in &self.durable.channels {
+            if !channel.title.is_empty() {
+                for card in &channel.cards {
+                    titled_channels.entry(*card).or_insert(channel);
+                }
+            }
+        }
+        self.durable
             .cards
             .iter()
             .filter(|card| card.existence.is_open())
             .filter_map(|card| {
                 let session = notification_ui::card_session(card)?;
+                let named = self.given_pane_name(card.id).is_some()
+                    || self.managed_agent_title(card).is_some();
                 let pane = Pane {
-                    name: self.given_pane_name(card.id).map(str::to_owned),
+                    name: named.then(|| {
+                        self.card_display_title_with_chat_title(card, || {
+                            self.chat_channel_title(card, titled_channels.get(&card.id).copied())
+                        })
+                        .to_owned()
+                    }),
                     unread: self.sidebar_state.has_card_update(card.id),
                 };
                 (pane != Pane::default()).then_some((session, pane))
             })
-            .collect();
-        self.agents_ui.set_panes(panes);
+            .collect()
     }
 
     /// Triggers an immediate refresh when the Agents view comes on screen.

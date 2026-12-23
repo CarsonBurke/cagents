@@ -507,15 +507,17 @@ impl State {
             };
         }
         let list: Element<'a, Action> = if self.agents.rows.is_empty() {
-            placeholder("No agents yet")
+            // An agent whose process has ended is not listed, so there may
+            // well have been some.
+            placeholder("No agents running")
                 .icon(Icon::Agent.handle())
-                .detail("Agents you start are listed here, the ones that need you first.")
+                .detail("Start one and it shows here. The ones that need you come first.")
                 .into()
         } else if self.items.is_empty() {
             placeholder("No agents match")
                 .icon(Icon::Search.handle())
                 .detail(format!(
-                    "No title, text or project mentions “{}”.",
+                    "None listed here has “{}” in its title, text or project.",
                     self.filter.query().trim()
                 ))
                 .into()
