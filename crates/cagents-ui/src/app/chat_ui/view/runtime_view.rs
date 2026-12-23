@@ -3200,7 +3200,9 @@ impl Runtime {
             })
             .or_else(|| {
                 waiting_for_account_home.then_some(blocked_recovery::Unsendable {
-                    placeholder: "Relink to send",
+                    // The pane above offers the way: Restore account, or
+                    // Relink original home.
+                    placeholder: "Bring this chat's account back to send",
                 })
             })
             .or_else(|| {
