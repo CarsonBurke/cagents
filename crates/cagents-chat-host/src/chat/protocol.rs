@@ -766,7 +766,7 @@ pub enum HeldStop {
 /// provider messages on the transport.
 #[derive(Default)]
 pub struct MetadataWake<'a> {
-    pub watches: [Option<std::os::fd::BorrowedFd<'a>>; 2],
+    pub watch: Option<std::os::fd::BorrowedFd<'a>>,
     pub retry_at: Option<std::time::Instant>,
 }
 

@@ -126,16 +126,16 @@ impl Actor {
         Ok(complete)
     }
 
-    pub(super) fn metadata_poll(&self, timeout: i32) -> ([libc::pollfd; 2], i32) {
+    pub(super) fn metadata_poll(&self, timeout: i32) -> (libc::pollfd, i32) {
         let now = Instant::now();
         let wake = self.adapter.metadata_wake().unwrap_or_default();
-        let watches = wake.watches.map(|watch| libc::pollfd {
-            fd: watch.map_or(-1, |fd| fd.as_raw_fd()),
+        let watch = libc::pollfd {
+            fd: wake.watch.map_or(-1, |fd| fd.as_raw_fd()),
             events: libc::POLLIN,
             revents: 0,
-        });
+        };
         let timeout = self.receipt_retries.poll_timeout(timeout, now);
-        (watches, Self::poll_timeout_at(timeout, wake.retry_at, now))
+        (watch, Self::poll_timeout_at(timeout, wake.retry_at, now))
     }
 
     pub(super) fn refresh_metadata(&mut self, changed: bool) -> Result<(), String> {
@@ -172,15 +172,14 @@ impl Actor {
             if idle_close_granted || !self.incoming.is_empty() {
                 continue;
             }
-            let ([first, second], timeout) = self.metadata_poll(-1);
+            let (metadata, timeout) = self.metadata_poll(-1);
             let mut fds = [
                 libc::pollfd {
                     fd: self.wake.as_raw_fd(),
                     events: libc::POLLIN,
                     revents: 0,
                 },
-                first,
-                second,
+                metadata,
             ];
             // SAFETY: poll receives initialized entries held by this actor.
             if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout) } < 0 {
@@ -191,7 +190,7 @@ impl Actor {
             }
             let mut buffer = [0; 64];
             while self.wake.read(&mut buffer).is_ok_and(|n| n != 0) {}
-            self.refresh_metadata(fds[1..].iter().any(|fd| fd.revents != 0))?;
+            self.refresh_metadata(fds[1].revents != 0)?;
         }
         Ok(())
     }
@@ -656,7 +655,7 @@ impl Actor {
             } else {
                 -1
             };
-            let ([first, second], poll_timeout) = self.metadata_poll(timeout);
+            let (metadata, poll_timeout) = self.metadata_poll(timeout);
             let deadline = [
                 self.adapter.outcome_deadline(),
                 self.adapter.observation_deadline(),
@@ -698,8 +697,7 @@ impl Actor {
                     events: libc::POLLOUT,
                     revents: 0,
                 },
-                first,
-                second,
+                metadata,
                 libc::pollfd {
                     fd: if provider_exited { -1 } else { exit_fd },
                     events: libc::POLLIN,
@@ -730,7 +728,7 @@ impl Actor {
             }
             let mut buffer = [0u8; 8192];
             #[cfg(target_os = "macos")]
-            if fds[7].revents != 0
+            if fds[6].revents != 0
                 && let Some(tracker) = self
                     .child
                     .as_mut()
@@ -740,7 +738,7 @@ impl Actor {
                 // transport can continue, with teardown proof unavailable.
                 let _ = tracker.observe();
             }
-            if fds[6].revents != 0 {
+            if fds[5].revents != 0 {
                 provider_exited = true;
                 // The bounded drain replaces the late read used for a
                 // provider we close ourselves. An inherited writer can stay
@@ -824,7 +822,7 @@ impl Actor {
                     Err(e) => return Err(format!("Provider stderr: {e}")),
                 }
             }
-            metadata_changed |= fds[4..6].iter().any(|fd| fd.revents != 0);
+            metadata_changed |= fds[4].revents != 0;
         }
     }
     /// Forgets the queued writes the provider can no longer read and nobody

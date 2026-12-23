@@ -149,8 +149,8 @@ fn check_paused_writer(old: bool, finishes_during_open: bool) {
     let mut reader = create_history_for_start(&fixture.launch).unwrap().1;
     if finishes_during_open {
         fixture.finish();
-        // Deliver the change before initialize installs the title watch.
-        wait_for_transcript_change(reader.as_ref(), 1);
+        // Deliver the change before initialize reads the transcript again.
+        wait_for_tail_change(reader.as_ref());
     }
     let mut resident = HistoryHarness::default();
     resident.apply_step(reader.initialize().unwrap());
@@ -165,7 +165,7 @@ fn check_paused_writer(old: bool, finishes_during_open: bool) {
     if !finishes_during_open {
         fixture.finish();
     }
-    wait_for_transcript_change(reader.as_ref(), 1);
+    wait_for_tail_change(reader.as_ref());
     resident.apply_step(reader.refresh_metadata().unwrap());
 
     let mut reopened = HistoryHarness::default();
@@ -177,11 +177,14 @@ fn check_paused_writer(old: bool, finishes_during_open: bool) {
     assert!(reader.refresh_metadata().is_none());
 }
 
-fn wait_for_transcript_change(reader: &dyn Adapter, watch: usize) {
+fn wait_for_tail_change(reader: &dyn Adapter) {
     use std::os::fd::AsRawFd as _;
 
-    let watch = reader.metadata_wake().unwrap().watches[watch]
-        .expect("the reader must watch its transcript");
+    let watch = reader
+        .metadata_wake()
+        .unwrap()
+        .watch
+        .expect("the reader must watch its incomplete transcript");
     let mut poll = libc::pollfd {
         fd: watch.as_raw_fd(),
         events: libc::POLLIN,
@@ -321,7 +324,7 @@ fn assert_completed_tail(items: &[Item]) {
 }
 
 #[test]
-fn an_unfinished_tail_on_a_distinct_inode_waits_for_either_watch_without_a_timer() {
+fn an_unfinished_tail_is_watched_after_another_file_takes_its_path() {
     let mut fixture = PausedTranscript::new(true);
     let mut reader = create_history_for_start(&fixture.launch).unwrap().1;
     let mut resident = HistoryHarness::default();
@@ -338,21 +341,20 @@ fn an_unfinished_tail_on_a_distinct_inode_waits_for_either_watch_without_a_timer
     writeln!(titles, "{}", title("Replacement")).unwrap();
     std::fs::rename(replacement, &fixture.path).unwrap();
     resident.apply_step(reader.refresh_metadata().unwrap());
-    let wake = reader.metadata_wake().unwrap();
-    assert!(wake.watches.iter().all(Option::is_some));
-    assert!(wake.retry_at.is_none());
+    // The old file, still being written, is watched. The title is read from
+    // the file now at the path.
+    assert!(reader.metadata_wake().unwrap().watch.is_some());
 
     writeln!(titles, "{}", title("New title")).unwrap();
-    wait_for_transcript_change(reader.as_ref(), 0);
     let step = reader.refresh_metadata().unwrap();
     assert!(step.events.iter().any(|event| matches!(event,
         Event::Session { title: Some(title), .. } if title == "New title"
     )));
     assert!(step.history_append.is_none());
-    assert!(reader.metadata_wake().unwrap().retry_at.is_none());
+    assert!(reader.metadata_wake().unwrap().watch.is_some());
 
     fixture.finish();
-    wait_for_transcript_change(reader.as_ref(), 1);
+    wait_for_tail_change(reader.as_ref());
     resident.apply_step(reader.refresh_metadata().unwrap());
     assert_completed_tail(&resident.items());
 }

@@ -1418,8 +1418,6 @@ fn child_user_quotations_are_not_provider_errors_and_followup_failures_keep_thei
 
 #[test]
 fn confirmed_claude_session_observes_saved_names_and_idle_updates() {
-    use std::os::fd::AsRawFd as _;
-
     let root = tempfile::tempdir().unwrap();
     let cwd = root.path().canonicalize().unwrap();
     let config = cwd.join("claude-config");
@@ -1491,16 +1489,9 @@ fn confirmed_claude_session_observes_saved_names_and_idle_updates() {
         json!({"type":"ai-title","sessionId":id,"aiTitle":"Generated encryption review"})
     )
     .unwrap();
-    let Some(watch) = adapter.metadata_wake().and_then(|wake| wake.watches[0]) else {
-        panic!("confirmed transcript is watched while idle");
-    };
-    let mut poll = libc::pollfd {
-        fd: watch.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: poll borrows the live watch for this call.
-    assert_eq!(unsafe { libc::poll(&mut poll, 1, 500) }, 1);
+    let wake = adapter.metadata_wake().expect("an idle chat checks again");
+    assert!(wake.watch.is_none());
+    assert!(wake.retry_at.unwrap() <= Instant::now() + Duration::from_secs(1));
     let generated = adapter.refresh_metadata().unwrap();
     assert!(generated.events.iter().any(|event| matches!(event,
         Event::Session { title: Some(title), .. } if title == "Generated encryption review")));

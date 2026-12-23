@@ -194,10 +194,8 @@ impl Adapter for Claude {
                 .is_none_or(|id| id == &history.session_id)
             && let Some(tail) = &history.tail
         {
-            // The path may name a new title inode while the old writer
-            // still holds the incomplete transcript open.
             let wake = title.get_or_insert_with(Default::default);
-            wake.watches[1] = tail.watch.as_ref().map(AsFd::as_fd);
+            wake.watch = tail.watch.as_ref().map(AsFd::as_fd);
             wake.retry_at = wake.retry_at.into_iter().chain(tail.retry_at).min();
         }
         title
@@ -215,7 +213,6 @@ impl Adapter for Claude {
         if self.activity.is_busy() {
             return None;
         }
-        // Re-arm the watches before reading any bytes that could race them.
         let title = self.session_id.as_ref().and_then(|id| {
             self.titles
                 .as_mut()?
