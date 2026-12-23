@@ -172,6 +172,8 @@ pwd -P >> "$HOME/../directories"
 printf '%s\n' "$@" > "$HOME/../claude-arguments"
 n=0
 held=0
+# The prompt the open turn waits on.
+waiting=
 session=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
 # Confirms the mode it was launched in, as Claude's initialize reply does.
 confirmed='{}'
@@ -200,9 +202,14 @@ while IFS= read -r frame; do
             rm "$HOME/../withhold-first-interrupt"
             continue
           fi
-          # A turn left open ends as Claude ends an interrupted one.
+          # A turn left open, or waiting on a prompt, ends as Claude ends an
+          # interrupted one, which first withdraws the prompt.
           if [ "$held" = 1 ]; then
             held=0
+            if [ -n "$waiting" ]; then
+              printf '{"type":"control_cancel_request","request_id":"%s"}\n' "$waiting"
+              waiting=
+            fi
             printf '{"type":"result","uuid":"interrupted-%s","subtype":"success","is_error":false,"terminal_reason":"aborted_streaming","session_id":"%s"}\n' "$n" "$session"
           fi
           ;;
@@ -251,6 +258,8 @@ while IFS= read -r frame; do
           continue
           ;;
       esac
+      held=0
+      waiting=
       case "$frame" in
         # An approved plan names the mode the session goes on in.
         *'"behavior":"allow"'*'"mode":"'*)
@@ -343,14 +352,20 @@ while IFS= read -r frame; do
       esac
       case "$frame" in
         *ASK_PERMISSION*)
+          held=1
+          waiting=permission-$n
           printf '{"type":"control_request","request_id":"permission-%s","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-%s","input":{"command":"true"}}}\n' "$n" "$n"
           continue
           ;;
         *ASK_LASTING*)
+          held=1
+          waiting=permission-$n
           printf '{"type":"control_request","request_id":"permission-%s","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-%s","input":{"command":"true"},"permission_suggestions":[{"type":"addRules","behavior":"allow","destination":"userSettings","rules":[{"toolName":"Bash","ruleContent":"true"}]}]}}\n' "$n" "$n"
           continue
           ;;
         *ASK_PLAN*)
+          held=1
+          waiting=plan-$n
           printf '{"type":"control_request","request_id":"plan-%s","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","tool_use_id":"tool-%s","requires_user_interaction":true,"input":{"plan":"1. Edit"}}}\n' "$n" "$n"
           continue
           ;;
