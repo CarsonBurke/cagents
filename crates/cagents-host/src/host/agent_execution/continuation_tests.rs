@@ -844,7 +844,11 @@ fn a_wait_long_over_starts_nothing_by_itself() {
     chat.account_is_back();
     chat.assert_rests();
     assert_eq!(chat.plan(None), Some(LimitWaitState::Overdue));
-    chat.plan(Some(LimitWaitChange::Start));
+    assert_eq!(
+        chat.plan(Some(LimitWaitChange::Start)),
+        Some(LimitWaitState::Waiting),
+        "it is about to go on, so there is nothing left to press"
+    );
     chat.assert_goes_on_where_it_is();
 }
 

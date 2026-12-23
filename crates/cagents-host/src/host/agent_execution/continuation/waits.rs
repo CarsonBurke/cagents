@@ -67,6 +67,8 @@ pub(super) struct Followed {
     failures: u8,
     /// The person asked for it to go on now.
     pressed: bool,
+    /// The windows were told that it is overdue.
+    overdue: bool,
 }
 
 /// What to begin, and what was known when that was decided.
@@ -360,6 +362,15 @@ impl Continuations {
                 return Ok(Look::Over(stopped));
             }
             if overdue(&wait, now) {
+                // It can have become so while the computer slept, when the
+                // windows still say that it goes on by itself.
+                let mut state = self.state();
+                let followed = state.waits.entry(wait.lineage).or_default();
+                let told = std::mem::replace(&mut followed.overdue, true);
+                drop(state);
+                if !told {
+                    courier.plan_changed(sessions(host, &wait)?);
+                }
                 return Ok(Look::At(None));
             }
         }
@@ -527,6 +538,7 @@ impl Continuations {
             let mut state = self.state();
             let followed = state.waits.entry(lineage).or_default();
             followed.pressed = false;
+            followed.overdue = false;
             let look = match outcome.after {
                 After::Waits => Some(RECHECK),
                 After::Look => Some(SETTLING),
@@ -992,7 +1004,11 @@ fn views(host: &SharedHost, chats: &[TerminalId]) -> Result<LimitWaitsReply, Str
             continue;
         };
         let going = match &courier {
-            Some(courier) => courier.continuations().moving_lineage(host, wait.lineage)?,
+            Some(courier) => {
+                let continuations = courier.continuations();
+                continuations.moving_lineage(host, wait.lineage)?
+                    || wait.phase == WaitPhase::Waiting && continuations.pressed(wait.lineage)
+            }
             None => false,
         };
         views.push(LimitWaitView {
@@ -1018,6 +1034,16 @@ fn views(host: &SharedHost, chats: &[TerminalId]) -> Result<LimitWaitsReply, Str
 }
 
 impl Continuations {
+    /// Whether the person asked for the conversation of `lineage` to go on
+    /// and it is yet to, which can be after others.
+    fn pressed(&self, lineage: Lineage) -> bool {
+        let state = self.state();
+        state
+            .waits
+            .get(&lineage)
+            .is_some_and(|followed| followed.pressed)
+    }
+
     /// Whether the conversation of `lineage` is being carried on now.
     fn moving_lineage(&self, host: &SharedHost, lineage: Lineage) -> Result<bool, String> {
         let source = self.state().moving.as_ref().map(|moving| moving.source);
