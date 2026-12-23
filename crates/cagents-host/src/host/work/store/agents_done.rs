@@ -211,7 +211,11 @@ mod tests {
 
     fn known(store: &mut Store) -> Vec<String> {
         let asked = ["a", "b", "c"].map(str::to_owned);
-        store.agent_news_known(&asked).unwrap().into_iter().collect()
+        store
+            .agent_news_known(&asked)
+            .unwrap()
+            .into_iter()
+            .collect()
     }
 
     #[test]
@@ -240,7 +244,9 @@ mod tests {
         assert!(store.unposted_tellings().unwrap().is_empty());
         assert_eq!(known(&mut store), ["a"]);
 
-        store.agent_news_read(&["a".into(), "c".into()], 30).unwrap();
+        store
+            .agent_news_read(&["a".into(), "c".into()], 30)
+            .unwrap();
         assert!(!store.begin_telling(&telling(&["c"], 40)).unwrap());
         store.forget_agent_news(30).unwrap();
         assert_eq!(known(&mut store), ["c"]);

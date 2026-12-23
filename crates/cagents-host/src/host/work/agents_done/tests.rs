@@ -1,0 +1,440 @@
+//! What a conversation is told of the agents it started, and when, with the
+//! sessions and the mailbox a daemon would have.
+
+use super::{
+    super::holders::tests::{Daemon, at},
+    *,
+};
+use crate::{
+    agent::Provider,
+    agent_execution::{
+        Destination, MESSAGE_RUN_KEY, ResultSummary, Spec, Submit, Surface, Target, Update,
+    },
+    chat::{RequestKind, runtime::Handle as Chat},
+};
+
+const START: u64 = 60;
+
+/// A daemon with a chat at rest that the person opened, and the watcher, which
+/// has looked once.
+struct Fixture {
+    daemon: Daemon,
+    watcher: Watcher,
+    parent: TerminalId,
+    /// Writes the daemon's record of its chats.
+    _writer: unfinished::Writer,
+}
+
+struct Child {
+    run: Run,
+    session: TerminalId,
+    origin: Origin,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let daemon = Daemon::new();
+        let (chats, writer) = unfinished::Handle::at(&daemon.root.join("chats.sqlite3")).unwrap();
+        daemon.host.services().set_unfinished(Some(chats));
+        let parent = daemon.host_chat(
+            Provider::Claude,
+            "parent",
+            &daemon.root.join("app"),
+            Chat::fixture_idle_remote(),
+        );
+        let mut fixture = Self {
+            daemon,
+            watcher: Watcher::default(),
+            parent,
+            _writer: writer,
+        };
+        fixture.pass(at(START));
+        fixture
+    }
+
+    fn pass(&mut self, now_unix_ms: u64) -> Option<Duration> {
+        self.watcher
+            .pass(&self.daemon.work, &self.daemon.host, now_unix_ms)
+            .unwrap()
+    }
+
+    /// Looks twice, as far apart as a conversation at rest is given.
+    fn look(&mut self, minute: u64) {
+        self.pass(at(minute));
+        self.pass(at(minute) + PAUSE);
+    }
+
+    fn restart(&mut self) {
+        self.daemon.restart();
+        self.watcher = Watcher::default();
+    }
+
+    fn registry<T>(&self, read: impl FnOnce(&mut Registry) -> T) -> T {
+        let registry = agent_execution::registry(&self.daemon.host).unwrap();
+        let mut registry = registry.lock().unwrap();
+        read(&mut registry)
+    }
+
+    /// An agent of the chat that is doing `task`.
+    fn child(&self, task: &str, chat: Chat) -> Child {
+        let parent = Lineage(self.parent);
+        self.agent(task, Origin::Child { parent }, chat)
+    }
+
+    /// An agent `origin` started that is doing `task`.
+    fn agent(&self, task: &str, origin: Origin, chat: Chat) -> Child {
+        let app = self.daemon.root.join("app");
+        let session = self.daemon.host_chat(Provider::Claude, task, &app, chat);
+        let hosted = self.daemon.host.lock().unwrap().chats[&session].current_session();
+        let hosted = HostedSession::Chat(hosted);
+        let request = Submit {
+            name: None,
+            destination: Destination::New(Spec {
+                provider: Provider::Claude,
+                account: None,
+                target: Target {
+                    repository: self.daemon.repository(),
+                    directory: app,
+                    placement: None,
+                },
+                surface: Surface::Chat,
+                model: None,
+                permission_mode: Some("plan".into()),
+                reasoning_effort: None,
+            }),
+            prompt: task.into(),
+            idempotency_key: task.into(),
+        };
+        let run = self.registry(|registry| {
+            let accepted = registry.submit_agent(&origin, &request, 1).unwrap();
+            registry
+                .bind_agent(accepted.agent.id, None, hosted.clone())
+                .unwrap();
+            registry.register_agent_authority(&hosted).unwrap();
+            accepted.run
+        });
+        let mut child = Child {
+            run,
+            session,
+            origin,
+        };
+        self.starts(&mut child);
+        child
+    }
+
+    /// The agent is given one more thing to do, under `key`, and does it.
+    fn goes_on(&self, child: &mut Child, key: &str) {
+        let request = Submit {
+            name: None,
+            destination: Destination::Existing(child.run.agent),
+            prompt: "Check it again".into(),
+            idempotency_key: key.into(),
+        };
+        child.run = self
+            .registry(|registry| registry.submit_agent(&child.origin, &request, 1).unwrap())
+            .run;
+        self.starts(child);
+    }
+
+    fn starts(&self, child: &mut Child) {
+        let provider_key = child.run.id.to_string();
+        self.update(child, Update::Started { provider_key }, at(START));
+    }
+
+    fn ends(&self, child: &mut Child, state: State, now_unix_ms: u64) {
+        let result = ResultSummary::default();
+        self.update(child, Update::Finished { state, result }, now_unix_ms);
+    }
+
+    fn update(&self, child: &mut Child, update: Update, now_unix_ms: u64) {
+        child.run = self.registry(|registry| {
+            registry
+                .update_agent_run(child.run.id, child.run.revision, update, now_unix_ms)
+                .unwrap()
+        });
+    }
+
+    /// The messages that wait for `session`, which it now reads.
+    fn reads(&self, session: TerminalId) -> Vec<Message> {
+        self.registry(|registry| {
+            let messages = registry
+                .deliverable_to(Lineage(session), at(1_000))
+                .unwrap();
+            for message in &messages {
+                let read = registry.deliver_message(message.id, session, at(START));
+                assert!(read.unwrap());
+            }
+            messages
+        })
+    }
+
+    /// The lines about agents in the one message that waits for `session`.
+    fn news(&self, session: TerminalId) -> Vec<String> {
+        let messages = self.reads(session);
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(messages[0].from.is_cagents());
+        let mut lines = messages[0].body.lines();
+        assert_eq!(lines.next(), Some("News of agents you started:"));
+        lines.map(str::to_owned).collect()
+    }
+}
+
+fn line(child: &Child, task: &str, happened: &str, command: &str) -> String {
+    let id = short(child.run.agent);
+    format!("- {id} \"{task}\" {happened}: `cagents agent {command} {id}`")
+}
+
+fn request(id: &str, kind: RequestKind) -> chat::Request {
+    chat::Request {
+        kind,
+        id: id.into(),
+        title: "Which branch?".into(),
+        description: String::new(),
+        fields: Vec::new(),
+        actions: Vec::new(),
+        subject: None,
+    }
+}
+
+#[test]
+fn agents_that_end_together_are_told_of_once_in_one_message() {
+    let mut fixture = Fixture::new();
+    let mut login = fixture.child("Fix the login", Chat::fixture_ended_remote());
+    let mut tests = fixture.child("Check the tests", Chat::fixture_ended_remote());
+    fixture.ends(&mut login, State::Succeeded, at(61));
+    let pause = Some(Duration::from_millis(PAUSE));
+    assert_eq!(fixture.pass(at(61)), pause);
+    fixture.ends(&mut tests, State::Failed, at(61) + 2_000);
+    assert_eq!(fixture.pass(at(61) + 3_000), pause);
+    assert!(fixture.reads(fixture.parent).is_empty());
+
+    fixture.pass(at(61) + 3_000 + PAUSE);
+    assert_eq!(
+        fixture.news(fixture.parent),
+        [
+            line(&login, "Fix the login", "finished", "status"),
+            line(&tests, "Check the tests", "failed", "status"),
+        ]
+    );
+
+    fixture.look(63);
+    fixture.restart();
+    fixture.look(65);
+    assert!(fixture.reads(fixture.parent).is_empty());
+}
+
+#[test]
+fn news_does_not_wait_for_ever_for_more() {
+    let mut fixture = Fixture::new();
+    let mut told = 0;
+    for second in 0..=LONGEST / 1_000 {
+        let now = at(61) + second * 1_000;
+        // One more ends every four seconds.
+        if second % 4 == 0 {
+            let task = format!("Do part {second}");
+            let mut child = fixture.child(&task, Chat::fixture_ended_remote());
+            fixture.ends(&mut child, State::Succeeded, now);
+            told += 1;
+        }
+        assert!(fixture.reads(fixture.parent).is_empty());
+        fixture.pass(now);
+    }
+    assert_eq!(fixture.news(fixture.parent).len(), told);
+}
+
+#[test]
+fn a_conversation_at_work_is_told_after_its_turn_and_before_whoever_started_it() {
+    let mut fixture = Fixture::new();
+    let mut middle = fixture.child("Fix the login", Chat::fixture_idle_remote());
+    let parent = Lineage(middle.session);
+    let mut inner = fixture.agent(
+        "Check the tests",
+        Origin::Child { parent },
+        Chat::fixture_ended_remote(),
+    );
+    fixture.ends(&mut inner, State::Succeeded, at(61));
+    fixture.look(62);
+    assert!(fixture.reads(middle.session).is_empty());
+
+    fixture.ends(&mut middle, State::Succeeded, at(63));
+    fixture.look(64);
+    assert_eq!(
+        fixture.news(middle.session),
+        [line(&inner, "Check the tests", "finished", "status")]
+    );
+    // It had something to take up first.
+    assert!(fixture.reads(fixture.parent).is_empty());
+    fixture.look(65);
+    assert_eq!(
+        fixture.news(fixture.parent),
+        [line(&middle, "Fix the login", "finished", "status")]
+    );
+}
+
+#[test]
+fn what_it_read_itself_is_no_news() {
+    let mut fixture = Fixture::new();
+    let mut child = fixture.child("Fix the login", Chat::fixture_ended_remote());
+    fixture.ends(&mut child, State::Succeeded, at(61));
+    fixture.daemon.work.owner_read_end(child.run.id);
+    fixture.look(62);
+    assert!(fixture.reads(fixture.parent).is_empty());
+
+    // What it gives the agent next is.
+    fixture.goes_on(&mut child, "again");
+    fixture.ends(&mut child, State::Interrupted, at(63));
+    fixture.look(64);
+    let cut_off = "was cut off, so its work may be incomplete";
+    assert_eq!(
+        fixture.news(fixture.parent),
+        [line(&child, "Fix the login", cut_off, "status")]
+    );
+}
+
+#[test]
+fn an_answer_to_a_message_sets_nothing_off() {
+    let mut fixture = Fixture::new();
+    let mut child = fixture.child("Fix the login", Chat::fixture_ended_remote());
+    fixture.ends(&mut child, State::Succeeded, at(61));
+    fixture.look(62);
+    assert_eq!(fixture.news(fixture.parent).len(), 1);
+
+    let key = format!("{MESSAGE_RUN_KEY}{}", MessageId::new());
+    fixture.goes_on(&mut child, &key);
+    fixture.ends(&mut child, State::Succeeded, at(63));
+    fixture.look(64);
+    assert!(fixture.reads(fixture.parent).is_empty());
+}
+
+#[test]
+fn an_agent_stopped_on_purpose_is_no_news_but_one_an_update_stopped_is() {
+    let mut fixture = Fixture::new();
+    let mut stopped = fixture.child("Fix the login", Chat::fixture_ended_remote());
+    let mut updated = fixture.child("Check the tests", Chat::fixture_ended_remote());
+    fixture.ends(&mut stopped, State::Cancelled, at(61));
+    let result = ResultSummary {
+        diagnostic: Some("Stopped by a cagents update, which could not continue it".into()),
+        ..ResultSummary::default()
+    };
+    let state = State::Cancelled;
+    fixture.update(&mut updated, Update::Finished { state, result }, at(61));
+    fixture.look(62);
+    let cut_off = "was cut off, so its work may be incomplete";
+    assert_eq!(
+        fixture.news(fixture.parent),
+        [line(&updated, "Check the tests", cut_off, "status")]
+    );
+}
+
+#[test]
+fn what_ended_before_this_was_there_is_no_news() {
+    let mut fixture = Fixture::new();
+    let mut child = fixture.child("Fix the login", Chat::fixture_ended_remote());
+    fixture.ends(&mut child, State::Succeeded, at(START) - 1);
+    fixture.look(62);
+    assert!(fixture.reads(fixture.parent).is_empty());
+}
+
+#[test]
+fn a_conversation_the_person_stopped_closed_or_saw_fail_is_not_woken() {
+    type End = fn(&Fixture);
+    let ends: [End; 3] = [
+        |fixture| {
+            agent_execution::continuation::interrupted(&fixture.daemon.host, fixture.parent);
+        },
+        |fixture| fixture.daemon.close(fixture.parent),
+        |fixture| {
+            let host = &fixture.daemon.host;
+            let session = host.lock().unwrap().chats[&fixture.parent].current_session();
+            unfinished::failed(host, &session);
+        },
+    ];
+    for end in ends {
+        let mut fixture = Fixture::new();
+        let mut child = fixture.child("Fix the login", Chat::fixture_ended_remote());
+        fixture.ends(&mut child, State::Succeeded, at(61));
+        end(&fixture);
+        fixture.look(62);
+        assert!(fixture.reads(fixture.parent).is_empty());
+    }
+}
+
+#[test]
+fn a_question_is_told_of_but_not_an_approval_it_may_not_give() {
+    let mut fixture = Fixture::new();
+    let asks = |requests| Chat::fixture_asking_remote(requests);
+    let questions = vec![
+        request("1", RequestKind::Question),
+        request("2", RequestKind::Question),
+    ];
+    let mut login = fixture.child("Fix the login", asks(questions.clone()));
+    let approval = vec![request("1", RequestKind::Approval)];
+    let mut tests = fixture.child("Check the tests", asks(approval));
+    let mut read = fixture.child("Check the docs", asks(questions.clone()));
+    for child in [&mut login, &mut tests, &mut read] {
+        fixture.update(child, Update::Waiting, at(61));
+    }
+    let work = &fixture.daemon.work;
+    work.owner_read_requests(read.run.id, &questions);
+    fixture.look(62);
+    assert_eq!(
+        fixture.news(fixture.parent),
+        [line(&login, "Fix the login", "asks something", "requests")]
+    );
+    fixture.look(63);
+    assert!(fixture.reads(fixture.parent).is_empty());
+}
+
+#[test]
+fn a_message_cut_short_by_a_restart_is_sent_once() {
+    for posted in [false, true] {
+        let mut fixture = Fixture::new();
+        let mut child = fixture.child("Fix the login", Chat::fixture_ended_remote());
+        fixture.ends(&mut child, State::Succeeded, at(61));
+        let parent = Lineage(fixture.parent);
+        let agent = fixture.registry(|registry| registry.agent(child.run.agent).unwrap());
+        let news = [News {
+            key: end_key(child.run.id),
+            agent,
+            outcome: Outcome::Finished,
+            ended_unix_ms: child.run.finished_ms,
+        }];
+        let telling = Telling {
+            message: message_id(parent, &news),
+            parent,
+            news: BTreeSet::from([news[0].key.clone()]),
+            at_unix_ms: at(61),
+        };
+        let work = &fixture.daemon.work;
+        assert_eq!(
+            work.store(|store| store.begin_telling(&telling)),
+            Some(true)
+        );
+        if posted {
+            fixture.registry(|registry| {
+                let message = Message {
+                    id: telling.message,
+                    from: Party::cagents(),
+                    to: Party {
+                        lineage: Some(parent),
+                        ..Party::user()
+                    },
+                    reply_to: None,
+                    body: body(registry, &news).unwrap(),
+                    wait_until_ms: None,
+                    state: MessageState::Pending,
+                    created_ms: at(61),
+                };
+                registry.keep_relayed_message(&message).unwrap();
+            });
+        }
+        fixture.restart();
+        fixture.look(62);
+        assert_eq!(
+            fixture.news(fixture.parent),
+            [line(&child, "Fix the login", "finished", "status")]
+        );
+        fixture.look(63);
+        assert!(fixture.reads(fixture.parent).is_empty());
+    }
+}

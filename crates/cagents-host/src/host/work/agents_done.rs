@@ -353,13 +353,14 @@ impl Watcher {
             return Ok(AGAIN);
         }
         let rests_since = *self.at_rest.entry(parent).or_insert(now_unix_ms);
-        let seen = || news.iter().filter_map(|news| self.seen.get(&news.key));
-        let (Some(first), Some(last)) = (seen().min(), seen().max()) else {
+        let seen: Vec<_> = news
+            .iter()
+            .filter_map(|news| self.seen.get(&news.key).copied())
+            .collect();
+        let (Some(first), Some(last)) = (seen.iter().min(), seen.iter().max()) else {
             return Ok(AGAIN);
         };
-        let due = (last + PAUSE)
-            .min(first + LONGEST)
-            .max(rests_since + PAUSE);
+        let due = (last + PAUSE).min(first + LONGEST).max(rests_since + PAUSE);
         if due > now_unix_ms {
             return Ok(Duration::from_millis(due - now_unix_ms));
         }
