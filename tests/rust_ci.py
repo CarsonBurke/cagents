@@ -639,6 +639,12 @@ class Workflow(unittest.TestCase):
         self.assertEqual(set(re.findall(r"\d+\.\d+\.\d+", script)), {pinned})
         self.assertRegex(script, r'"[0-9a-f]{64}  \$RUNNER_TEMP/zig\.tar\.xz" \| sha256sum --check --strict\n')
 
+    def test_a_download_the_server_refuses_for_a_moment_is_tried_again(self):
+        downloads = [line for line in WORKFLOW.splitlines() if line.strip().startswith("curl ")]
+        self.assertEqual(len(downloads), 3)
+        for line in downloads:
+            self.assertIn(" --retry 3 ", line)
+
     def test_a_missing_font_fails_the_ui_lane_by_name(self):
         check = "fc-cache -f\n" + step_script("Install the fonts the UI's tests lay text out in").split("fc-cache -f\n")[1]
         with tempfile.TemporaryDirectory(prefix="rust-ci-") as scratch:
