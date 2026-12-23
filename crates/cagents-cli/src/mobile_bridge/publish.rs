@@ -25,9 +25,9 @@ use cagents::{
     },
     repository::{
         ChangeArea, ChangeKind, ChangedPath, CommitOutcome, CommitRequest, MutationFailure,
-        MutationOutcome, Oid, PathSelection, PushOutcome, PushRequest, PushTarget, RemoteRecord,
-        RepoPath, RepositoryReply, RepositoryRequest, RepositorySnapshot, StageRequest,
-        ValidatedBranchName, ValidatedRefName, WorkRange,
+        MutationOutcome, Oid, PathSelection, PushOutcome, PushRequest, PushTarget, RemoteBranch,
+        RemoteRecord, RepoPath, RepositoryReply, RepositoryRequest, RepositorySnapshot,
+        StageRequest, UNREADABLE_REQUEST, ValidatedBranchName, ValidatedRefName, WorkRange,
     },
     work::{Forge, PullRequestState},
 };
@@ -140,6 +140,7 @@ impl Request {
     ) -> Result<api::Reply, api::Error> {
         let mut steps = Steps {
             reader: Reader::of(board, self.item(), repository)?,
+            destination: None,
         };
         let done = match self {
             Self::Next { .. } => {
@@ -241,17 +242,32 @@ struct Push {
     head: Oid,
 }
 
-/// Where a branch is pushed.
+/// The branch of a remote that a branch is pushed to.
+struct Place {
+    target: PushTarget,
+    remote: String,
+    branch: String,
+}
+
+/// A [`Place`], and what a push there would meet.
+#[derive(Clone)]
 struct Destination {
     target: PushTarget,
     remote: String,
     branch: String,
     /// The commit the remote's branch was last seen at.
     at: Option<Oid>,
+    /// The one address Git sends it to, if there is one. It may hold what
+    /// signs in there.
+    address: Option<String>,
+    /// The submodules the push would be refused for.
+    unpushed_submodules: Vec<String>,
 }
 
 struct Steps<'a, R> {
     reader: Reader<'a, R>,
+    /// [`Self::destination`], once it was read.
+    destination: Option<Result<Destination, String>>,
 }
 
 impl<R: Repository + Change> Steps<'_, R> {
@@ -350,7 +366,7 @@ impl<R: Repository + Change> Steps<'_, R> {
         {
             return Ok(Err(LANDS_HERE.into()));
         }
-        let destination = match self.destination(standing) {
+        let destination = match self.destination(standing, &head)? {
             Ok(destination) => destination,
             Err(blocked) => return Ok(Err(blocked)),
         };
@@ -396,18 +412,24 @@ impl<R: Repository + Change> Steps<'_, R> {
                 }
             }
         };
+        let Some(address) = &destination.address else {
+            return Ok(Err(format!(
+                "{} doesn't push to one address. Push this branch from the computer.",
+                destination.remote
+            )));
+        };
+        if !destination.unpushed_submodules.is_empty() {
+            return Ok(Err(format!(
+                "No remote has the commits these submodules are at: {}. Push them there first.",
+                destination.unpushed_submodules.join(", ")
+            )));
+        }
         let mut offer = api::PushOffer {
             seen: String::new(),
             branch: standing.branch.as_str().to_owned(),
             commits: commits.into_iter().map(work_commit).collect(),
             more_commits,
-            address: standing
-                .snapshot
-                .remotes
-                .iter()
-                .find(|remote| remote.name == destination.remote)
-                .and_then(push_address)
-                .unwrap_or_default(),
+            address: shown_address(address),
             remote: destination.remote,
             remote_branch: destination.branch,
             creates: destination.at.is_none(),
@@ -424,58 +446,86 @@ impl<R: Repository + Change> Steps<'_, R> {
         })))
     }
 
-    /// Where the branch goes: to its upstream, else to its own name on the
-    /// remote there is or `origin`. A branch started from `origin/develop`, or
-    /// from someone else's, follows that without being meant for it, so an
-    /// upstream of another name isn't pushed to, as Git's own default has it.
-    fn destination(&self, standing: &Standing) -> Result<Destination, String> {
-        let snapshot = &standing.snapshot;
-        let reference = standing.branch.full_ref();
-        let upstream = snapshot
-            .local_refs
-            .iter()
-            .find(|local| local.name.as_str() == reference)
-            .and_then(|local| local.upstream.clone())
-            .and_then(|upstream| {
-                let (remote, branch) = remote_branch(&snapshot.remotes, &upstream)?;
-                Some((upstream, remote, branch))
-            })
-            .filter(|(_, _, branch)| branch == standing.branch.as_str());
-        let at = |remote: &str, branch: &str| {
-            snapshot
+    /// Where a push of `head`, the branch's commit, goes; `Err` says for the
+    /// person why nowhere. Read once for the request.
+    fn destination(
+        &mut self,
+        standing: &Standing,
+        head: &Oid,
+    ) -> Result<Result<Destination, String>, api::Error> {
+        if let Some(known) = &self.destination {
+            return Ok(known.clone());
+        }
+        let read = match self.read_destination(standing, head) {
+            // The daemon still running is from before it was asked this.
+            Err(error) if error.message.contains(UNREADABLE_REQUEST) => {
+                Err("Update cagents on this computer to push from the phone.".into())
+            }
+            read => read?,
+        };
+        Ok(self.destination.insert(read).clone())
+    }
+
+    fn read_destination(
+        &mut self,
+        standing: &Standing,
+        head: &Oid,
+    ) -> Result<Result<Destination, String>, api::Error> {
+        let configured = self
+            .reader
+            .repository
+            .ask(RepositoryRequest::PushRemote {
+                worktree: standing.worktree.clone(),
+                branch: standing.branch.clone(),
+            })?
+            .into_push_remote()
+            .map_err(unexpected)?;
+        let place = match place(standing, configured.as_deref()) {
+            Ok(place) => place,
+            Err(blocked) => return Ok(Err(blocked)),
+        };
+        let Place {
+            target,
+            remote,
+            branch,
+        } = place;
+        let preview = self
+            .reader
+            .repository
+            .ask(RepositoryRequest::PushPreview {
+                request: PushRequest {
+                    worktree: standing.worktree.clone(),
+                    branch: standing.branch.clone(),
+                    target: target.clone(),
+                },
+                commit: head.clone(),
+            })?
+            .into_push_preview()
+            .map_err(unexpected)?;
+        let at = match preview.branch {
+            RemoteBranch::Tracked => standing
+                .snapshot
                 .remote_refs
                 .iter()
                 .find(|record| record.remote == remote && record.branch == branch)
-                .map(|record| record.oid.clone())
+                .map(|record| record.oid.clone()),
+            RemoteBranch::At(oid) => Some(oid),
+            RemoteBranch::Absent => None,
+            RemoteBranch::Unanswered => {
+                return Ok(Err(format!(
+                    "{remote} didn't say whether it has this branch, so it can't be pushed now. \
+                     Look again shortly."
+                )));
+            }
         };
-        if let Some((upstream, remote, branch)) = upstream {
-            return Ok(Destination {
-                at: at(&remote, &branch),
-                target: PushTarget::Upstream {
-                    remote: remote.clone(),
-                    remote_ref: upstream,
-                },
-                remote,
-                branch,
-            });
-        }
-        let remote = match snapshot.remotes.as_slice() {
-            [] => return Err("The project has no remote to push to.".into()),
-            [only] => only,
-            several => several
-                .iter()
-                .find(|remote| remote.name == "origin")
-                .ok_or("The project has several remotes. Push this branch once from the computer to choose one.")?,
-        };
-        Ok(Destination {
-            at: at(&remote.name, standing.branch.as_str()),
-            target: PushTarget::SetUpstream {
-                remote: remote.name.clone(),
-                remote_branch: standing.branch.clone(),
-            },
-            remote: remote.name.clone(),
-            branch: standing.branch.as_str().to_owned(),
-        })
+        Ok(Ok(Destination {
+            target,
+            remote,
+            branch,
+            at,
+            address: preview.address,
+            unpushed_submodules: preview.unpushed_submodules,
+        }))
     }
 
     /// What `head` adds to the project's base as `remote` was last seen to
@@ -527,7 +577,7 @@ impl<R: Repository + Change> Steps<'_, R> {
         {
             return Ok(Ok(None));
         }
-        let destination = match self.destination(standing) {
+        let destination = match self.destination(standing, &head)? {
             Ok(destination) if destination.at.is_some() => destination,
             _ => return Ok(Ok(None)),
         };
@@ -557,14 +607,14 @@ impl<R: Repository + Change> Steps<'_, R> {
                 }
             },
         };
-        let Some(from) = standing
-            .snapshot
-            .remotes
-            .iter()
-            .find(|remote| remote.name == destination.remote)
-            .and_then(|remote| remote.push_url.as_deref().or(remote.fetch_url.as_deref()))
-            .and_then(remote_repository_key)
-        else {
+        let address = destination.address.or_else(|| {
+            let remotes = &standing.snapshot.remotes;
+            let remote = remotes
+                .iter()
+                .find(|remote| remote.name == destination.remote)?;
+            remote.push_url.clone().or_else(|| remote.fetch_url.clone())
+        });
+        let Some(from) = address.as_deref().and_then(remote_repository_key) else {
             return Ok(Err(format!(
                 "The branch is on {}, which isn't GitHub, so no pull request can be opened for it.",
                 destination.remote
@@ -866,6 +916,78 @@ impl<R: Repository + Change> Steps<'_, R> {
     }
 }
 
+/// Where the branch goes: to the remote the configuration has it pushed to
+/// (`configured`), as in a fork, else to its upstream, else to its own name on
+/// the remote there is or `origin`. A branch started from `origin/develop`, or
+/// from someone else's, follows that without being meant for it, so an
+/// upstream of another name isn't pushed to, as Git's own default has it.
+fn place(standing: &Standing, configured: Option<&str>) -> Result<Place, String> {
+    let snapshot = &standing.snapshot;
+    let own = standing.branch.as_str();
+    let reference = standing.branch.full_ref();
+    let upstream = snapshot
+        .local_refs
+        .iter()
+        .find(|local| local.name.as_str() == reference)
+        .and_then(|local| local.upstream.clone())
+        .and_then(|upstream| {
+            let (remote, branch) = remote_branch(&snapshot.remotes, &upstream)?;
+            Some((upstream, remote, branch))
+        })
+        .filter(|(_, _, branch)| branch == own)
+        .filter(|(_, remote, _)| configured.is_none_or(|configured| configured == remote));
+    if let Some((upstream, remote, branch)) = upstream {
+        return Ok(Place {
+            target: PushTarget::Upstream {
+                remote: remote.clone(),
+                remote_ref: upstream,
+            },
+            remote,
+            branch,
+        });
+    }
+    if let Some(configured) = configured {
+        // It may be an address, which isn't said, as it may hold a password.
+        let remote = snapshot
+            .remotes
+            .iter()
+            .find(|remote| remote.name == configured)
+            .ok_or(
+                "This branch is set to be pushed to something that isn't one of the project's \
+                 remotes. Push it from the computer.",
+            )?;
+        // The branch goes on following what it does, as with Git's own push.
+        let remote_ref = ValidatedRefName::parse(format!("refs/remotes/{configured}/{own}"))
+            .map_err(
+                |_| "The branch's name can't be used from the phone. Go on at the computer.",
+            )?;
+        return Ok(Place {
+            target: PushTarget::Upstream {
+                remote: remote.name.clone(),
+                remote_ref,
+            },
+            remote: remote.name.clone(),
+            branch: own.to_owned(),
+        });
+    }
+    let remote = match snapshot.remotes.as_slice() {
+        [] => return Err("The project has no remote to push to.".into()),
+        [only] => only,
+        several => several
+            .iter()
+            .find(|remote| remote.name == "origin")
+            .ok_or("The project has several remotes. Push this branch once from the computer to choose one.")?,
+    };
+    Ok(Place {
+        target: PushTarget::SetUpstream {
+            remote: remote.name.clone(),
+            remote_branch: standing.branch.clone(),
+        },
+        remote: remote.name.clone(),
+        branch: own.to_owned(),
+    })
+}
+
 /// The commit of everything changed in the checkout.
 fn commit_offer(standing: &Standing) -> Option<api::CommitOffer> {
     let entries = &standing.snapshot.status.entries;
@@ -944,33 +1066,28 @@ fn base_branch(remotes: &[RemoteRecord], base: &str) -> String {
     split_remote(remotes, base).map_or_else(|| base.to_owned(), |(_, branch)| branch)
 }
 
-/// Where a push to `remote` goes, without what signs it in.
-fn push_address(remote: &RemoteRecord) -> Option<String> {
-    let address = remote.push_url.as_deref().or(remote.fetch_url.as_deref())?;
+/// `address`, which a push goes to, without what signs it in.
+fn shown_address(address: &str) -> String {
     if let Some(key) = remote_repository_key(address) {
-        return Some(key.gh_selector());
+        return key.gh_selector();
     }
     if address.contains("://") {
         let Ok(url) = Url::parse(address) else {
-            return Some("an address that can't be read".into());
+            return "an address that can't be read".into();
         };
         let port = url
             .port()
             .map(|port| format!(":{port}"))
             .unwrap_or_default();
-        return Some(format!(
-            "{}{port}{}",
-            url.host_str().unwrap_or_default(),
-            url.path()
-        ));
+        return format!("{}{port}{}", url.host_str().unwrap_or_default(), url.path());
     }
     // `user@host:path`, or a path on this computer.
     match address.split_once(':') {
         Some((host, path)) if !host.contains('/') => {
             let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
-            Some(format!("{host}:{path}"))
+            format!("{host}:{path}")
         }
-        _ => Some(address.to_owned()),
+        _ => address.to_owned(),
     }
 }
 

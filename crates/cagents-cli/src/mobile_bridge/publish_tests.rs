@@ -458,10 +458,23 @@ fn a_push_is_refused_for_submodule_commits_nobody_else_has() {
         git(desk.root(), &["add", "lib"]);
         git(desk.root(), &["commit", "--quiet", "-m", "Use lib"]);
         git(desk.root(), &["config", key, value]);
+
+        // Said before the push is offered.
+        let next = desk.next();
+        assert_eq!(next.push, None);
+        assert_eq!(
+            next.blocked.as_deref(),
+            Some("No remote has the commits these submodules are at: lib. Push them there first.")
+        );
+
+        git(&lib, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
         let offer = desk.next().push.unwrap();
-
+        // Git finds it too, where it changed since.
+        desk.first = Some(|root| {
+            let lib = root.join("lib");
+            git(&lib, &["update-ref", "refs/remotes/origin/main", "HEAD~1"]);
+        });
         let refused = desk.push(&offer.seen).unwrap_err();
-
         assert_eq!(refused.code, api::ErrorCode::Unavailable);
         assert_eq!(
             refused.message,
@@ -525,16 +538,20 @@ fn a_commit_made_while_the_push_waits_is_not_pushed() {
 
 #[test]
 fn a_remote_with_more_addresses_than_the_one_shown_is_not_pushed_to() {
+    let two_addresses: fn(&Path) = |root| {
+        for address in ["/somewhere", "/somewhere/else"] {
+            git(root, &["config", "--add", "remote.origin.pushurl", address]);
+        }
+    };
     let mut desk = Desk::new();
-    let address = desk.remote.path().to_str().unwrap().to_owned();
-    for address in [&*address, "/somewhere/else"] {
-        git(
-            desk.root(),
-            &["config", "--add", "remote.origin.pushurl", address],
-        );
-    }
-    let offer = desk.next().push.unwrap();
+    two_addresses(desk.root());
+    let next = desk.next();
+    assert_eq!(next.push, None);
+    assert!(next.blocked.unwrap().contains("one address"));
 
+    let mut desk = Desk::new();
+    let offer = desk.next().push.unwrap();
+    desk.first = Some(two_addresses);
     let refused = desk.push(&offer.seen).unwrap_err();
 
     assert!(
@@ -544,6 +561,99 @@ fn a_remote_with_more_addresses_than_the_one_shown_is_not_pushed_to() {
     );
     let branches = git(desk.remote.path(), &["branch", "--list", "feature"]);
     assert_eq!(branches, "");
+}
+
+#[test]
+fn the_address_a_push_is_sent_to_is_shown() {
+    let mut desk = Desk::new();
+    let elsewhere = tempfile::tempdir().unwrap();
+    git(elsewhere.path(), &["init", "--quiet", "--bare"]);
+    let [here, there] =
+        [desk.remote.path(), elsewhere.path()].map(|path| path.to_str().unwrap().to_owned());
+    let rewrite = format!("url.{there}.pushInsteadOf");
+    git(desk.root(), &["config", &rewrite, &here]);
+
+    let offer = desk.next().push.unwrap();
+    assert_eq!(offer.address, there);
+    desk.push(&offer.seen).unwrap();
+
+    assert_eq!(
+        git(elsewhere.path(), &["rev-parse", "feature"]),
+        desk.computer.oid("feature")
+    );
+    let branches = git(desk.remote.path(), &["branch", "--list", "feature"]);
+    assert_eq!(branches, "");
+}
+
+#[test]
+fn a_branch_is_pushed_to_the_fork_it_is_set_to() {
+    for key in ["branch.feature.pushRemote", "remote.pushDefault"] {
+        let mut desk = Desk::new();
+        let fork = tempfile::tempdir().unwrap();
+        git(fork.path(), &["init", "--quiet", "--bare"]);
+        let root = desk.root();
+        git(
+            root,
+            &["push", "--quiet", "--set-upstream", "origin", "feature"],
+        );
+        let address = fork.path().to_str().unwrap();
+        git(root, &["remote", "add", "fork", address]);
+        git(root, &["config", key, "fork"]);
+
+        // `origin` has it already, which is not where it goes.
+        let offer = desk.next().push.unwrap();
+        assert_eq!((&*offer.remote, &*offer.remote_branch), ("fork", "feature"));
+        assert_eq!(offer.address, address);
+        assert!(offer.creates);
+        assert!(offer.more_commits, "nothing says what the fork has");
+        let done = desk.push(&offer.seen).unwrap();
+
+        assert_eq!(done, "Pushed to fork/feature.");
+        assert_eq!(
+            git(fork.path(), &["rev-parse", "feature"]),
+            desk.computer.oid("feature")
+        );
+        // It goes on following what it did.
+        let follows = ["rev-parse", "--abbrev-ref", "feature@{upstream}"];
+        assert_eq!(git(desk.root(), &follows), "origin/feature");
+        assert_eq!(desk.next(), api::WorkNext::default());
+
+        git(
+            desk.root(),
+            &["config", key, "https://ada:hunter2@example.invalid/shop"],
+        );
+        let blocked = desk.next().blocked.unwrap();
+        assert!(blocked.contains("isn't one of the project's remotes"));
+        assert!(!blocked.contains("hunter2"));
+    }
+}
+
+/// Nothing there says what the remote has of a branch, so it is asked.
+#[test]
+fn a_clone_of_a_single_branch_pushes_its_others() {
+    let mut desk = Desk::new();
+    let only_main = "+refs/heads/main:refs/remotes/origin/main";
+    git(desk.root(), &["config", "remote.origin.fetch", only_main]);
+    let offer = desk.next().push.unwrap();
+    assert!(offer.creates);
+    assert_eq!(subjects(&offer.commits), ["Name it", "Count in digits"]);
+    desk.push(&offer.seen).unwrap();
+
+    assert_eq!(desk.on_remote("feature"), desk.computer.oid("feature"));
+    assert_eq!(desk.next(), api::WorkNext::default(), "it has them now");
+
+    git(
+        desk.root(),
+        &["commit", "--quiet", "--allow-empty", "-m", "One more"],
+    );
+    let offer = desk.next().push.unwrap();
+    assert!(!offer.creates);
+    assert_eq!(subjects(&offer.commits), ["One more"]);
+
+    desk.origin("/nowhere");
+    let next = desk.next();
+    assert_eq!(next.push, None);
+    assert!(next.blocked.unwrap().contains("didn't say"));
 }
 
 #[test]
@@ -738,15 +848,6 @@ fn a_fork_is_named_by_its_owner() {
 
 #[test]
 fn a_remotes_credentials_are_not_shown() {
-    let address = |url: &str| {
-        push_address(&RemoteRecord {
-            name: "origin".into(),
-            fetch_url: Some(url.into()),
-            push_url: None,
-            gh_resolved: None,
-        })
-        .unwrap()
-    };
     for (url, shown) in [
         (
             "https://ada:hunter2@github.com/acme/shop.git",
@@ -763,6 +864,6 @@ fn a_remotes_credentials_are_not_shown() {
         ("ada@git.example.com:a/b/c.git", "git.example.com:a/b/c.git"),
         ("/srv/git/shop.git", "/srv/git/shop.git"),
     ] {
-        assert_eq!(address(url), shown);
+        assert_eq!(shown_address(url), shown);
     }
 }

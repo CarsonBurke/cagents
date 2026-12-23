@@ -1,0 +1,324 @@
+//! What a push would meet, read before a person agrees to it.
+
+use std::os::unix::ffi::OsStrExt;
+
+use super::*;
+
+/// What a push of one commit would meet, read by
+/// [`RepositoryService::push_preview`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushPreview {
+    /// The one address Git sends it to, once `pushInsteadOf` and the like
+    /// are applied; `None` where there isn't exactly one. It may hold what
+    /// signs in there.
+    pub address: Option<String>,
+    pub branch: RemoteBranch,
+    /// The submodules at commits none of their remotes has, for which the
+    /// configuration has Git refuse the push.
+    pub unpushed_submodules: Vec<String>,
+}
+
+/// What a remote has under the name a push updates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RemoteBranch {
+    /// Its tracking branch says, or that there is none.
+    Tracked,
+    /// Nothing here tracks it, as in a clone of a single branch, and the
+    /// remote says it is at this commit.
+    At(Oid),
+    /// Nothing here tracks it, and the remote says it has none.
+    Absent,
+    /// Nothing here tracks it, and the remote didn't say.
+    Unanswered,
+}
+
+/// How long a remote may take to say what it has.
+const REMOTE_ANSWERS: Duration = Duration::from_secs(5);
+
+impl<E: ProcessExecutor> RepositoryService<E> {
+    /// The remote the configuration has `branch` pushed to whatever it
+    /// follows: `branch.<name>.pushRemote`, else `remote.pushDefault`.
+    pub fn push_remote(
+        &self,
+        worktree: &Path,
+        branch: &ValidatedBranchName,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<String>, RepositoryError> {
+        if let Some(remote) = self.branch_config(worktree, branch, "pushRemote", cancellation)? {
+            return Ok(Some(remote));
+        }
+        self.config_values(worktree, "remote.pushDefault", cancellation)
+            .map(|mut values| values.pop())
+    }
+
+    /// What a push of `commit` as `request` has it would meet. It changes
+    /// nothing, and asks the remote only what no tracking branch says.
+    pub fn push_preview(
+        &self,
+        request: &PushRequest,
+        commit: &Oid,
+        cancellation: &CancellationToken,
+    ) -> Result<PushPreview, RepositoryError> {
+        let worktree = &request.worktree;
+        let remote = request.target.remote();
+        let destination = request.target.remote_side_ref()?;
+        let _remote = self.checked_remote(worktree, remote, cancellation)?;
+        let address = self
+            .push_destinations(worktree, remote, cancellation)
+            .filter(|all| all.len() == 1)
+            .and_then(|mut all| all.pop());
+        let fetched =
+            self.config_values(worktree, &format!("remote.{remote}.fetch"), cancellation)?;
+        let branch = match &address {
+            _ if tracks(&fetched, destination.as_str()) => RemoteBranch::Tracked,
+            Some(address) => self.branch_at(worktree, address, &destination, cancellation),
+            None => RemoteBranch::Unanswered,
+        };
+        Ok(PushPreview {
+            address: address.and_then(|address| address.into_string().ok()),
+            branch,
+            unpushed_submodules: self.unpushed_submodules(
+                worktree,
+                remote,
+                commit,
+                cancellation,
+            )?,
+        })
+    }
+
+    /// Every value of `key`, in the order Git reads them.
+    fn config_values(
+        &self,
+        worktree: &Path,
+        key: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<String>, RepositoryError> {
+        let command = self.git_read(worktree, ["config", "-z", "--get-all", key]);
+        let output = self.run(&command, cancellation)?;
+        if output.success {
+            Ok(output
+                .stdout
+                .split(|byte| *byte == 0)
+                .filter(|value| !value.is_empty())
+                .map(|value| String::from_utf8_lossy(value).into_owned())
+                .collect())
+        } else if output.exit_code == Some(1) {
+            Ok(Vec::new())
+        } else {
+            Err(git_failure(&command, output).into())
+        }
+    }
+
+    /// What is at `address` under the name of `destination`. An address and
+    /// what its server said may hold credentials, so neither is logged.
+    fn branch_at(
+        &self,
+        worktree: &Path,
+        address: &OsStr,
+        destination: &RemoteSideRef,
+        cancellation: &CancellationToken,
+    ) -> RemoteBranch {
+        let inherited = std::env::var_os("GIT_CONFIG_COUNT");
+        let Some(command) =
+            self.push_endpoint_command(worktree, address, destination, inherited.as_deref())
+        else {
+            return RemoteBranch::Unanswered;
+        };
+        match self
+            .executor
+            .execute(&command.timeout(REMOTE_ANSWERS), cancellation)
+        {
+            // How `--exit-code` says that it has no such branch.
+            Ok(output) if output.exit_code == Some(2) => RemoteBranch::Absent,
+            Ok(output) if output.success => {
+                match parse_remote_ref_oid(&output.stdout, destination) {
+                    Ok(Some(oid)) => RemoteBranch::At(oid),
+                    Ok(None) => RemoteBranch::Absent,
+                    Err(_) => RemoteBranch::Unanswered,
+                }
+            }
+            _ => RemoteBranch::Unanswered,
+        }
+    }
+
+    /// The submodules for which `git push --recurse-submodules=check` refuses
+    /// `commit`, found as it finds them: from the commits `remote` isn't
+    /// known to have, and what each submodule's own remotes are known to
+    /// have. None where the configuration doesn't ask for that check.
+    fn unpushed_submodules(
+        &self,
+        worktree: &Path,
+        remote: &str,
+        commit: &Oid,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<String>, RepositoryError> {
+        if self.submodule_check(worktree, cancellation)? == SubmoduleCheck::Off {
+            return Ok(Vec::new());
+        }
+        let known = format!("--remotes={remote}");
+        let command = self
+            .git_read(
+                worktree,
+                [
+                    "log",
+                    "--format=",
+                    "--no-show-signature",
+                    // A merge changes what it has from neither side.
+                    "-c",
+                    "--raw",
+                    "-z",
+                    "--no-abbrev",
+                    "--no-renames",
+                    "--ignore-submodules=none",
+                    commit.as_str(),
+                    "--not",
+                    &known,
+                    "--",
+                ],
+            )
+            .env("GIT_NO_LAZY_FETCH", "1");
+        let output = self.run_checked(&command, cancellation)?;
+        let mut unpushed = Vec::new();
+        for (path, commits) in changed_gitlinks(&output.stdout) {
+            let submodule = worktree.join(OsStr::from_bytes(&path));
+            if self.lacks_remote(&submodule, &commits, cancellation)? {
+                unpushed.push(String::from_utf8_lossy(&path).into_owned());
+            }
+        }
+        Ok(unpushed)
+    }
+
+    /// Whether some of `commits` are on no remote of `submodule`. Git lets
+    /// one pass that isn't checked out, follows no remote or lacks a commit.
+    fn lacks_remote(
+        &self,
+        submodule: &Path,
+        commits: &[Oid],
+        cancellation: &CancellationToken,
+    ) -> Result<bool, RepositoryError> {
+        // Else Git would answer for the repository around it.
+        if fs::symlink_metadata(submodule.join(".git")).is_err() {
+            return Ok(false);
+        }
+        let read = |arguments: Vec<&str>| {
+            let command = self
+                .git_read(submodule, arguments)
+                .env("GIT_NO_LAZY_FETCH", "1");
+            let output = self.run(&command, cancellation)?;
+            Ok::<_, RepositoryError>(output.success && !output.stdout.is_empty())
+        };
+        if !read(vec!["for-each-ref", "--count=1", "refs/remotes"])? {
+            return Ok(false);
+        }
+        let mut arguments = vec!["rev-list", "--max-count=1"];
+        arguments.extend(commits.iter().map(Oid::as_str));
+        arguments.extend(["--not", "--remotes"]);
+        read(arguments)
+    }
+}
+
+/// Whether one of a remote's `fetched` refspecs keeps what it has as
+/// `reference` in a tracking branch.
+fn tracks(fetched: &[String], reference: &str) -> bool {
+    let names = |pattern: &str| match pattern.split_once('*') {
+        Some((before, after)) => {
+            reference.len() >= before.len() + after.len()
+                && reference.starts_with(before)
+                && reference.ends_with(after)
+        }
+        None => pattern == reference || reference.strip_prefix("refs/heads/") == Some(pattern),
+    };
+    let left_out = |refspec: &String| refspec.strip_prefix('^').is_some_and(names);
+    !fetched.iter().any(left_out)
+        && fetched.iter().any(|refspec| {
+            let refspec = refspec.strip_prefix('+').unwrap_or(refspec);
+            refspec
+                .split_once(':')
+                .is_some_and(|(source, kept)| !kept.is_empty() && names(source))
+        })
+}
+
+/// The commits submodules are put at by the changes in `raw`, by path: the
+/// `--raw -z` form, where a merge has a mode and an object for each parent
+/// before its own.
+fn changed_gitlinks(raw: &[u8]) -> BTreeMap<Vec<u8>, Vec<Oid>> {
+    let mut changed = BTreeMap::<Vec<u8>, Vec<Oid>>::new();
+    let mut fields = raw
+        .split(|byte| *byte == 0)
+        .filter(|field| !field.is_empty());
+    while let Some((entry, path)) = fields.next().zip(fields.next()) {
+        let parents = entry.iter().take_while(|byte| **byte == b':').count();
+        let Ok(entry) = std::str::from_utf8(&entry[parents..]) else {
+            continue;
+        };
+        let columns: Vec<_> = entry.split(' ').collect();
+        let (Some(mode), Some(oid)) = (columns.get(parents), columns.get(2 * parents + 1)) else {
+            continue;
+        };
+        if *mode != "160000" {
+            continue;
+        }
+        let Ok(oid) = Oid::parse_object(oid) else {
+            continue;
+        };
+        let commits = changed.entry(path.to_vec()).or_default();
+        if !commits.contains(&oid) {
+            commits.push(oid);
+        }
+    }
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_branch_is_tracked_where_a_refspec_keeps_it() {
+        let tracked = |fetched: &[&str]| {
+            let fetched: Vec<_> = fetched.iter().map(|&refspec| refspec.to_owned()).collect();
+            tracks(&fetched, "refs/heads/feature/one")
+        };
+        assert!(tracked(&["+refs/heads/*:refs/remotes/origin/*"]));
+        assert!(tracked(&["feature/one:refs/remotes/origin/feature/one"]));
+        assert!(tracked(&[
+            "+refs/heads/main:refs/remotes/origin/main",
+            "+refs/heads/feature/*:refs/remotes/origin/feature/*",
+        ]));
+        for untracked in [
+            &[][..],
+            &["+refs/heads/main:refs/remotes/origin/main"],
+            &["refs/heads/feature/one"],
+            &[
+                "+refs/heads/*:refs/remotes/origin/*",
+                "^refs/heads/feature/*",
+            ],
+        ] {
+            assert!(!tracked(untracked), "{untracked:?}");
+        }
+    }
+
+    #[test]
+    fn a_merge_puts_a_submodule_where_neither_side_had_it() {
+        let [one, two, three] = ["1", "2", "3"].map(|digit| digit.repeat(40));
+        let none = "0".repeat(40);
+        let raw = [
+            format!("::160000 160000 160000 {one} {two} {three} MM"),
+            "lib".into(),
+            format!(":100644 100644 {one} {two} M"),
+            "160000".into(),
+            format!(":000000 160000 {none} {one} A"),
+            "lib".into(),
+            format!(":160000 000000 {one} {none} D"),
+            "old lib".into(),
+        ]
+        .join("\0")
+            + "\0";
+        let oid = |oid: &str| Oid::parse_object(oid).unwrap();
+        assert_eq!(
+            changed_gitlinks(raw.as_bytes()),
+            BTreeMap::from([(b"lib".to_vec(), vec![oid(&three), oid(&one)])])
+        );
+        assert!(changed_gitlinks(b"").is_empty());
+    }
+}

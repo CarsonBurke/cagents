@@ -1161,14 +1161,16 @@ when there is nothing to do or it can't be done yet:
   are left out, and `staged` when only part of them is staged, which
   `staged_only` commits alone. Files Git ignores are never among them.
 - `push` has the `commits` the remote lacks, and where they go: the `remote`'s
-  name, its `address` without credentials and the `remote_branch`, which
-  `creates` says isn't there yet. `more_commits` says older ones go too.
+  name, the `address` Git sends them to, without credentials, and the
+  `remote_branch`, which `creates` says isn't there yet. A branch that Git is
+  configured to push elsewhere than it follows, as to a fork, goes there. `more_commits` says older ones go too.
 - `pull_request` is offered once the branch is pushed and has no open one. It
   has the `repository` it is opened in, its `base` and `head`, and a `title`
   and `body` to begin with from the commits.
 - `blocked` says what stands in the way of the rest, for the person to read:
-  an unfinished merge, commits only the remote has, the branch the project's
-  work lands on, or GitHub not being signed in.
+  an unfinished merge, commits only the remote has, submodules at commits no
+  remote has, the branch the project's work lands on, or GitHub not being
+  signed in.
 
 Show the person all of an offer before sending its op, with the offer's
 `seen`. The computer reads the checkout again first and does nothing, with
