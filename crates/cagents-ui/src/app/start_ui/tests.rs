@@ -25,23 +25,19 @@ fn answer_with(app: &mut Cagents, provider: Provider, status: UsageStatus) {
     app.account_ui.set_answer_for_test(provider, status, email);
 }
 
-/// The page's buttons and text, top to bottom, as a screen reader hears them.
+/// The names of the page's buttons, as a screen reader hears them, and the
+/// text it draws, each top to bottom.
 fn page(app: &Cagents) -> (Vec<String>, Vec<String>) {
     let page = app.start_page().expect("the start page");
-    let nodes = accessible_nodes(
-        &mut app.start_page_view(page),
-        &headless_renderer(),
-        iced::Size::new(900.0, 1_600.0),
-    );
-    let of = |role: Role| {
-        nodes
-            .iter()
-            .filter(|node| node.node().role() == role)
-            .filter_map(|node| node.node().label().or(node.node().value()))
-            .map(str::to_owned)
-            .collect()
-    };
-    (of(Role::Button), of(Role::Label))
+    let mut view = app.start_page_view(page);
+    let size = iced::Size::new(900.0, 1_600.0);
+    let buttons = accessible_nodes(&mut view, &headless_renderer(), size)
+        .iter()
+        .filter(|node| node.node().role() == Role::Button)
+        .filter_map(|node| node.node().label().or(node.node().value()))
+        .map(str::to_owned)
+        .collect();
+    (buttons, chat_ui::test_support::texts(&mut view, size))
 }
 
 /// The messages `task` ends with.

@@ -7225,6 +7225,8 @@ fn forgetting_a_running_account_does_not_start_a_hidden_automatic_check() {
     let running = Account::linked(provider, key, directory.path().to_path_buf()).id();
     let waiting = Account::system(provider).id();
     let mut app = context_inspector_test_app(false);
+    // With a project to choose, the start page lists no agents.
+    app.sidebar_model = sidebar::test_support::panel_model();
     app.settings.show_status_bar = true;
     app.refresh_ui.focused = true;
     app.account_ui.set_cli_for_test(provider, true);
