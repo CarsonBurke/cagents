@@ -2,11 +2,12 @@
 
 use super::*;
 use crate::terminal_ipc::named::{
-    AccountModels, AccountReport, AccountReportReply, AccountsHistory, AgentSchedule,
-    AgentSettings, ArtifactShow, AttachCheckedTerminal, AttachCheckedTerminalReply, AutomationJson,
-    AutomationOpenPane, AutomationRunDetail, AutomationRunDetailReply, AutomationRunLookup,
-    AutomationWithVisibility, AutomationWithVisibilityReply, CandidateItems, CandidateItemsReply,
-    CandidateList, CandidateRevision, ChatAccountRoute, ChatAnswerPending, ChatAnswerPendingReply,
+    AccountCheck, AccountCheckReply, AccountChecked, AccountModels, AccountReport,
+    AccountReportReply, AccountsHistory, AgentSchedule, AgentSettings, ArtifactShow,
+    AttachCheckedTerminal, AttachCheckedTerminalReply, AutomationJson, AutomationOpenPane,
+    AutomationRunDetail, AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
+    AutomationWithVisibilityReply, CandidateItems, CandidateItemsReply, CandidateList,
+    CandidateRevision, ChatAccountRoute, ChatAnswerPending, ChatAnswerPendingReply,
     ChatAutomations, ChatChildren, ChatContinueOn, ChatFind, ChatFindReply, ChatLatest,
     ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
     ChatPendingRequestsReply, ChatRunningCommands, ChatRunningCommandsReply, ChatSent,
@@ -179,6 +180,7 @@ fn dispatch(
         }
         Some(AccountsHistory::CAPABILITY) => accounts::history(host, client_id, frame, proof),
         Some(AccountModels::CAPABILITY) => accounts::models(host, client_id, frame, proof),
+        Some(AccountCheck::CAPABILITY) => accounts::check(host, client_id, frame, proof),
         Some(AccountReport::CAPABILITY) => accounts::report(host, client_id, frame, proof),
         Some(RoutingUsage::CAPABILITY) => accounts::routing_usage(host, client_id, frame, proof),
         Some(crate::workspace_model::arrange::Arrangement::CAPABILITY) => {

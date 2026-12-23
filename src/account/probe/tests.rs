@@ -1792,6 +1792,50 @@ fn a_second_record_disputes_the_reported_login_until_a_sign_in_settles_it() {
     assert_eq!(cache.settled(key), None);
 }
 
+/// Only the login that can have a second record has one to settle, and a
+/// finished sign-in settles it even when it names the login it named before.
+#[test]
+fn a_finished_sign_in_settles_only_the_login_with_a_second_record() {
+    use super::super::{cache::Settled, claude::RecordedLogin};
+    const NOW: u64 = 1_800_000_000_000;
+    let directory = tempfile::tempdir().unwrap();
+    let cache = Cache::at(directory.path().join("cache"));
+    let unset = |name: &str| (name == "HOME").then(|| "/home/me".to_owned());
+    let chosen = |name: &str| match name {
+        "CLAUDE_CONFIG_DIR" => Some("/home/me/claude-config".to_owned()),
+        name => unset(name),
+    };
+    let system = Account::system(Provider::Claude);
+    let linked = Account::linked(
+        Provider::Claude,
+        uuid::Uuid::from_u128(2),
+        "/home/me/.claude".into(),
+    );
+    let codex = Account::system(Provider::Codex);
+    assert!(!record_sign_in_at(&system, &cache, NOW, &chosen).unwrap());
+    assert!(!record_sign_in_at(&linked, &cache, NOW, &unset).unwrap());
+    assert!(!record_sign_in_at(&codex, &cache, NOW, &unset).unwrap());
+    for account in [&system, &linked, &codex] {
+        assert_eq!(cache.settled(&account.cache_key().unwrap()), None);
+    }
+
+    let key = system.cache_key().unwrap();
+    let me = Identity {
+        email: Some("me@example.com".into()),
+        ..Default::default()
+    };
+    let other = || RecordedLogin::Login("other@example.com".into());
+    for _ in 0..2 {
+        assert_eq!(
+            dispute(other(), &cache, &key, &me, NOW).as_deref(),
+            Some("other@example.com")
+        );
+    }
+    assert!(record_sign_in_at(&system, &cache, NOW, &unset).unwrap());
+    assert_eq!(cache.settled(&key), Some(Settled::SignedIn { at: NOW }));
+    assert_eq!(dispute(other(), &cache, &key, &me, NOW), None);
+}
+
 /// The second record is the one the CLI itself reports with the default
 /// home exported, and only the system Claude login without a home of the
 /// reader's choosing has one.

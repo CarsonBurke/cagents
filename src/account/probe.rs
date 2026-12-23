@@ -2111,6 +2111,30 @@ async fn second_login(
     }
 }
 
+/// Records that a sign-in cagents ran for `account` has just finished, so the
+/// check that follows settles a disagreement between two records of its login
+/// in favour of the one that sign-in wrote. Returns whether `account` can
+/// have a second record at all; for any other there is nothing to settle.
+pub fn record_sign_in(account: &Account, cache: &Cache) -> io::Result<bool> {
+    record_sign_in_at(account, cache, now_ms(), &|name| std::env::var(name).ok())
+}
+
+fn record_sign_in_at(
+    account: &Account,
+    cache: &Cache,
+    at: u64,
+    environment: &dyn Fn(&str) -> Option<String>,
+) -> io::Result<bool> {
+    if second_home(account, environment).is_none() {
+        return Ok(false);
+    }
+    let Some(key) = account.cache_key() else {
+        return Ok(false);
+    };
+    cache.settle(&key, Some(super::cache::Settled::SignedIn { at }))?;
+    Ok(true)
+}
+
 /// The login the second record, naming `other`, names where it disagrees
 /// with `reported` and no settlement filed under `key` in `cache` covers the
 /// disagreement, as of `now` in Unix milliseconds; recording what settles it.

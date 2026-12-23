@@ -66,6 +66,46 @@ impl Operation for AccountModels {
     type Reply = String;
 }
 
+/// Checks one of the device's accounts, as
+/// [`crate::device_service::Operation::AccountProbe`] does, for a window that
+/// says what it knows of a sign-in. The device finds the account in its own
+/// registry, so the check reads its system login as its own windows do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountCheck {
+    pub id: crate::account::AccountId,
+    /// The window's last known home, or `None` when the daemon resolves
+    /// System.
+    pub home: Option<std::path::PathBuf>,
+    pub force: bool,
+    pub sign_in: SignIn,
+}
+
+/// What the window asking for a check knows of a sign-in to the account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SignIn {
+    /// Nothing: a disagreement about who is signed in stands.
+    Unknown,
+    /// The login may have changed, so what is cached of its plan is not its.
+    Possible,
+    /// A sign-in that cagents ran for the account has just finished, which
+    /// also settles whose login it is.
+    Finished,
+}
+
+/// As JSON, so what a check found can gain fields.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountCheckReply(#[serde(with = "automation_reply_json")] pub AccountChecked);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountChecked {
+    pub outcome: crate::account::observations::Outcome,
+}
+
+impl Operation for AccountCheck {
+    const CAPABILITY: Capability = Capability::AccountCheck;
+    type Reply = AccountCheckReply;
+}
+
 /// Chooses the account a native chat about to start runs on, by the capacity
 /// of each of the provider's accounts given everything the daemon hosts, and
 /// reserves it for `chat` until that conversation is hosted. Launches made
@@ -3209,6 +3249,20 @@ mod tests {
             unpriced: vec!["house-model".into()],
         });
         exchange_matches_its_recording(322, &request, &reply);
+    }
+
+    #[test]
+    fn account_check_frames_match_the_recording() {
+        let request = AccountCheck {
+            id: "claude/system".parse().unwrap(),
+            home: Some("/home/device/.claude".into()),
+            force: true,
+            sign_in: SignIn::Finished,
+        };
+        let reply = AccountCheckReply(AccountChecked {
+            outcome: crate::account::observations::Outcome::Busy,
+        });
+        exchange_matches_its_recording(326, &request, &reply);
     }
 
     #[test]

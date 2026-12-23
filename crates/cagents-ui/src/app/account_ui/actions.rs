@@ -1102,14 +1102,10 @@ impl Cagents {
         let invalidate_plan = login_changed
             .then(|| cache.clone().zip(account.cache_key()))
             .flatten();
-        // Only the system Claude login can have a second record, and only
-        // while it exports no home of its own (as the probe reads it).
-        let settle = (request.record_finished_login()
-            && account.provider == Provider::Claude
-            && matches!(account.home, account::AccountHome::System)
-            && account.launch_home().is_none())
-        .then(|| cache.clone().zip(account.cache_key()))
-        .flatten();
+        let signed_in = request.record_finished_login();
+        let settle = signed_in
+            .then(|| cache.clone().map(|cache| (cache, account.clone())))
+            .flatten();
         let probe = cosmic::task::future(async move {
             if !crate::device::is_remote()
                 && let Some((cache, key)) = invalidate_plan
@@ -1127,33 +1123,29 @@ impl Cagents {
                     ));
                 }
             }
-            if let Some((cache, key)) = settle
+            if let Some((cache, account)) = settle
                 && !crate::device::is_remote()
             {
-                let settled = tokio::task::spawn_blocking(move || {
-                    let at = crate::chat::now_ms().ok_or_else(|| {
-                        std::io::Error::other("The system clock is before the Unix epoch")
-                    })?;
-                    cache.settle(&key, Some(account::cache::Settled::SignedIn { at }))
-                })
-                .await;
+                let settled =
+                    tokio::task::spawn_blocking(move || probe::record_sign_in(&account, &cache))
+                        .await;
                 if let Ok(Err(error)) = settled {
                     tracing::debug!(%error, "cannot record the finished sign-in");
                 }
             }
             let outcome = if crate::device::is_remote() {
+                // The device settles whose login it is itself: only it knows
+                // whether the account can have a second record.
+                use crate::terminal_ipc::named::SignIn;
+                let sign_in = if signed_in {
+                    SignIn::Finished
+                } else if login_changed {
+                    SignIn::Possible
+                } else {
+                    SignIn::Unknown
+                };
                 tokio::task::spawn_blocking(move || {
-                    let operation = if login_changed {
-                        crate::device_service::Operation::AccountProbeAfterLogin { account }
-                    } else {
-                        crate::device_service::Operation::AccountProbe { account, force }
-                    };
-                    match crate::device_service::request(operation)? {
-                        crate::device_service::Reply::AccountProbe(value) => {
-                            serde_json::from_value(value).map_err(|error| error.to_string())
-                        }
-                        _ => Err("The device did not return account usage".into()),
-                    }
+                    crate::device_service::check_account(account, force || login_changed, sign_in)
                 })
                 .await
                 .map_err(|error| error.to_string())

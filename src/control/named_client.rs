@@ -42,6 +42,19 @@ impl ControlClient {
         )
     }
 
+    /// Checks one of the device's accounts; see
+    /// [`crate::terminal_ipc::named::AccountCheck`]. `Ok(None)` from a daemon
+    /// that predates it.
+    pub fn account_check(
+        &mut self,
+        request: crate::terminal_ipc::named::AccountCheck,
+    ) -> Result<Option<crate::terminal_ipc::named::AccountChecked>, ControlError> {
+        let deadline = Instant::now() + super::DEVICE_OPERATION_DEADLINE;
+        Ok(self
+            .request_named_until(request, deadline)?
+            .map(|reply| reply.0))
+    }
+
     /// Reviews or deletes one worktree for the person; see
     /// [`crate::worktree_deletion`]. `Ok(None)` from a daemon that predates it.
     pub fn worktree_deletion(
@@ -891,6 +904,17 @@ mod tests {
         assert_eq!(
             client
                 .account_models(vec!["codex/system".parse().unwrap()])
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            client
+                .account_check(crate::terminal_ipc::named::AccountCheck {
+                    id: "claude/system".parse().unwrap(),
+                    home: None,
+                    force: true,
+                    sign_in: crate::terminal_ipc::named::SignIn::Finished,
+                })
                 .unwrap(),
             None
         );
