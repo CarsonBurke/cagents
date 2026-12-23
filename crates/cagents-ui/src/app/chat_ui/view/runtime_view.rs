@@ -134,6 +134,18 @@ impl Runtime {
         Some(self.snapshot.items[row].id.as_str())
     }
 
+    /// The rows around the item the reader is waiting to land on, which they
+    /// see first: a few above it and about a screen below.
+    pub(in crate::app::chat_ui) fn landing_rows(&self) -> Option<HashSet<String>> {
+        const ABOVE: usize = 8;
+        const BELOW: usize = 16;
+        let landing = self.landing_item()?;
+        let items = &self.snapshot.items;
+        let row = items.iter().position(|item| item.id == landing)?;
+        let rows = row.saturating_sub(ABOVE)..(row + BELOW).min(items.len());
+        Some(items[rows].iter().map(|item| item.id.clone()).collect())
+    }
+
     /// The row each of the window's items starts at. History counts a long
     /// message once, where the window has a row for each of its parts; the
     /// first row stands for its item even when it is a later part.
