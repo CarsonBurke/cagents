@@ -442,7 +442,10 @@ const OWNER_REPLY: &str = "[Your final answer this turn is the result they read"
 /// naming it.
 const STARTED_YOU: &str = "; it started you as its agent";
 /// What cagents names itself as a sender.
-const CAGENTS: &str = "cagents";
+pub const CAGENTS: &str = "cagents";
+/// What kind of message cagents' question whether anything is left to do is
+/// ([`crate::chat::keeps_going`]).
+const CHECK: &str = "check";
 /// The whole last line of a message cagents itself sent, before the final
 /// bracket. Nobody reads an answer to one.
 const CAGENTS_FOOTER: &str =
@@ -452,6 +455,12 @@ const CAGENTS_FOOTER: &str =
 /// the person's own prompt, so its conversation is not sent one.
 #[cfg(feature = "host")]
 pub const CAGENTS_FRAMES_CAPABILITY: &str = "cagents-frames-1";
+/// Retained helpers with this capability tell cagents' question whether
+/// anything is left to do ([`crate::chat::keeps_going`]) from its other
+/// messages. An earlier one would take the answer for the chat's last, so its
+/// conversation is not asked.
+#[cfg(feature = "host")]
+pub const KEEPS_GOING_CAPABILITY: &str = "keeps-going-1";
 /// Retained helpers with this capability open the frame an agent's owner
 /// sends it ([`owner_frame`]); an earlier one would show it as the person's
 /// own prompt, frame and all, so it is sent only the owner's words.
@@ -473,7 +482,9 @@ pub fn frame(message: &Message, now: u64) -> String {
 /// The prompt `message` becomes, saying the sender waits for the reply only
 /// when `waiting`.
 fn framed(message: &Message, waiting: bool) -> String {
-    let kind = if message.reply_to.is_some() {
+    let kind = if message.from.is_cagents() && message.body == crate::chat::keeps_going::ASK {
+        CHECK
+    } else if message.reply_to.is_some() {
         "reply"
     } else if message.wait_until_ms.is_some() {
         "question"
@@ -687,6 +698,9 @@ fn parse(framed: &str) -> Option<Opened> {
     let summary = match (kind, original) {
         (_, Some(original)) => format!("Reply to {original}"),
         ("question", _) => ASKS.to_owned(),
+        (CHECK, _) if from == CAGENTS && sender.is_empty() => {
+            crate::chat::keeps_going::SUMMARY.to_owned()
+        }
         _ => String::new(),
     };
     Some(Opened {
@@ -1567,6 +1581,31 @@ mod tests {
     /// What cagents tells an agent itself reads as cagents wherever it is
     /// read, and no session's title can pass for it.
     #[cfg(feature = "host")]
+    #[test]
+    fn the_question_whether_anything_is_left_is_known_again_and_only_cagents_asks_it() {
+        use crate::chat::keeps_going;
+
+        let mut sent = message();
+        sent.from = Party::cagents();
+        sent.body = keeps_going::ASK.into();
+        assert!(frame(&sent, 0).starts_with("[cagents check from cagents]\n"));
+        let read_back = |sent: &Message| {
+            let prompt = FramedPrompt::batch([sent], 0);
+            delivery(open_recorded(&prompt.text, &prompt.lengths).unwrap())
+        };
+        assert!(keeps_going::is_ask(&read_back(&sent)));
+
+        // Another session that sends the same words asks nothing.
+        sent.from = Party {
+            lineage: Some(Lineage(TerminalId::new())),
+            ..Party::cagents()
+        };
+        assert!(!keeps_going::is_ask(&read_back(&sent)));
+        sent.from = Party::cagents();
+        sent.body = "The check \"test\" failed.".into();
+        assert!(!keeps_going::is_ask(&read_back(&sent)));
+    }
+
     #[test]
     fn a_message_from_cagents_reads_as_cagents_and_never_as_the_person() {
         let mut sent = message();

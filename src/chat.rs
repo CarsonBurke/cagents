@@ -17,6 +17,7 @@ pub mod edit_preview;
 pub mod failure;
 pub mod find;
 pub mod fresh;
+pub mod keeps_going;
 pub mod latest;
 pub mod managed_permission;
 pub mod notification;
