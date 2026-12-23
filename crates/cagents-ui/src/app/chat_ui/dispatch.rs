@@ -3737,6 +3737,9 @@ impl Cagents {
                     runtime.dismiss_composer_note();
                 }
             }
+            Action::ContinueOn(target, account) => return self.continue_chat_on(target, account),
+            Action::ContinuedOn(card, result) => self.chat_continued_on(card, result),
+            Action::ToggleContinueOn(target) => self.toggle_continue_on(target),
             Action::ChangeLimitWait(target, change) => {
                 return self.change_limit_wait(target, change);
             }

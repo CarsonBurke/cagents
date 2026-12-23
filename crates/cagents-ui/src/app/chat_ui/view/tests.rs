@@ -3609,7 +3609,9 @@ fn a_child_tab_describes_its_reported_model_and_waiting_state() {
     child.detail =
         r#"{"message":"You've hit your limit · resets 1:30pm","type":"rate_limit_error"}"#.into();
     let limited = describe(&runtime, &child);
-    assert!(limited.contains("Claude usage limit reached · resets 1:30pm"));
+    assert!(limited.contains("Claude usage limit reached"));
+    // Nothing says which day's 1:30pm it was.
+    assert!(!limited.contains("1:30pm"));
     assert!(!limited.contains("rate_limit_error"));
     // A finished child's own report is quoted, never read as a failure.
     child.waiting = false;
@@ -3639,7 +3641,8 @@ fn a_child_on_a_usage_limit_says_so_without_the_conversation_waiting_on_the_read
     Arc::make_mut(&mut runtime.snapshot)
         .subagents
         .push(child.clone());
-    let summary = chat::failure::summary(runtime.session.launch.provider, limit).into_owned();
+    // Its reset is part of them only while it is still to come.
+    let summary = runtime.child_failure_words(&child, limit);
     assert!(summary.contains("weekly limit reached"), "{summary}");
     assert_eq!(
         runtime.timeline_activity(false, Some(&child)),
