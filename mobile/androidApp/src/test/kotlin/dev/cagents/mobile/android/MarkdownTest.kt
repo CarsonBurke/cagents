@@ -12,7 +12,9 @@ import dev.cagents.mobile.android.ui.MarkdownBlock.Quote
 import dev.cagents.mobile.android.ui.MarkdownBlock.Rule
 import dev.cagents.mobile.android.ui.MarkdownBlock.Table
 import dev.cagents.mobile.android.ui.fitColumns
+import dev.cagents.mobile.android.ui.inlineRuns
 import dev.cagents.mobile.android.ui.markdownBlocks
+import dev.cagents.mobile.android.ui.wholeMarkdown
 import dev.cagents.mobile.client.Conversation
 import dev.cagents.mobile.protocol.ConversationUpdate
 import dev.cagents.mobile.protocol.Item
@@ -22,6 +24,8 @@ import dev.cagents.mobile.protocol.TextAppend
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
@@ -29,6 +33,52 @@ private val bullet = ListMarker.Bullet
 private fun number(n: Int, delimiter: Char = '.') = ListMarker.Number(n, delimiter)
 
 class MarkdownTest {
+    @Test
+    fun aPlanIsSetAsMarkdownOnlyWhereThatShowsAllOfIt() {
+        assertNotNull(
+            wholeMarkdown(
+                "# Dark mode\n\nFollow the **theme:** in `a.rs`, for Vec<String>.\n\n1. Move the colors\n2. Read them\n   - nested\n\n" +
+                    "> A quote\n\n```rust\nlet a = 1;\n```\n\n| a | b |\n| --- | :-: |\n| one | `x` |\n\n---\n\nSee https://a.example/b. Caf\u00e9.\n",
+            ),
+        )
+        for (plan in listOf(
+            "See [notes](https://a.example/push)",
+            "See [notes](https://a.example \"push to main\")",
+            "```sh push to main\nls\n```",
+            "| a |\n| --- |\n| b | push to main |\n",
+            "3. First\n7. Second",
+            "Delete [the folder](/)",
+            "Run *`rm` [notes](/)*",
+            "Run **`rm` [notes](/)**",
+            "| a |\n| --- |\n| b | * |\n",
+            "```sh /\nls\n```",
+            "| a | b | c | d | e |\n| - | - | - | - | - |\n| 1 | 2 | 3 | 4 | 5 |\n",
+        )) {
+            assertNull(wholeMarkdown(plan), plan)
+        }
+    }
+
+    @Test
+    fun aPlanKeepsTheStarsThatMayBeAGlobs() {
+        for (plan in listOf(
+            "Run rm *.log *.tmp",
+            "Run rm -rf *cache*",
+            "Run rm *cache tmp*",
+            "Run rm src/**/a docs/**/b",
+            "Run rm -rf **cache**",
+            "Run rm **cache tmp**",
+            "Delete files matching \"**test**\"",
+            "Run rm ***cache***",
+            "Run rm **a *b* c**",
+            "Follow the **theme:** for all.",
+        )) {
+            assertEquals(listOf(Paragraph(plan)), wholeMarkdown(plan), plan)
+            assertEquals(plan, inlineRuns(plan, stars = true).joinToString("") { it.text })
+        }
+        assertEquals("**Run `rm x** y`", inlineRuns("**Run `rm x** y`", stars = true).joinToString("") { it.text })
+        assertEquals("Follow the theme.", inlineRuns("Follow *the* **theme**.").joinToString("") { it.text })
+    }
+
     @Test
     fun aFenceKeepsItsLanguageForTheBlocksHeading() {
         assertEquals(
@@ -206,6 +256,7 @@ class MarkdownTest {
                     header = listOf("Invoice", "Before", "After"),
                     alignments = listOf(CellAlignment.Start, CellAlignment.End, CellAlignment.Center),
                     rows = listOf(listOf("`A-17`", "33.33", "33.30"), listOf("B|2", "1", ""), listOf("C", "2", "3")),
+                    cut = true,
                 ),
                 Paragraph("After."),
             ),

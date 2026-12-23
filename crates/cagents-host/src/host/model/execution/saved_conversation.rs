@@ -5,11 +5,11 @@
 //! get it.
 
 use super::super::views;
-use super::decode;
+use super::{channel_open, decode};
 use crate::{
     agent::Provider,
-    agent_execution::{Agent, Destination, HostedSession, Saved, Submit},
-    model::{AgentId, CardKind},
+    agent_execution::{Agent, Destination, HostedSession, Placement, Saved, Spec, Submit},
+    model::{AgentId, CardKind, ChannelId},
 };
 use rusqlite::{Connection, OptionalExtension};
 
@@ -83,6 +83,48 @@ pub(super) fn require_unopened(
         }
     }
     Ok(())
+}
+
+/// The channel made for an earlier agent of the same caller that was to go on
+/// with `conversation` but never started: trying again goes there, rather
+/// than leaving it empty beside another. The caller has checked that nothing
+/// has the conversation open ([`require_unopened`]), so none of these is
+/// still starting.
+pub(super) fn channel_of_failed_start(
+    db: &Connection,
+    origin_json: &str,
+    spec: &Spec,
+    conversation: &str,
+) -> Result<Option<ChannelId>, String> {
+    if spec.target.placement.is_some() {
+        return Ok(None);
+    }
+    let mut query = db
+        .prepare_cached(
+            "SELECT record FROM live_agents WHERE origin = ?1 AND session_id IS NULL
+             ORDER BY rowid DESC",
+        )
+        .map_err(|error| error.to_string())?;
+    let agents = query
+        .query_map([origin_json], |row| row.get::<_, String>(0))
+        .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+        .map_err(|error| error.to_string())?;
+    for record in &agents {
+        let agent: Agent = decode(record)?;
+        let Placement::Channel(channel) = agent.placement else {
+            continue;
+        };
+        if agent.session.is_none()
+            && agent.spec.provider == spec.provider
+            && agent.spec.target.repository == spec.target.repository
+            && agent.spec.target.placement.is_none()
+            && channel_open(db, channel)?
+            && of(db, agent.id)?.is_some_and(|saved| saved.conversation == conversation)
+        {
+            return Ok(Some(channel));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether `agent`, which has no session yet, may still get one from work it

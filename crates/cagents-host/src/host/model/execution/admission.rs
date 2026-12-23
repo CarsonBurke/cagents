@@ -309,12 +309,19 @@ impl Registry {
                 if !exists {
                     return Err("The target project is not open".into());
                 }
+                let mut left = None;
                 if let Destination::Saved(_, saved) = &request.destination {
                     saved_conversation::require_unopened(
                         tx,
                         spec.provider,
                         &saved.conversation,
                         None,
+                    )?;
+                    left = saved_conversation::channel_of_failed_start(
+                        tx,
+                        &origin_json,
+                        spec,
+                        &saved.conversation,
                     )?;
                 }
                 // Work placed in a worktree goes to its checkout's channel, made
@@ -325,7 +332,10 @@ impl Registry {
                 };
                 // A saved conversation's channel is named after it rather
                 // than after the prompt that goes on with it.
-                let placement = place_new_agent(tx, spec, request.subject(), creator)?;
+                let placement = match left {
+                    Some(channel) => Placement::Channel(channel),
+                    None => place_new_agent(tx, spec, request.subject(), creator)?,
+                };
                 let mut spec = spec.clone();
                 if matches!(spec.target.placement, Some(Placement::Worktree { .. })) {
                     spec.target.placement = Some(placement.clone());

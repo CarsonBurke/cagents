@@ -17,7 +17,12 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.days
 
 /** What the person was writing to a conversation and hasn't sent: its words and the photos going with them. */
-data class Draft(val text: String = "", val images: List<ImageAttachment> = emptyList()) {
+data class Draft(
+    val text: String = "",
+    val images: List<ImageAttachment> = emptyList(),
+    /** The key it went out under, while nobody has said whether it arrived: it may have. */
+    val sentAs: String? = null,
+) {
     val isEmpty: Boolean get() = text.isEmpty() && images.isEmpty()
 }
 
@@ -45,6 +50,7 @@ class DraftStore(
         val imageName: String? = null,
         val imageDigest: String? = null,
         val images: List<StoredImage>? = null,
+        val sentAs: String? = null,
     ) {
         /** The draft's photos in order, however it was written. */
         fun photos(): List<StoredImage> = images ?: listOfNotNull(imageName?.let { StoredImage(it, imageDigest.orEmpty()) })
@@ -78,7 +84,7 @@ class DraftStore(
             photos[photoKey(key, index)] = digest
             ImageAttachment(photo.name, content)
         }
-        return Draft(stored.text, images).takeUnless { it.isEmpty }
+        return Draft(stored.text, images, stored.sentAs).takeUnless { it.isEmpty }
     }
 
     /** Keeps [draft] for [session] on [computer], or forgets the one kept when it is empty, as once it is sent. */
@@ -104,7 +110,7 @@ class DraftStore(
             imageIndex(key, file.name)?.let { photos -= photoKey(key, it) }
             file.delete()
         }
-        writeWhole(textFile(key), json.encodeToString(Stored(computer, session, draft.text, images = stored)))
+        writeWhole(textFile(key), json.encodeToString(Stored(computer, session, draft.text, images = stored, sentAs = draft.sentAs)))
         prune()
     }
 
@@ -222,7 +228,23 @@ class Drafts(
         delivered.tryEmit(Delivery(computer, session, sent))
     }
 
+    /**
+     * What is kept for [from] is [to]'s draft from now on, as once a saved
+     * conversation is open in a session. It stays where it is when [to] has
+     * a draft of its own, or when it may have arrived already.
+     */
+    fun move(computer: String, from: String, to: String) = write(computer) {
+        val draft = load(computer, from)
+        if (draft != null && draft.sentAs == null && load(computer, to) == null) {
+            save(computer, to, draft)
+            forget(computer, from, draft)
+        }
+    }
+
     fun clear() = write(null) { clear() }
+
+    /** Waits until everything asked for so far is written. */
+    suspend fun written() = withContext(writer) {}
 
     private fun write(computer: String?, change: DraftStore.() -> Unit) {
         scope.launch(writer) {
