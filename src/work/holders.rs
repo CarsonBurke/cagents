@@ -175,8 +175,10 @@ pub enum Standing {
     Working,
     /// Waiting for its user's answer.
     Waiting,
-    /// Something it started still runs, whether or not it waits for that.
+    /// It waits for something it started, and goes on after that.
     Background,
+    /// Finished; something it started, such as a server, still runs.
+    LeftRunning,
     /// Finished, with a turn scheduled to start by itself.
     Scheduled,
     Idle,
@@ -198,6 +200,7 @@ impl Standing {
             Self::Working => "working",
             Self::Waiting => "waiting",
             Self::Background => "background",
+            Self::LeftRunning => "left running",
             Self::Scheduled => "scheduled",
             Self::Idle => "idle",
             Self::Limited => "limited",
@@ -282,6 +285,7 @@ mod tests {
             (Standing::Working, true, Warm, Warm, Warm),
             (Standing::Waiting, true, Warm, Cold, Unknown),
             (Standing::Background, true, Warm, Cold, Unknown),
+            (Standing::LeftRunning, true, Warm, Cold, Unknown),
             (Standing::Scheduled, true, Warm, Cold, Unknown),
             (Standing::Idle, true, Warm, Cold, Unknown),
             (Standing::Unknown, true, Warm, Cold, Unknown),

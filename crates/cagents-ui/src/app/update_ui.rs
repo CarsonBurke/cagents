@@ -362,9 +362,9 @@ fn release_notes_button<'a>(url: &str) -> Element<'a, Message> {
 /// What the update does to the application as a whole.
 fn preview_summary(preview: &crate::update::impact::Preview) -> &'static str {
     if preview.replaces_daemon {
-        "The terminal service will be replaced. Your windows and tabs will reopen automatically."
+        "The background service will be replaced. Your windows and tabs will reopen automatically."
     } else {
-        "Your windows will reopen with the new build. The terminal service and its sessions stay running."
+        "Your windows will reopen with the new build. The background service and its chats and terminals stay running."
     }
 }
 
@@ -420,9 +420,9 @@ fn attention_summary(daemon: &crate::update::impact::DaemonImpact) -> Option<Str
             .iter()
             .any(|session| session.waits_for_work());
         let (subject, pronoun) = if count == 1 {
-            ("1 idle conversation".to_owned(), "it")
+            ("1 idle chat".to_owned(), "it")
         } else {
-            (format!("{count} idle conversations"), "them")
+            (format!("{count} idle chats"), "them")
         };
         let timing = if waits_for_active {
             "once active work finishes"
@@ -440,11 +440,11 @@ fn attention_summary(daemon: &crate::update::impact::DaemonImpact) -> Option<Str
         .count();
     let subject = match (sessions, daemon.blockers.is_empty()) {
         (0, true) => return None,
-        (0, false) => "The terminal service is".to_owned(),
-        (1, true) => "1 session is".to_owned(),
-        (count, true) => format!("{count} sessions are"),
-        (1, false) => "1 session and the terminal service are".to_owned(),
-        (count, false) => format!("{count} sessions and the terminal service are"),
+        (0, false) => "The background service is".to_owned(),
+        (1, true) => "1 chat or terminal is".to_owned(),
+        (count, true) => format!("{count} chats and terminals are"),
+        (1, false) => "1 chat or terminal and the background service are".to_owned(),
+        (count, false) => format!("{count} chats and terminals and the background service are"),
     };
     // Waiting never clears what only a service stop resolves, which a
     // terminal reviews: say so rather than promise the update comes by itself.
@@ -600,12 +600,12 @@ fn interruption_choice_summary(impact: Interruptions) -> String {
         "Updating now interrupts"
     };
     let mut summary = if conversations == 1 {
-        format!("{lead} one running conversation")
+        format!("{lead} one running chat")
     } else {
-        format!("{lead} {conversations} running conversations")
+        format!("{lead} {conversations} running chats")
     };
     summary.push_str(match (recovery_needed, conversations) {
-        (true, _) => ". See the list for any steps to reopen conversations.",
+        (true, _) => ". See the list for any steps to reopen chats.",
         (false, 1) => " and then reopens it.",
         (false, _) => " and then reopens them.",
     });
@@ -716,12 +716,10 @@ fn waiting_summary(count: usize, terminals: usize) -> String {
     let conversations = count - terminals;
     let finishing = match conversations {
         0 => None,
-        1 if terminals == 0 => Some("this conversation finishes its current work".to_owned()),
-        1 => Some("1 conversation finishes its current work".to_owned()),
-        count if terminals == 0 => Some(format!(
-            "these {count} conversations finish their current work"
-        )),
-        count => Some(format!("{count} conversations finish their current work")),
+        1 if terminals == 0 => Some("this chat finishes its current work".to_owned()),
+        1 => Some("1 chat finishes its current work".to_owned()),
+        count if terminals == 0 => Some(format!("these {count} chats finish their current work")),
+        count => Some(format!("{count} chats finish their current work")),
     };
     let delivered = match terminals {
         0 => None,
@@ -745,7 +743,7 @@ fn waiting_summary(count: usize, terminals: usize) -> String {
         0 => "",
         1 if terminals == 0 => "; new messages to it wait and are sent after the update",
         _ if terminals == 0 => "; new messages to them wait and are sent after the update",
-        _ => "; new messages to the conversations wait and are sent after the update",
+        _ => "; new messages to the chats wait and are sent after the update",
     };
     // Only turns can be interrupted; a wait for terminals alone may follow
     // interruptions already made.

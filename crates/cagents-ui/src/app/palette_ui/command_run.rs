@@ -502,7 +502,8 @@ fn refusal(
             vec![("Try again".into(), Action::Submit), back()],
         ),
         RunError::Unsupported => (
-            "This cagents daemon can't run commands yet. Restart cagents after updating.".into(),
+            "This background service can't run commands yet. Restart cagents after updating."
+                .into(),
             None,
             vec![back()],
         ),
@@ -908,8 +909,9 @@ impl Cagents {
                         Task::none()
                     }
                     Ok(_) => {
-                        flow.stage =
-                            Stage::Failed("The daemon answered with something unexpected.".into());
+                        flow.stage = Stage::Failed(
+                            "The background service answered with something unexpected.".into(),
+                        );
                         Task::none()
                     }
                     Err(error) => {
@@ -1042,8 +1044,9 @@ impl Cagents {
                         flow.ask_again();
                     }
                     Ok(_) => {
-                        flow.stage =
-                            Stage::Failed("The daemon answered with something unexpected.".into());
+                        flow.stage = Stage::Failed(
+                            "The background service answered with something unexpected.".into(),
+                        );
                     }
                     Err(error) => flow.stage = Stage::Failed(error.clone()),
                 }
@@ -1075,7 +1078,9 @@ impl Cagents {
                 Stage::Asking(Some(reason.clone()))
             }
             Ok(Response::Refused(error)) => Stage::Refused(error.clone()),
-            Ok(_) => Stage::Failed("The daemon answered with something unexpected.".into()),
+            Ok(_) => {
+                Stage::Failed("The background service answered with something unexpected.".into())
+            }
             Err(error) => Stage::Failed(error.clone()),
         };
         if matches!(flow.stage, Stage::Asking(_)) {

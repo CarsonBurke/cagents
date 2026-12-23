@@ -95,6 +95,7 @@ fn bump_tooled_revision() {
 fn bump_inspected_revision() {
     INSPECTED_REVISION.with(|rev| rev.set(rev.get().wrapping_add(1)));
 }
+use crate::chat::find::WORD_JOINER;
 use unicode_segmentation::UnicodeSegmentation;
 
 mod card;
@@ -117,10 +118,6 @@ pub(crate) const GLYPH_SPACE: &str = "\u{2007}\u{2007}";
 /// as any link's do, which keeps a long label readable in a table cell or a
 /// narrow pane rather than broken inside a word.
 const NO_BREAK: char = '\u{a0}';
-
-/// Closes a break a label's own characters would allow, as after the slash in
-/// `acme/tools` or a hyphen in a title, without taking any room.
-pub(crate) const WORD_JOINER: char = '\u{2060}';
 
 /// Until when `state`, last read at `read_at`, is shown as a pull request's
 /// or an issue's, by the rule every list of pull requests shares (see

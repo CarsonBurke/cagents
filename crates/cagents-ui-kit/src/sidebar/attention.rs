@@ -589,7 +589,7 @@ impl Summary {
             (self.cut_off, Failure::CutOff),
         ] {
             if count != 0 {
-                parts.push(counted(count, "conversation", failure.word()));
+                parts.push(counted(count, "chat", failure.word()));
             }
         }
         if self.limited != 0 {
@@ -598,7 +598,7 @@ impl Summary {
         if self.unconfirmed != 0 {
             parts.push(counted(
                 self.unconfirmed,
-                "conversation",
+                "chat",
                 "with unread updates of unknown outcome",
             ));
         }
@@ -607,7 +607,7 @@ impl Summary {
         }
         if self.unread != 0 {
             let plural = if self.unread == 1 { "" } else { "s" };
-            parts.push(format!("{} unread conversation{plural}", self.unread));
+            parts.push(format!("{} unread chat{plural}", self.unread));
         }
         if self.background != 0 {
             parts.push(agents(self.background, State::Background));
@@ -671,7 +671,7 @@ mod tests {
                             State::Unread
                         })
                     );
-                    assert!(summary.description().contains("3 unread conversations"));
+                    assert!(summary.description().contains("3 unread chats"));
                 }
             }
         }
@@ -686,9 +686,9 @@ mod tests {
     #[test]
     fn a_failure_outlasts_reading_and_ends_with_the_next_try() {
         for (failure, words) in [
-            (Failure::Failed, "1 conversation failed"),
-            (Failure::Crashed, "1 conversation crashed"),
-            (Failure::CutOff, "1 conversation cut off"),
+            (Failure::Failed, "1 chat failed"),
+            (Failure::Crashed, "1 chat crashed"),
+            (Failure::CutOff, "1 chat cut off"),
         ] {
             let read = Summary::card(None, false, None).failing(Some(failure));
             assert_eq!(read.state(), Some(State::Failed), "{failure:?}");
@@ -705,10 +705,7 @@ mod tests {
         // The record says how the run ended where its news could not.
         let known =
             Summary::card(None, true, Some(Concern::Unconfirmed)).failing(Some(Failure::CutOff));
-        assert_eq!(
-            known.description(),
-            "1 conversation cut off, 1 unread conversation"
-        );
+        assert_eq!(known.description(), "1 chat cut off, 1 unread chat");
         // One wait and one failure in a channel: the wait comes first, and
         // neither hides the other.
         let mut channel = known;
@@ -729,18 +726,18 @@ mod tests {
         assert_eq!(project.failure(), Some(Failure::Failed));
         assert_eq!(
             project.description(),
-            "1 conversation failed, 1 conversation crashed, 1 conversation cut off"
+            "1 chat failed, 1 chat crashed, 1 chat cut off"
         );
         assert_eq!(
             project.without(failing(Failure::Failed)).description(),
-            "1 conversation crashed, 1 conversation cut off"
+            "1 chat crashed, 1 chat cut off"
         );
         project.remove(failing(Failure::Failed));
         assert_eq!(project.failure(), Some(Failure::Crashed));
         // Two cards of one conversation that disagree say it failed once.
         let mut one = failing(Failure::CutOff);
         one.union(failing(Failure::Crashed));
-        assert_eq!(one.description(), "1 conversation crashed");
+        assert_eq!(one.description(), "1 chat crashed");
         let unnamed = Summary {
             failed: 1,
             ..Summary::default()
@@ -826,8 +823,8 @@ mod tests {
         assert_eq!(worktree.state(), Some(State::Failed));
         assert_eq!(
             worktree.description(),
-            "1 conversation failed, \
-             1 conversation with unread updates of unknown outcome, 2 unread conversations"
+            "1 chat failed, \
+             1 chat with unread updates of unknown outcome, 2 unread chats"
         );
         worktree.remove(Summary::card(None, true, Some(Concern::Failed)));
         assert_eq!(worktree.state(), Some(State::Unconfirmed));

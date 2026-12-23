@@ -394,9 +394,9 @@ impl Cagents {
             None if tried => {
                 format!("{name} isn't installed on {place}. Install it there, then try again.")
             }
-            None => format!(
-                "{name} isn't installed on {place}. Install it there to start this conversation."
-            ),
+            None => {
+                format!("{name} isn't installed on {place}. Install it there to start this chat.")
+            }
         }
     }
 
@@ -1651,7 +1651,8 @@ impl Cagents {
         }
         // It holds for as long as the pane stays, so it says nothing of the
         // connection, which the pane shows, and changes meanwhile.
-        let message = "This conversation could not be shared with your other windows. It stays in this window.";
+        let message =
+            "This chat could not be shared with your other windows. It stays in this window.";
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
             runtime.note_standing(composer_note::Standing::Unshared, message);
         }
@@ -1681,7 +1682,7 @@ impl Cagents {
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
             runtime.note_standing(
                 composer_note::Standing::Unshared,
-                "This pane could not be shared with your other windows. It stays in this window, and sending starts the conversation here.",
+                "This pane could not be shared with your other windows. It stays in this window, and sending starts the chat here.",
             );
         }
         true
@@ -2635,7 +2636,7 @@ impl Cagents {
                     "Open in terminal"
                 }
             }
-            _ => "Switch to native chat",
+            _ => "Switch to chat",
         }
     }
     /// Whether the card's switch control can act now rather than only be seen.
@@ -2667,10 +2668,7 @@ impl Cagents {
         let Some(reason) = self.deleting_card_reason(card) else {
             return false;
         };
-        self.say_in_chat(
-            card,
-            format!("{reason} This conversation can't start there."),
-        );
+        self.say_in_chat(card, format!("{reason} This chat can't start there."));
         true
     }
 
@@ -2819,7 +2817,7 @@ impl Cagents {
             {
                 self.status = Some(TransientNotice::warning(
                     Raised::Asked,
-                    "The shared workspace changed. Review the conversation before trying again.",
+                    "The shared workspace changed. Review the chat before trying again.",
                 ));
             }
         }
@@ -2909,27 +2907,25 @@ impl Cagents {
         if let Some(phase) = self.chat_ui.phases.get(&card) {
             return Some(Cow::Borrowed(match phase {
                 Phase::SavingDraft { .. } | Phase::SavingHistoryResume(_) => {
-                    "Saving this conversation before connecting."
+                    "Saving this chat before connecting."
                 }
-                Phase::Starting(_) => {
-                    "Connecting to native chat. Wait for the connection to finish."
-                }
+                Phase::Starting(_) => "Connecting to chat. Wait for the connection to finish.",
                 Phase::Returning { .. } => {
                     "Returning to the terminal. Wait for the handoff to finish."
                 }
-                Phase::Closing { .. } => "The conversation is closing. Wait for it to finish.",
+                Phase::Closing { .. } => "The chat is closing. Wait for it to finish.",
             }));
         }
         // Returning it to a terminal would retire the actor the service is
         // preparing, or reopen what nobody has confirmed can be reopened.
         if self.reopen_preparing(card) {
             return Some(Cow::Borrowed(
-                "This conversation is reopening. Wait for it to connect.",
+                "This chat is reopening. Wait for it to connect.",
             ));
         }
         if self.reopen_failed(card) {
             return Some(Cow::Borrowed(
-                "This conversation couldn't be reopened. Retry or close it first.",
+                "This chat couldn't be reopened. Retry or close it first.",
             ));
         }
         let Some(state) = self
@@ -2992,9 +2988,7 @@ impl Cagents {
                 }
                 _ => None,
             },
-            _ => Some(Cow::Borrowed(
-                "This pane does not contain an agent conversation.",
-            )),
+            _ => Some(Cow::Borrowed("This pane does not contain an agent chat.")),
         }
     }
     /// The conversation a chat card would return from, as current as the card
@@ -3016,7 +3010,7 @@ impl Cagents {
     pub(super) fn report_return_failed(&mut self, card: CardId, reason: String) -> Task<Message> {
         let pane = self
             .notice_pane_name(card)
-            .unwrap_or_else(|| "a conversation".to_owned());
+            .unwrap_or_else(|| "a chat".to_owned());
         self.status = Some(
             TransientNotice::error(
                 Raised::Asked,
@@ -3042,15 +3036,9 @@ impl Cagents {
             .notice_pane_name(card)
             .unwrap_or_else(|| "a terminal".to_owned());
         let notice = if recovery == chat::Recovery::Retry {
-            TransientNotice::warning(
-                Raised::Asked,
-                format!("{pane} can't switch to native chat yet."),
-            )
+            TransientNotice::warning(Raised::Asked, format!("{pane} can't switch to chat yet."))
         } else {
-            TransientNotice::error(
-                Raised::Asked,
-                format!("Could not switch {pane} to native chat."),
-            )
+            TransientNotice::error(Raised::Asked, format!("Could not switch {pane} to chat."))
         };
         self.report_notice(
             notice
@@ -3600,7 +3588,7 @@ impl Cagents {
                     .downcast_ref::<&str>()
                     .copied()
                     .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                    .unwrap_or("the native chat connection panicked");
+                    .unwrap_or("the chat connection panicked");
                 Err(chat::StartFailure::retry(format!(
                     "Native chat failed to start: {detail}"
                 )))

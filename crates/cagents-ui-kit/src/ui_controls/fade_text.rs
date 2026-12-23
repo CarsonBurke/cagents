@@ -1103,7 +1103,7 @@ mod tests {
 
     #[test]
     fn a_line_knows_when_it_overflows_the_room_it_was_given() {
-        let title = "A conversation title long enough to run out of room";
+        let title = "A chat title long enough to run out of room";
         let (natural, width) = measure(fade_text(title).into(), 600.0);
         assert!(
             natural > 0.0 && natural <= width + 0.5,

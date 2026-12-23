@@ -482,6 +482,7 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
             | Message::TogglePaneInspector(_)
             | Message::ClosePaneInspector(_)
             | Message::Repository(RepositoryAction::NewTerminal { .. })
+            | Message::Repository(RepositoryAction::AskAboutLines { .. })
             | Message::Repository(RepositoryAction::MarkdownLink { .. })
             | Message::Sidebar(
                 SidebarAction::OpenRepositoryPicker

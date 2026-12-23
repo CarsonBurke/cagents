@@ -6,7 +6,7 @@ pub use image_assets::ImageAssetCommand;
 #[command(defer = true)]
 pub enum ChatCommand {
     /// Inspect or explicitly remove images stored on this physical device.
-    #[command(after_help = "Needs no daemon.")]
+    #[command(after_help = "Needs no background service.")]
     ImageAssets {
         #[command(subcommand)]
         command: ImageAssetCommand,

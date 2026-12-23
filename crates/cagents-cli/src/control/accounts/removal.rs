@@ -48,7 +48,7 @@ fn execute_with(client: &mut ControlClient, account: Resolved) -> Result<Command
         return Err(AppError::new(
             "account_remove",
             format!(
-                "The daemon reported incomplete removal: {error}; inspect account list before retrying"
+                "The background service reported incomplete removal: {error}; inspect account list before retrying"
             ),
         ));
     }
@@ -64,7 +64,7 @@ pub(super) fn plan(account: Resolved) -> Result<CommandOutput, AppError> {
     let RemovalPlan { conversations } = read_plan(&mut client, &account.id)?;
     Ok(CommandOutput {
         command: "account.removal-plan",
-        human: format!("{} has {conversations} saved conversations.", account.shown),
+        human: format!("{} has {conversations} saved chats.", account.shown),
         data: json!({"account": account.id, "conversations": conversations}),
     })
 }
@@ -113,13 +113,10 @@ pub(super) fn archive(
     })?;
     let human = match &move_to {
         Some(target) => format!(
-            "Copied {moved} conversations to {} and archived {}.",
+            "Copied {moved} chats to {} and archived {}.",
             target.shown, account.shown
         ),
-        None => format!(
-            "Archived {} and kept its conversation history.",
-            account.shown
-        ),
+        None => format!("Archived {} and kept its chat history.", account.shown),
     };
     Ok(CommandOutput {
         command: "account.archive",

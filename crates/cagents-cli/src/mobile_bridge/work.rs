@@ -1265,7 +1265,7 @@ fn submission(
         }
         Some(_) => {
             return Err(bad_request(&format!(
-                "{} has no such permission mode.",
+                "{} has no such permissions.",
                 provider.label()
             )));
         }
@@ -1345,7 +1345,7 @@ pub(super) fn accept(control: &mut ControlClient, submit: Submit) -> Result<Acce
         // The daemon read the start, so it may have started the agent.
         Ok(_) => Err(error(
             api::ErrorCode::OutcomeUnknown,
-            "The computer's cagents daemon answered the start with something else, so it may or \
+            "The computer's cagents background service answered the start with something else, so it may or \
              may not have started the agent. Look for it before starting another.",
         )),
         // The key names an earlier start that asked for something else,
@@ -1398,7 +1398,7 @@ pub(super) fn not_done(error: ControlError) -> api::Error {
         }),
         error => self::error(
             api::ErrorCode::Unavailable,
-            &format!("Couldn't reach the computer's cagents daemon: {error}"),
+            &format!("Couldn't reach the computer's cagents background service: {error}"),
         ),
     }
 }

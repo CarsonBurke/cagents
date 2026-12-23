@@ -1,0 +1,185 @@
+//! Find's bar above the transcript: the text, which match the reader is at
+//! of how many, and, where a search leaves something out, a line saying so.
+use super::*;
+use find_navigation::whole::Missing;
+
+impl Runtime {
+    pub(super) fn find_bar(&self) -> Option<Element<'_, Message>> {
+        let query = self.find.as_ref()?;
+        let target = self.target;
+        // Enter and Escape are answered by the field that holds the keyboard,
+        // however it got there: a click, Ctrl+F or the Previous and Next
+        // buttons handing it back.
+        let field = crate::interaction::focused_key(
+            crate::ui_controls::field::search("Find in chat", query)
+                .id(card_control_id(target.card, "chat-find"))
+                .on_input(move |query| action(Action::Find(target, query)))
+                .width(Length::Fill),
+            move |event| {
+                let keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(key),
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    return None;
+                };
+                match key {
+                    keyboard::key::Named::Escape => Some(action(Action::CloseFind(target))),
+                    keyboard::key::Named::Enter
+                        if !modifiers.control() && !modifiers.alt() && !modifiers.logo() =>
+                    {
+                        Some(action(Action::FindNext(target, !modifiers.shift())))
+                    }
+                    _ => None,
+                }
+            },
+        );
+        let count = self.find_count();
+        // Wide enough for most counts, so the buttons stay put as it changes.
+        let width = design::caption_width_bound("000 of 000").max(if count.is_empty() {
+            0.0
+        } else {
+            design::caption_width_bound(&count)
+        });
+        let count = crate::interaction::tooltip(
+            design::caption(count)
+                .width(Length::Fixed(width))
+                .align_x(Alignment::End),
+            "Messages and steps that contain this text",
+        );
+        let bar = widget::row::with_children(vec![
+            field,
+            count,
+            small_icon(
+                Icon::ChevronUp,
+                crate::interaction::find_tips::previous(),
+                Action::FindNext(target, false),
+            ),
+            small_icon(
+                Icon::ChevronDown,
+                crate::interaction::find_tips::next(),
+                Action::FindNext(target, true),
+            ),
+            small_icon(
+                Icon::Close,
+                crate::interaction::find_tips::close(),
+                Action::CloseFind(target),
+            ),
+        ])
+        .align_y(Alignment::Center)
+        .spacing(step::GAP_S);
+        let Some((says, offers)) = self.find_note() else {
+            return Some(bar.into());
+        };
+        let mut note = vec![design::caption(says).width(Length::Fill).into()];
+        note.extend(offers.map(|(label, press)| {
+            crate::ui_controls::button::quiet(label)
+                .on_press(action(press))
+                .into()
+        }));
+        let note = widget::row::with_children(note)
+            .align_y(Alignment::Center)
+            .spacing(step::GAP_S);
+        Some(
+            widget::column::with_children(vec![bar.into(), note.into()])
+                .spacing(step::GAP_S)
+                .into(),
+        )
+    }
+
+    /// Which match the reader is at, of how many in the whole conversation.
+    pub(in crate::app::chat_ui) fn find_count(&self) -> String {
+        let whole = &self.find_navigation.whole;
+        if self.find.as_ref().is_none_or(|query| query.is_empty()) || self.find_error().is_some() {
+            return String::new();
+        }
+        match whole.count() {
+            None => "Searching…".to_owned(),
+            Some((_, 0)) => "No matches".to_owned(),
+            Some((Some(rank), len)) => format!("{rank} of {len}"),
+            Some((None, 1)) => "1 match".to_owned(),
+            Some((None, len)) => format!("{len} matches"),
+        }
+    }
+
+    /// What the search leaves out, or where a match that is not drawn is, and
+    /// what can be done about it.
+    pub(super) fn find_note(&self) -> Option<(String, Option<(&'static str, Action)>)> {
+        if self.find.as_ref().is_none_or(|query| query.is_empty()) {
+            return None;
+        }
+        let target = self.target;
+        if let Some(error) = self.find_error() {
+            return Some((
+                error.to_owned(),
+                Some(("Try again", Action::FindRetry(target))),
+            ));
+        }
+        let whole = &self.find_navigation.whole;
+        if let Some(hit) = whole.current()
+            && let Some(words) = &hit.hidden
+        {
+            return Some((
+                format!("In the part of this output that isn't shown: \"{words}\""),
+                self.find_output_copy(&hit.item)
+                    .map(|copy| ("Copy output", copy)),
+            ));
+        }
+        let again = Some(("Try again", Action::FindTryAgain(target)));
+        let missing = whole.missing(Instant::now()).map(|missing| match missing {
+            Missing::Reading => ("Reading earlier messages…".to_owned(), None),
+            Missing::Unread(since) => (
+                match since.and_then(crate::ui_controls::recorded_ms) {
+                    Some(since) => format!(
+                        "Messages before {} couldn't be read, so they aren't searched.",
+                        crate::ui_controls::Calendar::now().date(since)
+                    ),
+                    None => {
+                        "Earlier messages couldn't be read, so they aren't searched.".to_owned()
+                    }
+                },
+                again.clone(),
+            ),
+            Missing::NeedsResume => (
+                "Older messages load when the chat is resumed. They aren't searched.".to_owned(),
+                None,
+            ),
+            Missing::Older => (
+                "Only the loaded part is searched. This chat runs on an older version of cagents."
+                    .to_owned(),
+                None,
+            ),
+            Missing::Unconnected => (
+                "Only the loaded part is searched until this chat connects.".to_owned(),
+                None,
+            ),
+            Missing::Failed => (
+                "Only the loaded part is searched.".to_owned(),
+                again.clone(),
+            ),
+        });
+        missing.or_else(|| {
+            (whole.settled()
+                && whole.len() == 0
+                && self.selected_subagent.is_none()
+                && !self.snapshot.subagents.is_empty())
+            .then(|| {
+                (
+                    "Agents' own chats aren't searched. Open one to search it.".to_owned(),
+                    None,
+                )
+            })
+        })
+    }
+
+    /// Copies the whole output of `item`, as its row's own Copy does.
+    fn find_output_copy(&self, item: &str) -> Option<Action> {
+        let item = self.find_item(item)?;
+        let row = self.row_target(item);
+        Some(match self.excerpted_output_source(item) {
+            Some(source) => Action::CopyStep(self.target, row, CopyPart::Output, source),
+            None => Action::Copy(self.target, row, CopyPart::Output),
+        })
+    }
+}

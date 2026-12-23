@@ -161,7 +161,7 @@ fn human(page: &Page, query: &Query, program: &str, now: u64) -> String {
         out.push_str(if query.before.is_some() {
             "\n\nNothing earlier."
         } else {
-            "\n\nNo conversation yet."
+            "\n\nNo chat yet."
         });
     }
     for entry in &page.entries {
@@ -368,12 +368,12 @@ fn daemon_mismatch(daemon: &str, command: &str) -> Option<String> {
     {
         _ if daemon == command => return None,
         Some(std::cmp::Ordering::Greater) => {
-            "Run the cagents that came with the daemon, or update this one"
+            "Run the cagents that came with the background service, or update this one"
         }
-        _ => "Restart cagents so the daemon updates, then retry",
+        _ => "Restart cagents so the background service updates, then retry",
     };
     Some(format!(
-        "The running cagents daemon is version {daemon}, but this command is {command}. {remedy}."
+        "The running cagents background service is version {daemon}, but this command is {command}. {remedy}."
     ))
 }
 
@@ -393,16 +393,16 @@ mod tests {
             assert_eq!(
                 daemon_mismatch(daemon, command),
                 Some(format!(
-                    "The running cagents daemon is version {daemon}, but this command is \
-                    {command}. Restart cagents so the daemon updates, then retry."
+                    "The running cagents background service is version {daemon}, but this command is \
+                    {command}. Restart cagents so the background service updates, then retry."
                 ))
             );
         }
         assert_eq!(
             daemon_mismatch("0.2.10", "0.2.9").as_deref(),
             Some(
-                "The running cagents daemon is version 0.2.10, but this command is 0.2.9. \
-                Run the cagents that came with the daemon, or update this one."
+                "The running cagents background service is version 0.2.10, but this command is 0.2.9. \
+                Run the cagents that came with the background service, or update this one."
             )
         );
     }
@@ -765,7 +765,7 @@ mod tests {
         };
         assert_eq!(
             human(&page, &query("0000"), "cagents", 0),
-            "Session 00000000 (codex, idle)\n\nNo conversation yet."
+            "Session 00000000 (codex, idle)\n\nNo chat yet."
         );
         let mut earlier = query("0000");
         earlier.before = Some("u1".into());

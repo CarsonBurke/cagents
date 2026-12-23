@@ -110,7 +110,7 @@ impl Application for DaemonStop {
             }
             StopMessage::Confirm if !self.pending && !self.settled => {
                 self.pending = true;
-                self.detail = "Pending: validating the exact daemon incarnation, inventory and expiring capability…".into();
+                self.detail = "Pending: validating the exact background service incarnation, inventory and expiring capability…".into();
                 let capability = self.capability.clone();
                 cosmic::task::future(async move {
                     StopMessage::Finished(
@@ -127,7 +127,8 @@ impl Application for DaemonStop {
                 self.pending = true;
                 self.before_refresh = Some(std::mem::replace(
                     &mut self.detail,
-                    "Refreshing daemon inventory; no shutdown is being requested.".into(),
+                    "Refreshing background service inventory; no shutdown is being requested."
+                        .into(),
                 ));
                 cosmic::task::future(async {
                     StopMessage::Refreshed(
@@ -168,7 +169,7 @@ impl Application for DaemonStop {
                     }
                     Err(RequestError::Failed(error)) => {
                         self.failed.store(true, Ordering::Release);
-                        self.detail = format!("Could not stop the cagents daemon: {error}");
+                        self.detail = format!("Could not stop the background service: {error}");
                         StopReport::Failed { error }
                     }
                 };
@@ -199,7 +200,7 @@ impl Application for DaemonStop {
                     Err(RequestError::Failed(error)) => {
                         self.settled = true;
                         self.failed.store(true, Ordering::Release);
-                        self.detail = format!("Could not refresh the cagents daemon: {error}");
+                        self.detail = format!("Could not refresh the background service: {error}");
                         self.report = Some(StopReport::Failed { error });
                     }
                 }
@@ -225,7 +226,7 @@ impl Application for DaemonStop {
         // stay in reach.
         widget::container(super::dialog_ui::scrolling_with_actions(
             widget::column::with_children(vec![
-                crate::design::display("Stop daemon?").into(),
+                crate::design::display("Stop background service?").into(),
                 crate::design::title(format!(
                     "Stop {} hosted terminal/chat sessions and {} background subagents",
                     self.capability.live_terminals, self.capability.background_subagents
@@ -247,7 +248,7 @@ impl Application for DaemonStop {
                                 .then_some(StopMessage::Refresh),
                         )
                         .into(),
-                    crate::ui_controls::button::destructive("Stop daemon")
+                    crate::ui_controls::button::destructive("Stop background service")
                         .id(widget::Id::new("daemon-stop.confirm"))
                         .on_press_maybe(
                             (!self.pending && !self.settled).then_some(StopMessage::Confirm),
@@ -318,7 +319,7 @@ pub fn run_daemon_stop_confirmation(
         Shell::view,
     )
     .subscription(Shell::subscription)
-    .title(|_: &Shell, _| "Stop cagents daemon".to_string())
+    .title(|_: &Shell, _| "Stop cagents background service".to_string())
     .style(crate::window_system::style)
     .theme(Shell::theme)
     .settings(iced::Settings {
@@ -327,7 +328,7 @@ pub fn run_daemon_stop_confirmation(
     })
     .run()?;
     if result_flag.load(Ordering::Acquire) {
-        Err("Daemon shutdown was rejected or unconfirmed".into())
+        Err("Background service shutdown was rejected or unconfirmed".into())
     } else {
         Ok(())
     }

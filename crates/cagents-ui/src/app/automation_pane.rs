@@ -423,7 +423,7 @@ impl Cagents {
         if retry_action {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                "The automation conversation is reconnecting. Your draft is kept. Retry the action once it’s open.",
+                "The automation chat is reconnecting. Your draft is kept. Retry the action once it’s open.",
             ));
         }
         Task::batch(tasks)

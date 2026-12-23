@@ -1128,7 +1128,7 @@ impl Cagents {
                 else {
                     self.status = Some(TransientNotice::error(
                         Raised::Asked,
-                        "Can't duplicate this conversation: it was started with options that can't be used twice.",
+                        "Can't duplicate this chat: it was started with options that can't be used twice.",
                     ));
                     return Task::none();
                 };

@@ -2088,7 +2088,7 @@ fn an_antigravity_rejection_is_reported_against_the_chats_own_account() {
     );
     assert!(
         app.chat_accounts(Provider::Antigravity, &recipe).is_some(),
-        "its conversations offer an account picker"
+        "its chats offer an account picker"
     );
 }
 

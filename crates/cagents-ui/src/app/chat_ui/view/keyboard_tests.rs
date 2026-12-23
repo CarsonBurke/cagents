@@ -1,6 +1,7 @@
 //! Keyboard reach of the chat's own controls (#3444).
 
 use super::*;
+use crate::app::dialog_ui::tests::{key_control, key_press};
 
 /// Keyboard focus reaches a composer notice's Dismiss: Shift+Tab from the
 /// message field passes the `+` and lands on it, Enter dismisses the notice,
@@ -135,4 +136,40 @@ fn shift_tab_reaches_dismiss(
         presses_plus(&press(&mut ui, &mut renderer)),
         "Tab from Dismiss returns to the +"
     );
+}
+
+/// Home and End move the conversation from an empty message field, and the
+/// cursor in one that holds a draft; with Ctrl they move the conversation
+/// all the same (#3189).
+#[test]
+fn home_and_end_leave_an_empty_message_field_for_the_conversation() {
+    use iced::keyboard::{Event, Modifiers, key::Named};
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = super::super::tests::draft_chat_for_provider(&mut app, Provider::Codex);
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get(&card) else {
+        panic!("draft chat");
+    };
+    let target = runtime.target;
+    let captured = |app: &Cagents, key: Named, with: Modifiers| {
+        let mut event = key_press(key);
+        if let Event::KeyPressed { modifiers, .. } = &mut event {
+            *modifiers = with;
+        }
+        key_control(
+            app.chat_view(card),
+            card_control_id(card, "chat-composer"),
+            event,
+        )
+        .1
+    };
+    for key in [Named::Home, Named::End] {
+        assert!(!captured(&app, key, Modifiers::empty()), "{key:?}");
+    }
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .replace_draft(text_editor::Content::with_text("A draft"));
+    for key in [Named::Home, Named::End] {
+        assert!(captured(&app, key, Modifiers::empty()), "{key:?}");
+    }
+    assert!(!captured(&app, Named::Home, Modifiers::CTRL));
 }

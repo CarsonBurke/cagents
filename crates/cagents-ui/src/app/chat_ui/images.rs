@@ -368,7 +368,7 @@ fn file_bytes_with_request(
     // Never interpret a child's relative name through its parent's cwd.
     if origin.child && !path.is_absolute() {
         return Err(format!(
-            "Cannot preview {path:?}: the child conversation's working directory is unavailable. Ask for a concrete absolute image path."
+            "Cannot preview {path:?}: the child chat's working directory is unavailable. Ask for a concrete absolute image path."
         ));
     }
     if !path.is_absolute()
@@ -584,9 +584,7 @@ impl Unreadable {
     /// for a disabled control's tooltip or to follow a notice that names it.
     pub(in crate::app) fn reason(&self) -> String {
         match &self.cause {
-            Cause::Store(ReadErrorKind::Invalid, _) => {
-                "The conversation's record of it is damaged".into()
-            }
+            Cause::Store(ReadErrorKind::Invalid, _) => "The chat's record of it is damaged".into(),
             Cause::Store(ReadErrorKind::Foreign, None) => "It's stored on another computer".into(),
             Cause::Store(ReadErrorKind::Foreign, Some(device)) => {
                 format!("It's stored on another computer, not {}", object(device))

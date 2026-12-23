@@ -190,6 +190,26 @@ impl RemoteActor {
             self.answer_until("file_query", json!([command]), deadline)
         })
     }
+    /// Find text in the helper's transcript. `None` from a helper that
+    /// predates the search.
+    pub(in crate::chat::runtime) fn find(
+        &self,
+        request: &crate::chat::find::Request,
+    ) -> Result<Option<crate::chat::find::Found>, ReadFailure> {
+        self.read_by("find", Instant::now() + READ_WAIT, |deadline| {
+            Ok(
+                match self.answer_until::<crate::chat::find::Found>(
+                    "find",
+                    json!([request]),
+                    deadline,
+                )? {
+                    Ok(found) => Ok(Some(found)),
+                    Err(refusal) if refusal == UNKNOWN_METHOD => Ok(None),
+                    Err(refusal) => Err(refusal),
+                },
+            )
+        })
+    }
     /// Make a read-only request until it is answered or `deadline` passes.
     /// `attempt` keeps the helper's refusal, which is returned at once, apart
     /// from a failed exchange. An exchange the live helper did not finish is

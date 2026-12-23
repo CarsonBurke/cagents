@@ -935,7 +935,7 @@ impl Cagents {
                         // it is the conversation the card still names: it is
                         // let go, not closed, and a retry reconnects to it.
                         drop(ready.fail(format!(
-                            "This conversation's new place couldn't be saved: {failure}. The conversation itself is safe; retry to reconnect."
+                            "This chat's new place couldn't be saved: {failure}. The chat itself is safe; retry to reconnect."
                         )));
                         if let Some(Phase::Starting(attempt)) =
                             self.chat_ui.phases.get_mut(&target.card)
@@ -971,7 +971,7 @@ impl Cagents {
                         // rebind in fact committed, the card reopens the closed
                         // successor from its saved history.
                         let started = ready.fail(format!(
-                            "The reopened conversation couldn't be saved: {failure}. The one you had is untouched; retry to reopen it."
+                            "The reopened chat couldn't be saved: {failure}. The one you had is untouched; retry to reopen it."
                         ));
                         let retire = started.map_or_else(Task::none, |handle| {
                             self.retire_chat(target.card, Some(handle), None)
@@ -999,7 +999,7 @@ impl Cagents {
                         // The failed start then closes the replacement by its
                         // chat ID, as for any account recovery that failed.
                         drop(ready.fail(format!(
-                            "The account change was not saved: {failure}. The original conversation is retained."
+                            "The account change was not saved: {failure}. The original chat is retained."
                         )));
                     }
                 }
@@ -1102,7 +1102,7 @@ impl Cagents {
                 if let Err(error) = result {
                     self.status = Some(TransientNotice::failure(
                         Raised::Background,
-                        "Couldn't confirm that a closed conversation stopped, so its agent may still be running.",
+                        "Couldn't confirm that a closed chat stopped, so its agent may still be running.",
                         error,
                     ));
                 }
@@ -1221,12 +1221,14 @@ impl Cagents {
                     Ok(()) => (None, Task::none()),
                     Err(ReturnRefused::SourceLive) => (
                         Some(
-                            "This conversation's CLI is still running. Reconnect the chat to return to it."
+                            "This chat's CLI is still running. Reconnect the chat to return to it."
                                 .to_owned(),
                         ),
                         Task::none(),
                     ),
-                    Err(ReturnRefused::Unconfirmed(error)) if resumes => (Some(error), Task::none()),
+                    Err(ReturnRefused::Unconfirmed(error)) if resumes => {
+                        (Some(error), Task::none())
+                    }
                     Err(ReturnRefused::Unconfirmed(_)) => {
                         (None, self.retire_chat(card, None, Some(session)))
                     }
@@ -1631,7 +1633,7 @@ impl Cagents {
                     return self.decline_send(
                         target,
                         SendRefusal::PermissionModeChanged,
-                        "The permission mode changed. Review it and send again.",
+                        "The permissions changed. Review them and send again.",
                     );
                 }
                 return self.handle_chat_ui(if button {
@@ -1980,28 +1982,23 @@ impl Cagents {
                     return view::completion_scroll(target, offset);
                 }
             }
-            Action::Find(target, query) => {
-                if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.find_navigation.cancel_all();
-                    runtime.restore_find_disclosures();
-                    runtime.find = Some(query);
-                    runtime.refresh_find();
-                    runtime.find_index = runtime.find_matches.len().saturating_sub(1);
-                }
-                // Just refreshed: stepping must not search the transcript again.
-                return self.chat_find_step(target, true);
-            }
+            Action::Find(target, query) => return self.find_typed(target, query),
             // Pressing the Previous or Next button blurs the search field;
             // the keyboard goes back to it, so Enter keeps stepping through
             // matches instead of reaching the composer and sending the draft.
             Action::FindNext(target, forward) => {
                 return Task::batch([
-                    self.chat_find_next(target, forward),
+                    self.find_step(target, forward),
                     iced::widget::operation::focus(card_control_id(target.card, "chat-find"))
                         .map(cosmic::Action::App),
                 ]);
             }
             Action::FindRetry(target) => return self.retry_find(target),
+            Action::FindTryAgain(target) => return self.try_whole_find_again(target),
+            Action::FindWhole(target, epoch, ask, found) => {
+                return self.find_whole(target, epoch, ask, found);
+            }
+            Action::FindFrom(target, seen) => return self.find_from(target, seen),
             Action::FindAvailable => {
                 let targets: Vec<_> = self
                     .cards
@@ -2064,6 +2061,8 @@ impl Cagents {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.keep_find_place();
                     runtime.find_navigation.cancel_all();
+                    runtime.cancel_find_jump();
+                    runtime.find_navigation.whole.clear();
                     runtime.restore_find_disclosures();
                     runtime.find = None;
                     runtime.refresh_failure_previews();
@@ -4187,9 +4186,8 @@ impl Cagents {
                     .contains(&mode)
                 {
                     let provider = runtime.session.launch.provider.label();
-                    runtime.note_attempt(format!(
-                        "{provider} doesn't offer that permission mode here."
-                    ));
+                    runtime
+                        .note_attempt(format!("{provider} doesn't offer those permissions here."));
                     return Task::none();
                 }
                 let draft = runtime.is_draft();

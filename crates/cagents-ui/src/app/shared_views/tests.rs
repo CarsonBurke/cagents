@@ -224,7 +224,7 @@ fn a_pane_closed_elsewhere_takes_its_reopen_failure_with_it() {
     let mut app = super::super::tests::context_inspector_test_app(true);
     let card = app.workspace.focused().unwrap();
     let report = |card: CardId| {
-        TransientNotice::error(Raised::Background, "Could not reopen a conversation.")
+        TransientNotice::error(Raised::Background, "Could not reopen a chat.")
             .with_details(format!("{card:?}"))
             .with_key(NoticeKey::ChatAttach(card))
     };
@@ -10821,7 +10821,7 @@ fn a_closed_chat_its_view_keeps_waits_for_its_conversation_to_stop() {
         assert!(app.holds_reopen(pane.id), "refused={refused}");
         assert!(
             !app.cards.contains_key(&pane.id) && !app.chat_start_pending(pane.id),
-            "refused={refused}: nothing attaches to the conversation being stopped"
+            "refused={refused}: nothing attaches to the chat being stopped"
         );
         assert!(
             app.workspace.is_hidden(pane.id),
@@ -13658,7 +13658,7 @@ fn a_restored_chat_held_behind_a_refused_stop_goes_back_to_what_runs() {
     assert!(!app.shared_views.attached.contains(&card));
     assert!(
         !app.chat_awaiting_admission(card) && app.chat_start_matches(card, &source),
-        "it attaches to the conversation still running"
+        "it attaches to the chat still running"
     );
     assert!(
         app.refused_close_of(&source).is_none() && app.chat_refusal_to_show(source.id),

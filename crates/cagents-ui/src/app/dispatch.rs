@@ -758,6 +758,9 @@ impl Cagents {
                     _ => Task::none(),
                 }
             }
+            Message::Repository(RepositoryAction::AskAboutLines { card, text }) => {
+                self.ask_about_lines(card, text)
+            }
             Message::Repository(RepositoryAction::MarkdownLink { card, uri }) => {
                 self.open_document_link(Some(card), &uri)
             }

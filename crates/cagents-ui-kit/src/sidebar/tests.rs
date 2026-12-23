@@ -128,7 +128,7 @@ fn project_and_worktree_menu_creation_labels_match_their_scope() {
     assert_eq!(super::project_channel_command_label(None), "New channel");
     assert_eq!(
         super::project_channel_command_label(Some(crate::model::WorktreeId::new())),
-        "New thread"
+        "New chat"
     );
 }
 
@@ -289,15 +289,14 @@ fn compact_attention_keeps_failed_news_and_unread_count_beside_independent_live_
     assert!(
         names
             .iter()
-            .any(|name| name.contains("3 unread conversations")
-                && name.contains("1 conversation failed")),
+            .any(|name| name.contains("3 unread chats") && name.contains("1 chat failed")),
         "{names:?}"
     );
     let prefix = format!("{}:", project.worktrees[0].label());
     assert!(
         names.iter().any(|name| name
             .lines()
-            .any(|line| line.starts_with(&prefix) && line.contains("1 conversation failed"))),
+            .any(|line| line.starts_with(&prefix) && line.contains("1 chat failed"))),
         "{names:?}"
     );
     state.set_agent_activity(
@@ -1113,7 +1112,7 @@ fn attention_lists_one_pane_row_per_conversation() {
     assert_eq!(
         state.nav.retained_attention,
         BTreeMap::from([(SelectionRow::Card(cards[0]), Listing::Read)]),
-        "reading through the alias keeps the conversation's row"
+        "reading through the alias keeps the chat's row"
     );
 }
 
@@ -2817,7 +2816,7 @@ fn hidden_checkouts_leave_folders_and_unowned_news_alone() {
         let badges = names
             .iter()
             .filter(|name| name.starts_with("Open ") || name.starts_with("Project "))
-            .filter(|name| name.ends_with(", 1 unread conversation"))
+            .filter(|name| name.ends_with(", 1 unread chat"))
             .count();
         (badges, names)
     };
@@ -5792,10 +5791,7 @@ fn a_worktree_name_counts_each_agent_by_what_it_is_doing() {
         unread: 1,
         ..AttentionSummary::default()
     });
-    assert!(
-        news.ends_with(", 1 agent working, 1 unread conversation"),
-        "{news}"
-    );
+    assert!(news.ends_with(", 1 agent working, 1 unread chat"), "{news}");
     assert!(!news.contains("unread agent update"), "{news}");
 }
 
@@ -11725,7 +11721,7 @@ fn attention_rows_show_why_they_are_listed_never_the_work_spinner() {
     assert_eq!(
         names
             .iter()
-            .filter(|name| name.ends_with(", 1 unread conversation"))
+            .filter(|name| name.ends_with(", 1 unread chat"))
             .count(),
         2,
         "each row says its news instead: {names:?}"
@@ -11741,7 +11737,7 @@ fn attention_rows_show_why_they_are_listed_never_the_work_spinner() {
     );
     assert!(
         names.iter().any(|name| name.starts_with(&folded)
-            && name.contains("unread conversation")
+            && name.contains("unread chat")
             && !name.contains("working")),
         "{names:?}"
     );
@@ -14022,9 +14018,7 @@ fn folder_root_panes_list_as_pane_rows_in_attention() {
     let (rows, _) = sidebar.attention_frame();
     assert!(
         rows.iter().any(|(name, _)| name
-            == &format!(
-                "{plain}, 1 channel, 1 agent waiting for your input, 1 unread conversation"
-            )),
+            == &format!("{plain}, 1 channel, 1 agent waiting for your input, 1 unread chat")),
         "the collapsed header aggregates the child's outstanding wait: {rows:?}"
     );
     assert!(
@@ -14194,7 +14188,7 @@ fn folder_root_attention_is_rendered_and_filtered_without_a_child_worktree() {
     assert_eq!(
         unread_rows
             .iter()
-            .filter(|(name, _)| name == &format!("{plain}, 1 unread conversation"))
+            .filter(|(name, _)| name == &format!("{plain}, 1 unread chat"))
             .count(),
         1,
         "the rendered Folder root has exactly one unread count: {unread_rows:?}"
@@ -14210,7 +14204,7 @@ fn folder_root_attention_is_rendered_and_filtered_without_a_child_worktree() {
         key.worktree_id,
         Activity::new(Provider::Omp, ActivityState::Working),
     );
-    let working = format!("{plain}, 1 agent working, 1 unread conversation");
+    let working = format!("{plain}, 1 agent working, 1 unread chat");
     let (rows, _) = sidebar.attention_frame();
     assert_eq!(rows.iter().filter(|(name, _)| name == &working).count(), 1);
     // Its run ends without saying how, which is for the user to look at.
@@ -14539,7 +14533,7 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
     let (rows, _) = sidebar.attention_frame();
     assert!(
         rows.iter()
-            .any(|(name, _)| name == &format!("{plain}, 1 agent working, 1 unread conversation"))
+            .any(|(name, _)| name == &format!("{plain}, 1 agent working, 1 unread chat"))
     );
     assert!(
         !rows
@@ -14555,7 +14549,7 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
     // row's own, and neither badge's digits are read again.
     assert_eq!(
         rows.iter()
-            .filter(|(name, _)| name.ends_with(", 1 unread conversation"))
+            .filter(|(name, _)| name.ends_with(", 1 unread chat"))
             .count(),
         2,
         "expanded Folder root and channel each render only their own unread count: {rows:?}"
@@ -14574,11 +14568,11 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
     let (rows, _) = sidebar.attention_frame();
     assert!(
         rows.iter()
-            .any(|(name, _)| name == &format!("{plain}, 1 agent working, 1 unread conversation"))
+            .any(|(name, _)| name == &format!("{plain}, 1 agent working, 1 unread chat"))
     );
     assert_eq!(
         rows.iter()
-            .filter(|(name, _)| name.ends_with(", 1 unread conversation"))
+            .filter(|(name, _)| name.ends_with(", 1 unread chat"))
             .count(),
         2,
         "with checkouts hidden, the root and channel still render only their own unread count"
@@ -14593,8 +14587,7 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
         .state
         .apply(&SidebarAction::ToggleProject(folder.id));
     let (rows, _) = sidebar.attention_frame();
-    let collapsed =
-        format!("{plain}, 1 channel, 1 agent waiting for your input, 2 unread conversations");
+    let collapsed = format!("{plain}, 1 channel, 1 agent waiting for your input, 2 unread chats");
     assert!(
         rows.iter().any(|(name, _)| name == &collapsed),
         "collapsed header retains the existing full-project aggregate: {rows:?}"
@@ -20335,7 +20328,7 @@ fn a_channel_says_its_unread_news_once() {
     )
     .accessible_name_for_test()
     .to_owned();
-    assert!(name.contains("1 unread conversation"), "{name}");
+    assert!(name.contains("1 unread chat"), "{name}");
     assert!(!name.contains("unread agent update"), "{name}");
 }
 

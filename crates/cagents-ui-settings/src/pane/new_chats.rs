@@ -78,7 +78,7 @@ pub enum NewChatsAction {
 }
 
 /// Searchable words every setting of the group answers to.
-const KEYWORDS: &str = "new chat conversation default agent model effort reasoning permission mode \
+const KEYWORDS: &str = "new chat conversation default agent model effort reasoning permissions \
                         new_agents chat_model_preferences chat_permission_modes";
 
 /// Where a row's text starts beneath its name, past the icon.

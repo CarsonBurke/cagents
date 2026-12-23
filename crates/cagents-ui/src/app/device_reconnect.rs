@@ -415,10 +415,8 @@ impl cosmic::Application for Reconnect {
         }
         if hosts_work {
             rows.push(
-                design::caption(format!(
-                    "Its terminals and conversations keep running on {device}."
-                ))
-                .into(),
+                design::caption(format!("Its terminals and chats keep running on {device}."))
+                    .into(),
             );
         }
         if matches!(self.phase, Phase::Failed(_) | Phase::Needs { .. })
