@@ -23,13 +23,13 @@ impl Tokens {
 }
 
 /// Rates in 1/10,000 microdollars per token, keeping fractions until presentation.
-struct Rates {
-    input: u64,
-    cached: u64,
-    write: u64,
-    output: u64,
+pub(super) struct Rates {
+    pub(super) input: u64,
+    pub(super) cached: u64,
+    pub(super) write: u64,
+    pub(super) output: u64,
 }
-fn rates(model: &str, tier: Option<&str>, long: bool) -> Option<Rates> {
+pub(super) fn rates(model: &str, tier: Option<&str>, long: bool) -> Option<Rates> {
     // Recognize dated snapshots without treating arbitrary model suffixes as aliases.
     let model = if model.len() > 11 && model.as_bytes()[model.len() - 11] == b'-' {
         let suffix = &model[model.len() - 10..];
