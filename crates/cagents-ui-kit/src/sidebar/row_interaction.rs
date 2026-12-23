@@ -156,8 +156,6 @@ enum Kind {
     },
     Search {
         enabled: bool,
-        /// Whether the application knows the field to hold the keyboard.
-        reported: bool,
     },
     Reorder {
         /// One per row, in order. A row with none, an unavailable
@@ -321,11 +319,10 @@ impl<'a> RowInteraction<'a> {
     pub(super) fn search(
         content: Element<'a, SidebarAction>,
         enabled: bool,
-        reported: bool,
     ) -> Element<'a, SidebarAction> {
         Element::new(Self {
             children: vec![content],
-            kind: Kind::Search { enabled, reported },
+            kind: Kind::Search { enabled },
         })
     }
 
@@ -732,15 +729,6 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
         shell: &mut Shell<'_, SidebarAction>,
         viewport: &Rectangle,
     ) {
-        // Clicks, Tab and focus operations all move focus, and each leaves
-        // what it found here for the next event, at the latest the frame it
-        // asks for.
-        if let Kind::Search { reported, .. } = self.kind {
-            let focused = tree.state.downcast_ref::<State>().focused;
-            if focused != reported {
-                shell.publish(SidebarAction::SearchFocused(focused));
-            }
-        }
         // Without this, every frame and every message walks each of a
         // long list's rows, however few are in view. A
         // row that last saw the pointer, or that a drag started in, still
@@ -810,7 +798,7 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
         // Handle the search's own Escape before the input captures it
         // merely to blur. Other focused controls and modal dialogs retain
         // their own dismissal because this requires enabled search focus.
-        if matches!(self.kind, Kind::Search { enabled: true, .. })
+        if matches!(self.kind, Kind::Search { enabled: true })
             && state.focused
             && let Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(key),

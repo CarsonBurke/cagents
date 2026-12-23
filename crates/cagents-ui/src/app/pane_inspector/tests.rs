@@ -1287,6 +1287,62 @@ fn a_docked_card_floats_on_the_panes_surface_not_the_window() {
     }
 }
 
+/// A terminal beside its inspector hears no keys while a control there has
+/// the keyboard, so the window has to know.
+#[test]
+fn a_terminals_docked_inspector_reports_having_the_keyboard() {
+    use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+    let size = iced::Size::new(1200.0, 800.0);
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    app.cards.insert(
+        card,
+        CardRuntime::Terminal(super::super::tests::unconnected_surface(
+            directory.path(),
+            TerminalId::new(),
+        )),
+    );
+    drop(app.workspace.resize_viewport(size.width));
+    app.open_pane_inspector_now(card);
+    assert_eq!(
+        app.pane_inspector_layout(card),
+        Some(InspectorLayout::Docked)
+    );
+    let mut renderer = super::super::tests::headless_renderer();
+    for focused in [true, false] {
+        assert_eq!(app.inspector_has_keyboard(card), !focused);
+        let toggle = app.pane_inspector_toggle_id(card);
+        let mut messages = Vec::new();
+        let mut ui = UserInterface::build(
+            app.with_pane_inspector(card, iced::widget::Space::new().into(), true),
+            size,
+            Cache::new(),
+            &mut renderer,
+        );
+        if focused {
+            ui.operate(
+                &renderer,
+                &mut iced::advanced::widget::operation::focusable::focus::<()>(toggle),
+            );
+        }
+        drop(ui.update(
+            &[iced::Event::Window(iced::window::Event::RedrawRequested(
+                Instant::now(),
+            ))],
+            iced::mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut messages,
+        ));
+        drop(ui);
+        for message in messages {
+            drop(app.update(message));
+        }
+        assert_eq!(app.inspector_has_keyboard(card), focused);
+    }
+}
+
 #[test]
 fn escape_returns_focus_to_the_toggle_of_a_deferred_inspector() {
     use cosmic::iced::keyboard::{self, Key, Modifiers, key::Named};

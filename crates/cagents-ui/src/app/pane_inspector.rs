@@ -951,7 +951,7 @@ pub(super) fn with_closed_pane_inspector_view(
     let toggle =
         pane_inspector_toggle_view(card, props.id.clone(), false, toggle_shortcut, modal_open);
     let toggle = floating_toggle(toggle, f32::from_bits(props.trailing_gap_bits));
-    let row = crate::interaction::with_inspector(content, iced::widget::Space::new().into(), None);
+    let row = crate::interaction::with_inspector(content, iced::widget::Space::new().into());
     let front = crate::interaction::layer(spanning_space(), toggle);
     crate::interaction::layer(row, front)
 }
@@ -1478,6 +1478,22 @@ impl Cagents {
                     width,
                     progress,
                 );
+                // Only a terminal's shortcuts depend on where in its pane the
+                // keyboard is.
+                let panel = if matches!(self.cards.get(&card), Some(CardRuntime::Terminal(_))) {
+                    let used = self.workspace.focused() == Some(card);
+                    let known = self.pane_inspectors.keyboard == Some(card);
+                    crate::interaction::focus_reported(panel, move |focused| {
+                        (used && focused.is_some() != known).then_some(
+                            Message::PaneInspectorFocused {
+                                card,
+                                focused: !known,
+                            },
+                        )
+                    })
+                } else {
+                    panel
+                };
                 (panel, spanning_space(), space())
             }
             Some(InspectorLayout::Overlay) => {
@@ -1517,20 +1533,7 @@ impl Cagents {
         };
         // The card floats on the pane's surface, which `card_view` paints
         // under this row as a whole.
-        // Only a terminal's shortcuts depend on where in its pane the
-        // keyboard is.
-        let focus = (layout == Some(InspectorLayout::Docked)
-            && self.workspace.focused() == Some(card)
-            && matches!(self.cards.get(&card), Some(CardRuntime::Terminal(_))))
-        .then(|| {
-            let known = self.pane_inspectors.keyboard == Some(card);
-            let message = Message::PaneInspectorFocused {
-                card,
-                focused: !known,
-            };
-            (known, message)
-        });
-        let row = crate::interaction::with_inspector(content, docked, focus);
+        let row = crate::interaction::with_inspector(content, docked);
         let front = crate::interaction::layer(splitter, front);
         if layout == Some(InspectorLayout::Overlay) {
             crate::interaction::covering_layer(row, front)

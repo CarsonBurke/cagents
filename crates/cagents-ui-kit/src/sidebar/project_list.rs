@@ -934,10 +934,10 @@ pub(super) fn search<'a>(state: &'a SidebarState, modal_open: bool) -> Element<'
             ));
         }
     }
-    RowInteraction::search(
-        input.id(search_focus_id()).into(),
-        !modal_open,
-        state.search_focused,
+    let known = state.search_focused;
+    crate::interaction::focus_reported(
+        RowInteraction::search(input.id(search_focus_id()).into(), !modal_open),
+        move |focused| (focused.is_some() != known).then_some(SidebarAction::SearchFocused(!known)),
     )
 }
 
