@@ -2625,7 +2625,9 @@ preserving the original line wrapping and column coordinates.
 - `Alt+Shift+A` goes through every agent to look at, in any project: those
   waiting for you first, then the failed ones, then the finished ones you
   haven't read, and around again. `Alt+Shift+Z` goes back. The command palette
-  has both, as **Next agent to look at** and **Previous agent to look at**.
+  has both, as **Next agent to look at** and **Previous agent to look at**. To
+  return to where you were, press `Alt+Tab`, or `Ctrl+Tab` for a tab of the same
+  channel.
 - **Mark as read** in a channel's or worktree's menu clears what is unread
   there, and **Mark all as read** in the command palette clears all of it. A
   failure stays until you deal with it.
