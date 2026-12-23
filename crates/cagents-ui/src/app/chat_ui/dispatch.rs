@@ -2670,19 +2670,22 @@ impl Cagents {
                     .collect();
                 let came_back = !returned.is_empty();
                 if came_back {
-                    runtime.note(
-                        match returned.len() {
-                            1 => "Your message wasn't sent. It's back in the composer.",
-                            _ => "Your messages weren't sent. They're back in the composer.",
+                    // What waited behind them comes back with them.
+                    let note = match (returned.len(), runtime.followups.is_empty()) {
+                        (1, true) => "Your message wasn't sent. It's back in the composer.",
+                        (1, false) => {
+                            "Your message wasn't sent. It's back in the composer, with what waited behind it."
                         }
-                        .to_owned(),
-                    );
+                        (_, true) => "Your messages weren't sent. They're back in the composer.",
+                        (_, false) => {
+                            "Your messages weren't sent. They're back in the composer, with what waited behind them."
+                        }
+                    };
+                    runtime.note_attempt(note);
                     runtime.take_back_lined_up(returned);
                 }
                 runtime.prepare_local_prompt();
-                if came_back {
-                    self.persist();
-                }
+                self.persist();
                 if again {
                     return cosmic::task::future(async move {
                         tokio::time::sleep(commands::ASK_DELIVERING_EVERY).await;
@@ -2764,6 +2767,7 @@ impl Cagents {
                 let answer_session = runtime.session.id;
                 let answer_ok = result.is_ok();
                 let mut followups_sent = false;
+                let mut doubted = false;
                 let mut due = Task::none();
                 // A message whose outcome is unknown, with what the
                 // provider said of it, where it said anything. A copy of
@@ -2849,6 +2853,7 @@ impl Cagents {
                         // nothing of its first sending: it goes back to
                         // being not confirmed, as it was.
                         runtime.commands.return_unconfirmed(outgoing, command);
+                        doubted = true;
                         runtime.prepare_local_prompt();
                         runtime.note(error);
                         None
@@ -2861,7 +2866,8 @@ impl Cagents {
                         // after it still goes. Held follow-ups it carried
                         // are in it now.
                         runtime.commands.hold_unconfirmed(outgoing, command);
-                        followups_sent = runtime.let_go_as_unconfirmed(&mut pending);
+                        runtime.let_go_as_unconfirmed(&mut pending);
+                        doubted = true;
                         // An outcome about the conversation is its state too.
                         if !outcome.notice {
                             runtime.note(error.clone());
@@ -3013,8 +3019,9 @@ impl Cagents {
                     self.sync_decision_inbox_summary();
                 }
                 // Sent follow-ups were saved with the draft, so a restart
-                // before the next save would offer them to send again.
-                if followups_sent {
+                // before the next save would offer them to send again. So
+                // was one now in doubt, which is no longer to be offered.
+                if followups_sent || doubted {
                     self.persist();
                 }
                 if let Some((prompt, has_image)) = first_prompt {
@@ -3074,6 +3081,7 @@ impl Cagents {
                     && runtime.commands.take_unconfirmed(key).is_some()
                 {
                     runtime.prepare_local_prompt();
+                    self.persist();
                 }
             }
             Action::CommandsDue(target) => {

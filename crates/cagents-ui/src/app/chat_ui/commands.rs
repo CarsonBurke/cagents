@@ -32,6 +32,7 @@
 //! started yet refuses. Should the turn end or never begin meanwhile, a
 //! message waiting for it is sent as a message of its own.
 use super::*;
+use crate::model::{MessageSending, UnconfirmedMessage};
 use std::collections::VecDeque;
 
 /// How long a model or permission mode the provider took reads as chosen
@@ -206,7 +207,7 @@ impl PendingCommand {
     pub(super) fn sent_again(&self) -> bool {
         self.outgoing
             .as_ref()
-            .is_some_and(|outgoing| outgoing.again.is_some())
+            .is_some_and(|outgoing| !outgoing.again.is_empty())
     }
 
     fn message(&self) -> Option<&Outgoing> {
@@ -216,7 +217,7 @@ impl PendingCommand {
     pub(super) fn has_fresh_unsent_prompt(&self) -> bool {
         self.outgoing
             .as_ref()
-            .is_some_and(|outgoing| !outgoing.arrived && outgoing.again.is_none())
+            .is_some_and(|outgoing| !outgoing.arrived && outgoing.again.is_empty())
     }
 
     /// The key the message this command carries is sent under.
@@ -345,17 +346,10 @@ pub(super) struct Outgoing {
     /// The daemon it was sent to, once it was: only that one can say that it
     /// never arrived.
     service: Option<HostSessionProof>,
-    /// What this is a copy of, sent again by the reader from not confirmed.
-    /// It goes back there, not to the composer, unless the copy is taken:
-    /// the first may still have arrived.
-    again: Option<Again>,
-}
-
-/// The first sending of a message sent again: its key, and the daemon it
-/// went to.
-struct Again {
-    delivery: chat::DeliveryKey,
-    service: Option<HostSessionProof>,
+    /// The earlier times this was sent, oldest first, where the reader sent
+    /// it again from not confirmed. It goes back there, not to the composer,
+    /// unless the copy is taken: any of them may still have arrived.
+    again: Vec<MessageSending>,
 }
 
 impl Outgoing {
@@ -381,12 +375,59 @@ impl Outgoing {
             stopped: false,
             delivery: chat::DeliveryKey::new_v4(),
             service: None,
-            again: None,
+            again: Vec::new(),
         };
         // Taken again as it goes, by [`Commands::next`], which knows whether
         // the transcript is at hand.
         outgoing.leaves_after(snapshot, false);
         outgoing
+    }
+
+    /// This message as a window saves it once its outcome is in doubt.
+    fn to_save(&self) -> UnconfirmedMessage {
+        // A copy that has yet to go cannot have arrived: only what it is a
+        // copy of may have.
+        let mut earlier = self.again.clone();
+        let sending = match &self.service {
+            None => earlier.pop(),
+            Some(_) => None,
+        }
+        .unwrap_or_else(|| MessageSending {
+            key: self.delivery,
+            service: self.service.clone(),
+        });
+        UnconfirmedMessage {
+            text: self.prompt.text().to_owned(),
+            attachments: self.prompt.attachments.clone(),
+            mode: self.mode,
+            sending,
+            earlier,
+            last_user: self.newest_user.clone(),
+            from_end: self.from_end,
+        }
+    }
+
+    /// The message `saved` by an earlier window or runtime. What that one
+    /// had seen of the provider's turns says nothing here.
+    fn saved(saved: UnconfirmedMessage) -> Self {
+        Self {
+            preview: prompt::queue_preview(&saved.text),
+            prompt: prompt::LocalPrompt::new(saved.text, saved.attachments),
+            mode: saved.mode,
+            newest_user: saved.last_user,
+            from_end: saved.from_end,
+            held: Vec::new(),
+            turns: u64::MAX,
+            error: None,
+            generation: 0,
+            busy_seen: false,
+            arrived: false,
+            written: 0,
+            stopped: false,
+            delivery: saved.sending.key,
+            service: saved.sending.service,
+            again: saved.earlier,
+        }
     }
 
     /// Notes what `snapshot` holds as this message goes to the provider, so
@@ -1027,7 +1068,7 @@ impl Commands {
         let mut followups = false;
         self.waiting.retain_mut(|(pending, command)| {
             if let Some(message) = pending.outgoing.take() {
-                if message.again.is_some() {
+                if !message.again.is_empty() {
                     again.push((message, command.clone()));
                 } else {
                     outgoing.push(message);
@@ -1073,7 +1114,7 @@ impl Commands {
                 return true;
             }
             match pending.outgoing.take() {
-                Some(outgoing) if outgoing.again.is_some() => {
+                Some(outgoing) if !outgoing.again.is_empty() => {
                     again.push((outgoing, command.clone()));
                     false
                 }
@@ -1093,9 +1134,9 @@ impl Commands {
     /// Puts `outgoing`, sent again by `command`, back among the messages
     /// not confirmed, as it was before it was sent again.
     pub(super) fn return_unconfirmed(&mut self, mut outgoing: Outgoing, command: Command) {
-        if let Some(first) = outgoing.again.take() {
-            outgoing.delivery = first.delivery;
-            outgoing.service = first.service;
+        if let Some(before) = outgoing.again.pop() {
+            outgoing.delivery = before.key;
+            outgoing.service = before.service;
         }
         self.keep_unconfirmed(outgoing, command, Doubt::Unknown);
     }
@@ -1142,7 +1183,7 @@ impl Commands {
                 continue;
             };
             match command {
-                Some(command) if outgoing.again.is_some() => {
+                Some(command) if !outgoing.again.is_empty() => {
                     self.return_unconfirmed(outgoing, command)
                 }
                 _ => unsent.push(outgoing),
@@ -1290,7 +1331,7 @@ impl Commands {
                 let Unconfirmed {
                     outgoing, command, ..
                 } = self.unconfirmed.remove(index);
-                if outgoing.again.is_none() {
+                if outgoing.again.is_empty() {
                     return Some(outgoing);
                 }
                 self.return_unconfirmed(outgoing, command);
@@ -1313,6 +1354,37 @@ impl Commands {
 
     pub(super) fn unconfirmed_mut(&mut self) -> &mut [Unconfirmed] {
         &mut self.unconfirmed
+    }
+
+    /// The messages the conversation may already have, to save with the
+    /// window: those not confirmed, and those being sent again, which go
+    /// back to not confirmed if this window never hears of them.
+    pub(super) fn unconfirmed_to_save(&self) -> Vec<UnconfirmedMessage> {
+        let mut messages: Vec<_> = self
+            .unconfirmed
+            .iter()
+            .map(|unconfirmed| &unconfirmed.outgoing)
+            .chain(
+                self.iter()
+                    .filter_map(PendingCommand::message)
+                    .filter(|outgoing| !outgoing.arrived && !outgoing.again.is_empty()),
+            )
+            .collect();
+        messages.sort_by_key(|outgoing| outgoing.written);
+        messages.into_iter().map(Outgoing::to_save).collect()
+    }
+
+    /// Takes messages an earlier window or runtime saved with
+    /// [`Self::unconfirmed_to_save`], which the daemon is to be asked about.
+    pub(super) fn restore_unconfirmed(&mut self, messages: Vec<UnconfirmedMessage>) {
+        for message in messages {
+            let command = Command::Prompt {
+                text: message.text.clone(),
+                attachments: message.attachments.clone(),
+                mode: message.mode,
+            };
+            self.hold_unconfirmed(Outgoing::saved(message), command);
+        }
     }
 
     /// The unconfirmed message sent under `key`.
@@ -1338,9 +1410,9 @@ impl Commands {
             command,
             ..
         } = self.unconfirmed.remove(index);
-        let delivery = std::mem::replace(&mut outgoing.delivery, chat::DeliveryKey::new_v4());
+        let key = std::mem::replace(&mut outgoing.delivery, chat::DeliveryKey::new_v4());
         let service = outgoing.service.take();
-        outgoing.again.get_or_insert(Again { delivery, service });
+        outgoing.again.push(MessageSending { key, service });
         Some((outgoing, command))
     }
 
@@ -1375,6 +1447,13 @@ impl Commands {
                     .filter_map(|pending| pending.outgoing.as_mut())
                     .filter(|outgoing| !outgoing.arrived),
             )
+    }
+
+    /// The messages to put back in the composer where nobody can wait for
+    /// them any longer: [`Self::unsent`] without those sent again, which are
+    /// saved as not confirmed.
+    pub(super) fn unsent_to_save(&self) -> impl Iterator<Item = &Outgoing> {
+        self.unsent().filter(|outgoing| outgoing.again.is_empty())
     }
 
     /// The messages the provider has not accepted yet, nor the conversation
@@ -1459,6 +1538,10 @@ impl Runtime {
     /// What the row of `unconfirmed` says of it.
     pub(super) fn standing(&self, unconfirmed: &Unconfirmed) -> Standing {
         match unconfirmed.doubt {
+            // Asked once the conversation is reached, which may take long.
+            Doubt::ToAsk if self.disconnected || self.handle().is_none() => {
+                Standing::Unknown(false)
+            }
             Doubt::ToAsk | Doubt::Asked => Standing::Checking,
             Doubt::Delivering => Standing::Delivering,
             Doubt::Unknown => Standing::Unknown(self.can_retry(unconfirmed)),
@@ -2675,6 +2758,32 @@ mod tests {
         assert!(commands.unconfirmed().is_empty());
     }
 
+    /// Each time a message was sent may have arrived, so one sent three times
+    /// goes back through every one of them before it is the reader's again.
+    #[test]
+    fn a_message_sent_again_remembers_every_earlier_sending() {
+        let mut commands = Commands::default();
+        let snapshot = Snapshot::default();
+        let first = Outgoing::new("Only once".into(), Vec::new(), PromptMode::Send, &snapshot);
+        let command = Command::Prompt {
+            text: "Only once".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        };
+        let mut keys = vec![first.delivery];
+        commands.hold_unconfirmed(first, command);
+        for _ in 0..2 {
+            let (copy, command) = commands.take_unconfirmed(*keys.last().unwrap()).unwrap();
+            keys.push(copy.delivery);
+            commands.hold_unconfirmed(copy, command);
+        }
+        while let Some(key) = keys.pop() {
+            let returned = commands.became(key, chat::sent::Became::NotSent);
+            assert_eq!(returned.is_some(), keys.is_empty());
+        }
+        assert!(commands.unconfirmed().is_empty());
+    }
+
     /// A message sent again from not confirmed goes back there, rather than
     /// to the composer, when it is withdrawn behind a refused message or
     /// its connection is lost before the provider answers: its first
@@ -2717,7 +2826,7 @@ mod tests {
             panic!("it is not confirmed again");
         };
         assert_eq!(back.outgoing.delivery, key);
-        assert!(back.outgoing.again.is_none());
+        assert!(back.outgoing.again.is_empty());
 
         // In flight, or waiting, when the connection is lost.
         for waiting in [false, true] {

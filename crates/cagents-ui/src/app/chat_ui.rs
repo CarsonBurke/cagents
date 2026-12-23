@@ -1225,6 +1225,9 @@ pub(super) struct State {
     /// Prompts a confirmed update held, saved by an earlier window, for each
     /// chat to send once it can: see [`crate::model::UpdateHeldPrompt`].
     held_for_update: HashMap<CardId, Vec<crate::model::UpdateHeldPrompt>>,
+    /// Messages a chat without a runtime may already have, for the one it
+    /// opens with next: see [`crate::model::UnconfirmedMessage`].
+    unconfirmed: HashMap<CardId, Vec<crate::model::UnconfirmedMessage>>,
     /// Cards given a message to resume stopped work that are on their way
     /// to taking it, with how many more of their pane's ways back they may
     /// still take for it. Once attached, one whose provider is still stopped
@@ -1312,6 +1315,7 @@ impl Default for State {
             deferred_pane_resumes: HashMap::new(),
             held_for_start: HashMap::new(),
             held_for_update: HashMap::new(),
+            unconfirmed: HashMap::new(),
             resuming_on_attach: HashMap::new(),
             update_recovery: update_recovery::Watch::default(),
             reattach: reattach::Reattach::default(),
@@ -1338,6 +1342,7 @@ impl State {
         state
             .held_for_update
             .clone_from(&workspace.chat_update_held);
+        state.unconfirmed.clone_from(&workspace.chat_unconfirmed);
         state
             .draft_deliveries
             .clone_from(&workspace.chat_draft_deliveries);
@@ -1372,6 +1377,7 @@ impl State {
             draft_models,
             held_for_start,
             held_for_update,
+            unconfirmed,
             resuming_on_attach,
             waiting,
             restored_queues,
@@ -1445,6 +1451,7 @@ impl State {
         draft_models.remove(&card);
         held_for_start.remove(&card);
         held_for_update.remove(&card);
+        unconfirmed.remove(&card);
         resuming_on_attach.remove(&card);
         waiting.remove(&card);
         restored_queues.remove(&card);

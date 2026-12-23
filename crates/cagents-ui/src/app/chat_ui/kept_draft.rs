@@ -71,8 +71,24 @@ impl Cagents {
             queue.messages.clone_from(&draft.waiting);
             Some(proof.clone())
         });
+        let runtime = match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) => Some(runtime.as_ref()),
+            _ => self.chat_ui.parked.get(&card).map(Box::as_ref),
+        };
+        // Discarding what was not sent says nothing of what may have been.
+        let unconfirmed = runtime.map_or_else(
+            || {
+                self.chat_ui
+                    .unconfirmed
+                    .get(&card)
+                    .cloned()
+                    .unwrap_or_default()
+            },
+            |runtime| runtime.commands.unconfirmed_to_save(),
+        );
         if loss == Some(ConfirmedLoss::Draft) {
             return KeptChatDraft {
+                unconfirmed,
                 waiting: if confirmed.is_some() {
                     queue.messages
                 } else {
@@ -83,10 +99,6 @@ impl Cagents {
                 ..KeptChatDraft::default()
             };
         }
-        let runtime = match self.cards.get(&card) {
-            Some(CardRuntime::Chat(runtime)) => Some(runtime.as_ref()),
-            _ => self.chat_ui.parked.get(&card).map(Box::as_ref),
-        };
         let (mut text, mut attachments, mut sending) = match runtime {
             Some(runtime) => runtime.kept_draft(loss != Some(ConfirmedLoss::FirstMessage)),
             // A card without a runtime holds its draft where the last one left it.
@@ -143,6 +155,7 @@ impl Cagents {
             restored_queue: queue.restored,
             sending: sending.is_some(),
             sent_after: sending.unwrap_or_default(),
+            unconfirmed,
             ..KeptChatDraft::default()
         }
     }
@@ -659,6 +672,15 @@ impl Cagents {
             draft.attachments.append(attachments);
             *attachments = std::mem::take(&mut draft.attachments);
         }
+        // They were sent to the conversation that was here before, but their
+        // words are the reader's, so they stay where they can be read.
+        if !draft.unconfirmed.is_empty() {
+            self.chat_ui
+                .unconfirmed
+                .entry(card)
+                .or_default()
+                .extend(std::mem::take(&mut draft.unconfirmed));
+        }
         draft.sending = false;
         draft.sent_after = SentAfter::default();
         if !draft.waiting.is_empty()
@@ -741,6 +763,9 @@ impl Cagents {
                 .draft_attachments
                 .insert(closed, draft.attachments);
         }
+        if !draft.unconfirmed.is_empty() {
+            self.chat_ui.unconfirmed.insert(closed, draft.unconfirmed);
+        }
         if let Some(receipt) = draft.restored_queue {
             self.chat_ui.restored_queues.insert(closed, receipt);
         }
@@ -792,10 +817,12 @@ impl Cagents {
             if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&closed) {
                 runtime.replace_draft(text_editor::Content::new());
                 runtime.replace_attachments(Vec::new());
+                runtime.commands.forget_unconfirmed();
             }
         }
         self.chat_ui.drafts.contains_key(&closed)
             || self.chat_ui.draft_attachments.contains_key(&closed)
+            || self.chat_ui.unconfirmed.contains_key(&closed)
             || self.chat_ui.waiting.contains_key(&closed)
             || self.chat_ui.restored_queues.contains_key(&closed)
             || self.chat_ui.sending_on_close.contains_key(&closed)
@@ -824,6 +851,13 @@ impl Cagents {
                 .entry(card)
                 .or_default()
                 .extend(held);
+        }
+        if let Some(messages) = self.chat_ui.unconfirmed.remove(&source) {
+            self.chat_ui
+                .unconfirmed
+                .entry(card)
+                .or_default()
+                .extend(messages);
         }
         if let Some(draft) = self.chat_ui.drafts.remove(&source) {
             self.chat_ui.draft_deliveries.remove(&card);
@@ -1363,6 +1397,57 @@ mod tests {
                 "arrived {arrived}"
             );
         }
+    }
+
+    /// A message that may have arrived says so after a restart, and after
+    /// its card is closed and opened again: it is neither lost nor put in
+    /// the composer, where sending it would look safe. The conversation
+    /// lets go of it once it shows it.
+    #[test]
+    fn a_message_not_confirmed_stays_so_after_a_restart_and_a_close() {
+        let project = tempfile::tempdir().unwrap();
+        let (mut app, card) = {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card = live_chat_in(&mut app, Provider::Claude, project.path(), Some("kept"));
+            (app, card)
+        };
+        write(&mut app, card, "run the migration");
+        submit(&mut app, card);
+        let (target, id) = {
+            let runtime = chat_runtime(&app, card);
+            (runtime.target, runtime.commands.in_flight().unwrap().id)
+        };
+        drop(app.update(Message::ChatUi(Action::CommandFinished(
+            target,
+            id,
+            Err(chat::failure::delivery::LOST_DELIVERY_OUTCOME.into()),
+        ))));
+        let key = chat_runtime(&app, card).commands.unconfirmed()[0]
+            .outgoing
+            .delivery;
+        let saved = app.persistent_workspace();
+        assert_eq!(saved.chat_unconfirmed[&card][0].text, "run the migration");
+        assert_eq!(saved.chat_unconfirmed[&card][0].sending.key, key);
+        assert!(!saved.chat_drafts.contains_key(&card));
+
+        let restored = restart_with_saved_draft(&saved, project.path());
+        assert_eq!(
+            restored.persistent_workspace().chat_unconfirmed,
+            saved.chat_unconfirmed
+        );
+
+        close(&mut app, card);
+        assert_eq!(app.durable.kept_chat_drafts[&card].unconfirmed.len(), 1);
+        let reopened = reopen_with(&mut app, card, vec![user_said("u-1", "an earlier message")]);
+        let runtime = chat_runtime(&app, reopened);
+        assert_eq!(runtime.commands.unconfirmed().len(), 1);
+        assert_eq!(runtime.commands.unconfirmed()[0].outgoing.delivery, key);
+        assert!(runtime.composer.text().trim().is_empty());
+        assert!(runtime.commands.is_idle(), "nothing sends it again");
+        assert_eq!(
+            app.persistent_workspace().chat_unconfirmed[&reopened].len(),
+            1
+        );
     }
 
     /// Closes a chat in `project` showing `items`, as `shown` further
