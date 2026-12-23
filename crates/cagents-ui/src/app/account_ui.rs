@@ -1520,7 +1520,7 @@ pub(super) const BAR_CONTROL_ID: &str = "account.bar";
 struct AccountState {
     /// Replacements get a new owner even when a home changes back to its old path.
     owner: u64,
-    account: Account,
+    pub(super) account: Account,
     id: AccountId,
     probe: ProbeOwner,
     /// A probe that came due while another account of the same provider was
