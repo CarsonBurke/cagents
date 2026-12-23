@@ -7,7 +7,10 @@ use crate::agent::Provider;
 use crate::chat;
 use crate::model::{ConfirmedQueueSource, ExitedQueueKey};
 use crate::persistence::SavedConversation;
-use cagents_conversation_history::{self as history, catalog, scan};
+use cagents_conversation_history::{
+    self as history, catalog, scan,
+    search::{Keys, Query},
+};
 use cosmic::iced::futures::StreamExt;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -233,13 +236,7 @@ struct Row {
     /// What its transcript says, once read.
     summary: Option<Arc<scan::Summary>>,
     bytes: Option<u64>,
-    /// What a query is matched against, lowercased once: the title and
-    /// place first, each on its own so that where a word falls in one does
-    /// not depend on the other, then everything else a reader may remember
-    /// it by.
-    title_key: String,
-    place_key: String,
-    content_key: String,
+    keys: Keys,
     /// What makes it the conversation it is, for one cagents saved, so a
     /// listing of the same conversation is matched to it.
     identity: Option<Identity>,
@@ -255,12 +252,22 @@ enum Source {
     Listed { seed: usize, id: String },
 }
 
+/// What a conversation's row says for its own `title`, which is empty of one
+/// where cagents saved it before anything named it.
+fn shown_title(title: &str, provider: Provider) -> String {
+    if crate::workspace_model::is_unnamed_chat(title, provider) {
+        crate::workspace_model::NEW_CHAT.into()
+    } else {
+        title.to_owned()
+    }
+}
+
 impl Row {
     fn saved(entry: SavedConversation, account: String, place: String) -> Self {
         let launch = &entry.session.launch;
         let mut row = Self {
             card: entry.card,
-            title: entry.title.clone(),
+            title: shown_title(&entry.title, launch.provider),
             provider: launch.provider,
             directory: launch.recipe.working_directory.clone(),
             account,
@@ -270,9 +277,7 @@ impl Row {
             place,
             summary: None,
             bytes: None,
-            title_key: String::new(),
-            place_key: String::new(),
-            content_key: String::new(),
+            keys: Keys::default(),
             identity: None,
             source: Source::Saved(Box::new(entry)),
         };
@@ -293,9 +298,7 @@ impl Row {
             place,
             summary: Some(found.summary.clone()),
             bytes: Some(found.bytes),
-            title_key: String::new(),
-            place_key: String::new(),
-            content_key: String::new(),
+            keys: Keys::default(),
             identity: None,
             source: Source::Found(found),
         };
@@ -316,7 +319,7 @@ impl Row {
             title: listed
                 .title
                 .clone()
-                .unwrap_or_else(|| provider.chat_title().into()),
+                .unwrap_or_else(|| crate::workspace_model::NEW_CHAT.into()),
             provider,
             directory: listed.directory.clone(),
             account,
@@ -326,9 +329,7 @@ impl Row {
             place,
             summary: None,
             bytes: None,
-            title_key: String::new(),
-            place_key: String::new(),
-            content_key: String::new(),
+            keys: Keys::default(),
             identity: None,
             source: Source::Listed {
                 seed,
@@ -340,26 +341,14 @@ impl Row {
     }
 
     fn index(&mut self) {
-        self.title_key = self.title.to_lowercase();
-        self.place_key = self.place.to_lowercase();
-        let summary = self.summary.as_deref();
-        self.content_key = [
-            self.provider.label(),
-            summary
-                .and_then(|summary| summary.model.as_deref())
-                .unwrap_or_default(),
-            summary
-                .and_then(|summary| summary.branch.as_deref())
-                .unwrap_or_default(),
+        self.keys = Keys::new(
+            &self.title,
+            &self.place,
+            self.provider,
             &self.account,
-            &self.directory.to_string_lossy(),
-            summary.map_or("", |summary| summary.asked.as_str()),
-            summary
-                .and_then(|summary| summary.last_reply.as_deref())
-                .unwrap_or_default(),
-        ]
-        .join("\n")
-        .to_lowercase();
+            &self.directory,
+            self.summary.as_deref(),
+        );
     }
 
     fn model(&self) -> Option<&str> {
@@ -866,14 +855,19 @@ fn index(
     let mut seen = HashMap::new();
     let entries = entries
         .into_iter()
-        .filter_map(|entry| {
+        .filter_map(|mut entry| {
+            let launch = &entry.session.launch;
+            // Builds before this saved the names Muse picks at random.
+            if let Some(title) = crate::agent::muse::instead_of_own_name(launch, &entry.title) {
+                entry.title = title;
+            }
             let launch = &entry.session.launch;
             let key = identity(
                 launch.provider,
                 launch.session_id.as_deref(),
                 &launch.recipe,
             );
-            let untitled = entry.title == launch.provider.chat_title();
+            let untitled = crate::workspace_model::is_unnamed_chat(&entry.title, launch.provider);
             let first = !seen.contains_key(&key);
             if first {
                 seen.insert(key.clone(), Some((entry.card, untitled)));
@@ -1711,6 +1705,16 @@ impl Cagents {
             .or_else(|| shared.and_then(|pane| pane.agent_title.as_deref()))
     }
 
+    /// What the row of `card` says once its conversation is titled `own`.
+    fn resume_shown_title<'a>(&'a self, card: CardId, own: &'a str) -> &'a str {
+        self.resume_pane_given_name(card)
+            .or_else(|| {
+                self.card_state(card)
+                    .map(|card| self.chat_display_title(card, own))
+            })
+            .unwrap_or(own)
+    }
+
     fn resume_pane_user_title(&self, card: CardId) -> Option<String> {
         self.chrome_ui.user_titles.get(&card).cloned().or_else(|| {
             self.workspace_model
@@ -1890,9 +1894,12 @@ impl Cagents {
                     // pane's display name (including cross-window names and
                     // channel/agent titles) instead (#7854).
                     let display = self.resume_pane_given_name(row.card).or_else(|| {
-                        self.card_state(row.card)
-                            .map(|card| self.card_display_title(card))
-                            .filter(|title| !title.is_empty())
+                        let card = self.card_state(row.card)?;
+                        Some(match &card.kind {
+                            CardKind::Chat(_) => self.chat_display_title(card, &row.title),
+                            _ => self.card_display_title(card),
+                        })
+                        .filter(|title| !title.is_empty())
                     });
                     if let Some(name) = display
                         && name != row.title
@@ -1940,12 +1947,13 @@ impl Cagents {
                 matched,
                 read,
             } => {
-                let learned_titles = titles.into_iter().collect::<HashMap<_, _>>();
-                let renamed: HashSet<_> = learned_titles
-                    .keys()
-                    .copied()
-                    .filter(|card| self.resume_pane_given_name(*card).is_some())
-                    .collect();
+                let learned_titles = titles
+                    .into_iter()
+                    .map(|(card, title)| {
+                        let shown = self.resume_shown_title(card, &title).to_owned();
+                        (card, (title, shown))
+                    })
+                    .collect::<HashMap<_, _>>();
                 // Saved conversations learn what their transcripts say.
                 let matched = matched
                     .into_iter()
@@ -1959,13 +1967,11 @@ impl Cagents {
                     let Some((found, place)) = matched.get(&row.card) else {
                         continue;
                     };
-                    if let Some(title) = learned_titles.get(&row.card) {
+                    if let Some((title, shown)) = learned_titles.get(&row.card) {
                         if let Source::Saved(entry) = &mut row.source {
                             entry.title.clone_from(title);
                         }
-                        if !renamed.contains(&row.card) {
-                            row.title.clone_from(title);
-                        }
+                        row.title.clone_from(shown);
                     }
                     row.summary = Some(found.summary.clone());
                     row.bytes = Some(found.bytes);
@@ -2215,17 +2221,16 @@ impl Cagents {
             let key = (provider, Some(listed.id.clone()), home.clone());
             let held = listing.held.contains(&listed.id);
             if let Some(&index) = saved.get(&key) {
-                let renamed = self
-                    .resume_pane_given_name(self.resume_ui.rows[index].card)
-                    .is_some();
+                let shown = listed.title.as_deref().map(|title| {
+                    self.resume_shown_title(self.resume_ui.rows[index].card, title)
+                        .to_owned()
+                });
                 let row = &mut self.resume_ui.rows[index];
-                if let Some(title) = listed.title.as_ref() {
+                if let (Some(title), Some(shown)) = (listed.title.as_ref(), shown) {
                     if let Source::Saved(entry) = &mut row.source {
                         entry.title.clone_from(title);
                     }
-                    if !renamed {
-                        row.title.clone_from(title);
-                    }
+                    row.title = shown;
                 }
                 row.updated_at_unix_ms = row
                     .updated_at_unix_ms
@@ -2557,6 +2562,7 @@ impl Cagents {
             .filter(|path| device.is_some() || path.is_dir())
         else {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "The chat’s folder is gone. Open a workspace, then use Reopen closed pane to recover its unsent work there.",
             ));
             return Task::none();
@@ -2692,7 +2698,7 @@ impl Cagents {
         self.resume_error(error);
         if self.resume_ui.open {
             // The first request can close the picker before its error is drawn.
-            self.status = Some(TransientNotice::error(error));
+            self.status = Some(TransientNotice::error(Raised::Asked, error));
         }
         true
     }
@@ -3876,7 +3882,7 @@ impl Cagents {
     fn resume_error(&mut self, error: &str) {
         self.resume_ui.error = Some(error.into());
         if !self.resume_ui.open {
-            self.status = Some(TransientNotice::error(error));
+            self.status = Some(TransientNotice::error(Raised::Asked, error));
         }
     }
 }
@@ -3887,38 +3893,16 @@ fn missing_transcript_withdrawn(title: &str) -> String {
     format!("“{title}” can't be resumed because its saved Claude transcript is missing.")
 }
 
-/// Indices of the rows matching `query` within `scope`.
 /// The rows `query` matches, best first, among those `scope` admits, and how
-/// many it matches at each reach. Every word is looked for on its own: in
-/// the title and place, where a loose match counts, or anywhere in what was
-/// said, where it must appear whole.
+/// many it matches at each reach.
 fn resume_matches(rows: &[Row], query: &str, scope: Option<&Scope>) -> (Vec<usize>, [usize; 3]) {
-    let query = query.trim().to_lowercase();
-    let words = query.split_whitespace().collect::<Vec<_>>();
+    let query = Query::new(query);
     let mut counts = [0; 3];
     let mut ranked = rows
         .iter()
         .enumerate()
         .filter_map(|(index, row)| {
-            let score = words.iter().try_fold(0, |total, word| {
-                let named = [&row.title_key, &row.place_key]
-                    .into_iter()
-                    .filter_map(|key| crate::search_match::score(key, word))
-                    .min();
-                let score = match named {
-                    // A loose title match is weaker than the word itself
-                    // anywhere in the conversation.
-                    Some(score) if score < 4_000 => score,
-                    loose => {
-                        if row.content_key.contains(word) {
-                            3_999
-                        } else {
-                            loose? + 1_000
-                        }
-                    }
-                };
-                Some(total + score)
-            })?;
+            let score = query.score(&row.keys)?;
             let Some(scope) = scope else {
                 counts[Reach::Everywhere.index()] += 1;
                 return Some((score, index));

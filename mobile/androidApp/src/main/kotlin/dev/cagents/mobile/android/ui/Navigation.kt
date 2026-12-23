@@ -39,6 +39,10 @@ fun destinationIcon(destination: Destination, selected: Boolean): ImageVector = 
 @Serializable
 data object ProjectsRoute : NavKey
 
+/** The conversations the computer's providers keep, opened from Projects. */
+@Serializable
+data object HistoryRoute : NavKey
+
 @Serializable
 data object AttentionRoute : NavKey
 
@@ -78,6 +82,14 @@ data class ChannelRoute(
     /** The session whose row the list beside it marks. */
     val marked: String? get() = shown ?: tab
 }
+
+/**
+ * One branch or pull request in progress, [item] of
+ * [dev.cagents.mobile.protocol.Work.items], opened from [from]'s list or
+ * from a conversation shown beside it.
+ */
+@Serializable
+data class WorkItemRoute(val item: String, val from: Destination = Destination.Work) : NavKey
 
 /**
  * Pairing with a computer: scanning its code, or confirming one another app
@@ -142,7 +154,33 @@ class Navigator(
                 if (tab != null) stack[stack.lastIndex] = top.copy(tab = tab, ask = top.ask + 1, shown = null)
             }
             top is ChannelRoute || top is ConversationRoute -> stack[stack.lastIndex] = ChannelRoute(place, tab, destination)
-            else -> stack.add(ChannelRoute(place, tab, destination))
+            else -> {
+                // From a work item's page, the conversation it was opened from is gone back to.
+                val already = stack.indexOfFirst { it is ChannelRoute && it.place == place && it.from == destination }
+                if (already < 0) {
+                    stack.add(ChannelRoute(place, tab, destination))
+                } else {
+                    while (stack.lastIndex > already) stack.removeAt(stack.lastIndex)
+                    openChannel(place, tab)
+                }
+            }
+        }
+    }
+
+    /**
+     * Opens the work [item]: from the list, in place of another item; from a
+     * conversation that made it, over it, so Back returns to the conversation.
+     */
+    fun openWork(item: String) {
+        val stack = stacks.getValue(destination)
+        val route = WorkItemRoute(item, destination)
+        if (stack.last() == route) return
+        // Opened again from the conversation it leads to, it is gone back to.
+        val already = stack.indexOf(route)
+        when {
+            already >= 0 -> while (stack.lastIndex > already) stack.removeAt(stack.lastIndex)
+            stack.last() is WorkItemRoute -> stack[stack.lastIndex] = route
+            else -> stack.add(route)
         }
     }
 
@@ -198,6 +236,7 @@ class Navigator(
                 stack.removeAt(stack.lastIndex)
                 when (top) {
                     is ConversationRoute -> returnFocus.row = top.session
+                    is WorkItemRoute -> returnFocus.row = top.item
                     // Projects lists places; Work every session, so the tab
                     // showing; Attention only some, so the card that opened it.
                     is ChannelRoute -> returnFocus.row = when (top.from) {

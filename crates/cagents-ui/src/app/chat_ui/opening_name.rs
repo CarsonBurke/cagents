@@ -2,7 +2,7 @@
 //! loaded window starts after that prompt, as a long conversation's does.
 //!
 //! A snapshot only names a channel from history it shows from the start (see
-//! `snapshot_channel_name`). A channel whose automatic name was lost, or one a
+//! `snapshot_opening`). A channel whose automatic name was lost, or one a
 //! long conversation was resumed into, keeps "New channel" until its provider
 //! reports a title. Opening its chat reads
 //! the head of the conversation's transcript off the window's thread,
@@ -34,7 +34,82 @@ fn read(launch: &chat::Launch) -> Result<Option<String>, ReadFailure> {
     Ok(cagents_conversation_history::opening_name(launch))
 }
 
+/// A pane saved under a name Muse picked, and what to call it instead.
+#[derive(Debug, Clone)]
+pub struct Retitle {
+    card: CardId,
+    picked: String,
+    title: String,
+}
+
 impl Cagents {
+    /// Checks each saved Muse pane's title once, off the window's thread, for
+    /// the names Muse picks at random, which builds before this one saved.
+    pub(super) fn check_muse_titles(&mut self) -> Task<Message> {
+        if crate::device::is_remote() {
+            return Task::none();
+        }
+        let saved = self
+            .durable
+            .cards
+            .iter()
+            .filter_map(|card| {
+                let CardKind::Chat(session) = &card.kind else {
+                    return None;
+                };
+                let launch = &session.launch;
+                (launch.provider == Provider::Muse
+                    && !crate::workspace_model::is_unnamed_chat(&card.title, Provider::Muse)
+                    && self
+                        .chat_ui
+                        .checked_titles
+                        .insert(launch.session_id.clone()?))
+                .then(|| (card.id, launch.clone(), card.title.clone()))
+            })
+            .collect::<Vec<_>>();
+        if saved.is_empty() {
+            return Task::none();
+        }
+        cosmic::task::future(async move {
+            let titles = tokio::task::spawn_blocking(move || {
+                saved
+                    .into_iter()
+                    .filter_map(|(card, launch, picked)| {
+                        let title = crate::agent::muse::instead_of_own_name(&launch, &picked)?;
+                        Some(Retitle {
+                            card,
+                            picked,
+                            title,
+                        })
+                    })
+                    .collect()
+            })
+            .await
+            .unwrap_or_default();
+            Message::ChatUi(Action::MuseTitles(titles))
+        })
+    }
+
+    pub(super) fn retitle_muse_panes(&mut self, titles: Vec<Retitle>) {
+        let mut retitled = false;
+        for Retitle {
+            card,
+            picked,
+            title,
+        } in titles
+        {
+            if self
+                .card_state(card)
+                .is_some_and(|state| state.title == picked)
+            {
+                retitled |= self.apply_reported_title(card, title);
+            }
+        }
+        if retitled {
+            self.persist();
+        }
+    }
+
     /// Starts or reuses the opening-name read for an eligible primary chat.
     pub(super) fn request_opening_name(&mut self, target: Target) -> Option<Task<Message>> {
         self.request_opening_name_at(target, Instant::now())
@@ -184,8 +259,7 @@ impl Cagents {
             return;
         }
         let source = crate::model::ChannelTitleSource::Prompt;
-        observation.title = Some((title.clone(), source));
-        observation.pending = true;
+        observation.take_request(title.clone());
         self.publish_observed_channel_name(target, title, source);
     }
 }

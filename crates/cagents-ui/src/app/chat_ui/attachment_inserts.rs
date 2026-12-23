@@ -1871,7 +1871,10 @@ impl Cagents {
                 if let Some(failure) = failure {
                     match self.chat_runtime_mut(target) {
                         Some(runtime) => runtime.report_attachment_error(failure),
-                        None => self.status = Some(TransientNotice::warning(failure.to_string())),
+                        None => {
+                            self.status =
+                                Some(TransientNotice::warning(Raised::Asked, failure.to_string()))
+                        }
                     }
                 }
                 return Task::batch([staged, adopted]);

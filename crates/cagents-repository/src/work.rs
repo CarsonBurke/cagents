@@ -394,6 +394,30 @@ pub struct Board<S> {
     pub linear_unavailable: Option<String>,
 }
 
+impl<S: Clone> Board<S> {
+    /// The board without when it was assembled and when each fact on it was
+    /// read. Two boards alike in this say the same of the work; only one
+    /// vouches for it later than the other.
+    pub fn without_read_times(&self) -> Self {
+        let mut board = self.clone();
+        board.generated_at_unix_ms = 0;
+        for project in &mut board.projects {
+            project.scanned_at_unix_ms = project.scanned_at_unix_ms.map(|_| 0);
+            if let Forge::Synced { at_unix_ms, .. } = &mut project.forge {
+                *at_unix_ms = 0;
+            }
+        }
+        let reads = board
+            .items
+            .iter_mut()
+            .filter_map(|item| item.pull_request.as_mut()?.read.as_mut());
+        for read in reads {
+            read.at_unix_ms = 0;
+        }
+        board
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
     /// The project's key in the shared workspace model (its Git common dir).
@@ -443,7 +467,8 @@ pub enum Forge {
 
 /// The activity a board needs from its application's session representation.
 pub trait WorkSession {
-    /// Working, or waiting for its user.
+    /// Working, waiting for its user, or due to go on by itself once
+    /// something it started ends or a turn it scheduled comes due.
     fn is_live(&self) -> bool;
 
     /// An agent's session, whatever it is doing, rather than a shell.
@@ -1027,13 +1052,7 @@ impl ConversationPullRequest {
     pub fn url(&self) -> String {
         match &self.pull_request {
             Some(pull_request) => pull_request.url.clone(),
-            None => format!(
-                "https://{}/{}/{}/pull/{}",
-                self.repository.authority(),
-                self.repository.owner,
-                self.repository.name,
-                self.number
-            ),
+            None => self.repository.pull_request_url(self.number),
         }
     }
 }

@@ -645,6 +645,10 @@ pub(super) fn prepare_upgrade_with_carry_policy(
         continuing,
         prepared_input,
     });
+    // The capability is the person's word on the review it came from.
+    if let Some(unfinished) = state.services.unfinished() {
+        unfinished.exit_confirmed();
+    }
     state.begin_shutdown();
     state.shutdown_capabilities.clear();
     Ok(counts)
@@ -2267,17 +2271,39 @@ pub(super) fn restore_upgrade_checkpoint(
                 interrupted_setups = true;
                 setup_restore::retain_pane(host, &terminal.source, &terminal.source.launch);
             } else if checkpoint.preserve_carried {
-                if can_resume_console
-                    && restore_interrupted_console(
+                let id = terminal.source.id;
+                let resumed = if can_resume_console {
+                    restore_interrupted_console(
                         host,
                         ready_checkpoint.as_ref().unwrap_or(&checkpoint),
                         terminal,
                         holders,
-                    )?
-                {
-                    adopted.push(terminal.source.id);
-                    reattached.push(terminal.source.id);
-                    continue;
+                    )
+                } else {
+                    Ok(false)
+                };
+                match resumed {
+                    Ok(true) => {
+                        adopted.push(id);
+                        reattached.push(id);
+                        continue;
+                    }
+                    Ok(false) => {}
+                    // Its agent is held, with its provider and accepted work
+                    // left to their helper. No terminal survives to be found,
+                    // so only that conversation is left to report below.
+                    Err(error)
+                        if host
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .held_agent(id)
+                            .is_some() =>
+                    {
+                        tracing::warn!(terminal = %id, %error,
+                            "an agent's console could not reconnect again; only that agent is held");
+                        continue;
+                    }
+                    Err(error) => return Err(error),
                 }
                 return Err(format!(
                     "Terminal {} could not be authenticated for continued ownership; no recipe restart was authorized. Its checkpoint was retained for explicit recovery",

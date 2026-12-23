@@ -452,7 +452,10 @@ impl Cagents {
             });
         }
         if !refused.is_empty() {
-            self.status = Some(TransientNotice::warning(refused_notice(&refused)));
+            self.status = Some(TransientNotice::warning(
+                Raised::Background,
+                refused_notice(&refused),
+            ));
         }
         if resumes.is_empty() {
             return Task::none();
@@ -559,7 +562,10 @@ impl Cagents {
                 state.rebuild();
                 let labels: Vec<_> = resumes.into_iter().map(|resume| resume.label).collect();
                 if !labels.is_empty() {
-                    self.status = Some(TransientNotice::warning(unchecked_notice(&labels)));
+                    self.status = Some(TransientNotice::warning(
+                        Raised::Asked,
+                        unchecked_notice(&labels),
+                    ));
                 }
                 return Task::none();
             }
@@ -606,7 +612,10 @@ impl Cagents {
                 self.update_resume.rebuild();
             }
             let labels: Vec<_> = refused.into_iter().map(|resume| resume.label).collect();
-            self.status = Some(TransientNotice::warning(refused_notice(&labels)));
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                refused_notice(&labels),
+            ));
             if let Some(store) = self.update_resume.store.clone() {
                 tasks.push(
                     iced::Task::future(async move {
@@ -623,7 +632,10 @@ impl Cagents {
                 );
             }
         } else if !elsewhere.is_empty() {
-            self.status = Some(TransientNotice::warning(elsewhere_notice(&elsewhere)));
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                elsewhere_notice(&elsewhere),
+            ));
         }
         Task::batch(tasks)
     }

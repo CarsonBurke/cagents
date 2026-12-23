@@ -56,11 +56,31 @@ class ParseTests(unittest.TestCase):
                 parse(body)
 
     def test_discovery_takes_the_newest_issue_with_exactly_the_title(self):
-        items = [{"number": 10, "title": sentinel.TEST_TITLE},
-                 {"number": 99, "title": sentinel.TEST_TITLE + " (old)"},
-                 {"number": 3839, "title": sentinel.TEST_TITLE}]
-        self.assertEqual(reader.found({"items": items}), {"number": 3839})
-        self.assertEqual(reader.found({"items": []}), {"number": None})
+        items = [{"number": 10, "title": sentinel.TEST_TITLE, "author_association": "OWNER"},
+                 {"number": 4000, "title": sentinel.TEST_TITLE, "author_association": "NONE"},
+                 {"number": 99, "author_association": "OWNER", "title": sentinel.TEST_TITLE + " (old)"},
+                 {"number": 3839, "title": sentinel.TEST_TITLE, "author_association": "OWNER"}]
+        self.assertEqual(reader.found()({"items": items}), {"number": 3839})
+        self.assertEqual(reader.found()({"items": []}), {"number": None})
+
+    def test_reads_the_lanes_of_githubs_failed_run(self):
+        # The contract again, with what report_github_runs writes. The commit
+        # subjects in its code block can read like a lane.
+        run = {"opening": f"GitHub's [Rust run 9](https://github.example/9) of main failed at `{SHA}`.",
+               "detail": "Run 9\n\nRust host: failed in Test\n\nCommits:\n- cli: failed\n- ui: exit 1 in 3 s",
+               "lanes": ["host"], "recovery": f"GitHub's Rust run 10 passed at `{SHA}`."}
+        for said, red in ((run, {"host": 1}), (run | {"detail": None}, {})):
+            with self.subTest(red=red), tempfile.TemporaryDirectory() as directory:
+                (Path(directory) / f"github-run-{Path(sentinel.github_runs.RUST).stem}.json").write_text(
+                    json.dumps({"error": "Run 8", "reported": False, "github_repository": "o/r", "issue": 9098}
+                               if red else {"error": run["detail"], "reported": True, "github_repository": "o/r", "issue": 9098}))
+                with patch.object(sentinel.github_runs, "read", return_value={sentinel.github_runs.RUST: said}), \
+                        patch.object(sentinel, "github", return_value="") as sent:
+                    sentinel.report_github_runs(Path(directory), Path(directory), "o/r")
+                [body] = [call.args[-1] for call in sent.call_args_list if call.args[2:4] == ("issue", "edit")]
+                snapshot = reader.issue(9098, reader.GITHUB_TITLE)(
+                    {"number": 9098, "title": reader.GITHUB_TITLE, "state": "open", "body": body})
+                self.assertEqual(snapshot, {"state": "open", "sha": SHA, "lanes": red, "red_lanes": sorted(red)})
 
 
 class ReadTests(unittest.TestCase):
@@ -84,7 +104,7 @@ class ReadTests(unittest.TestCase):
 
     def test_finds_the_issue_once_and_then_reads_only_it(self):
         self.answers = {
-            "test-sentinel-search-v1": {"body": {"items": [{"number": 3839, "title": sentinel.TEST_TITLE}]}},
+            "test-sentinel-search-v1": {"body": {"items": [{"number": 3839, "title": sentinel.TEST_TITLE, "author_association": "OWNER"}]}},
             "test-sentinel-v1": {"body": {"number": 3839, "title": sentinel.TEST_TITLE, "state": "closed",
                                           "body": ""}}}
         first = reader.read("O", "R", "github.com")
@@ -107,7 +127,7 @@ class ReadTests(unittest.TestCase):
 
     def test_a_missing_issue_is_searched_for_again(self):
         self.answers = {
-            "test-sentinel-search-v1": {"body": {"items": [{"number": 3839, "title": sentinel.TEST_TITLE}]}},
+            "test-sentinel-search-v1": {"body": {"items": [{"number": 3839, "title": sentinel.TEST_TITLE, "author_association": "OWNER"}]}},
             "test-sentinel-v1": {"error": "gh: Not Found (HTTP 404)"}}
         self.assertEqual(reader.read("o", "r", "github.com")["error"], "gh: Not Found (HTTP 404)")
         reader.read("o", "r", "github.com")
@@ -115,10 +135,16 @@ class ReadTests(unittest.TestCase):
         self.assertEqual([path.name for path in self.root.iterdir()], [])
 
     def test_prints_one_json_report(self):
-        self.answers = {"test-sentinel-search-v1": {"body": {"items": []}}}
+        self.answers = {
+            "test-sentinel-search-v1": {"body": {"items": []}},
+            "github-rust-sentinel-search-v1": {"body": {"items": [{"number": 9098, "title": reader.GITHUB_TITLE, "author_association": "OWNER"}]}},
+            "github-rust-sentinel-v1": {"body": {"number": 9098, "title": reader.GITHUB_TITLE, "state": "open",
+                                                 "body": "- host: failed\n"}}}
         with patch("builtins.print") as printed:
             self.assertEqual(reader.main(["-R", "o/r"]), 0)
-        self.assertIsNone(json.loads(printed.call_args.args[0])["issue"])
+        report = json.loads(printed.call_args.args[0])
+        self.assertIsNone(report["issue"])
+        self.assertEqual((report["github"]["issue"], report["github"]["snapshot"]["red_lanes"]), (9098, ["host"]))
 
 
 if __name__ == "__main__":

@@ -492,9 +492,38 @@ impl Fence {
     }
 }
 
+/// How deep lists and quotes nest before a text is shown as it was typed.
+/// Drawing and dropping one recurse, and anyone can write a comment.
+const MAX_NESTING: usize = 32;
+
 /// Parses Markdown for this viewer, which supplies its own code highlighting.
 pub fn parse(source: &str) -> Arc<[markdown::Item]> {
+    if nests_too_deep(source) {
+        return Arc::from([as_typed(source)]);
+    }
     markdown::parse_with_raw_code(source).collect()
+}
+
+/// `source` as one paragraph, for a text that can't be read as Markdown.
+pub fn as_typed(source: &str) -> markdown::Item {
+    markdown::Item::Paragraph(markdown::Text::from_runs([markdown::Run {
+        text: source.to_owned(),
+        ..markdown::Run::default()
+    }]))
+}
+
+fn nests_too_deep(source: &str) -> bool {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+
+    let mut depth = 0usize;
+    Parser::new_ext(source, markdown::OPTIONS).any(|event| {
+        match event {
+            Event::Start(Tag::BlockQuote(_) | Tag::List(_) | Tag::Item) => depth += 1,
+            Event::End(TagEnd::BlockQuote(_) | TagEnd::List(_) | TagEnd::Item) => depth -= 1,
+            _ => {}
+        }
+        depth > MAX_NESTING
+    })
 }
 
 /// Parses Markdown for custom code-fence rendering and records each top-level
@@ -513,6 +542,12 @@ pub fn parse_with_lines(
         let one_based = line_starts.partition_point(|&start| start <= offset);
         u32::try_from(one_based.max(1)).unwrap_or(u32::MAX)
     };
+    if nests_too_deep(source) {
+        return (
+            Arc::from([as_typed(source)]),
+            Arc::from([1..=line_of(source.len().saturating_sub(1))]),
+        );
+    }
     let mut items = Vec::new();
     let mut lines = Vec::new();
     for (item, range) in markdown::parse_with_raw_code_and_ranges(source) {
@@ -1110,6 +1145,14 @@ mod tests {
         assert_eq!(second_bulk.highlighted_blocks(), 1);
         assert!(publications.try_recv().is_err());
         drive.abort();
+    }
+
+    #[test]
+    fn a_file_that_nests_without_end_is_shown_as_typed() {
+        let source = "- [ ] ".repeat(20_000) + "deep\n\nmore\n";
+        let (items, lines) = parse_with_lines(&source);
+        assert!(matches!(&items[..], [markdown::Item::Paragraph(_)]));
+        assert_eq!(&lines[..], [1..=3]);
     }
 
     #[test]

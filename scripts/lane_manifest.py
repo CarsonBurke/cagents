@@ -15,15 +15,8 @@ import shlex
 import tomllib
 
 DAEMON_EXCLUDED_PACKAGES: frozenset[str] = frozenset({"ghostty-vt", "ghostty-vt-sys"})
-APP_EXCLUDED_PACKAGES: frozenset[str] = frozenset(
-    {
-        "cagents",
-        "cagents-os",
-        "cagents-ids",
-        "cagents-repository",
-        "cagents-window-store",
-    }
-)
+# The lanes GitHub's Rust workflow builds, lints and tests on main; see scripts/rust-ci.
+GITHUB_LANES: tuple[str, ...] = ("cli", "editor", "ui", "host")
 
 
 @dataclass(frozen=True)
@@ -127,20 +120,14 @@ def lane_arguments(root: Path, required: tuple[str, ...] | set[str] | list[str])
 
 
 def sentinel_check_lanes(root: Path) -> dict[str, list[str]]:
-    """Derives `scripts/main-build-sentinel`'s `LANES` table from `mise.toml`."""
+    """Derives `scripts/main-build-sentinel`'s `LANES` table from `mise.toml`:
+    what no lane of GitHub's lints, or lints only with test code's features."""
     lanes = load_lanes(root)
     return {
-        "cli": lanes["cli"].cargo_package_args(),
-        "host": lanes["host"].cargo_package_args(),
         "daemon": lanes["host"].cargo_package_args(exclude=DAEMON_EXCLUDED_PACKAGES),
         "ui": ["-p", "cagents", "--features", "ui"],
-        "app": lanes["ui"].cargo_package_args(
-            exclude=APP_EXCLUDED_PACKAGES,
-            features_override=(),
-        ),
         "dictate": lanes["dictate"].cargo_package_args(),
         "cef": lanes["cef"].cargo_package_args(),
-        "editor": lanes["editor"].cargo_package_args(),
         "transcript": lanes["transcript"].cargo_package_args(),
     }
 

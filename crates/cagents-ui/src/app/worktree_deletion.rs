@@ -76,7 +76,11 @@ pub enum Answer {
 /// What the person confirmed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Consent {
-    Review(Arc<Review>),
+    Review {
+        review: Arc<Review>,
+        /// Whether the branch goes with the worktree.
+        delete_branch: bool,
+    },
     Device(Option<Box<CheckoutIdentity>>),
 }
 
@@ -88,11 +92,14 @@ impl Answer {
         ))
     }
 
-    pub(super) fn consent(&self) -> Option<Consent> {
+    /// What confirming agrees to. The branch goes too only when
+    /// `delete_branch` asks for it and the review shows that it can.
+    pub(super) fn consent(&self, delete_branch: bool) -> Option<Consent> {
         match self {
-            Self::Reviewed(review) => {
-                (review.refusal().is_none()).then(|| Consent::Review(Arc::clone(review)))
-            }
+            Self::Reviewed(review) => review.refusal().is_none().then(|| Consent::Review {
+                review: Arc::clone(review),
+                delete_branch: delete_branch && landed_branch(review).is_some(),
+            }),
             Self::DeviceRemovable(identity) => Some(Consent::Device(identity.clone())),
             Self::Refused(_) => None,
         }
@@ -218,6 +225,19 @@ pub struct Done {
     pub(super) worktree: Option<RemovedWorktree>,
     /// The unsaved work the person was told would be saved.
     pub(super) saved: Option<Saved>,
+    pub(super) branch: BranchOutcome,
+}
+
+/// What became of the branch of a deleted worktree.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) enum BranchOutcome {
+    #[default]
+    Kept,
+    Deleted,
+    /// Why it was kept although its deletion was confirmed.
+    DeletionFailed(String),
+    /// Its deletion was confirmed, but the answer was lost.
+    Unknown,
 }
 
 /// Where a finished deletion saved a worktree's unsaved work, and what it was.
@@ -302,9 +322,13 @@ const OUTDATED_SERVICE: &str = "cagents' background service is older than this w
 /// Deletes the worktree on the person's `consent`. Blocks.
 pub(super) fn delete(subject: &Subject, consent: &Consent) -> Result<Done, Failure> {
     match consent {
-        Consent::Review(review) => delete_reviewed(
+        Consent::Review {
+            review,
+            delete_branch,
+        } => delete_reviewed(
             subject,
             review,
+            *delete_branch,
             crate::device_service::request_worktree_deletion,
             || project_ui::worktree_is_listed(subject),
         ),
@@ -346,6 +370,7 @@ fn delete_on_older_device(
 fn delete_reviewed(
     subject: &Subject,
     review: &Review,
+    delete_branch: bool,
     ask: impl FnOnce(Request) -> Result<Option<Reply>, WorktreeDeletionError>,
     is_listed: impl FnOnce() -> Result<bool, String>,
 ) -> Result<Done, Failure> {
@@ -358,12 +383,17 @@ fn delete_reviewed(
         token: token.to_owned(),
         sessions: review.sessions.clone(),
         discard: review.loses_content(),
-        delete_branch: false,
+        delete_branch,
     }));
     match ask(request) {
         Ok(Some(Reply::Deleted(deleted))) => Ok(Done {
             worktree: deleted.worktree,
             saved: Saved::from_review(review, deleted.snapshot.map(|snapshot| snapshot.refname)),
+            branch: match (deleted.deleted_branch, deleted.branch_error) {
+                (Some(_), _) => BranchOutcome::Deleted,
+                (None, Some(error)) => BranchOutcome::DeletionFailed(error),
+                (None, None) => BranchOutcome::Kept,
+            },
         }),
         Ok(Some(Reply::Changed { reason })) => Err(Failure::reconfirm(reason)),
         Ok(Some(Reply::Reviewed(_))) => Err(Failure::retry("cagents gave an unexpected answer.")),
@@ -371,6 +401,11 @@ fn delete_reviewed(
         // A lost answer may follow a finished deletion.
         Err(WorktreeDeletionError::Unanswered(_)) if is_listed() == Ok(false) => Ok(Done {
             saved: Saved::from_review(review, None),
+            branch: if delete_branch {
+                BranchOutcome::Unknown
+            } else {
+                BranchOutcome::Kept
+            },
             ..Done::default()
         }),
         Err(
@@ -419,7 +454,24 @@ pub(super) struct Consequences {
     pub(super) lost: Vec<String>,
 }
 
-pub(super) fn consequences(review: &Review) -> Consequences {
+/// The branch that can go with the worktree: every commit on it is also
+/// somewhere else.
+pub(super) fn landed_branch(review: &Review) -> Option<&str> {
+    review
+        .inspection()
+        .filter(|inspection| inspection.verdict == Verdict::Landed)?
+        .branch
+        .as_deref()
+}
+
+/// Whether the branch goes too unless the person says otherwise: its pull
+/// request merged at the very commit the worktree is on.
+pub(super) fn deletes_branch_by_default(review: &Review) -> bool {
+    review.merged_pull_request.is_some() && landed_branch(review).is_some()
+}
+
+/// `branch_offered` leaves the branch to the control that asks about it.
+pub(super) fn consequences(review: &Review, branch_offered: bool) -> Consequences {
     let mut said = Consequences::default();
     let inspection = match &review.content {
         Content::Inspected(inspection) => inspection,
@@ -454,6 +506,7 @@ pub(super) fn consequences(review: &Review) -> Consequences {
         .map(|commits| count(commits as usize, "commit", "commits"));
     said.kept
         .extend(match (&inspection.branch, landed, unpushed) {
+            (Some(_), Some(landed), _) if branch_offered => Some(format!("Its work is {landed}.")),
             (Some(branch), Some(landed), _) => Some(format!(
                 "Its work is {landed}. The branch {branch} is kept."
             )),
@@ -629,6 +682,24 @@ pub(super) const NEEDS_ITS_OWN_CONFIRMATION: &str =
     "Some of its files can't be saved first, so it has to be deleted on its own.";
 
 impl Cagents {
+    fn open_card_titles(&self, matches: impl Fn(&CardState) -> bool) -> Vec<&str> {
+        self.durable
+            .cards
+            .iter()
+            .filter(|card| card.existence.is_open() && matches(card))
+            .map(|card| self.card_display_title(card))
+            .collect()
+    }
+
+    /// What deleting channels says about the agents on `cards`, which are in
+    /// the middle of a turn.
+    pub(super) fn stopped_cards(&self, cards: &[CardId]) -> Option<String> {
+        stopped_agents(
+            &self.open_card_titles(|card| cards.contains(&card.id)),
+            cards.len(),
+        )
+    }
+
     /// What a deletion closes: the sessions the daemon hosts there, and the
     /// chats and terminals this window shows there without one.
     pub(super) fn deletion_sessions(
@@ -654,20 +725,14 @@ impl Cagents {
         if chats > 0 {
             parts.push(count(chats, "chat", "chats"));
         }
-        let names = self
-            .durable
-            .cards
-            .iter()
-            .filter(|card| {
-                let session = match &card.kind {
-                    CardKind::Terminal(session) => session.id,
-                    CardKind::Chat(session) => session.id,
-                    _ => return false,
-                };
-                card.existence.is_open() && working.contains(&session)
-            })
-            .map(|card| self.card_display_title(card))
-            .collect::<Vec<_>>();
+        let names = self.open_card_titles(|card| {
+            let session = match &card.kind {
+                CardKind::Terminal(session) => session.id,
+                CardKind::Chat(session) => session.id,
+                _ => return false,
+            };
+            working.contains(&session)
+        });
         ClosedSessions {
             closed: (!parts.is_empty())
                 .then(|| format!("This closes {} in {place}.", listed(parts))),
@@ -691,22 +756,49 @@ pub(super) fn older_device_note(several: bool) -> String {
     )
 }
 
-/// How the window reports a finished deletion, with the unsaved work every
-/// recent one `saved`. Several can finish together, so it names whose it is.
-pub(super) fn report(saved: &[(String, Saved)]) -> TransientNotice {
+/// How the window reports a finished deletion and what became of its
+/// `branch`, with the unsaved work every recent one `saved`. Several can
+/// finish together, so it names whose work that is.
+pub(super) fn report(saved: &[(String, Saved)], branch: &BranchOutcome) -> TransientNotice {
+    let deleted = match branch {
+        BranchOutcome::DeletionFailed(error) => {
+            return with_retrieval(
+                TransientNotice::warning(
+                    Raised::Asked,
+                    format!(
+                        "Worktree deleted, but its branch was kept: {}.",
+                        error.trim_end_matches('.')
+                    ),
+                ),
+                saved,
+            );
+        }
+        BranchOutcome::Unknown => {
+            return with_retrieval(
+                TransientNotice::warning(
+                    Raised::Asked,
+                    "Worktree deleted, but cagents couldn't confirm that its branch was too.",
+                ),
+                saved,
+            );
+        }
+        BranchOutcome::Kept => "Worktree deleted",
+        BranchOutcome::Deleted => "Worktree and branch deleted",
+    };
     let message = match saved {
-        [] => "Worktree deleted; branch retained.".to_owned(),
+        [] if *branch == BranchOutcome::Kept => format!("{deleted}; branch retained."),
+        [] => format!("{deleted}."),
         [(label, one)] => format!(
-            "Worktree deleted. Unsaved {} from {label} {} in a Git snapshot.",
+            "{deleted}. Unsaved {} from {label} {} in a Git snapshot.",
             if one.commits { "work" } else { "changes" },
             if one.commits { "is" } else { "are" },
         ),
         several => format!(
-            "Worktree deleted. Unsaved work from {} worktrees is in Git snapshots.",
+            "{deleted}. Unsaved work from {} worktrees is in Git snapshots.",
             several.len()
         ),
     };
-    with_retrieval(TransientNotice::success(message), saved)
+    with_retrieval(TransientNotice::success(Raised::Asked, message), saved)
 }
 
 /// Adds how to get back what finished deletions saved, which no later notice

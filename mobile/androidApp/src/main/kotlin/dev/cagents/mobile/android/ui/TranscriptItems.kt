@@ -39,7 +39,6 @@ import androidx.compose.material.icons.outlined.Psychology
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.Surface
@@ -66,13 +65,17 @@ import androidx.compose.ui.layout.Measurable
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
@@ -322,7 +325,17 @@ internal fun MarkdownText(
     appendOrigin: Any? = null,
 ) {
     val markdown = remember { IncrementalMarkdown() }
-    val blocks = remember(text, finished, appendOrigin) { markdown.blocks(text, finished, appendOrigin) }
+    MarkdownBlocks(remember(text, finished, appendOrigin) { markdown.blocks(text, finished, appendOrigin) }, modifier, style, color)
+}
+
+/** [blocks] one beneath the other, as [MarkdownText] sets them. */
+@Composable
+internal fun MarkdownBlocks(
+    blocks: List<MarkdownBlock>,
+    modifier: Modifier = Modifier,
+    style: TextStyle = MaterialTheme.typography.bodyLarge,
+    color: Color = MaterialTheme.colorScheme.onSurface,
+) {
     // A list item's marker takes a column of its own, wide enough for the
     // answer's longest number, and a nested list's marker sits where its
     // parent's text starts.
@@ -733,26 +746,29 @@ private fun Modifier.sidewaysScrollAffordance(state: ScrollState, background: Co
     )
 }
 
-private val inlinePattern = Regex("""`([^`]+)`|\*\*([^*]+)\*\*|(?<![\w*])\*([^*\s][^*]*)\*(?![\w*])""")
-
+/** [text] set as [inlineRuns] reads it, a link to the web opening in the browser; others, as to a file, are only words here. */
 @Composable
 private fun inlineMarkdown(text: String): AnnotatedString {
     val codeBackground = MaterialTheme.colorScheme.surfaceContainerHigh
-    val contentColor = LocalContentColor.current
-    return remember(text, codeBackground, contentColor) {
+    val linkColor = MaterialTheme.colorScheme.primary
+    return remember(text, codeBackground, linkColor) {
+        val links = TextLinkStyles(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))
         buildAnnotatedString {
-            var last = 0
-            for (match in inlinePattern.findAll(text)) {
-                append(text, last, match.range.first)
-                val (code, bold, emphasis) = match.destructured
-                when {
-                    code.isNotEmpty() -> withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = codeBackground)) { append(code) }
-                    bold.isNotEmpty() -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { append(bold) }
-                    else -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(emphasis) }
-                }
-                last = match.range.last + 1
+            for (run in inlineRuns(text)) {
+                val style = SpanStyle(
+                    fontFamily = FontFamily.Monospace.takeIf { run.code },
+                    background = if (run.code) codeBackground else Color.Unspecified,
+                    fontWeight = FontWeight.SemiBold.takeIf { run.bold },
+                    fontStyle = FontStyle.Italic.takeIf { run.emphasis },
+                )
+                val address = run.link?.takeIf(::isWebAddress)
+                if (address == null) withStyle(style) { append(run.text) }
+                else withLink(LinkAnnotation.Url(address, links)) { withStyle(style) { append(run.text) } }
             }
-            append(text, last, text.length)
         }
     }
 }
+
+/** Whether [address] may open in the browser: nothing an agent or a pull request wrote reaches another app. */
+internal fun isWebAddress(address: String): Boolean =
+    address.startsWith("https://", ignoreCase = true) || address.startsWith("http://", ignoreCase = true)
