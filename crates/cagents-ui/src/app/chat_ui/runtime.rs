@@ -1714,6 +1714,8 @@ impl Runtime {
             helper_rows: std::cell::RefCell::new(None),
             queued: None,
             followups: Vec::new(),
+            send_refused: false,
+            send_waits: false,
             update_holds: false,
             followups_stopped: false,
             followups_go: None,
