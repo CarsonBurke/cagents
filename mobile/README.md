@@ -13,6 +13,13 @@ What it does:
   needs you, works or failed. A row waiting on you or failed says why
   beneath its name. Nothing moves as states change. Projects collapse, and
   stay as you left them. Tapping a channel opens it.
+- **Search.** The field at the top of Projects finds projects, channels,
+  chats and worktrees as you type, each in its place in the list, and the
+  computer's saved conversations beneath them, by title and by what was said
+  in them. The chips under it, **Needs you**, **Not finished**, **Working**
+  and **Done**, count the agents in each state as the desktop's Agents page
+  tells them apart; tap one to see only those, and what each asks or why it
+  stopped. Back clears both.
 - **Channels.** A channel's sessions as tabs, in the computer's order, as
   the desktop shows them, opening on the one that needs you. A chat tab is
   its conversation; a terminal agent's tab shows its screen as it changes,
@@ -20,8 +27,8 @@ What it does:
   what it printed before, and **Latest** goes back.
 - **Resume conversation.** The clock at the top of Projects lists the
   conversations Claude Code, Codex and Oh My Pi keep on the computer, for
-  its open projects, whether or not cagents started them. Search their titles
-  and what was said in them. Tap one to read how it ended, then open it where
+  its open projects, newest first, whether or not cagents started them.
+  Tap one, here or in the search, to read how it ended, then open it where
   it already is, or send a message and an agent goes on with it.
 - **Attention.** What waits for your answer, then runs that failed, then
   those that finished. A request whose line says all of it is answered on its

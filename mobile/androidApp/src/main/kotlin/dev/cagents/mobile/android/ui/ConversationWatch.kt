@@ -12,17 +12,24 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dev.cagents.mobile.android.data.Draft
+import dev.cagents.mobile.android.data.DraftFile
 import dev.cagents.mobile.android.data.DraftKeeper
+import dev.cagents.mobile.android.data.FileNotKept
 import dev.cagents.mobile.protocol.ImageAttachment
+import dev.cagents.mobile.protocol.MAX_STAGED_BYTES
+import dev.cagents.mobile.protocol.MAX_UPLOAD_FILES
+import dev.cagents.mobile.protocol.MAX_UPLOAD_FILE_BYTES
 import dev.cagents.mobile.protocol.SendMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * Follows one conversation from when its screen opens until it leaves the
  * back stack, and holds what the person is writing to it: its words and the
- * photos going with them. That draft is kept on the phone, so it is there
+ * photos and files going with them. That draft is kept on the phone, so it is there
  * again after leaving the conversation or Android ending the app.
  */
 internal class ConversationWatch(private val vm: MainViewModel, private val session: String) : ViewModel() {
@@ -32,28 +39,48 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
     /** The photos going with the next message, in the order they were added. */
     var images by mutableStateOf<List<ImageAttachment>>(emptyList())
         private set
-    var sending by mutableStateOf(false)
+
+    /** The files going with it, in the order they were added. */
+    var files by mutableStateOf<List<DraftFile>>(emptyList())
         private set
+
+    /** Whether a message is on its way, from here or from a screen of this conversation gone since. */
+    val sending: Boolean get() = vm.outgoing.sending(session)
+
+    /** How much of the message's files the computer has, from 0 to 1, while they go ahead of the message. */
+    val filesSent: Float? get() = vm.outgoing.filesSent(session)
+
+    private val draft: Draft get() = Draft(text, images, files = files)
 
     /** Whether the draft kept before has been read back. Until then the field waits, so nothing typed is lost to it. */
     var restored by mutableStateOf(false)
         private set
 
+    /** How it goes on once it ran out of usage. */
+    val limitWaits = vm.limitWaits(session)
+
     /** For the computer it was opened on, even if the phone is set up for another meanwhile. */
     private val keeper = DraftKeeper(vm.drafts, vm.settings.value.computer, session, viewModelScope)
 
+    private val delivered: (Draft) -> Unit = { takeOff(it) }
+
+    private val keeping: Pair<String, () -> Unit> = session to ::keep
+
     init {
         vm.openConversation(session)
+        vm.outgoing.opened(session, delivered)
+        vm.openDrafts += keeping
         // Sent from a screen of this conversation gone since: no longer a draft here either.
         viewModelScope.launch {
-            keeper.deliveries.collect { sent -> if (Draft(text, images) == sent) cleared() }
+            keeper.deliveries.collect { sent -> if (draft == sent) cleared() }
         }
         viewModelScope.launch {
             val kept = keeper.restore()
             if (text.isEmpty()) input = TextFieldValue(kept.text, TextRange(kept.text.length))
             if (images.isEmpty()) images = kept.images
+            if (files.isEmpty()) files = kept.files
             restored = true
-            snapshotFlow { Draft(text, images) }.collect(keeper::edited)
+            snapshotFlow { draft }.collect(keeper::edited)
         }
     }
 
@@ -68,10 +95,10 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
         focusRequests++
     }
 
-    /** How many photos are being made ready to send, and why the last one couldn't be. */
+    /** How many photos are being made ready to send, and why the last photo or file couldn't be. */
     var preparing by mutableIntStateOf(0)
         private set
-    var imageError by mutableStateOf<String?>(null)
+    var attachError by mutableStateOf<String?>(null)
         private set
 
     /**
@@ -83,7 +110,7 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
     fun attach(context: Context, uris: List<Uri>, limit: Int, done: (Uri) -> Unit = {}) {
         if (uris.isEmpty()) return
         val app = context.applicationContext
-        imageError = null
+        attachError = null
         // Held as being made ready until the kept draft is back, which a photo
         // from a camera that outlived the app can arrive before.
         preparing += uris.size
@@ -94,7 +121,7 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
             val taken = uris.take(room)
             preparing -= uris.size - taken.size
             uris.drop(room).forEach(done)
-            if (taken.size < uris.size) imageError = photoLimitNote(limit)
+            if (taken.size < uris.size) attachError = photoLimitNote(limit)
             // One at a time: each decodes a photo of up to 24 MB.
             for (uri in taken) {
                 try {
@@ -103,7 +130,7 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
-                    imageError = "Couldn’t prepare this image. Try a smaller photo."
+                    attachError = "Couldn’t prepare this image. Try a smaller photo."
                 } finally {
                     preparing--
                     done(uri)
@@ -115,12 +142,91 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
     /** Takes [image] off the draft. */
     fun remove(image: ImageAttachment) {
         images = images.filterNot { it === image }
-        imageError = null
+        attachError = null
     }
 
-    /** Forgets why the last photo couldn't be added. */
-    fun dismissImageError() {
-        imageError = null
+    /** How many files are being read off the phone. */
+    var preparingFiles by mutableIntStateOf(0)
+        private set
+    private val addingFiles = Mutex()
+
+    /**
+     * Adds the files at [uris] to the draft, in order, copying each off the
+     * main thread, and says of the last that doesn't go why. A picture goes
+     * as a photo, as it does on the desktop, while there is room for one of
+     * at most [photoLimit], or as a file where it can't be read as one.
+     */
+    fun attachFiles(context: Context, uris: List<Uri>, photoLimit: Int) {
+        if (uris.isEmpty()) return
+        val app = context.applicationContext
+        attachError = null
+        preparingFiles += uris.size
+        viewModelScope.launch {
+            var left = uris.size
+            try {
+                snapshotFlow { restored }.first { it }
+                addingFiles.withLock {
+                    for (uri in uris) {
+                        attachFile(app, uri, photoLimit)?.let { attachError = it }
+                        preparingFiles--
+                        left--
+                    }
+                }
+            } finally {
+                preparingFiles -= left
+            }
+        }
+    }
+
+    /** Adds the file at [uri], or answers why it doesn't go. */
+    private suspend fun attachFile(app: Context, uri: Uri, photoLimit: Int): String? {
+        var name = "The file"
+        return try {
+            val picked = pickedFile(app, uri)
+            name = picked.name
+            if (picked.image) {
+                val photo = try {
+                    prepareImage(app, uri)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+                if (photo != null) {
+                    if (images.size + preparing >= photoLimit) return photoLimitNote(photoLimit)
+                    images = images + photo
+                    return null
+                }
+            }
+            if (files.size >= MAX_UPLOAD_FILES) return fileLimitNote
+            val others = files.sumOf { it.size }
+            picked.size?.let { size -> tooLarge(name, size, others) }?.let { return it }
+            // What the app that has it says of its size may be wrong or missing.
+            val room = minOf(MAX_UPLOAD_FILE_BYTES, MAX_STAGED_BYTES - others)
+            val file = vm.drafts.take(name, room) {
+                checkNotNull(app.contentResolver.openInputStream(uri)) { "The app that has the file didn't open it" }
+            } ?: return tooLarge(name, room + 1, others)
+            if (file.size == 0L) return "$name is empty."
+            files = files + file
+            null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: FileNotKept) {
+            "$name couldn’t be kept on this phone, which may be full. Free some space and try again."
+        } catch (_: Exception) {
+            "$name couldn’t be read. Try choosing it again."
+        }
+    }
+
+    /** Takes [file] off the draft. */
+    fun remove(file: DraftFile) {
+        files = files.filterNot { it.id == file.id }
+        attachError = null
+    }
+
+    /** Forgets why the last photo or file couldn't be added. */
+    fun dismissAttachError() {
+        attachError = null
     }
 
     /**
@@ -128,35 +234,51 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
      * The computer decides, as the desktop does, whether it runs a command.
      */
     fun send(mode: SendMode, done: (Boolean) -> Unit) {
-        val draft = Draft(this.text, images)
-        sending = true
+        val draft = this.draft
+        if (!vm.outgoing.begin(session, draft)) return done(false)
+        // It was about what goes with this message, which the person sends without it.
+        attachError = null
         val sent = { delivered: Boolean ->
-            sending = false
-            if (delivered) {
-                // Also once this screen has gone: the draft kept as it went is forgotten.
-                keeper.delivered(draft)
-                if (this.text == draft.text) input = TextFieldValue()
-                // Photos added while it was sending stay for the next message.
-                images = images.filterNot { image -> draft.images.any { it === image } }
-                // Now, so neither an earlier pause's write nor one due lingers as the draft.
-                keep()
-            }
+            // Also once this screen has gone: the draft kept as it went is forgotten.
+            if (delivered) keeper.delivered(draft)
+            vm.outgoing.ended(session, delivered)
             done(delivered)
         }
-        vm.send(session, draft.text.trim(), mode, draft.images, sent)
+        if (draft.files.isEmpty()) {
+            vm.send(session, draft.text.trim(), mode, draft.images, sent)
+        } else {
+            val progress = { filesSent: Float? -> vm.outgoing.progress(session, filesSent) }
+            vm.outgoing.stoppedBy(session, vm.sendFiles(session, draft.text.trim(), mode, draft.images, draft.files, progress, sent))
+        }
+    }
+
+    /** Stops sending while the files are still on their way, before the message goes; the draft stays. */
+    fun cancelSending() = vm.outgoing.cancel(session)
+
+    /** Takes [sent], which the computer has, off the draft. What was written or added since stays for the next message. */
+    private fun takeOff(sent: Draft) {
+        if (text == sent.text) input = TextFieldValue()
+        // Each once: the same photo may have been added again since.
+        images = sent.images.fold(images) { left, image -> left - image }
+        files = files - sent.files.toSet()
+        // Now, so neither an earlier pause's write nor one due lingers as the draft.
+        keep()
     }
 
     private fun cleared() {
         input = TextFieldValue()
         images = emptyList()
+        files = emptyList()
         keep()
     }
 
     /** Writes the draft now rather than once typing pauses. */
-    fun keep() = keeper.keep(Draft(text, images))
+    fun keep() = keeper.keep(draft)
 
     override fun onCleared() {
         keep()
+        vm.outgoing.closed(session, delivered)
+        vm.openDrafts -= keeping
         vm.closeConversation(session)
     }
 }

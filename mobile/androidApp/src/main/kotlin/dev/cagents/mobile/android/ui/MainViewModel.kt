@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import dev.cagents.mobile.android.data.CollapsedGroups
 import dev.cagents.mobile.android.data.ConnectionSettings
 import dev.cagents.mobile.android.data.DismissedProblems
+import dev.cagents.mobile.android.data.DraftFile
 import dev.cagents.mobile.android.data.DraftKeeper
 import dev.cagents.mobile.android.data.PreferencesSetStore
 import dev.cagents.mobile.android.data.PreferencesStartStore
@@ -19,15 +20,19 @@ import dev.cagents.mobile.android.push.PushRegistrar
 import dev.cagents.mobile.android.ssh.PhoneKey
 import dev.cagents.mobile.android.ssh.Replacement
 import dev.cagents.mobile.client.AgentAlerts
+import dev.cagents.mobile.client.AgentStates
 import dev.cagents.mobile.client.AgentsTree
 import dev.cagents.mobile.client.AnswerTurns
+import dev.cagents.mobile.client.AccountsReading
 import dev.cagents.mobile.client.AttentionEntry
 import dev.cagents.mobile.client.AttentionInbox
 import dev.cagents.mobile.client.ConnectFailure
 import dev.cagents.mobile.client.ConnectionLost
 import dev.cagents.mobile.client.HistorySearch
+import dev.cagents.mobile.client.LimitWaits
 import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.client.RequestFailed
+import dev.cagents.mobile.client.SessionMoves
 import dev.cagents.mobile.client.SettledRequest
 import dev.cagents.mobile.client.StartMemory
 import dev.cagents.mobile.client.Started
@@ -38,11 +43,14 @@ import dev.cagents.mobile.client.answerFailure
 import dev.cagents.mobile.client.computerName
 import dev.cagents.mobile.client.describe
 import dev.cagents.mobile.client.pairAgainToStartWork
+import dev.cagents.mobile.client.placeOf
 import dev.cagents.mobile.client.unknownOpHint
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.Feature
+import dev.cagents.mobile.protocol.Notice
+import dev.cagents.mobile.protocol.Project
 import dev.cagents.mobile.protocol.FieldAnswer
 import dev.cagents.mobile.protocol.QuickAnswer
 import dev.cagents.mobile.protocol.SavedConversation
@@ -93,8 +101,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val push: PushRegistrar = graph.push
     val settings: StateFlow<ConnectionSettings> = graph.settings.settings
 
-    /** [tree] and the problems the person cleared in Attention, which its marks leave out. */
-    internal data class Agents(val tree: AgentsTree, val computerChanges: Int, val dismissed: Set<String>)
+    /** [tree], the problems the person cleared in Attention, which its marks leave out, and what each agent is doing. */
+    internal data class Agents(val tree: AgentsTree, val computerChanges: Int, val dismissed: Set<String>, val states: AgentStates)
+
+    /** What [Agents] is made from. */
+    private data class Listed(val sessions: List<Session>?, val projects: List<Project>?, val notices: List<Notice>, val computerChanges: Int)
 
     private val agentsPrefs = PreferencesSetStore(app.getSharedPreferences("agents", android.content.Context.MODE_PRIVATE))
     private val attentionPrefs = graph.attentionPrefs
@@ -108,12 +119,48 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** The sessions as the computer's sidebar arranges them; null until the first list arrives. */
     internal val agents: StateFlow<Agents?> = remote
-        .map { Triple(it.sessions, it.projects, it.computerChanges) }
+        .map { Listed(it.sessions, it.projects, it.notices, it.computerChanges) }
         .distinctUntilChanged()
-        .map { (sessions, projects, changes) -> sessions?.let { AgentsTree.of(it, projects) to changes } }
-        .combine(dismissedProblems.values) { listed, dismissed -> listed?.let { (tree, changes) -> Agents(tree, changes, dismissed) } }
+        .map { listed -> listed.sessions?.let { AgentsTree.of(it, listed.projects) to listed } }
+        .combine(dismissedProblems.values) { arranged, dismissed ->
+            arranged?.let { (tree, listed) ->
+                Agents(tree, listed.computerChanges, dismissed, AgentStates.of(tree, listed.notices, dismissed))
+            }
+        }
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    private val _moved = MutableStateFlow<Map<String, String>>(emptyMap())
+
+    /** Sessions that went on under another id while the app ran, oldest first: from the old one to the new. */
+    internal val moved: StateFlow<Map<String, String>> = _moved.asStateFlow()
+
+    /** What writes the draft of each conversation open now, by session. */
+    internal val openDrafts = mutableListOf<Pair<String, () -> Unit>>()
+
+    /** The id [session] goes by now; null when it hasn't changed. */
+    internal fun wentTo(session: String): String? = generateSequence(moved.value[session]) { moved.value[it] }.lastOrNull()
+
+    /** Follows sessions to their new ids, each with the draft written to it. */
+    private suspend fun followMoves() {
+        val moves = SessionMoves()
+        var computer = remote.value.computerChanges
+        remote.map { it.sessions to it.computerChanges }.distinctUntilChanged().collect { (sessions, changes) ->
+            if (changes != computer) {
+                computer = changes
+                moves.clear()
+                _moved.value = emptyMap()
+            }
+            val gone = moves.follow(sessions ?: return@collect)
+            gone.forEach { (from, to) ->
+                // What was typed a moment ago goes along.
+                openDrafts.filter { it.first == from }.forEach { (_, keep) -> keep() }
+                drafts.move(settings.value.computer, from, to)
+            }
+            // One that is back under an earlier id is there, so following never leads round in a circle.
+            if (gone.isNotEmpty()) _moved.update { it - gone.values.toSet() + gone }
+        }
+    }
 
     private val settledRequests = SettledRequests(
         PreferencesTextStore(app.getSharedPreferences("settled", android.content.Context.MODE_PRIVATE)),
@@ -212,6 +259,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     init {
+        viewModelScope.launch { followMoves() }
         // However the computer changes, by hand or by pairing, its own
         // groups and Attention show once its sessions do.
         remote
@@ -514,9 +562,33 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         controller.readConversation(session, checkpoint)
     fun rewatch(session: String) = controller.rewatch(session)
 
+    /** What is being sent to each conversation, outliving its screens. */
+    internal val outgoing = OutgoingMessages()
+
     /** Sends a message; [done] says whether the computer took it. */
     fun send(session: String, text: String, mode: SendMode, images: List<ImageAttachment>, done: (Boolean) -> Unit) =
-        act(onSuccess = { done(true) }, onFailure = { done(false) }) { controller.send(session, text, mode, images) }
+        act(onSuccess = { done(true) }, onFailure = { done(false) }, explain = ::explainUnsent) { controller.send(session, text, mode, images) }
+
+    /** [send] with [files], which go to the computer first; see [RemoteController.sendFiles]. */
+    fun sendFiles(
+        session: String,
+        text: String,
+        mode: SendMode,
+        images: List<ImageAttachment>,
+        files: List<DraftFile>,
+        progress: (Float?) -> Unit,
+        done: (Boolean) -> Unit,
+    ) = act(onSuccess = { done(true) }, onFailure = { done(false) }, explain = ::explainUnsent) {
+        controller.sendFiles(session, text, mode, images, files.map(drafts::outgoing), progress)
+    }
+
+    /** Why a message is still a draft: one the connection was lost under may have arrived. */
+    private fun explainUnsent(e: Exception): String =
+        if (e is ConnectionLost && !e.unsent) {
+            "The connection was lost before the computer answered. Your message may have arrived: check the conversation before sending it again."
+        } else {
+            explain(e)
+        }
 
     /** Where drafts are kept: for each conversation of each computer, in order, outliving screens. */
     val drafts get() = graph.drafts
@@ -683,15 +755,55 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** [channel] has shown its started agent's tab. */
     internal fun startShown(channel: String) = _starting.update { it - channel }
 
-    private var historySearch: Pair<Int, HistorySearch>? = null
+    /**
+     * The searches of the conversations one computer keeps. Its newest and
+     * what matches a search can show side by side, so each is read on its own.
+     */
+    private class HistorySearches(val computerChanges: Int, val newest: HistorySearch, val found: HistorySearch)
 
-    /** The search of the conversations the computer that shows keeps; another computer's starts afresh. */
-    internal val history: HistorySearch
+    private var historySearches: HistorySearches? = null
+
+    /** Those of the computer that shows; another computer's start afresh. */
+    private fun historySearches(): HistorySearches {
+        val changes = remote.value.computerChanges
+        return historySearches?.takeIf { it.computerChanges == changes } ?: HistorySearches(
+            changes,
+            newest = HistorySearch(viewModelScope, controller::searchHistory),
+            found = HistorySearch(viewModelScope, controller::searchHistory),
+        ).also { historySearches = it }
+    }
+
+    /** The computer's saved conversations, the newest first. */
+    internal val history: HistorySearch get() = historySearches().newest
+
+    /** Those that match what the person looks for in Projects. */
+    internal val foundHistory: HistorySearch get() = historySearches().found
+
+    /** The session to open for [conversation]; null when its sheet must show instead, as nothing listed has it open or a message can't go along. */
+    internal suspend fun openFor(conversation: SavedConversation): String? {
+        val open = conversation.session?.takeIf { agents.value?.tree?.placeOf(it) != null } ?: return null
+        return open.takeUnless { resumeMessages.staysBehind(conversation.id, open) }
+    }
+
+    private var accounts: Pair<Int, AccountsReading>? = null
+
+    /** What the accounts of the computer that shows have left; another computer's are read afresh. */
+    internal val accountsReading: AccountsReading
         get() {
             val changes = remote.value.computerChanges
-            return historySearch?.takeIf { it.first == changes }?.second
-                ?: HistorySearch(viewModelScope, controller::searchHistory).also { historySearch = changes to it }
+            return accounts?.takeIf { it.first == changes }?.second
+                ?: AccountsReading(viewModelScope, controller::readAccounts).also { accounts = changes to it }
         }
+
+    /** Follows how [session]'s conversation goes on once it ran out of usage. A change asked for is seen through, whatever shows meanwhile. */
+    internal fun limitWaits(session: String): LimitWaits = LimitWaits(
+        viewModelScope,
+        ask = { controller.readLimitWait(session) },
+        decide = { controller.changeLimitWait(session, it) },
+    )
+
+    /** Why something about accounts or limits couldn't be read or done, for the person. */
+    internal fun explainReading(e: Exception): String = explainHistory(e)
 
     internal fun explainHistory(e: Exception): String = when (e) {
         is ConnectionLost -> "Not connected to ${computer().ifBlank { "the computer" }}."
@@ -747,6 +859,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 // Refused or unsure, it may be open by now: the list then says so.
                 history.again()
+                foundHistory.again()
                 GoingOn(conversation, error = goOnFailure(e))
             }
         }

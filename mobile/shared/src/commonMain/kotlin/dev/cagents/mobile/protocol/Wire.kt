@@ -42,8 +42,9 @@ sealed interface ServerLine {
      * what `work.options` offers ([start]), the worktree, channel and agent
      * made, and the agent's [session] once the computer has one, the
      * [history] of a terminal, for work in progress its [pullRequest] or its
-     * [changes], its [next] steps or what one of them [done], or the [saved]
-     * conversations found.
+     * [changes], its [next] steps or what one of them [done], the [saved]
+     * conversations found, the computer's [accounts], or the [limit] a
+     * conversation waits out.
      */
     data class Ok(
         val id: Long,
@@ -59,6 +60,8 @@ sealed interface ServerLine {
         val saved: SavedConversations? = null,
         val next: WorkNext? = null,
         val done: WorkDone? = null,
+        val accounts: Accounts? = null,
+        val limit: LimitWait? = null,
     ) : ServerLine
 
     /** [id] is null for an error that answers no request. */
@@ -109,6 +112,8 @@ fun decodeServerLine(line: String): ServerLine {
             saved = obj["saved"]?.let { WireJson.decodeFromJsonElement<SavedConversations>(it) },
             next = obj["next"]?.let { WireJson.decodeFromJsonElement<WorkNext>(it) },
             done = obj["done"]?.let { WireJson.decodeFromJsonElement<WorkDone>(it) },
+            accounts = obj["accounts"]?.let { WireJson.decodeFromJsonElement<Accounts>(it) },
+            limit = obj["limit"]?.let { WireJson.decodeFromJsonElement<LimitWait>(it) },
         )
         "error" -> ServerLine.Error(
             id = obj.long("id"),
@@ -203,6 +208,15 @@ private fun JsonObjectBuilder.putAnswers(answers: List<FieldAnswer>) {
             })
         }
     })
+}
+
+private fun imageUploads(images: List<ImageAttachment>) = buildJsonArray {
+    images.forEach { image ->
+        add(buildJsonObject {
+            put("name", image.name)
+            put("png_base64", image.pngBase64)
+        })
+    }
 }
 
 /** What the app asks of the bridge: an `op` and its parameters. */
@@ -442,14 +456,55 @@ sealed class Call(val op: String) {
             put("session", session)
             put("text", text)
             put("mode", mode.wire)
-            put("images", buildJsonArray {
-                images.forEach { image ->
-                    add(buildJsonObject {
-                        put("name", image.name)
-                        put("png_base64", image.pngBase64)
-                    })
-                }
-            })
+            put("images", imageUploads(images))
+        }
+    }
+
+    /**
+     * One part of a file for a message, in order, each once the last was
+     * answered. The computer holds the file under [upload] until
+     * [SendFiles] or [DiscardFiles] names it, or the connection ends.
+     */
+    data class StageFile(
+        /** A UUID the phone chose for this file. */
+        val upload: String,
+        val name: String,
+        val total: Long,
+        val sha256: String,
+        val offset: Long,
+        val base64: String,
+    ) : Call("file.stage") {
+        override fun params() = buildJsonObject {
+            put("upload", upload)
+            put("name", name)
+            put("total", total)
+            put("sha256", sha256)
+            put("offset", offset)
+            put("base64", base64)
+        }
+    }
+
+    /** Has the computer drop files no message will carry. */
+    data class DiscardFiles(val uploads: List<String>) : Call("file.discard") {
+        override fun params() = buildJsonObject {
+            put("uploads", buildJsonArray { uploads.forEach { add(JsonPrimitive(it)) } })
+        }
+    }
+
+    /** A message with the [files] staged on this connection, after up to [MAX_UPLOAD_IMAGES] PNGs, under [Feature.AttachFiles]. */
+    data class SendFiles(
+        override val session: String,
+        val text: String,
+        val mode: SendMode,
+        val images: List<ImageAttachment>,
+        val files: List<String>,
+    ) : OnSession("conversation.send_files") {
+        override fun params() = buildJsonObject {
+            put("session", session)
+            put("text", text)
+            put("mode", mode.wire)
+            put("images", imageUploads(images))
+            put("files", buildJsonArray { files.forEach { add(JsonPrimitive(it)) } })
         }
     }
 
@@ -533,6 +588,24 @@ sealed class Call(val op: String) {
         }
 
         override fun toString() = "ResumeConversation($idempotencyKey)"
+    }
+
+    /** Reads the computer's accounts and what each had left when it last read them. */
+    data object ReadAccounts : Call("accounts.read") {
+        override fun params() = JsonObject(emptyMap())
+    }
+
+    /** Reads how the conversation [session] has goes on after a usage limit; answered without one when none stops it. */
+    data class ReadLimitWait(val session: String) : Call("limit.read") {
+        override fun params() = buildJsonObject { put("session", session) }
+    }
+
+    /** Changes how it goes on, and answers with how it does since. */
+    data class ChangeLimitWait(val session: String, val change: LimitWaitChange) : Call("limit.change") {
+        override fun params() = buildJsonObject {
+            put("session", session)
+            put("change", change.wire)
+        }
     }
 
     /** What a new agent in [project], or in its worktree [worktree], can start on, and the project's worktrees. */

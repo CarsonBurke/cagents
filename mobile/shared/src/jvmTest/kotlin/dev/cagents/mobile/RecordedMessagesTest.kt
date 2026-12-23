@@ -1,6 +1,7 @@
 package dev.cagents.mobile
 
 import dev.cagents.mobile.client.Decision
+import dev.cagents.mobile.protocol.AccountState
 import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.AgentOwner
 import dev.cagents.mobile.protocol.Allowance
@@ -19,6 +20,9 @@ import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.FieldAnswer
 import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.ItemBody
+import dev.cagents.mobile.protocol.LimitWait
+import dev.cagents.mobile.protocol.LimitWaitChange
+import dev.cagents.mobile.protocol.LimitWaitState
 import dev.cagents.mobile.protocol.ModelChoice
 import dev.cagents.mobile.protocol.NoticeKind
 import dev.cagents.mobile.protocol.PlanStatus
@@ -32,6 +36,7 @@ import dev.cagents.mobile.protocol.SendMode
 import dev.cagents.mobile.protocol.SendNow
 import dev.cagents.mobile.protocol.SentBack
 import dev.cagents.mobile.protocol.ServerLine
+import dev.cagents.mobile.protocol.SessionLimit
 import dev.cagents.mobile.protocol.StartAccount
 import dev.cagents.mobile.protocol.StepTally
 import dev.cagents.mobile.protocol.StepTitle
@@ -40,6 +45,7 @@ import dev.cagents.mobile.protocol.TerminalHistory
 import dev.cagents.mobile.protocol.ToolStatus
 import dev.cagents.mobile.protocol.TurnEnd
 import dev.cagents.mobile.protocol.TurnOutcome
+import dev.cagents.mobile.protocol.UsageWindow
 import dev.cagents.mobile.protocol.WaitingFor
 import dev.cagents.mobile.protocol.WorkChanges
 import dev.cagents.mobile.protocol.WorkDone
@@ -209,6 +215,12 @@ class RecordedMessagesTest {
     }
 
     @Test
+    fun aSessionSaysWhatItLeftRunning() {
+        val session = event<Event.Sessions>("event sessions with a command left running").sessions.single()
+        assertEquals("Waiting for a background command: cargo build", session.background)
+    }
+
+    @Test
     fun savedConversationsSayWhereEachIsOpenOrWhyItCantGoOn() {
         val saved = assertNotNull(assertIs<ServerLine.Ok>(server("ok saved conversations")).saved)
         assertTrue(saved.more && saved.reading)
@@ -218,11 +230,45 @@ class RecordedMessagesTest {
         assertEquals("fix/totals", open.worktree)
         assertEquals("…the invoice rounding differs by a cent", open.passage)
         assertNull(open.unavailable)
+        assertEquals("Opus 5.6", open.model)
+        assertNull(gone.model)
         assertNull(gone.session)
         assertEquals("Its folder no longer exists. Restore the folder to resume it.", gone.unavailable)
         val failed = assertIs<ServerLine.Error>(server("error history.resume start failed"))
         assertEquals(ErrorCode.StartFailed, failed.error.code)
         assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome history")).welcome.supports(Feature.History))
+    }
+
+    @Test
+    fun accountsSayWhatEachHasLeftAndLimitedSessionsWhenTheyGoOn() {
+        val welcome = assertIs<ServerLine.WelcomeLine>(server("welcome usage")).welcome
+        assertTrue(welcome.supports(Feature.Usage) && welcome.supports(Feature.LimitWaits))
+        val accounts = assertNotNull(assertIs<ServerLine.Ok>(server("ok accounts")).accounts)
+        assertEquals(1_700_000_000_000, accounts.readAt)
+        val (claude, muse) = accounts.providers
+        val (work, other) = claude.accounts
+        assertEquals("Max 20x", work.plan)
+        assertTrue(work.default && work.stale)
+        assertEquals(AccountState.Limited, work.state)
+        assertEquals(1_700_009_000_000, work.backAt)
+        assertEquals(UsageWindow("5-hour", 0, resetsAt = 1_700_009_000_000), work.windows.first())
+        assertTrue(work.windows.last().refilled)
+        assertEquals(AccountState.SignedOut, other.state)
+        assertTrue(muse.automatic && muse.unreported)
+        assertEquals("Muse didn't answer in time", muse.accounts.single().detail)
+
+        assertEquals(
+            LimitWait(LimitWaitState.Ended, until = 1_700_009_000_000, account = "Work"),
+            assertIs<ServerLine.Ok>(server("ok limit")).limit,
+        )
+        assertEquals(
+            LimitWait(LimitWaitState.Overdue, until = 1_699_900_000_000, back = true, own = true),
+            assertIs<ServerLine.Ok>(server("ok limit of its own account")).limit,
+        )
+        assertEquals(
+            SessionLimit(resetsAt = 1_700_009_000_000, reset = "3am (UTC)"),
+            event<Event.Sessions>("event sessions out of usage").sessions.single().limit,
+        )
     }
 
     @Test
@@ -457,6 +503,12 @@ class RecordedMessagesTest {
     }
 
     @Test
+    fun filesNeedTheirOwnFeature() {
+        assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome attach files")).welcome.supports(Feature.AttachFiles))
+        assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome multiple images")).welcome.supports(Feature.AttachFiles))
+    }
+
+    @Test
     fun startingWorkAnswersWithWhatItMade() {
         assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome start work")).welcome.supports(Feature.StartWork))
         assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome answer unwatched features")).welcome.supports(Feature.StartWork))
@@ -681,6 +733,9 @@ class RecordedMessagesTest {
             "history.resume" to Call.ResumeConversation(
                 "claude/system:f0e49307-af96-4edd-b23f-60b185fe4fea", "Now round the shipping too.", "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e95",
             ),
+            "accounts.read" to Call.ReadAccounts,
+            "limit.read" to Call.ReadLimitWait(session),
+            "limit.change" to Call.ChangeLimitWait(session, LimitWaitChange.Start),
             "conversation.read_checkpoint" to Call.RefreshReadCheckpoint(session),
             "conversation.read" to Call.ReadConversation(session, "1d79da8a-cd02-454c-a74e-411012875f33"),
             "conversation.load_earlier" to Call.LoadEarlier(session),
@@ -694,6 +749,18 @@ class RecordedMessagesTest {
                 "Which is right?",
                 SendMode.Queue,
                 listOf(ImageAttachment("before.png", "YmVmb3Jl"), ImageAttachment("after.png", "YWZ0ZXI=")),
+            ),
+            "file.stage" to Call.StageFile(
+                "5b1c7d52-3f0e-4c1a-9a55-0d6f4b7f2f10", "build.log", 11,
+                "7ba4c6a4bc4d2b0cb0b1f5b2a62ae0ff6b8e0f3ab8e1f3bb1c1e1c1b7e3f9a55", 6, "ZXJyb3I=",
+            ),
+            "file.discard" to Call.DiscardFiles(listOf("5b1c7d52-3f0e-4c1a-9a55-0d6f4b7f2f10")),
+            "conversation.send_files" to Call.SendFiles(
+                session,
+                "Why does the build fail?",
+                SendMode.Queue,
+                listOf(ImageAttachment("screen.png", "c2NyZWVu")),
+                listOf("5b1c7d52-3f0e-4c1a-9a55-0d6f4b7f2f10"),
             ),
             "conversation.interrupt" to Call.Interrupt(session),
             "conversation.answer" to Call.Answer(session, "r1", "allow", listOf(FieldAnswer("reason", listOf("ci")))),

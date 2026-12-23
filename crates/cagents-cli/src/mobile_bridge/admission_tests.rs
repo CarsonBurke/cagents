@@ -105,9 +105,15 @@ impl Phone {
         let (end, ended) = mpsc::channel();
         let served = thread::spawn(move || {
             let mut input = BufReader::new(bridge_end);
-            serve(&socket, claim, None, &mut input, &outbox, move || {
-                end.send(()).unwrap()
-            })
+            serve(
+                &socket,
+                claim,
+                None,
+                &mut input,
+                &outbox,
+                Arc::default(),
+                move || end.send(()).unwrap(),
+            )
         });
         line.write_all(
             b"{\"type\":\"hello\",\"api_min\":1,\"api_max\":1,\

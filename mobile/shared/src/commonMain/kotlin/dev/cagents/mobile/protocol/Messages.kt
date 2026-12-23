@@ -95,6 +95,15 @@ enum class Feature(override val wire: String) : WireEnum {
 
     /** Finding a conversation the computer's providers keep, and going on with it; see [SavedConversation]. */
     History("history"),
+
+    /** Sending files that aren't photos with a message, where the conversation takes attachments. */
+    AttachFiles("attach_files"),
+
+    /** Reading the computer's accounts and what each has left, with [Call.ReadAccounts]. */
+    Usage("usage"),
+
+    /** Reading how a conversation a usage limit stopped goes on, and changing it, with [Call.ReadLimitWait]. */
+    LimitWaits("limit_waits"),
 }
 
 /**
@@ -179,10 +188,14 @@ data class Session(
     val directory: String? = null,
     val activity: Activity = Activity.Unknown,
     @SerialName("waiting_for") val waitingFor: WaitingFor? = null,
+    /** What goes on while it does nothing itself, for the person: a command it left running, or that it runs again. */
+    val background: String? = null,
     /** What its pending request asks, in a line, while it waits on one. */
     val request: RequestSummary? = null,
     val exited: Boolean = false,
     val failure: String? = null,
+    /** The usage limit its [failure] is, when it is one. */
+    val limit: SessionLimit? = null,
     @SerialName("active_at") val activeAt: Long? = null,
     val agent: Agent? = null,
     val watchable: Boolean = false,
@@ -929,6 +942,21 @@ const val MAX_IMAGE_TEXT_BYTES = 64 * 1024
 
 /** The longest photo name the app may send, in UTF-8 bytes. */
 const val MAX_IMAGE_NAME_BYTES = 256
+
+/** The most files one message may carry beside its photos, under [Feature.AttachFiles]. */
+const val MAX_UPLOAD_FILES = 5
+
+/** The largest file the app may send. */
+const val MAX_UPLOAD_FILE_BYTES = 32 * 1024 * 1024L
+
+/** The most bytes the files of one message may hold together. */
+const val MAX_STAGED_BYTES = 64 * 1024 * 1024L
+
+/** The most bytes of a file one [Call.StageFile] carries, before base64. */
+const val MAX_FILE_PART_BYTES = 256 * 1024
+
+/** The longest file name the app may send, in UTF-8 bytes. */
+const val MAX_FILE_NAME_BYTES = 255
 const val MAX_DOWNLOAD_IMAGE_BYTES = 8 * 1024 * 1024
 
 @Serializable(with = DetailKind.Serializer::class)
@@ -1265,6 +1293,8 @@ data class SavedConversation(
     @SerialName("updated_at") val updatedAt: Long = 0,
     /** Messages the person wrote and replies the provider gave. */
     val messages: Int = 0,
+    /** The model it last ran on, as people call it, such as `Opus 5.6`. */
+    val model: String? = null,
     @SerialName("last_prompt") val lastPrompt: String? = null,
     @SerialName("last_reply") val lastReply: String? = null,
     /** What was said around a word searched for that the title and place don't show. */
@@ -1274,3 +1304,132 @@ data class SavedConversation(
     /** Why it can't go on; with [session], why it can't once that session has stopped. */
     val unavailable: String? = null,
 )
+
+// ---------------------------------------------------------------------------
+// Accounts and usage limits
+// ---------------------------------------------------------------------------
+
+/**
+ * The computer's accounts, from the readings it already has: asking for them
+ * asks no provider. [readAt], in Unix milliseconds on the computer's clock,
+ * is when it answered, which the other moments here are on too.
+ */
+@Serializable
+data class Accounts(
+    @SerialName("read_at") val readAt: Long,
+    /** The providers with an account, in the desktop's order. */
+    val providers: List<AccountProvider> = emptyList(),
+)
+
+@Serializable
+data class AccountProvider(
+    /** As [Session.provider] names it. */
+    val id: String,
+    val label: String,
+    /** Nobody chose a default account, so new work goes to whichever has the most room. */
+    val automatic: Boolean = false,
+    /** The provider doesn't say what its accounts have left. */
+    val unreported: Boolean = false,
+    val accounts: List<AccountUsage> = emptyList(),
+)
+
+@Serializable
+data class AccountUsage(
+    /** The person's name for it, else the address it is signed in as. */
+    val name: String,
+    val plan: String? = null,
+    /** The person chose it for new work. */
+    val default: Boolean = false,
+    val state: AccountState = AccountState.Unknown,
+    /** Why it couldn't be read, or has nothing to spend, for the person. */
+    val detail: String? = null,
+    /** When a [AccountState.Limited] account can take work again, where that is known. */
+    @SerialName("back_at") val backAt: Long? = null,
+    /** When it was last read. */
+    @SerialName("observed_at") val observedAt: Long? = null,
+    /** The reading is too old to be taken as how things are now. */
+    val stale: Boolean = false,
+    val windows: List<UsageWindow> = emptyList(),
+    /** Paid use beyond the plan's limits, such as `$4.20 of $50 used`. */
+    val extra: String? = null,
+)
+
+@Serializable(with = AccountState.Serializer::class)
+enum class AccountState(override val wire: String) : WireEnum {
+    Ok("ok"),
+
+    /** Out of usage. */
+    Limited("limited"),
+    SignedOut("signed_out"),
+
+    /** The computer couldn't read it. */
+    Unavailable("unavailable"),
+
+    /** The computer hasn't read it yet. */
+    Unread("unread"),
+    Unknown("");
+
+    object Serializer : WireEnumSerializer<AccountState>("AccountState", entries, Unknown)
+}
+
+/** One of an account's limits, such as `Weekly`. */
+@Serializable
+data class UsageWindow(
+    val label: String,
+    @SerialName("left_percent") val leftPercent: Int,
+    @SerialName("resets_at") val resetsAt: Long? = null,
+    /** It has reset since [leftPercent] was read, so that no longer holds. */
+    val refilled: Boolean = false,
+)
+
+/** The usage limit that stopped a session's agent. */
+@Serializable
+data class SessionLimit(
+    @SerialName("resets_at") val resetsAt: Long? = null,
+    /** When the provider said it resets, in its own words, where the computer can't tell the moment. */
+    val reset: String? = null,
+)
+
+/** How a conversation that ran out of usage goes on. */
+@Serializable
+data class LimitWait(
+    val state: LimitWaitState = LimitWaitState.Unknown,
+    /** When it can go on, where that is known. */
+    val until: Long? = null,
+    /** [until] has passed, by the computer's clock. */
+    val back: Boolean = false,
+    /** It waits for its own account alone; otherwise for whichever of the provider's has usage first. */
+    val own: Boolean = false,
+    /** The account it waits for, where the person named it and this phone may start work. */
+    val account: String? = null,
+)
+
+@Serializable(with = LimitWaitState.Serializer::class)
+enum class LimitWaitState(override val wire: String) : WireEnum {
+    /** It goes on by itself. */
+    Waiting("waiting"),
+
+    /** The person said it doesn't. */
+    Ended("ended"),
+
+    /** Usage has been back for so long that the person starts it. */
+    Overdue("overdue"),
+
+    /** It may have been asked to go on already, so the person looks first. */
+    Unsure("unsure"),
+    Unknown("");
+
+    object Serializer : WireEnumSerializer<LimitWaitState>("LimitWaitState", entries, Unknown)
+}
+
+/** What the person decides about a [LimitWait]. */
+enum class LimitWaitChange(val wire: String) {
+    /** It stays stopped until they say otherwise. */
+    Stop("stop"),
+
+    /** It goes on by itself again. */
+    Again("again"),
+
+    /** It goes on now. */
+    Start("start"),
+}

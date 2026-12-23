@@ -715,6 +715,12 @@ impl ControlClient {
         self.protocol >= terminal::ipc::SAVED_CONVERSATIONS
     }
 
+    /// Whether the daemon stores a file sent to it in parts
+    /// ([`crate::device_service::Operation::StageFilePart`]).
+    pub fn stages_files(&self) -> bool {
+        self.protocol >= terminal::ipc::FILE_STAGING
+    }
+
     /// Whether the daemon shows a pane or agent in another project's channel
     /// than the one it works in; an older one refuses such a placement.
     pub fn places_across_projects(&self) -> bool {
@@ -1551,6 +1557,12 @@ impl ControlClient {
             && (self.supports(Capability::MobileSessionsV2)
                 || self.supports(Capability::MobileSessions)
                 || self.supports(Capability::ChatPendingRequests))
+    }
+
+    /// Whether this daemon says how conversations that ran out of usage go on,
+    /// and takes the person's word on it ([`Self::limit_waits`]).
+    pub fn tells_limit_waits(&self) -> bool {
+        self.supports(terminal::ipc::capabilities::Capability::LimitWaits)
     }
 
     /// Each waiting session's first pending request, whole, as

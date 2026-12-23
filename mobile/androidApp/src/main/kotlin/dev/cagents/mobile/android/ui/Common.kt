@@ -92,7 +92,7 @@ fun ConnectionBanner(
     val showOutOfDate = outOfDate && (!catchingUp || waited)
     val visible = showOutOfDate || (!outOfDate && connection != ConnectionState.Connected && connection != ConnectionState.Unresponsive)
     // What it said last, so it shrinks away with its text rather than empty.
-    val current = BannerContent(showOutOfDate, connection, lastHeard)
+    val current = BannerContent(showOutOfDate, connection, lastHeard.takeIf { hasData && !live })
     var last by remember { mutableStateOf(current) }
     SideEffect {
         wasVisible.value = visible
@@ -103,14 +103,14 @@ fun ConnectionBanner(
         if (shown.outOfDate) {
             OutOfDateBanner(shown.connection, shown.lastHeard, computer, onRetry, onSettings)
         } else {
-            StateBanner(shown.connection, onRetry, onSettings, onReviewHostKey)
+            StateBanner(shown.connection, shown.lastHeard, onRetry, onSettings, onReviewHostKey)
         }
     }
 }
 
-/** What the connection is doing, while there is nothing older on screen to date. */
+/** What the connection is doing, or needs from the person, and with something older on screen how old that is. */
 @Composable
-private fun StateBanner(connection: ConnectionState, onRetry: () -> Unit, onSettings: () -> Unit, onReviewHostKey: () -> Unit) {
+private fun StateBanner(connection: ConnectionState, lastHeard: TimeMark?, onRetry: () -> Unit, onSettings: () -> Unit, onReviewHostKey: () -> Unit) {
     when (connection) {
         ConnectionState.Connected, ConnectionState.Unresponsive -> Unit
         // A failed attempt and the next one share one layout, so the banner
@@ -136,20 +136,24 @@ private fun StateBanner(connection: ConnectionState, onRetry: () -> Unit, onSett
                 actions = listOf("Retry now" to onRetry, "Settings" to onSettings),
                 actionsBelow = true,
             )
-        is ConnectionState.NeedsAction -> when (val failure = connection.failure) {
-            is ConnectFailure.UnknownHostKey, is ConnectFailure.HostKeyChanged ->
-                Banner(Icons.Outlined.Key, failure.message.orEmpty(), actions = listOf("Review" to onReviewHostKey))
-            is ConnectFailure.Unauthorized ->
-                Banner(Icons.Outlined.Key, failure.message.orEmpty(), actions = listOf("Settings" to onSettings))
-            // Such as a cagents too old for this app: worth trying again once it's updated.
-            else ->
-                Banner(
-                    Icons.Outlined.Error,
-                    failure.message.orEmpty(),
-                    actions = listOf("Try again" to onRetry, "Settings" to onSettings),
-                    actionsBelow = true,
-                    error = true,
-                )
+        is ConnectionState.NeedsAction -> {
+            val failure = connection.failure
+            val text = listOfNotNull(failure.message, lastHeard?.let { "Last updated ${ageOf(it)}." }).joinToString(" ")
+            when (failure) {
+                is ConnectFailure.UnknownHostKey, is ConnectFailure.HostKeyChanged ->
+                    Banner(Icons.Outlined.Key, text, actions = listOf("Review" to onReviewHostKey))
+                is ConnectFailure.Unauthorized ->
+                    Banner(Icons.Outlined.Key, text, actions = listOf("Settings" to onSettings))
+                // Such as a cagents too old for this app: worth trying again once it's updated.
+                else ->
+                    Banner(
+                        Icons.Outlined.Error,
+                        text,
+                        actions = listOf("Try again" to onRetry, "Settings" to onSettings),
+                        actionsBelow = true,
+                        error = true,
+                    )
+            }
         }
     }
 }

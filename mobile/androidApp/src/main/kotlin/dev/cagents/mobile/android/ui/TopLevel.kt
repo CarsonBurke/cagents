@@ -170,6 +170,8 @@ data class Link(
     val publishWithheld: Boolean,
     /** Whether the computer finds the conversations its providers keep. */
     val history: Boolean,
+    /** Whether the computer tells what its accounts have left, to a phone that may start work. */
+    val usage: Boolean,
 ) {
     constructor(remote: RemoteState) : this(
         remote.connection,
@@ -185,6 +187,7 @@ data class Link(
         remote.supports(Feature.Publish),
         remote.withholds(Feature.Publish),
         remote.supports(Feature.History) && remote.projects != null,
+        remote.supports(Feature.Usage),
     )
 }
 
