@@ -1965,6 +1965,34 @@ fn journal_retry_preserves_direct_and_retained_waiting_settlements_across_batche
 }
 
 #[test]
+fn a_sandbox_approval_keeps_the_notice_when_queued_with_an_earlier_request() {
+    let (shared, _receiver) = shared();
+    let handle = Handle(shared.clone());
+    let session = TerminalId::new();
+    let waiting = |key| {
+        let mut event = attention_event(session, key);
+        event.evidence.kind = Kind::Waiting;
+        event
+    };
+    let receipt = handle
+        .record_retained(waiting("request"), Uuid::new_v4(), 1, false)
+        .unwrap();
+    handle.record(waiting("sandbox:approval"));
+
+    let root = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(&root.path().join("attention.sqlite")).unwrap();
+    let mut pending = take_pending(&shared);
+    while let Some((event, commit)) = pending.next_event() {
+        record_attention_committed(&mut journal, event, false, commit).unwrap();
+    }
+    receipt.try_recv().unwrap().unwrap();
+    let notices = journal.list().unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].event.evidence.key, "sandbox:approval");
+    assert!(!notices[0].acknowledged);
+}
+
+#[test]
 fn a_wait_settled_during_delivery_cannot_be_announced_after_the_portal_await() {
     let (shared, _receiver) = shared();
     let handle = Handle(shared.clone());

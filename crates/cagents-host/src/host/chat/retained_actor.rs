@@ -660,7 +660,10 @@ fn reconcile_waiting(
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
     let resolved = waiting_resolution(&state, target, through)? == RetainedWaiting::Resolved;
     if resolved && let Some(notifications) = state.services.notifications() {
-        notifications.clear_session_waiting(target.source.id);
+        state
+            .services
+            .sandbox_approvals()
+            .settle_provider_waiting(&target.source, &notifications);
     }
     Ok(resolved)
 }
@@ -748,7 +751,9 @@ fn queue_attention(
     if resolution == RetainedWaiting::Superseded {
         return Ok(None);
     }
-    target
+    let takes_notice = event.evidence.kind == crate::notifications::Kind::Waiting
+        && resolution == RetainedWaiting::Current;
+    let receipt = target
         .notifications
         .as_ref()
         .ok_or("The notification journal is unavailable; attention remains retained")?
@@ -757,8 +762,14 @@ fn queue_attention(
             target.identity.instance,
             sequence,
             resolution == RetainedWaiting::Resolved,
-        )
-        .map(Some)
+        )?;
+    if takes_notice {
+        state
+            .services
+            .sandbox_approvals()
+            .provider_waiting(target.source.id);
+    }
+    Ok(Some(receipt))
 }
 
 /// The broker and synchronous Answer boundary share the same semantic writes,
@@ -1370,6 +1381,156 @@ mod startup_retryability_tests {
         assert!(state.chats[&source.id].handle().same_attachment(&handle));
         assert_eq!(state.chats[&source.id].session(), source);
         assert!(state.chat_spawning.is_empty());
+    }
+
+    /// A Claude chat on `handle`, with what its notifications have queued.
+    fn attention_target(
+        root: &std::path::Path,
+        handle: Handle,
+    ) -> (
+        SharedHost,
+        SemanticTarget,
+        impl Fn() -> Vec<crate::notifications::Event>,
+    ) {
+        let (host, mut source, _) = pending(root);
+        let identity = handle.actor_identity().unwrap();
+        source.id = identity.record.terminal;
+        let (notifications, queued) = super::super::super::notifications::Handle::inert_for_test();
+        host.services()
+            .set_notifications(Some(notifications.clone()));
+        let stream = crate::host::chat::presentation::ChatStream::shared(
+            handle.clone(),
+            identity.instance,
+            &source,
+            Default::default(),
+            Default::default(),
+        );
+        host.lock().unwrap().chats.insert(
+            source.id,
+            super::super::Record {
+                console_recipe: None,
+                paired_terminal: None,
+                source_process: None,
+                completion_observed: false,
+                stream,
+            },
+        );
+        let target = SemanticTarget {
+            handle,
+            source,
+            identity,
+            notifications: Some(notifications),
+        };
+        (host, target, queued)
+    }
+
+    fn begin_sandbox_approval(host: &SharedHost, chat: TerminalId) -> String {
+        use crate::host::sandbox_approvals::{SandboxApprovals, SandboxRequest};
+        let prepared = SandboxApprovals::prepare_prompt(
+            &SandboxRequest::BrowserEndpoint,
+            "inside Claude's sandbox",
+        )
+        .unwrap();
+        let (id, _, _) = host.services().sandbox_approvals().begin(
+            chat,
+            crate::agent_execution::Lineage(chat),
+            prepared,
+        );
+        id
+    }
+
+    fn waiting_notice(source: &Session, key: &str) -> crate::notifications::Event {
+        crate::notifications::Event::session(
+            source.id,
+            source.launch.provider,
+            source.launch.recipe.working_directory.clone(),
+            crate::notifications::Evidence {
+                key: key.into(),
+                kind: crate::notifications::Kind::Waiting,
+            },
+        )
+    }
+
+    #[test]
+    fn a_settled_request_leaves_the_notice_of_a_sandbox_approval_still_waiting() {
+        let root = crate::fixture_tempdir().unwrap();
+        let (host, target, queued) = attention_target(root.path(), Handle::fixture_ended_remote());
+        let notifications = target.notifications.clone().unwrap();
+        let approval = begin_sandbox_approval(&host, target.source.id);
+        let notice = waiting_notice(&target.source, &format!("sandbox:{approval}"));
+        notifications.record(notice.clone());
+
+        // The last request's settlement is seen only after the approval began.
+        assert!(reconcile_waiting(&host, &target, None).unwrap());
+        assert_eq!(queued(), [notice]);
+
+        // Once the approval is answered too, nothing waits.
+        host.services()
+            .sandbox_approvals()
+            .answer_by_id(
+                target.source.id,
+                &approval,
+                crate::host::sandbox_approvals::ACTION_ALLOW,
+            )
+            .unwrap();
+        assert!(reconcile_waiting(&host, &target, None).unwrap());
+        assert!(queued().is_empty());
+    }
+
+    #[test]
+    fn a_sandbox_approval_is_announced_again_after_a_request_that_took_its_notice() {
+        let root = crate::fixture_tempdir().unwrap();
+        let (host, target, queued) =
+            attention_target(root.path(), Handle::fixture_waiting_remote());
+        let notifications = target.notifications.clone().unwrap();
+        let approvals = host.services().sandbox_approvals();
+        let approval = begin_sandbox_approval(&host, target.source.id);
+        let first = format!("sandbox:{approval}");
+        notifications.record(waiting_notice(&target.source, &first));
+        let request = waiting_notice(&target.source, "request");
+        assert!(
+            queue_attention(&host, &target, request.clone(), 3)
+                .unwrap()
+                .is_some()
+        );
+        // The journal keeps one notice for the chat, now the request's.
+        notifications.record(request);
+
+        approvals.settle_provider_waiting(&target.source, &notifications);
+        let [again] = <[_; 1]>::try_from(queued()).unwrap();
+        assert_eq!(again.evidence.kind, crate::notifications::Kind::Waiting);
+        assert!(again.evidence.key.starts_with(&format!("{first}:")));
+        assert_eq!(
+            again.content.as_ref().and_then(|content| content.request),
+            Some(crate::notifications::RequestType::Approval)
+        );
+
+        // Settling again announces nothing more.
+        approvals.settle_provider_waiting(&target.source, &notifications);
+        assert_eq!(queued(), [again]);
+    }
+
+    #[test]
+    fn a_request_answered_before_it_was_announced_leaves_a_sandbox_approvals_notice() {
+        let root = crate::fixture_tempdir().unwrap();
+        let (host, target, queued) = attention_target(root.path(), Handle::fixture_ended_remote());
+        let approval = begin_sandbox_approval(&host, target.source.id);
+        let notice = waiting_notice(&target.source, &format!("sandbox:{approval}"));
+        target
+            .notifications
+            .as_ref()
+            .unwrap()
+            .record(notice.clone());
+
+        let request = waiting_notice(&target.source, "request");
+        assert!(
+            queue_attention(&host, &target, request, 1)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(queued(), std::slice::from_ref(&notice));
+        assert!(reconcile_waiting(&host, &target, None).unwrap());
+        assert_eq!(queued(), [notice]);
     }
 
     #[test]

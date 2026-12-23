@@ -846,7 +846,6 @@ fn changed_for_instance(
         }
         if let Some(notifications) = host.services().notifications()
             && stream.handle.actor_identity().is_none()
-            && !host.services().sandbox_approvals().has_pending(id)
             && matches!(
                 &update,
                 Update::Activity {
@@ -855,7 +854,9 @@ fn changed_for_instance(
                 }
             )
         {
-            notifications.clear_session_waiting(id);
+            host.services()
+                .sandbox_approvals()
+                .settle_provider_waiting(&stream.session, &notifications);
         }
         if let Update::Attention(evidence) | Update::AttentionContext { evidence, .. } = &update {
             if let Some(notifications) = host.services().notifications() {
@@ -871,6 +872,7 @@ fn changed_for_instance(
                 notifications.record(event);
             }
             if evidence.kind == crate::notifications::Kind::Waiting {
+                host.services().sandbox_approvals().provider_waiting(id);
                 host.watchers().mobile_sessions_changed();
             }
             return;
