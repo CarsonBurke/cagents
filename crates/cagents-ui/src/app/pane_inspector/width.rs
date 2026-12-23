@@ -7,12 +7,16 @@
 //! drag in a narrow split therefore leaves the inspectors of wide panes about
 //! as they were, and one in a wide pane leaves those of narrow splits.
 
-use super::{INSPECTOR_REDOCK_ROOM, PANE_CONTENT_MIN_WIDTH, design};
+use super::{PANE_CONTENT_MIN_WIDTH, design};
 use crate::settings::{AppSettings, InspectorFit};
 
 /// How much of the pane stays uncovered beside an inspector floating over it,
 /// to press to put the inspector away.
 const FLOATING_CLEARANCE: f32 = 40.0;
+
+/// How much wider than the narrowest pane that docks an inspector a pane
+/// becomes before it takes back one it gave up.
+const REDOCK_ROOM: f32 = 24.0;
 
 /// The narrowest pane that docks its inspector.
 pub(in crate::app) const DOCK_WIDTH: f32 =
@@ -23,7 +27,7 @@ pub(in crate::app) const DOCK_WIDTH: f32 =
 /// room to spare, so an inspector doesn't come and go as its pane is resized
 /// about the limit.
 pub(in crate::app) fn too_narrow_to_dock(pane: f32, held: bool) -> bool {
-    pane < DOCK_WIDTH + if held { INSPECTOR_REDOCK_ROOM } else { 0.0 }
+    pane < DOCK_WIDTH + if held { REDOCK_ROOM } else { 0.0 }
 }
 
 /// Where an inspector is drawn in its pane.
@@ -39,6 +43,15 @@ pub(in crate::app) struct InspectorWidths {
     /// The widest an inspector gets.
     pub(in crate::app) widest: f32,
     pub(in crate::app) fit: InspectorFit,
+}
+
+impl Default for InspectorWidths {
+    fn default() -> Self {
+        Self {
+            widest: design::INSPECTOR_DEFAULT_WIDTH,
+            fit: InspectorFit::default(),
+        }
+    }
 }
 
 impl InspectorWidths {
@@ -274,6 +287,6 @@ mod tests {
         assert!(!too_narrow_to_dock(DOCK_WIDTH, false));
         assert!(too_narrow_to_dock(DOCK_WIDTH - 1.0, false));
         assert!(too_narrow_to_dock(DOCK_WIDTH + 1.0, true));
-        assert!(!too_narrow_to_dock(DOCK_WIDTH + INSPECTOR_REDOCK_ROOM, true));
+        assert!(!too_narrow_to_dock(DOCK_WIDTH + REDOCK_ROOM, true));
     }
 }

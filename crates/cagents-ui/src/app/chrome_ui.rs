@@ -978,6 +978,15 @@ impl Cagents {
         })
     }
 
+    /// Folds the projects pane to its rail, or unfolds it. The caller saves
+    /// it.
+    pub(super) fn set_projects_collapsed(&mut self, collapsed: bool) {
+        self.chrome_ui.projects_collapsed = collapsed;
+        // The list is drawn afresh in its other form, which holds rows of
+        // its own once the pointer is over it.
+        self.sidebar_state.release_list_hold();
+    }
+
     pub(super) fn update_chrome(&mut self, action: Action) -> Task<Message> {
         // Ending a hover is never refused: a dialog that opens while a tab is
         // hovered would otherwise leave it drawn hovered once it closes. Nor

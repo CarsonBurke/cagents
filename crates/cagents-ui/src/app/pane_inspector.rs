@@ -3,8 +3,9 @@
 //! A pane opens and closes its inspector independently of every other pane.
 //! Closed, the pane keeps only the toggle, floating over its content's
 //! top-right corner, so it takes no row of its own. Open, the inspector docks
-//! beside the pane's content, unless the pane is too narrow for both: such a
-//! pane closes its inspector by itself, and one reopened there covers the
+//! beside the pane's content, taking a part of the pane that [`width`] works
+//! out, unless the pane is too narrow for both: such a pane closes its
+//! inspector by itself, and one reopened there floats over a side of the
 //! pane's content instead of squeezing it. A pane closed only for being too
 //! narrow remembers that its inspector was open, so the inspector comes back
 //! when the pane widens and a restart in a smaller window loses nothing.
@@ -22,12 +23,17 @@
 
 use super::*;
 
+mod width;
+
+use width::{InspectorWidths, Place, WidthDrag, too_narrow_to_dock};
+
 /// The header control that shows or hides every pane's inspector.
 pub(super) const ALL_INSPECTORS_CONTROL_ID: &str = "inspectors.all";
 
-/// The narrowest a pane's content may become beside its docked inspector.
-/// A pane narrower than this and the inspector together closes it.
-pub(super) const PANE_CONTENT_MIN_WIDTH: f32 = 360.0;
+/// The narrowest a pane's content may become beside its docked inspector:
+/// enough for a readable line of chat. A pane narrower than this and a
+/// compact inspector together closes it.
+pub(super) const PANE_CONTENT_MIN_WIDTH: f32 = 400.0;
 
 /// The gap between the inspector's card and the edges of the pane it floats
 /// in.
@@ -41,6 +47,10 @@ pub(super) const CARD_PADDING: f32 = space::XS;
 /// where the toggle sits in the open card's toolbar, so opening the
 /// inspector leaves it in place.
 pub(super) const TOGGLE_INSET: f32 = CARD_GAP + CARD_PADDING;
+
+/// An inspector dragged narrower than this closes: well inside its narrowest
+/// width, so it takes a deliberate pull.
+const CLOSE_BELOW: f32 = design::INSPECTOR_MIN_WIDTH - 56.0;
 
 /// Content stops a standard gap before the floating toggle's leading edge,
 /// wherever the pane puts it.
@@ -172,6 +182,8 @@ pub(super) struct PaneInspectors {
     /// The pane whose overlay stepped aside for a file opened from it, so
     /// its content, not its toggle, takes the keyboard once the slide ends.
     uncovered: Option<CardId>,
+    /// The drag resizing an inspector, from its first step to its end.
+    drag: Option<WidthDrag>,
 }
 
 /// What an incremental sync of the inspectors depends on besides the durable
@@ -372,6 +384,24 @@ impl PaneInspectors {
 
     pub(super) fn opened_narrow(&self, card: CardId) -> bool {
         self.panes.get(&card).is_some_and(|pane| pane.opened_narrow)
+    }
+
+    /// Whether the pane gave up docking its inspector for want of room, so
+    /// it docks it again only with some to spare.
+    fn gave_up_docking(&self, card: CardId) -> bool {
+        self.panes
+            .get(&card)
+            .is_some_and(|pane| pane.narrowed || pane.opened_narrow)
+    }
+
+    /// Whether the pane's inspector is being dragged, which may have closed
+    /// it for now.
+    pub(super) fn is_dragged(&self, card: CardId) -> bool {
+        self.drag.is_some_and(|drag| drag.card == card)
+    }
+
+    pub(super) fn finish_drag(&mut self) {
+        self.drag = None;
     }
 
     pub(super) fn is_animating(&self) -> bool {
@@ -881,6 +911,7 @@ impl PaneInspectors {
             let present: HashSet<CardId> = cards.iter().copied().collect();
             self.panes.retain(|card, _| present.contains(card));
             self.constrained.retain(|card| present.contains(card));
+            self.drag = self.drag.filter(|drag| present.contains(&drag.card));
         }
     }
 
@@ -950,11 +981,12 @@ pub(super) fn with_closed_pane_inspector_view(
     let toggle = floating_toggle(toggle, f32::from_bits(props.trailing_gap_bits));
     let row = crate::interaction::with_inspector(content, iced::widget::Space::new().into());
     let front = crate::interaction::layer(spanning_space(), toggle);
+    let front = crate::interaction::layer(front, iced::widget::Space::new().into());
     crate::interaction::layer(row, front)
 }
 
-/// What stands in for the splitter's layer, which sizes the layer in front
-/// of it, where there is no splitter: space spanning the pane.
+/// What sizes the layers in front of a pane's content: space spanning the
+/// pane.
 fn spanning_space<'a>() -> Element<'a, Message> {
     iced::widget::Space::new()
         .width(Length::Fill)
@@ -981,31 +1013,50 @@ fn floating_toggle<'a>(toggle: Element<'a, Message>, trailing_gap: f32) -> Eleme
 }
 
 impl Cagents {
-    /// The width a pane gives its inspector: the one width every inspector
-    /// shares when docked, narrowed to leave room for content. An overlay
-    /// instead occupies the whole pane, including through its closing slide.
+    /// The width a pane gives its inspector, or would: a part of the pane
+    /// when docked, and a width of its own when floating over the content;
+    /// see [`InspectorWidths`].
     pub(super) fn pane_inspector_width(&self, card: CardId) -> f32 {
-        if self.pane_inspector_layout(card) == Some(InspectorLayout::Overlay)
-            && let Some(width) = pane_width(&self.workspace, card)
-        {
-            return width;
+        self.inspector_width_from(InspectorWidths::of(&self.settings), card)
+    }
+
+    /// The width the pane's inspector has while `widths` decide it.
+    fn inspector_width_from(&self, widths: InspectorWidths, card: CardId) -> f32 {
+        let place = self.inspector_place(card);
+        // A pane not measured yet is taken to have room.
+        let pane = pane_width(&self.workspace, card).unwrap_or(f32::MAX);
+        widths.width(pane, place)
+    }
+
+    /// Where the pane draws its inspector, or would if it were open.
+    fn inspector_place(&self, card: CardId) -> Place {
+        match self.pane_inspector_layout(card) {
+            Some(InspectorLayout::Overlay) => Place::Floating,
+            Some(InspectorLayout::Docked) => Place::Docked,
+            None if self.pane_too_narrow(card) => Place::Floating,
+            None => Place::Docked,
         }
-        let width = self
-            .settings
-            .inspector_width
-            .clamp(design::INSPECTOR_MIN_WIDTH, design::INSPECTOR_MAX_WIDTH);
-        pane_width(&self.workspace, card).map_or(width, |pane| {
-            width
-                .min(pane - PANE_CONTENT_MIN_WIDTH)
-                .max(design::INSPECTOR_MIN_WIDTH)
-                .min(pane)
-        })
+    }
+
+    /// Takes a step of a drag making the pane's inspector `width` wide.
+    /// Returns whether that changed any width.
+    pub(super) fn resize_pane_inspector(&mut self, card: CardId, width: f32) -> bool {
+        let Some(pane) = pane_width(&self.workspace, card) else {
+            return false;
+        };
+        let now = InspectorWidths::of(&self.settings);
+        let place = self.inspector_place(card);
+        let (drag, next) =
+            WidthDrag::step(self.pane_inspectors.drag, card, now, pane, place, width);
+        self.pane_inspectors.drag = Some(drag);
+        next.store(&mut self.settings);
+        next != now
     }
 
     /// Whether the pane is too narrow for its content and a docked
     /// inspector together.
     pub(super) fn pane_too_narrow(&self, card: CardId) -> bool {
-        pane_too_narrow(&self.workspace, card)
+        pane_too_narrow(&self.workspace, card, false)
     }
 
     /// How the pane draws its open inspector: beside its content, or, in a
@@ -1015,7 +1066,9 @@ impl Cagents {
             return None;
         }
         Some(
-            if self.pane_inspectors.opened_narrow(card) && self.pane_too_narrow(card) {
+            if self.pane_inspectors.opened_narrow(card)
+                && pane_too_narrow(&self.workspace, card, true)
+            {
                 InspectorLayout::Overlay
             } else {
                 InspectorLayout::Docked
@@ -1100,13 +1153,18 @@ impl Cagents {
         }
         // A deferred inspector is already open, so opening it expands it
         // without making the pane's choice, and putting it away defers it
-        // again.
-        if open && self.pane_inspectors.is_deferred(card) && !self.pane_inspectors.is_open(card) {
+        // again. A pane with just enough room docks it when asked to, though
+        // not by itself.
+        let narrow = self.pane_too_narrow(card);
+        if open
+            && narrow
+            && self.pane_inspectors.is_deferred(card)
+            && !self.pane_inspectors.is_open(card)
+        {
             return self.expand_pane_inspector(card);
         }
         let closing_overlay =
             !open && self.pane_inspector_layout(card) == Some(InspectorLayout::Overlay);
-        let narrow = self.pane_too_narrow(card);
         if !self.pane_inspectors.set_open(
             card,
             open,
@@ -1127,6 +1185,16 @@ impl Cagents {
                 .map(cosmic::Action::App)
         } else {
             Task::none()
+        }
+    }
+
+    /// Closes the pane's inspector as dragging it shut does: one floating
+    /// over the content goes back to what it was before it did.
+    pub(super) fn close_pane_inspector(&mut self, card: CardId) -> Task<Message> {
+        if self.pane_inspector_layout(card) == Some(InspectorLayout::Overlay) {
+            self.close_pane_inspector_overlay(card)
+        } else {
+            self.set_pane_inspector_open(card, false)
         }
     }
 
@@ -1345,6 +1413,13 @@ impl Cagents {
         let durable = &self.durable;
         let workspace = &self.workspace;
         let card_indices = &self.card_indices;
+        let gave_up: Vec<CardId> = self
+            .pane_inspectors
+            .constrained
+            .iter()
+            .copied()
+            .filter(|card| self.pane_inspectors.gave_up_docking(*card))
+            .collect();
         self.pane_inspectors.sync_incremental(
             durable,
             inputs,
@@ -1356,7 +1431,7 @@ impl Cagents {
                     .collect()
             },
             || workspace.order(),
-            |card| pane_too_narrow(workspace, card),
+            |card| pane_too_narrow(workspace, card, gave_up.contains(&card)),
             workspace.mounted_visibility().map(|(card, _)| card),
             |card| {
                 workspace
@@ -1423,15 +1498,10 @@ impl Cagents {
         let progress = self.pane_inspector_progress(card);
         let open = self.pane_inspectors.is_open(card);
         let space = || -> Element<'a, Message> { iced::widget::Space::new().into() };
-        let (docked, splitter, front): (
-            Element<'a, Message>,
-            Element<'a, Message>,
-            Element<'a, Message>,
-        ) = match layout {
-            None if toolbar_hosts_toggle => (space(), spanning_space(), space()),
+        let (docked, front): (Element<'a, Message>, Element<'a, Message>) = match layout {
+            None if toolbar_hosts_toggle => (space(), space()),
             None => (
                 space(),
-                spanning_space(),
                 floating_toggle(
                     self.pane_inspector_toggle(card, false),
                     self.card_trailing_gap(card),
@@ -1443,7 +1513,7 @@ impl Cagents {
                     width,
                     progress,
                 );
-                (panel, spanning_space(), space())
+                (panel, space())
             }
             Some(InspectorLayout::Overlay) => {
                 let panel = crate::interaction::reveal_width(
@@ -1473,17 +1543,22 @@ impl Cagents {
                     scrim = scrim.on_press(Message::ClosePaneInspector(card));
                 }
                 let scrim = crate::interaction::opaque(scrim);
-                (
-                    space(),
-                    spanning_space(),
-                    crate::interaction::layer(scrim, panel.into()),
-                )
+                (space(), crate::interaction::layer(scrim, panel.into()))
             }
         };
         // The card floats on the pane's surface, which `card_view` paints
         // under this row as a whole.
         let row = crate::interaction::with_inspector(content, docked);
-        let front = crate::interaction::layer(splitter, front);
+        let front = crate::interaction::layer(spanning_space(), front);
+        // The handle is in front of everything and outside the sliding panel,
+        // so a drag that closes the inspector still holds it, and can bring
+        // the inspector back.
+        let splitter = if layout.is_some() || self.pane_inspectors.is_dragged(card) {
+            self.pane_inspector_splitter(card, width, progress)
+        } else {
+            space()
+        };
+        let front = crate::interaction::layer(front, splitter);
         if layout == Some(InspectorLayout::Overlay) {
             crate::interaction::covering_layer(row, front)
         } else {
@@ -1491,19 +1566,25 @@ impl Cagents {
         }
     }
 
-    fn pane_inspector_splitter(&self, card: CardId, width: f32) -> Element<'_, Message> {
+    /// The handle resizing the pane's inspector, `width` wide and drawn
+    /// `progress` of the way open: down the middle of the gap between the
+    /// content and the card, as tall as the pane however short the card is.
+    fn pane_inspector_splitter(
+        &self,
+        card: CardId,
+        width: f32,
+        progress: f32,
+    ) -> Element<'_, Message> {
         let id = self.card_chrome.get(&card).map_or_else(
             || card_control_id(card, "inspector.resize"),
             |chrome| chrome.inspector_resize_id.clone(),
         );
-        // Dragged no wider than this pane leaves room for, so the width
-        // every inspector shares is one this pane can show.
-        let maximum =
-            pane_width(&self.workspace, card).map_or(design::INSPECTOR_MAX_WIDTH, |pane| {
-                (pane - PANE_CONTENT_MIN_WIDTH)
-                    .clamp(design::INSPECTOR_MIN_WIDTH, design::INSPECTOR_MAX_WIDTH)
-            });
-        Splitter::new(
+        let maximum = InspectorWidths::most(
+            pane_width(&self.workspace, card).unwrap_or(f32::MAX),
+            self.inspector_place(card),
+        );
+        let default_width = self.inspector_width_from(InspectorWidths::default(), card);
+        let splitter = Splitter::new(
             id,
             inspector::RESIZE_HANDLE_NAME,
             width,
@@ -1511,14 +1592,32 @@ impl Cagents {
             maximum,
             SplitterEdge::Leading,
             self.modal_is_open(),
-            |width| Message::ContextInspector(InspectorAction::Resize { width }),
+            move |width| Message::ContextInspector(InspectorAction::Resize { card, width }),
             || Message::ContextInspector(InspectorAction::ResizeFinished),
         )
-        .default_width(design::INSPECTOR_DEFAULT_WIDTH)
+        .default_width(default_width)
+        .closes(
+            !self.pane_inspectors.is_open(card),
+            0.0,
+            CLOSE_BELOW,
+            move |closed| {
+                Message::ContextInspector(InspectorAction::SetOpen {
+                    card,
+                    open: !closed,
+                })
+            },
+        )
         // The card's fill and shadow set it apart from the content; the
         // handle shows only while it is pointed at, held or focused.
-        .quiet()
-        .into()
+        .quiet();
+        widget::container(splitter)
+            .padding(Padding::ZERO.right(
+                (width * progress - (CARD_GAP + crate::splitter::WIDTH) / 2.0).max(0.0),
+            ))
+            .align_x(Alignment::End)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     }
 
     /// The gap between `card`'s inspector card and the pane's trailing
@@ -1534,9 +1633,7 @@ impl Cagents {
 
     /// The open inspector `width` wide, gaps included: a card floating on
     /// the pane, as tall as what it holds up to the pane's height, with
-    /// its toolbar and the toggle at its top. Docking puts the
-    /// inspector's resize handle on the card's leading edge, where it draws
-    /// nothing until it is pointed at.
+    /// its toolbar and the toggle at its top.
     fn pane_inspector_panel(
         &self,
         card: CardId,
@@ -1568,26 +1665,9 @@ impl Cagents {
                 .padding(Padding::ZERO.left(CARD_GAP))
                 .width(Length::Fill)
                 .into();
-        // The handle stands in the gap before the card, along its straight
-        // edge between the corners, so its accent never crosses the card.
-        let handle: Element<'_, Message> = if layout == InspectorLayout::Docked {
-            widget::container(self.pane_inspector_splitter(card, width))
-                .padding(
-                    Padding::ZERO
-                        .top(design::RADIUS_M)
-                        .bottom(design::RADIUS_M)
-                        .left((CARD_GAP - crate::splitter::WIDTH) / 2.0),
-                )
-                .height(Length::Fill)
-                .into()
-        } else {
-            iced::widget::Space::new().into()
-        };
         // Only the card stops the pointer; below it, an overlay's scrim
         // takes the press.
-        widget::container(crate::interaction::opaque(crate::interaction::layer(
-            surface, handle,
-        )))
+        widget::container(crate::interaction::opaque(surface))
         .id(card_control_id(card, "inspector.panel"))
         .padding(Padding::ZERO.top(CARD_GAP).bottom(CARD_GAP).right(trailing))
         .align_y(Alignment::Start)
@@ -1630,12 +1710,12 @@ fn pane_width(workspace: &crate::workspace::Workspace, card: CardId) -> Option<f
         .filter(|width| *width > 0.0)
 }
 
-/// Whether the pane is too narrow for its content beside the narrowest
-/// inspector. A wider inspector narrows itself to fit instead, so dragging
-/// one wider never closes another.
-fn pane_too_narrow(workspace: &crate::workspace::Workspace, card: CardId) -> bool {
-    pane_width(workspace, card)
-        .is_some_and(|pane| pane < design::INSPECTOR_MIN_WIDTH + PANE_CONTENT_MIN_WIDTH)
+/// Whether the pane is too narrow for its content beside a compact
+/// inspector, `held` saying whether it already gave its docked one up; see
+/// [`too_narrow_to_dock`]. A wider inspector narrows itself to fit instead,
+/// so dragging one wider never closes another.
+fn pane_too_narrow(workspace: &crate::workspace::Workspace, card: CardId, held: bool) -> bool {
+    pane_width(workspace, card).is_some_and(|pane| too_narrow_to_dock(pane, held))
 }
 
 /// The floating toggle's surface: the pane's background, so the content it
