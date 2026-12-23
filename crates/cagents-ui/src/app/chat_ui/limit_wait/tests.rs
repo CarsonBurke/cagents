@@ -9,6 +9,7 @@ use crate::ui_controls::Calendar;
 use jiff::{Timestamp, tz::TimeZone};
 
 const NOW: &str = "2026-12-02T12:00:00Z";
+const NOW_MS: u64 = 1_796_212_800_000;
 /// At 15:30 that day.
 const RESET_MS: u64 = 1_796_225_400_000;
 
@@ -40,7 +41,8 @@ fn answer(app: &mut Cagents, target: Target, answer: Result<Vec<LimitWaitView>, 
     drop(app.handle_chat_ui(Action::LimitWaitRead(target, asked, answer)));
 }
 
-/// What the notice says at `now`, with the buttons it can be answered by.
+/// What the notice announces at `now`, with the names of the buttons it can be
+/// answered by.
 fn notice(app: &Cagents, target: Target, now: &str, width: f32) -> Option<(String, Vec<String>)> {
     let mut view = app
         .chat_runtime(target)
@@ -65,7 +67,10 @@ fn notice(app: &Cagents, target: Target, now: &str, width: f32) -> Option<(Strin
                 "{label} fits {width} px: {bounds:?}"
             );
             buttons.push(label);
-        } else if let Some(text) = node.value().or(node.label()) {
+        } else if node.live().is_some()
+            && let Some(text) = node.value().or(node.label())
+        {
+            // A button's own text is no part of what the notice announces.
             words.push(text.to_owned());
         }
     }
@@ -208,12 +213,16 @@ fn said_item(id: &str, role: chat::Role, text: &str) -> Arc<chat::Item> {
     })
 }
 
-/// The chat's turn ends on a usage limit, which its agent also says.
+/// The turn of a chat on screen ends at [`NOW`] on a usage limit, which its
+/// agent also says.
 fn stopped_by_limit(app: &mut Cagents, target: Target) {
-    let handle = chat_runtime(app, target.card).handle().unwrap().clone();
+    // A chat nobody sees works out no notices.
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.show(true);
+    let handle = runtime.handle().unwrap().clone();
     super::super::tests::publish(app, target, &handle, |snapshot| {
         snapshot.busy = false;
-        snapshot.finished_at = chat::now_ms();
+        snapshot.finished_at = Some(NOW_MS);
         snapshot.error = Some(REPORT.into());
         snapshot.items = vec![
             said_item("ask", chat::Role::User, "Carry on"),
@@ -261,7 +270,14 @@ fn a_limit_is_said_in_one_place() {
         words,
         "Work has reached its weekly limit. Continues by itself today at 15:30, when it resets."
     );
-    assert_eq!(buttons, ["Try now", "Don’t continue", "Details"]);
+    assert_eq!(
+        buttons,
+        [
+            "Try now",
+            "Don’t continue",
+            "Show technical details for Codex weekly limit reached"
+        ]
+    );
 
     drop(app.ask_limit_wait(target));
     answer(&mut app, target, Ok(Vec::new()));

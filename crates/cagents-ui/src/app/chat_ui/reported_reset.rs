@@ -178,14 +178,15 @@ mod tests {
         let now = at("2026-12-02T12:00:00Z");
         let said = at("2026-12-02T11:00:00Z");
         for (words, moment, day) in [
+            // A zone without daylight time reads the same whatever rules are installed.
             (
-                "Dec 8, 8am (America/Vancouver)",
-                "2026-12-08T16:00:00Z",
+                "Dec 8, 8am (America/Phoenix)",
+                "2026-12-08T15:00:00Z",
                 false,
             ),
             (
-                "Nov 8, 8am (America/Vancouver)",
-                "2026-11-08T16:00:00Z",
+                "Nov 8, 8am (America/Phoenix)",
+                "2026-11-08T15:00:00Z",
                 false,
             ),
             // Written in December of the year before.
