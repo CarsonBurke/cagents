@@ -184,6 +184,13 @@ fn run<E: ProcessExecutor>(
             worktree,
             operation,
         } => RepositoryReply::Review(operation.answer(service, &worktree, cancellation)),
+        RepositoryRequest::WorkRange {
+            worktree,
+            base,
+            head,
+        } => {
+            RepositoryReply::WorkRange(service.work_range(&worktree, &base, &head, cancellation)?)
+        }
     })
 }
 

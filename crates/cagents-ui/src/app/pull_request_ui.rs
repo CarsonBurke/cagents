@@ -94,11 +94,12 @@ pub enum Action {
     /// A shown inspector's conversation's pull requests changed.
     Conversation(conversation::Watch),
     /// Open a listed pull request, in the review pane or on GitHub as the
-    /// settings choose.
+    /// settings choose. The pane shows its description, or its `changes`.
     Open {
         repository: GitHubRepoKey,
         number: u64,
         url: Url,
+        changes: bool,
     },
     /// Open the uncommitted changes of the worktree at `path`, from its row
     /// in `card`'s inspector.
@@ -570,11 +571,12 @@ impl Cagents {
                 repository,
                 number,
                 url,
+                changes,
             } => {
                 // It is what the user asked for last.
                 self.pull_request_inspector.unread_review = None;
                 match self.reviewable_project(&repository) {
-                    Some(project) => self.review_pull_request(project, number),
+                    Some(project) => self.review_pull_request(project, number, changes),
                     None => self.open_clicked_link(url),
                 }
             }
@@ -1346,6 +1348,7 @@ mod tests {
                 "https://listed-inspector.invalid/o/r/pull/{number}"
             ))
             .unwrap(),
+            changes: false,
         }
     }
 

@@ -870,6 +870,26 @@ fn review_navigation_preserves_drafts_and_blocks_unresolved_writes() {
     assert!(!state.can_mutate_discussion());
 }
 
+/// A write under way keeps its review open, and what was asked of the one
+/// that didn't open must not move it either.
+#[test]
+fn a_review_that_stays_open_for_its_write_keeps_its_file() {
+    use crate::pull_request_review::Action as ReviewAction;
+
+    let mut state = ready().with_descriptions(false);
+    state.discussion.busy = true;
+    for action in [
+        ReviewAction::ShowDescription(2),
+        ReviewAction::ReviewChanges(2),
+        ReviewAction::ResumeReview(2),
+    ] {
+        drop(state.update(ReviewAction::Open(target(2))));
+        drop(state.update(action));
+        assert_eq!(state.target.as_ref().unwrap().pull_request.number, 1);
+        assert_eq!(state.selected(), Some(&RepoPath::parse("file.rs").unwrap()));
+    }
+}
+
 #[test]
 fn queued_gutter_action_cannot_create_a_draft_for_a_replaced_target() {
     let mut state = ready();
@@ -1208,6 +1228,20 @@ fn thread_index_keeps_sides_and_outdated_discussions_separate() {
     drop(state.update_discussion(Action::Reply("right".into())));
     assert!(state.composer_at("file.rs", None, None, true, Some([0, 0])));
     assert!(!state.composer_at("file.rs", None, None, true, Some([7, 7])));
+    assert_eq!(state.draft_path(), Some("file.rs"));
+}
+
+/// A comment stays where it was started while the review shows another file
+/// or its description, so the list of files says where that is.
+#[test]
+fn a_comment_not_sent_stays_with_its_file() {
+    let mut state = ready();
+    assert_eq!(state.draft_path(), None);
+    drop(state.update_discussion(Action::Begin(anchor())));
+    state.selected = None;
+    assert_eq!(state.draft_path(), Some("file.rs"));
+    drop(state.update_discussion(Action::Cancel));
+    assert_eq!(state.draft_path(), None);
 }
 
 #[test]

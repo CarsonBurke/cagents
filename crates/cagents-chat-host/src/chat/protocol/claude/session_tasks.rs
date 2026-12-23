@@ -152,6 +152,11 @@ impl Claude {
             .clone()
             .filter_map(|task| task["parent_task_id"].as_str())
             .collect::<HashSet<_>>();
+        self.background_commands = activity
+            .clone()
+            .filter(|task| string(task, "task_type") == "local_bash")
+            .map(|task| chat::short_name([string(task, "description")]).unwrap_or_default())
+            .collect();
         self.level_activity = activity
             .filter_map(|task| task["task_id"].as_str())
             .map(str::to_owned)

@@ -1000,10 +1000,7 @@ impl Actor {
                 &command,
                 ActorCommand::Provider {
                     run: None,
-                    command: Command::Prompt {
-                        mode: super::super::PromptMode::Send,
-                        ..
-                    },
+                    command: Command::Prompt { .. },
                     ..
                 }
             );
@@ -1533,9 +1530,13 @@ impl Actor {
                     {
                         self.first_model_reply = Some(reply);
                     } else if let Some(request) = prompt_request.filter(|_| result.is_ok()) {
-                        // A session change can retire the previous request
-                        // without certifying its outcome.
-                        drop(self.prompt_reply.replace((request, reply)));
+                        // A provider need not answer every request, such as
+                        // one a session change retired. The oldest goes
+                        // first, its outcome unknown.
+                        if self.prompt_replies.len() == MAX_PROMPT_REPLIES {
+                            self.prompt_replies.pop_front();
+                        }
+                        self.prompt_replies.push_back((request, reply));
                     } else if result.is_ok()
                         && courier_steer
                         && self.adapter.courier_steer_pending()
@@ -2583,9 +2584,11 @@ impl Actor {
         }
         if let Some(PromptAcknowledgement::Settled { request, result }) =
             step.prompt_acknowledgement
-            && let Some((_, reply)) = self
-                .prompt_reply
-                .take_if(|(pending, _)| *pending == request)
+            && let Some(index) = self
+                .prompt_replies
+                .iter()
+                .position(|(pending, _)| *pending == request)
+            && let Some((_, reply)) = self.prompt_replies.remove(index)
         {
             let _ = reply.send(result.map_err(Rejection::Refused));
         }
@@ -2981,6 +2984,11 @@ impl Actor {
             self.published_schedule = state.schedule.clone();
             state.schedule.outline()
         });
+        let commands = (state.background_commands != self.published_commands).then(|| {
+            self.published_commands
+                .clone_from(&state.background_commands);
+            state.background_commands.clone()
+        });
         drop(state);
         self.adapter.maintain_turn_outcome(unknown);
         let baselined = std::mem::replace(&mut self.attention_baselined, true);
@@ -3008,6 +3016,9 @@ impl Actor {
                 generation,
                 schedule,
             });
+        }
+        if let Some(commands) = commands {
+            (self.notify)(Update::BackgroundCommands(commands));
         }
         if became_ready {
             (self.notify)(Update::Ready);
