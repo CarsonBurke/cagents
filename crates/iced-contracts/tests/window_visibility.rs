@@ -237,18 +237,17 @@ fn occluded_window_defers_rebuilds_and_preserves_cache_until_visible() {
     // Repeated updates while still occluded keep the exact parked cache and
     // run zero builds.
     for _ in 0..5 {
-        built =
-            rebuild_interfaces(Vec::<(u32, Cache)>::new(), &mut deferred, |_, cache| {
-                if vis.skips_frames() {
-                    InterfaceDecision::Deferred(cache)
-                } else {
-                    builds += 1;
-                    InterfaceDecision::Built(Built {
-                        cache,
-                        version: builds,
-                    })
-                }
-            });
+        built = rebuild_interfaces(Vec::<(u32, Cache)>::new(), &mut deferred, |_, cache| {
+            if vis.skips_frames() {
+                InterfaceDecision::Deferred(cache)
+            } else {
+                builds += 1;
+                InterfaceDecision::Built(Built {
+                    cache,
+                    version: builds,
+                })
+            }
+        });
     }
     assert_eq!(builds, 1);
     assert!(built.is_empty());
@@ -422,10 +421,9 @@ fn deferred_interface_edge_cases_cover_missing_reload_unhide_and_pruning() {
     // cached entry takes precedence over a stale deferred entry for the same ID.
     deferred.insert(4, 40);
     deferred.insert(5, 500);
-    let rebuilt: FxHashMap<u32, u32> =
-        rebuild_interfaces([(5, 50)], &mut deferred, |_, cache| {
-            InterfaceDecision::Built(cache + 1)
-        });
+    let rebuilt: FxHashMap<u32, u32> = rebuild_interfaces([(5, 50)], &mut deferred, |_, cache| {
+        InterfaceDecision::Built(cache + 1)
+    });
     assert!(deferred.is_empty());
     assert_eq!(rebuilt.get(&4), Some(&41));
     assert_eq!(rebuilt.get(&5), Some(&51));

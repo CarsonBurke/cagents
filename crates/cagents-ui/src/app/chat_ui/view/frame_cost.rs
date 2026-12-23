@@ -509,7 +509,10 @@ fn a_streaming_chat_lays_each_frame_out_once() {
                     relayouts.push(format!("reply {index} chunk {chunk}: {source}"));
                 }
             }
-            for output in [None, Some("a line of the output\n".repeat(4 * index + 1))] {
+            for output in [
+                None,
+                Some("a line of the output\n".repeat([3, 30, 400][index % 3])),
+            ] {
                 let running = output.is_none();
                 let command = item(
                     format!("command-{index}"),
