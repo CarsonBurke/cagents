@@ -253,3 +253,11 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git diff --exit-code
           git diff --cached --exit-code
+
+      - name: Measure what others wrote
+        if: always() && steps.plan.outputs.needed == 'true'
+        run: |
+          cargo clean --offline --profile test --workspace
+          rm -rf target/debug/incremental
+          du -sm target
+          for level in 3 10; do time tar -C target -cf - . | zstd -$level -T0 -q > "$RUNNER_TEMP/deps.zst"; echo "level $level: $(stat -c %s "$RUNNER_TEMP/deps.zst") bytes"; done
