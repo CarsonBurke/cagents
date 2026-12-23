@@ -2169,6 +2169,7 @@ fn both_halves_of_a_ref_listing_name_a_remote_the_same_way() {
         remote_refs: refs.remote.clone(),
         remote_heads: refs.remote_heads.clone(),
         operation: None,
+        upstream_replaced: false,
     };
     assert_eq!(
         snapshot
@@ -3827,6 +3828,20 @@ fn mutation_locks_serialize_one_common_directory_and_release_it() {
     assert!(entered.load(Ordering::Acquire));
     // Released keys are not retained for the life of the session.
     assert_eq!(locks.tracked_keys(), 0);
+}
+
+#[test]
+fn a_cancelled_wait_leaves_the_lock_to_the_next() {
+    let locks = MutationLocks::new();
+    let key = Path::new("/repo/.git");
+    let cancellation = CancellationToken::new();
+    let first = locks.lock_unless_cancelled(key, &cancellation).unwrap();
+    cancellation.cancel();
+    assert!(locks.lock_unless_cancelled(key, &cancellation).is_none());
+    assert_eq!(locks.tracked_keys(), 1, "its holder's");
+    drop(first);
+    assert_eq!(locks.tracked_keys(), 0);
+    drop(locks.lock(key));
 }
 
 #[test]

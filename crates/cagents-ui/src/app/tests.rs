@@ -12926,7 +12926,9 @@ fn a_push_fetch_or_pull_that_works_clears_only_its_own_earlier_refusal() {
         let id = app.begin_mutation(&key, *kind, None).unwrap();
         source_control_mutated(&mut app, &key, id, None, false);
         assert!(!app.notices.has(notice.clone()));
-        assert_eq!(app.notices.len(), 2 - position);
+        for (_, _, later) in &kinds[position + 1..] {
+            assert!(app.notices.has(later.clone()), "another action's stays");
+        }
     }
 }
 

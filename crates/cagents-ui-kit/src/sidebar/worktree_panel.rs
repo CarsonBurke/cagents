@@ -3253,7 +3253,7 @@ fn upload_control_scoped<'a>(
 }
 
 /// Pull when the last fetch found commits to pull, else Fetch, which finds
-/// them. `None` for a branch with no upstream to pull from.
+/// them. Commits the branch replaced are not for pulling. `None` for a branch with no upstream to pull from.
 fn download_control<'a>(
     state: &SidebarState,
     source: &'a SourceControlModel,
@@ -3267,7 +3267,9 @@ fn download_control<'a>(
     let remote = || target.remote().to_owned();
     let idle = !modal_open && !source.busy();
     let (icon, label, action) = match source.tracking {
-        TrackingState::Compared { ahead, behind, .. } if behind > 0 => {
+        TrackingState::Compared { ahead, behind, .. }
+            if behind > 0 && !source.upstream_replaced =>
+        {
             let label = format!(
                 "Pull {} from {}",
                 digest::commits(behind),
@@ -3293,7 +3295,7 @@ fn download_control<'a>(
             }
         }
         _ => (
-            Icon::Refresh,
+            Icon::Fetch,
             format!("Fetch from {}", target.remote()),
             SidebarAction::Fetch {
                 key: key.clone(),
@@ -3304,7 +3306,7 @@ fn download_control<'a>(
     let pulls = icon == Icon::Download;
     let mut control = crate::ui_controls::icon_button(icon, label)
         .selected(pulls && state.asks_how_to_pull(key))
-        .id(scope.entity("panel.pull", key.worktree_id));
+        .id(pull_focus_id(scope, key));
     if dense {
         control = control.dense();
     }
@@ -3322,7 +3324,9 @@ fn download_control<'a>(
 
 /// How to join a branch and its upstream when each has commits the other
 /// doesn't. Beneath a push the remote `refused`, whose reason already says
-/// so, only the choice is drawn, and it goes with the reason.
+/// so, only the choice is drawn, and it goes with the reason. Where the branch
+/// replaced what the remote has, that is said instead: either choice would
+/// bring it back.
 fn pull_choice<'a>(
     source: &'a SourceControlModel,
     refused: bool,
@@ -3336,6 +3340,17 @@ fn pull_choice<'a>(
         return None;
     }
     let destination = digest::destination(target);
+    let caption =
+        |text: String| design::caption(text).wrapping(cosmic::iced::widget::text::Wrapping::Word);
+    if source.upstream_replaced {
+        return refused.then(|| {
+            caption(format!(
+                "{} replaced commits that {destination} still has, as amending or rebasing does, and pulling would bring them back. If nobody else has pushed there, “git push --force-with-lease” in a terminal replaces them there too.",
+                branch.as_str()
+            ))
+            .into()
+        });
+    }
     let standing = match source.tracking {
         _ if refused => None,
         TrackingState::Compared { ahead, behind, .. } if ahead > 0 && behind > 0 => Some(format!(
@@ -3347,21 +3362,27 @@ fn pull_choice<'a>(
         // It was answered some other way, as by an agent.
         _ => return None,
     };
-    let choice = |id: Id, label: &'static str, tip: String, how: PullHow| {
+    let uncommitted = source.has_tracked_changes();
+    let choice = |label: &'static str, tip: String, how: PullHow| {
+        let button = crate::ui_controls::button::secondary(label)
+            .compact()
+            .name(tip.clone())
+            .id(pull_how_focus_id(scope, key, how));
+        if uncommitted && how == PullHow::Rebase {
+            return button
+                .disabled_reason("Commit your changes to rebase")
+                .into();
+        }
         crate::interaction::tooltip(
-            crate::ui_controls::button::secondary(label)
-                .compact()
-                .name(tip.clone())
-                .id(id)
-                .on_press_maybe(gated(
-                    SidebarAction::Pull {
-                        key: key.clone(),
-                        branch: branch.clone(),
-                        remote: target.remote().to_owned(),
-                        how,
-                    },
-                    modal_open || source.busy(),
-                )),
+            button.on_press_maybe(gated(
+                SidebarAction::Pull {
+                    key: key.clone(),
+                    branch: branch.clone(),
+                    remote: target.remote().to_owned(),
+                    how,
+                },
+                modal_open || source.busy(),
+            )),
             tip,
         )
     };
@@ -3369,13 +3390,11 @@ fn pull_choice<'a>(
         .spacing(space::XS)
         .align_y(Alignment::Center)
         .push(choice(
-            pull_choice_focus_id(scope, key),
             "Rebase",
-            format!("Put this branch’s commits on top of {destination}"),
+            format!("Rebase this branch’s commits onto {destination}"),
             PullHow::Rebase,
         ))
         .push(choice(
-            scope.entity("panel.pull.merge", key.worktree_id),
             "Merge",
             format!("Merge {destination} into this branch"),
             PullHow::Merge,
@@ -3390,11 +3409,10 @@ fn pull_choice<'a>(
                 ))
         }));
     Some(
-        widget::column::with_capacity(2)
+        widget::column::with_capacity(3)
             .spacing(space::XS)
-            .push_maybe(standing.map(|standing| {
-                design::caption(standing).wrapping(cosmic::iced::widget::text::Wrapping::Word)
-            }))
+            .push_maybe(standing.map(caption))
+            .push_maybe(uncommitted.then(|| caption("Commit your changes to rebase.".to_owned())))
             .push(choices)
             .into(),
     )

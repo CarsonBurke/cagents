@@ -278,11 +278,17 @@ The Source control and Files views:
   Beside push is **Fetch**, which asks the remote for new commits, or **Pull**
   once there are some. If the branch has commits of its own too, Pull asks
   whether to rebase or merge. When a push is refused because the remote has
-  commits you don't, the same choice appears under the error.
+  commits you don't, the same choice appears under the error. Files both sides
+  changed show as conflicts, with **Continue** and **Abort**. Pulling never
+  stashes: Git won't rebase until your changes are committed, and won't merge
+  over a file you have changed. If you amended or rebased commits that were
+  already pushed, pulling would bring the old ones back, so it isn't offered.
   A running Git command keeps its progress and blocks another command in that
   worktree until it finishes, including after leaving and returning. Files you
-  stage or unstage during a push, or while others are being staged, wait their
-  turn instead.
+  stage or unstage during a push or fetch, or while others are being staged,
+  wait their turn instead. **Cancel** stops a commit, push or fetch. Cancelling
+  a pull stops its fetch; once the commits have arrived, Git finishes joining
+  them, unless a hook keeps it waiting, and then the pull is undone.
   `Ctrl+Enter` commits when either field is focused and staged changes are ready.
 
 File lists support **Tree** and **Flat** modes, and filters open from their

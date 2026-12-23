@@ -1026,6 +1026,25 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let remotes = remote_records(&remotes_command, remotes)?;
         let parsed = parse_refs(&refs.stdout);
         let refs = invalid_output(parsed, refs)?;
+        let diverged = matches!(
+            status.tracking,
+            TrackingState::Compared { ahead, behind, .. } if ahead > 0 && behind > 0
+        );
+        let branch = status
+            .branch()
+            .filter(|_| diverged)
+            .and_then(|name| ValidatedBranchName::parse(name).ok());
+        let upstream_replaced = match branch {
+            Some(branch) => match self.upstream_was_replaced(worktree, &branch, cancellation) {
+                Ok(replaced) => replaced,
+                Err(error) if cancellation.is_cancelled() => return Err(error),
+                Err(error) => {
+                    tracing::warn!(%error, "could not tell whether the branch replaced its upstream");
+                    false
+                }
+            },
+            None => false,
+        };
 
         Ok(RepositorySnapshot {
             status,
@@ -1035,7 +1054,32 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             remote_refs: refs.remote,
             remote_heads: refs.remote_heads,
             operation,
+            upstream_replaced,
         })
+    }
+
+    /// Whether `branch`'s upstream still has a commit that `branch`, the one
+    /// checked out, was at and no longer has, by the branch's reflog.
+    pub fn upstream_was_replaced(
+        &self,
+        worktree: &Path,
+        branch: &ValidatedBranchName,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, RepositoryError> {
+        /// How far back in the reflog to look.
+        const MOVES: &str = "--max-count=1000";
+        let lines = |arguments: &[&str]| {
+            self.run_checked(
+                &self.git_read(worktree, arguments.iter().copied()),
+                cancellation,
+            )
+        };
+        let theirs = lines(&["rev-list", MOVES, "HEAD..@{upstream}"])?.stdout;
+        let theirs: HashSet<_> = theirs.split(|byte| *byte == b'\n').collect();
+        let was_at = lines(&["rev-list", "--walk-reflogs", MOVES, &branch.full_ref()])?.stdout;
+        Ok(was_at
+            .split(|byte| *byte == b'\n')
+            .any(|oid| !oid.is_empty() && theirs.contains(oid)))
     }
 
     /// The remotes configured for one worktree.

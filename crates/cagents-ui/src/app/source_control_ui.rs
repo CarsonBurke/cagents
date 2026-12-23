@@ -464,7 +464,9 @@ impl Cagents {
         else {
             return ControlFlow::Break(Task::none());
         };
-        let notice_key = match mutation.kind {
+        let kind = mutation.queue.behind.unwrap_or(mutation.kind);
+        let fetched = kind == MutationKind::Fetch && report.is_none();
+        let notice_key = match kind {
             MutationKind::Commit => Some(NoticeKey::GitCommit(key.clone())),
             MutationKind::Push => Some(NoticeKey::GitPush(key.clone())),
             MutationKind::Fetch => Some(NoticeKey::GitFetch(key.clone())),
@@ -541,6 +543,10 @@ impl Cagents {
             // otherwise keep calling for attention. Path selections are not
             // captured here, so the other Git actions keep their notices.
             self.resolve_notice(notice_key);
+        }
+        if fetched {
+            // It may have found nothing, and then nothing else would change.
+            self.status = Some(TransientNotice::success("Fetched the remote’s commits"));
         }
         // Navigation does not cancel Git. Only this exact completion
         // releases the worktree, then the index is read afresh.
@@ -1169,6 +1175,7 @@ mod tests {
             remote_refs: Vec::new(),
             remote_heads: Vec::new(),
             operation: None,
+            upstream_replaced: false,
         }
     }
 

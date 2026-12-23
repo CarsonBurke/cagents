@@ -1015,15 +1015,13 @@ impl Cagents {
                 })
             }
             SidebarAction::TogglePullChoice { key } => {
-                let asks = self.sidebar_state.asks_how_to_pull(&key);
-                if asks {
-                    widget::text_input::focus(sidebar::pull_choice_focus_id(
-                        self.inspector_panel_scope(),
-                        &key,
-                    ))
-                } else {
-                    Task::none()
-                }
+                let scope = self.inspector_panel_scope();
+                widget::text_input::focus(match self.source_control_model(&key) {
+                    Some(source) if self.sidebar_state.asks_how_to_pull(&key) => {
+                        sidebar::pull_choice_focus_id(scope, source)
+                    }
+                    _ => sidebar::pull_focus_id(scope, &key),
+                })
             }
             SidebarAction::AmendChanged { key, .. } => self.load_amended_message(&key),
             SidebarAction::CancelMutation { key } => {

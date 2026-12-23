@@ -126,6 +126,7 @@ impl SourceControlModel {
             error: None,
             staged_count: 0,
             operation: None,
+            upstream_replaced: false,
             files: Vec::new(),
             ignored_directory_errors: BTreeMap::new(),
             groups: Vec::new(),
@@ -242,6 +243,7 @@ impl SourceControlModel {
             error: None,
             staged_count,
             operation: snapshot.operation.clone(),
+            upstream_replaced: snapshot.upstream_replaced,
             files,
             ignored_directory_errors: snapshot.files.ignored_directory_errors.clone(),
             groups,
@@ -459,6 +461,16 @@ impl SourceControlModel {
         self.upstream.is_some() && self.up_to_date
     }
 
+    /// Whether a file Git tracks has changes to commit, which Git refuses to
+    /// rebase over. It looks past those inside a submodule.
+    pub fn has_tracked_changes(&self) -> bool {
+        self.groups
+            .iter()
+            .filter(|group| group.area != ChangeArea::Untracked)
+            .flat_map(|group| group.rows())
+            .any(|row| !row.entry.submodule)
+    }
+
     /// Whether another stage or unstage would be taken now: with nothing
     /// running, or queued behind a mutation that leaves the working tree's
     /// changes as the user sees them.
@@ -481,7 +493,12 @@ impl SourceControlModel {
                 .index_clicks
                 .as_ref()
                 .is_some_and(|clicks| clicks.contains(area, path));
-        if clicked && self.mutation == Some(MutationKind::Push) {
+        if clicked
+            && matches!(
+                self.mutation,
+                Some(MutationKind::Push | MutationKind::Fetch)
+            )
+        {
             return Some("Waiting…");
         }
         (clicked || self.settled_clicks.contains(area, path)).then_some(match area {
@@ -534,6 +551,12 @@ impl SourceControlModel {
         // which a read does afresh each time some settle.
         next.index_clicks = self.index_clicks.clone();
         next.error = self.error.clone();
+        if next.branch != self.branch
+            && let Some(problem) = &mut next.error
+        {
+            // It was another branch the remote was ahead of.
+            problem.behind = false;
+        }
         next.commit_changes = self.commit_changes.clone();
         // The loading placeholder between two snapshots has not read `HEAD`
         // yet, and that gap must not look like a `HEAD` that moved.
@@ -1030,9 +1053,9 @@ impl Cause {
         let refusal = push_refusal(&lines);
         let behind = refusal == Some(PushRefusal::Behind);
         match refusal {
-            Some(PushRefusal::Behind) => summary.push(
-                "The remote branch has commits this one doesn’t. Merge or rebase onto them, then push again.",
-            ),
+            Some(PushRefusal::Behind) => {
+                summary.push("The remote branch has commits this one doesn’t.")
+            }
             Some(PushRefusal::Other(reason)) => summary.push(reason),
             None => {}
         }
@@ -1475,7 +1498,13 @@ pub fn mutation_report(
         Err(error) => Some(MutationReport::new(
             operation,
             MutationReportOutcome::Failed,
-            Cause::said(error),
+            Cause::said(match crate::device::selected() {
+                Some(device) if crate::repository::predates_request(&error) => format!(
+                    "{0} has an older cagents that can’t do this. Update {0} from the device banner, then try again.",
+                    device.name
+                ),
+                _ => error,
+            }),
         )),
     }
 }

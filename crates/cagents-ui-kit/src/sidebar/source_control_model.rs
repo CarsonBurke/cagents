@@ -632,6 +632,8 @@ pub struct SourceControlModel {
     pub staged_count: usize,
     /// The merge, rebase, cherry-pick or revert the worktree stopped in.
     pub operation: Option<InProgressOperation>,
+    /// See [`crate::repository::RepositorySnapshot::upstream_replaced`].
+    pub upstream_replaced: bool,
     pub files: Vec<FileRow>,
     pub(super) ignored_directory_errors: BTreeMap<RepoPath, String>,
     pub(super) groups: Vec<ChangeGroup>,

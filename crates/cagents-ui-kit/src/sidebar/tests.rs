@@ -6180,6 +6180,7 @@ fn the_panel_fetches_pulls_or_asks_how_to() {
     let mut state = panel_state(&panel_model());
     let standing = |ahead, behind| {
         let mut snapshot = snapshot();
+        snapshot.status.entries.clear();
         snapshot.status.tracking = TrackingState::Compared {
             upstream: "refs/remotes/origin/main".into(),
             ahead,
@@ -6236,6 +6237,18 @@ fn the_panel_fetches_pulls_or_asks_how_to() {
     let mut busy = diverged.clone();
     busy.set_mutation(Some(MutationKind::Stage));
     assert_eq!(pulls(&shows(&busy, &state).1), []);
+    // Git refuses to rebase over uncommitted changes, so it isn't offered.
+    let mut edited = snapshot();
+    edited.status.tracking = diverged.tracking.clone();
+    edited.status.entries = vec![changed(
+        repo_path("a.rs"),
+        ChangeArea::Unstaged,
+        ChangeKind::Modified,
+        None,
+    )];
+    let (names, uncommitted) = shows(&SourceControlModel::ready(main_key(), &edited), &state);
+    assert_eq!(pulls(&uncommitted), [PullHow::Merge]);
+    assert!(says(&names, "Commit your changes to rebase."), "{names:?}");
     // Someone else joined them meanwhile, so nothing is left to ask.
     assert_eq!(pulls(&shows(&standing(3, 0), &state).1), []);
 
@@ -6253,21 +6266,48 @@ fn the_panel_fetches_pulls_or_asks_how_to() {
 fn a_push_refused_for_missing_commits_offers_to_pull_them() {
     let renderer = headless_renderer();
     let state = panel_state(&panel_model());
-    let offered = |behind| {
-        let mut model = panel_model();
-        model.source_control.as_mut().unwrap().error = Some(MutationProblem {
+    let clean = |branch: &str, replaced| {
+        let mut snapshot = snapshot();
+        snapshot.status.entries.clear();
+        snapshot.upstream_replaced = replaced;
+        if let HeadState::Branch { name, .. } = &mut snapshot.status.head {
+            *name = branch.into();
+        }
+        SourceControlModel::ready(main_key(), &snapshot)
+    };
+    let refused = |mut source: SourceControlModel, behind| {
+        source.error = Some(MutationProblem {
             headline: "Couldn't push.".into(),
             cause: String::new(),
             output: None,
             behind,
         });
-        frame_enter_presses(&renderer, git_panel(&model, &state, 380.0, false))
+        source
+    };
+    let shows = |source: SourceControlModel| {
+        let mut model = panel_model();
+        model.source_control = Some(source);
+        let pulls = frame_enter_presses(&renderer, git_panel(&model, &state, 380.0, false))
             .into_iter()
             .filter(|action| matches!(action, SidebarAction::Pull { .. }))
-            .count()
+            .count();
+        let names = accessible_names(&renderer, git_panel(&model, &state, 380.0, false));
+        (pulls, names.join("\n"))
     };
-    assert_eq!(offered(true), 2);
-    assert_eq!(offered(false), 0, "a hook's refusal is not solved by it");
+    assert_eq!(shows(refused(clean("main", false), true)).0, 2);
+    assert_eq!(
+        shows(refused(clean("main", false), false)).0,
+        0,
+        "a hook's refusal is not solved by it"
+    );
+    // Joining them would undo the amend that made the remote refuse.
+    let (pulls, names) = shows(refused(clean("main", true), true));
+    assert_eq!(pulls, 0);
+    assert!(names.contains("would bring them back"), "{names}");
+    // The refusal was another branch's.
+    let mut switched = clean("other", false);
+    refused(clean("main", false), true).carry_mutation_into(&mut switched);
+    assert!(switched.error.is_some_and(|problem| !problem.behind));
 }
 
 #[test]
@@ -14785,6 +14825,7 @@ fn branch_only_changes_keep_historical_paths_and_accent() {
             remote_refs: Vec::new(),
             remote_heads: Vec::new(),
             operation: None,
+            upstream_replaced: false,
         },
     );
     assert!(!source.has_changes());

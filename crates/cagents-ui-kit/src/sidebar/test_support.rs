@@ -157,6 +157,7 @@ pub fn snapshot() -> RepositorySnapshot {
             target: ref_name("refs/remotes/origin/main"),
         }],
         operation: None,
+        upstream_replaced: false,
     }
 }
 

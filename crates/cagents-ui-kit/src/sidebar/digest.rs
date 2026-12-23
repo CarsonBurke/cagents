@@ -147,6 +147,8 @@ pub enum NextStep {
     Push {
         ahead: u64,
         behind: u64,
+        /// What the branch is behind by is what it replaced, as amending does.
+        replaces: bool,
         destination: String,
     },
     /// The branch has no upstream yet.
@@ -259,6 +261,17 @@ impl ChangesDigest {
             NextStep::Push {
                 ahead,
                 behind,
+                replaces: true,
+                destination,
+            } => Some(format!(
+                "{} to push · {} replaced on {destination}",
+                commits(*ahead),
+                commits(*behind)
+            )),
+            NextStep::Push {
+                ahead,
+                behind,
+                replaces: false,
                 destination,
             } => Some(if *behind > 0 {
                 format!(
@@ -284,9 +297,12 @@ impl ChangesDigest {
         match &self.branch {
             NextStep::Push {
                 behind,
+                replaces,
                 destination,
                 ..
-            } if beside_push => Some(if *behind > 0 {
+            } if beside_push => Some(if *replaces {
+                format!("Replaces {} on {destination}", commits(*behind))
+            } else if *behind > 0 {
                 format!("{} to pull from {destination}", commits(*behind))
             } else {
                 format!("Not on {destination} yet")
@@ -429,6 +445,7 @@ fn branch_step(source: &SourceControlModel) -> NextStep {
                 NextStep::Push {
                     ahead: *ahead,
                     behind: *behind,
+                    replaces: source.upstream_replaced,
                     destination,
                 }
             } else {
@@ -601,6 +618,7 @@ mod tests {
         digest.branch = NextStep::Push {
             ahead: 5,
             behind: 401,
+            replaces: false,
             destination: "origin/fix/very-long-branch-name".into(),
         };
         for inspector_width in [design::INSPECTOR_MIN_WIDTH, design::INSPECTOR_DEFAULT_WIDTH] {
@@ -849,6 +867,27 @@ mod tests {
                 .and_then(|digest| digest.branch_state())
                 .as_deref(),
             Some("Up to date with origin/main")
+        );
+    }
+
+    #[test]
+    fn a_branch_that_replaced_its_upstreams_commits_has_none_to_pull() {
+        let mut snapshot = snapshot();
+        snapshot.status.tracking = TrackingState::Compared {
+            upstream: "refs/remotes/origin/main".into(),
+            ahead: 1,
+            behind: 1,
+        };
+        snapshot.upstream_replaced = true;
+        let source = SourceControlModel::ready(main_key(), &snapshot);
+        let digest = digest_of(&source, None).unwrap();
+        assert_eq!(
+            digest.branch_state().as_deref(),
+            Some("1 commit to push · 1 commit replaced on origin/main")
+        );
+        assert_eq!(
+            digest.branch_caption(true).as_deref(),
+            Some("Replaces 1 commit on origin/main")
         );
     }
 
