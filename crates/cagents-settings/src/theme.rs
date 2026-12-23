@@ -1,7 +1,14 @@
 //! Terminal palette presets from the MIT-licensed iTerm2 Color Schemes collection.
 use serde::{Deserialize, Serialize};
 
-#[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rgb {
+    pub red: u8,
+    pub green: u8,
+    pub blue: u8,
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -138,7 +145,7 @@ mod tests {
         }
     }
 
-    fn rgb(value: u32) -> crate::terminal::Rgb {
+    fn rgb(value: u32) -> Rgb {
         hex(value).into()
     }
 
@@ -631,7 +638,7 @@ impl TerminalMinimumContrast {
 /// in linear light (matching GPU alpha blending on sRGB render targets) so
 /// composited dim text matches uncomposited faint box-drawing glyphs and the
 /// minimum contrast floor is evaluated against what the reader actually sees.
-fn blend_faint(foreground: super::Rgb, background: super::Rgb) -> super::Rgb {
+fn blend_faint(foreground: Rgb, background: Rgb) -> Rgb {
     let fg = ThemeColor::from(foreground).linear();
     let bg = ThemeColor::from(background).linear();
     let alpha = f32::from(FAINT_ALPHA) / 255.0;
@@ -645,20 +652,20 @@ fn blend_faint(foreground: super::Rgb, background: super::Rgb) -> super::Rgb {
         };
         (srgb * 255.0).round().clamp(0.0, 255.0) as u8
     };
-    super::Rgb {
+    Rgb {
         red: encode(fg[0] * alpha + bg[0] * inv),
         green: encode(fg[1] * alpha + bg[1] * inv),
         blue: encode(fg[2] * alpha + bg[2] * inv),
     }
 }
 
-impl From<super::Rgb> for ThemeColor {
-    fn from(color: super::Rgb) -> Self {
+impl From<Rgb> for ThemeColor {
+    fn from(color: Rgb) -> Self {
         Self::from_rgb(color.red, color.green, color.blue)
     }
 }
 
-impl From<ThemeColor> for super::Rgb {
+impl From<ThemeColor> for Rgb {
     fn from(color: ThemeColor) -> Self {
         let (red, green, blue) = color.rgb();
         Self { red, green, blue }
@@ -692,7 +699,7 @@ impl From<ThemeColor> for super::Rgb {
 #[derive(Debug, Default)]
 pub struct LegibleInk {
     minimum_contrast: TerminalMinimumContrast,
-    last: Option<(super::Rgb, super::Rgb, bool, super::Rgb)>,
+    last: Option<(Rgb, Rgb, bool, Rgb)>,
 }
 
 impl LegibleInk {
@@ -711,11 +718,11 @@ impl LegibleInk {
     pub fn ink(
         &mut self,
         text: &str,
-        foreground: super::Rgb,
-        background: super::Rgb,
+        foreground: Rgb,
+        background: Rgb,
         themed: bool,
         faint: bool,
-    ) -> (super::Rgb, bool) {
+    ) -> (Rgb, bool) {
         let Some(ratio) = self.minimum_contrast.ratio() else {
             return (foreground, faint);
         };

@@ -1,3 +1,10 @@
+//! The settings file: its model, defaults, validation and storage, with the
+//! terminal themes and shell dimensions it names.
+//!
+//! The shared library re-exports it as `settings`, so nothing else names this
+//! crate. It sits beneath that library: a change to a chat, the terminal
+//! protocol or the control client rebuilds none of it.
+
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt::Write as _,
@@ -8,7 +15,11 @@ use std::{
 };
 
 pub use cagents_repository::DEFAULT_MANAGED_WORKTREE_DIRECTORY;
+pub mod claude_windows;
+pub mod layout_metrics;
+pub mod notifications;
 mod shortcuts;
+pub mod theme;
 use serde::{Deserialize, Serialize};
 #[allow(unused_imports)]
 use shortcuts::*;
@@ -21,13 +32,22 @@ pub use shortcuts::{
 };
 use thiserror::Error;
 
-use crate::{
-    instance, layout_metrics,
-    layout_metrics::{
-        NAVIGATION_MAX_WIDTH as EXPANDED_WIDTH_MAX, NAVIGATION_MIN_WIDTH as EXPANDED_WIDTH_MIN,
-    },
+use cagents_os::{
     secure_file::reject_symlink_components,
+    user_runtime::{OwnedLock, owned_file_lock},
 };
+use layout_metrics::{
+    NAVIGATION_MAX_WIDTH as EXPANDED_WIDTH_MAX, NAVIGATION_MIN_WIDTH as EXPANDED_WIDTH_MIN,
+};
+
+/// A coding-agent provider as the settings file names it. The shared library
+/// implements it for its `Provider`, whose adapters settings need none of.
+pub trait ProviderKey: Copy {
+    fn all() -> impl Iterator<Item = Self>;
+    fn key(self) -> &'static str;
+}
+
+const CLAUDE: &str = "claude";
 
 pub const SETTINGS_SCHEMA_VERSION: u32 = 3;
 const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
@@ -108,8 +128,8 @@ impl AppTheme {
     /// The terminal palette a named theme is built from, which terminals
     /// set to follow the app theme also use. `None` for System, Dark and
     /// Light, whose colors COSMIC supplies.
-    pub const fn terminal_theme(self) -> Option<crate::terminal::TerminalTheme> {
-        use crate::terminal::TerminalTheme;
+    pub const fn terminal_theme(self) -> Option<crate::theme::TerminalTheme> {
+        use crate::theme::TerminalTheme;
         match self {
             Self::System | Self::Dark | Self::Light => None,
             Self::CatppuccinMocha => Some(TerminalTheme::CatppuccinMocha),
@@ -433,7 +453,7 @@ pub fn save_resume_sessions_after_reboot(
 }
 
 const fn default_work_stale_after_days() -> u16 {
-    crate::work::DEFAULT_STALE_AFTER_DAYS
+    cagents_repository::work::DEFAULT_STALE_AFTER_DAYS
 }
 
 const fn default_provider_cli_storage_limit_mib() -> u32 {
@@ -1016,11 +1036,11 @@ pub struct AppSettings {
     #[serde(default)]
     pub terminal_cursor_style: TerminalCursorStyle,
     #[serde(default)]
-    pub terminal_theme: crate::terminal::TerminalTheme,
+    pub terminal_theme: crate::theme::TerminalTheme,
     #[serde(default)]
-    pub terminal_minimum_contrast: crate::terminal::TerminalMinimumContrast,
+    pub terminal_minimum_contrast: crate::theme::TerminalMinimumContrast,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub custom_terminal_theme: Option<crate::terminal::TerminalPalette>,
+    pub custom_terminal_theme: Option<crate::theme::TerminalPalette>,
     pub terminal_font_size: f32,
     /// The terminal font family, or empty for the system monospace default.
     #[serde(default)]
@@ -1051,7 +1071,7 @@ pub struct AppSettings {
     #[serde(default = "default_sidebar_worktrees")]
     pub sidebar_worktrees: SidebarWorktrees,
     #[serde(default)]
-    pub sidebar_worktree_overrides: BTreeMap<crate::model::ProjectId, SidebarWorktrees>,
+    pub sidebar_worktree_overrides: BTreeMap<cagents_ids::ProjectId, SidebarWorktrees>,
     /// The visible mode [`Self::sidebar_worktrees`] last had, which showing
     /// checkouts again from the sidebar returns to. Never Hidden.
     #[serde(default)]
@@ -1165,7 +1185,7 @@ pub struct AppSettings {
     /// be resumed exactly - into its provider's resume picker, or a fresh
     /// conversation when it had none yet - rather than refusing to upgrade
     /// until it is closed. `cagents daemon prepare-upgrade` reads it
-    /// from this file too; see `crate::upgrade::relaunch_agents_by_default`.
+    /// from this file too; see `upgrade::relaunch_agents_by_default` in the shared library.
     #[serde(default = "default_relaunch_agents_on_upgrade")]
     pub relaunch_agents_on_upgrade: bool,
     /// Whether the first daemon after this computer starts resumes every
@@ -1177,7 +1197,7 @@ pub struct AppSettings {
     pub resume_sessions_after_reboot: bool,
     /// Whether commits that agents on this computer make credit cagents as
     /// co-author. Off by default. The daemon reads it from this file when it
-    /// starts an agent; see [`crate::agent::coauthor`].
+    /// starts an agent; see `agent::coauthor` in the shared library.
     #[serde(default)]
     pub credit_cagents_in_commits: bool,
     /// Whether windows look for a new release on their own, at startup and
@@ -1191,7 +1211,7 @@ pub struct AppSettings {
     #[serde(default = "default_provider_cli_storage_limit_mib")]
     pub provider_cli_storage_limit_mib: u32,
     /// Days without activity after which a Work board card is stale. The
-    /// daemon reads it from this file too; see `crate::work::stale_after_days`.
+    /// daemon reads it from this file too; see `work::stale_after_days` in the shared library.
     #[serde(default = "default_work_stale_after_days")]
     pub work_stale_after_days: u16,
     /// Which work the Worktrees view lists by its pull request.
@@ -1247,7 +1267,7 @@ pub struct AppSettings {
     #[serde(default, deserialize_with = "deserialize_keyboard_shortcuts")]
     pub keyboard_shortcuts: KeyboardShortcuts,
     #[serde(default)]
-    pub notifications: crate::notifications::Preferences,
+    pub notifications: notifications::Preferences,
     /// Routine questions the person chose not to be asked again, by
     /// [`Confirmation::key`]; an absent key asks. Read through
     /// [`AppSettings::asks`]. A table rather than a list, so windows that
@@ -1257,23 +1277,21 @@ pub struct AppSettings {
     /// removes only its own key from what another window saved.
     #[serde(default)]
     pub confirmations: BTreeMap<String, bool>,
-    /// Providers turned off, by [`Provider::executable`] key: the app neither
+    /// Providers turned off, by [`ProviderKey::key`] key: the app neither
     /// offers nor checks one that is `false`; an absent provider is on. Read
     /// through [`AppSettings::uses_provider`]. A table, like
     /// `confirmations`, so windows that each turn off a different provider
     /// merge by key, and a newer build's providers survive an older one.
     ///
-    /// [`Provider::executable`]: crate::agent::Provider::executable
     #[serde(default)]
     pub providers: BTreeMap<String, bool>,
     /// Whether the Accounts pane shows each provider's usage history, by
-    /// [`Provider::executable`] key, where the person chose; an absent
+    /// [`ProviderKey::key`] key, where the person chose; an absent
     /// provider shows it once there is some. Read through
     /// [`AppSettings::usage_history_shown`]. A table, like `providers`, so
     /// windows that each choose for a different provider merge by key, and a
     /// newer build's providers survive an older one.
     ///
-    /// [`Provider::executable`]: crate::agent::Provider::executable
     #[serde(default)]
     pub usage_history: BTreeMap<String, bool>,
     /// Experiments turned on, by [`Experiment::key`]; an absent experiment
@@ -1284,13 +1302,12 @@ pub struct AppSettings {
     #[serde(default)]
     pub experiments: BTreeMap<String, bool>,
     /// The permission mode each provider's new agents start in, by
-    /// [`Provider::executable`] key: the one last chosen in a conversation of
+    /// [`ProviderKey::key`] key: the one last chosen in a conversation of
     /// it, or the one chosen for new agents, as [`NewAgents::start_with`]
     /// says. Read through [`AppSettings::chat_permission_mode`]. A table, like
     /// `providers`, so windows that each choose for a different provider
     /// merge by key, and a newer build's providers survive an older one.
     ///
-    /// [`Provider::executable`]: crate::agent::Provider::executable
     #[serde(default)]
     pub chat_permission_modes: BTreeMap<String, String>,
     /// The model and effort each provider's new agents start with, by
@@ -1311,11 +1328,10 @@ pub struct AppSettings {
 pub struct NewAgents {
     #[serde(default)]
     pub start_with: StartWith,
-    /// The harness new agents start on, by [`Provider::executable`] key: the
+    /// The harness new agents start on, by [`ProviderKey::key`] key: the
     /// one last chosen, or the one chosen for them. A key this build doesn't
     /// know reads as none and is kept on save.
     ///
-    /// [`Provider::executable`]: crate::agent::Provider::executable
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<String>,
 }
@@ -1354,7 +1370,7 @@ impl ChatModelPreference {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            notifications: crate::notifications::Preferences::default(),
+            notifications: notifications::Preferences::default(),
             confirmations: BTreeMap::new(),
             providers: BTreeMap::new(),
             usage_history: BTreeMap::new(),
@@ -1374,8 +1390,8 @@ impl Default for AppSettings {
             terminal_padding: default_terminal_padding(),
             terminal_scroll_size: default_terminal_scroll_size(),
             terminal_cursor_style: TerminalCursorStyle::default(),
-            terminal_theme: crate::terminal::TerminalTheme::default(),
-            terminal_minimum_contrast: crate::terminal::TerminalMinimumContrast::default(),
+            terminal_theme: crate::theme::TerminalTheme::default(),
+            terminal_minimum_contrast: crate::theme::TerminalMinimumContrast::default(),
             custom_terminal_theme: None,
             terminal_font_size: 14.0,
             terminal_font_family: String::new(),
@@ -2272,9 +2288,9 @@ impl AppSettings {
     /// then. A chosen terminal theme always wins.
     pub fn effective_terminal_theme(
         &self,
-        app_pane: impl FnOnce() -> crate::terminal::PaneColors,
-    ) -> crate::terminal::TerminalTheme {
-        use crate::terminal::TerminalTheme;
+        app_pane: impl FnOnce() -> crate::theme::PaneColors,
+    ) -> crate::theme::TerminalTheme {
+        use crate::theme::TerminalTheme;
         match self.terminal_theme {
             TerminalTheme::Auto => self.app_theme.terminal_theme().unwrap_or_else(|| {
                 let pane = app_pane();
@@ -2403,62 +2419,49 @@ impl AppSettings {
 
     /// Whether `provider` is in use: offered for new work, listed with its
     /// accounts, and checked for usage. Every provider is until turned off.
-    pub fn uses_provider(&self, provider: crate::agent::Provider) -> bool {
-        self.providers
-            .get(provider.executable())
-            .copied()
-            .unwrap_or(true)
+    pub fn uses_provider(&self, provider: impl ProviderKey) -> bool {
+        self.providers.get(provider.key()).copied().unwrap_or(true)
     }
 
-    pub fn set_uses_provider(&mut self, provider: crate::agent::Provider, used: bool) {
+    pub fn set_uses_provider(&mut self, provider: impl ProviderKey, used: bool) {
         if used {
-            self.providers.remove(provider.executable());
+            self.providers.remove(provider.key());
         } else {
-            self.providers
-                .insert(provider.executable().to_owned(), false);
+            self.providers.insert(provider.key().to_owned(), false);
         }
     }
 
     /// Whether the person chose to show or hide `provider`'s usage history
     /// in the Accounts pane; `None` where they never chose.
-    pub fn usage_history_shown(&self, provider: crate::agent::Provider) -> Option<bool> {
-        self.usage_history.get(provider.executable()).copied()
+    pub fn usage_history_shown(&self, provider: impl ProviderKey) -> Option<bool> {
+        self.usage_history.get(provider.key()).copied()
     }
 
     /// `None` leaves whether it shows to whether there is any.
-    pub fn set_usage_history_shown(
-        &mut self,
-        provider: crate::agent::Provider,
-        shown: Option<bool>,
-    ) {
+    pub fn set_usage_history_shown(&mut self, provider: impl ProviderKey, shown: Option<bool>) {
         if let Some(shown) = shown {
-            self.usage_history
-                .insert(provider.executable().to_owned(), shown);
+            self.usage_history.insert(provider.key().to_owned(), shown);
         } else {
-            self.usage_history.remove(provider.executable());
+            self.usage_history.remove(provider.key());
         }
     }
 
     /// The permission mode last chosen in a conversation of `provider`,
     /// which a new one starts in where the provider still offers it.
-    pub fn chat_permission_mode(&self, provider: crate::agent::Provider) -> Option<&str> {
+    pub fn chat_permission_mode(&self, provider: impl ProviderKey) -> Option<&str> {
         self.chat_permission_modes
-            .get(provider.executable())
+            .get(provider.key())
             .map(String::as_str)
     }
 
     /// Records `mode` as chosen for `provider`; whether that changed what
     /// was recorded.
-    pub fn set_chat_permission_mode(
-        &mut self,
-        provider: crate::agent::Provider,
-        mode: &str,
-    ) -> bool {
+    pub fn set_chat_permission_mode(&mut self, provider: impl ProviderKey, mode: &str) -> bool {
         if self.chat_permission_mode(provider) == Some(mode) {
             return false;
         }
         self.chat_permission_modes
-            .insert(provider.executable().to_owned(), mode.to_owned());
+            .insert(provider.key().to_owned(), mode.to_owned());
         true
     }
 
@@ -2470,17 +2473,15 @@ impl AppSettings {
 
     /// The harness new agents start on, where one is named that this build
     /// knows.
-    pub fn new_agent_harness(&self) -> Option<crate::agent::Provider> {
+    pub fn new_agent_harness<P: ProviderKey>(&self) -> Option<P> {
         let key = self.new_agents.harness.as_deref()?;
-        crate::agent::Provider::ALL
-            .into_iter()
-            .find(|provider| provider.executable() == key)
+        P::all().find(|provider| provider.key() == key)
     }
 
     /// Records `provider` as the harness new agents start on, or none; whether
     /// that changed what was recorded.
-    pub fn set_new_agent_harness(&mut self, provider: Option<crate::agent::Provider>) -> bool {
-        let key = provider.map(|provider| provider.executable().to_owned());
+    pub fn set_new_agent_harness(&mut self, provider: Option<impl ProviderKey>) -> bool {
+        let key = provider.map(|provider| provider.key().to_owned());
         if self.new_agents.harness == key {
             return false;
         }
@@ -2491,10 +2492,10 @@ impl AppSettings {
     /// The model and effort new conversations of `provider` prefer.
     pub fn chat_model_preference(
         &self,
-        provider: crate::agent::Provider,
+        provider: impl ProviderKey,
     ) -> Option<(&str, Option<&str>)> {
         self.chat_model_preferences
-            .get(provider.executable())
+            .get(provider.key())
             .map(|choice| (choice.model.as_str(), choice.reasoning.as_deref()))
     }
 
@@ -2502,7 +2503,7 @@ impl AppSettings {
     /// preference when the provider's default is chosen.
     pub fn set_chat_model_preference(
         &mut self,
-        provider: crate::agent::Provider,
+        provider: impl ProviderKey,
         model: Option<String>,
         reasoning: Option<String>,
     ) -> bool {
@@ -2513,11 +2514,11 @@ impl AppSettings {
         }
         if let Some(model) = model {
             self.chat_model_preferences.insert(
-                provider.executable().to_owned(),
+                provider.key().to_owned(),
                 ChatModelPreference { model, reasoning },
             );
         } else {
-            self.chat_model_preferences.remove(provider.executable());
+            self.chat_model_preferences.remove(provider.key());
         }
         true
     }
@@ -2586,11 +2587,11 @@ impl AppSettings {
                 "browser_search_url must be an HTTP(S) URL containing {query}",
             ));
         }
-        if let crate::terminal::TerminalTheme::Custom(palette) = self.terminal_theme {
+        if let crate::theme::TerminalTheme::Custom(palette) = self.terminal_theme {
             // Keep custom colors when selecting another preset, and refresh
             // the active palette after the configuration file is edited.
             let palette = *self.custom_terminal_theme.get_or_insert(palette);
-            self.terminal_theme = crate::terminal::TerminalTheme::Custom(palette);
+            self.terminal_theme = crate::theme::TerminalTheme::Custom(palette);
         }
         if self.schema_version != SETTINGS_SCHEMA_VERSION {
             return Err(SettingsError::UnsupportedSchema(self.schema_version));
@@ -2607,7 +2608,9 @@ impl AppSettings {
                 "hibernation_delay_ms must not exceed 9223372036854775807",
             ));
         }
-        if !(1..=crate::work::MAX_STALE_AFTER_DAYS).contains(&self.work_stale_after_days) {
+        if !(1..=cagents_repository::work::MAX_STALE_AFTER_DAYS)
+            .contains(&self.work_stale_after_days)
+        {
             return Err(SettingsError::Invalid(
                 "work_stale_after_days must be between 1 and 365",
             ));
@@ -2740,14 +2743,14 @@ impl AppSettings {
 /// Claude has since renamed, so the bar keeps showing the window chosen.
 /// Two names for the same window become one row, in the place of its first.
 fn adopt_current_preview_rows(rows: &mut HashMap<String, Vec<String>>) {
-    let Some(rows) = rows.get_mut(crate::agent::Provider::Claude.executable()) else {
+    let Some(rows) = rows.get_mut(CLAUDE) else {
         return;
     };
     let mut seen = std::collections::HashSet::new();
     *rows = std::mem::take(rows)
         .into_iter()
         .map(|row| match row.strip_prefix("window:") {
-            Some(key) => format!("window:{}", crate::account::claude::stable_window_key(key)),
+            Some(key) => format!("window:{}", claude_windows::stable_window_key(key)),
             None => row,
         })
         .filter(|row| seen.insert(row.clone()))
@@ -2891,10 +2894,10 @@ pub enum SettingsError {
 }
 
 pub fn default_path() -> Result<PathBuf, SettingsError> {
-    instance::settings_path().ok_or(SettingsError::DirectoryUnavailable)
+    cagents_os::instance_identity::settings_path().ok_or(SettingsError::DirectoryUnavailable)
 }
 
-fn settings_lock(path: &Path) -> Result<crate::instance::OwnedLock, SettingsError> {
+fn settings_lock(path: &Path) -> Result<OwnedLock, SettingsError> {
     let parent = settings_parent(path)?;
     prepare_private_directory(parent)?;
     let lock_path = path.with_extension("toml.lock");
@@ -2909,15 +2912,17 @@ fn settings_lock(path: &Path) -> Result<crate::instance::OwnedLock, SettingsErro
     validate_owned_regular_file(&lock_path, &lock.metadata()?)?;
     // The returned lock unlocks as its scope ends, even if a concurrent fork
     // copied the descriptor before exec; closing the file alone would not.
-    Ok(crate::instance::owned_file_lock(lock, libc::LOCK_EX)?)
+    Ok(owned_file_lock(lock, libc::LOCK_EX)?)
 }
 
 /// A provider preference the reader chose explicitly, even if it equals the
 /// window's last observation of the settings file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ChatPreference {
-    Model(crate::agent::Provider),
-    PermissionMode(crate::agent::Provider),
+    /// The model and effort of the provider with this [`ProviderKey::key`].
+    Model(&'static str),
+    /// The permission mode of the provider with this [`ProviderKey::key`].
+    PermissionMode(&'static str),
     /// The harness new agents start on.
     Harness,
 }
@@ -2982,9 +2987,8 @@ pub fn save_merged_with_chat_preferences(
 fn copy_chat_preference<T: Clone>(
     merged: &mut BTreeMap<String, T>,
     desired: &BTreeMap<String, T>,
-    provider: crate::agent::Provider,
+    key: &str,
 ) {
-    let key = provider.executable();
     if let Some(choice) = desired.get(key) {
         merged.insert(key.to_owned(), choice.clone());
     } else {
@@ -3122,10 +3126,10 @@ fn save_unlocked(path: &Path, settings: &AppSettings) -> Result<(), SettingsErro
 
 /// Reads the storage limit from a single TOML snapshot. Legacy JSON predates
 /// this setting, so an absent TOML file supplies the default.
-pub(crate) fn provider_cli_storage_limit_mib(path: &Path) -> Result<u32, SettingsError> {
+pub fn provider_cli_storage_limit_mib(path: &Path) -> Result<u32, SettingsError> {
     reject_symlink_components(path)?;
     let read = validate_owned_directory(settings_parent(path)?)
-        .and_then(|()| crate::secure_file::open_owned_regular_file_readonly(path));
+        .and_then(|()| cagents_os::secure_file::open_owned_regular_file_readonly(path));
     let mut file = match read {
         Ok((file, _)) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {

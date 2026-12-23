@@ -16,8 +16,8 @@ mod search;
 mod snapshot;
 pub use search::SearchMatch;
 mod startup;
-mod theme;
 mod types;
+use cagents_settings::theme;
 pub use theme::{
     ENHANCED_TEXT_CONTRAST, FAINT_ALPHA, LegibleInk, MINIMUM_TEXT_CONTRAST, PaneColors,
     TerminalMinimumContrast, TerminalPalette, TerminalTheme, ThemeColor,

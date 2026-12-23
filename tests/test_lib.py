@@ -681,11 +681,11 @@ class TestLib(unittest.TestCase):
         self.configure()
         # Built only under cfg(test), an item only tests use looks used; main's
         # build check, of every target, says otherwise.
-        lanes = {"cli": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-repository", "--package", "cagents-cli", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-mobile-api"],
-                 "host": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-repository",
+        lanes = {"cli": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-settings", "--package", "cagents-repository", "--package", "cagents-cli", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-mobile-api"],
+                 "host": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-settings", "--package", "cagents-repository",
                           "--package", "cagents-chat-host", "--package", "cagents-terminal-host", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store", "--package", "cagents-host", "--package", "ghostty-vt", "--package", "ghostty-vt-sys",
                           "--features", "cagents/host"],
-                 "shared-ui": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-repository",
+                 "shared-ui": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-settings", "--package", "cagents-repository",
                                "--package", "cagents-ui", "--package", "cagents-ui-accounts", "--package", "cagents-ui-composer", "--package", "cagents-ui-kit", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-ui-terminal",
                                "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store",
                                "--package", "cagents-browser-import", "--package", "cagents-iced-contracts", "--package", "cagents-cosmic-text-contracts", "--features", "cagents/ui"]}

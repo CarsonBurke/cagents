@@ -45,7 +45,9 @@ fn recorded_container_name(name: &str) -> String {
     };
     match work_name {
         Some(name) => format!("cagents::work::{name}"),
-        None => name.to_owned(),
+        None => name
+            .replacen("cagents_settings::theme::", "cagents::terminal::theme::", 1)
+            .replacen("cagents_settings::", "cagents::", 1),
     }
 }
 

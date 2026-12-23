@@ -536,36 +536,8 @@ impl Event {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Preferences {
-    pub enabled: bool,
-    pub success: bool,
-    pub failure: bool,
-    pub waiting: bool,
-    pub while_focused: bool,
-    pub review_requests: bool,
-    /// Explicit opt-in; existing configurations retain metadata-only alerts.
-    pub message_previews: bool,
-}
+pub use cagents_settings::notifications::{Field, Preferences};
 
-impl Default for Preferences {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            success: true,
-            failure: true,
-            waiting: true,
-            while_focused: false,
-            review_requests: true,
-            message_previews: false,
-        }
-    }
-}
-
-/// How long the daemon waits for a test notification's outcome. It covers
-/// a portal connection and the notification itself, each bounded by the
-/// daemon's own portal timeout, behind at most one bounded delivery batch.
 pub const TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// What became of one requested test notification.
@@ -647,42 +619,6 @@ impl Presence {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Field {
-    Enabled,
-    Success,
-    Failure,
-    Waiting,
-    WhileFocused,
-    ReviewRequests,
-    MessagePreviews,
-}
-
-impl Preferences {
-    pub fn get(self, field: Field) -> bool {
-        match field {
-            Field::Enabled => self.enabled,
-            Field::Success => self.success,
-            Field::Failure => self.failure,
-            Field::Waiting => self.waiting,
-            Field::WhileFocused => self.while_focused,
-            Field::ReviewRequests => self.review_requests,
-            Field::MessagePreviews => self.message_previews,
-        }
-    }
-    pub fn set(&mut self, field: Field, value: bool) {
-        *match field {
-            Field::Enabled => &mut self.enabled,
-            Field::Success => &mut self.success,
-            Field::Failure => &mut self.failure,
-            Field::Waiting => &mut self.waiting,
-            Field::WhileFocused => &mut self.while_focused,
-            Field::ReviewRequests => &mut self.review_requests,
-            Field::MessagePreviews => &mut self.message_previews,
-        } = value;
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Update {
     Changed,
@@ -699,8 +635,13 @@ pub enum Update {
     CommandRunConfirmation(Box<crate::commands::RunSummary>),
 }
 
-impl Preferences {
-    pub fn allows(self, kind: Kind, focused: bool) -> bool {
+/// Whether these preferences show a notice of `kind`.
+pub trait Allows {
+    fn allows(self, kind: Kind, focused: bool) -> bool;
+}
+
+impl Allows for Preferences {
+    fn allows(self, kind: Kind, focused: bool) -> bool {
         self.enabled
             && (!focused || self.while_focused)
             && match kind {

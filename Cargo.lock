@@ -945,6 +945,7 @@ dependencies = [
  "cagents-mobile-api",
  "cagents-os",
  "cagents-repository",
+ "cagents-settings",
  "cagents-source-control",
  "clap",
  "clap_complete",
@@ -973,9 +974,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_bytes",
- "serde_ignored",
  "serde_json",
- "serde_path_to_error",
  "sha2",
  "tar",
  "tempfile",
@@ -1261,6 +1260,24 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "cagents-settings"
+version = "0.0.0"
+dependencies = [
+ "cagents-ids",
+ "cagents-os",
+ "cagents-repository",
+ "libc",
+ "postcard",
+ "serde",
+ "serde_ignored",
+ "serde_json",
+ "serde_path_to_error",
+ "tempfile",
+ "thiserror 2.0.20",
+ "toml 1.1.4+spec-1.1.0",
 ]
 
 [[package]]

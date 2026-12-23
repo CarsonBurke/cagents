@@ -108,6 +108,16 @@ impl Serialize for Provider {
     }
 }
 
+impl cagents_settings::ProviderKey for Provider {
+    fn all() -> impl Iterator<Item = Self> {
+        Self::ALL.into_iter()
+    }
+
+    fn key(self) -> &'static str {
+        self.executable()
+    }
+}
+
 /// A value that names a provider.
 pub(crate) trait NamesProvider {
     fn provider(&self) -> Provider;

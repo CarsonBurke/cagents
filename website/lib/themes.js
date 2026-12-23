@@ -2,13 +2,13 @@
 // coloured the way the app colours itself.
 //
 // - Icons are the app's own, from crates/cagents-ui-kit/src/icons.
-// - Palettes are read from src/terminal/theme.rs at build time, so the page
+// - Palettes are read from crates/cagents-settings/src/theme.rs at build time, so the page
 //   can't drift from the app. A named app theme (AppTheme::resolve in
-//   src/settings.rs) takes its palette's background and text, surfaces mixed
+//   crates/cagents-settings/src/lib.rs) takes its palette's background and text, surfaces mixed
 //   toward the text, and its ANSI blue, green, yellow and red as accent,
 //   success, warning and destructive; its terminals use the same palette.
 // - Dark and Light are COSMIC's own surfaces, sampled from the app, in the
-//   app's default accent, read from src/settings.rs. Their terminals draw
+//   app's default accent, read from crates/cagents-settings/src/lib.rs. Their terminals draw
 //   the Dark and Light palettes on the pane, as onPane does.
 import { readdirSync, readFileSync } from "node:fs";
 import { escapeHtml } from "./html.js";
@@ -30,7 +30,7 @@ const hex = (value) => `#${value.replace(/^0x/, "").padStart(6, "0")}`;
 
 // `Self::Name => (foreground, background, [16 ANSI colours], light)` arms of
 // TerminalTheme::palette.
-export function terminalPalettes(source = readFileSync(new URL("src/terminal/theme.rs", REPOSITORY), "utf8")) {
+export function terminalPalettes(source = readFileSync(new URL("crates/cagents-settings/src/theme.rs", REPOSITORY), "utf8")) {
   const body = source.slice(source.indexOf("pub fn palette(self)"));
   const arm = /Self::(\w+) => \(\s*(0x[0-9a-fA-F]{6}),\s*(0x[0-9a-fA-F]{6}),\s*\[([^\]]+)\],\s*(true|false),?\s*\)/g;
   const palettes = {};
@@ -43,11 +43,11 @@ export function terminalPalettes(source = readFileSync(new URL("src/terminal/the
 }
 
 // The accent the app's Dark and Light themes take where nobody chose one:
-// DEFAULT_ACCENT_ON_DARK and DEFAULT_ACCENT_ON_LIGHT in src/settings.rs.
-export function defaultAccents(source = readFileSync(new URL("src/settings.rs", REPOSITORY), "utf8")) {
+// DEFAULT_ACCENT_ON_DARK and DEFAULT_ACCENT_ON_LIGHT in crates/cagents-settings/src/lib.rs.
+export function defaultAccents(source = readFileSync(new URL("crates/cagents-settings/src/lib.rs", REPOSITORY), "utf8")) {
   const read = (name) => {
     const found = source.match(new RegExp(`const ${name}: \\(u8, u8, u8\\) = \\((0x[0-9a-fA-F]{2}), (0x[0-9a-fA-F]{2}), (0x[0-9a-fA-F]{2})\\);`));
-    if (!found) throw new Error(`settings.rs has no ${name}`);
+    if (!found) throw new Error(`cagents-settings has no ${name}`);
     return `#${found.slice(1).map((channel) => channel.slice(2).toLowerCase()).join("")}`;
   };
   return { dark: read("DEFAULT_ACCENT_ON_DARK"), light: read("DEFAULT_ACCENT_ON_LIGHT") };
@@ -65,7 +65,7 @@ export const NAMED_THEMES = [
   ["solarized_light", "Solarized Light", "SolarizedLight"],
 ];
 
-// TerminalPalette::on_pane in src/terminal/theme.rs, for the terminals of
+// TerminalPalette::on_pane in crates/cagents-settings/src/theme.rs, for the terminals of
 // an app theme whose colours COSMIC supplies: the palette takes the pane's
 // background and text, and each ANSI colour that reads worse on the pane
 // than on its own background moves, keeping its hue, until it reads as well

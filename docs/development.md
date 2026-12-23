@@ -218,7 +218,12 @@ that name nothing above themselves) is the `cagents-os` package in
 the same `host` and `ui` features as the shared library. Editing the shared
 library no longer recompiles that layer. The record and evidence identifiers
 (`WorkspaceId`, `OperationId`, `BootId` and the rest that `model` re-exports)
-are the `cagents-ids` package in `crates/cagents-ids`, beside it. GitHub and
+are the `cagents-ids` package in `crates/cagents-ids`, beside it. The settings
+file, the terminal themes and the shell's dimensions are the `cagents-settings`
+package in `crates/cagents-settings`, which uses both of those and the
+repository package below. `crate::settings`, `crate::terminal::TerminalTheme`
+and `crate::layout_metrics` still name them, and it has no features of its own.
+GitHub and
 repository state that names nothing in the shared library (`github_identity`,
 `github_status`, `worktree_content` and their helpers) is the
 `cagents-repository` package in `crates/cagents-repository`, also re-exported
@@ -2498,7 +2503,8 @@ command; `--clippy` also lints the lane once they pass
 ([lane checks](#feature-boundaries)). The `cli` lane runs the execution tests (`-p cagents-cli`) and
 `shared-cli` runs the shared library's tests without host or UI features;
 `os`, `os-host` and `os-ui` run the operating-system layer's (`-p cagents-os`)
-without features, under `host` and under `ui`. `repository` and `repository-host` run the
+without features, under `host` and under `ui`. `settings` runs the settings
+package's (`-p cagents-settings`). `repository` and `repository-host` run the
 GitHub and repository package's (`-p cagents-repository`) without features and
 under `host`.
 The `host` lane runs the daemon's tests (`-p cagents-host`), `chat-host` the

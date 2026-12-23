@@ -113,7 +113,7 @@ single and multiple-choice menus fill only the highlighted row, taking the
 `selected` state (a step past hover, under the same accent) when the highlighted
 row is also the current choice, while chosen rows are marked by their check and
 accent text. cagents sets `selected` a step past `hover` in every theme
-(`component_states_toward_ink` in `src/settings.rs`).
+(`component_states_toward_ink` in `crates/cagents-settings/src/lib.rs`).
 
 # Menu rows tint their current row with the accent
 

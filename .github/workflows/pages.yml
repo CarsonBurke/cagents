@@ -15,7 +15,7 @@ on:
       - "docs/*.md"
       # The home page draws the app's window with the app's palettes and
       # icons, and the README's renders of it must keep up with them.
-      - "src/terminal/theme.rs"
+      - "crates/cagents-settings/src/theme.rs"
       - "crates/cagents-ui-kit/src/icons/**"
       - "vendor/libcosmic/cosmic-icons/**"
       # The phone beside it, and the Android app's page, draw the app with
@@ -32,7 +32,7 @@ on:
       - "docs/*.md"
       # The home page draws the app's window with the app's palettes and
       # icons, and the README's renders of it must keep up with them.
-      - "src/terminal/theme.rs"
+      - "crates/cagents-settings/src/theme.rs"
       - "crates/cagents-ui-kit/src/icons/**"
       - "vendor/libcosmic/cosmic-icons/**"
       # The phone beside it, and the Android app's page, draw the app with

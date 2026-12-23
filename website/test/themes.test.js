@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { HERO } from "../lib/app-scenes.js";
 import { NAMED_THEMES, contrast, defaultAccents, onPane, renderHeroWindow, renderThemeShowcase, terminalPalettes, themes } from "../lib/themes.js";
 
-const settings = readFileSync(new URL("../../src/settings.rs", import.meta.url), "utf8");
+const settings = readFileSync(new URL("../../crates/cagents-settings/src/lib.rs", import.meta.url), "utf8");
 
 test("the showcase reads every palette it draws from the app's terminal themes", () => {
   const palettes = terminalPalettes();
@@ -89,7 +89,7 @@ test("each of the hero's pickers checks exactly the current choice", () => {
 
 test("Dark and Light terminals take the pane's colours as the app derives them", () => {
   // The expectations of theme.rs's own test of TerminalPalette::on_pane.
-  const source = readFileSync(new URL("../../src/terminal/theme.rs", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../../crates/cagents-settings/src/theme.rs", import.meta.url), "utf8");
   const body = source.slice(source.indexOf("fn presets_on_cosmic_panes_keep_their_colors_as_readable_as_designed"));
   const cases = [...body.matchAll(/TerminalTheme::(\w+)\s*\.palette\(\)\s*\.on_pane\(pane\(0x(\w{6}), 0x(\w{6})\)\);\s*assert_eq!\(\s*\w+\.ansi\.map\(\|color\| color\.0\),\s*\[([^\]]+)\]/g)].slice(0, 2);
   assert.equal(cases.length, 2, "theme.rs's on_pane test moved");

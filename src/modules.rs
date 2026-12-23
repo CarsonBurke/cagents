@@ -86,7 +86,7 @@ pub use cagents_repository::github_status;
 pub mod install_guard;
 use cagents_os::instance_identity;
 pub mod instance;
-pub mod layout_metrics;
+pub use cagents_settings::layout_metrics;
 #[cfg(any(feature = "ui", feature = "host"))]
 #[doc(hidden)]
 pub mod lineage_birth;
@@ -127,7 +127,7 @@ pub use cagents_os::secure_file;
 mod selected_file_path;
 #[cfg(feature = "host")]
 pub mod session_environment;
-pub mod settings;
+pub use cagents_settings as settings;
 pub mod terminal;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]

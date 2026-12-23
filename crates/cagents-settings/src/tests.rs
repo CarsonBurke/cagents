@@ -307,10 +307,7 @@ fn editor_font_inherits_terminal_until_overridden() {
     assert_eq!(settings.editor_font_family(), "Editor Mono");
     assert_eq!(settings.editor_font_size(), 16.0);
     assert!(settings.confirm_multiline_paste);
-    assert_eq!(
-        settings.terminal_theme,
-        crate::terminal::TerminalTheme::Auto
-    );
+    assert_eq!(settings.terminal_theme, crate::theme::TerminalTheme::Auto);
     assert!(settings.validate().is_ok());
 }
 use super::*;
@@ -456,7 +453,7 @@ fn notification_preferences_default_for_existing_files_and_roundtrip() {
     let restored: AppSettings = toml::from_str(&toml::to_string(&old).unwrap()).unwrap();
     assert_eq!(
         restored.notifications,
-        crate::notifications::Preferences::default()
+        notifications::Preferences::default()
     );
     settings.notifications.enabled = false;
     settings.notifications.while_focused = true;
@@ -513,7 +510,7 @@ fn app_themes_roundtrip_without_changing_editor_or_terminal_palettes() {
 
 #[test]
 fn terminals_following_the_app_theme_take_a_named_themes_palette() {
-    use crate::terminal::{PaneColors, TerminalTheme, ThemeColor};
+    use crate::theme::{PaneColors, TerminalTheme, ThemeColor};
     let named = [
         (AppTheme::CatppuccinMocha, TerminalTheme::CatppuccinMocha),
         (AppTheme::CatppuccinLatte, TerminalTheme::CatppuccinLatte),
@@ -669,7 +666,7 @@ fn settings_lock_releases_despite_a_copied_descriptor() {
             .write(true)
             .open(&lock_path)
             .unwrap();
-        crate::instance::owned_file_lock(file, libc::LOCK_EX | libc::LOCK_NB)
+        owned_file_lock(file, libc::LOCK_EX | libc::LOCK_NB)
     };
     let lock = settings_lock(&path).unwrap();
     // A fork that has not reached exec yet holds a copy of this
@@ -755,7 +752,7 @@ fn browser_preference_and_both_gestures_are_independent_and_persist() {
 
 #[test]
 fn custom_terminal_palette_survives_preset_switches_and_file_edits() {
-    use crate::terminal::{TerminalTheme, ThemeColor};
+    use crate::theme::{TerminalTheme, ThemeColor};
     let directory = tempfile::tempdir().unwrap();
     let path = path_in(&directory);
     let palette = TerminalTheme::Dracula.palette();
@@ -914,8 +911,8 @@ fn yielding_reaches_a_conflict_free_table_through_chained_conflicts() {
 fn unrelated_save_from_a_stale_window_keeps_another_windows_cleared_values() {
     let directory = tempfile::tempdir().unwrap();
     let path = path_in(&directory);
-    let project = crate::model::ProjectId::new();
-    let other_project = crate::model::ProjectId::new();
+    let project = cagents_ids::ProjectId::new();
+    let other_project = cagents_ids::ProjectId::new();
     let mut base = AppSettings {
         editor_font_size: Some(18.0),
         ..AppSettings::default()
@@ -970,7 +967,7 @@ fn a_value_this_window_sets_replaces_another_windows_clear() {
 
 #[test]
 fn a_palette_is_saved_whole_rather_than_merged_color_by_color() {
-    use crate::terminal::{TerminalTheme, ThemeColor};
+    use crate::theme::{TerminalTheme, ThemeColor};
     let directory = tempfile::tempdir().unwrap();
     let path = path_in(&directory);
     let palette = TerminalTheme::Dracula.palette();
@@ -1024,8 +1021,8 @@ fn sidebar_worktree_preferences_round_trip_default_and_merge_per_project() {
     use SidebarWorktrees::*;
     let directory = tempfile::tempdir().unwrap();
     let path = path_in(&directory);
-    let first = crate::model::ProjectId::new();
-    let second = crate::model::ProjectId::new();
+    let first = cagents_ids::ProjectId::new();
+    let second = cagents_ids::ProjectId::new();
     let base = AppSettings::default();
     let mut legacy = toml::Value::try_from(&base).unwrap();
     legacy.as_table_mut().unwrap().remove("sidebar_worktrees");
@@ -1093,7 +1090,7 @@ fn toml_round_trip_preserves_every_value() {
         terminal_scroll_size: 4,
         terminal_scroll_speed: 1.75,
         terminal_cursor_style: TerminalCursorStyle::Beam,
-        terminal_theme: crate::terminal::TerminalTheme::Light,
+        terminal_theme: crate::theme::TerminalTheme::Light,
         terminal_font_size: 16.5,
         terminal_font_family: "Fira Code".to_owned(),
         sidebar_width: 360.0,
@@ -1155,7 +1152,7 @@ fn the_daemon_reads_only_whether_to_resume_after_a_reboot() {
 fn the_daemon_reads_the_saved_commit_credit_setting() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("settings.toml");
-    let read = || boolean_preference(&path, crate::agent::coauthor::SETTING, false);
+    let read = || boolean_preference(&path, "credit_cagents_in_commits", false);
     assert_eq!(read(), Ok(false));
     save(&path, &AppSettings::default()).unwrap();
     assert_eq!(read(), Ok(false));
@@ -1356,7 +1353,7 @@ fn existing_settings_keep_preferences_when_appearance_keys_are_absent() {
 
 #[test]
 fn terminal_minimum_contrast_persists_all_levels_and_defaults_to_standard() {
-    use crate::terminal::TerminalMinimumContrast;
+    use crate::theme::TerminalMinimumContrast;
 
     let directory = tempfile::tempdir().unwrap();
     let path = path_in(&directory);
@@ -3563,7 +3560,7 @@ fn a_value_this_build_cannot_read_falls_back_and_is_kept_until_changed() {
         document.insert("terminal_theme".into(), "future_preset".into());
         document.insert("app_theme".into(), "future_scheme".into());
         let mut palette =
-            toml::Table::try_from(crate::terminal::TerminalTheme::Dark.palette()).unwrap();
+            toml::Table::try_from(crate::theme::TerminalTheme::Dark.palette()).unwrap();
         palette.insert("selection".into(), "#445566".into());
         document.insert("custom_terminal_theme".into(), palette.into());
     });
@@ -3586,7 +3583,7 @@ fn a_value_this_build_cannot_read_falls_back_and_is_kept_until_changed() {
 
     // A value chosen in this build replaces the one it could not read.
     let chosen = AppSettings {
-        terminal_theme: crate::terminal::TerminalTheme::Nord,
+        terminal_theme: crate::theme::TerminalTheme::Nord,
         ..desired.clone()
     };
     save_merged(&path, &desired, &chosen).unwrap();
@@ -4003,8 +4000,7 @@ fn a_kept_shortcut_left_with_no_chord_is_left_out() {
 fn a_newer_palette_color_is_kept() {
     let directory = tempfile::tempdir().unwrap();
     let path = path_in(&directory);
-    let mut palette =
-        toml::Table::try_from(crate::terminal::TerminalTheme::Dark.palette()).unwrap();
+    let mut palette = toml::Table::try_from(crate::theme::TerminalTheme::Dark.palette()).unwrap();
     palette.insert("future_color".into(), "#112233".into());
     newer_build_document(&path, |document| {
         let mut custom = toml::Table::new();
@@ -4015,7 +4011,7 @@ fn a_newer_palette_color_is_kept() {
     let loaded = load(&path).unwrap();
     assert_eq!(
         loaded.terminal_theme,
-        crate::terminal::TerminalTheme::Custom(crate::terminal::TerminalTheme::Dark.palette())
+        crate::theme::TerminalTheme::Custom(crate::theme::TerminalTheme::Dark.palette())
     );
     save(&path, &loaded).unwrap();
     let file = saved(&path);
@@ -4131,7 +4127,7 @@ fn save_rejects_symlinked_configuration_directory() {
 
 #[test]
 fn turned_off_providers_merge_per_key_and_keep_unknown_ones() {
-    use crate::agent::Provider;
+    use agent::Provider;
     let directory = tempfile::tempdir().unwrap();
     let path = path_in(&directory);
     let mut base = AppSettings::default();
@@ -4168,7 +4164,7 @@ fn turned_off_providers_merge_per_key_and_keep_unknown_ones() {
 
 #[test]
 fn usage_history_choices_merge_per_provider_and_start_unchosen() {
-    use crate::agent::Provider;
+    use agent::Provider;
     let directory = tempfile::tempdir().unwrap();
     let path = path_in(&directory);
     // A file from before the setting names no choice.
@@ -4201,7 +4197,7 @@ fn usage_history_choices_merge_per_provider_and_start_unchosen() {
 
 #[test]
 fn chosen_permission_modes_survive_a_save_and_merge_per_provider() {
-    use crate::agent::Provider;
+    use agent::Provider;
     let directory = tempfile::tempdir().unwrap();
     let path = path_in(&directory);
     let mut base = AppSettings::default();
@@ -4245,7 +4241,7 @@ fn chosen_permission_modes_survive_a_save_and_merge_per_provider() {
 
 #[test]
 fn new_agents_choose_a_harness_and_keep_what_a_newer_build_wrote() {
-    use crate::agent::Provider;
+    use agent::Provider;
 
     let directory = tempfile::tempdir().unwrap();
     let path = path_in(&directory);
@@ -4298,7 +4294,7 @@ fn new_agents_choose_a_harness_and_keep_what_a_newer_build_wrote() {
 
 #[test]
 fn chat_model_preferences_merge_by_provider_with_each_choice_intact() {
-    use crate::agent::Provider;
+    use agent::Provider;
 
     let directory = tempfile::tempdir().unwrap();
     let path = path_in(&directory);
@@ -4777,4 +4773,30 @@ fn modifier_names_write_chords_that_parse_back_on_either_platform() {
         parse_shortcut("Command+Opt+Comma").unwrap(),
         parse_shortcut("Super+Alt+Comma").unwrap()
     );
+}
+
+/// Stands in for the shared library's provider.
+mod agent {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Provider {
+        Antigravity,
+        Claude,
+        Codex,
+        Muse,
+    }
+
+    impl super::ProviderKey for Provider {
+        fn all() -> impl Iterator<Item = Self> {
+            [Self::Antigravity, Self::Claude, Self::Codex, Self::Muse].into_iter()
+        }
+
+        fn key(self) -> &'static str {
+            match self {
+                Self::Antigravity => "antigravity",
+                Self::Claude => "claude",
+                Self::Codex => "codex",
+                Self::Muse => "muse",
+            }
+        }
+    }
 }

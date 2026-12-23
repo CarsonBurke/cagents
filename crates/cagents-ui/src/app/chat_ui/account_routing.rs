@@ -528,7 +528,9 @@ impl Cagents {
         self.chat_ui.rejected_draft_models.remove(&provider);
         self.settings
             .set_chat_model_preference(provider, model, reasoning);
-        self.save_chat_preference(crate::settings::ChatPreference::Model(provider))
+        self.save_chat_preference(crate::settings::ChatPreference::Model(
+            provider.executable(),
+        ))
     }
 
     pub(in crate::app) fn observe_chat_model_preferences(&mut self, settings: &AppSettings) {
@@ -558,7 +560,9 @@ impl Cagents {
             return Task::none();
         }
         self.settings.set_chat_permission_mode(provider, mode);
-        self.save_chat_preference(crate::settings::ChatPreference::PermissionMode(provider))
+        self.save_chat_preference(crate::settings::ChatPreference::PermissionMode(
+            provider.executable(),
+        ))
     }
 
     /// Puts the new, unconfigured draft `session` in the permission mode last

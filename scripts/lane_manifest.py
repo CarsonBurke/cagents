@@ -20,6 +20,7 @@ APP_EXCLUDED_PACKAGES: frozenset[str] = frozenset(
         "cagents",
         "cagents-os",
         "cagents-ids",
+        "cagents-settings",
         "cagents-repository",
         "cagents-window-store",
     }

@@ -39,7 +39,7 @@ parses a single key, such as `work::stale_after_days`: it never sees
 
 ## Adding an experiment
 
-1. Add a variant to `Experiment` in `src/settings.rs`, and add it to
+1. Add a variant to `Experiment` in `crates/cagents-settings/src/lib.rs`, and add it to
    `Experiment::ALL` in the order Settings should list it.
 2. Fill in its methods:
    - `key`: a stable `snake_case` name written to `settings.toml`. Never
@@ -56,7 +56,7 @@ parses a single key, such as `work::stale_after_days`: it never sees
    the behaviour forks. Keep the off path exactly as it was.
 
 Nothing else is required. Settings lists every experiment in `ALL` with a
-switch, and the settings file keeps the choice. The tests in `src/settings.rs`
+switch, and the settings file keeps the choice. The tests in `crates/cagents-settings/src/lib.rs`
 check that keys are unique and descriptions are sentences.
 
 ## Retiring an experiment

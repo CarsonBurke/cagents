@@ -10,7 +10,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 
 // The desktop app's accent (DEFAULT_ACCENT_ON_DARK and _ON_LIGHT in
-// src/settings.rs), with Material roles toned from its hue, on the desktop's
+// crates/cagents-settings/src/lib.rs), with Material roles toned from its hue, on the desktop's
 // neutral greys rather than Material's tinted surfaces, so the phone and the
 // computer show one cagents. Dynamic colour would trade it for the
 // wallpaper's.
@@ -64,7 +64,7 @@ private val DarkScheme = darkColorScheme(
 
 /**
  * Colours for states Material's scheme has no role for. Attention is the
- * desktop's yellow (ATTENTION_ON_DARK and _ON_LIGHT in src/settings.rs), kept
+ * desktop's yellow (ATTENTION_ON_DARK and _ON_LIGHT in crates/cagents-settings/src/lib.rs), kept
  * for what needs the person, as work in progress takes the accent.
  */
 @Immutable

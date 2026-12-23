@@ -10,6 +10,8 @@
 //!
 //! Both are normalized to a used fraction and Unix seconds here.
 
+pub use cagents_settings::claude_windows::stable_window_key;
+use cagents_settings::claude_windows::{FABLE, RETIRED_FABLE};
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
@@ -825,33 +827,6 @@ const LIVE_WINDOWS: [LiveWindow; 3] = [
         span_secs: SEVEN_DAYS,
     },
 ];
-
-/// The probe's key for the Fable weekly window, which a live event's
-/// `seven_day_overage_included` updates.
-const FABLE: &str = "weekly_scoped:Fable";
-
-/// The key builds before this one gave the live Fable window, under the label
-/// "Weekly incl. extra usage". A cached reading may still hold it.
-const RETIRED_FABLE: &str = "weekly_overage";
-
-fn is_fable_scope(scope: &str) -> bool {
-    scope
-        .split_whitespace()
-        .next()
-        .is_some_and(|family| family.eq_ignore_ascii_case("fable"))
-}
-
-/// The key a saved choice of window names it by, which outlasts Claude's
-/// renames of it: the Fable window under its retired live key, or scoped to
-/// a version of the name such as `Fable 5.1`, is `weekly_scoped:Fable`, the
-/// key a live report gives it. Every other key is its own.
-pub fn stable_window_key(key: &str) -> &str {
-    let fable = key == RETIRED_FABLE
-        || key
-            .strip_prefix("weekly_scoped:")
-            .is_some_and(is_fable_scope);
-    if fable { FABLE } else { key }
-}
 
 /// The windows a conversation's `rate_limit_event` reports.
 ///

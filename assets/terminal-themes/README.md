@@ -1,4 +1,4 @@
-Preset colors in `src/terminal/theme.rs` are from the iTerm2 Color Schemes
+Preset colors in `crates/cagents-settings/src/theme.rs` are from the iTerm2 Color Schemes
 collection distributed with Ghostty:
 https://github.com/mbadolato/iTerm2-Color-Schemes/tree/master/ghostty
 

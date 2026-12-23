@@ -1,0 +1,29 @@
+[package]
+name = "cagents-settings"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.93"
+license = "MIT"
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+cagents-ids = { path = "../cagents-ids" }
+cagents-os = { path = "../cagents-os" }
+cagents-repository = { path = "../cagents-repository" }
+libc.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_ignored = "0.1"
+serde_json.workspace = true
+serde_path_to_error = "0.1"
+thiserror.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+postcard = { workspace = true, features = ["use-std"] }
+tempfile.workspace = true
