@@ -4347,6 +4347,14 @@ impl HostState {
         self.native_adoption_failures.clear(id);
         if self.startup_custody.release_agent(id) {
             crate::daemon::wake();
+            // One closed without being adopted again never joins `chats`, whose
+            // removal would forget what it was doing.
+            if !self.chats.contains_key(&id)
+                && let Some(unfinished) = self.services.unfinished()
+                && unfinished.removed(id)
+            {
+                self.watchers_state.notifications_changed();
+            }
             // What was sent to it meanwhile is still queued.
             if let Some(courier) = self.services.mailbox() {
                 courier.wake();

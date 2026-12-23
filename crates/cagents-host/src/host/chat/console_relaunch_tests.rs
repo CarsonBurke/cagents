@@ -306,6 +306,22 @@ fn assert_only_the_agent_is_held(
         "a console failure must not interrupt the run its provider still owns"
     );
 
+    // Nor is its conversation reported as cut off, which it was not.
+    {
+        use super::super::unfinished;
+        let working = {
+            let state = host.lock().unwrap();
+            let held = state.held_agent(id).unwrap();
+            held.sources.last().unwrap().clone()
+        };
+        let (record, _writer) = unfinished::Handle::at(&root.join("chats.sqlite3")).unwrap();
+        host.services().set_unfinished(Some(record.clone()));
+        unfinished::activity(host, &working, crate::agent::ActivityState::Working);
+        unfinished::restored(host);
+        assert!(record.chats(host).is_empty());
+        host.services().set_unfinished(None);
+    }
+
     host.lock().unwrap().register_client(7);
     let shell = |id| {
         crate::terminal_ipc::TerminalDescriptor::relaunchable(
