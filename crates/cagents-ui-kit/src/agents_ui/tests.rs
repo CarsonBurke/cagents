@@ -723,7 +723,7 @@ fn a_narrow_pane_gives_up_the_project_then_the_text() {
 }
 
 #[test]
-fn a_helper_that_asks_names_its_agent_however_narrow_the_pane() {
+fn a_helper_that_asks_gives_up_whose_it_is_before_what_it_asks() {
     let state = listing(vec![
         chat(1, "Lead", ActivityState::Working, 5),
         helper_of(
@@ -735,11 +735,120 @@ fn a_helper_that_asks_names_its_agent_however_narrow_the_pane() {
         ),
     ]);
     let has = |width, text: &str| draw(&state, width).iter().any(|drawn| drawn == text);
-    for width in [1200.0, 700.0, 560.0, 400.0] {
-        assert!(has(width, "helper of Lead"), "{width}");
+    for width in [1200.0, 700.0, 630.0, 400.0] {
         assert!(has(width, "Migrate"), "{width}");
     }
-    assert!(has(700.0, "Keep the old table?") && !has(560.0, "Keep the old table?"));
+    assert!(has(700.0, "helper of Lead") && has(700.0, "Keep the old table?"));
+    // The narrowest window leaves the view about 630 beside the sidebar.
+    assert!(!has(630.0, "helper of Lead") && has(630.0, "Keep the old table?"));
+    assert!(!has(400.0, "helper of Lead") && !has(400.0, "Keep the old table?"));
+}
+
+/// How far the list is scrolled in `ui`, once it has settled.
+fn scrolled(
+    ui: &mut iced::runtime::UserInterface<'_, Action, cosmic::Theme, cosmic::Renderer>,
+    renderer: &mut cosmic::Renderer,
+) -> f32 {
+    use cosmic::iced::advanced::{clipboard, widget::operation};
+    struct Offset(f32);
+    impl iced::advanced::widget::Operation for Offset {
+        fn traverse(
+            &mut self,
+            operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation<()>),
+        ) {
+            operate(self);
+        }
+        fn scrollable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _bounds: iced::Rectangle,
+            _content_bounds: iced::Rectangle,
+            translation: iced::Vector,
+            _state: &mut dyn operation::Scrollable,
+        ) {
+            if id == Some(&widget::Id::new(LIST_ID)) {
+                self.0 = translation.y;
+            }
+        }
+    }
+    let redraw = iced::Event::Window(iced::window::Event::RedrawRequested(
+        iced::time::Instant::now(),
+    ));
+    for _ in 0..3 {
+        let _ = ui.update(
+            std::slice::from_ref(&redraw),
+            iced::mouse::Cursor::Unavailable,
+            renderer,
+            &mut clipboard::Null,
+            &mut Vec::new(),
+        );
+    }
+    let mut offset = Offset(f32::NAN);
+    ui.operate(renderer, &mut offset);
+    offset.0
+}
+
+#[test]
+fn a_changed_search_and_a_cleared_one_show_the_list_from_its_top() {
+    use cosmic::iced::{
+        advanced::widget::operation,
+        runtime::{UserInterface, user_interface::Cache},
+    };
+    let mut state = listing(
+        (0..200)
+            .map(|id| {
+                chat(
+                    id,
+                    &format!("Chat {id:03}"),
+                    ActivityState::Question,
+                    id as u64,
+                )
+            })
+            .collect(),
+    );
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let health = crate::daemon_health::State::Responsive;
+    let size = iced::Size::new(1200.0, 700.0);
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut cache = Cache::new();
+    // Every search finds every agent, so the row at the top of the view
+    // before it is still listed.
+    for (event, query) in [
+        (SearchEvent::Input("c".into()), "c"),
+        (SearchEvent::Input("ch".into()), "ch"),
+        (SearchEvent::Close, ""),
+    ] {
+        let mut ui = UserInterface::build(
+            state.view(false, &shortcuts, &health),
+            size,
+            cache,
+            &mut renderer,
+        );
+        scrolled(&mut ui, &mut renderer);
+        ui.operate(
+            &renderer,
+            &mut operation::scrollable::scroll_to(
+                widget::Id::new(LIST_ID),
+                operation::scrollable::AbsoluteOffset {
+                    x: None,
+                    y: Some(2_000.0),
+                },
+            ),
+        );
+        assert_eq!(scrolled(&mut ui, &mut renderer), 2_000.0);
+        cache = ui.into_cache();
+
+        state.update(Action::Filter(event));
+        assert_eq!(state.filter.query(), query);
+        let mut ui = UserInterface::build(
+            state.view(false, &shortcuts, &health),
+            size,
+            cache,
+            &mut renderer,
+        );
+        assert_eq!(scrolled(&mut ui, &mut renderer), 0.0, "{query:?}");
+        cache = ui.into_cache();
+    }
 }
 
 #[test]

@@ -158,6 +158,9 @@ pub struct State {
     /// The agents whose helpers are listed beneath them.
     helpers_open: HashSet<TerminalId>,
     older_open: bool,
+    /// Counts the changes to the search, each of which shows the list from
+    /// its top.
+    searches: u64,
     cursor: Option<Spot>,
     /// Where among the stops the cursor's row is, or was last listed.
     cursor_at: usize,
@@ -344,9 +347,10 @@ impl State {
         self.lay_out();
     }
 
-    /// The search changed. The arrows start from the first thing it finds,
-    /// wherever they were before.
+    /// The search changed. The list goes back to its top, and the arrows start
+    /// from the first thing it finds, wherever they were before.
     fn searched(&mut self) {
+        self.searches += 1;
         if !self.filter.query().trim().is_empty() {
             self.cursor = None;
         }
@@ -572,7 +576,8 @@ impl State {
         let list = crate::ui_controls::listbox::listbox(
             crate::ui_controls::culled_column(keys, move |index| rows.line(index))
                 .estimate(rows::ROW)
-                .keep_built(kept),
+                .keep_built(kept)
+                .restart_on(self.searches),
             crate::ui_controls::listbox::option_id("agents.list.options"),
             "Agents",
         );

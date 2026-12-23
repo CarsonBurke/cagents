@@ -13,10 +13,14 @@
 #   tests/fixtures/agents-view-scene.sh open        # the view with no agents
 #   tests/fixtures/agents-view-scene.sh live        # one or more of each kind
 #   tests/fixtures/agents-view-scene.sh width 900   # the window, then `width 1600`
-#   tests/fixtures/agents-view-scene.sh many 200    # that many finished, read chats more
+#   tests/fixtures/agents-view-scene.sh many 25     # that many finished, read chats more
 #
 # `many` puts its chats in a channel for each project and marks them read, so
-# most of them fold into the view's last line, as finished work does.
+# most of them fold into the view's last line, as finished work does. Each stays
+# running and holds up to two of the user's inotify instances
+# (`fs.inotify.max_user_instances`, 256 on the build host), which every session
+# there shares: 25 fold some and scroll the list. Ask for hundreds only to
+# measure, with nobody else capturing.
 #
 # Every other chat has a channel of its own, which names it. The agents are
 # synthetic (tests/fixtures/chat-composer-claude.sh) and every name is
@@ -224,7 +228,7 @@ cmd_theme() {
 }
 
 cmd_many() {
-    local count=${1:-200} before n tries channel=()
+    local count=${1:-25} before n tries channel=()
     local verbs=(cache document test simplify trace validate batch rename retry log)
     local things=(session-tokens invoice-totals colour-ramp proxy-headers note-editor
         search-filters refund-emails icon-sizes rate-limits export-queue

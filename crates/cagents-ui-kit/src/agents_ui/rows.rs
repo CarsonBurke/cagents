@@ -26,14 +26,15 @@ const PROJECT: f32 = 104.0;
 const TIME: f32 = 60.0;
 /// The most of a parent's title a helper's row shows, in characters.
 const PARENT_CHARS: usize = 28;
-/// And in a pane narrower than this, where its question needs the room.
+const PARENT_CHARS_FROM: f32 = 1000.0;
+/// And in a pane narrower than that, where its question needs the room.
 const PARENT_CHARS_NARROW: usize = 14;
-const PARENT_FROM: f32 = 1000.0;
-/// The pane widths from which a row has room for its line of text, and then
-/// for its project too. In a narrower one the title keeps the row.
+/// The pane widths from which a row has room for its line of text, then for
+/// whose helper it is, and then for its project too. In a narrower one the
+/// title keeps the row. The narrowest window leaves about 630 beside the
+/// sidebar.
 const TEXT_FROM: f32 = 520.0;
-/// And for the text of a helper listed by itself, beside whose it is.
-const HELPER_TEXT_FROM: f32 = 640.0;
+const PARENT_FROM: f32 = 700.0;
 const PROJECT_FROM: f32 = 760.0;
 
 /// What a row draws in a pane this wide.
@@ -41,9 +42,9 @@ const PROJECT_FROM: f32 = 760.0;
 pub(super) struct Room {
     title: f32,
     text: bool,
-    helper_text: bool,
     project: bool,
-    parent: usize,
+    /// How much of its parent's title a helper's row shows.
+    parent: Option<usize>,
 }
 
 impl Room {
@@ -51,13 +52,12 @@ impl Room {
         Self {
             title: (width * 0.22).clamp(TITLE_MIN, TITLE_MAX),
             text: width >= TEXT_FROM,
-            helper_text: width >= HELPER_TEXT_FROM,
             project: width >= PROJECT_FROM,
-            parent: if width >= PARENT_FROM {
+            parent: (width >= PARENT_FROM).then_some(if width >= PARENT_CHARS_FROM {
                 PARENT_CHARS
             } else {
                 PARENT_CHARS_NARROW
-            },
+            }),
         }
     }
 }
@@ -105,12 +105,7 @@ impl<'a> Rows<'a> {
         beneath: bool,
     ) -> Element<'a, Action> {
         // Without a line of text the title has the room for it.
-        let room = if row.helps.is_some() {
-            self.room.helper_text
-        } else {
-            self.room.text
-        };
-        let text = row.text.as_deref().filter(|_| room);
+        let text = row.text.as_deref().filter(|_| self.room.text);
         let title = if row.unread {
             FadeText::heading(row.title.as_str())
         } else {
@@ -135,12 +130,12 @@ impl<'a> Rows<'a> {
                     .into(),
             );
         }
-        // Shown however narrow the pane is: it is why a chat the person never
-        // started asks them something.
-        if let Some(parent) = row.helps.as_deref() {
+        // The first thing to go in a narrow pane: what the helper asks matters
+        // more than whose it is.
+        if let Some((parent, chars)) = row.helps.as_deref().zip(self.room.parent) {
             children.push(
                 FadeText::caption(format!("helper of {parent}"))
-                    .limit("helper of ".len() + self.room.parent)
+                    .limit("helper of ".len() + chars)
                     .into(),
             );
         }

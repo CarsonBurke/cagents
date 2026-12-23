@@ -38,10 +38,18 @@ pub const MAX_PARENT_DEPTH: usize = 8;
 /// The identity shown for a delegated agent, before or after its conversation
 /// loads. The accepted task supplies a stable preview, independent of provider
 /// titles; individual surfaces truncate this shared label to their own width.
-/// An agent spawned without a name goes by its task alone.
+/// An agent spawned without a name goes by its task alone, as does one whose
+/// name is its task in the same words, such as `fix-login` for "Fix login".
 pub fn agent_label(name: &str, task: Option<&str>) -> String {
+    fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_lowercase)
+    }
+
     let (name, task) = agent_label_parts(name, task);
     match task {
+        Some(task) if words(&name).eq(words(&task)) => task,
         Some(task) => format!("{name} · {task}"),
         None => name,
     }
@@ -1283,6 +1291,15 @@ mod tests {
                 Some("# Task\n\nFix the token refresh race.\nThen run it")
             ),
             "Fix the token refresh race"
+        );
+        // One named for its task says it once, in the task's spelling.
+        assert_eq!(
+            agent_label("check-expiry-alerts", Some("Check expiry alerts")),
+            "Check expiry alerts"
+        );
+        assert_eq!(
+            agent_label("check-expiry", Some("Check expiry alerts")),
+            "check-expiry · Check expiry alerts"
         );
         let label = agent_label(&"界".repeat(100), Some(&"界".repeat(300)));
         assert_eq!(label.chars().count(), 60 + 1 + 3 + 80);
