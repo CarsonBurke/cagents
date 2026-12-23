@@ -5,7 +5,7 @@ use crate::agent_execution::concurrency::{Caller, Change, Limits, Setting};
 
 #[test]
 fn a_person_sees_what_holds_a_place_and_closes_an_interrupted_agent() {
-    if isolated("places::a_person_sees_what_holds_a_place_and_closes_an_interrupted_agent")
+    if isolated("host::agent_execution::tests::places::a_person_sees_what_holds_a_place_and_closes_an_interrupted_agent")
         .is_some()
     {
         return;
