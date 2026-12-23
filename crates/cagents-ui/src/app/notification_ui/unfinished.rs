@@ -79,11 +79,41 @@ pub(super) fn observe(
 impl Cagents {
     pub(super) fn unfinished_changed(&mut self, chats: Vec<Chat>) {
         self.notification_ui.unfinished = Unfinished::new(chats);
+        // Dealt with here, in another window or by carrying on: the
+        // Attention filter keeps its row in place, as an answered wait's.
+        let failing: BTreeSet<_> = self.failures().map(|(card, _)| card).collect();
+        let settled: Vec<_> = self
+            .sidebar_state
+            .failed_cards()
+            .filter(|card| !failing.contains(card))
+            .collect();
+        if !settled.is_empty() {
+            let listed = self.attention_listed_rows();
+            for card in settled {
+                let placement = self.attention_placement(card, &listed);
+                self.sidebar_state.settle_failed_agent(card, &placement);
+            }
+        }
         self.refresh_sidebar_channels();
+        self.sync_decision_inbox_summary();
     }
 
-    /// The person says `row`'s stopped chats left nothing to do.
-    pub(in crate::app) fn mark_row_done(&mut self, row: sidebar::SelectionRow) {
+    /// Every open chat whose last run went wrong, and how, until it is
+    /// tried again, carries on or is marked as done.
+    fn failures(&self) -> impl Iterator<Item = (CardId, sidebar::Failure)> {
+        self.unfinished_cards()
+            .filter_map(|(card, fact)| Some((card, sidebar::Failure::of(fact)?)))
+    }
+
+    /// Gives the sidebar the failures its marks and rows show.
+    pub(in crate::app) fn sync_failures(&mut self) {
+        let failures = self.failures().collect();
+        self.sidebar_state.set_failures(failures);
+    }
+
+    /// The person says `row`'s stopped chats left nothing to do, which also
+    /// says they know of them: their news is read.
+    pub(in crate::app) fn mark_row_done(&mut self, row: sidebar::SelectionRow) -> Task<Message> {
         let cards: BTreeSet<_> = match row {
             sidebar::SelectionRow::Channel(id) => self
                 .durable
@@ -98,9 +128,15 @@ impl Cagents {
             sidebar::SelectionRow::Card(card) => {
                 self.row_unfinished_cards(sidebar::ChatRow::Card(card))
             }
-            _ => return,
+            _ => return Task::none(),
         };
+        let done: Vec<_> = self
+            .unfinished_cards()
+            .map(|(card, _)| card)
+            .filter(|card| cards.contains(card))
+            .collect();
         self.settle_cards(&cards);
+        self.mark_cards_read(done)
     }
 
     /// The person says the chats `cards` show left nothing to do.

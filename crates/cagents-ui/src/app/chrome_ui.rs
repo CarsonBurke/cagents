@@ -3012,11 +3012,12 @@ impl Cagents {
                 self.card_icon(id).icon().size(design::ROW_ICON_SIZE).into()
             }
         };
+        let attention = self.sidebar_state.card_attention(id);
         let mut title_children = vec![
             widget::container(mark)
                 .center_x(f32::from(design::ROW_ICON_SIZE))
                 .into(),
-            crate::ui_controls::fade_text(visible_title)
+            sidebar::news_title(visible_title, attention.unread != 0)
                 .width(Length::Fill)
                 .into(),
         ];
@@ -3059,7 +3060,6 @@ impl Cagents {
             },
             |chrome| Cow::Borrowed(chrome.tooltip.as_str()),
         );
-        let attention = self.sidebar_state.card_attention(id);
         let tip = if attention != sidebar::AttentionSummary::default() {
             let mut tip = format!("{tip}\n{}", attention.description());
             if attention.unread != 0

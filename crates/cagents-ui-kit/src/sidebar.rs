@@ -76,15 +76,15 @@ mod worktree_panel;
 use context_menus::{file_row_key, new_entry_commands};
 #[cfg(test)]
 use project_list::{
-    ATTENTION_COUNT_GAP, CardContextCommand, ChannelContextCommand, ChannelMenuCommand,
-    ContextCommand, FoldedContents, GlyphTone, NEW_SLOT_HINT, PROJECT_COMPARISONS,
-    ProjectIdentityDetails, QUICK_DELETE_LEAD, RowGrid, RowStatus, SidebarProjectsProps,
+    CardContextCommand, ChannelContextCommand, ChannelMenuCommand,
+    ContextCommand, FailureWord, GlyphTone, NEW_SLOT_HINT, PROJECT_COMPARISONS,
+    ProjectIdentityDetails, QUICK_DELETE_LEAD, RowGrid, RowStatus, STATUS_GAP, SidebarProjectsProps,
     StatusTooltip, WorkspaceGlyph, WorktreeIndicator, attention_status, body, build_project_list,
     card_view, channel_ink, channel_status, channel_view, checkouts_toggle_tooltip,
-    compact_project_identity, context_controls, empty, error, file_commands, focused_row_probe,
+    compact_project_identity, context_controls, empty, error, file_commands, focused_row_probe, folded_contents,
     header, header_selection, in_progress_section, project_channel_command_label,
     project_header_row, project_heading_action, project_identity, project_identity_row,
-    project_menu_commands, project_scroll, project_view, quick_delete_width, rail_deletion_badges,
+    project_menu_commands, project_scroll, project_view, quick_delete_width, rail_deletion_badges, names_alike_at_the_start,
     row_open, search, search_toggle_lit, titled_label, undrawn_attention, utilities, view_inner,
     with_new_slot_hint, worktree_accessible_name, worktree_glyph_tone, worktree_group_row,
     worktree_indicator, worktree_status, worktree_view,

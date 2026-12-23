@@ -770,6 +770,11 @@ impl SidebarState {
         true
     }
 
+    /// Whether `card`'s chat went wrong and was not dealt with since.
+    pub fn has_failed(&self, card: CardId) -> bool {
+        self.failures.contains_key(&card)
+    }
+
     /// The panes of the chats [`Self::set_failures`] was last given.
     pub fn failed_cards(&self) -> impl Iterator<Item = CardId> + '_ {
         self.failures.keys().copied()

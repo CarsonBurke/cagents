@@ -1360,7 +1360,7 @@ fn highlighted_labels_fade_within_their_slot_and_read_whole() {
                 query,
                 CHILD_ROW_TEXT_SIZE,
                 theme::Text::Default,
-                false,
+                TitleWeight::Row,
             )
             .into(),
             2000.0,
@@ -1378,7 +1378,7 @@ fn highlighted_labels_fade_within_their_slot_and_read_whole() {
                 "feat",
                 CHILD_ROW_TEXT_SIZE,
                 theme::Text::Default,
-                false,
+                TitleWeight::Row,
             ),
             width,
         );
@@ -5780,68 +5780,104 @@ fn row_indicators_end_the_label_without_moving_it() {
     );
 }
 
-/// Unread news is one accent count badge. A more urgent state keeps its mark
-/// with the count badged beside it, on the same line: the count used to be a
-/// 9 px number stacked under a dot or the mark.
+/// However much news there is, a row's end draws a mark and never a number;
+/// a failure adds its word, and its own mark where something more pressing
+/// has the end. The status stays within the room its delete control covers.
 #[test]
-fn an_unread_count_is_one_badge_beside_any_more_urgent_mark() {
+fn a_status_is_its_marks_and_a_failures_word() {
     let renderer = headless_renderer();
-    let states: [(&str, fn(&mut AttentionSummary)); 6] = [
-        ("unread", |_| {}),
-        ("working", |summary| summary.working = 1),
-        ("limited", |summary| summary.limited = 1),
-        ("failed", |summary| summary.failed = 1),
-        ("waiting", |summary| summary.waiting = 1),
-        ("approval", |summary| {
-            summary.waiting = 1;
-            summary.approval = 1;
-        }),
-    ];
-    for (name, urgent) in states {
-        for (unread, label) in [(1, "1"), (9, "9"), (10, "10"), (99, "99"), (120, "99+")] {
-            let mut summary = AttentionSummary {
-                unread,
+    let failed = |failure| AttentionSummary::default().failing(Some(failure));
+    let waiting = AttentionSummary {
+        waiting: 1,
+        ..AttentionSummary::default()
+    };
+    let cases = [
+        ("unread", AttentionSummary::default(), None),
+        (
+            "working",
+            AttentionSummary {
+                working: 1,
                 ..AttentionSummary::default()
-            };
-            urgent(&mut summary);
-            let status: RowStatus<SidebarAction> = attention_status(summary, StatusTooltip::Mark)
-                .expect("unread news has an indicator");
-            let width_bound = status.width_bound;
-            let mut element = status.element;
-            let mut tree = Tree::new(&element);
-            let node = element.as_widget_mut().layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(Size::ZERO, Size::new(200.0, WORKTREE_ROW_HEIGHT)),
-            );
-            let mut collect = TextsAndControls::default();
-            element
-                .as_widget_mut()
-                .operate(&mut tree, Layout::new(&node), &renderer, &mut collect);
-            let texts: Vec<_> = collect
-                .texts
-                .iter()
-                .map(|(text, _)| text.as_str())
-                .collect();
-            assert_eq!(texts, [label], "{name} with {unread} unread");
-            let bounds = node.bounds();
-            assert!(
-                bounds.height <= crate::ui_controls::COUNT_BADGE_HEIGHT,
-                "{name} with {unread} unread stacks its count: {bounds:?}"
-            );
-            assert!(
-                bounds.width <= width_bound,
-                "{name} with {unread} unread is wider than the delete control covers: {bounds:?}"
-            );
-            if name == "unread" && unread < 10 {
-                assert_eq!(
-                    bounds.width,
-                    crate::ui_controls::COUNT_BADGE_HEIGHT,
-                    "a one-figure count is a circle"
+            },
+            None,
+        ),
+        ("waiting", waiting, None),
+        ("failed", failed(Failure::Failed), Some("failed")),
+        ("crashed", failed(Failure::Crashed), Some("crashed")),
+        ("cut off", failed(Failure::CutOff), Some("cut off")),
+        (
+            "waiting beside a failure",
+            waiting.failing(Some(Failure::Crashed)),
+            Some("crashed"),
+        ),
+    ];
+    for (name, mut summary, word) in cases {
+        for unread in [1, 120] {
+            summary.unread = unread;
+            for shown in [FailureWord::Shown, FailureWord::Hidden] {
+                let status: RowStatus<SidebarAction> =
+                    attention_status(summary, StatusTooltip::Mark, shown).expect(name);
+                let mut element = status.element;
+                let mut tree = Tree::new(&element);
+                let node = element.as_widget_mut().layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(Size::ZERO, Size::new(200.0, WORKTREE_ROW_HEIGHT)),
+                );
+                let mut collect = TextsAndControls::default();
+                element.as_widget_mut().operate(
+                    &mut tree,
+                    Layout::new(&node),
+                    &renderer,
+                    &mut collect,
+                );
+                let texts: Vec<_> = collect.texts.iter().map(|(text, _)| text.as_str()).collect();
+                let expected: Vec<_> = word
+                    .filter(|_| shown == FailureWord::Shown)
+                    .into_iter()
+                    .collect();
+                assert_eq!(texts, expected, "{name}");
+                assert!(
+                    node.bounds().width <= status.width_bound,
+                    "{name} is wider than the delete control covers: {:?}, {}",
+                    node.bounds(),
+                    status.width_bound,
                 );
             }
         }
     }
+}
+
+/// Fading the end off names that share a start leaves them reading the same,
+/// so those keep both ends; a name that is told apart sooner fades as usual.
+#[test]
+fn only_names_a_narrow_list_would_show_alike_keep_both_ends() {
+    let named = |number, name: &str| {
+        let mut project = project();
+        project.id = project_id(number);
+        project.name = name.into();
+        project
+    };
+    let projects = vec![
+        named(1, "northwind-platform-dashboard"),
+        named(2, "harbor"),
+        named(3, "northwind-platform-documents"),
+        named(4, "a-lighthouse-keepers-long-log"),
+    ];
+    let alike = names_alike_at_the_start(&projects, 240.0);
+    assert_eq!(alike, BTreeSet::from([project_id(1), project_id(3)]));
+    assert!(
+        names_alike_at_the_start(&projects, 420.0).is_empty(),
+        "each fits whole"
+    );
+    let same = vec![
+        named(1, "northwind-platform-dashboard"),
+        named(2, "northwind-platform-dashboard"),
+    ];
+    assert!(
+        names_alike_at_the_start(&same, 240.0).is_empty(),
+        "no part of the name tells these apart"
+    );
 }
 
 #[test]
@@ -10387,7 +10423,7 @@ fn a_highlighted_title_keeps_its_width_and_its_place_gives_way() {
             "review",
             CHILD_ROW_TEXT_SIZE,
             theme::Text::Default,
-            false,
+            TitleWeight::Row,
         )
         .into(),
         2000.0,

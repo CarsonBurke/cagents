@@ -1372,6 +1372,17 @@ impl TitleWeight {
     }
 }
 
+/// A pane's title in a tab, told apart as a row's is while it has news
+/// nobody read.
+pub fn news_title(title: &str, unread: bool) -> crate::ui_controls::FadeText<'_> {
+    let title = crate::ui_controls::fade_text(title);
+    if unread {
+        title.font(search_label_font(TitleWeight::Unread))
+    } else {
+        title
+    }
+}
+
 /// A search label's font; its matches are set in its bold.
 pub(super) fn search_label_font(weight: TitleWeight) -> cosmic::iced::Font {
     use cosmic::iced::font::Weight;

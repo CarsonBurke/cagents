@@ -481,8 +481,7 @@ impl Cagents {
                 self.mark_cards_read(cards)
             }
             SidebarAction::MarkDone(row) => {
-                self.mark_row_done(row);
-                Task::none()
+                self.mark_row_done(row)
             }
             SidebarAction::ScrollProjects(y) => iced::widget::operation::scroll_by(
                 widget::Id::new("sidebar.projects.scroll"),
@@ -732,6 +731,7 @@ impl Cagents {
             SidebarAction::OpenAutomations => self.open_automations(),
             SidebarAction::OpenWork => self.open_work(false),
             SidebarAction::NextDecision => self.open_next_decision(),
+            SidebarAction::NextFailed => self.open_next_failed(),
             // The handle clamps to its own rendered bounds, and the
             // settings file accepts a narrower range, so the width is
             // clamped again before it can reach a rejected save.
