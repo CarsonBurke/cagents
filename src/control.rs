@@ -205,10 +205,16 @@ pub enum ControlError {
         expected: TerminalId,
         actual: TerminalId,
     },
-    #[error("timed out {phase} within the {} total budget for a terminal snapshot. Retrying may help.", reply_budget(*budget))]
+    #[error(
+        "Timed out after {} while {phase}. {}",
+        reply_budget(*budget),
+        snapshot_retry_advice(*device)
+    )]
     SnapshotTimeout {
         phase: &'static str,
         budget: Duration,
+        /// Whether the terminal is on another device.
+        device: bool,
     },
     #[error("timed out listing the terminal inventory")]
     TerminalListTimeout,
@@ -273,6 +279,14 @@ pub fn remote_display(code: ProtocolErrorCode, message: &str, retryable: bool) -
             "daemon rejected the request ({:?}): {message}",
             code.legacy_code()
         )
+    }
+}
+
+fn snapshot_retry_advice(device: bool) -> &'static str {
+    if device {
+        "The connection to the other computer may be slow; retrying may help."
+    } else {
+        "Retrying may help."
     }
 }
 
@@ -2751,8 +2765,9 @@ impl ControlClient {
     /// Attach, read and acknowledge a current snapshot, and detach within one budget.
     /// Closing an unfinished exchange lets the daemon release the attachment.
     pub fn snapshot(&mut self, terminal_id: TerminalId) -> Result<RenderedSnapshot, ControlError> {
-        let timeout = if crate::device::is_remote() || crate::device::is_bridge_stream(&self.stream)
-        {
+        let device =
+            crate::device::is_remote() || crate::device::is_bridge_stream(&self.stream);
+        let timeout = if device {
             DEVICE_SNAPSHOT_TIMEOUT
         } else {
             io_timeout()
@@ -2762,6 +2777,7 @@ impl ControlClient {
         let timeout_at = |phase| ControlError::SnapshotTimeout {
             phase,
             budget: timeout,
+            device,
         };
         let map_timeout = |phase| {
             move |error| {

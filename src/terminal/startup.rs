@@ -25,46 +25,65 @@ use super::ipc::{PROTOCOL_VERSION, client_session::connect_until, daemon_socket_
 const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(5);
 const DAEMON_READY_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
+/// Why no ready daemon could be reached. Its text opens with a sentence for
+/// the person, naming the effect and what to do, and keeps the technical
+/// report on the lines beneath, where a window discloses it.
 #[derive(Debug, Error)]
 pub enum HostedTerminalStartError {
     #[error("the expected cagents daemon proof is incomplete")]
     InvalidProof,
-    #[error("could not locate the cagents daemon socket: {0}")]
+    #[error(
+        "cagents couldn't find its background service.\ncould not locate the cagents daemon socket: {0}"
+    )]
     SocketPath(#[source] io::Error),
-    #[error("could not start the hosted terminal client: {0}")]
+    #[error(
+        "The system is out of resources to connect this terminal. Close some programs and try again.\ncould not start the hosted terminal client: {0}"
+    )]
     Worker(#[source] io::Error),
-    #[error("could not locate the running application binary: {0}")]
+    #[error(
+        "cagents couldn't find its own program file. Restart cagents and try again.\ncould not locate the running application binary: {0}"
+    )]
     CurrentExecutable(#[source] io::Error),
-    #[error("the sibling cagentsd binary does not exist at {0}")]
+    #[error(
+        "Part of cagents is missing. Install cagents again, then try again.\nthe sibling cagentsd binary does not exist at {0}"
+    )]
     HostBinaryMissing(PathBuf),
     #[error(transparent)]
     EditorInstallation(io::Error),
-    #[error("could not start a thread to supervise cagentsd: {0}")]
+    #[error("{OUT_OF_RESOURCES}\ncould not start a thread to supervise cagentsd: {0}")]
     ReaperThread(#[source] io::Error),
-    #[error("could not launch cagentsd at {path}: {source}")]
+    #[error("{}\ncould not launch cagentsd at {path}: {source}", launch_failure(.source))]
     LaunchHost {
         path: PathBuf,
         #[source]
         source: io::Error,
     },
-    #[error("cagents daemon did not become ready at {path} within {timeout:?}")]
+    #[error(
+        "cagents' background service is taking too long to start. Try again in a moment.\ncagents daemon did not become ready at {path} within {timeout:?}"
+    )]
     HostReadyTimeout { path: PathBuf, timeout: Duration },
-    #[error("could not complete cagents daemon startup: {0}")]
+    #[error(
+        "cagents' background service couldn't start. Try again.\ncould not complete cagents daemon startup: {0}"
+    )]
     HostStartup(String),
     #[error("cagents is updating; try again shortly")]
     UpdateInProgress(#[source] crate::instance::UpdateInProgress),
-    #[error("could not verify the running cagents daemon: {0}")]
+    #[error("{}could not verify the running cagents daemon: {0}", unanswered(.0))]
     HostProtocol(#[source] crate::control::ControlError),
     #[error(
-        "the running daemon uses protocol {actual}; this executable expects {PROTOCOL_VERSION}. Rebuild the matched executables; for a development session, run scripts/run-development --fresh-daemon (this stops its jobs and background subagents)"
+        "The running background service is a different version of cagents. Restart it to match; that stops its terminals and agents.\nthe running daemon uses protocol {actual}; this executable expects {PROTOCOL_VERSION}. Rebuild the matched executables; for a development session, run scripts/run-development --fresh-daemon (this stops its jobs and background subagents)"
     )]
     HostIncompatible { actual: u16 },
-    #[error("cagents daemon exited before becoming ready at {path}: {status}")]
+    #[error(
+        "cagents' background service stopped while it was starting. Try again.\ncagents daemon exited before becoming ready at {path}: {status}"
+    )]
     HostExited { path: PathBuf, status: ExitStatus },
     /// A daemon in another runtime directory serves this instance's data.
     #[error("{0}")]
     StateServedElsewhere(crate::instance::state_claim::StateInUse),
-    #[error("could not connect to the cagents daemon socket at {path}: {source}")]
+    #[error(
+        "cagents couldn't reach its background service. Try again.\ncould not connect to the cagents daemon socket at {path}: {source}"
+    )]
     HostSocket {
         path: PathBuf,
         #[source]
@@ -74,6 +93,27 @@ pub enum HostedTerminalStartError {
     /// loss during an existing-only handshake. Its own words are the caller's.
     #[error(transparent)]
     Connect(crate::control::ControlError),
+}
+
+const OUT_OF_RESOURCES: &str = "The system is out of resources to start cagents' background service. Close some programs and try again.";
+
+fn launch_failure(error: &io::Error) -> &'static str {
+    match error.raw_os_error() {
+        Some(libc::EAGAIN | libc::ENOMEM | libc::EMFILE | libc::ENFILE) => OUT_OF_RESOURCES,
+        _ => {
+            "cagents couldn't start its background service. Try again, or install cagents again if this keeps happening."
+        }
+    }
+}
+
+/// The opening line for a daemon that took the connection but didn't answer.
+/// Any other refusal gives its own reason.
+fn unanswered(error: &ControlError) -> &'static str {
+    if is_timeout_error(error) {
+        "cagents' background service isn't answering. Try again in a moment.\n"
+    } else {
+        ""
+    }
 }
 
 /// A daemon proven ready by the handshake of the connection it hands over.
@@ -592,8 +632,8 @@ impl Drop for DaemonStartupChild {
         if let Some(child) = self.child.take()
             && let Err(mpsc::SendError(mut child)) = self.reaper.send(child)
         {
-            // The reserved waiter stays in recv until this one handoff. If that
-            // invariant breaks, reap here rather than losing the child during unwinding.
+            // Unreachable: the reserved waiter stays in recv until this one
+            // handoff. Were it gone, this would block until the daemon exits.
             let _ = child.wait();
         }
     }

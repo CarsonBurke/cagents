@@ -2650,19 +2650,31 @@ fn terminal_snapshot_shares_one_deadline_from_attachment_through_detach() {
                 };
                 let error = result.unwrap_err();
                 assert!(
-                    matches!(&error, ControlError::SnapshotTimeout { phase, budget }
+                    matches!(&error, ControlError::SnapshotTimeout { phase, budget, device: false }
                     if *phase == expected_phase && *budget == ordinary_budget::QUICK),
                     "{case:?}: {error:?}"
                 );
                 assert_eq!(
                     error.to_string(),
-                    format!(
-                        "timed out {expected_phase} within the 1 s total budget for a terminal snapshot. Retrying may help."
-                    )
+                    format!("Timed out after 1 s while {expected_phase}. Retrying may help.")
                 );
             }
         }
     }
+}
+
+#[test]
+fn a_device_snapshot_timeout_says_the_connection_may_be_slow() {
+    assert_eq!(
+        ControlError::SnapshotTimeout {
+            phase: "reading the terminal snapshot",
+            budget: DEVICE_SNAPSHOT_TIMEOUT,
+            device: true,
+        }
+        .to_string(),
+        "Timed out after 30 s while reading the terminal snapshot. The connection to the other \
+         computer may be slow; retrying may help."
+    );
 }
 
 #[test]
