@@ -336,6 +336,7 @@ fn prompt_after_failures(surface: Surface) {
     state.enable_holder_recovery();
     state.install_model(model);
     let host = Arc::new(HostLock::new(state));
+    let notifications = notified(&host);
     let courier = Courier::start(&host).unwrap();
     let registry = registry(&host).unwrap();
     let consoles = usize::from(surface == Surface::Terminal);
@@ -409,7 +410,7 @@ fn prompt_after_failures(surface: Surface) {
         Operation::Close(last.unwrap().agent),
     )
     .unwrap();
-    drop((host, lease));
+    drop((notifications, host, lease));
 }
 
 /// How an agent whose console could not reconnect stops being held.
@@ -649,6 +650,19 @@ fn wait(mut ready: impl FnMut() -> bool, message: &str) {
 fn executable(path: &Path, source: &str) {
     fs::write(path, source).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// Starts what a retained run's outcome is announced through, without which it
+/// is never settled.
+fn notified(host: &SharedHost) -> super::super::notifications::Broker {
+    let notifications = super::super::notifications::Broker::start(
+        host,
+        crate::notifications::Application::Cagents,
+    )
+    .unwrap();
+    host.services()
+        .set_notifications(Some(notifications.handle()));
+    notifications
 }
 
 fn run_ended(
@@ -974,13 +988,7 @@ fn run_case(crash: Option<&'static str>, rollback: bool, way_out: WayOut) {
     state.enable_holder_recovery();
     state.install_model(registry);
     let host = Arc::new(HostLock::new(state));
-    let first_notifications = super::super::notifications::Broker::start(
-        &host,
-        crate::notifications::Application::Cagents,
-    )
-    .unwrap();
-    host.services()
-        .set_notifications(Some(first_notifications.handle()));
+    let first_notifications = notified(&host);
     let session = chat::fresh_session(
         Provider::Claude,
         TerminalId::new(),
@@ -1190,6 +1198,7 @@ fn run_case(crash: Option<&'static str>, rollback: bool, way_out: WayOut) {
         state.enable_holder_recovery();
         state.install_model(super::super::model::Registry::at(&db).unwrap());
         let successor = Arc::new(HostLock::new(state));
+        let _notifications = notified(&successor);
         super::super::state::restore_orphaned_holders(&successor).unwrap();
         assert_the_killed_run_goes_on(
             &successor,
@@ -1219,13 +1228,7 @@ fn run_case(crash: Option<&'static str>, rollback: bool, way_out: WayOut) {
         state.enable_holder_recovery();
         state.install_model(super::super::model::Registry::at(&db).unwrap());
         let host = Arc::new(HostLock::new(state));
-        let notifications = super::super::notifications::Broker::start(
-            &host,
-            crate::notifications::Application::Cagents,
-        )
-        .unwrap();
-        host.services()
-            .set_notifications(Some(notifications.handle()));
+        let notifications = notified(&host);
         (host, notifications)
     };
     let (mut successor, mut notifications) = make_host(current.clone());
