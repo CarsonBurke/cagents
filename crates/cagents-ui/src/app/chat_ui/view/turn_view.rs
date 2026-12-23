@@ -989,6 +989,7 @@ impl Runtime {
         self.row_copy_feedback(item)
             .map(|feedback| (&feedback.key, feedback.refusal.as_deref()))
             .hash(hasher);
+        self.open_quote(item).hash(hasher);
         cached
             .map(|cached| {
                 (
