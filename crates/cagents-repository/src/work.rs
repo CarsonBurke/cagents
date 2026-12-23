@@ -722,6 +722,9 @@ pub struct PullRequest {
     pub mergeable: Option<bool>,
 }
 
+/// How long after a push a pull request with no checks may still get some.
+pub const CHECKS_START_WITHIN: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
 /// One read of GitHub.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Read {

@@ -1,6 +1,7 @@
 //! The Work board's shared-library session and settings adapters.
 
 pub mod holders;
+pub mod next_step;
 pub mod show;
 
 use serde::{Deserialize, Serialize};
@@ -11,14 +12,14 @@ use crate::{
 };
 
 pub use cagents_repository::work::{
-    ACTIVE_WINDOW_MS, Activity, ActivitySource, Check, CheckOutcome, CheckState, Checks,
-    ClearingPlan, Column, Comparison, ConversationIssue, ConversationPullRequest,
-    ConversationPullRequests, ConversationWorktree, DAY_MS, DEFAULT_STALE_AFTER_DAYS, DiffStat,
-    Dirty, Forge, Head, HeadComparison, IssueState, ItemKey, Keep, LinearTicket,
-    MAX_STALE_AFTER_DAYS, PlanClearing, Project, PullRequest, PullRequestState, Read, Relation,
-    Removal, RemovalPlan, Removed, Request, Review, SavedSnapshot, Scope, Size, TicketSource,
-    TranscriptCoverage, WorkSession, Worktree, branch_display, branch_identity, branch_name,
-    first_sentence, last_activity, ticket_from_branch,
+    ACTIVE_WINDOW_MS, Activity, ActivitySource, CHECKS_START_WITHIN, Check, CheckOutcome,
+    CheckState, Checks, ClearingPlan, Column, Comparison, ConversationIssue,
+    ConversationPullRequest, ConversationPullRequests, ConversationWorktree, DAY_MS,
+    DEFAULT_STALE_AFTER_DAYS, DiffStat, Dirty, Forge, Head, HeadComparison, IssueState, ItemKey,
+    Keep, LinearTicket, MAX_STALE_AFTER_DAYS, PlanClearing, Project, PullRequest, PullRequestState,
+    Read, Relation, Removal, RemovalPlan, Removed, Request, Review, SavedSnapshot, Scope, Size,
+    TicketSource, TranscriptCoverage, WorkSession, Worktree, branch_display, branch_identity,
+    branch_name, first_sentence, last_activity, ticket_from_branch,
 };
 
 pub type Board = cagents_repository::work::Board<Session>;
