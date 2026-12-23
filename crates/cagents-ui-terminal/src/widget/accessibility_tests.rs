@@ -486,7 +486,18 @@ fn real_widget_assistive_focus_selection_and_navigation_emit_no_pty_commands_on_
             true,
         ),
     );
-    assert_no_pty_input(&new.fence());
+    // Enter is still down from before the review, and the program is owed its
+    // release. It hears of nothing pressed since.
+    let mut requests = new.fence();
+    let owed = requests
+        .iter()
+        .position(|request| {
+            matches!(request, ClientRequest::Key { input, .. }
+                if input.key == TerminalKey::Enter && input.action == KeyAction::Release)
+        })
+        .expect("Enter's release");
+    requests.remove(owed);
+    assert_no_pty_input(&requests);
     old_widget.model_focused = true;
     new_widget.model_focused = false;
     old_widget.suppress_focus_reports = false;
