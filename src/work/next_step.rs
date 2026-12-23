@@ -11,8 +11,9 @@ use super::{
 use crate::agent_execution::directory::UsageLimit;
 
 /// How long what GitHub said of a pull request stands. While someone looks at
-/// the work it is read far more often, so an older read is one that failed or
-/// was never repeated.
+/// the work, the daemon confirms their own pull requests far more often, so an
+/// older read of one failed or was never repeated. It asks after someone
+/// else's more rarely, and those are unread in between.
 pub const FRESH_FOR_MS: u64 = 5 * 60 * 1000;
 
 /// What comes next for a piece of work, in the order it is shown.
