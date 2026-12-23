@@ -68,6 +68,15 @@ class WorkReadingTest {
     }
 
     @Test
+    fun withoutGitHubTheBranchHereIsStillFollowed() = runTest {
+        var files = arrayOf("a")
+        val reads = Reads({ throw IllegalStateException("GitHub is away") }, { changes("m..h", *files) })
+        val first = reads.read(local)
+        files = arrayOf("a", "b")
+        assertEquals(listOf("a", "b"), reads.read(local, first).changes?.files?.map { it.path })
+    }
+
+    @Test
     fun aPullRequestThatIsNotHereSaysNothingOfItsChangesWithoutGitHub() = runTest {
         val reads = Reads({ throw IllegalStateException("GitHub is away") }, { error("nothing to compare") })
         val done = reads.read(local.copy(branch = null))
