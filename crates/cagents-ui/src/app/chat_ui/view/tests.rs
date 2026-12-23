@@ -4237,7 +4237,10 @@ fn drive_deep_find(append_target: bool) {
             preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
         }
         let mut streams = Vec::new();
-        let mut availability = Box::pin(flow_layout::availability_stream());
+        let mut availability = Box::pin(iced::futures::stream::select(
+            flow_layout::availability_stream(),
+            find_navigation::availability_stream(),
+        ));
         push(
             &mut streams,
             app.handle_chat_ui(Action::Find(target, needle.into())),
@@ -4324,7 +4327,7 @@ fn drive_deep_find(append_target: bool) {
                 }
                 // Drive the same coalesced current-state/change stream as
                 // the native subscription, after actual permit release.
-                if let Some(Some(message)) = availability.next().now_or_never() {
+                while let Some(Some(message)) = availability.next().now_or_never() {
                     effects.push(iced::runtime::Action::Output(cosmic::Action::App(message)));
                 }
                 // A native redraw is paced by the event loop. Keep this

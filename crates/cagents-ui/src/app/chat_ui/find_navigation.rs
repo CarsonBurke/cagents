@@ -65,7 +65,7 @@ impl State {
             || "complete".into(),
             |pending| {
                 format!(
-                    "key={:?}, hit={:?}, in_flight={}, wait_for_shape={}, passes={}, previous={:?}",
+                    "key={:?}, hit={:?}, in_flight={}, wait_for_shape={}, wait_for_slot={}, resume={:?}, passes={}, previous={:?}",
                     pending.key,
                     pending
                         .hit
@@ -73,6 +73,8 @@ impl State {
                         .map(|hit| (&hit.item, hit.identity, hit.byte)),
                     pending.in_flight,
                     pending.wait_for_shape,
+                    pending.wait_for_slot,
+                    pending.resume,
                     pending.passes,
                     pending.previous,
                 )
