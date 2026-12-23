@@ -342,7 +342,16 @@ impl Cagents {
                 {
                     projection = Projection::Unchanged;
                 }
-                self.update_device(action)
+                let writes_commit = matches!(
+                    action,
+                    device_ui::Action::CommitMessage(_) | device_ui::Action::Loaded { .. }
+                );
+                let task = self.update_device(action);
+                if writes_commit {
+                    Task::batch([task, self.save_unsent_text_soon()])
+                } else {
+                    task
+                }
             }
             Message::DeviceUpdate(action) => self.update_device_update(action),
             Message::Phone(action) => self.update_phone(action),

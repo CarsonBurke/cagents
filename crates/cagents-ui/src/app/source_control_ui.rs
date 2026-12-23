@@ -493,7 +493,7 @@ impl Cagents {
         if committed && let Some(revision) = mutation.commit_revision {
             self.sidebar_state.clear_submitted_commit(&key, revision);
         }
-        let mut refreshes = Vec::new();
+        let mut refreshes = vec![self.save_unsent_text_soon()];
         for (&card, runtime) in &mut self.cards {
             if let CardRuntime::Repository(runtime) = runtime
                 && runtime.descriptor.worktree == key.canonical_path
