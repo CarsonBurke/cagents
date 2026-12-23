@@ -351,6 +351,10 @@ pub struct Resident {
     /// it reports none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub background_commands: Vec<String>,
+    /// See [`chat::Snapshot::background_ends`]. A helper that predates it
+    /// reports none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background_ends: Vec<crate::agent::background::End>,
     /// See [`chat::Snapshot::worked_at_exit`]. A helper that predates it
     /// reports none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -969,6 +973,7 @@ impl RemoteActor {
             interrupt_stops_background: true,
             background_tasks: Some(0),
             background_commands: Vec::new(),
+            background_ends: Vec::new(),
             worked_at_exit: None,
             latest: Default::default(),
             schedule_pending_until: None,
@@ -2289,7 +2294,9 @@ impl RemoteActor {
                     schedule: resident.schedule.clone(),
                 });
             }
-            if resident.background_commands != state.background_commands {
+            if resident.background_commands != state.background_commands
+                || resident.background_ends != state.background_ends
+            {
                 updates.push(Update::BackgroundCommands(
                     resident.background_commands.clone(),
                 ));
