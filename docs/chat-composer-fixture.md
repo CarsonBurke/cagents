@@ -174,7 +174,8 @@ account's home. Every prompt then fails with them, marked with the
 `authentication_failed` code and kept in the transcript, and usage requests
 and account checks are refused the same way. `claude auth login`, which
 **Sign in again** runs, takes two seconds, or as many as
-`fixture-login-seconds` says, and removes the file. Give the account a
+`fixture-login-seconds` says, and removes the file; while the home holds a
+`fixture-login-fails` it fails instead and leaves the file. Give the account a
 `fixture-usage.json` too, so that the check after signing in has an answer to
 go by.
 

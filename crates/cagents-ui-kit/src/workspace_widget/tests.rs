@@ -1260,6 +1260,68 @@ fn hover_and_activation_focus_keep_a_control_the_person_is_using() {
     }
 }
 
+/// A control drawn late takes the keyboard only from what stood in for it.
+#[test]
+fn a_late_control_is_offered_the_keyboard_only_while_nothing_else_took_it() {
+    use cosmic::iced::advanced::widget::operation::{Focusable, Outcome};
+    use cosmic::iced::futures::{StreamExt, executor::block_on};
+
+    struct Focus(bool);
+    impl Focusable for Focus {
+        fn is_focused(&self) -> bool {
+            self.0
+        }
+        fn focus(&mut self) {
+            self.0 = true;
+        }
+        fn unfocus(&mut self) {
+            self.0 = false;
+        }
+    }
+
+    let title = widget::Id::new("pane.title");
+    let composer = widget::Id::new("pane.composer");
+    let find = widget::Id::new("pane.find");
+    let target = widget::Id::new("pane.send-again");
+    for (holder, mounted, answer) in [
+        (None, true, Some("free")),
+        (Some(&composer), true, Some("free")),
+        (Some(&title), true, Some("free")),
+        (Some(&composer), false, None),
+        (Some(&find), true, Some("held")),
+        // The reader's own move ends the offer before there is a control.
+        (Some(&find), false, Some("held")),
+    ] {
+        let mut stream = cosmic::iced::runtime::task::into_stream(offer_focus(
+            [title.clone(), composer.clone()],
+            target.clone(),
+            "free",
+            "held",
+        ))
+        .expect("the offer looks at the widgets");
+        let mut answered = None;
+        while let Some(action) = block_on(stream.next()) {
+            let mut operation = match action {
+                cosmic::iced::runtime::Action::Widget(operation) => operation,
+                cosmic::iced::runtime::Action::Output(message) => {
+                    answered = Some(message);
+                    continue;
+                }
+                _ => continue,
+            };
+            let bounds = Rectangle::default();
+            for id in [&title, &composer, &find] {
+                operation.focusable(Some(id), bounds, &mut Focus(holder == Some(id)));
+            }
+            if mounted {
+                operation.focusable(Some(&target), bounds, &mut Focus(false));
+            }
+            assert!(!matches!(operation.finish(), Outcome::Chain(_)));
+        }
+        assert_eq!(answered, answer, "held by {holder:?}, drawn: {mounted}");
+    }
+}
+
 #[derive(Default)]
 struct FocusedWidgets(Vec<widget::Id>);
 
