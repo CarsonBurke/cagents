@@ -8,6 +8,21 @@ use std::{
     time::Duration,
 };
 
+/// What would lead a case out of its empty home, to the saved conversations,
+/// accounts and settings of whoever runs it: reading many took longer than a
+/// case may.
+const OUTSIDE_HOME: [&str; 9] = [
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "CODEX_SQLITE_HOME",
+    "GH_CONFIG_DIR",
+    "PI_CODING_AGENT_DIR",
+    "PI_CONFIG_DIR",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_STATE_HOME",
+];
+
 // Isolate before application code snapshots GIT_CONFIG_PARAMETERS/COUNT. A
 // launch-only executor scrub cannot undo their later controlled re-export.
 //
@@ -25,6 +40,7 @@ pub fn isolated_fixture_case(qualified: &str) -> bool {
         for (marker, setting) in [
             ("CAGENTS_PR_FIXTURE_RUNTIME", "XDG_RUNTIME_DIR"),
             ("CAGENTS_PR_FIXTURE_DATA", "XDG_DATA_HOME"),
+            ("CAGENTS_PR_FIXTURE_HOME", "HOME"),
         ] {
             let path = std::env::var_os(marker).expect("owned isolated fixture directory");
             assert_eq!(std::env::var_os(setting), Some(path.clone()));
@@ -33,10 +49,18 @@ pub fn isolated_fixture_case(qualified: &str) -> bool {
             assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
             assert_eq!(metadata.mode() & 0o777, 0o700);
         }
+        for setting in OUTSIDE_HOME {
+            assert_eq!(
+                std::env::var_os(setting),
+                None,
+                "{setting} leaves the fixture home"
+            );
+        }
         return false;
     }
     let runtime = crate::test_fixture::tempdir_with_prefix("cagents-pr-runtime-").unwrap();
     let data = crate::test_fixture::tempdir_with_prefix("cagents-pr-data-").unwrap();
+    let home = crate::test_fixture::tempdir_with_prefix("cagents-pr-home-").unwrap();
     let mut command = CommandSpec::new(std::env::current_exe().unwrap())
         .args([
             case,
@@ -49,9 +73,14 @@ pub fn isolated_fixture_case(qualified: &str) -> bool {
         .env("CAGENTS_PR_FIXTURE_RUNTIME", runtime.path())
         .env("CAGENTS_PR_FIXTURE_DATA", data.path())
         .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("CAGENTS_PR_FIXTURE_HOME", home.path())
         .env("XDG_DATA_HOME", data.path())
+        .env("HOME", home.path())
         .timeout(Duration::from_secs(90))
         .output_limits(1024 * 1024, 1024 * 1024);
+    for setting in OUTSIDE_HOME {
+        command = command.env_remove(setting);
+    }
     for (name, _) in std::env::vars_os() {
         if name.as_encoded_bytes().starts_with(b"GIT_") {
             command = command.env_remove(name);
