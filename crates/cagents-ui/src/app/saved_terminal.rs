@@ -121,7 +121,7 @@ pub(super) fn attachment(
     proof: &HostSessionProof,
 ) -> Result<Option<TerminalSession>, String> {
     if !proof.is_complete() {
-        return Err("The terminal service did not confirm its identity".into());
+        return Err("The background service did not confirm its identity".into());
     }
     if let Some(hosted) = terminals.iter().find(|entry| entry.session.id == source.id) {
         let mut expected = source.clone();
@@ -194,7 +194,7 @@ fn confirm_disconnected(
     proof: &HostSessionProof,
 ) -> Result<(), String> {
     if !proof.is_complete() {
-        return Err("The terminal service did not confirm its identity".into());
+        return Err("The background service did not confirm its identity".into());
     }
     let origin = source.recovery_origin.unwrap_or(source.id);
     if let Some(expected) = selected_completed {
@@ -567,7 +567,7 @@ impl Cagents {
                             &window_sources,
                         )?;
                         if recovered.expected_host.as_ref() != Some(&proof) {
-                            return Err("The terminal service changed during recovery".into());
+                            return Err("The background service changed during recovery".into());
                         }
                         if matches!(
                             recovered.session.continuity,
@@ -887,7 +887,7 @@ impl Cagents {
                 Disposition::Pending => "Checking for the existing terminal…",
                 // The disabled relaunch says why only to assistive technology.
                 Disposition::Dormant if entry.show_relaunch && relaunch_plan.is_err() => {
-                    "Not connected. Reconnect checks for the original terminal. cagents can't restart this agent, because its saved command may reopen a conversation the agent has since left."
+                    "Not connected. Reconnect checks for the original terminal. cagents can't restart this agent, because its saved command may reopen a chat the agent has since left."
                 }
                 Disposition::Dormant => {
                     "Not connected. The saved command was not restarted. Reconnect checks for the original terminal. Nothing runs again until you choose."
@@ -914,8 +914,8 @@ impl Cagents {
             let sign_in = crate::account::login::is_sign_in(&entry.source.launch);
             let label = match plan {
                 _ if sign_in => super::terminal_end_ui::TerminalRelaunch::SignInAgain.label(),
-                Ok(super::Relaunch::Resume) => "Resume session",
-                Ok(super::Relaunch::Picker(_)) => "Choose conversation",
+                Ok(super::Relaunch::Resume) => "Resume chat",
+                Ok(super::Relaunch::Picker(_)) => "Choose chat",
                 Ok(super::Relaunch::Rerun) | Err(_) => "Restart",
             };
             let relaunch = crate::ui_controls::button::secondary(label)

@@ -107,9 +107,6 @@ pub enum Revalidation {
 /// The hourly core limit GitHub grants a request that carries no token.
 const ANONYMOUS_RATE_LIMIT: &str = "60";
 
-/// How long after a push a pull request with no checks may still get some.
-const CHECKS_START_WITHIN: Duration = Duration::from_secs(10 * 60);
-
 /// Whether an open pull request's checks may still change without its
 /// `updatedAt` moving, which is all a probe watches: some are pending, or
 /// none have reported yet for one updated so lately that its CI may not have
@@ -141,7 +138,8 @@ impl PullRequest {
             || (checks.is_empty()
                 && self.updated_at.parse::<jiff::Timestamp>().is_ok_and(|updated| {
                     jiff::Timestamp::now().duration_since(updated)
-                        < jiff::SignedDuration::try_from(CHECKS_START_WITHIN).unwrap_or_default()
+                        < jiff::SignedDuration::try_from(crate::work::CHECKS_START_WITHIN)
+                            .unwrap_or_default()
                 }))
     }
 }

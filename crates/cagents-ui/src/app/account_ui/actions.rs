@@ -2217,7 +2217,7 @@ impl Cagents {
                     }
                     // The next tick asks again.
                     Err(error) => {
-                        tracing::debug!(%error, "the daemon could not say which sign-ins ended");
+                        tracing::debug!(%error, "the background service could not say which sign-ins ended");
                         Task::none()
                     }
                 }

@@ -68,8 +68,8 @@ are listed there too, if there are any.
   editor **tabs** select files within an editor pane.
 - **New terminal** (`Ctrl+Shift+T`) starts in the selected worktree and opens directly
   to the right of the focused pane. The **New tab** menu offers **New
-  thread**, **Resume conversation**, **Terminal**, **Editor**, and **Browser**
-  with keyboard navigation; New thread opens the model selector, and Editor
+  chat**, **Resume chat**, **Terminal**, **Editor**, and **Browser**
+  with keyboard navigation; New chat opens the model selector, and Editor
   opens an editor pane on the worktree a new terminal would start in (with a
   single project and no channel open, its main checkout), with its inspector
   showing **Files** to pick one from. **New editor** is also in
@@ -92,7 +92,7 @@ are listed there too, if there are any.
   than one.
 - A new chat names its **project** and **device** above the message, and either
   can change until the first message is sent. Choosing a project moves the chat
-  to a channel there with its message, model and permission mode; **Open
+  to a channel there with its message, model and permissions; **Open
   folder…** adds a project and moves the chat to it. Choosing a device opens the
   chat in [that device's window](devices.md#starting-a-chat-on-another-device).
 
@@ -151,7 +151,7 @@ last column.
 | Action | Linux | macOS |
 | --- | --- | --- |
 | Open a project folder | `Ctrl+Shift+O` | `Cmd+O` |
-| New conversation | `Ctrl+T` or `Ctrl+Shift+N` | `Cmd+T` or `Cmd+Shift+N` |
+| New chat | `Ctrl+T` or `Ctrl+Shift+N` | `Cmd+T` or `Cmd+Shift+N` |
 | New terminal | `Ctrl+Shift+T` | `Cmd+Shift+T` |
 | New channel | `Ctrl+Shift+G` | `Cmd+Shift+G` |
 | New editor | Unbound | Unbound |
@@ -168,7 +168,7 @@ last column.
 | Search projects | `Ctrl+Shift+F` | `Cmd+Shift+F` |
 | Choose the chat's account | `Ctrl+E` | `Cmd+E` |
 | Choose the chat's model | `Ctrl+M` | `Cmd+Shift+M` |
-| Choose the chat's permission mode | `Ctrl+O` | `Cmd+Shift+O` |
+| Choose the chat's permissions | `Ctrl+O` | `Cmd+Shift+O` |
 | Start or stop dictation (or hold for push-to-talk) | `Ctrl+Shift+Space` | `Cmd+Shift+Space` |
 | Recently used panes | `Ctrl+Tab` | `Ctrl+Tab` |
 | Previous / next pane | `Alt+Q` / `Alt+R`, or `Ctrl+PageUp` / `Ctrl+PageDown` | `Cmd+Option+Left` / `Cmd+Option+Right` |
@@ -209,12 +209,12 @@ Workspace, native chat, and review shortcuts are configurable; see
 ### Shortcuts by where you are
 
 The chat selection shortcuts apply to the focused native chat. Use Up/Down or
-Tab/Shift+Tab to choose an account or permission mode, Enter to select, and Escape
+Tab/Shift+Tab to choose an account or permissions, Enter to select, and Escape
 to close. The model picker, and an account picker listing more than three
 accounts, open on a search field: type to filter and press Enter to select the
 first result. Account
 selection is available before starting a conversation; provider capabilities
-determine which models and permission modes are available.
+determine which models and permissions are available.
 
 - Workspace shortcuts work while a terminal has focus: **Ctrl+W** closes
   its tab, **Alt+Q** and **Alt+R** move to the previous and next pane,
@@ -852,7 +852,7 @@ is the first of these that applies:
 | **Active** | The last local activity was within three hours |
 | **Stale** | No activity, and no change to its pull request, for `work_stale_after_days` days (default 7) |
 | **In review** | An open pull request that is not a draft; the card shows its checks and review |
-| **In progress** | Everything else: commits, changes, drafts and closed drafts |
+| **Started** | Everything else: commits, changes, drafts and closed drafts |
 
 `cagents work pin BRANCH in-review` overrides the derived column until
 `cagents work unpin BRANCH`; a worktree path names a card too. A branch's pin
@@ -1548,7 +1548,7 @@ or run on the account whose usage resets soonest.
 **New command…** and **Manage commands** in the palette open the **Commands**
 view of the Automations pane. There you write a command's name, instructions
 and what it runs on, and choose its providers in order of preference, each
-with its own model, reasoning effort and permission mode. **Automatic**
+with its own model, reasoning effort and permissions. **Automatic**
 accounts lets the daemon pick the account with the most usage to spare for
 the time left in its window; you can pin it to chosen accounts instead.
 Commands an agent asks to save wait under **Waiting for approval** until you
@@ -1658,7 +1658,7 @@ are replaced by that banner, and background notification retries slow down.
 Any verified reply restores the connection state. An idle subscription is not
 a failed request.
 
-For a local daemon, **Restart daemon** opens a confirmation describing the loss
+On this computer, **Restart background service** opens a confirmation describing the loss
 of active native turns, background subagents and commands. It verifies and pins the exact
 process before enabling confirmation; a replacement daemon cannot inherit the
 approval. The confirmed process gets five seconds to stop gracefully before
@@ -1754,6 +1754,11 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   version. **Copy line reference** gives `path:12-18`, and says `(old)` for
   lines the new version doesn't have. **Copy without removed lines** appears
   when a selection has both. **Open in editor** goes to the line in the file.
+  An entry that can't be used says why beneath its name.
+- **Ask an agent** puts the selected lines, and where they
+  are, in the message box of the chat you used last among the panes beside the
+  diff that work in the same folder, after anything already written there. With
+  no such chat it opens a new one. Nothing is sent until you send it.
 - Comparisons load on demand and cancelled jobs stop. Switching files or modes
   keeps bounded in-memory viewport positions without duplicating buffers or
   writing every scroll to disk.
@@ -1788,7 +1793,7 @@ A chat shows an agent's messages, tool activity and questions in the window,
 instead of the agent's own terminal screen. To start one, select a project,
 worktree or channel and press `Ctrl+T` (`Cmd+T` on a Mac), or choose **New
 conversation** when nothing is open there. Under the message box, choose the model,
-and the permission mode and account if there is a choice. Type what you
+and the permissions and account if there is a choice. Type what you
 want done and press **Enter**. The agent works in the folder you selected.
 
 If an agent you installed isn't offered, run `cagents provider status` to see
@@ -1797,7 +1802,7 @@ which provider CLIs the daemon finds; see
 
 ## Resume a saved conversation
 
-Choose **New tab → Resume conversation**, **Resume conversation** on an empty
+Choose **New tab → Resume chat**, **Resume chat** on an empty
 workspace, or the command of the same name in the command palette. Search by
 conversation title, provider, project path, or account. Use the arrow keys and
 Enter, or click a conversation to open it.
@@ -1813,7 +1818,7 @@ Closing a pane does not delete its saved conversation.
 
 If the folder a Claude conversation ran in is gone, the conversation opens to
 read and names the folder. Put the folder back, then press **Resume
-conversation**.
+chat**.
 
 Saved Codex conversations reconnect to their retained owner when it exists.
 After a confirmed close, or a kernel boot change, the picker resumes the exact
@@ -1904,7 +1909,7 @@ homes, including conversations started outside Cagents. A provider's own
 settings and actions still govern its files. A saved descriptor can identify a
 conversation after its provider history has gone, but cannot recreate it.
 
-Use **Resume conversation** to inspect the saved conversations Cagents can
+Use **Resume chat** to inspect the saved conversations Cagents can
 identify. For a session available to `cagents transcript`, `--json --full
 --tools` exports a page of messages and tool output. Follow `--before` with the
 returned `earlier` cursor to export older pages. For a backup of the original
@@ -1984,8 +1989,8 @@ recent previews.
 
 ### Send messages while an agent works
 
-**Steer** delivers a correction during the current turn; **Queue** schedules a
-later turn. While an agent works, the send key (Enter, or `Ctrl+Enter` when
+**Send while it works** steers: the agent reads the message at its next step.
+**Send when it's done** queues it for a later turn. While an agent works, the send key (Enter, or `Ctrl+Enter` when
 Enter is set to break the line) steers where the provider can and queues
 otherwise, and `Ctrl+Shift+Enter` sends the other way. Claude 2.1.286
 and newer receive these messages immediately through their async protocol:
@@ -2307,7 +2312,7 @@ across native and CLI views automatically.
   agent run in one. Codex started any other way in a terminal, such as by
   typing `codex` in a shell, keeps its conversation inside its own
   process, so its switch is unavailable and says what to do instead: quit
-  Codex and open the conversation from **Resume conversation**, which
+  Codex and open the conversation from **Resume chat**, which
   continues it in chat.
   cagents never picks a thread by directory or recency.
 
@@ -2375,9 +2380,17 @@ and path so the producer can supply a concrete supported image.
   a paragraph. Shift-click extends the selection, and dragging beyond the
   transcript scrolls it. `Ctrl+A` selects the transcript when its text has
   focus. Each code block also has its own **Copy** button.
-- With chat focused, `Ctrl+F` finds matching transcript turns, including tool
-  output. Enter visits the next match, Shift+Enter the previous one, and
-  Escape closes find. Matching prose is highlighted and matching tools expand.
+- With chat focused, `Ctrl+F` searches the whole chat: messages,
+  commands and tool input and output, changes, reasoning and agents' reports.
+  The count is of messages and steps that contain the text. The title a pull
+  request or issue link shows, and formatted text inside steps that start or
+  message agents, count once that part is loaded. Enter visits the
+  next match, Shift+Enter the previous one, and Escape closes find. The match
+  you are at opens if it is folded, and folds again when you move on. A line
+  below the text says when part of the chat isn't searched.
+- **Home** and **End** go to the start and end of the chat while the
+  message field is empty; with a draft they move the cursor, and `Ctrl+Home`
+  and `Ctrl+End` move the chat.
 - While an agent is working, messages you send wait in the queue above the
   composer. `Up` in an empty composer (or `Alt+Up` with a draft) takes the
   newest one back to edit. Escape in the composer interrupts active
@@ -2402,7 +2415,7 @@ and path so the producer can supply a concrete supported image.
   reported by the provider. Finished reasoning collapses into a summary that
   can be expanded. Long user prompts also offer an expand control.
 - A permission block or pending approval shows a notice in the chat's bottom
-  bar. Click it, the permission mode, or enter `/permissions` to open the native
+  bar. Click it, the permissions, or enter `/permissions` to open the native
   permissions panel. It shows blocked tools, their reasons and exact inputs,
   pending approvals, and permission modes. **Review retry** appends an explicit
   authorization to your draft for you to review and send; **Dismiss** clears
@@ -2442,7 +2455,7 @@ without one and opens them again. When it has none, click its row in the
 sidebar. From wherever you are, **Ctrl+Shift+Z** brings the tab back, as does
 going to the chat from a notification or search. A chat that is done and that
 you have seen closes with its
-tab; **Ctrl+Shift+Z** or **Resume conversation** opens it again.
+tab; **Ctrl+Shift+Z** or **Resume chat** opens it again.
 
 **End chat**, in a tab's menu, the command palette and that list, stops a chat
 that is still working. It asks first; **Stop it** in the notice after closing

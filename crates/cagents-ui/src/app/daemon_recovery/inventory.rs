@@ -330,7 +330,7 @@ impl RecoveryInventory {
             if expected_proof.is_some_and(|expected| &session.proof != expected) {
                 *session_guard = None;
                 slot.clear_cached_meta();
-                return Err("The terminal service changed during recovery".into());
+                return Err("The background service changed during recovery".into());
             }
             if session.is_admitted(gate) {
                 let mut performed_io = false;
@@ -430,7 +430,7 @@ impl RecoveryInventory {
         } = connect()?;
         let proof = client.proof().clone();
         if expected_proof.is_some_and(|expected| &proof != expected) {
-            return Err("The terminal service changed during recovery".into());
+            return Err("The background service changed during recovery".into());
         }
         check_admission(&mut client, gate).map_err(AdmissionFailure::into_message)?;
         let (terminals, lineage_queried) =

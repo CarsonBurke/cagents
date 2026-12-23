@@ -71,11 +71,11 @@ pub(super) enum EmptyPage {
 impl EmptyPage {
     pub(super) fn says(self, provider: &str) -> Cow<'static, str> {
         match self {
-            Self::Unbegun => "Your conversation appears here. Send a message to begin.".into(),
-            Self::Starting => "This conversation is starting.".into(),
-            Self::OpeningSaved => "Opening the saved conversation.".into(),
+            Self::Unbegun => "Your chat appears here. Send a message to begin.".into(),
+            Self::Starting => "This chat is starting.".into(),
+            Self::OpeningSaved => "Opening the saved chat.".into(),
             Self::NeedsConnection => {
-                format!("Your conversation appears here once {provider} connects.").into()
+                format!("Your chat appears here once {provider} connects.").into()
             }
         }
     }
@@ -313,12 +313,12 @@ impl Cagents {
             Some(Ok(handle)) => {
                 runtime.saved_view = Some(SavedView::Open(view, handle));
                 if let Err(error) = runtime.present() {
-                    tracing::debug!(card = %view.card, %error, "could not follow a saved conversation");
+                    tracing::debug!(card = %view.card, %error, "could not follow a saved chat");
                 }
                 self.saved_view_changed(view)
             }
             Some(Err(failure)) => {
-                tracing::debug!(card = %view.card, error = %failure.message, "could not read an unconnected chat's saved conversation");
+                tracing::debug!(card = %view.card, error = %failure.message, "could not read an unconnected chat's saved chat");
                 runtime.saved_view = Some(SavedView::Unavailable);
                 Task::none()
             }
@@ -357,8 +357,8 @@ impl Cagents {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
-        answer_start, chat_runtime, chat_runtime_attempt, chat_runtime_mut, fixture_handle, item,
-        live_app_for, text, texts, visible_text,
+        answer_start, chat_runtime, chat_runtime_attempt, chat_runtime_mut, fixture_handle,
+        found_before_the_window, item, live_app_for, text, texts, visible_text,
     };
     use super::*;
     use crate::workspace_widget::WorkspaceViewportEvent;
@@ -550,6 +550,28 @@ mod tests {
         assert_eq!(runtime.target, target);
         assert_eq!(runtime.error, error);
         assert_eq!(runtime.snapshot.items.len(), 3);
+    }
+
+    /// Find goes through the saved conversation too, and brings in a match
+    /// that isn't loaded.
+    #[test]
+    fn find_steps_through_the_saved_conversation() {
+        let (mut app, card, target) = unconnected(Provider::Claude);
+        let view = opening(&app, card);
+        let mut loaded = page("The shed is tidy.");
+        loaded.history.before = 200;
+        let handle = saved(&app, card, loaded);
+        answer(&mut app, view, Ok(handle));
+        drop(find_navigation::find_for_test(
+            &mut app,
+            target,
+            "needle".into(),
+        ));
+        drop(found_before_the_window(&mut app, target));
+        drop(find_navigation::step_for_test(&mut app, target, true));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.find_count(), "1 of 1");
+        assert!(runtime.commands.repeats(&Command::Seek { index: 100 }));
     }
 
     /// Sending connects the chat once, then delivers the message once.

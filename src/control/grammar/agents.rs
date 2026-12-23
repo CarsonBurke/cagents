@@ -61,7 +61,7 @@ pub enum AgentCommand {
         surface: String,
         #[arg(long)]
         #[arg(
-            help = "Provider model ID; omitted, your own command uses the default you set for new chats, if any, and otherwise the provider's. Claude: an alias the installed Claude Code resolves, such as fable, opus, sonnet or haiku, or a full ID such as claude-fable-5-2. Codex: an exact provider catalog ID. Antigravity: a model ID such as gemini-3.8-flash. Muse: a model ID such as muse-spark-1.2. Oh My Pi: provider/model. The native chat model picker lists available IDs"
+            help = "Provider model ID; omitted, your own command uses the default you set for new chats, if any, and otherwise the provider's. Claude: an alias the installed Claude Code resolves, such as fable, opus, sonnet or haiku, or a full ID such as claude-fable-5-2. Codex: an exact provider catalog ID. Antigravity: a model ID such as gemini-3.8-flash. Muse: a model ID such as muse-spark-1.2. Oh My Pi: provider/model. The chat model picker lists available IDs"
         )]
         model: Option<String>,
         #[arg(long, value_name = "MODE")]
@@ -81,7 +81,7 @@ pub enum AgentCommand {
     },
     /// Send a follow-up prompt to an owned agent.
     #[command(
-        after_help = "An idle agent starts a run with it now, reopening its conversation \
+        after_help = "An idle agent starts a run with it now, reopening its chat \
         if its process stopped. A busy one holds it, unsent, and runs it as soon as its \
         current work ends. --model, --effort and --fast change the agent's settings first, \
         as `agent set` does, so this run and the ones after it use them. A refused setting \
@@ -175,7 +175,7 @@ pub enum AgentCommand {
     #[command(
         after_help = "The change applies from the agent's next turn; how a turn already \
         under way treats it is up to its provider. It goes through the agent's chat as the model picker does, so \
-        its pane shows it, and an agent whose conversation stopped is reopened to take it. \
+        its pane shows it, and an agent whose chat stopped is reopened to take it. \
         A model or effort its provider doesn't offer is refused with the choices it does.",
         group(clap::ArgGroup::new("change").required(true).multiple(true)
             .args(["model", "effort", "fast", "no_fast"]))
@@ -203,7 +203,7 @@ pub enum AgentCommand {
         after_help = "A run holds a slot while it is accepted, running or waiting, and an \
         interrupted run holds one until its owner acknowledges it or closes the agent. A caller \
         is a session and its successors, or one automation; what you start yourself counts \
-        only toward the total. The daemon applies a change at its next submission."
+        only toward the total. The background service applies a change at its next submission."
     )]
     Limits {
         /// Runs one caller may hold at once.
@@ -342,6 +342,6 @@ pub fn permission_mode(value: &str) -> Result<String, String> {
     {
         Ok(value.to_owned())
     } else {
-        Err(format!("unknown permission mode {value:?}"))
+        Err(format!("unknown permissions {value:?}"))
     }
 }

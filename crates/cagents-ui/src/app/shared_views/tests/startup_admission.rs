@@ -3227,7 +3227,7 @@ fn exercise_retained_copy(copy_draft: &'static str, lead_draft: &'static str, he
         assert_eq!(
             daemon.requests().len(),
             attached,
-            "closing the copy asks nothing of the conversation"
+            "closing the copy asks nothing of the chat"
         );
         assert!(app.card_state(lead.id).unwrap().existence.is_open());
     }

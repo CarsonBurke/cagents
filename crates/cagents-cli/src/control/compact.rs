@@ -37,7 +37,7 @@ pub(super) fn execute(arguments: CompactArgs) -> Result<CommandOutput, AppError>
             target,
             session: None,
             request: None,
-            state: Failed("The daemon connection was lost before this request".into()),
+            state: Failed("The background service connection was lost before this request".into()),
         };
         if !transport_failed {
             let operation = if arguments.wait {
@@ -53,7 +53,9 @@ pub(super) fn execute(arguments: CompactArgs) -> Result<CommandOutput, AppError>
                     });
                 }
                 Ok(Reply::TrackedCompaction(result)) if arguments.wait => row.update(result),
-                Ok(_) => row.state = Unconfirmed("Unexpected reply from the daemon".into()),
+                Ok(_) => {
+                    row.state = Unconfirmed("Unexpected reply from the background service".into())
+                }
                 Err(ControlError::Remote { mut message, .. }) => {
                     format::qualify_diagnostic(&mut message);
                     row.state = Failed(message);
@@ -87,8 +89,9 @@ pub(super) fn execute(arguments: CompactArgs) -> Result<CommandOutput, AppError>
                         row.update(result);
                     }
                     Ok(_) => {
-                        row.state =
-                            Unconfirmed("Unexpected compaction receipt from the daemon".into())
+                        row.state = Unconfirmed(
+                            "Unexpected compaction receipt from the background service".into(),
+                        )
                     }
                     Err(ControlError::Remote { mut message, .. }) => {
                         format::qualify_diagnostic(&mut message);
@@ -113,7 +116,7 @@ pub(super) fn execute(arguments: CompactArgs) -> Result<CommandOutput, AppError>
         let reason = if Instant::now() >= deadline {
             "The wait ended before the provider confirmed compaction"
         } else {
-            "The daemon connection was lost before compaction was confirmed"
+            "The background service connection was lost before compaction was confirmed"
         };
         for row in rows.iter_mut().filter(|row| row.pending()) {
             row.state = Unconfirmed(reason.into());

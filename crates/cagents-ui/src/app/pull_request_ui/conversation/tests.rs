@@ -1055,7 +1055,7 @@ fn each_conversation_keeps_the_worktree_chosen_in_it() {
     assert_eq!(
         shown(&mut state, &choices, second),
         Some("/a".into()),
-        "a conversation nothing was chosen in starts at its first"
+        "a chat nothing was chosen in starts at its first"
     );
     assert_eq!(shown(&mut state, &choices, first), Some("/b".into()));
 }

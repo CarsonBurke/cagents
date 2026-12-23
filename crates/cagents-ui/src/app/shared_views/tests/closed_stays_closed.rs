@@ -157,7 +157,7 @@ fn a_draft_closed_during_daemon_trouble_stays_closed_and_new_chats_start() {
             Held::AsClosed,
         ),
         (
-            "The pane change waited too long for the daemon to be resent",
+            "The pane change waited too long for the background service to be resent",
             Held::AsClosed,
         ),
         (
@@ -300,7 +300,7 @@ fn a_draft_closed_during_daemon_trouble_stays_closed_and_new_chats_start() {
             told,
             vec![
                 super::super::pane_closed_here_kept_elsewhere(Some(&shown)),
-                "Unsent chat work kept in this window. Use Reopen closed pane or Resume conversation to get it back.".into(),
+                "Unsent chat work kept in this window. Use Reopen closed pane or Resume chat to get it back.".into(),
             ],
             "{refusal}"
         );
@@ -463,10 +463,7 @@ fn a_closed_card_back_in_memory_blocks_neither_an_update_nor_a_new_chat() {
             rule: crate::diagnostics::Check::new("a rule"),
         },
     );
-    assert!(
-        identity.contains("Copy it into a new conversation"),
-        "{identity}"
-    );
+    assert!(identity.contains("Copy it into a new chat"), "{identity}");
     assert!(!identity.contains("Change the draft"), "{identity}");
     let window = app.draft_start_save_failure(
         fresh,

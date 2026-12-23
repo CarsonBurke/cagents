@@ -219,7 +219,7 @@ pub(super) fn lost_processes(
 ) -> Result<Vec<LostProcess>, String> {
     let socket = endpoint.socket_path().map_err(|error| error.to_string())?;
     let mut client = crate::control::ControlClient::connect(&socket)
-        .map_err(|error| format!("Cannot reach the daemon: {error}"))?;
+        .map_err(|error| format!("Cannot reach the background service: {error}"))?;
     client
         .lost_chat_processes(session, end)
         .map_err(|error| error.reason())
@@ -313,7 +313,7 @@ fn refusal_panel(refusal: &CloseRefusal, target: Target) -> Element<'_, Message>
             if !process.proved {
                 line.push(
                     design::caption(format!(
-                        "Process {}. Cagents can't prove it is this conversation's, so it leaves it running. End it yourself if it is.",
+                        "Process {}. Cagents can't prove it is this chat's, so it leaves it running. End it yourself if it is.",
                         process.process.pid
                     ))
                     .class(cosmic::theme::Text::Custom(design::warning_text))
@@ -339,7 +339,7 @@ fn refusal_panel(refusal: &CloseRefusal, target: Target) -> Element<'_, Message>
         if !left_rest.is_empty() {
             rows.push(
                 design::caption(format!(
-                    "{} more Cagents can't prove are this conversation's, so it leaves them running: {}",
+                    "{} more Cagents can't prove are this chat's, so it leaves them running: {}",
                     left_rest.len(),
                     named_together(left_rest.iter().copied())
                 ))

@@ -926,7 +926,7 @@ fn hosted_daemon_lifecycle_refuses_before_routing_and_user_framing_stays_usable(
         assert!(output.human.lines().any(|line| line ==
             "On the device that is shutting down, run `cagents terminal list` to find open terminals. To close one, run `cagents terminal close <terminal-id>`."));
         assert!(output.human.lines().any(|line| line
-            == "The daemon retries automatically. To retry now, run `cagents daemon stop`."));
+            == "The background service retries automatically. To retry now, run `cagents daemon stop`."));
         assert!(output.human.contains("`daemon-events/`"));
         for _ in [266, 267] {
             let legacy = super::execute_daemon(super::DaemonCommand::Status).unwrap();
@@ -1331,7 +1331,7 @@ fn unattached_upgrade_conversations_are_named_with_their_reasons() {
         Some(Path::new("/data/daemon-upgrade.unattached.json")),
     );
     assert!(
-        one.starts_with("1 retained native conversation could not be reattached"),
+        one.starts_with("1 retained chat could not be reattached"),
         "{one}"
     );
     assert!(one.contains("Nothing was restarted or resent"), "{one}");
@@ -1348,8 +1348,8 @@ fn unattached_upgrade_conversations_are_named_with_their_reasons() {
     let mut unconfirmed = conversation("The durable native holder is unavailable");
     unconfirmed.conversation = None;
     let two = describe_unattached(&[conversation("unavailable"), unconfirmed], None);
-    assert!(two.starts_with("2 retained native conversations"), "{two}");
-    assert!(two.contains("(unconfirmed conversation)"), "{two}");
+    assert!(two.starts_with("2 retained chats"), "{two}");
+    assert!(two.contains("(unconfirmed chat)"), "{two}");
     assert!(!two.contains("evidence:"), "{two}");
     let hostile = describe_unattached(&[conversation("refused\u{1b}]52;c;x\u{7}\nforged")], None);
     assert!(
@@ -1369,12 +1369,12 @@ fn unattached_upgrade_conversations_are_named_with_their_reasons() {
     let mixed = describe_unattached(&[conversation("unavailable"), stopped], None);
     let lines = mixed.lines().collect::<Vec<_>>();
     assert!(
-        lines[0].starts_with("1 retained native conversation could not be reattached"),
+        lines[0].starts_with("1 retained chat could not be reattached"),
         "{mixed}"
     );
     assert!(lines[1].ends_with(": unavailable"), "{mixed}");
     assert!(
-        lines[2].starts_with("1 native conversation could not be restarted"),
+        lines[2].starts_with("1 chat could not be restarted"),
         "{mixed}"
     );
     assert!(lines[2].contains("Each restart was stopped"), "{mixed}");

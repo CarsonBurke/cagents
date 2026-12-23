@@ -56,7 +56,7 @@ OWNER = "octo-org"
 REMOTES = {"atlas", "billing-service", "edge-proxy", "journal"}
 
 # Branches checked out in linked worktrees, by project: (branch, age of its
-# own last commit in seconds). The first group is In progress, the second
+# own last commit in seconds). The first group is Started, the second
 # Stale, under the default seven days.
 RECENT = {
     "atlas": [("refactor/query-parser", 2 * DAY), ("docs/search-syntax", 4 * DAY)],

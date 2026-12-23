@@ -575,7 +575,7 @@ impl Cagents {
             return self.decline_send(
                 target,
                 SendRefusal::WorkspaceRemoving,
-                format!("{reason} This conversation can't start there."),
+                format!("{reason} This chat can't start there."),
             );
         }
         if self.pane_transfer_pending(target.card) {
@@ -673,7 +673,7 @@ impl Cagents {
                     let note = if preview.pending.is_some() {
                         "Checking permission settings on the device. Your message is still in the composer."
                     } else {
-                        "Choose a permission mode if the device can't verify the remembered one. Your message is still in the composer."
+                        "Choose permissions if the device can't verify the remembered ones. Your message is still in the composer."
                     };
                     let check = self.read_draft_permission(target, true);
                     let kept =
@@ -693,7 +693,7 @@ impl Cagents {
                         return self.decline_send(
                             target,
                             SendRefusal::DevicePermissionUnconfirmed,
-                            "The device couldn't confirm this draft's permission mode. Choose a mode before switching accounts.",
+                            "The device couldn't confirm this draft's permissions. Choose a mode before switching accounts.",
                         );
                     };
                     if let Err(error) = bind_chat_account(recipe, &account) {
@@ -727,7 +727,7 @@ impl Cagents {
                         let kept = self.decline_send(
                             target,
                             SendRefusal::PermissionModeChanged,
-                            "The available account couldn't keep this draft's permission mode. Your message wasn’t sent.",
+                            "The available account couldn't keep this draft's permissions. Your message wasn’t sent.",
                         );
                         return Task::batch([check, kept]);
                     };
@@ -786,7 +786,7 @@ impl Cagents {
                 return self.decline_send(
                     target,
                     SendRefusal::PermissionModeChanged,
-                    "Choose a permission mode, then send again.",
+                    "Choose permissions, then send again.",
                 );
             }
             if mode != chat::ANTIGRAVITY_BYPASS {
@@ -963,7 +963,7 @@ impl Cagents {
             return self.decline_send(
                 target,
                 SendRefusal::WorkspaceRemoving,
-                format!("{reason} This conversation can't start there."),
+                format!("{reason} This chat can't start there."),
             );
         }
         if self.pane_transfer_pending(target.card) {
@@ -985,7 +985,7 @@ impl Cagents {
             return self.decline_send(
                 target,
                 SendRefusal::PermissionModeChanged,
-                "The permission mode changed during the device's permission check. Review it and send again.",
+                "The permissions changed during the device's permission check. Review them and send again.",
             );
         }
         if !self.draft_start_source_matches(&checkpoint)
@@ -1022,7 +1022,7 @@ impl Cagents {
         let provider = checkpoint.candidate.launch.provider;
         let effective = resolution.mode.as_deref();
         if !draft_permission_preserves_authority(provider, Some(&shown), effective) {
-            return self.decline_send(target, SendRefusal::PermissionModeChanged, "The available account couldn't keep this draft's permission mode. Your message wasn't sent.");
+            return self.decline_send(target, SendRefusal::PermissionModeChanged, "The available account couldn't keep this draft's permissions. Your message wasn't sent.");
         }
         if let Some(mode) = effective
             && (resolution.apply_remembered || provider == Provider::Claude)
@@ -1097,7 +1097,7 @@ impl Cagents {
             return self.decline_send(
                 target,
                 SendRefusal::WorkspaceRemoving,
-                format!("{reason} This conversation can't start there."),
+                format!("{reason} This chat can't start there."),
             );
         }
         if self.pane_transfer_pending(target.card) {
@@ -1119,7 +1119,7 @@ impl Cagents {
             return self.decline_send(
                 target,
                 SendRefusal::PermissionModeChanged,
-                "The permission mode changed while checking permission settings. Review it and send again.",
+                "The permissions changed while checking permission settings. Review them and send again.",
             );
         }
         if !self.draft_start_source_matches(&checkpoint)
@@ -1151,9 +1151,9 @@ impl Cagents {
         if let Some(shown_mode) = shown.as_deref() {
             if !draft_permission_preserves_authority(provider, Some(shown_mode), effective) {
                 let note = if account.is_some() {
-                    "The available account couldn't keep this draft's permission mode. Your message wasn’t sent."
+                    "The available account couldn't keep this draft's permissions. Your message wasn’t sent."
                 } else {
-                    "The account's permission policy changed. Choose a permission mode, then send again."
+                    "The account's permission policy changed. Choose permissions, then send again."
                 };
                 return self.decline_send(target, SendRefusal::PermissionModeChanged, note);
             }
@@ -1173,7 +1173,7 @@ impl Cagents {
                 if resolution.mode.is_none() {
                     CHOOSE_PERMISSION_MODE
                 } else {
-                    "The account's permission policy changed. Choose a permission mode, then send again."
+                    "The account's permission policy changed. Choose permissions, then send again."
                 },
             );
         }
@@ -1307,7 +1307,7 @@ impl Cagents {
     ) -> String {
         use crate::session::PaneSaveRefusal;
         const LEAD: &str =
-            "The conversation could not be saved, so nothing was started. Your draft is retained.";
+            "The chat could not be saved, so nothing was started. Your draft is retained.";
         match error {
             PaneSaveRefusal::Unsaved(reason) => {
                 let mut letters = reason.chars();
@@ -1327,7 +1327,7 @@ impl Cagents {
             // The storage rule and category stay in the log: "saved state is
             // invalid" would suggest the reader's data is damaged.
             PaneSaveRefusal::Identity { .. } => format!(
-                "{LEAD} Copy it into a new conversation and send it there. Storage won't let this pane start one, so sending here fails again."
+                "{LEAD} Copy it into a new chat and send it there. Storage won't let this pane start one, so sending here fails again."
             ),
             PaneSaveRefusal::Refused { pane, category, .. } => {
                 let label = category.label();
@@ -1560,7 +1560,7 @@ impl Cagents {
         }
         if let Err(error) = result {
             self.release_draft_start_capture(target.card);
-            tracing::warn!(card = %target.card, %error, "First conversation checkpoint did not complete");
+            tracing::warn!(card = %target.card, %error, "First chat checkpoint did not complete");
             let message = self.draft_start_save_failure(target.card, &error);
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
                 runtime.error = Some(message);
@@ -2046,7 +2046,7 @@ impl Cagents {
             // not always why it stopped. A sign-in failure is why, and kept
             // in the provider's own words it offers the draft the sign-in
             // recovery a started conversation gets.
-            let stopped = "The conversation stopped before it took the first message.";
+            let stopped = "The chat stopped before it took the first message.";
             let error = match &snapshot.error {
                 Some(error) if chat::requires_sign_in(provider, error) => error.clone(),
                 Some(error) => format!("{stopped} Its last report: {error}"),
@@ -2068,9 +2068,9 @@ impl Cagents {
             let effective = snapshot.permission_mode.as_deref();
             if !draft_permission_preserves_authority(provider, Some(shown), effective) {
                 let reason = if effective.is_some() {
-                    "The provider started with a different permission mode. Review the mode and send again."
+                    "The agent started with different permissions. Review them and send again."
                 } else {
-                    "The provider couldn't confirm its permission mode. Your message is still in the composer."
+                    "The agent couldn't confirm its permissions. Your message is still in the composer."
                 };
                 return self.revert_chat_draft(target, Some(reason.into()));
             }
@@ -2109,14 +2109,14 @@ impl Cagents {
                 if provider.speaks_acp() {
                     return self.revert_chat_draft(
                         target,
-                        Some(format!("This conversation does not offer {model}.")),
+                        Some(format!("This chat does not offer {model}.")),
                     );
                 }
                 queued.model = None;
                 // A draft this message goes back to offers what it ran on.
                 queued.chosen = (None, None);
                 runtime.note(format!(
-                    "This conversation does not offer {model}, so this message will use its default model."
+                    "This chat does not offer {model}, so this message will use its default model."
                 ));
                 self.reject_draft_model(provider, &model);
             } else {
@@ -2546,7 +2546,7 @@ impl Cagents {
             .to_owned();
         if let Some(runtime) = self.chat_runtime_mut(target) {
             runtime.note_attempt(format!(
-                "Your message wasn’t sent. This conversation already moved to {account}."
+                "Your message wasn’t sent. This chat already moved to {account}."
             ));
         }
     }
@@ -2983,15 +2983,13 @@ impl Cagents {
                     "{} stopped, and this tab can't start it again, so {what} can't change here.",
                     runtime.session.launch.provider.label()
                 ),
-                None => format!(
-                    "This conversation isn't connected, so {what} can't change until it is."
-                ),
+                None => format!("This chat isn't connected, so {what} can't change until it is."),
             });
         }
         if permissions {
             if runtime.snapshot.read_only_reason.is_some() {
                 return Some(
-                    "This conversation is read-only here, so its permissions can't change.".into(),
+                    "This chat is read-only here, so its permissions can't change.".into(),
                 );
             }
             if runtime.permission_change_waits_for_turn() {

@@ -2913,7 +2913,7 @@ impl Cagents {
             return Some("The worktree changed. Try again once the project updates.".into());
         };
         if project.is_primary_worktree(&worktree.path) {
-            return Some("The primary worktree cannot be deleted.".into());
+            return Some("The main checkout cannot be deleted.".into());
         }
         if worktree.locked {
             return Some("This worktree is locked. Unlock it explicitly in Git first.".into());
@@ -3351,7 +3351,10 @@ fn close_sessions_in_scope(
             ) =>
         {
             return if project.is_some() {
-                Err("Cannot verify project ownership while the daemon is unavailable.".into())
+                Err(
+                    "Cannot verify project ownership while the background service is unavailable."
+                        .into(),
+                )
             } else {
                 Ok(ProjectSessionClosure {
                     scope: ProjectSessionScope::new(worktrees.to_vec(), Vec::new()),
@@ -3361,7 +3364,7 @@ fn close_sessions_in_scope(
         }
         Err(error) => {
             return Err(format!(
-                "Cannot reach the daemon to close sessions: {error}"
+                "Cannot reach the background service to close its chats and terminals: {error}"
             ));
         }
     };

@@ -270,7 +270,7 @@ fn run_agent_for_open(detail: &RunDetail) -> Result<&Agent, &'static str> {
     let agent = detail.agent.as_ref().ok_or(if active {
         "The agent is still starting."
     } else {
-        "This run has no conversation."
+        "This run has no chat."
     })?;
     if agent.closed {
         return Err("The agent was closed.");
@@ -305,9 +305,9 @@ fn run_agent_for_open(detail: &RunDetail) -> Result<&Agent, &'static str> {
             .filter(|source| source.has_complete_proof())
         else {
             return Err(if active {
-                "The conversation is still starting."
+                "The chat is still starting."
             } else {
-                "This run has no saved conversation."
+                "This run has no saved chat."
             });
         };
         if let HostedSession::Chat(session) = source
@@ -315,7 +315,7 @@ fn run_agent_for_open(detail: &RunDetail) -> Result<&Agent, &'static str> {
             && session.launch.session_id.is_none()
             && finished
         {
-            return Err("This run has no saved conversation.");
+            return Err("This run has no saved chat.");
         }
     }
     Ok(agent)
@@ -3973,7 +3973,7 @@ impl State {
                         )
                     } else if answers {
                         format!(
-                            "{}. Its agent reads each waiting prompt and the session's recent conversation, then approves, denies or answers it as you would, or leaves it for you. It runs read-only. You can answer any prompt first, and turn it off for any session from its prompt.",
+                            "{}. Its agent reads each waiting prompt and the chat's recent messages, then approves, denies or answers it as you would, or leaves it for you. It runs read-only. You can answer any prompt first, and turn it off for any chat from its prompt.",
                             confirmation
                                 .automation
                                 .definition

@@ -229,7 +229,7 @@ fn concrete_local_names_use_conversation_cwd_and_unknown_child_cwd_fails_closed(
     };
     assert!(
         matches!(load_with_request(&item, &child, |_| panic!("unknown child cwd must not be requested")),
-            Loaded::Failed(error) if error.contains("child conversation's working directory"))
+            Loaded::Failed(error) if error.contains("child chat's working directory"))
     );
     assert!(matches!(
         load(
@@ -418,7 +418,7 @@ fn a_kept_stored_image_opens_its_copy_and_a_failure_says_why() {
     assert_eq!(
         app.status.as_ref().map(|notice| notice.message.as_str()),
         Some(
-            "Couldn't open Image 3 in another app. It doesn't match the image the conversation stored. Attach the image again."
+            "Couldn't open Image 3 in another app. It doesn't match the image the chat stored. Attach the image again."
         )
     );
     assert_eq!(
@@ -590,7 +590,7 @@ fn renaming_a_pane_s_device_says_its_new_name() {
         (
             Some("loft".to_owned()),
             Some(
-                "File suggestions aren't available yet in this window for a conversation on loft"
+                "File suggestions aren't available yet in this window for a chat on loft"
                     .to_owned()
             )
         )
@@ -610,7 +610,7 @@ fn renaming_a_pane_s_device_says_its_new_name() {
         (
             Some("attic".to_owned()),
             Some(
-                "File suggestions aren't available yet in this window for a conversation on attic"
+                "File suggestions aren't available yet in this window for a chat on attic"
                     .to_owned()
             )
         )

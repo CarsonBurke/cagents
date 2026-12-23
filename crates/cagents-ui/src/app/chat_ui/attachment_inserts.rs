@@ -31,7 +31,7 @@ const DEVICE_DROP_WORKERS_BUSY: &str =
 /// computer can't open them by their paths on this one.
 mod unsent {
     pub(super) const NOT_FILES: &str =
-        "folders, empty files and unreadable files can't be sent to the conversation's computer.";
+        "folders, empty files and unreadable files can't be sent to the chat's computer.";
     pub(super) const NO_ATTACHMENTS: &str = "this chat can't take attachments right now.";
     pub(super) const BUSY: &str =
         "two attachments are already loading. Drop the files again when they finish.";
@@ -95,7 +95,7 @@ impl LeftOut {
     pub(super) fn elsewhere(images: &str, device: DeviceKey) -> Self {
         let on = computer_name(device);
         let notice = format!(
-            "Pasted the text without {images}: this window can't attach images to a conversation on {on} yet."
+            "Pasted the text without {images}: this window can't attach images to a chat on {on} yet."
         );
         Self {
             send_again: format!("{notice} Send stopped. Send it again when ready.").into(),
@@ -497,7 +497,7 @@ fn drop_insertion(
     if let Some(on) = elsewhere {
         dropped.insertion_elsewhere(
             Spelling::Plain,
-            format!("this window can't attach files to a conversation on {on} yet."),
+            format!("this window can't attach files to a chat on {on} yet."),
         )
     } else if crate::device::is_remote() {
         dropped.insertion_elsewhere(Spelling::Plain, unsent)
@@ -1507,7 +1507,7 @@ impl Cagents {
                     let refusal = self.decline_send(
                         target,
                         SendRefusal::ConversationUnavailable,
-                        "The conversation cannot accept messages right now. Your draft is kept. Send it again when the conversation is available.",
+                        "The chat cannot accept messages right now. Your draft is kept. Send it again when the chat is available.",
                     );
                     return Task::batch([settled, refusal]);
                 }
@@ -2022,7 +2022,7 @@ pub(super) mod tests {
                 assert_eq!(
                     runtime.composer_note(),
                     Some(
-                        "Pasted the text without its images: this window can't attach images to a conversation on studio yet."
+                        "Pasted the text without its images: this window can't attach images to a chat on studio yet."
                     )
                 );
                 runtime.drop_attempt_note();
@@ -2251,8 +2251,7 @@ pub(super) mod tests {
                 assert_eq!(
                     note,
                     format!(
-                        "Left out notes.txt and large.log: this window can't attach files to a \
-                         conversation on another computer yet. {SEND_AGAIN}"
+                        "Left out notes.txt and large.log: this window can't attach files to a chat on another computer yet. {SEND_AGAIN}"
                     ),
                     "{case}"
                 );

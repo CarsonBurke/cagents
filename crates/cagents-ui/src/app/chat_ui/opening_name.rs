@@ -150,7 +150,7 @@ impl Cagents {
         self.chat_ui
             .opening_names
             .insert(key.clone(), ReadState::Reading { retry_delay });
-        tracing::debug!(card = %target.card, provider = ?launch.provider, "reading a conversation's opening to name its channel");
+        tracing::debug!(card = %target.card, provider = ?launch.provider, "reading a chat's opening to name its channel");
         let (card, conversation) = key;
         Some(cosmic::task::future(async move {
             let read = match READS.acquire().await {
@@ -189,7 +189,7 @@ impl Cagents {
         };
         match result {
             Ok(title) => {
-                tracing::debug!(%card, named = title.is_some(), "read a conversation's opening");
+                tracing::debug!(%card, named = title.is_some(), "read a chat's opening");
                 *state = ReadState::Settled(title.clone());
                 if let Some(title) = title
                     && let Some(target) = self.opening_name_target(card, &key.1)
@@ -199,12 +199,12 @@ impl Cagents {
                 Task::none()
             }
             Err(ReadFailure::Failed(error)) => {
-                tracing::debug!(%card, %error, "could not read a conversation's opening");
+                tracing::debug!(%card, %error, "could not read a chat's opening");
                 *state = ReadState::Settled(None);
                 Task::none()
             }
             Err(ReadFailure::Disconnected { device, detail }) => {
-                tracing::debug!(%card, %device, %detail, "lost the device while reading a conversation's opening");
+                tracing::debug!(%card, %device, %detail, "lost the device while reading a chat's opening");
                 let at = Instant::now() + retry_delay;
                 *state = ReadState::RetryAt {
                     at,

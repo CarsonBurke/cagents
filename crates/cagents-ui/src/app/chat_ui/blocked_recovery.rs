@@ -1,25 +1,28 @@
 //! Recovery from a permanent refusal, without retrying the refused source.
 use super::*;
 
-pub(in crate::app) const HEADLINE: &str = "This conversation didn’t open.";
+pub(in crate::app) const HEADLINE: &str = "This chat didn’t open.";
 pub(in crate::app) const RESTART_HEADLINE: &str =
-    "This conversation can't be reopened until you restart this computer.";
-pub(super) const DRAFT_HEADLINE: &str = "This conversation couldn't start.";
-pub(in crate::app) const REPLACED_ELSEWHERE: &str = "Another window started a new conversation in this tab. The earlier conversation is still in History.";
+    "This chat can't be reopened until you restart this computer.";
+pub(super) const DRAFT_HEADLINE: &str = "This chat couldn't start.";
+pub(in crate::app) const REPLACED_ELSEWHERE: &str =
+    "Another window started a new chat in this tab. The earlier chat is still in History.";
 pub(in crate::app) const REPLACED_KEEPS_MESSAGE: &str = "Your unsent message is kept.";
 pub(super) const REPLACED_CONVERSATION: &str =
-    "This tab now shows a different conversation. Look in History for the earlier one.";
-pub(super) const DRAFT_GUIDANCE: &str = "Your message is kept. Copy it into a new conversation, or see Details for why this one couldn't start.";
-pub(super) const FRESH_EXPLANATION: &str = "Starts a new conversation in this tab, keeping any unsent message; closing the tab discards it. The old conversation isn't deleted, but this tab stops pointing at it.";
-pub(super) const RESTART_GUIDANCE: &str = "Leave this tab open and restart this computer when convenient. The next time cagents starts, it reopens the conversation here, with any unsent message.";
-pub(super) const RESTART_FRESH_TRADEOFF: &str = "Starting a new conversation keeps the message; closing the tab discards it. Either way, the old conversation won't reopen here, though it isn't deleted.";
-pub(super) const RESTART_CLOSE_TRADEOFF: &str = "Closing the tab discards the message, and the conversation won't reopen, though it isn't deleted.";
-pub(super) const UNNAMED_AGENT_HEADLINE: &str = "This agent's conversation can't be reopened";
-pub(super) const UNNAMED_AGENT_BODY: &str = "cagents lost track of this conversation when its background service stopped. Nothing new was started.";
+    "This tab now shows a different chat. Look in History for the earlier one.";
+pub(super) const DRAFT_GUIDANCE: &str = "Your message is kept. Copy it into a new chat, or see Details for why this one couldn't start.";
+pub(super) const FRESH_EXPLANATION: &str = "Starts a new chat in this tab, keeping any unsent message; closing the tab discards it. The old chat isn't deleted, but this tab stops pointing at it.";
+pub(super) const RESTART_GUIDANCE: &str = "Leave this tab open and restart this computer when convenient. The next time cagents starts, it reopens the chat here, with any unsent message.";
+pub(super) const RESTART_FRESH_TRADEOFF: &str = "Starting a new chat keeps the message; closing the tab discards it. Either way, the old chat won't reopen here, though it isn't deleted.";
+pub(super) const RESTART_CLOSE_TRADEOFF: &str =
+    "Closing the tab discards the message, and the chat won't reopen, though it isn't deleted.";
+pub(super) const UNNAMED_AGENT_HEADLINE: &str = "This agent's chat can't be reopened";
+pub(super) const UNNAMED_AGENT_BODY: &str =
+    "cagents lost track of this chat when its background service stopped. Nothing new was started.";
 /// Why a new conversation for a pane on another device is not recorded:
 /// its draft goes to the window's registry, which is the primary device's.
 const LOCAL_DRAFT_ELSEWHERE: &str =
-    "A new conversation can't start here for a pane on another computer yet.";
+    "A new chat can't start here for a pane on another computer yet.";
 /// Where a pane's new draft is recorded: the window's registry, which is
 /// the primary's. A pane on any other device, connected or not, is refused
 /// with [`LOCAL_DRAFT_ELSEWHERE`] rather than recorded on the wrong one.
@@ -34,27 +37,27 @@ fn fresh_draft_endpoint(
 }
 /// [`UNNAMED_AGENT_BODY`] once the daemon has found the agent's processes
 /// still running; nothing else may claim it runs.
-pub(super) const UNNAMED_AGENT_RUNNING_BODY: &str = "cagents lost track of this conversation when its background service stopped. The agent is still running. Nothing new was started.";
+pub(super) const UNNAMED_AGENT_RUNNING_BODY: &str = "cagents lost track of this chat when its background service stopped. The agent is still running. Nothing new was started.";
 pub(super) const UNNAMED_AGENT_CLOSE: &str = "Close";
 pub(super) const UNNAMED_AGENT_RUNNING_CLOSE: &str = "Close and end agent";
 pub(super) const UNNAMED_AGENT_STILL_RUNS: &str =
     "The agent is still running, so this tab stays open. Try again.";
 pub(super) const UNNAMED_AGENT_TERMINAL: &str =
-    "This agent's conversation can't be reopened, so there is nothing to open in a terminal.";
+    "This agent's chat can't be reopened, so there is nothing to open in a terminal.";
 pub(super) const UNNAMED_AGENT_UNSENT: &str = "Closing also discards your unsent message:";
 pub(super) const UNNAMED_AGENT_UNSENT_ATTACHMENTS: &str =
     "Closing also discards your unsent message and its attachments.";
 pub(super) const UNSENDABLE_UNTIL_RESTART: Unsendable = Unsendable {
-    placeholder: "Messages can be sent once this conversation reopens",
+    placeholder: "Messages can be sent once this chat reopens",
 };
 pub(super) const UNSENDABLE_UNTIL_REOPENED: Unsendable = Unsendable {
-    placeholder: "Reopen this conversation to send a message",
+    placeholder: "Reopen this chat to send a message",
 };
 pub(super) const UNSENDABLE_UNTIL_FRESH: Unsendable = Unsendable {
-    placeholder: "Start a new conversation to send a message",
+    placeholder: "Start a new chat to send a message",
 };
 pub(super) const UNSENDABLE: Unsendable = Unsendable {
-    placeholder: "This conversation can't take new messages",
+    placeholder: "This chat can't take new messages",
 };
 
 pub(super) struct PendingFreshStart {
@@ -80,16 +83,16 @@ impl PendingFreshStart {
 pub(super) struct Unsendable {
     pub(super) placeholder: &'static str,
 }
-pub(super) const CLOSE_GUIDANCE: &str = "Details say why. Closing this tab discards any unsent message; the conversation itself isn't deleted.";
-pub(in crate::app) const UPDATE_HEADLINE: &str =
-    "This conversation hasn't reopened since the update.";
-pub(super) const UPDATE_DRAFT_HEADLINE: &str = "This conversation didn't start during the update.";
-pub(in crate::app) const STOPPED_HEADLINE: &str = "This conversation stopped after the update.";
-pub(super) const STOPPED_GUIDANCE: &str = "It couldn't restart after the update, so cagents stopped it. Nothing was resent. Reopen conversation starts it again in this tab; Details say why it stopped.";
-pub(in crate::app) const REOPEN_LABEL: &str = "Reopen conversation";
-const DAEMON_LOST_HEADLINE: &str = "This conversation stopped when cagents disconnected.";
+pub(super) const CLOSE_GUIDANCE: &str =
+    "Details say why. Closing this tab discards any unsent message; the chat itself isn't deleted.";
+pub(in crate::app) const UPDATE_HEADLINE: &str = "This chat hasn't reopened since the update.";
+pub(super) const UPDATE_DRAFT_HEADLINE: &str = "This chat didn't start during the update.";
+pub(in crate::app) const STOPPED_HEADLINE: &str = "This chat stopped after the update.";
+pub(super) const STOPPED_GUIDANCE: &str = "It couldn't restart after the update, so cagents stopped it. Nothing was resent. Reopen chat starts it again in this tab; Details say why it stopped.";
+pub(in crate::app) const REOPEN_LABEL: &str = "Reopen chat";
+const DAEMON_LOST_HEADLINE: &str = "This chat stopped when cagents disconnected.";
 const DAEMON_LOST_GUIDANCE: &str =
-    "Reopen this conversation to continue in this tab. Your unsent message is kept.";
+    "Reopen this chat to continue in this tab. Your unsent message is kept.";
 
 /// When a permanently refused saved conversation can come back, as far as
 /// the daemon's typed refusal says. Nothing here promises Resume conversation
@@ -319,7 +322,7 @@ impl Cagents {
                 .is_some_and(|blocked| blocked.reopen == Reopen::UpdateRecovery))
         .then_some((
             super::update_recovery::RESTORING_TITLE,
-            "This conversation reopens here when that finishes.",
+            "This chat reopens here when that finishes.",
         ))
     }
 
@@ -666,7 +669,7 @@ impl Cagents {
         let mut details = vec![disclosure::row(
             if open { "Hide details" } else { "Details" }.to_owned(),
             format!(
-                "{} technical details for why this conversation can't be reopened",
+                "{} technical details for why this chat can't be reopened",
                 if open { "Hide" } else { "Show" }
             ),
             Icon::Info,
@@ -1031,7 +1034,7 @@ impl Cagents {
         } else {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                "The shared conversation couldn't be replaced. Try starting a new one again.",
+                "The shared chat couldn't be replaced. Try starting a new one again.",
             ));
         }
         Task::none()

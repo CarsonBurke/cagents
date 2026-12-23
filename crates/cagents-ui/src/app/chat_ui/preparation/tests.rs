@@ -892,6 +892,68 @@ fn a_transcript_ranks_its_newest_messages_first() {
 }
 
 #[test]
+fn the_rows_around_a_landing_are_prepared_first() {
+    let session = fresh_chat_session(
+        Provider::Claude,
+        TerminalId::new(),
+        "/project".into(),
+        &Account::system(Provider::Claude),
+        false,
+    )
+    .unwrap();
+    let handle = Arc::new(ClientHandle::fixture(
+        session.clone(),
+        Snapshot {
+            ready: true,
+            ..Snapshot::default()
+        },
+    ));
+    let mut runtime = Runtime::new(
+        target(),
+        session,
+        Connection::Live(handle.clone()),
+        true,
+        crate::settings::SyntaxTheme::Auto,
+    );
+    let total = 3 * QUEUED_ITEMS;
+    let items = (0..total)
+        .map(|index| {
+            Arc::new(said(
+                &format!("answer-{index}"),
+                chat::Role::Assistant,
+                format!("Answer **{index}**"),
+            ))
+        })
+        .collect();
+    // The window that arrives starts at item 1,000, and the reader asked for
+    // the one 20 into it.
+    runtime.scroll_memory.land(1_020, 0.0);
+    handle.replace_snapshot_for_test(Snapshot {
+        generation: 1,
+        ready: true,
+        items,
+        history: chat::HistoryExtent {
+            before: 1_000,
+            after: 500,
+            unfetched: Some(0),
+        },
+        ..Snapshot::default()
+    });
+    runtime.refresh();
+    let rank = |index: usize| {
+        runtime
+            .preparation
+            .entries
+            .get(&format!("answer-{index}"))
+            .map(|entry| entry.shared.priority.load(Ordering::Relaxed))
+    };
+    assert_eq!(rank(20), Some(1), "the item asked for");
+    assert_eq!(rank(19), Some(1), "the one above it");
+    assert_eq!(rank(30), Some(1), "one further down the screen");
+    assert_ne!(rank(total - 2), Some(1), "the end of the window waits");
+}
+
+#[test]
 fn a_saved_window_at_the_old_end_is_in_the_first_staged_wave() {
     let session = fresh_chat_session(
         Provider::Claude,

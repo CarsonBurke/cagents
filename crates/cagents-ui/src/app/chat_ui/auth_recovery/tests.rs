@@ -139,7 +139,7 @@ fn a_refused_automatic_check_says_nothing_and_leaves_the_reader_a_way_on() {
     let (mut app, card, target, _, id) = expired();
     read(&mut app, &id, UsageStatus::Ok);
     let notes = chat_runtime(&app, card).failures.len();
-    let refusal = "The sign-in failure changed or the conversation is no longer idle";
+    let refusal = "The sign-in failure changed or the chat is no longer idle";
     check_answered(&mut app, card, target, Err(refusal.into()));
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.failures.len(), notes);

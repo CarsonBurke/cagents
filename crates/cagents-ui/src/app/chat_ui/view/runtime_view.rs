@@ -1,5 +1,21 @@
 use super::*;
 
+/// The row each item of a window starts at. History counts a long message
+/// once, where the window has a row for each of its parts; the first row
+/// stands for its item even when it is a later part.
+fn item_rows(rows: &[Arc<chat::Item>]) -> impl Iterator<Item = usize> + '_ {
+    // The item the rows so far belong to; a part of it continues it.
+    let mut current = None;
+    rows.iter().enumerate().filter_map(move |(row, item)| {
+        let part = chat::TranscriptPart::parse(&item.id);
+        if part.as_ref().is_some_and(|part| current == Some(part.item)) {
+            return None;
+        }
+        current = Some(part.map_or(item.id.as_str(), |part| part.item));
+        Some(row)
+    })
+}
+
 impl Runtime {
     /// The space standing for the main transcript's history outside the
     /// loaded window, so its scrollbar spans the whole conversation.
@@ -128,30 +144,34 @@ impl Runtime {
     /// The loaded item the reader asked to land on in history that was not
     /// loaded, once the window holds it.
     pub(in crate::app::chat_ui) fn landing_item(&self) -> Option<&str> {
-        let index = self.scroll_memory.landing()?;
-        let offset = index.checked_sub(self.snapshot.history.before)?;
-        let row = self.window_items().nth(usize::try_from(offset).ok()?)?;
+        let row = self.landing_row(&self.snapshot)?;
         Some(self.snapshot.items[row].id.as_str())
     }
 
-    /// The row each of the window's items starts at. History counts a long
-    /// message once, where the window has a row for each of its parts; the
-    /// first row stands for its item even when it is a later part.
+    /// The row of `snapshot` that [`Self::landing_item`] is once it is shown.
+    fn landing_row(&self, snapshot: &Snapshot) -> Option<usize> {
+        let index = self.scroll_memory.landing()?;
+        let offset = index.checked_sub(snapshot.history.before)?;
+        item_rows(&snapshot.items).nth(usize::try_from(offset).ok()?)
+    }
+
+    /// The rows of `snapshot` around the item the reader is waiting to land
+    /// on, which they see first: a few above it and about a screen below.
+    pub(in crate::app::chat_ui) fn landing_rows(
+        &self,
+        snapshot: &Snapshot,
+    ) -> Option<HashSet<String>> {
+        const ABOVE: usize = 8;
+        const BELOW: usize = 16;
+        let row = self.landing_row(snapshot)?;
+        let rows = row.saturating_sub(ABOVE)..(row + BELOW).min(snapshot.items.len());
+        let items = &snapshot.items[rows];
+        Some(items.iter().map(|item| item.id.clone()).collect())
+    }
+
+    /// The row each of the window's items starts at; see [`item_rows`].
     pub(in crate::app::chat_ui) fn window_items(&self) -> impl Iterator<Item = usize> + '_ {
-        // The item the rows so far belong to; a part of it continues it.
-        let mut current = None;
-        self.snapshot
-            .items
-            .iter()
-            .enumerate()
-            .filter_map(move |(row, item)| {
-                let part = chat::TranscriptPart::parse(&item.id);
-                if part.as_ref().is_some_and(|part| current == Some(part.item)) {
-                    return None;
-                }
-                current = Some(part.map_or(item.id.as_str(), |part| part.item));
-                Some(row)
-            })
+        item_rows(&self.snapshot.items)
     }
 
     pub(in crate::app::chat_ui) fn document_link_origin(&self) -> Option<PathBuf> {
@@ -1103,7 +1123,7 @@ impl Runtime {
                 format!("{provider} is stopping this turn; send {it} once it has stopped.").into()
             }
             Some(standing) if standing.in_flight() && self.waiting_for_compaction() => format!(
-                "{} for {provider} to finish compacting the conversation.",
+                "{} for {provider} to finish compacting the chat.",
                 if one { "It waits" } else { "They wait" }
             )
             .into(),
@@ -1115,7 +1135,7 @@ impl Runtime {
             Some(chat::SendNow::Requested) => format!("Asking {provider} to take {it} now…").into(),
             Some(chat::SendNow::Delivering) => format!(
                 "{} in at {provider}'s next step, which can wait for work already under way, \
-                 such as compacting the conversation.",
+                 such as compacting the chat.",
                 if one { "It goes" } else { "They go" }
             )
             .into(),
@@ -1165,7 +1185,7 @@ impl Runtime {
         // Enabled, it says how it differs from Stop, the other way to reach
         // a working turn.
         let tooltip: Cow<'_, str> = if transitioning {
-            "Wait for the conversation to finish changing before sending queued messages.".into()
+            "Wait for the chat to finish changing before sending queued messages.".into()
         } else if held {
             let these = if one { "this one goes" } else { "these go" };
             format!(
@@ -2476,84 +2496,7 @@ impl Runtime {
                 .into(),
             );
         }
-        if let Some(query) = &self.find {
-            content.push(
-                widget::row::with_children(vec![
-                    // Enter and Escape are answered by the field that holds
-                    // the keyboard, however it got there: a click, Ctrl+F or
-                    // the Previous and Next buttons handing it back.
-                    crate::interaction::focused_key(
-                        crate::ui_controls::field::search("Find in conversation", query)
-                            .id(card_control_id(target.card, "chat-find"))
-                            .on_input(move |query| action(Action::Find(target, query)))
-                            .width(Length::Fill),
-                        move |event| {
-                            let keyboard::Event::KeyPressed {
-                                key: keyboard::Key::Named(key),
-                                modifiers,
-                                ..
-                            } = event
-                            else {
-                                return None;
-                            };
-                            match key {
-                                keyboard::key::Named::Escape => {
-                                    Some(action(Action::CloseFind(target)))
-                                }
-                                keyboard::key::Named::Enter
-                                    if !modifiers.control()
-                                        && !modifiers.alt()
-                                        && !modifiers.logo() =>
-                                {
-                                    Some(action(Action::FindNext(target, !modifiers.shift())))
-                                }
-                                _ => None,
-                            }
-                        },
-                    ),
-                    design::caption(if let Some(error) = self.find_error() {
-                        error.to_owned()
-                    } else if self.find_searching() {
-                        "Searching…".to_owned()
-                    } else if self.find_matches.is_empty() {
-                        "0 matches".to_owned()
-                    } else {
-                        format!(
-                            "{} of {} {}",
-                            self.find_index + 1,
-                            self.find_matches.len(),
-                            if selected.is_some() { "items" } else { "turns" }
-                        )
-                    })
-                    .into(),
-                    small_icon(
-                        Icon::ChevronUp,
-                        crate::interaction::find_tips::previous(),
-                        Action::FindNext(target, false),
-                    ),
-                    small_icon(
-                        Icon::ChevronDown,
-                        crate::interaction::find_tips::next(),
-                        Action::FindNext(target, true),
-                    ),
-                    small_icon(
-                        Icon::Close,
-                        crate::interaction::find_tips::close(),
-                        Action::CloseFind(target),
-                    ),
-                ])
-                .align_y(Alignment::Center)
-                .spacing(step::GAP_S)
-                .into(),
-            );
-            if self.find_error().is_some() {
-                content.push(
-                    crate::ui_controls::button::secondary("Retry search")
-                        .on_press(action(Action::FindRetry(target)))
-                        .into(),
-                );
-            }
-        }
+        content.extend(self.find_bar());
         // The scroll viewport spans the pane, so its scrollbar follows the
         // pane edge, while the rows keep the reading column the composer
         // shares and its leading inset. The trailing side keeps extra
@@ -2982,7 +2925,7 @@ impl Runtime {
             let mut request_rows: Vec<Element<'_, Message>> = Vec::new();
             if self.selected_child().is_some() {
                 request_rows.push(
-                    design::caption("Main conversation")
+                    design::caption("Main chat")
                         .class(cosmic::theme::Text::Custom(design::muted_text))
                         .into(),
                 );
@@ -3386,6 +3329,22 @@ impl Runtime {
                         && matches!(press.key, keyboard::Key::Named(keyboard::key::Named::End))
                     {
                         return Some(text_editor::Binding::Custom(action(Action::Latest(target))));
+                    }
+                    // Home and End are for the draft while there is one, and
+                    // with Ctrl for the conversation all the same.
+                    if !viewing
+                        && !press.modifiers.shift()
+                        && !press.modifiers.alt()
+                        && !press.modifiers.logo()
+                        && (press.modifiers.control() || self.composer.is_empty())
+                        && matches!(
+                            press.key,
+                            keyboard::Key::Named(
+                                keyboard::key::Named::Home | keyboard::key::Named::End
+                            )
+                        )
+                    {
+                        return None;
                     }
                     // No key answers a request from here. This one takes the
                     // keyboard to it, onto a button the reader sees.

@@ -70,7 +70,7 @@ impl Cagents {
         // list taken since it last turned to it, not merely while it is shown:
         // until then what a chat took earlier may no longer be true.
         drop(board_part);
-        let watched_part = part(Phase::Projection, "labels watched conversations");
+        let watched_part = part(Phase::Projection, "labels watched chats");
         let watched = self.listed_watched_conversations();
         drop(watched_part);
         let memory_rev = self.pull_request_memory.global_revision();

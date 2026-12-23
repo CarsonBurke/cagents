@@ -212,7 +212,7 @@ pub(super) type CloseEndpoint = Result<DeviceEndpoint, String>;
 /// Why a conversation whose pane the window no longer holds isn't closed:
 /// nothing records which device runs it, and the window never guesses one.
 pub(super) const CLOSE_ELSEWHERE: &str =
-    "This window no longer knows which computer runs this conversation, so it can't close it.";
+    "This window no longer knows which computer runs this chat, so it can't close it.";
 
 /// Record in `durable` that the closing `card` was on `device`, forgetting
 /// the devices of cards it no longer holds. Only another device than the

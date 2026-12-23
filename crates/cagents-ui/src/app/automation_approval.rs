@@ -456,12 +456,12 @@ fn approval_summary(
             crate::agent_execution::Surface::Terminal => "A terminal",
         },
         match (definition.session_mode, definition.reuse_minutes) {
-            (crate::automations::SessionMode::Fresh, _) => "Starts a new conversation".to_owned(),
+            (crate::automations::SessionMode::Fresh, _) => "Starts a new chat".to_owned(),
             (crate::automations::SessionMode::Reuse, None) => {
-                "Continues the same conversation".to_owned()
+                "Continues the same chat".to_owned()
             }
             (crate::automations::SessionMode::Reuse, minutes) => format!(
-                "Continues the same conversation, starting a new one after {} idle",
+                "Continues the same chat, starting a new one after {} idle",
                 crate::automation_ui::reuse_time_label(minutes)
             ),
         },
@@ -538,7 +538,7 @@ fn command_request_runs(proposal: &crate::commands::Proposal) -> String {
         }
     }
     let providers = if providers.is_empty() {
-        "No provider".to_owned()
+        "No agent".to_owned()
     } else {
         providers.join(", ")
     };
@@ -954,7 +954,7 @@ impl Cagents {
             Proposal::Automation(automation) => (
                 format!("Scheduled work requested: {}", automation.definition.name),
                 format!(
-                    "Asked by a conversation that isn't open here. {}",
+                    "Asked by a chat that isn't open here. {}",
                     request_schedule(automation)
                 ),
                 format!(
@@ -965,7 +965,7 @@ impl Cagents {
             Proposal::Command(command) => (
                 format!("Saved command requested: {}", command.definition.name),
                 format!(
-                    "Asked by a conversation that isn't open here. {}",
+                    "Asked by a chat that isn't open here. {}",
                     command_change_summary(
                         command,
                         &self.commands.rows,
@@ -1416,7 +1416,7 @@ impl Cagents {
                         expected.set_state(receipt.state());
                         if receipt.state().is_pending() || &expected != receipt {
                             Err(
-                                "The daemon did not return the exact resolved approval receipt"
+                                "The background service did not return the exact resolved approval receipt"
                                     .to_owned(),
                             )
                         } else {
@@ -1555,7 +1555,7 @@ impl Cagents {
                     approval_summary(automation, account, &crate::ui_controls::Calendar::now());
                 let mut content = widget::column::with_children(vec![
                     design::title("Approve scheduled work?").into(),
-                    notice_body("A hosted conversation requests recurring work. Approval enables only this saved configuration, including its unattended tools and account."),
+                    notice_body("A hosted chat requests recurring work. Approval enables only this saved configuration, including its unattended tools and account."),
                     notice_body(description),
                     notice_body(&definition.prompt),
                 ])
@@ -1787,7 +1787,7 @@ mod tests {
             "{summary}"
         );
         assert!(
-            summary.contains("Each run: Starts a new conversation\n"),
+            summary.contains("Each run: Starts a new chat\n"),
             "{summary}"
         );
         for internal in [
@@ -1888,7 +1888,7 @@ mod tests {
         assert!(
             with_connection(
                 &mut slot,
-                || Err::<Connection, _>("no daemon".into()),
+                || Err::<Connection, _>("no background service".into()),
                 read,
                 |error| error.to_string()
             )
@@ -1988,7 +1988,7 @@ mod tests {
         drop(app.automation_requests_changed(Some(Path::new("/fixture"))));
         let mut intervals = Vec::new();
         for _ in 0..4 {
-            finish(&mut app, Err("no daemon".into()));
+            finish(&mut app, Err("no background service".into()));
             assert!(app.automation_approval_read_owed());
             intervals.push(interval(&app));
             assert!(!reads(&mut app), "a failing read waits for its retry");
@@ -1997,14 +1997,14 @@ mod tests {
             drop(app.update_automation_approval(Action::Tick));
         }
         assert_eq!(intervals, [4, 8, 16, 16]);
-        finish(&mut app, Err("no daemon".into()));
+        finish(&mut app, Err("no background service".into()));
 
         // Listing another project is read at once, and the daemon telling of
         // a change shows it is back.
         list_project(&mut app, "/third");
         assert_eq!(interval(&app), 2);
         assert!(reads(&mut app));
-        finish(&mut app, Err("no daemon".into()));
+        finish(&mut app, Err("no background service".into()));
         drop(app.automation_requests_changed(Some(Path::new("/third"))));
         assert!(app.automation_approval.reading);
         finish(&mut app, Ok(Vec::new()));
