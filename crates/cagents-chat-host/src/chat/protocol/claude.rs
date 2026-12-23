@@ -1792,6 +1792,105 @@ fn permission_description(name: &str, input: &Value, sentences: &[&str]) -> Stri
     )
 }
 
+/// What a permission request asks, in the parts its card lays out: the same
+/// as [`permission_description`] says in one text.
+fn permission_subject(name: &str, request: &Value, sentences: &[&str]) -> chat::Subject {
+    let input = &request["input"];
+    let agent = if string(request, "agent_id").is_empty() {
+        "Claude"
+    } else {
+        "A Claude subagent"
+    };
+    let mut reason: Vec<&str> = sentences
+        .iter()
+        .map(|sentence| sentence.trim())
+        .filter(|sentence| !sentence.is_empty())
+        .collect();
+    let mut subject = chat::Subject {
+        allows: Some("allow".into()),
+        refuses: Some(chat::DENY.into()),
+        ..chat::Subject::default()
+    };
+    if let Some(changes) = super::claude_edits::changes(name, input) {
+        subject.heading = chat::Subject::wants_changes(agent, &changes);
+        subject.changes = changes;
+        // The patch is made from the call alone, which doesn't say what the
+        // file holds now.
+        if name == "Write" {
+            subject.heading = format!("{agent} wants to write a file");
+            subject
+                .notes
+                .push("If the file already exists, this replaces all of it.".into());
+        }
+        let everywhere = |edit: &Value| edit["replace_all"].as_bool() == Some(true);
+        if everywhere(input)
+            || input["edits"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(everywhere)
+        {
+            subject.notes.push(
+                "A change marked \u{201c}every occurrence\u{201d} is made everywhere its text \
+                 appears in the file."
+                    .into(),
+            );
+        }
+        let others: serde_json::Map<String, Value> = input
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(key, value)| {
+                !absent(value)
+                    && ![
+                        "file_path",
+                        "old_string",
+                        "new_string",
+                        "replace_all",
+                        "edits",
+                        "content",
+                    ]
+                    .contains(&key.as_str())
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        if !others.is_empty() {
+            subject.detail(
+                "Also asks for",
+                crate::chat::readable::value(&Value::Object(others)),
+            );
+        }
+    } else if name == "Bash" && !string(input, "command").trim().is_empty() {
+        subject.heading = format!("{agent} wants to run a command");
+        subject.literal = string(input, "command").to_owned();
+        subject.notes = bash_notes(input);
+        reason.push(string(input, "description").trim());
+        reason.retain(|sentence| !sentence.is_empty());
+    } else {
+        subject.heading = format!("{agent} wants to use {name}");
+        if !crate::chat::readable::is_empty(&input.to_string()) {
+            subject.literal = crate::chat::readable::value(input);
+        }
+    }
+    subject.reason = reason.join("\n");
+    subject
+}
+
+/// What a rule Claude Code would add allows, in words where its form is one
+/// this knows and otherwise as Claude Code writes it in settings.
+fn rule_words(rule: &Value, command: &str) -> String {
+    let (tool, content) = (string(rule, "toolName"), string(rule, "ruleContent").trim());
+    match content.strip_suffix(":*") {
+        Some(start) if tool == "Bash" && !start.is_empty() && !start.contains('*') => {
+            format!("every command that starts with {start}")
+        }
+        None if tool == "Bash" && content == command.trim() && !content.contains('*') => {
+            "this exact command".into()
+        }
+        _ => format!("{tool}({content})"),
+    }
+}
+
 /// What a tool call would do, as the line that summarizes its approval:
 /// the command `Bash` runs, or another tool's single argument. Whole only
 /// when the call carries nothing else that changes what it does. `None`

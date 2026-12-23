@@ -11,6 +11,7 @@ fn request(kind: RequestKind, title: &str, description: &str) -> Request {
         description: description.into(),
         fields: Vec::new(),
         actions: Vec::new(),
+        subject: None,
     }
 }
 

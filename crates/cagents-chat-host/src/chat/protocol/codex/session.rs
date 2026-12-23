@@ -2174,6 +2174,15 @@ impl Codex {
         let mut actions = BTreeMap::new();
         let mut fields = Vec::new();
         let mut description = params["reason"].as_str().unwrap_or("").to_owned();
+        let agent = if child { "A Codex subagent" } else { "Codex" };
+        let mut subject = chat::Subject {
+            reason: description.trim().to_owned(),
+            ..chat::Subject::default()
+        };
+        let mut asked = match method {
+            "item/tool/requestUserInput" | "mcpServer/elicitation/request" => terms::Asked::Form,
+            _ => terms::Asked::Other,
+        };
         let (title, kind) = match method {
             "item/commandExecution/requestApproval" => {
                 description = format!(
@@ -2187,6 +2196,25 @@ impl Codex {
                 // Everything else the request carries is shown after where
                 // the command would run.
                 let details = command_approval_details(params);
+                let network = details.contains_key("networkApprovalContext");
+                let runs = !details.contains_key("kind") || details["kind"] == "humanCommand";
+                if runs && !network {
+                    asked = terms::Asked::Command;
+                }
+                subject.heading = if network {
+                    format!("{agent} wants to use the network")
+                } else if runs {
+                    format!("{agent} wants to run a command")
+                } else {
+                    format!("{agent} wants to continue a command")
+                };
+                subject.literal = params["command"].as_str().unwrap_or_default().to_owned();
+                if subject.literal.trim().is_empty() && !network {
+                    subject.unshown =
+                        "Codex didn\u{2019}t say which command it wants to run.".into();
+                }
+                subject.detail("Folder", params["cwd"].as_str().unwrap_or("Not stated"));
+                terms::subject_details(details.clone(), &mut subject);
                 if !details.is_empty() {
                     description.push('\n');
                     description.push_str(&terms::approval_details(details));
@@ -2204,8 +2232,22 @@ impl Codex {
             }
             "item/fileChange/requestApproval" => {
                 let root = params["grantRoot"].as_str();
-                description = match self.asked_changes(params) {
-                    Some(changes) => file_change_description(&description, root, &changes),
+                let changes = self.asked_changes(params);
+                asked = terms::Asked::Files(changes.as_ref().map_or(0, Vec::len));
+                subject.heading =
+                    chat::Subject::wants_changes(agent, changes.as_deref().unwrap_or_default());
+                if changes.is_none() {
+                    subject.unshown = "Codex didn\u{2019}t say what it wants to change.".into();
+                }
+                if let Some(root) = root {
+                    subject.detail("Asks to write in", root);
+                }
+                description = match changes {
+                    Some(changes) => {
+                        let description = file_change_description(&description, root, &changes);
+                        subject.changes = changes;
+                        description
+                    }
                     None => format!(
                         "{description}\nRequested root: {}",
                         root.unwrap_or("(not supplied)")
@@ -2221,6 +2263,11 @@ impl Codex {
                     "\nRequested permissions:\n{}",
                     terms::permissions_in_words(&params["permissions"])
                 ));
+                subject.heading = format!("{agent} wants more access");
+                subject.detail(
+                    "Access",
+                    terms::permissions_in_words(&params["permissions"]),
+                );
                 actions.insert(
                     "grant-turn".into(),
                     json!({"permissions":params["permissions"],"scope":"turn"}),
@@ -2304,7 +2351,8 @@ impl Codex {
                 return Ok(());
             }
         };
-        let choices = terms::choices(&actions);
+        let choices = terms::choices(asked, &actions);
+        (subject.allows, subject.refuses) = terms::plain_answers(&actions);
         step.events.push(Event::Request(Request {
             kind: match &kind {
                 RequestKind::Decision | RequestKind::Permissions => chat::RequestKind::Approval,
@@ -2320,6 +2368,8 @@ impl Codex {
             description,
             fields,
             actions: choices,
+            subject: matches!(kind, RequestKind::Decision | RequestKind::Permissions)
+                .then(|| Box::new(subject)),
         }));
         self.requests.insert(
             id,

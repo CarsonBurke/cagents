@@ -1200,6 +1200,7 @@ mod tests {
                 Vec::new()
             },
             actions,
+            subject: None,
         }
     }
 

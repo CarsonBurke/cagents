@@ -398,6 +398,7 @@ impl Adapter for Codex {
             Command::SetInterruptMode { .. } => return Err("Codex uses explicit steer and queue operations".into()),
             Command::SendQueuedNow => return Err("Codex cannot hand its queue to the running turn".into()),
             Command::SideQuestion(question) => self.side_question(question, &mut step)?,
+            Command::RevisePlan { .. } => return Err(crate::chat::NO_PLAN.into()),
             Command::StopScheduled(_)
             | Command::RunMissed(_)
             | Command::ShowSchedule(_)

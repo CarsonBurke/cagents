@@ -412,7 +412,15 @@ fn approval(request: &Request, directory: Option<&Path>) -> Read {
                         Some(asker) => format!("{asker}Edit"),
                         None => tool.to_owned(),
                     };
-                    Read::part(format!("{tool} {}", relative(first, directory)), rest.len())
+                    let target = relative(first, directory);
+                    // An agent's own title often names the file already.
+                    let titled = relative_within(&tool, directory);
+                    let line = if titled.contains(&target) {
+                        titled
+                    } else {
+                        format!("{tool} {target}")
+                    };
+                    Read::part(line, rest.len())
                 }
                 None => Read::part(tool.to_owned(), 0),
             }

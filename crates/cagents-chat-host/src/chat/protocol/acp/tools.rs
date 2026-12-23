@@ -6,8 +6,9 @@
 //! call's merged state so that every revision can be shown whole, and so
 //! that an update that arrives before the call it revises, or a late copy of
 //! the call itself, cannot take a finished step back to running.
+use super::super::change_description;
 use super::super::spill::{Bodies, Body};
-use crate::chat::{ChangeKind, CommandAction, FileChange, ItemContent, ToolStatus};
+use crate::chat::{self, ChangeKind, CommandAction, FileChange, ItemContent, ToolStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -55,6 +56,8 @@ struct CallBody {
     /// A form answer recorded by the client, independent of provider content.
     question_record: Option<String>,
     diffs: Option<Vec<FileChange>>,
+    /// How many more files the call would change than `diffs` has.
+    diffs_left_out: usize,
     locations: Vec<String>,
     /// Raw JSON strings for `rawInput` and `rawOutput` (`None` when `Null`) so
     /// bodies serialize through the non-self-describing `postcard` spill cache.
@@ -222,9 +225,10 @@ impl Calls {
             self.confirmed_work = self.confirmed_work - before + usize::from(call.working());
         }
         if let Some(content) = update["content"].as_array() {
-            let (output, diffs) = contents(content);
+            let (output, diffs, left_out) = contents(content);
             body.output = Some(output);
             body.diffs = (!diffs.is_empty()).then_some(diffs);
+            body.diffs_left_out = left_out;
             body_changed = true;
         }
         if let Some(locations) = update["locations"].as_array() {
@@ -431,19 +435,149 @@ impl Calls {
         stopped
     }
 
-    /// What the reader is asked to approve: the command, or the files, or
-    /// failing those the agent's own title.
+    /// What a request about call `id` asks, in the parts its card lays out.
+    /// `agent` is who asks. An agent sends of a call what it chooses to, so
+    /// whatever it leaves unsaid is said to be.
+    pub fn subject(&self, id: &str, agent: &str) -> chat::Subject {
+        let mut subject = chat::Subject {
+            heading: format!("{agent} asks to continue"),
+            ..chat::Subject::default()
+        };
+        let known = self
+            .calls
+            .get(id)
+            .and_then(|call| Some((call, self.bodies.load(&call.body)?)));
+        let Some((call, body)) = known else {
+            subject.unshown = format!("{agent} didn\u{2019}t say what it wants to do.");
+            return subject;
+        };
+        let input = body.input_value();
+        let command = (call.kind == "execute")
+            .then(|| {
+                input["CommandLine"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| command_line(&input))
+            })
+            .flatten()
+            .filter(|command| !command.trim().is_empty());
+        let mut said = Vec::new();
+        if !call.title.is_empty()
+            && !call.placeholder_title()
+            && command.as_deref() != Some(call.title.trim_matches('`'))
+        {
+            said.push(call.title.as_str());
+        }
+        if let Some(output) = body.output.as_deref().map(str::trim)
+            && !output.is_empty()
+        {
+            said.push(output);
+        }
+        subject.reason = said.join("\n");
+        let readable = |input: &Value| {
+            let empty = input.is_null() || crate::chat::readable::is_empty(&input.to_string());
+            if empty {
+                String::new()
+            } else {
+                crate::chat::readable::value(input)
+            }
+        };
+        if let Some(diffs) = &body.diffs {
+            subject.heading = chat::Subject::wants_changes(agent, diffs);
+            subject.changes = diffs.clone();
+            // A command may come with the changes it is expected to make.
+            subject.literal = command.unwrap_or_default();
+            if body.diffs_left_out > 0 {
+                subject.unshown = format!(
+                    "{} more of its changes can\u{2019}t be shown here.",
+                    body.diffs_left_out
+                );
+            }
+            return subject;
+        }
+        if let Some(command) = command {
+            subject.heading = format!("{agent} wants to run a command");
+            subject.literal = command;
+            // Everything else it runs with, whatever the agent calls it.
+            let mut rest = input.as_object().cloned().unwrap_or_default();
+            for key in ["CommandLine", "command", "args"] {
+                rest.remove(key);
+            }
+            let folder = ["Cwd", "cwd"]
+                .iter()
+                .find_map(|key| rest.remove(*key))
+                .and_then(|folder| folder.as_str().map(str::to_owned));
+            subject.detail("Folder", folder.as_deref().unwrap_or("Not stated"));
+            subject.detail("Other settings", readable(&Value::Object(rest)));
+            return subject;
+        }
+        let several = body.locations.len() > 1;
+        subject.detail(
+            if several { "Files" } else { "File" },
+            body.locations.join("\n"),
+        );
+        subject.literal = readable(&input);
+        let nothing_said = subject.literal.is_empty() && body.locations.is_empty();
+        let (wants, unshown) = match call.kind.as_str() {
+            "execute" => (
+                "wants to run a command",
+                Some("didn\u{2019}t say which command it wants to run."),
+            ),
+            "edit" => (
+                "wants to edit a file",
+                Some("didn\u{2019}t say what it will change in the file."),
+            ),
+            "delete" => (
+                "wants to delete a file",
+                nothing_said.then_some("didn\u{2019}t say which file it wants to delete."),
+            ),
+            "move" => (
+                "wants to move a file",
+                subject
+                    .literal
+                    .is_empty()
+                    .then_some("didn\u{2019}t say where it wants to move the file."),
+            ),
+            "read" => (
+                "wants to read a file",
+                nothing_said.then_some("didn\u{2019}t say which file it wants to read."),
+            ),
+            "search" => (
+                "wants to search files",
+                nothing_said.then_some("didn\u{2019}t say what it wants to search."),
+            ),
+            "fetch" => (
+                "wants to fetch from the web",
+                nothing_said.then_some("didn\u{2019}t say what it wants to fetch."),
+            ),
+            _ => (
+                "wants to use a tool",
+                nothing_said.then_some("didn\u{2019}t say what it will do with it."),
+            ),
+        };
+        subject.heading = format!("{agent} {wants}");
+        if let Some(unshown) = unshown {
+            subject.unshown = format!("{agent} {unshown}");
+        }
+        subject
+    }
+
+    /// What the reader is asked to approve as one text: the command, or the
+    /// files with the patch of each, or failing those the agent's own title.
     pub fn summary(&self, id: &str) -> String {
         let Some(call) = self.calls.get(id) else {
             return String::new();
         };
         let body = self.bodies.load(&call.body).unwrap_or_default();
         if let Some(diffs) = &body.diffs {
-            return diffs
-                .iter()
-                .map(|change| change.path.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
+            let more = body.diffs_left_out;
+            let said =
+                (more > 0).then(|| format!("{more} more of its changes can't be shown here."));
+            return change_description::file_change_description(
+                said.as_deref().unwrap_or_default(),
+                None,
+                diffs,
+            );
         }
         if call.kind == "execute"
             && let Some(command) = command_line(&body.input_value())
@@ -608,9 +742,14 @@ fn status(status: &str) -> Option<ToolStatus> {
 /// A tool call's `content`: its text output and the file changes it made.
 /// A `terminal` block names a terminal the client would have had to create,
 /// which cagents never advertises, so it has nothing to show.
-fn contents(blocks: &[Value]) -> (String, Vec<FileChange>) {
+///
+/// A patch past the bound is left out and says so, rather than shown in part
+/// as if it were all of the change. Returns how many diffs were left out
+/// altogether as well.
+fn contents(blocks: &[Value]) -> (String, Vec<FileChange>, usize) {
     let mut output = String::new();
     let mut diffs = Vec::new();
+    let mut left_out = 0;
     // Every diff of a call shares the bound on its output.
     let mut budget = MAX_OUTPUT;
     for block in blocks {
@@ -625,18 +764,23 @@ fn contents(blocks: &[Value]) -> (String, Vec<FileChange>) {
             }
             Some("diff") if diffs.len() < MAX_DIFFS => {
                 if let Some(mut change) = diff(block) {
-                    let shown = change.diff.len().min(budget);
-                    if shown < change.diff.len() {
-                        change.diff = bounded_to(change.diff, shown);
+                    match budget.checked_sub(change.diff.len()) {
+                        Some(left) => budget = left,
+                        None => {
+                            change.diff = String::new();
+                            change.patch_too_large = true;
+                        }
                     }
-                    budget -= shown;
                     diffs.push(change);
+                } else {
+                    left_out += 1;
                 }
             }
+            Some("diff") => left_out += 1,
             _ => {}
         }
     }
-    (bounded(output), diffs)
+    (bounded(output), diffs, left_out)
 }
 
 /// The text a content block shows, for the kinds that carry any.

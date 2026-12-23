@@ -26,7 +26,7 @@ use crate::agent::ActivityState;
 use crate::agent_execution::Lineage;
 use crate::chat::{
     self, ApprovalLine, ApprovalTarget, Choice, DENY, PlainAnswer, Request, RequestKind,
-    RequestReading, RequestSummary, SANDBOX_REQUEST_ID_PREFIX,
+    RequestReading, RequestSummary, SANDBOX_REQUEST_ID_PREFIX, Subject,
 };
 use crate::model::TerminalId;
 use crate::terminal_ipc::{
@@ -813,6 +813,21 @@ fn prepare_prompt(prompt: &SandboxRequest, sandbox: &str) -> Result<PreparedProm
 }
 
 fn materialize_request(id: &str, prepared: PreparedPrompt) -> (Request, RequestReading) {
+    // The description is the question, then what is asked in one block.
+    let (question, detail) = prepared
+        .description
+        .split_once("\n\n```\n")
+        .map_or((prepared.description.as_str(), ""), |(question, detail)| {
+            (question, detail.strip_suffix("\n```").unwrap_or(detail))
+        });
+    let subject = Subject {
+        heading: prepared.title.clone(),
+        reason: question.to_owned(),
+        literal: detail.to_owned(),
+        allows: Some(ACTION_ALLOW.to_owned()),
+        refuses: Some(ACTION_DENY.to_owned()),
+        ..Subject::default()
+    };
     let request = Request {
         kind: RequestKind::Approval,
         id: id.to_owned(),
@@ -831,6 +846,7 @@ fn materialize_request(id: &str, prepared: PreparedPrompt) -> (Request, RequestR
                 description: "Refuse this request".to_owned(),
             },
         ],
+        subject: Some(Box::new(subject)),
     };
     let mut answers = BTreeMap::new();
     answers.insert(ACTION_ALLOW.to_owned(), PlainAnswer::Allow);

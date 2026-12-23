@@ -11,16 +11,30 @@ use serde::Deserialize;
 /// the answers have all of it.
 const NAMED_RULE_CHARS: usize = 40;
 
+/// What a request asks for, which says what its lasting answers cover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Asked {
+    /// To run a command.
+    Command,
+    /// To change this many files; none when Codex didn't say which.
+    Files(usize),
+    /// Network access, permissions or input for a running command.
+    Other,
+    /// To fill in a form, or to answer questions.
+    Form,
+}
+
 /// The answers to a request, no two with the same label.
 pub(super) fn choices<'a>(
+    asked: Asked,
     decisions: impl IntoIterator<Item = (&'a String, &'a Value)>,
 ) -> Vec<Choice> {
     let mut choices: Vec<_> = decisions
         .into_iter()
         .map(|(id, value)| Choice {
             id: id.clone(),
-            label: decision_label(id, value),
-            description: decision_terms(id, value),
+            label: decision_label(asked, id, value),
+            description: decision_terms(asked, id, value),
         })
         .collect();
     // Two long rules can share both the ends their labels show, and a rule
@@ -41,7 +55,7 @@ pub(super) fn choices<'a>(
 }
 
 /// What a decision is called.
-fn decision_label(id: &str, value: &Value) -> String {
+fn decision_label(asked: Asked, id: &str, value: &Value) -> String {
     // A decision with terms is an object keyed by its name.
     let mut names = value.as_object().into_iter().flatten().map(|(key, _)| key);
     let name = match (value.as_str(), names.next(), names.next()) {
@@ -60,17 +74,24 @@ fn decision_label(id: &str, value: &Value) -> String {
     };
     match name {
         "accept" => "Allow once",
-        "acceptForSession" => "Allow for session",
+        "acceptForSession" => {
+            return match asked {
+                Asked::Files(1) => "Allow this file in this chat".into(),
+                Asked::Files(count @ 2..) => format!("Allow these {count} files in this chat"),
+                _ => "Allow in this chat".into(),
+            };
+        }
         "decline" | "deny" => "Deny",
-        "cancel" => "Deny and cancel",
-        "grant-turn" => "Grant for this turn",
-        "grant-session" => "Grant for session",
+        "cancel" if asked == Asked::Form => "Deny and cancel",
+        "cancel" => "Deny and stop the turn",
+        "grant-turn" => "Allow for this turn",
+        "grant-session" => "Allow in this chat",
         "submit" => "Submit answers",
         "acceptWithExecpolicyAmendment" => {
             return match command_rule(value) {
                 Some(command) => {
                     format!(
-                        "{} {}",
+                        "{} \u{201c}{}\u{201d}",
                         chat::ALLOW_AND_REMEMBER,
                         shortened_middle(&command)
                     )
@@ -130,20 +151,51 @@ fn offered(id: &str) -> bool {
     id.starts_with("decision-")
 }
 
-/// What a decision Codex offers does beyond answering this request; empty for
-/// one that only answers it. The adapter's own decisions grant what the
-/// request itself lists, for as long as their labels say.
-pub(super) fn decision_terms(id: &str, value: &Value) -> String {
+/// Where Codex keeps a rule it saves for good, which is also where it can be
+/// taken back: Codex appends it to this file in the account's own folder and
+/// reads that file as each chat starts.
+const TAKE_BACK: &str = "in this chat and every new one on this Codex account. \
+     To take it back, remove it from rules/default.rules in the account's Codex folder.";
+
+/// What a decision does beyond answering this request, how long that lasts
+/// and where it applies; empty for one that only answers it.
+fn decision_terms(asked: Asked, id: &str, value: &Value) -> String {
+    match (id, value.as_str()) {
+        ("grant-turn", _) => {
+            return "Codex keeps this access until it finishes this turn.".into();
+        }
+        ("grant-session", _) => {
+            return "Codex keeps this access until this chat closes.".into();
+        }
+        (_, Some("acceptForSession")) => {
+            return match asked {
+                Asked::Command => "Allows this exact command again until this chat closes.",
+                Asked::Files(1) => "Allows any further change to this file until this chat closes.",
+                Asked::Files(2..) => {
+                    "Allows any further change to these files until this chat closes."
+                }
+                Asked::Files(_) => {
+                    "Allows any further change to the same files until this chat closes. \
+                     Codex didn't say which files those are."
+                }
+                Asked::Other | Asked::Form => {
+                    "Allows the same request again until this chat closes."
+                }
+            }
+            .into();
+        }
+        _ => {}
+    }
     let Some(decision) = value.as_object().filter(|_| offered(id)) else {
         return String::new();
     };
     if let Some(command) = command_rule(value) {
-        return format!("Remembers commands starting with: {command}");
+        return format!("Allows every command that starts with {command}, {TAKE_BACK}");
     }
     if let Some(NetworkRule { host, action }) = network_rule(value) {
         return match action {
-            NetworkAction::Allow => format!("Remembers to allow network access to {host}"),
-            NetworkAction::Deny => format!("Remembers to refuse network access to {host}"),
+            NetworkAction::Allow => format!("Allows network access to {host}, {TAKE_BACK}"),
+            NetworkAction::Deny => format!("Refuses network access to {host}, {TAKE_BACK}"),
         };
     }
     match decision.values().next() {
@@ -158,19 +210,10 @@ pub(super) fn approval_details(details: serde_json::Map<String, Value>) -> Strin
     details
         .into_iter()
         .map(|(key, value)| match key.as_str() {
-            "networkApprovalContext" => NetworkAccess::deserialize(&value)
-                .ok()
-                .filter(|access| one_line(&access.host))
-                .map_or_else(
-                    || raw(&key, &value),
-                    |access| {
-                        format!(
-                            "Network access: {} over {}",
-                            access.host,
-                            access.protocol.name()
-                        )
-                    },
-                ),
+            "networkApprovalContext" => network_access(&value).map_or_else(
+                || raw(&key, &value),
+                |access| format!("Network access: {access}"),
+            ),
             "additionalPermissions" => {
                 format!("Additional permissions:\n{}", permissions_in_words(&value))
             }
@@ -188,6 +231,58 @@ pub(super) fn approval_details(details: serde_json::Map<String, Value>) -> Strin
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// What a command approval asks for beyond its command and where it runs, as
+/// the card shows it: a sentence for what has one, and a named fact for the
+/// rest. Everything in `details` is in one or the other.
+pub(super) fn subject_details(
+    details: serde_json::Map<String, Value>,
+    subject: &mut chat::Subject,
+) {
+    for (key, value) in details {
+        match key.as_str() {
+            "networkApprovalContext" => match network_access(&value) {
+                Some(access) => subject.detail("Network", access),
+                None => subject.detail("Network", crate::chat::readable::value(&value)),
+            },
+            "additionalPermissions" => {
+                subject.detail("Extra access", permissions_in_words(&value));
+            }
+            "environmentId" => subject.detail("Environment", crate::chat::readable::value(&value)),
+            "kind" if value == "writeStdin" => subject
+                .notes
+                .push("This is sent as input to a command that is already running.".into()),
+            "kind" if value == "humanCommand" => subject
+                .notes
+                .push("Managed checkpoint: a person has to decide each time.".into()),
+            _ => subject.detail(&words(&key), crate::chat::readable::value(&value)),
+        }
+    }
+}
+
+/// A host and how it is reached, when that is all `value` says.
+fn network_access(value: &Value) -> Option<String> {
+    NetworkAccess::deserialize(value)
+        .ok()
+        .filter(|access| one_line(&access.host))
+        .map(|access| format!("{} over {}", access.host, access.protocol.name()))
+}
+
+/// The answers that allow the least and that only refuse, by what Codex takes
+/// each for. Its own IDs are places in a list and say nothing.
+pub(super) fn plain_answers<'a>(
+    decisions: impl IntoIterator<Item = (&'a String, &'a Value)>,
+) -> (Option<String>, Option<String>) {
+    let (mut allows, mut refuses) = (None, None);
+    for (id, value) in decisions {
+        match (id.as_str(), value.as_str()) {
+            ("grant-turn", _) | (_, Some("accept")) => allows = Some(id.clone()),
+            ("deny", _) | (_, Some("decline")) => refuses = Some(id.clone()),
+            _ => {}
+        }
+    }
+    (allows, refuses)
 }
 
 /// A permission profile Codex asks for, each permission on a line of its own.

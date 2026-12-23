@@ -1001,6 +1001,7 @@ fn review_artifact_button_retains_exact_uri_and_rendered_origin_without_answerin
                 choices_only: false,
             }],
             actions: vec![],
+            subject: None,
         };
         let answers = Answers::new();
         let target = Target {
@@ -1146,6 +1147,7 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
             field("plain", vec![], true),
         ],
         actions: vec![choice("accept")],
+        subject: None,
     };
     let answers = Answers::new();
     let target = Target {
@@ -1195,6 +1197,7 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
         description: String::new(),
         fields: vec![field(chat::DENIAL_NOTE, vec![], false)],
         actions: vec![choice("allow"), choice(chat::DENY)],
+        subject: None,
     };
     for noting in [false, true] {
         let mut element = request_view(
@@ -1240,6 +1243,7 @@ fn pending_request_title_is_live_in_the_conversation_only() {
         description: "The agent needs permission to continue.".into(),
         fields: vec![],
         actions: vec![],
+        subject: None,
     };
     let answers = Answers::new();
     let target = Target {
@@ -5817,6 +5821,7 @@ fn native_child_header_returns_to_the_conversation_through_a_real_narrow_rebuild
                 description: String::new(),
             },
         ],
+        subject: None,
     });
     app.card_state_mut(target.card).unwrap().kind = CardKind::Chat(live.session.clone());
     app.cards
@@ -8530,6 +8535,7 @@ fn reading_column_is_stable_across_transcript_states() {
                         description: "Run cargo test".into(),
                         fields: vec![],
                         actions: vec![],
+                        subject: None,
                     });
             }
             if state == 3 {
@@ -12416,6 +12422,7 @@ fn the_safe_answer_comes_first_and_enter_never_grants() {
             choice("accept"),
             choice("decline"),
         ],
+        subject: None,
     };
     let mut ordered = permission.actions.clone();
     ordered.sort_by_key(stake);
@@ -12523,6 +12530,7 @@ fn a_grant_that_is_remembered_is_the_broadest_answer() {
             labelled("decision-2", "Allow and remember"),
             labelled("decision-3", "Deny"),
         ],
+        subject: None,
     };
     assert_eq!(
         ordered_answers(&codex)
@@ -12568,6 +12576,7 @@ fn what_an_approval_would_remember_is_named_and_written_out() {
             // One this version doesn't know is as broad as it may be.
             answer("decision-4", "Accept for folder", "path: /srv"),
         ],
+        subject: None,
     };
     assert_eq!(
         ordered_answers(&request)
@@ -12633,6 +12642,7 @@ fn a_plan_is_approved_first_and_what_should_change_keeps_it_planning() {
             choice("approve:manual"),
             choice("deny"),
         ],
+        subject: None,
     };
     assert_eq!(
         ordered_answers(&plan)
@@ -12681,6 +12691,7 @@ fn a_plan_takes_a_share_of_the_pane_and_is_named_as_what_waits() {
         description: "# Plan".into(),
         fields: vec![],
         actions: vec![choice("approve:acceptEdits"), choice("deny")],
+        subject: None,
     };
     Arc::make_mut(&mut runtime.snapshot).requests = vec![plan.clone()];
     assert_eq!(
@@ -17177,6 +17188,7 @@ fn the_step_in_hand_spins_only_while_the_agent_works_on_it() {
         description: String::new(),
         fields: vec![],
         actions: vec![],
+        subject: None,
     });
     assert!(!works_on_plan(&snapshot));
     snapshot.requests.clear();

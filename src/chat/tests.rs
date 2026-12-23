@@ -385,6 +385,7 @@ fn a_waiting_conversation_is_classified_by_its_requests() {
         description: String::new(),
         fields: Vec::new(),
         actions: Vec::new(),
+        subject: None,
     };
     let mut snapshot = super::Snapshot::default();
     for (kinds, expected) in [
@@ -437,6 +438,7 @@ fn the_leading_request_is_the_first_that_holds_the_agent_up_most() {
         description: String::new(),
         fields: Vec::new(),
         actions: Vec::new(),
+        subject: None,
     };
     let leading = |requests: &[super::Request]| {
         super::leading_request(requests).map(|request| request.id.clone())

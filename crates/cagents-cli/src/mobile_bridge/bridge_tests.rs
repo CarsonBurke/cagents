@@ -334,6 +334,7 @@ fn an_answer_must_choose_an_offered_action_and_known_fields() {
                 label: "Submit".into(),
                 description: String::new(),
             }],
+            subject: None,
         }],
         ..chat::Snapshot::default()
     };
@@ -454,6 +455,7 @@ fn only_denying_a_request_that_takes_a_note_carries_one() {
         description: String::new(),
         fields,
         actions: vec![choice("allow"), choice(chat::DENY)],
+        subject: None,
     };
     let snapshot = chat::Snapshot {
         requests: vec![
@@ -1314,6 +1316,7 @@ fn a_one_tap_answer_is_sent_as_offered() {
             choice("allow_session", "Allow for session"),
             choice("deny", "Deny"),
         ],
+        subject: None,
     };
     // As Claude's adapter reads it: the command it runs, and its actions
     // by ID.

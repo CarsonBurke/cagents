@@ -545,6 +545,11 @@ impl Adapter for Claude {
                 action,
                 answers,
             } => self.answer(request_id, action, answers),
+            Command::RevisePlan {
+                request_id,
+                text,
+                attachments,
+            } => self.revise_plan(request_id, text, attachments),
             Command::StopSubagent { id } => {
                 // Claude Code stops an agent by its task, which is the agent
                 // ID. A task frame names the call that started it; an agent

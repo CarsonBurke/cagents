@@ -10690,23 +10690,23 @@ fn decisions_with_terms_read_as_words() {
         (json!("accept"), "Allow once", ""),
         (
             json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","push"]}}),
-            "Allow and remember git push",
-            "Remembers commands starting with: git push",
+            "Always allow “git push”",
+            "Allows every command that starts with git push, in this chat and every new one on this Codex account. To take it back, remove it from rules/default.rules in the account's Codex folder.",
         ),
         (
             json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","commit","-m","two words"]}}),
-            "Allow and remember git commit -m 'two words'",
-            "Remembers commands starting with: git commit -m 'two words'",
+            "Always allow “git commit -m 'two words'”",
+            "Allows every command that starts with git commit -m 'two words', in this chat and every new one on this Codex account. To take it back, remove it from rules/default.rules in the account's Codex folder.",
         ),
         (
             network("allow"),
-            "Allow and remember registry.npmjs.org",
-            "Remembers to allow network access to registry.npmjs.org",
+            "Always allow registry.npmjs.org",
+            "Allows network access to registry.npmjs.org, in this chat and every new one on this Codex account. To take it back, remove it from rules/default.rules in the account's Codex folder.",
         ),
         (
             network("deny"),
-            "Deny and remember registry.npmjs.org",
-            "Remembers to refuse network access to registry.npmjs.org",
+            "Always deny registry.npmjs.org",
+            "Refuses network access to registry.npmjs.org, in this chat and every new one on this Codex account. To take it back, remove it from rules/default.rules in the account's Codex folder.",
         ),
         // Nothing the wording would leave out goes unsaid.
         (
@@ -10716,7 +10716,7 @@ fn decisions_with_terms_read_as_words() {
         ),
         (
             json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git"],"expires":true}}),
-            "Allow and remember",
+            "Always allow",
             "expires: true\nexecpolicy_amendment:\n  - git",
         ),
         (
@@ -10737,13 +10737,16 @@ fn decisions_with_terms_read_as_words() {
     let grant = json!({"permissions":{"network":{"enabled":true}},"scope":"session"});
     assert_eq!(
         answer("grant-session", grant),
-        ("Grant for session".into(), String::new())
+        (
+            "Allow in this chat".into(),
+            "Codex keeps this access until this chat closes.".into()
+        )
     );
 }
 
 /// The label and description of a request's only answer.
 fn answer(id: &str, value: Value) -> (String, String) {
-    let [choice] = terms::choices([(&id.to_owned(), &value)])
+    let [choice] = terms::choices(terms::Asked::Command, [(&id.to_owned(), &value)])
         .try_into()
         .unwrap();
     (choice.label, choice.description)
@@ -10765,10 +10768,13 @@ fn answers_that_remember_different_things_never_read_the_same() {
             .enumerate()
             .map(|(index, value)| (format!("decision-{index}"), value.clone()))
             .collect();
-        terms::choices(decisions.iter().map(|(id, value)| (id, value)))
-            .into_iter()
-            .map(|choice| choice.label)
-            .collect()
+        terms::choices(
+            terms::Asked::Command,
+            decisions.iter().map(|(id, value)| (id, value)),
+        )
+        .into_iter()
+        .map(|choice| choice.label)
+        .collect()
     };
     assert_eq!(
         labels(&[
@@ -10779,9 +10785,9 @@ fn answers_that_remember_different_things_never_read_the_same() {
         ]),
         [
             "Allow once",
-            "Allow and remember npm install",
-            "Allow and remember registry.npmjs.org",
-            "Deny and remember registry.npmjs.org",
+            "Always allow “npm install”",
+            "Always allow registry.npmjs.org",
+            "Always deny registry.npmjs.org",
         ]
     );
     // A command keeps both its ends; a host keeps the end that says whose it
@@ -10801,8 +10807,8 @@ fn answers_that_remember_different_things_never_read_the_same() {
             network("allow", host),
         ]),
         [
-            "Allow and remember cargo test --package… -- --exact a::test",
-            "Allow and remember …y.npmjs.org.packages.mirror.example.com",
+            "Always allow “cargo test --package… -- --exact a::test”",
+            "Always allow …y.npmjs.org.packages.mirror.example.com",
         ]
     );
     // Rules that only differ in what the label leaves out are numbered.
@@ -10823,7 +10829,7 @@ fn answers_that_remember_different_things_never_read_the_same() {
     // A name that would break out of its line or turn it around is left to
     // the terms.
     for word in ["push\nDeny", "push\u{202e}", "push\u{2028}", "pu\u{200b}sh"] {
-        assert_eq!(labels(&[command(&["git", word])]), ["Allow and remember"]);
+        assert_eq!(labels(&[command(&["git", word])]), ["Always allow"]);
     }
 }
 

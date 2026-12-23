@@ -6594,6 +6594,29 @@
               "Container": "cagents::chat::schedule::Stop"
             }
           }
+        ],
+        [
+          "RevisePlan",
+          {
+            "Struct": [
+              [
+                "request_id",
+                "Str"
+              ],
+              [
+                "text",
+                "Str"
+              ],
+              [
+                "attachments",
+                {
+                  "Seq": {
+                    "Container": "cagents::chat::Attachment"
+                  }
+                }
+              ]
+            ]
+          }
         ]
       ]
     },
@@ -7337,6 +7360,14 @@
           {
             "Seq": {
               "Container": "cagents::chat::Choice"
+            }
+          }
+        ],
+        [
+          "subject",
+          {
+            "Option": {
+              "Container": "cagents::chat::subject::Subject"
             }
           }
         ]
@@ -8720,6 +8751,78 @@
         [
           "missed",
           "Bool"
+        ]
+      ]
+    },
+    "cagents::chat::subject::Detail": {
+      "Struct": [
+        [
+          "label",
+          "Str"
+        ],
+        [
+          "value",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::chat::subject::Subject": {
+      "Struct": [
+        [
+          "heading",
+          "Str"
+        ],
+        [
+          "reason",
+          "Str"
+        ],
+        [
+          "literal",
+          "Str"
+        ],
+        [
+          "changes",
+          {
+            "Seq": {
+              "Container": "cagents::chat::file_change::FileChange"
+            }
+          }
+        ],
+        [
+          "notes",
+          {
+            "Seq": "Str"
+          }
+        ],
+        [
+          "details",
+          {
+            "Seq": {
+              "Container": "cagents::chat::subject::Detail"
+            }
+          }
+        ],
+        [
+          "unshown",
+          "Str"
+        ],
+        [
+          "whole",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "allows",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "refuses",
+          {
+            "Option": "Str"
+          }
         ]
       ]
     },

@@ -257,6 +257,7 @@ fn a_pending_approval_reaches_the_phone_with_its_choices() {
                 description: String::new(),
             },
         ],
+        subject: None,
     }];
     let state = conversation_state(&held);
     assert_eq!(state.activity, api::Activity::Waiting);
@@ -295,6 +296,7 @@ fn a_question_says_which_fields_also_take_a_typed_answer() {
         description: String::new(),
         fields: vec![field("open", false), field("closed", true)],
         actions: vec![choice("allow")],
+        subject: None,
     }];
     let state = conversation_state(&held);
     let fields: Vec<_> = state.requests[0]
@@ -319,6 +321,7 @@ fn a_note_to_the_agent_rides_on_deny_rather_than_reaching_the_phone_as_a_field()
         description: String::new(),
         fields,
         actions: vec![choice("allow"), choice(chat::DENY)],
+        subject: None,
     };
     let note = chat::Field {
         id: chat::DENIAL_NOTE.into(),

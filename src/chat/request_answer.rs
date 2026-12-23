@@ -104,6 +104,10 @@ impl Request {
             text(&action.label);
             text(&action.description);
         }
+        if let Some(subject) = &self.subject {
+            // Its JSON names every part, so one read as another differs.
+            text(&serde_json::to_string(subject).unwrap_or_default());
+        }
         let digest = hash.finalize();
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&digest[..16])
     }

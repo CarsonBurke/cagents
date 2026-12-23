@@ -15,6 +15,7 @@ fn request(id: &str, title: &str) -> chat::Request {
             label: "Allow".into(),
             description: String::new(),
         }],
+        subject: None,
     }
 }
 

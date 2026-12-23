@@ -1,5 +1,10 @@
 use super::*;
 
+/// What Claude reads for a plan whose changes came with files, which only a
+/// message can carry.
+const REVISION_FOLLOWS: &str =
+    "What to change is in the message sent with this answer, along with its attachments.";
+
 impl Claude {
     pub(super) fn tool(&mut self, parent: Option<&str>, item: &Item) {
         let key = ScopedId::new(parent, &item.id);
@@ -476,6 +481,36 @@ impl Claude {
         }
         Ok(step)
     }
+    /// Keeps the plan `id` proposes in planning with what the person wants
+    /// changed. Claude reads a refusal as text alone, so files go with it in
+    /// a message of the person's own, which is written first and so reaches
+    /// Claude with the refusal. When that message can't be sent, neither is,
+    /// and the plan stays open.
+    pub(super) fn revise_plan(
+        &mut self,
+        id: String,
+        text: String,
+        attachments: Vec<Attachment>,
+    ) -> Result<Step, String> {
+        if !self.pending.get(&id).is_some_and(plan::is_plan) {
+            return Err(chat::NO_PLAN.into());
+        }
+        if text.trim().is_empty() && attachments.is_empty() {
+            return Err("Say what should change in the plan".into());
+        }
+        if attachments.is_empty() {
+            return self.answer(id, chat::DENY.into(), plan::feedback(text));
+        }
+        let mut step = self.submit_prompt(text, attachments, PromptMode::Steer, false, None)?;
+        let answered = self.answer(
+            id,
+            chat::DENY.into(),
+            plan::feedback(REVISION_FOLLOWS.into()),
+        )?;
+        step.writes.extend(answered.writes);
+        step.events.extend(answered.events);
+        Ok(step)
+    }
     pub(super) fn answer(
         &mut self,
         id: String,
@@ -689,6 +724,7 @@ impl Claude {
                 description: format!("{message}\n\n{}", crate::chat::readable::value(request)),
                 fields: vec![],
                 actions: vec![],
+                subject: None,
             };
             self.pending.insert(id, raw);
             return Ok(Step {
@@ -737,56 +773,48 @@ impl Claude {
             // Claude reads a refusal's message, so the person can say why.
             vec![denial_note_field()]
         };
-        let description = if question {
-            crate::chat::CLAUDE_QUESTION_WAITING.to_owned()
+        let decision_reason = clean_permission_text(string(request, "decision_reason"));
+        let sentences = [string(request, "description"), decision_reason.as_str()];
+        let (description, subject) = if question {
+            (crate::chat::CLAUDE_QUESTION_WAITING.to_owned(), None)
         } else {
-            permission_description(
-                name,
-                &request["input"],
-                &[
-                    string(request, "description"),
-                    &clean_permission_text(string(request, "decision_reason")),
-                ],
+            (
+                permission_description(name, &request["input"], &sentences),
+                Some(Box::new(permission_subject(name, request, &sentences))),
             )
         };
         // Claude answers questions through can_use_tool too, but the reader
         // is submitting answers, not granting permission to run a tool.
-        let mut actions = vec![choice(
-            "allow",
-            if question {
-                "Submit answers"
-            } else {
-                "Allow once"
-            },
-        )];
+        let mut actions = vec![
+            choice(
+                "allow",
+                if question {
+                    "Submit answers"
+                } else {
+                    "Allow once"
+                },
+            ),
+            choice(
+                "deny",
+                match fields.len() {
+                    _ if !question => "Deny",
+                    1 => "Skip question",
+                    _ => "Skip questions",
+                },
+            ),
+        ];
         if !question && let Some(suggestions) = session_permission_suggestions(request) {
-            let mut session = choice("allow_session", "Allow for session");
-            // The rules the choice would add, as Claude Code writes one in
-            // settings: `Bash(git push:*)`.
+            let mut session = choice("allow_session", "Allow in this chat");
             let rules: Vec<String> = suggestions
                 .as_array()
                 .into_iter()
                 .flatten()
                 .flat_map(|suggestion| suggestion["rules"].as_array().into_iter().flatten())
-                .map(|rule| {
-                    format!(
-                        "{}({})",
-                        string(rule, "toolName"),
-                        string(rule, "ruleContent")
-                    )
-                })
+                .map(|rule| rule_words(rule, string(&request["input"], "command")))
                 .collect();
-            session.description = format!("Allows {} until this session ends.", rules.join(", "));
+            session.description = format!("Allows {} until this chat closes.", rules.join(", "));
             actions.push(session);
         }
-        actions.push(choice(
-            "deny",
-            match fields.len() {
-                _ if !question => "Deny",
-                1 => "Skip question",
-                _ => "Skip questions",
-            },
-        ));
         let event = Request {
             kind: if question {
                 chat::RequestKind::Question
@@ -802,6 +830,7 @@ impl Claude {
             description,
             fields,
             actions,
+            subject,
         };
         self.pending.insert(id, raw);
         Ok(Step {

@@ -156,6 +156,7 @@ fn a_stopped_claude_pane_keeps_its_permissions_surface_without_refreshing_the_ac
             label: "Deny".into(),
             description: String::new(),
         }],
+        subject: None,
     }];
     runtime.resume_failed = true;
     runtime.error = Some("Account recovery could not resume the conversation.".into());
@@ -6523,6 +6524,7 @@ fn selection_catalog_is_rebuilt_only_when_exposed_text_or_disclosure_changes() {
         description: String::new(),
         fields: vec![],
         actions: vec![],
+        subject: None,
     }];
     show_chat_snapshot_for_test(&mut app, card, snapshot);
     assert_eq!(chat_runtime(&app, card).presentation_revision, presented);
@@ -11809,6 +11811,7 @@ fn permission_approval_popup_and_transcript_keep_distinct_named_widget_state() {
                 description: String::new(),
             })
             .to_vec(),
+        subject: None,
     }];
     let runtime = chat_runtime(&app, card);
     let render = || -> Element<'_, Message> {
@@ -11979,6 +11982,7 @@ fn permission_keyboard_traverses_visible_approvals_pages_retry_and_close_both_wa
                 description: String::new(),
             })
             .to_vec(),
+        subject: None,
     }];
     snapshot.permission_denials = [false, true]
         .into_iter()
@@ -38194,6 +38198,7 @@ fn a_choices_only_answer_is_taken_back_by_choosing_it_again_and_never_preset_to_
             field("open", false, "mars"),
         ],
         actions: vec![choice("accept")],
+        subject: None,
     }];
     show_chat_snapshot_for_test(&mut app, card, snapshot);
     let answer = |app: &Cagents, field: &str| {
@@ -38270,6 +38275,7 @@ fn a_denial_note_goes_only_with_its_refusal() {
                     description: String::new(),
                 })
                 .to_vec(),
+            subject: None,
         };
         let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
         snapshot.generation += 1;
@@ -38332,6 +38338,7 @@ fn a_plan_s_feedback_box_keeps_its_answer_in_step() {
                 description: String::new(),
             })
             .to_vec(),
+        subject: None,
     };
     let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
     snapshot.generation += 1;

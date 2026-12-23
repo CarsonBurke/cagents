@@ -60,42 +60,52 @@ pub(super) fn directory(config: &Path) -> PathBuf {
     config.join("plans")
 }
 
-/// The modes a person may approve a plan into, most permissive first, as
-/// Claude Code's plan dialog offers them: a session that had bypassed
-/// permissions or used auto mode before it planned may go back to that;
-/// any may continue accepting edits or asking before each.
+/// The modes a person may approve a plan into: first the one the session had
+/// before it planned, so approving a plan changes no setting by itself, then
+/// accepting edits and asking before each, which the person can choose
+/// instead. A session whose earlier mode isn't one of these, or isn't known,
+/// goes back to asking.
 fn modes(before: Option<&str>) -> Vec<&'static str> {
-    let mut modes = Vec::with_capacity(3);
-    match before {
-        Some("bypassPermissions") => modes.push("bypassPermissions"),
-        Some("auto") => modes.push("auto"),
-        _ => {}
-    }
-    modes.extend(["acceptEdits", "manual"]);
+    let before = match before {
+        Some("bypassPermissions") => "bypassPermissions",
+        Some("auto") => "auto",
+        Some("acceptEdits") => "acceptEdits",
+        _ => "manual",
+    };
+    let mut modes = vec![before];
+    modes.extend(
+        ["acceptEdits", "manual"]
+            .into_iter()
+            .filter(|mode| *mode != before),
+    );
     modes
 }
 
-fn approval(mode: &str) -> chat::Choice {
-    let (label, description) = match mode {
-        "bypassPermissions" => (
-            "Approve and bypass permissions",
-            "Claude carries out the plan without asking before any action.",
-        ),
-        "auto" => (
-            "Approve and use auto mode",
-            "Claude carries out the plan and asks only before actions that look risky.",
-        ),
-        "acceptEdits" => (
-            "Approve and auto-accept edits",
-            "Claude carries out the plan, editing files without asking. It still asks before other actions.",
-        ),
-        _ => (
-            "Approve and review edits",
-            "Claude carries out the plan and asks before each edit.",
-        ),
+/// The answer that approves a plan into `mode`; `kept` for the mode the
+/// session had before it planned.
+fn approval(mode: &str, kept: bool) -> chat::Choice {
+    let after = match mode {
+        "bypassPermissions" => "Claude won\u{2019}t ask before any action",
+        "auto" => "Claude asks only before actions that look risky",
+        "acceptEdits" => "Claude edits files without asking and still asks before other actions",
+        _ => "Claude asks before each edit",
+    };
+    let (label, description) = if kept {
+        let name = chat::permission_mode::label(crate::agent::Provider::Claude, mode);
+        (
+            "Approve",
+            format!("Keeps the permission setting from before the plan, {name}: {after}."),
+        )
+    } else {
+        let label = if mode == "acceptEdits" {
+            "Approve and accept edits automatically"
+        } else {
+            "Approve and ask before edits"
+        };
+        (label, format!("{after}, from now on in this chat."))
     };
     let mut choice = choice(&format!("{}{mode}", chat::PLAN_APPROVAL), label);
-    choice.description = description.into();
+    choice.description = description;
     choice
 }
 
@@ -119,7 +129,11 @@ pub(super) fn request(
     let description = plan.unwrap_or_else(|| {
         "Claude is ready to leave plan mode but didn't include its plan. Keep planning to ask it for one.".into()
     });
-    let mut actions: Vec<_> = modes.into_iter().map(approval).collect();
+    let mut actions: Vec<_> = modes
+        .into_iter()
+        .enumerate()
+        .map(|(index, mode)| approval(mode, index == 0))
+        .collect();
     let mut keep = choice("deny", "Keep planning");
     keep.description = "Claude stays in plan mode and revises the plan.".into();
     actions.push(keep);
@@ -131,7 +145,7 @@ pub(super) fn request(
         fields: vec![Field {
             id: FEEDBACK.into(),
             label: "What should change?".into(),
-            description: "Optional. Anything written here goes back to Claude with Keep planning; clear it to approve.".into(),
+            description: "Optional. Goes back to Claude with Keep planning.".into(),
             choices: vec![],
             multiple: false,
             secret: false,
@@ -139,8 +153,17 @@ pub(super) fn request(
             choices_only: false,
         }],
         actions,
+        subject: None,
     };
     (request, proposal)
+}
+
+/// The answer that keeps a plan in planning with `feedback`.
+pub(super) fn feedback(feedback: String) -> Vec<Answer> {
+    vec![Answer {
+        field: FEEDBACK.into(),
+        values: vec![feedback],
+    }]
 }
 
 /// Whether the pending request `raw` is a plan this module asked about.

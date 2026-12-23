@@ -707,8 +707,13 @@ const LASTING_ACTIONS: &[&str] = &[
 const LASTING_WORDS: &[&str] = &[
     "Allow for session",
     "Grant for session",
+    "Allow in this chat",
     chat::ALLOW_AND_REMEMBER,
     chat::DENY_AND_REMEMBER,
+    chat::ACP_LASTING_DESCRIPTION,
+    // As conversations from before an update still word them.
+    "Allow and remember",
+    "Deny and remember",
     "Allow from now on",
     "Refuse from now on",
 ];
@@ -721,7 +726,7 @@ pub fn may_choose(request: &chat::Request, action: &chat::Choice) -> bool {
     if LASTING_ACTIONS.contains(&action.id.as_str())
         || LASTING_WORDS
             .iter()
-            .any(|words| action.label.starts_with(words) || action.description == *words)
+            .any(|words| action.label.starts_with(words) || action.description.starts_with(words))
     {
         return false;
     }

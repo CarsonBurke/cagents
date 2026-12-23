@@ -672,6 +672,7 @@ mod tests {
             description: String::new(),
             fields: vec![],
             actions: vec![],
+            subject: None,
         });
         assert_eq!(notice(&snapshot).as_deref(), Some("Approval needed"));
         assert_eq!(notice(&Snapshot::default()), None);

@@ -20,6 +20,7 @@ fn approval() -> chat::Request {
             choice("allow_session", "Allow for this session"),
             choice("deny", "Deny"),
         ],
+        subject: None,
     }
 }
 
@@ -52,6 +53,7 @@ fn question() -> chat::Request {
             },
         ],
         actions: vec![choice("submit", "Submit"), choice("cancel", "Cancel")],
+        subject: None,
     }
 }
 
@@ -224,6 +226,7 @@ fn a_plan_is_approved_only_into_the_mode_that_asks_before_each_edit() {
             choice("approve:manual", "Approve and review edits"),
             choice("keep_planning", "Keep planning"),
         ],
+        subject: None,
     };
     let approve = verdict(
         r#"{"prompts":[{"ref":"P1","decision":"answer","action":"approve:manual","reason":"ok"}]}"#,

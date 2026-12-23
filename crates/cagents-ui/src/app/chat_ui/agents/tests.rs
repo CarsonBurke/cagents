@@ -1277,6 +1277,7 @@ fn approval_card_above_subagent_bar_labels_main_conversation_ownership() {
         description: "git status".into(),
         fields: Vec::new(),
         actions: Vec::new(),
+        subject: None,
     };
     let answers = view::Answers::default();
     let texts_for = |surface: view::RequestSurface| -> Vec<String> {

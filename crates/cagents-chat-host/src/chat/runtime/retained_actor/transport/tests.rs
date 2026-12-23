@@ -4622,6 +4622,7 @@ fn a_helpers_reading_of_its_requests_reaches_the_daemon() {
         description: "```sh\ncargo test\n```".into(),
         fields: Vec::new(),
         actions: vec![choice("allow"), choice("deny")],
+        subject: None,
     };
     let reading = chat::RequestReading {
         line: Some(chat::ApprovalLine {

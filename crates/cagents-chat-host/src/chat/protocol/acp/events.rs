@@ -296,19 +296,31 @@ impl Acp {
             .iter()
             .map(|(option, name, kind)| Choice {
                 id: option.clone(),
-                label: if name.is_empty() {
-                    option.clone()
-                } else {
-                    name.clone()
-                },
+                label: option_label(name, kind)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        if name.is_empty() {
+                            option.clone()
+                        } else {
+                            name.clone()
+                        }
+                    }),
                 description: match kind.as_str() {
-                    "allow_once" => chat::ACP_ALLOW_ONCE_DESCRIPTION,
-                    "allow_always" => "Allow from now on",
-                    "reject_once" => chat::ACP_REJECT_ONCE_DESCRIPTION,
-                    "reject_always" => "Refuse from now on",
-                    _ => "",
-                }
-                .into(),
+                    "allow_once" => chat::ACP_ALLOW_ONCE_DESCRIPTION.into(),
+                    "reject_once" => chat::ACP_REJECT_ONCE_DESCRIPTION.into(),
+                    // The protocol says only that the agent keeps the
+                    // answer. What it covers is the agent's to say in the
+                    // option's name.
+                    "allow_always" | "reject_always" if option_label(name, kind).is_some() => {
+                        format!(
+                            "{}. {} doesn\u{2019}t say what this covers or how long it lasts.",
+                            chat::ACP_LASTING_DESCRIPTION,
+                            self.profile.label
+                        )
+                    }
+                    "allow_always" | "reject_always" => chat::ACP_LASTING_DESCRIPTION.into(),
+                    _ => String::new(),
+                },
             })
             .collect();
         let calls = self.subagents.calls(&call_id).unwrap_or(&self.calls);
@@ -320,6 +332,21 @@ impl Acp {
             (None, Some(title)) => title.to_owned(),
             (None, None) => format!("{} asks to continue", self.profile.label),
         };
+        let asker = subagent.as_ref().map_or_else(
+            || self.profile.label.to_string(),
+            |subagent| self.subagents.name(subagent).to_string(),
+        );
+        let of_kind = |wanted: &str| {
+            options
+                .iter()
+                .find(|(_, _, kind)| kind == wanted)
+                .map(|(option, ..)| option.clone())
+        };
+        let subject = chat::Subject {
+            allows: of_kind("allow_once"),
+            refuses: of_kind("reject_once"),
+            ..calls.subject(&call_id, &asker)
+        };
         step.events.push(Event::Request(Request {
             kind: RequestKind::Approval,
             id: id.clone(),
@@ -327,6 +354,7 @@ impl Acp {
             description: calls.summary(&call_id),
             fields: Vec::new(),
             actions,
+            subject: Some(Box::new(subject)),
         }));
         step.events.push(Event::Waiting(true));
         if let Some(subagent) = &subagent {
@@ -508,6 +536,7 @@ impl Acp {
             description,
             fields,
             actions,
+            subject: None,
         }));
         step.events.push(Event::Waiting(true));
         if let Some(subagent) = subagent {
@@ -1039,5 +1068,85 @@ impl Acp {
                 at: None,
             })
         });
+    }
+}
+
+/// What an option is called when its own name says no more than its kind
+/// does. Agents name the same answer Allow, Approve or Yes, and Reject,
+/// Decline or No; it reads the same whoever asks. A name that says more,
+/// such as what a lasting answer covers, is the agent's to keep.
+fn option_label(name: &str, kind: &str) -> Option<&'static str> {
+    let name = name.trim().trim_end_matches(['.', '!']).to_lowercase();
+    let (label, bare): (_, &[&str]) = match kind {
+        "allow_once" => (
+            "Allow once",
+            &[
+                "",
+                "allow",
+                "allow once",
+                "approve",
+                "accept",
+                "yes",
+                "ok",
+                "proceed",
+            ],
+        ),
+        "reject_once" => (
+            "Deny",
+            &[
+                "",
+                "reject",
+                "reject once",
+                "deny",
+                "deny once",
+                "decline",
+                "no",
+            ],
+        ),
+        "allow_always" => (
+            chat::ALLOW_AND_REMEMBER,
+            &[
+                "",
+                "always",
+                "always allow",
+                "allow always",
+                "always approve",
+                "always accept",
+            ],
+        ),
+        "reject_always" => (
+            chat::DENY_AND_REMEMBER,
+            &[
+                "",
+                "never",
+                "always reject",
+                "reject always",
+                "always deny",
+                "deny always",
+                "never allow",
+            ],
+        ),
+        _ => return None,
+    };
+    bare.contains(&name.as_str()).then_some(label)
+}
+
+#[cfg(test)]
+mod option_tests {
+    use super::*;
+
+    #[test]
+    fn an_option_keeps_its_name_only_when_that_says_more_than_its_kind() {
+        assert_eq!(option_label("Approve", "allow_once"), Some("Allow once"));
+        assert_eq!(option_label("Reject", "reject_once"), Some("Deny"));
+        assert_eq!(
+            option_label("Allow Always", "allow_always"),
+            Some("Always allow")
+        );
+        assert_eq!(option_label("Allow for this session", "allow_always"), None);
+        // A name is never replaced by one that says the opposite of its kind.
+        assert_eq!(option_label("Allow", "reject_once"), None);
+        assert_eq!(option_label("Reject", "allow_once"), None);
+        assert_eq!(option_label("Allow", "unknown"), None);
     }
 }

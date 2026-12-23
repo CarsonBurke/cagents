@@ -1322,6 +1322,7 @@ fn requests_say_what_each_action_does() {
             choice("approve:manual", "Approve and review edits", "Asks first."),
             choice("deny", "Deny", ""),
         ],
+        subject: None,
     };
     let agent = AgentId::new();
     let claude = Request {

@@ -332,6 +332,15 @@ pub fn before_file_opens<T>(_: &T) -> bool {
     encoding_before(FILE_OPENS)
 }
 
+/// The first protocol whose chat approvals state what they ask in parts
+/// (`chat::Subject`), and which carries `chat::Command::RevisePlan`. A client
+/// before it is sent the request without them; its description says the same.
+pub const REQUEST_SUBJECTS: u16 = 325;
+
+pub fn before_request_subjects<T>(_: &T) -> bool {
+    encoding_before(REQUEST_SUBJECTS)
+}
+
 /// Reads a struct whose last `omitted` fields a source from before the
 /// protocol that added them never encoded. Postcard reads a struct as a tuple
 /// of its fields, so the struct is read as a tuple of the fields that source
