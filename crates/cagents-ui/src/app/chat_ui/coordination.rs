@@ -3084,9 +3084,7 @@ impl Runtime {
                         .first()
                         .and_then(|agent| agent.prompt.inline())
                         .is_some_and(|task| {
-                            crate::workspace_model::channel_title_from_prompt(task).as_deref()
-                                == Some(title)
-                                || crate::agent_execution::task_line(task).as_deref() == Some(title)
+                            crate::workspace_model::request_title(task).as_deref() == Some(title)
                                 || task
                                     .trim()
                                     .lines()

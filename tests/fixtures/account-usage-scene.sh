@@ -109,7 +109,8 @@ open_codex_draft() { # with the project's own new-chat button
     "$ne" drive hover 70,108 >/dev/null
     sleep 1
     "$ne" drive click 174,108 >/dev/null
-    await 'Codex chat' --timeout 30
+    # The draft's composer. Builds differ in what they call an untitled chat.
+    await Message --timeout 30
     dismiss_inspector
 }
 

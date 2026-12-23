@@ -39,6 +39,7 @@ use crate::chat::{
 use crate::notifications::Kind;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 mod adapter;
@@ -136,6 +137,10 @@ pub struct Profile {
     /// their steps under `<child session ID>:<call ID>`, as Antigravity
     /// 1.5.17 does.
     pub subagents: bool,
+    /// Whether the agent gives every conversation a name of its own choosing,
+    /// which it reports as the title with nothing to tell it from a title.
+    /// Only a title its log says the person chose is then taken for one.
+    pub picks_names: bool,
     /// Whether what the agent sends as its thoughts, `agent_thought_chunk`,
     /// is progress written for the reader ("Discovered X. Need to verify
     /// Y."), which the transcript shows as narration between the steps, as
@@ -625,6 +630,10 @@ struct Acp {
     list_titles: bool,
     load_session: bool,
     title: Option<String>,
+    /// Where the agent keeps its conversations' logs, for one that
+    /// [`Profile::picks_names`], and the last name it picked for this one.
+    logs: Option<PathBuf>,
+    picked_name: Option<String>,
     images: Option<bool>,
     /// The version the agent's `initialize` reply named it by.
     agent_version: Option<String>,
@@ -736,6 +745,8 @@ impl Acp {
             list_titles: false,
             load_session: false,
             title: None,
+            logs: None,
+            picked_name: None,
             images: None,
             agent_version: None,
             config: config::Config::default(),
@@ -804,6 +815,27 @@ impl Acp {
     }
 
     fn set_title(&mut self, title: &str, events: &mut Vec<Event>) {
+        if self.profile.picks_names && self.title.as_deref() != Some(title) {
+            if self.picked_name.as_deref() == Some(title) {
+                return;
+            }
+            let opening = self
+                .logs
+                .as_deref()
+                .and_then(|logs| crate::agent::muse::Opening::read(logs, self.session_id()).ok())
+                .unwrap_or_default();
+            if !opening.is_chosen(title) {
+                if opening.is_own_name(title) {
+                    self.picked_name = Some(title.to_owned());
+                    self.title = None;
+                    // A build before this may have saved it as a title.
+                    events.push(Event::ProviderTitleCleared {
+                        id: self.session_id().to_owned(),
+                    });
+                }
+                return;
+            }
+        }
         if self.title.as_deref() != Some(title) {
             self.title = Some(title.to_owned());
             events.push(Event::Session {
@@ -2356,6 +2388,7 @@ pub(crate) static TEST_PROFILE: Profile = Profile {
     cancel_stops_background: true,
     backgrounds_commands: true,
     subagents: true,
+    picks_names: false,
     thoughts_narrate: false,
     commands: &["compact"],
     skill_reach: SkillReach::Leading,

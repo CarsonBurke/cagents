@@ -41,6 +41,7 @@ person.
 | A conversation whose restart the update stopped | [The stopped-restart marker](#a-conversation-the-update-stopped), `home/.cagents-fixture-update-stopped` |
 | An Oh My Pi chat whose subagents failed with oversized diagnostics, one retained in full and one only as a preview | [The offline OMP peer](#an-offline-oh-my-pi), installed by `native-evidence start SIDE --omp` |
 | An offline ACP agent shaped like Antigravity or Muse, with tools, approvals, stops, saved sessions and sign-in failures | [`tests/fixtures/fake-acp-agent.py`](#an-offline-acp-agent) |
+| What chats are called in their tabs, the sidebar and Resume: one asked something longer than a title, an empty one beside it, and Muse conversations, which Muse names with random words | [`tests/fixtures/chat-names-scene.sh`](../tests/fixtures/chat-names-scene.sh), on a side started with `--acp`; its header lists its shots |
 | The offer, after an update, to resume conversations whose work it stopped | [`tests/fixtures/update-resume-scene.sh`](#an-update-that-stopped-work-in-progress), which records an ended update over four offline agents and reopens the window |
 | An agent's browser pane: a terminal agent in a channel runs `cagents browser open` with its own authority, against pages that show which profile's cookies they were sent, and drives one over CDP with its own endpoint | [`tests/fixtures/agent-browser-scene.sh`](../tests/fixtures/agent-browser-scene.sh), with the app built `--integrated` (CEF by default); its header lists its commands |
 | A device window, connected to a second daemon on the same computer | [The fixture device](#a-device), `fixture-device`, reached through the fixture's offline `ssh` |
@@ -2078,7 +2079,8 @@ its older `models` and `modes` lists. Run as `muse...` or with
 `FAKE_ACP_SHAPE=muse`, it copies Muse 1.4.24 instead: its four modes, a
 `-contributor` model beside each ordinary one, a reasoning option only on
 `muse-spark-1.2` (offering only `xhigh`), a two-word session name sent as
-soon as a session opens, and usage with no context size. Either shape lists
+soon as a session opens, which its session log marks as automatic, and usage
+with no context size. Either shape lists
 `/compact` and `/review` as its commands and `/commits`, `/solve-task` and
 `/writing-copy` as skills, in the one list ACP gives both. It ignores its
 arguments, so a launch recipe written for the real agent runs it unchanged,

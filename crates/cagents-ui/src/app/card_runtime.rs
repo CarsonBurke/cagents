@@ -520,7 +520,8 @@ pub(super) struct CardChrome {
     pub(super) type_label: &'static str,
     pub(super) title: String,
     pub(super) title_width: f32,
-    pub(super) terminal_ordinal_suffix: Option<String>,
+    /// The number at the end of `title`, for one titled as another beside it.
+    pub(super) number_suffix: Option<String>,
     pub(super) terminal_title_source: Option<TerminalTitleSource>,
     pub(super) focused_name: String,
     pub(super) caption: String,
@@ -561,7 +562,7 @@ impl CardChrome {
             type_label,
             title: title.to_owned(),
             title_width: chrome_ui::measure_tab_title(title),
-            terminal_ordinal_suffix: None,
+            number_suffix: None,
             terminal_title_source: None,
             caption: caption.to_owned(),
             caption_source: None,

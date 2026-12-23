@@ -127,6 +127,9 @@ Environment switches:
                             ~/.gemini/antigravity-cli/presence/ID.lock, which
                             it leaves behind, and Muse's
                             $XDG_DATA_HOME/muse/sessions/YYYY/MM/DD/ID/.session.lock.
+                            Beside its lock Muse also keeps the conversation's
+                            session.jsonl, which here records only its names,
+                            each automatic or the person's, and its prompts.
                             Only for a $HOME that is the fixture's own.
   FAKE_ACP_AUTH_FILE=FILE   the agent's sign-in record: `login` writes it and
                             `logout` removes it, as Muse's auth.json. Point it
@@ -461,15 +464,32 @@ class Session:
         # A model response is streaming: written of since its last usage.
         self.streaming = False
 
+    def muse_folder(self):
+        """Where Muse keeps the conversation, by the day it was started."""
+        data = os.environ.get("XDG_DATA_HOME") or os.path.join(
+            os.environ["HOME"], ".local", "share")
+        sessions = Path(data) / "muse" / "sessions"
+        return next(sessions.glob(f"*/*/*/{self.id}"),
+                    sessions / time.strftime("%Y/%m/%d") / self.id)
+
+    def log_muse(self, payload_type, payload):
+        """Adds a record to the log Muse keeps of the conversation."""
+        if not os.environ.get("FAKE_ACP_PRESENCE") or SHAPE != "muse":
+            return
+        record = {"schema_version": 1, "stream": {"kind": "session", "id": self.id},
+                  "record_type": "event", "durability": "durable",
+                  "recorded_at": time.time_ns() // 1000,
+                  "payload_type": payload_type, "payload_schema_version": 1,
+                  "payload": payload}
+        with open_fixture_write("session log", self.muse_folder() / "session.jsonl", "a") as log:
+            log.write(json.dumps(record) + "\n")
+
     def hold_presence(self):
         """Locks the conversation as the agent does while it has it open."""
         if not os.environ.get("FAKE_ACP_PRESENCE") or self.lock is not None:
             return
-        home = os.environ["HOME"]
         if SHAPE == "muse":
-            data = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
-            path = os.path.join(data, "muse", "sessions", time.strftime("%Y/%m/%d"),
-                                self.id, ".session.lock")
+            path = self.muse_folder() / ".session.lock"
         else:
             path = AGY_DATA / "presence" / (self.id + ".lock")
         self.lock = open_fixture_write("presence lock", path, "a")
@@ -774,6 +794,8 @@ class Agent:
                         "availableCommands": COMMANDS}, record=False)
         if SHAPE == "muse":
             session.title = MUSE_NAMES[int(session.id[:8], 16) % len(MUSE_NAMES)]
+            session.log_muse("session.name.changed",
+                             {"source": "automatic", "new_name": session.title})
             self.remember(session)
             session.update({"sessionUpdate": "session_info_update", "title": session.title},
                            record=False)
@@ -923,6 +945,9 @@ class Agent:
             session.update({"sessionUpdate": "user_message_chunk", "content": block}, record=True)
         if session.title is None:
             session.title = text.strip().splitlines()[0][:60] if text.strip() else None
+        session.log_muse("runtime.session", {
+            "kind": "run", "run_id": str(uuid.uuid4()),
+            "event": {"kind": "started", "prompt": text}})
         self.remember(session)
         if SHAPE == "agy" and text.strip() == "Wait for a steer after a prompt failure":
             return self.wait_for_steer(session, id)
@@ -1002,6 +1027,8 @@ class Agent:
             stop = self.question(session, both="questions" in words, late="late" in words)
         elif "title" in words:
             session.title = "Fixture conversation title"
+            session.log_muse("session.name.changed",
+                             {"source": "user", "new_name": session.title})
             self.remember(session)
             session.update({"sessionUpdate": "session_info_update", "title": session.title},
                            record=False)

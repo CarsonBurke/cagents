@@ -2202,22 +2202,14 @@ impl LocalHandle {
             std::sync::TryLockError::WouldBlock => TitleUnavailable::Busy,
             std::sync::TryLockError::Poisoned(_) => TitleUnavailable::Poisoned,
         })?;
-        Ok(ConversationNaming {
-            session: state.session_id.clone(),
-            provider: state.title.clone(),
-            provider_cleared: state.provider_title_cleared,
-            opening: state.opening_title.clone(),
-        })
+        Ok(ConversationNaming::of(&state))
     }
 
-    /// The provider-reported title, read without loading the transcript.
+    /// What the conversation is called, read without loading the transcript.
     pub(crate) fn title(&self) -> Option<String> {
-        self.0
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .title
-            .clone()
+        let naming =
+            ConversationNaming::of(&self.0.state.lock().unwrap_or_else(|p| p.into_inner()));
+        naming.title().map(|(title, _)| title)
     }
     #[cfg(any(test, feature = "test-support"))]
     pub fn resource_lifetime(&self) -> impl Fn() -> bool + use<> {

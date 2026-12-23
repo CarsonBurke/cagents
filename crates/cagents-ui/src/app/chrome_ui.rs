@@ -92,6 +92,9 @@ pub(super) struct State {
     /// their number: on a tab whose title tells it apart, a number reads as
     /// a count ("4 fish") rather than which one it is.
     pub(super) ambiguous_terminals: HashSet<CardId>,
+    /// The numbers that tell apart chats titled alike in one channel or
+    /// checkout.
+    pub(super) chat_names: super::same_names::SameNames<ChatPlace, CardId>,
     /// Tab visibility follows pane focus even when a creation path already
     /// updated durable focus before applying its viewport changes.
     pub(super) tabs_focus: Option<CardId>,
@@ -428,6 +431,13 @@ enum PaneMenuCommand {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PaneMenu(CardId, PaneMenuCommand);
+
+/// Where a chat is listed beside others.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) enum ChatPlace {
+    Channel(crate::model::ChannelId),
+    Checkout(PathBuf),
+}
 
 /// What a card of `kind` is titled before its runtime names it: a chat's
 /// provider default, nothing for a terminal, which then shows its command
@@ -2975,10 +2985,10 @@ impl Cagents {
             .map(|chrome| Cow::Borrowed(chrome.caption.as_str()))
             .or_else(|| card.map(|card| card_kind_caption(&card.kind)));
         let compact = width < design::TAB_MIN_WIDTH;
-        // A terminal's number, which only a tab titled as another shows,
+        // A tab's number, which only one titled as another shows,
         // stays in sight after its title at every width while the title
         // fades, as "(4)" rather than leading it, where it read as a count.
-        let suffix = chrome.and_then(|chrome| chrome.terminal_ordinal_suffix.as_deref());
+        let suffix = chrome.and_then(|chrome| chrome.number_suffix.as_deref());
         let visible_title = suffix
             .and_then(|suffix| title.strip_suffix(suffix))
             .unwrap_or(title);

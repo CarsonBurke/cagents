@@ -4256,27 +4256,32 @@ pub fn claude_command_parts(content: &str) -> Option<(&str, &str, &str)> {
     Some((name, arguments, rest))
 }
 
-#[cfg(feature = "host")]
+/// A provider-independent title inferred from what the person asked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-/// A provider-independent title inferred from user content on the daemon.
 pub enum OpeningTitle {
+    /// It opened with something no words describe, such as a document.
     Conversation,
     Image,
+    /// The short form of a request; see `workspace_model::request_title`.
     Prompt(String),
 }
 
-#[cfg(feature = "host")]
 impl OpeningTitle {
     pub fn text(&self) -> &str {
         match self {
-            Self::Conversation => "Conversation",
+            Self::Conversation => crate::workspace_model::UNNAMED_CONVERSATION,
             Self::Image => "Image conversation",
             Self::Prompt(title) => title,
         }
     }
 
+    /// Whether a later message that names a task may still replace it: it
+    /// opened with a greeting, a picture or anything else that names none.
     pub fn provisional(&self) -> bool {
-        !matches!(self, Self::Prompt(_))
+        match self {
+            Self::Conversation | Self::Image => true,
+            Self::Prompt(title) => !crate::workspace_model::names_task(title),
+        }
     }
 
     pub fn from_text(text: &str) -> Option<Self> {
@@ -4289,7 +4294,7 @@ impl OpeningTitle {
         if text.is_empty() || mailbox_prompt(text) || text == CONTINUE_AFTER_UPDATE {
             return None;
         }
-        let title = crate::workspace_model::channel_title_from_prompt_with_images(text, has_image)
+        let title = crate::workspace_model::request_title_with_images(text, has_image)
             .map(Self::Prompt)
             .unwrap_or_else(|| {
                 if crate::workspace_model::image_placeholder_prompt(text) {
@@ -4315,14 +4320,13 @@ impl OpeningTitle {
             _ => None,
         };
         if let Some(candidate) = candidate
-            && (current.is_none() || !candidate.provisional())
+            && (matches!(current, None | Some(Self::Conversation)) || !candidate.provisional())
         {
             *current = Some(candidate);
         }
     }
 }
 
-#[cfg(feature = "host")]
 fn mailbox_prompt(text: &str) -> bool {
     crate::agent_execution::mailbox::looks_like_delivery(text)
 }
