@@ -3295,6 +3295,11 @@ fn run_chat_command(
                     && failure.message == chat::failure::PARKED_BEFORE_INPUT
             }) {
             Action::ProviderParkedBeforeSend(target, id)
+        } else if delivery.is_some()
+            && let Err(failure) = &result
+            && failure.recovery == chat::Recovery::NotAdmitted
+        {
+            Action::MessageRefused(target, id, failure.message.clone())
         } else {
             Action::CommandFinished(target, id, result.map_err(|failure| failure.message))
         };

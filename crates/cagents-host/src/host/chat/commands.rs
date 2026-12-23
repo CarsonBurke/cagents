@@ -115,7 +115,11 @@ pub(super) fn chat_command(
         return Ok(response);
     }
     let parked_before_input = std::cell::Cell::new(false);
+    // Whether this request tried to give its work, rather than being answered
+    // from what became of its delivery key before.
+    let tried = std::cell::Cell::new(false);
     let begin = || {
+        tried.set(true);
         super::super::agent_execution::admit_chat_input(host, chat_id, &handle).inspect_err(|error| {
             parked_before_input.set(matches!(
                 error,
@@ -173,15 +177,10 @@ pub(super) fn chat_command(
         handle.try_command(command)
     };
     outcome.map_err(|error| {
-        if parked_before_input.get()
-            && matches!(&error, chat::runtime::Rejection::Refused(reason) if reason == chat::failure::PARKED_BEFORE_INPUT)
-        {
-            error_with(ProtocolErrorCode::NotAdmitted, chat::failure::PARKED_BEFORE_INPUT)
-        } else if awaits_prompt_receipt && matches!(error, chat::runtime::Rejection::Unacknowledged(_)) {
-            unavailable(chat::failure::delivery::LOST_DELIVERY_OUTCOME)
-        } else {
-            unavailable(String::from(error))
-        }
+        // A key is tried again only once every earlier sending under it was
+        // refused, so one tried and refused now has delivered nothing.
+        let undelivered = parked_before_input.get() || (delivery.is_some() && tried.get());
+        command_failure(error, undelivered, awaits_prompt_receipt)
     })?;
     if let Some((model, reasoning)) = set_model {
         super::super::agent_execution::settings::sync_session_model_settings(
@@ -189,6 +188,26 @@ pub(super) fn chat_command(
         );
     }
     Ok(ServerResponse::Accepted)
+}
+
+/// How a command's failure reads to the window that gave it. `undelivered`
+/// says that a refusal is of everything sent under the command's key, which
+/// lets the window return the message to its composer.
+pub(super) fn command_failure(
+    rejection: chat::runtime::Rejection,
+    undelivered: bool,
+    awaits_prompt_receipt: bool,
+) -> ProtocolError {
+    use chat::runtime::Rejection;
+    match rejection {
+        Rejection::Refused(reason) if undelivered => {
+            error_with(ProtocolErrorCode::NotAdmitted, reason)
+        }
+        Rejection::Unacknowledged(_) if awaits_prompt_receipt => {
+            unavailable(chat::failure::delivery::LOST_DELIVERY_OUTCOME)
+        }
+        rejection => unavailable(String::from(rejection)),
+    }
 }
 
 /// The person's answer to the request `token` names, given outside the

@@ -2127,7 +2127,10 @@ fn assert_close_after_work_before_adoption(accepted: bool, keyed: bool) {
     if accepted {
         assert!(matches!(outcome.unwrap(), ServerResponse::Accepted));
     } else {
-        assert_eq!(outcome.unwrap_err().message, "Prompt refused");
+        let refusal = outcome.unwrap_err();
+        assert_eq!(refusal.message, "Prompt refused");
+        // Only a key proves that nothing sent under it was delivered.
+        assert_eq!(refusal.code == ProtocolErrorCode::NotAdmitted, keyed);
     }
     let registry = agent_execution::registry(&host).unwrap();
     assert_eq!(

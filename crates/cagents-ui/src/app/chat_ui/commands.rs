@@ -739,6 +739,20 @@ impl Commands {
         self.in_flight.take()
     }
 
+    /// Nothing sent under the key of the message in flight as `id` reached
+    /// the provider, so a refusal returns it to the composer even where it
+    /// was sent again from not confirmed.
+    pub(super) fn never_delivered(&mut self, id: u64) {
+        if let Some(outgoing) = self
+            .in_flight
+            .as_mut()
+            .filter(|pending| pending.id == id)
+            .and_then(|pending| pending.outgoing.as_mut())
+        {
+            outgoing.again = None;
+        }
+    }
+
     /// The window could not anchor this dispatch to the live transcript.
     pub(super) fn forget_draft_position(&mut self) {
         if let Some(pending) = &mut self.in_flight {
@@ -2449,6 +2463,135 @@ mod tests {
             let runtime = chat_runtime(&app, card);
             assert_eq!(runtime.commands.accepted().count(), 1, "{mode:?}");
             assert!(!runtime.queue_sending(), "{mode:?}");
+        }
+    }
+
+    /// A live Codex chat whose turn runs, with `text` on its way into that
+    /// turn or its queue as `mode` says.
+    fn sending_mid_turn(mode: PromptMode, text: &str) -> (Cagents, CardId, Target) {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        let _ = app.workspace.resize_viewport(1200.0);
+        let target = chat_runtime(&app, card).target;
+        app.chat_runtime_mut(target).unwrap().show(true);
+        publish(&mut app, card, |snapshot| {
+            snapshot.busy = true;
+            snapshot.turn_generation += 1;
+            snapshot.capabilities.steer = true;
+            snapshot.capabilities.queue = true;
+        });
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .replace_draft(text_editor::Content::with_text(text));
+        drop(app.update(Message::ChatUi(Action::Submit(target, mode))));
+        (app, card, target)
+    }
+
+    fn in_flight_prompt(app: &Cagents, card: CardId) -> (&str, PromptMode) {
+        let pending = chat_runtime(app, card).commands.in_flight();
+        match pending.and_then(|pending| pending.message.as_ref()) {
+            Some(Command::Prompt { text, mode, .. }) => (text, *mode),
+            other => panic!("expected a message on its way, not {other:?}"),
+        }
+    }
+
+    /// A message for the running turn or the queue shows as on its way at
+    /// once. Refused, it goes back to the composer with the reason, and
+    /// leaves nothing behind: once the turn is over, an ordinary message
+    /// goes.
+    #[test]
+    fn a_refused_steer_or_queued_message_returns_and_holds_nothing_up() {
+        for mode in [PromptMode::Steer, PromptMode::Queue] {
+            let (mut app, card, target) = sending_mid_turn(mode, "And the docs");
+            assert_eq!(in_flight_prompt(&app, card), ("And the docs", mode));
+            assert!(chat_runtime(&app, card).composer.text().trim().is_empty());
+            let text = visible_text(&app, card);
+            assert!(text.iter().any(|line| line == "And the docs"), "{text:?}");
+            assert!(text.iter().any(|line| line == "Sending…"), "{text:?}");
+
+            settle(&mut app, card, Err("Codex RPC error: not now".into()));
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.composer.text().trim_end(), "And the docs");
+            assert_eq!(runtime.error.as_deref(), Some("Codex RPC error: not now"));
+            assert_eq!(runtime.commands.outgoing().count(), 0, "{mode:?}");
+            assert!(runtime.commands.unconfirmed().is_empty(), "{mode:?}");
+
+            publish(&mut app, card, |snapshot| snapshot.busy = false);
+            let runtime = chat_runtime(&app, card);
+            assert!(!runtime.turn_under_way(), "{mode:?}");
+            assert_eq!(runtime.composer.text().trim_end(), "And the docs");
+            drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+            assert_eq!(
+                in_flight_prompt(&app, card),
+                ("And the docs", PromptMode::Send)
+            );
+        }
+    }
+
+    /// One the provider never answered may still arrive, so it stays where
+    /// it was going, not confirmed, and holds nothing else up. Sent again
+    /// after its turn it goes as a message of its own under its key, and
+    /// where the daemon says that nothing sent under that key arrived, it
+    /// goes back to the composer.
+    #[test]
+    fn an_unanswered_steer_or_queued_message_ends_sent_or_in_the_composer() {
+        for mode in [PromptMode::Steer, PromptMode::Queue] {
+            let (mut app, card, target) = sending_mid_turn(mode, "And the docs");
+            let key = chat_runtime(&app, card)
+                .commands
+                .in_flight()
+                .unwrap()
+                .delivery()
+                .unwrap();
+            settle(
+                &mut app,
+                card,
+                Err(chat::failure::delivery::LOST_DELIVERY_OUTCOME.into()),
+            );
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.composer.text().trim().is_empty(), "{mode:?}");
+            assert_eq!(runtime.commands.unconfirmed().len(), 1, "{mode:?}");
+            let text = visible_text(&app, card);
+            assert!(
+                text.iter().any(|line| line == view::UNCONFIRMED_LABEL),
+                "{text:?}"
+            );
+
+            // The turn ends, and an ordinary message goes meanwhile.
+            publish(&mut app, card, |snapshot| snapshot.busy = false);
+            assert!(!chat_runtime(&app, card).turn_under_way(), "{mode:?}");
+            app.chat_runtime_mut(target)
+                .unwrap()
+                .replace_draft(text_editor::Content::with_text("Something else"));
+            drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+            assert_eq!(
+                in_flight_prompt(&app, card),
+                ("Something else", PromptMode::Send)
+            );
+            settle(&mut app, card, Ok(()));
+            publish(&mut app, card, |snapshot| {
+                snapshot.turn_generation += 1;
+                snapshot.items.push(user_text("else", "Something else"));
+            });
+            assert_eq!(chat_runtime(&app, card).commands.unconfirmed().len(), 1);
+
+            drop(app.update(Message::ChatUi(Action::RetryUnconfirmed(target, key))));
+            assert_eq!(
+                in_flight_prompt(&app, card),
+                ("And the docs", PromptMode::Send)
+            );
+            let again = chat_runtime(&app, card).commands.in_flight().unwrap();
+            assert_eq!(again.delivery(), Some(key));
+            let id = again.id;
+            drop(app.update(Message::ChatUi(Action::MessageRefused(
+                target,
+                id,
+                "Codex RPC error: not now".into(),
+            ))));
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.commands.unconfirmed().is_empty(), "{mode:?}");
+            assert!(runtime.commands.is_idle(), "{mode:?}");
+            assert_eq!(runtime.composer.text().trim_end(), "And the docs");
         }
     }
 

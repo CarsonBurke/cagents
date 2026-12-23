@@ -104,9 +104,9 @@ impl Cagents {
             _ => action.mutation_target(),
         };
         let recovery_target = match &action {
-            Action::CommandFinished(target, ..) | Action::ProviderParkedBeforeSend(target, _) => {
-                Some(*target)
-            }
+            Action::CommandFinished(target, ..)
+            | Action::ProviderParkedBeforeSend(target, _)
+            | Action::MessageRefused(target, ..) => Some(*target),
             _ => mutation,
         };
         let insertion_before = mutation.filter(|target| {
@@ -2585,6 +2585,7 @@ impl Cagents {
                     && !runtime.composer_has_draft()
                     && runtime.commands.unsent().nth(1).is_none()
                     && runtime.followups.is_empty();
+                runtime.commands.never_delivered(id);
                 let snapshot = Arc::make_mut(&mut runtime.snapshot);
                 snapshot.provider_parked = true;
                 snapshot.exited = true;
@@ -2599,6 +2600,13 @@ impl Cagents {
                     Task::none()
                 };
                 return Task::batch([restored, submit]);
+            }
+            Action::MessageRefused(target, id, error) => {
+                let Some(runtime) = self.chat_runtime_mut(target) else {
+                    return Task::none();
+                };
+                runtime.commands.never_delivered(id);
+                return self.handle_chat_ui_inner(Action::CommandFinished(target, id, Err(error)));
             }
             Action::CommandFinished(target, id, result) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
@@ -2657,8 +2665,9 @@ impl Cagents {
                 let mut due = Task::none();
                 // A message whose outcome is unknown, with what the
                 // provider said of it, where it said anything. One sent
-                // again stays unknown whatever went wrong this time: its
-                // first sending may still arrive.
+                // again stays unknown whatever went wrong this time, as its
+                // first sending may still arrive, unless the daemon says
+                // that was refused too: see [`Action::MessageRefused`].
                 let unconfirmed = match &result {
                     Err(error) => {
                         let outcome = chat::failure::DeliveryOutcome::parse(error)
