@@ -1719,6 +1719,7 @@ impl Runtime {
             closed_elsewhere: false,
             files_elsewhere: None,
             usage_limit: None,
+            limit_wait: Default::default(),
             limit_refresh_pending: false,
             visible_limit_episode: None,
             sign_in_check: None,

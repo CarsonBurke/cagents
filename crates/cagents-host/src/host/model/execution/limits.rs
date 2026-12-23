@@ -7,19 +7,21 @@
 //! the process it was in, and the prompt that carries it on once it can go.
 //!
 //! It goes on only in a process whose settings the daemon knows to be those
-//! its conversation had: the one it stopped in, or the one the daemon moved it
-//! to. In any other, as after a restart, it would start by itself in a mode
-//! nobody chose for it, so it fails at its limit instead.
+//! its conversation had: the one it stopped in, or one the daemon opened it in
+//! again and gave them to. In any other it would start by itself in a mode
+//! nobody chose for it, so it fails at its limit instead. The
+//! [saved](super::super::LimitWait) way its conversation goes on keeps those
+//! settings, so the run stays held as long as that has one: for hours where no
+//! account has room, and over a restart.
 //!
 //! A turn that its provider refused before it began left nothing to carry on.
 //! Its run is held as an unsent one, and is sent its own prompt.
 
 use super::{
-    AWAITS_CONTINUATION, ExecutionError, Registry, Settler, advance_agent_run_in, agent_hold,
+    AWAITS_CONTINUATION, ExecutionError, Registry, Settler, advance_agent_run_in,
     continuation_forgone, decode, encode, read_agent, resumes_after_update, take_back_in,
 };
 use crate::{
-    account::routing::Hold,
     agent::Provider,
     agent_execution::{Agent, HostedSession, Origin, ResultSummary, Run, State, Update},
     chat::{
@@ -166,10 +168,10 @@ pub(super) fn is_held(db: &Connection, run: RunId) -> Result<bool, ExecutionErro
 }
 
 /// Holds `run`, whose provider reported it failed with `result`, if a usage
-/// limit stopped it and the daemon may take it to another account. As for a
-/// turn an update stops, the conversation must have the work and nobody else
-/// may be deciding what its agent does next. An account someone chose for the
-/// agent is kept, so that run fails as it is.
+/// limit stopped it and the daemon may carry it on. As for a turn an update
+/// stops, the conversation must have the work and nobody else may be deciding
+/// what its agent does next. Where someone chose the account of the agent, the
+/// run waits for that one.
 pub(super) fn hold(
     tx: &Transaction<'_>,
     run: &Run,
@@ -201,7 +203,7 @@ pub(super) fn hold(
     let Some(HostedSession::Chat(session)) = &agent.session else {
         return Ok(None);
     };
-    if !limited || !may_go_on(tx, &agent)? || agent_hold(tx, &agent)? == Some(Hold::Pinned) {
+    if !limited || !may_go_on(tx, &agent)? {
         return Ok(None);
     }
     let stops = match stopped(tx, run.id)? {

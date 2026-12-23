@@ -10,13 +10,13 @@ use crate::terminal_ipc::named::{
     ChatAutomations, ChatChildren, ChatLatest, ChatLatestReply, ChatOpenHistory,
     ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply, ChatRunningCommands,
     ChatRunningCommandsReply, ChatSent, ChatSentReply, ChatUnfinished, ChatUnfinishedReply,
-    MobileSession, MobileSessions, MobileSessionsV2, NamedEnvelope, Operation, PendingRequestLine,
-    PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript, Recorded, RecoverTerminal,
-    RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat,
-    RoutingUsage, SessionListing, SessionListingV2, StartAgent, StartAgentReply,
-    TerminalHookActivity, UpdateInterruptionImpact, UsageReport, UsageReportReply, WorkHolders,
-    WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence,
-    WorkspaceSequenceReply,
+    LimitWaits, MobileSession, MobileSessions, MobileSessionsV2, NamedEnvelope, Operation,
+    PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript, Recorded,
+    RecoverTerminal, RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply,
+    ResolveExistingChat, RoutingUsage, SessionListing, SessionListingV2, StartAgent,
+    StartAgentReply, TerminalHookActivity, UpdateInterruptionImpact, UsageReport, UsageReportReply,
+    WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply,
+    WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 mod accounts;
@@ -190,6 +190,7 @@ fn dispatch(
         Some(ChatAccountRoute::CAPABILITY) => {
             accounts::route_chat(host, client_id, stream, frame, proof)
         }
+        Some(LimitWaits::CAPABILITY) => chats::limit_waits(host, client_id, frame, proof),
         Some(ChatChildren::CAPABILITY) => agents::chat_children(host, client_id, frame, proof),
         Some(crate::device_trust::Relay::CAPABILITY) => {
             device::relay(host, client_id, frame, proof)

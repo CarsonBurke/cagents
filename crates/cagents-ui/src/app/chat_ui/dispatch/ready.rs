@@ -405,6 +405,7 @@ impl Cagents {
                     runtime.close_account_picker();
                     if runtime.session.id != session.id {
                         runtime.restored_queue = None;
+                        runtime.forget_limit_wait();
                     }
                     runtime.complete_exit_queue = false;
                     let previous_session = std::mem::replace(&mut runtime.session, session.clone());
@@ -761,6 +762,13 @@ impl Cagents {
                     self.ask_unconfirmed(target),
                     self.dispatch_queued(target),
                     self.show_refusal_on_reopen(target.card),
+                    // A conversation can wait for usage in a process started
+                    // since, which no limit was reported to.
+                    if attempt.intent == chat::Intent::Start {
+                        Task::none()
+                    } else {
+                        self.ask_limit_wait(target)
+                    },
                 ])
             }
             Err(failure)

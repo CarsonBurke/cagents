@@ -8250,7 +8250,7 @@ pub(super) fn report_codex_quota(app: &mut Cagents, id: &account::AccountId, all
 
 /// A live Codex conversation on automatic routing whose own account has
 /// run out while another has quota, so sending `draft` would move it.
-fn limited_automatic_chat(app: &mut Cagents, draft: &str) -> (CardId, Target) {
+pub(super) fn limited_automatic_chat(app: &mut Cagents, draft: &str) -> (CardId, Target) {
     let alternate = app.account_ui.add_managed_fixture(Provider::Codex, 105);
     let card = live_chat(app, Some(KNOWN_THREAD));
     let target = chat_runtime(app, card).target;

@@ -484,13 +484,13 @@ fn assert_successor(successor: Successor) {
     }
 }
 
-/// Where the agent stops taking the prompt a person sends.
+/// Where the agent stops taking the prompt a person sends, by its frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Lost {
-    BeforeFrame,
+    Before,
     #[cfg(target_os = "linux")]
-    InsideFrame,
-    AfterFrame,
+    Inside,
+    After,
 }
 
 /// The ways a person starts a turn with drafts a stopped turn left queued.
@@ -508,7 +508,7 @@ fn acp_drafts_sent_by_hand_come_back_when_the_agent_reads_none_of_them() {
         ManualSend::OneQueued,
         ManualSend::NewPrompt,
     ] {
-        assert_manual_send(send, Lost::BeforeFrame);
+        assert_manual_send(send, Lost::Before);
     }
 }
 
@@ -520,7 +520,7 @@ fn acp_drafts_sent_by_hand_come_back_when_the_agent_reads_part_of_them() {
         ManualSend::OneQueued,
         ManualSend::NewPrompt,
     ] {
-        assert_manual_send(send, Lost::InsideFrame);
+        assert_manual_send(send, Lost::Inside);
     }
 }
 
@@ -531,19 +531,19 @@ fn acp_drafts_sent_by_hand_never_come_back_once_the_agent_has_them() {
         ManualSend::OneQueued,
         ManualSend::NewPrompt,
     ] {
-        assert_manual_send(send, Lost::AfterFrame);
+        assert_manual_send(send, Lost::After);
     }
 }
 
 #[test]
 fn acp_drafts_steered_into_a_closed_agent_come_back() {
-    assert_steer_recovered(Lost::BeforeFrame);
+    assert_steer_recovered(Lost::Before);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn acp_drafts_come_back_when_a_response_begins_inside_their_steer() {
-    assert_steer_recovered(Lost::InsideFrame);
+    assert_steer_recovered(Lost::Inside);
 }
 
 /// An agent holding its first turn at the gate with two drafts queued.
@@ -654,8 +654,8 @@ fn transcript(snapshot: &Snapshot) -> Vec<&str> {
 fn draft_characters(lost: Lost) -> usize {
     match lost {
         #[cfg(target_os = "linux")]
-        Lost::InsideFrame => 48 * 1024,
-        Lost::BeforeFrame | Lost::AfterFrame => 16,
+        Lost::Inside => 48 * 1024,
+        Lost::Before | Lost::After => 16,
     }
 }
 
@@ -664,10 +664,10 @@ fn assert_manual_send(send: ManualSend, lost: Lost) {
     let mut turn = HeldTurn::start(draft_characters(lost));
     turn.gate
         .write_all(match lost {
-            Lost::BeforeFrame => b"b",
+            Lost::Before => b"b",
             #[cfg(target_os = "linux")]
-            Lost::InsideFrame => b"i",
-            Lost::AfterFrame => b"a",
+            Lost::Inside => b"i",
+            Lost::After => b"a",
         })
         .unwrap();
     let parked = until(&turn.handle, |snapshot| !snapshot.busy);
@@ -706,7 +706,7 @@ fn assert_manual_send(send: ManualSend, lost: Lost) {
     }
     let shown = transcript(&exited);
     assert_eq!(shown[..2], [PROMPT, REPLY]);
-    if lost == Lost::AfterFrame {
+    if lost == Lost::After {
         // The agent has them: only what was not sent is left to send.
         assert_eq!(recovered.as_ref(), left.as_slice(), "{send:?}");
         assert_eq!(shown[2..], sent_texts, "{send:?}");
@@ -731,7 +731,7 @@ fn assert_manual_send(send: ManualSend, lost: Lost) {
 
 fn assert_steer_recovered(lost: Lost) {
     let mut turn = HeldTurn::start(draft_characters(lost));
-    let inside = lost != Lost::BeforeFrame;
+    let inside = lost != Lost::Before;
     turn.gate
         .write_all(if inside { b"t" } else { b"s" })
         .unwrap();

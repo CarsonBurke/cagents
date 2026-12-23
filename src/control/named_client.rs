@@ -152,6 +152,16 @@ impl ControlClient {
         self.request_named(arrangement)
     }
 
+    /// Asks what conversations a usage limit stopped wait for, and may change
+    /// that; see [`crate::terminal_ipc::named::LimitWaits`]. `Ok(None)` from a
+    /// daemon that has none go on by itself.
+    pub fn limit_waits(
+        &mut self,
+        request: crate::terminal_ipc::named::LimitWaits,
+    ) -> Result<Option<crate::terminal_ipc::named::LimitWaitsReply>, ControlError> {
+        self.request_named(request)
+    }
+
     /// Asks the daemon to choose and reserve the account a native chat about
     /// to start runs on; see [`crate::terminal_ipc::named::ChatAccountRoute`].
     /// `Ok(None)` from a daemon that predates the route, whose caller starts
