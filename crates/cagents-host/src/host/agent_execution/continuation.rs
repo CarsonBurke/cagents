@@ -28,7 +28,7 @@
 use super::{
     EXECUTION_CLIENT, SharedHost,
     account_selection::{self, AccountSelection},
-    announce, mailbox, now, owed_modes, registry, resume,
+    announce, consoles, mailbox, now, owed_modes, registry, resume,
 };
 use crate::{
     account::{
@@ -130,6 +130,9 @@ struct State {
     next_start: u64,
     /// When the modes of the agents at work are next read.
     modes_due: u64,
+    /// The conversation a test keeps where it is while it arranges the rest.
+    #[cfg(test)]
+    kept: Option<TerminalId>,
 }
 
 /// A conversation was asked to go on.
@@ -725,8 +728,11 @@ impl Continuations {
             let Some(record) = state.chats.get(&chat) else {
                 return Ok(Verdict::Leave);
             };
-            if record.paired_terminal.is_some() || record.returning_terminal() {
-                // It runs in a terminal too, which keeps the account it has.
+            if record.returning_terminal()
+                || record.paired_terminal.is_some() && !record.owns_execution_console()
+            {
+                // Its provider's own terminal keeps the account it has. An
+                // agent's console only shows the agent, and follows it.
                 return Ok(Verdict::Leave);
             }
             if state.chat_spawning.contains_key(&chat) || state.chat_handoffs.contains_key(&chat) {
@@ -773,7 +779,8 @@ impl Continuations {
     }
 
     /// Whether `chat`, stopped at `stopped_ms`, can go on now. Otherwise when
-    /// to look again: at that time, or at the next edge.
+    /// to look again: at that time, or at the next edge. `limit` is the one
+    /// its account is known to be at.
     fn ready(
         &self,
         courier: &mailbox::Handle,
@@ -781,8 +788,13 @@ impl Continuations {
         chat: TerminalId,
         handle: &runtime::Handle,
         stopped_ms: u64,
+        limit: Option<&UsageLimit>,
         now: u64,
     ) -> Result<(), Option<u64>> {
+        #[cfg(test)]
+        if self.state().kept == Some(chat) {
+            return Err(Some(after(now, RETRY)));
+        }
         if !handle.takes_courier() || !handle.requests().is_empty() {
             // A message the person queued goes first, and a question waits
             // for its answer. Either ends in an edge.
@@ -794,7 +806,12 @@ impl Continuations {
         {
             return Err(Some(after(now, RETRY)));
         }
-        if host.held_followups().is_held(chat)
+        // A window keeps what it holds until the account has usage again, so
+        // while the account has none there is nothing to let go first.
+        let window_waits =
+            limit.is_some_and(|limit| chat::failure::account_wide_limit(&limit.summary));
+        if !window_waits
+            && host.held_followups().is_held(chat)
             && let Some(until) = courier.yields(chat, now)
         {
             return Err(Some(until));
@@ -1140,7 +1157,11 @@ impl<'a> Attempt<'a> {
         };
         match go {
             Go::Elsewhere(choice) => self.move_to(&source, &original, choice, &kept),
-            Go::Here | Go::Nowhere(_) => self.ask_here(&source, &kept),
+            Go::Here | Go::Nowhere(_) => {
+                // One opened again since the computer restarted has none.
+                consoles::open(self.host, source.id, self.wait.run);
+                self.ask_here(&source, &kept)
+            }
         }
     }
 
@@ -1349,7 +1370,12 @@ impl<'a> Attempt<'a> {
         }
         let started = match self.recover(source, original, replacement, kept) {
             Ok(started) => started,
-            Err(outcome) => return *outcome,
+            Err(outcome) => {
+                // Where it stays, it has its console back.
+                let stays = outcome.successor.as_ref().map_or(chat, |stays| stays.id);
+                consoles::open(self.host, stays, self.wait.run);
+                return *outcome;
+            }
         };
         choice.reservation.bind_chat(successor);
         match registry(self.host) {
@@ -1361,6 +1387,7 @@ impl<'a> Attempt<'a> {
                 tracing::warn!(%chat, %error, "a moved conversation's pane still names its stopped process");
             }
         }
+        consoles::open(self.host, successor, self.wait.run);
         if self.during(|moving| moving.closed) {
             // Nothing is asked of it, so it needs no settings.
             return Outcome {
@@ -1450,14 +1477,15 @@ impl<'a> Attempt<'a> {
         // The original closes only as it is now: at rest after the turn that
         // was stopped, with nothing sent to it since. One whose settings
         // changed while an account was chosen is looked at again with those.
+        let at_rest = |snapshot: &chat::Snapshot| {
+            Turn::of(self.host, chat) == self.turn
+                && original.takes_courier()
+                && Kept::of(snapshot) == *kept
+        };
         let Some(snapshot) = original.snapshot(None) else {
             return Err(Outcome::refused().into());
         };
-        let generation = snapshot.generation;
-        if Turn::of(self.host, chat) != self.turn
-            || !original.takes_courier()
-            || Kept::of(&snapshot) != *kept
-        {
+        if !at_rest(&snapshot) {
             return Err(Outcome::after(After::Look).into());
         }
         // Called under the control gate's own lock, where the registry can't be
@@ -1476,6 +1504,22 @@ impl<'a> Attempt<'a> {
                 return Err(Outcome::refused().into());
             }
         };
+        // An agent's console is paired with this process, so it ends before
+        // the process does. The next one gets another.
+        let source = match consoles::put_away(self.host, chat, original) {
+            Ok(alone) => alone,
+            Err(error) => {
+                tracing::warn!(%chat, %error, "a limited conversation stays where it is: its console could not be put away");
+                self.owe_as_before(&conversation, owing);
+                return Err(Outcome::refused().into());
+            }
+        };
+        // Its console can have sent it something until then.
+        let Some(snapshot) = original.snapshot(None).filter(at_rest) else {
+            self.owe_as_before(&conversation, owing);
+            return Err(Outcome::after(After::Look).into());
+        };
+        let generation = snapshot.generation;
         let recovered = super::super::chat::recover_account(
             self.host,
             EXECUTION_CLIENT,
@@ -1532,7 +1576,7 @@ impl<'a> Attempt<'a> {
         }
         // The switch gave its admission up when it failed.
         let reopened = mailbox::with_control(self.host, || {
-            resume::reopen(self.host, source, resume::Basis::Prompt)
+            resume::reopen(self.host, &source, resume::Basis::Prompt)
         })
         .unwrap_or_else(|| Err("the daemon is closing or updating".into()));
         match reopened {

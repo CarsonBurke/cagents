@@ -245,6 +245,114 @@ pub(super) fn close_orphaned(
     Ok(None)
 }
 
+/// How long a console that lost its daemon may take to exit.
+const CONSOLE_EXIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Refuses unless `console`, which a daemon of this boot opened for an agent,
+/// is proved ended, and never ends one that runs. One that exited has a holder
+/// that says so, which this daemon adopted. Killed with its holder it leaves no
+/// receipt, so the proof is the one a terminal's Retry needs: no running
+/// holder, and no process of that terminal.
+pub(in crate::host) fn require_ended(
+    host: &SharedHost,
+    console: &TerminalSession,
+) -> Result<(), String> {
+    use crate::{
+        close_proof,
+        upgrade::{ScanError, surviving_process},
+    };
+    const AGAIN: &str = "send the agent a prompt again";
+    let agent = crate::agent_execution::console_agent(&console.launch)
+        .ok_or("The terminal is no agent's console, so nothing was started in its place")?;
+    let (live, view) = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let view = state
+            .terminals
+            .get(&console.id)
+            .and_then(|record| record.handle.holder_identity().cloned());
+        (state.is_live(&console.id), view)
+    };
+    // It exits by itself once its daemon is gone, which can be a moment ago.
+    let exited = view.is_some_and(|view| view.root.exits_within(CONSOLE_EXIT));
+    if exited {
+        let proof = host.proof().clone();
+        if let Some(closed) = close_attached(host, console.id, &proof)? {
+            closed.retire(host);
+        }
+    } else if live {
+        return Err(format!(
+            "This agent's console is still open, {}. Once it has ended, {AGAIN}",
+            close_proof::NOTHING_STARTED
+        ));
+    }
+    let unchecked = || {
+        format!(
+            "cagents couldn't check whether this agent's console still runs, {}. In a moment, {AGAIN}",
+            close_proof::NOTHING_STARTED
+        )
+    };
+    let holder = close_proof::holder_of_kind(
+        console.id,
+        crate::daemon::holder_registry::Kind::Terminal,
+    )
+    .map_err(|error| {
+        tracing::warn!(%error, terminal = %console.id, "cannot read the holder record of an agent's console");
+        unchecked()
+    })?;
+    if let Some(pid) = holder {
+        return Err(format!(
+            "This agent's console still runs in process {pid}, {}. Stop that process, then {AGAIN}",
+            close_proof::NOTHING_STARTED
+        ));
+    }
+    match surviving_process(
+        console,
+        std::process::id(),
+        std::path::Path::new("/proc"),
+        &[],
+    ) {
+        Ok(None) => Ok(()),
+        Ok(Some(survivor)) => Err(close_proof::survivor_refusal(
+            &survivor,
+            close_proof::NOTHING_STARTED,
+            AGAIN,
+        )),
+        // Others can hide their environment, but a console never does, and
+        // what a process was started with can be read all the same.
+        Err(ScanError::Unreadable(processes))
+            if !processes
+                .iter()
+                .any(|process| may_be_console(process.pid, agent)) =>
+        {
+            Ok(())
+        }
+        Err(error) => {
+            tracing::warn!(%error, terminal = %console.id, "cannot rule out an agent's console");
+            Err(unchecked())
+        }
+    }
+}
+
+/// Whether the arguments of `pid` leave open that it is the console of `agent`.
+#[cfg(target_os = "linux")]
+fn may_be_console(pid: u32, agent: crate::model::AgentId) -> bool {
+    match std::fs::read(format!("/proc/{pid}/cmdline")) {
+        Ok(arguments) => {
+            let agent = agent.to_string();
+            arguments.is_empty()
+                || arguments
+                    .split(|byte| *byte == 0)
+                    .any(|argument| argument == agent.as_bytes())
+        }
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn may_be_console(_pid: u32, _agent: crate::model::AgentId) -> bool {
+    true
+}
+
 /// Only the helper's exact execution-console pairing and a durable agent
 /// binding authorize this operation. Merely recognizing console argv does not.
 pub(super) fn prepare(

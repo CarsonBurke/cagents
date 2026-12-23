@@ -1243,6 +1243,20 @@ impl Handle {
         }
     }
 
+    /// The person merged `key` here, as `merged`, which every conversation
+    /// that lists it now says.
+    pub(super) fn conversation_pull_request_merged(
+        &self,
+        key: &PullRequestKeyOrd,
+        merged: &crate::github::PullRequest,
+        read: Option<Read>,
+    ) {
+        self.conversations()
+            .observed
+            .insert(key.clone(), observed_now(merged, now_unix_ms(), read));
+        self.projection_changed();
+    }
+
     pub(super) fn projection_changed(&self) {
         self.0
             .conversations

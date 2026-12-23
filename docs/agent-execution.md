@@ -189,7 +189,7 @@ sending more managed work.
 
 Acceptance and its dispatch claim commit to the daemon's SQLite registry with `synchronous=FULL` before spawning a provider or submitting a prompt. An identical request with the same caller and idempotency key returns the original IDs; it does not send the prompt again. Reusing a key for different content fails. Once an agent is closed, the daemon forgets its finished runs 30 days after they end, apart from its first, newest and interrupted runs and any run another record names; a forgotten run's ID no longer resolves, and its key no longer recalls it. Because each commit waits on the disk, the CLI allows the daemon 30 seconds to answer a submission, rather than the 5 seconds it allows ordinary requests. The CLI generates a key when `--idempotency-key` is omitted and retries once with it, on a new connection, when the daemon's answer is lost. A submission that still fails reports its key in the error; retry by hand with the identical request and that key.
 
-A chat agent that was cut off in the middle of a turn, because the daemon or the
+An agent that was cut off in the middle of a turn, because the daemon or the
 computer stopped, goes on by itself once cagents runs again, as the same run.
 cagents reopens its conversation with the permission mode it had, tells it that
 it was cut off, and asks it to find out what it had already done before it does
@@ -755,6 +755,8 @@ A message body is at most 64 KiB, and a lineage holds at most 64 undelivered mes
 - `/answer REQUEST_ID ACTION [ANSWERS_JSON]` answers only the explicit displayed request/action. The optional JSON is an array of `{"field":"FIELD_ID","values":["VALUE"]}` objects. Unlike `cagents agent answer`, console input is a person at the agent's controls, so it takes the agent over, except when it answers a request that can grant the agent something, such as a tool approval, which a limited owner can't give itself.
 - `/quit` detaches the console; the provider remains hosted.
 - Closing the terminal card follows normal active-work confirmation and retires the exact paired actor.
+
+A console lasts as long as the provider process it was opened with. When a usage limit moves the agent to another account, or a prompt or a run that goes on by itself reopens the agent after its provider ended, by itself, with cagents or with the computer, cagents opens a new console, and the card that showed the old one shows it. While the old console or the provider may still run, nothing is started in its place, and the agent says what to do. Until then the card shows the agent's conversation, where you can read and write as in any chat. The old console's scrollback goes with it; `cagents transcript AGENT` has the whole conversation. `cagents resume` and `resume_sessions_after_reboot` leave such an agent alone, since only its next prompt opens a console. Until the computer restarts, only a Claude agent can go on after its provider ended by itself or was killed together with cagents; after a restart, every agent can.
 
 ## Delegation and bundled skill
 

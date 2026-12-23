@@ -2511,12 +2511,47 @@ pub struct UnsentText {
     /// What saved commands were to run on and with, by the command.
     #[serde(default)]
     pub runs: BTreeMap<Uuid, crate::commands::UnsentRun>,
+    /// Commit messages, by the checkout each was written for.
+    #[serde(default)]
+    pub commits: BTreeMap<PathBuf, UnsentCommit>,
+    /// Commit messages typed in a device's files.
+    #[serde(default)]
+    pub device_commits: Vec<UnsentDeviceCommit>,
 }
 
 impl UnsentText {
     pub fn is_empty(&self) -> bool {
-        self.feedback.is_empty() && self.runs.is_empty()
+        self.feedback.is_empty()
+            && self.runs.is_empty()
+            && self.commits.is_empty()
+            && self.device_commits.is_empty()
     }
+}
+
+/// A commit message a person wrote and has not committed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsentCommit {
+    pub message: String,
+    #[serde(default)]
+    pub amend: bool,
+    /// The commit it was written to amend, once that was known.
+    #[serde(default)]
+    pub amends: Option<String>,
+    /// The message Git prepared that it was edited from, which is not
+    /// offered again.
+    #[serde(default)]
+    pub prepared: Option<String>,
+}
+
+/// A commit message a person typed in a device's files and has not committed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsentDeviceCommit {
+    /// The device it was typed for, or `None` for this computer.
+    #[serde(default)]
+    pub device: Option<String>,
+    /// The folder that was open there, the only one it is put back in.
+    pub directory: PathBuf,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

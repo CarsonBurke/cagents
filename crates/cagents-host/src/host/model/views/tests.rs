@@ -1809,7 +1809,7 @@ fn authenticated_adoption_refreshes_canonical_panes_and_stale_transfer_still_ref
             .bind_agent(accepted.agent.id, None, source.clone())
             .unwrap();
         if console {
-            r.bind_agent_console(original.id, &source, terminal.clone())
+            r.bind_agent_console(original.id, &source, terminal.clone(), false)
                 .unwrap();
         }
         let presentation = |session: &HostedSession| match session {
@@ -2087,7 +2087,7 @@ fn transfer_commits_agent_placement_with_pane_ownership_and_preserves_the_live_s
         let original = r.bind_agent(accepted.agent.id, None, live.clone()).unwrap();
         let console = if let HostedSession::Chat(session) = &live {
             let terminal = session.terminal.as_deref().cloned().unwrap();
-            r.bind_agent_console(original.id, &live, terminal.clone())
+            r.bind_agent_console(original.id, &live, terminal.clone(), false)
                 .unwrap();
             Some(Pane {
                 kind: CardKind::Terminal(terminal),

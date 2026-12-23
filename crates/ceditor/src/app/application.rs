@@ -1345,7 +1345,7 @@ impl Application for Editor {
                         | SidebarAction::ContinueOperation { key, .. }
                         | SidebarAction::SkipOperation { key, .. }
                         | SidebarAction::UndoDiscard { key }
-                        | SidebarAction::DismissDiscardUndo { key }
+                        | SidebarAction::DismissDiscardUndo { key, .. }
                         | SidebarAction::CommitMessageChanged { key, .. }
                         | SidebarAction::Commit { key, .. }
                         | SidebarAction::Push { key, .. }

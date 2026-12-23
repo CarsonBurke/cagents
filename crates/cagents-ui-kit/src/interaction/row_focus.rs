@@ -3,7 +3,9 @@
 //! Rows carry no [`Id`], so iced matches them by position: when a row above
 //! leaves or arrives, the keyboard would stay in place and be on another item,
 //! which a key then acts on. [`retain_row_focus`] puts it back on the same item, or on
-//! the next one when the item has left, and keeps it in view.
+//! the next one when the item has left, and keeps it in view. A control above
+//! the rows that goes away under the keyboard hands it to them too: see
+//! [`passing_control`].
 
 use cosmic::iced::advanced::{
     Clipboard, Layout, Shell, Widget, layout, overlay, renderer,
@@ -47,22 +49,59 @@ impl RowMark {
     }
 }
 
-/// Wraps the scrollable around rows that report a [`RowMark`]. While
-/// `enabled` is false, as under a dialog, it neither moves the keyboard nor
-/// forgets the row that had it, so closing the dialog returns there.
+/// Where the keyboard goes from a control that goes away once it has been
+/// used: see [`passing_control`].
+#[derive(Clone, Debug)]
+pub(crate) struct Passing {
+    /// What the control is about. Drawn again for something else, it is
+    /// another control, though it has the same ID.
+    pub(crate) about: u64,
+    /// What the rows are about that may take the keyboard, as
+    /// [`RowMark::scope`].
+    pub(crate) scope: u64,
+    /// The rows to go to, the best first, which may be listed only a while
+    /// after the control has gone. With none of them there, or none named, the
+    /// row that had the keyboard before the control takes it.
+    pub(crate) wanted: Vec<RowMark>,
+}
+
+/// Marks `control` as one that goes away once it has been used, such as an
+/// offer above the rows. If it has the keyboard then, [`retain_row_focus`]
+/// around both hands that to the rows.
+pub(crate) fn passing_control<'a, Message: 'a>(
+    control: impl Into<Element<'a, Message>>,
+    passing: Passing,
+) -> Element<'a, Message> {
+    super::Effect {
+        content: control.into(),
+        kind: super::Kind::Passing(passing),
+        tip: None,
+        on_focused_key: None,
+    }
+    .into()
+}
+
+/// Wraps the scrollable around rows that report a [`RowMark`], and any
+/// [`passing_control`]s that go with them. While `enabled` is false, as under
+/// a dialog, it neither moves the keyboard nor forgets the row that had it, so
+/// closing the dialog returns there. `otherwise` takes the keyboard from a
+/// passing control while no row is drawn.
 pub fn retain_row_focus<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     enabled: bool,
+    otherwise: Option<Id>,
 ) -> Element<'a, Message> {
     Element::new(RetainRowFocus {
         content: content.into(),
         enabled,
+        otherwise,
     })
 }
 
 struct RetainRowFocus<'a, Message> {
     content: Element<'a, Message>,
     enabled: bool,
+    otherwise: Option<Id>,
 }
 
 #[derive(Clone, Copy)]
@@ -80,6 +119,11 @@ struct State {
     held: Option<Held>,
     /// The rows as they were when `held` was read.
     rows: Vec<RowMark>,
+    /// The passing control with the keyboard.
+    passing: Option<Passing>,
+    /// The row that had the keyboard last, among the rows of that time.
+    last: Option<(RowMark, Vec<RowMark>)>,
+    awaited: Option<Awaited>,
     /// The content was rebuilt since, so another row may have the keyboard.
     rebuilt: bool,
     /// The keyboard has been used since the pointer last pressed or scrolled.
@@ -87,6 +131,22 @@ struct State {
     keyed: bool,
     /// The row may be out of view, which the next event sees to.
     reveal: bool,
+}
+
+/// Rows a passing control handed the keyboard to before they were listed. They
+/// take it once the list has changed, unless the reader has done anything.
+struct Awaited {
+    wanted: Vec<RowMark>,
+    /// The rows listed when the control went.
+    rows: Vec<RowMark>,
+}
+
+/// Where a [`Walk`] moves the keyboard.
+enum Target {
+    Row(RowMark),
+    Control(Id),
+    /// Takes it from everything.
+    Nothing,
 }
 
 /// Where a row lies in the scrollable around it.
@@ -139,9 +199,14 @@ impl Place {
 struct Walk {
     rows: Vec<RowMark>,
     focused: Option<(RowMark, Option<Place>)>,
-    /// `Some(None)` takes the keyboard from everything.
-    target: Option<Option<RowMark>>,
+    /// The passing control with the keyboard.
+    passing: Option<Passing>,
+    /// Whether anything has the keyboard, marked or not.
+    taken: bool,
+    target: Option<Target>,
     marked: Option<(RowMark, Option<Place>)>,
+    /// The next control is this one.
+    marked_passing: Option<Passing>,
     view: Option<View>,
     entering: Option<View>,
     views: usize,
@@ -184,6 +249,8 @@ impl Operation for Walk {
                 view,
             });
             self.marked = Some((*mark, place));
+        } else if let Some(passing) = state.downcast_ref::<Passing>() {
+            self.marked_passing = Some(passing.clone());
         } else if let Some(inset) = state.downcast_ref::<RevealInset>() {
             match inset {
                 RevealInset::Enter(height) => self.insets.push(*height),
@@ -197,13 +264,19 @@ impl Operation for Walk {
 
     fn focusable(
         &mut self,
-        _id: Option<&Id>,
+        id: Option<&Id>,
         _bounds: Rectangle,
         state: &mut dyn operation::Focusable,
     ) {
         let marked = self.marked.take();
-        if let Some(target) = self.target {
-            if target.is_some() && marked.map(|(mark, _)| mark) == target {
+        let passing = self.marked_passing.take();
+        if let Some(target) = &self.target {
+            let wanted = match target {
+                Target::Row(row) => marked.is_some_and(|(mark, _)| mark == *row),
+                Target::Control(control) => id == Some(control),
+                Target::Nothing => false,
+            };
+            if wanted {
                 state.focus();
             } else if state.is_focused() {
                 state.unfocus();
@@ -211,6 +284,8 @@ impl Operation for Walk {
         }
         if state.is_focused() {
             self.focused = marked;
+            self.passing = passing;
+            self.taken = true;
         }
     }
 }
@@ -424,13 +499,48 @@ fn successor(before: &[RowMark], held: RowMark, now: &[RowMark]) -> Option<RowMa
         .or_else(|| now.iter().find(|mark| own(mark) && heading(mark)).copied())
 }
 
+/// The first of `wanted` that is listed in `rows`.
+fn first_listed(wanted: &[RowMark], rows: &[RowMark]) -> Option<RowMark> {
+    wanted.iter().find(|mark| rows.contains(mark)).copied()
+}
+
+/// Which of the rows in `now` takes the keyboard from a control that has gone,
+/// one that names `wanted`: one of those, the row that had it `last`, the
+/// first item in `scope`, or failing that whatever the list begins with. Of
+/// `wanted`, only an item will do, as a folder may just not hold it yet.
+fn from_passing(
+    wanted: &[RowMark],
+    scope: u64,
+    last: Option<&(RowMark, Vec<RowMark>)>,
+    now: &[RowMark],
+) -> Option<RowMark> {
+    let item = |mark: &&RowMark| mark.kind == RowKind::Item;
+    let own = || {
+        now.iter()
+            .filter(|mark| mark.scope == scope && mark.control == 0)
+    };
+    wanted
+        .iter()
+        .filter(item)
+        .find(|mark| now.contains(mark))
+        .copied()
+        .or_else(|| last.and_then(|(held, before)| successor(before, *held, now)))
+        .or_else(|| own().find(item).or_else(|| own().next()).copied())
+}
+
+/// Whether both list the same rows, whichever commands those offer.
+fn same_rows(one: &[RowMark], other: &[RowMark]) -> bool {
+    let own = |mark: &&RowMark| mark.control == 0;
+    one.iter().filter(own).eq(other.iter().filter(own))
+}
+
 impl<Message> RetainRowFocus<'_, Message> {
     fn walk(
         &mut self,
         tree: &mut Tree,
         layout: Layout<'_>,
         renderer: &Renderer,
-        target: Option<Option<RowMark>>,
+        target: Option<Target>,
     ) -> Walk {
         let mut walk = Walk {
             target,
@@ -442,13 +552,23 @@ impl<Message> RetainRowFocus<'_, Message> {
         walk
     }
 
-    /// Notes which row has the keyboard.
+    /// Notes which row or passing control has the keyboard.
     fn note(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer) {
         if !self.enabled {
             return;
         }
         let walk = self.walk(tree, layout, renderer, None);
         let state = tree.state.downcast_mut::<State>();
+        if walk.focused.is_none()
+            && let Some(held) = state.held
+        {
+            state.last = Some((held.at, std::mem::take(&mut state.rows)));
+        }
+        state.passing = walk.passing;
+        if !walk.taken {
+            // It has left for somewhere outside.
+            state.awaited = None;
+        }
         state.held = walk.focused.map(|(at, place)| Held {
             at,
             control: state
@@ -461,17 +581,54 @@ impl<Message> RetainRowFocus<'_, Message> {
     }
 
     /// Returns the keyboard to the row it was on before the content was
-    /// rebuilt. Whether that moved it.
+    /// rebuilt, or hands it to one from a passing control that has gone.
+    /// Whether that moved it.
     fn settle(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer) -> bool {
         let state = tree.state.downcast_mut::<State>();
         if !self.enabled || !std::mem::take(&mut state.rebuilt) {
             return false;
         }
-        let Some(held) = state.held else {
+        let (held, passing, awaited) = (state.held, state.passing.take(), state.awaited.take());
+        if held.is_none() && passing.is_none() && awaited.is_none() {
+            return false;
+        }
+        let now = self.walk(tree, layout, renderer, None);
+        let state = tree.state.downcast_mut::<State>();
+        if let Some(Passing {
+            about,
+            scope,
+            wanted,
+        }) = passing
+        {
+            let stays = match &now.passing {
+                Some(passing) => passing.about == about,
+                None => now.taken,
+            };
+            // Someone at the pointer isn't on the keyboard.
+            if stays || super::pointer_pressed_last() {
+                self.note(tree, layout, renderer);
+                return false;
+            }
+            let target = from_passing(&wanted, scope, state.last.as_ref(), &now.rows);
+            if !wanted.is_empty() {
+                state.awaited = Some(Awaited {
+                    wanted,
+                    rows: now.rows.clone(),
+                });
+            }
+            return self.hand_on(tree, layout, renderer, target, now.rows);
+        }
+        if let Some(awaited) = awaited {
+            if now.rows.is_empty() || same_rows(&awaited.rows, &now.rows) {
+                state.awaited = Some(awaited);
+            } else if let Some(row) = first_listed(&awaited.wanted, &now.rows) {
+                return self.hand_on(tree, layout, renderer, Some(row), now.rows);
+            }
+        }
+        let Some(held) = held else {
             return false;
         };
         let before = std::mem::take(&mut state.rows);
-        let now = self.walk(tree, layout, renderer, None);
         let target = successor(&before, held.at, &now.rows).map(|row| {
             let wanted = row.control(held.control);
             if now.rows.contains(&wanted) {
@@ -482,6 +639,7 @@ impl<Message> RetainRowFocus<'_, Message> {
         });
         let moved = now.focused.map(|(mark, _)| mark) != target;
         if moved {
+            let target = target.map_or(Target::Nothing, Target::Row);
             self.walk(tree, layout, renderer, Some(target));
         }
         let state = tree.state.downcast_mut::<State>();
@@ -489,6 +647,33 @@ impl<Message> RetainRowFocus<'_, Message> {
         state.held = target.map(|at| Held { at, ..held });
         state.reveal |= target.is_some() && held.shown && state.keyed;
         moved
+    }
+
+    /// Gives the keyboard to `row`, one of `rows`, and brings it into view, or
+    /// without one to what stands in for the rows.
+    fn hand_on(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        row: Option<RowMark>,
+        rows: Vec<RowMark>,
+    ) -> bool {
+        let target = match (row, &self.otherwise) {
+            (Some(row), _) => Target::Row(row),
+            (None, Some(control)) => Target::Control(control.clone()),
+            (None, None) => Target::Nothing,
+        };
+        self.walk(tree, layout, renderer, Some(target));
+        let state = tree.state.downcast_mut::<State>();
+        state.rows = rows;
+        state.held = row.map(|at| Held {
+            at,
+            control: at.control,
+            shown: true,
+        });
+        state.reveal |= row.is_some();
+        true
     }
 
     /// Scrolls to the row with the keyboard if it isn't all in view.
@@ -575,6 +760,7 @@ impl<Message> Widget<Message, Theme, Renderer> for RetainRowFocus<'_, Message> {
             let state = tree.state.downcast_mut::<State>();
             state.keyed = true;
             state.reveal = true;
+            state.awaited = None;
         }
     }
     fn update(
@@ -595,6 +781,7 @@ impl<Message> Widget<Message, Theme, Renderer> for RetainRowFocus<'_, Message> {
         }
         self.reveal(tree, layout, renderer, shell);
         let captured = shell.is_event_captured();
+        let before = tree.state.downcast_ref::<State>().held.map(|held| held.at);
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -609,15 +796,20 @@ impl<Message> Widget<Message, Theme, Renderer> for RetainRowFocus<'_, Message> {
         let note = match event {
             Event::Keyboard(keyboard::Event::KeyPressed { .. }) => {
                 state.keyed = true;
+                if !super::is_modifier_press(event) {
+                    state.awaited = None;
+                }
                 // The row took the key, so what that does has to be seen,
                 // even if the list had been scrolled away from it.
                 state.reveal |=
                     self.enabled && state.held.is_some() && !captured && shell.is_event_captured();
-                state.held.is_some()
+                // An arrow key may have led here from a control of no row.
+                state.held.is_some() || state.passing.is_some() || shell.is_event_captured()
             }
             Event::Mouse(mouse::Event::ButtonPressed(_))
             | Event::Touch(touch::Event::FingerPressed { .. }) => {
                 state.keyed = false;
+                state.awaited = None;
                 true
             }
             Event::Mouse(mouse::Event::WheelScrolled { .. }) => {
@@ -625,11 +817,21 @@ impl<Message> Widget<Message, Theme, Renderer> for RetainRowFocus<'_, Message> {
                 false
             }
             // The keyboard may have been taken by a press this never saw.
-            Event::Window(window::Event::RedrawRequested(_)) => state.held.is_some(),
+            Event::Window(window::Event::RedrawRequested(_)) => {
+                state.held.is_some() || state.passing.is_some()
+            }
             _ => false,
         };
         if note {
             self.note(tree, layout, renderer);
+            let state = tree.state.downcast_mut::<State>();
+            // A row the key moved the keyboard to.
+            if matches!(event, Event::Keyboard(keyboard::Event::KeyPressed { .. }))
+                && self.enabled
+                && state.held.is_some_and(|held| Some(held.at) != before)
+            {
+                state.reveal = true;
+            }
         }
         self.reveal(tree, layout, renderer, shell);
     }
@@ -814,6 +1016,40 @@ mod tests {
         let before = [UNSTAGED, unstaged(9)];
         let after = [UNSTAGED, unstaged(1), unstaged(2)];
         assert_eq!(successor(&before, unstaged(9), &after), Some(unstaged(2)));
+    }
+
+    #[test]
+    fn a_control_that_goes_hands_to_the_row_it_names_or_the_one_before_it() {
+        let now = [STAGED, staged(1), UNSTAGED, unstaged(2), unstaged(3)];
+        let wanted = [unstaged(3), folder(10)];
+        let last = (unstaged(2), now.to_vec());
+        assert_eq!(
+            from_passing(&wanted, 1, Some(&last), &now),
+            Some(unstaged(3))
+        );
+        assert_eq!(
+            from_passing(&[unstaged(9)], 1, Some(&last), &now),
+            Some(unstaged(2)),
+            "it isn't listed"
+        );
+        assert_eq!(from_passing(&[], 1, None, &now), Some(staged(1)));
+        assert_eq!(
+            from_passing(&[], 2, None, &now),
+            None,
+            "of another worktree"
+        );
+        assert_eq!(from_passing(&[], 1, None, &[UNSTAGED]), Some(UNSTAGED));
+        assert_eq!(from_passing(&[], 1, None, &[]), None);
+        assert_eq!(
+            from_passing(
+                &wanted,
+                1,
+                Some(&last),
+                &[UNSTAGED, folder(10), unstaged(2)]
+            ),
+            Some(unstaged(2)),
+            "the folder may not hold it yet"
+        );
     }
 
     #[test]

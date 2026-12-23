@@ -2097,6 +2097,7 @@ mod tests {
                             },
                         },
                     },
+                    false,
                 )
                 .unwrap();
             agent

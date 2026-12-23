@@ -187,6 +187,43 @@ pub fn key_hints<'a, 'c, Message: 'a>(
     .into()
 }
 
+/// About the most room [`key_hints`] takes in `width` for `hints`, each one
+/// chord and what it does, for a layout that must keep it before it is drawn:
+/// hints that don't fit beside each other are set beneath each other, and one
+/// that doesn't fit at all wraps.
+pub fn key_hints_height(hints: &[(&str, &str)], width: f32) -> f32 {
+    let mut height = 0.0;
+    let mut room = 0.0;
+    for (chord, action) in hints {
+        let chord = KeyChord::new(*chord);
+        let caps: f32 = chord
+            .keys()
+            .into_iter()
+            .map(|key| {
+                (design::caption_width_bound(key) + 2.0 * CAP_PADDING).max(MIN_CAP_WIDTH) + CAP_GAP
+            })
+            .sum::<f32>()
+            + space::XS;
+        let action = design::caption_width_bound(action);
+        if height > 0.0 && space::M + caps + action <= room {
+            room -= space::M + caps + action;
+            continue;
+        }
+        if height > 0.0 {
+            height += space::XS;
+        }
+        let lines = (action / (width - caps).max(MIN_CAP_WIDTH)).ceil().max(1.0);
+        height += lines * design::LINE_CAPTION;
+        // Words that wrap leave no room beside them.
+        room = if lines > 1.0 {
+            0.0
+        } else {
+            width - caps - action
+        };
+    }
+    height
+}
+
 fn cap<'a, Message: 'a>(key: String) -> Element<'a, Message> {
     Element::new(Cap {
         key: widget::text::caption(key)
@@ -356,5 +393,25 @@ mod tests {
         let left = letter.x;
         let right = cap.width - (letter.x + letter.width);
         assert!((left - right).abs() < 1.0, "{letter:?} in {cap:?}");
+    }
+
+    /// Room kept for hints holds them however narrow it is.
+    #[test]
+    fn hints_fit_the_room_kept_for_them() {
+        let renderer = crate::workspace_widget::forwarding_test::renderer();
+        let hints = [("Enter", "Allow once"), ("Escape", "close the note")];
+        for width in [120.0, 180.0, 260.0, 600.0] {
+            let mut element: Element<'_, ()> =
+                key_hints([(&["Enter"][..], hints[0].1), (&["Escape"][..], hints[1].1)]);
+            let mut tree = Tree::new(&element);
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(width, 400.0)),
+            );
+            let kept = key_hints_height(&hints, width);
+            assert!(node.size().height <= kept, "{width}: {node:?} in {kept}");
+        }
+        assert_eq!(key_hints_height(&hints, 600.0), design::LINE_CAPTION);
     }
 }
