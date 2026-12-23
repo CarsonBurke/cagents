@@ -1297,7 +1297,7 @@ impl Cagents {
         let title = match state {
             Some(state) => {
                 let suffix = chrome
-                    .and_then(|chrome| chrome.terminal_ordinal_suffix.as_deref())
+                    .and_then(|chrome| chrome.number_suffix.as_deref())
                     .unwrap_or("");
                 let base = title.strip_suffix(suffix).unwrap_or(title);
                 let shown = self.titled_beside_place(state, base, self.card_worktree(state));

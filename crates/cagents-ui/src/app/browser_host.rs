@@ -345,11 +345,13 @@ impl Cagents {
         }
         self.status = Some(match opened {
             Ok(file_manager::Opened::WithApplication | file_manager::Opened::ShownInFolder) => {
-                TransientNotice::success("Opened in the system browser")
+                TransientNotice::success(Raised::Asked, "Opened in the system browser")
             }
             // The person closed the desktop's chooser: nothing to report.
             Ok(file_manager::Opened::Dismissed) => return,
-            Err(()) => TransientNotice::error("Could not open in the system browser"),
+            Err(()) => {
+                TransientNotice::error(Raised::Asked, "Could not open in the system browser")
+            }
         });
     }
 }
@@ -377,24 +379,30 @@ pub(super) fn unsandboxed_notice(
         Unsandboxed::Root => "cagents is running as root, where Chromium can't sandbox pages. Run it as your own user.".to_owned(),
         Unsandboxed::TurnedOff => "CAGENTS_BROWSER_SANDBOX=off turned it off. Unset it, then restart cagents.".to_owned(),
     };
-    TransientNotice::warning("Browser pages are running without Chromium's sandbox")
-        .with_details(format!(
-            "{fix} Until then, a page that exploits a flaw in Chromium could reach your files."
-        ))
-        .with_key(NoticeKey::BrowserSandbox)
+    TransientNotice::warning(
+        Raised::Background,
+        "Browser pages are running without Chromium's sandbox",
+    )
+    .with_details(format!(
+        "{fix} Until then, a page that exploits a flaw in Chromium could reach your files."
+    ))
+    .with_key(NoticeKey::BrowserSandbox)
 }
 
 /// The one-time notice that the browser profile stores cookies without a
 /// system keyring (`basic`), telling the person how to enable one.
 #[cfg(target_os = "linux")]
 pub(super) fn cookies_without_keyring_notice() -> TransientNotice {
-    TransientNotice::warning("Cookies are stored without the system keyring")
-        .with_details(
-            "Set up a Secret Service keyring (with a default collection) or KWallet, then \
+    TransientNotice::warning(
+        Raised::Background,
+        "Cookies are stored without the system keyring",
+    )
+    .with_details(
+        "Set up a Secret Service keyring (with a default collection) or KWallet, then \
              restart cagents. Your profile will move to the keyring automatically without \
              losing your sign-ins.",
-        )
-        .with_key(NoticeKey::BrowserKeyring)
+    )
+    .with_key(NoticeKey::BrowserKeyring)
 }
 
 #[cfg(test)]

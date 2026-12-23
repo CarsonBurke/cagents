@@ -63,12 +63,19 @@ pub struct Pane {
 
 impl Pane {
     /// The name the pane shows: the person's, else an agent's, else its own
-    /// title.
+    /// title. A chat saved before it had one is a new chat.
     pub fn shown_title(&self) -> &str {
         self.user_title
             .as_deref()
             .or(self.agent_title.as_deref())
-            .unwrap_or(&self.title)
+            .unwrap_or_else(|| match &self.kind {
+                CardKind::Chat(session)
+                    if super::is_unnamed_chat(&self.title, session.launch.provider) =>
+                {
+                    super::NEW_CHAT
+                }
+                _ => &self.title,
+            })
     }
 
     pub fn from_card(card: &CardState, scope: Option<PathBuf>) -> Option<Self> {

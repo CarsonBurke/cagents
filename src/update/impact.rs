@@ -1151,19 +1151,37 @@ impl Refusal {
     /// "1 session needs attention", or "2 sessions need attention and other
     /// work must finish first".
     pub fn summary(&self) -> String {
+        self.told(
+            ("needs", "need"),
+            "other work must finish first",
+            "the review expired",
+        )
+    }
+
+    /// The summary once the attempt is over: what held it back then may be
+    /// settled by the time someone reads it.
+    pub fn past_summary(&self) -> String {
+        self.told(
+            ("needed", "needed"),
+            "other work had to finish first",
+            "nobody answered its review",
+        )
+    }
+
+    fn told(&self, (one, several): (&str, &str), work: &str, expired: &str) -> String {
         let sessions = match self.sessions.len() {
             0 => None,
-            1 => Some("1 session needs attention".to_owned()),
-            count => Some(format!("{count} sessions need attention")),
+            1 => Some(format!("1 session {one} attention")),
+            count => Some(format!("{count} sessions {several} attention")),
         };
-        let work = (!self.blockers.is_empty()).then_some("other work must finish first");
+        let work = (!self.blockers.is_empty()).then_some(work);
         let held = match (sessions, work) {
             (Some(sessions), Some(work)) => format!("{sessions} and {work}"),
             (Some(sessions), None) => sessions,
             (None, work) => work.unwrap_or_default().to_owned(),
         };
         if self.expired {
-            format!("the review expired while {held}")
+            format!("{expired} while {held}")
         } else {
             held
         }

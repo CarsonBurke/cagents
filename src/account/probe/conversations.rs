@@ -6,10 +6,8 @@
 //! is added to the conversations it lists. Antigravity 1.5.13 answers
 //! `{"sessions": [{"sessionId", "cwd", "title", "updatedAt"}]}` in one page,
 //! unordered; the protocol allows more pages through `nextCursor`.
-#[cfg(any(target_os = "linux", test))]
-use std::collections::HashMap;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::OsStr,
     path::{Path, PathBuf},
     time::Duration,
@@ -42,6 +40,8 @@ pub struct Listed {
     pub id: String,
     /// The directory the conversation works in.
     pub directory: PathBuf,
+    /// What the agent or the person called it, or a short form of its first
+    /// request where the agent keeps no title of its own.
     pub title: Option<String>,
     pub updated_at_unix_ms: Option<i64>,
 }
@@ -83,6 +83,7 @@ pub async fn list(
         )),
         None => program,
     };
+    let mut data = None;
     let listed = tokio::time::timeout(TIMEOUT, async {
         let mut command = if provider == Provider::Antigravity {
             if !account.is_system() {
@@ -94,6 +95,9 @@ pub async fn list(
         } else {
             command_with_path(account, &program, search_path)
         };
+        if provider == Provider::Muse {
+            data = muse_data(&command);
+        }
         command.args(arguments);
         let mut session = Session::spawn(command).await.map_err(Asked::Failed)?;
         let listed = ask(&mut session).await;
@@ -103,6 +107,16 @@ pub async fn list(
     })
     .await
     .unwrap_or_else(|_| Err(Asked::Failed("it did not answer in time".into())));
+    let listed = match listed {
+        Ok(Some(mut listed)) if provider == Provider::Muse => {
+            let read = tokio::task::spawn_blocking(move || {
+                title_muse(data.as_deref(), &mut listed);
+                listed
+            });
+            Ok(Some(read.await.unwrap_or_default()))
+        }
+        listed => listed,
+    };
     listed.map_err(|asked| match asked {
         Asked::SignedOut => Unlisted::SignedOut,
         Asked::Failed(error) => {
@@ -110,6 +124,41 @@ pub async fn list(
             Unlisted::Failed
         }
     })
+}
+
+/// Muse's data folder, as `command` will find it.
+fn muse_data(command: &tokio::process::Command) -> Option<PathBuf> {
+    let command = command.as_std();
+    let set = |name: &str| {
+        match command.get_envs().find(|(key, _)| *key == name) {
+            Some((_, value)) => value.map(OsStr::to_owned),
+            None => std::env::var_os(name),
+        }
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    };
+    set("XDG_DATA_HOME")
+        .or_else(|| Some(set("HOME")?.join(".local/share")))
+        .map(|data| data.join("muse"))
+}
+
+/// Replaces the random names Muse lists its conversations by with what each
+/// was first asked, keeping the names the person chose.
+fn title_muse(data: Option<&Path>, listed: &mut [Listed]) {
+    let mut openings = data.map_or_else(HashMap::new, |data| {
+        let ids = listed.iter().map(|entry| entry.id.as_str()).collect();
+        crate::agent::muse::Opening::read_all(data, &ids)
+            .into_iter()
+            .collect::<HashMap<_, _>>()
+    });
+    for entry in listed {
+        let opening = openings.remove(&entry.id).unwrap_or_default();
+        entry.title = entry
+            .title
+            .take()
+            .filter(|title| opening.is_chosen(title))
+            .or_else(|| crate::workspace_model::request_title(opening.request.as_deref()?));
+    }
 }
 
 /// How asking went wrong.
@@ -619,7 +668,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].title.as_deref(), Some("cyan-wezen"));
+        // Nothing says the person chose that name.
+        assert_eq!(listed[0].title, None);
 
         let refusing = muse(&[("FAKE_ACP_SHAPE", "muse"), ("FAKE_ACP_AUTH", "list")]);
         let error = list(&account, Some(refusing.path().as_os_str()))
@@ -639,6 +689,67 @@ mod tests {
             )
             .await,
             Ok(None)
+        );
+    }
+
+    /// Muse gives every conversation two random words, which its log tells
+    /// from a name the person chose.
+    #[test]
+    fn muse_conversations_are_called_what_was_asked_or_what_the_person_said() {
+        let data = tempfile::tempdir().unwrap();
+        let entry = |id: &str, title: &str| Listed {
+            id: id.into(),
+            directory: "/work".into(),
+            title: Some(title.into()),
+            updated_at_unix_ms: None,
+        };
+        let asked = "01a1f13f-6107-4eeb-9f69-bd7ce741ea0d";
+        let renamed = "01a1f13f-6107-4eeb-9f69-bd7ce741ea0e";
+        let missing = "01a1f13f-6107-4eeb-9f69-bd7ce741ea0f";
+        for (id, day) in [(asked, "19"), (renamed, "20")] {
+            let folder = data.path().join("sessions/2026/11").join(day).join(id);
+            std::fs::create_dir_all(&folder).unwrap();
+            let record = |payload_type: &str, payload: serde_json::Value| {
+                json!({
+                    "record_type": "event",
+                    "stream": {"kind": "session", "id": id},
+                    "payload_type": payload_type,
+                    "payload": payload,
+                })
+            };
+            let log = [
+                record(
+                    "session.name.changed",
+                    json!({"source": "automatic", "new_name": "cyan-wezen"}),
+                ),
+                record(
+                    "runtime.session",
+                    json!({"kind": "run", "event": {
+                        "kind": "started", "prompt": "Please fix history paging",
+                    }}),
+                ),
+                record(
+                    "session.name.changed",
+                    json!({"source": "user", "new_name": "Paging"}),
+                ),
+            ]
+            .map(|record| format!("{record}\n"))
+            .concat();
+            std::fs::write(folder.join("session.jsonl"), log).unwrap();
+        }
+        let mut listed = [
+            entry(asked, "cyan-wezen"),
+            entry(renamed, "Paging"),
+            entry(missing, "quiet-heron"),
+        ];
+        title_muse(Some(data.path()), &mut listed);
+        assert_eq!(
+            listed.map(|entry| entry.title),
+            [
+                Some("Fix history paging".to_owned()),
+                Some("Paging".into()),
+                None
+            ]
         );
     }
 

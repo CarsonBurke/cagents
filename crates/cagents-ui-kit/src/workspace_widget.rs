@@ -103,6 +103,8 @@ pub enum GlobalShortcut {
     /// Opens the Work pane on the work agents filed for review, while the
     /// settings offer candidates.
     OpenCandidates,
+    /// Opens the next chat or terminal waiting for the user.
+    NextDecision,
     MovePaneLeft,
     MovePaneRight,
     ReopenPane,
@@ -429,6 +431,12 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
         scope: ShortcutScope::Workspace,
     },
     ShortcutDescriptor {
+        action: GlobalShortcut::NextDecision,
+        label: "Next decision",
+        repeatable: false,
+        scope: ShortcutScope::Workspace,
+    },
+    ShortcutDescriptor {
         action: GlobalShortcut::MovePaneLeft,
         label: "Move pane left",
         repeatable: false,
@@ -711,6 +719,7 @@ pub fn shortcut_keys(action: GlobalShortcut, shortcuts: &KeyboardShortcuts) -> &
         GlobalShortcut::OpenSettings => &shortcuts.open_settings,
         GlobalShortcut::OpenWorktrees => &shortcuts.open_worktrees,
         GlobalShortcut::OpenCandidates => &shortcuts.open_candidates,
+        GlobalShortcut::NextDecision => &shortcuts.next_decision,
         GlobalShortcut::MovePaneLeft => &shortcuts.move_pane_left,
         GlobalShortcut::MovePaneRight => &shortcuts.move_pane_right,
         GlobalShortcut::ReopenPane => &shortcuts.reopen_pane,
@@ -1100,6 +1109,66 @@ pub fn focus_or<Message: Send + 'static>(
         target,
         fallback,
         present: false,
+    })
+}
+
+/// Asks whether the keyboard may move on to `target`, which was drawn after
+/// the pane it is in had been given the keyboard. Yields `free` where nothing
+/// but `given`, the controls that stood in for it, has the keyboard, and
+/// `held` where the reader has put it somewhere else since. Yields nothing
+/// until `target` is in the widget tree.
+pub fn offer_focus<Message: Clone + Send + 'static>(
+    given: [widget::Id; 2],
+    target: widget::Id,
+    free: Message,
+    held: Message,
+) -> Task<Message> {
+    use cosmic::iced::advanced::widget::operation::{self, Outcome};
+    use cosmic::iced::core::id::IdEq;
+
+    struct Offer<Message> {
+        given: [widget::Id; 2],
+        target: widget::Id,
+        target_mounted: bool,
+        taken: bool,
+        free: Message,
+        held: Message,
+    }
+
+    impl<Message: Clone + Send + 'static> Operation<Message> for Offer<Message> {
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _bounds: Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            self.target_mounted |= id.is_some_and(|id| IdEq::eq(&id.0, &self.target.0));
+            self.taken |= state.is_focused()
+                && !id.is_some_and(|id| self.given.iter().any(|given| IdEq::eq(&id.0, &given.0)));
+        }
+
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Message>)) {
+            operate(self);
+        }
+
+        fn finish(&self) -> Outcome<Message> {
+            if self.taken {
+                Outcome::Some(self.held.clone())
+            } else if self.target_mounted {
+                Outcome::Some(self.free.clone())
+            } else {
+                Outcome::None
+            }
+        }
+    }
+
+    cosmic::iced::advanced::widget::operate(Offer {
+        given,
+        target,
+        target_mounted: false,
+        taken: false,
+        free,
+        held,
     })
 }
 
@@ -1776,7 +1845,11 @@ where
     // when its requested ID changes. Key its entire subtree by worktree so
     // programmatic scroll operations cannot keep targeting the departed strip.
     WorkspaceSurface::new(
-        cosmic::widget::id_container(scrollable, scroll_id.clone()),
+        // Where the panes are scrolled to is the camera's to say.
+        cosmic::widget::id_container(
+            crate::interaction::holds_place(scrollable),
+            scroll_id.clone(),
+        ),
         shortcuts,
         focused_pane,
         viewport_width,

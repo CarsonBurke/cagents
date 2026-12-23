@@ -59,6 +59,11 @@ pub enum Capability {
     WorktreeClearing,
     PhoneAccess,
     ChatUnfinished,
+    MobileSessionsV2,
+    SessionListingV2,
+    ChatLatest,
+    DeviceAccountModels,
+    UsageReport,
     ChatRunningCommands,
 }
 
@@ -110,6 +115,11 @@ impl Capability {
         Self::WorktreeClearing,
         Self::PhoneAccess,
         Self::ChatUnfinished,
+        Self::MobileSessionsV2,
+        Self::SessionListingV2,
+        Self::ChatLatest,
+        Self::DeviceAccountModels,
+        Self::UsageReport,
         Self::ChatRunningCommands,
     ];
 
@@ -161,6 +171,11 @@ impl Capability {
             Self::WorktreeClearing => "worktree.clearing.v1",
             Self::PhoneAccess => "mobile.phone_access.v1",
             Self::ChatUnfinished => "chat.unfinished.v1",
+            Self::MobileSessionsV2 => "mobile.sessions.v2",
+            Self::SessionListingV2 => "agent.session_listing.v2",
+            Self::ChatLatest => "chat.latest.v1",
+            Self::DeviceAccountModels => "device.accounts.models.v1",
+            Self::UsageReport => "usage.report.v1",
             Self::ChatRunningCommands => "chat.running-commands.v1",
         }
     }

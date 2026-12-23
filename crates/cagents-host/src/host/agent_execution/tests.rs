@@ -3492,7 +3492,9 @@ fn fresh_codex_execution_uses_owned_listener_and_correlated_provider_result() {
                 // The adapter reads Codex's effective configuration for where it compacts.
                 "config/read" => json!({"config":{}}),
                 "model/list" | "skills/list" => json!({"data":[]}),
-                "thread/queue/list" | "thread/list" => json!({"data":[],"nextCursor":null}),
+                "thread/queue/list" | "thread/backgroundTerminals/list" | "thread/list" => {
+                    json!({"data":[],"nextCursor":null})
+                }
                 "turn/start" => {
                     prompts += 1;
                     json!({"turn":{"id":"owned-turn"}})
@@ -3623,7 +3625,9 @@ fn undisplayed_codex_agent_saves_confirmed_thread_before_restart() {
                 // The adapter reads Codex's effective configuration for where it compacts.
                 "config/read" => json!({"config":{}}),
                 "model/list" | "skills/list" => json!({"data":[]}),
-                "thread/queue/list" | "thread/list" => json!({"data":[],"nextCursor":null}),
+                "thread/queue/list" | "thread/backgroundTerminals/list" | "thread/list" => {
+                    json!({"data":[],"nextCursor":null})
+                }
                 "turn/start" => json!({"turn":{"id":"owned-turn"}}),
                 "thread/read" => json!({"thread":{"id":THREAD,"turns":[]}}),
                 method => panic!("unexpected Codex request {method}"),
@@ -4076,7 +4080,10 @@ fn codex_upgrade_relaunch(relaunch: CodexUpgradeRelaunch) {
                     // The adapter reads Codex's effective configuration for where it compacts.
                     "config/read" => json!({"config":{}}),
                     "model/list" | "skills/list" => json!({"data":[]}),
-                    "thread/queue/list" | "thread/list" | "thread/turns/list" => {
+                    "thread/queue/list"
+                    | "thread/backgroundTerminals/list"
+                    | "thread/list"
+                    | "thread/turns/list" => {
                         json!({"data":[],"nextCursor":null})
                     }
                     "turn/start" => {
@@ -4840,6 +4847,99 @@ fn a_new_agent_works_only_in_a_directory_inside_its_project() {
     assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
 }
 
+/// #6738: a conversation from the provider's history goes on as a new agent,
+/// with the exact conversation its catalog named, and never beside one that
+/// already has it open.
+#[test]
+fn a_saved_conversation_goes_on_once_as_an_agent_of_the_person() {
+    if isolated("a_saved_conversation_goes_on_once_as_an_agent_of_the_person").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap().to_path_buf();
+    let conversation = "f0e49307-af96-4edd-b23f-60b185fe4fea";
+    let Destination::New(spec) = &request.destination else {
+        unreachable!()
+    };
+    // Claude finds a conversation only in the folder it names after the
+    // working directory.
+    let project = spec
+        .target
+        .directory
+        .to_str()
+        .unwrap()
+        .replace(|character: char| !character.is_ascii_alphanumeric(), "-");
+    let transcript = root
+        .join("home/.claude/projects")
+        .join(project)
+        .join(format!("{conversation}.jsonl"));
+    let saved = |key: &str| Submit {
+        destination: Destination::Saved(
+            Spec {
+                account: Some(crate::account::Account::system(Provider::Claude).id()),
+                ..spec.clone()
+            },
+            crate::agent_execution::Saved {
+                conversation: conversation.into(),
+                transcript: transcript.clone(),
+                title: Some("Fix the invoice rounding drift".into()),
+            },
+        ),
+        idempotency_key: key.into(),
+        ..request.clone()
+    };
+    let gone = submit(&host, &Authority::default(), saved("gone")).unwrap_err();
+    assert!(gone.to_string().contains("transcript is gone"), "{gone}");
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    std::fs::write(&transcript, "").unwrap();
+
+    let accepted = submit(&host, &Authority::default(), saved("resume")).unwrap();
+    let run = settled(&host, accepted.run.id);
+    assert_eq!(run.state, State::Succeeded, "{run:?}");
+    let arguments = std::fs::read_to_string(root.join("claude-arguments")).unwrap();
+    let resume = format!("--resume={conversation}");
+    assert!(
+        arguments.lines().any(|argument| argument == resume),
+        "{arguments}"
+    );
+    let model = registry(&host).unwrap().lock().unwrap().model().unwrap();
+    let channel = accepted.agent.channel().unwrap();
+    assert_eq!(
+        model
+            .channels
+            .iter()
+            .find(|open| open.id == channel)
+            .unwrap()
+            .title,
+        "Fix the invoice rounding drift"
+    );
+
+    // The same request finds its agent; another finds the conversation open.
+    let again = submit(&host, &Authority::default(), saved("resume")).unwrap();
+    assert_eq!(again.agent.id, accepted.agent.id);
+    let open = submit(&host, &Authority::default(), saved("twice")).unwrap_err();
+    assert!(open.to_string().contains("already open"), "{open}");
+
+    // An agent can't pick up a conversation of the person's.
+    let session = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent(accepted.agent.id)
+        .unwrap()
+        .session
+        .unwrap()
+        .id();
+    let agent = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .retained_agent_authority(session)
+        .unwrap();
+    let refused = submit(&host, &agent, saved("agent")).unwrap_err();
+    assert!(refused.to_string().contains("Only the person"), "{refused}");
+}
+
 #[test]
 fn directory_lists_live_sessions_with_relations_and_without_granting_control() {
     use crate::agent_execution::directory::{Owner, Relation, Scope};
@@ -5084,6 +5184,95 @@ fn a_message_to_an_agent_whose_window_holds_a_followup_waits_behind_it() {
         "the message never reached the agent",
     );
     eventually(|| prompts(root) == 2, "the agent never took the message");
+    drop(courier);
+}
+
+/// The provider of a held agent still runs, so nothing opens its conversation
+/// again: a prompt waits, and controls say what is wrong.
+#[test]
+fn a_prompt_for_a_held_agent_waits_until_its_console_reconnects() {
+    use crate::host::state::HeldAgent;
+    if isolated("a_prompt_for_a_held_agent_waits_until_its_console_reconnects").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let owner = Authority::default();
+    let accepted = submit(&host, &owner, request.clone()).unwrap();
+    assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+    let agent = accepted.agent.id;
+    let mut beside = request.clone();
+    beside.idempotency_key = "beside".into();
+    let beside = submit(&host, &owner, beside).unwrap();
+    assert_eq!(settled(&host, beside.run.id).state, State::Succeeded);
+    let saved = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent(agent)
+        .unwrap();
+    let Some(HostedSession::Chat(session)) = saved.session else {
+        unreachable!()
+    };
+    // As after a restart whose console did not reconnect, only its helper
+    // still has the conversation.
+    let attached = {
+        let mut state = host.lock().unwrap();
+        state.hold_agent(
+            session.id,
+            HeldAgent {
+                agent: Some(agent),
+                reason: "the console did not start".into(),
+                sources: vec![session.clone()],
+                runs: None,
+            },
+        );
+        state.chats.remove(&session.id).unwrap()
+    };
+    let courier = mailbox::Courier::start(&host).unwrap();
+    let prompt = |agent, key: &str| {
+        let mut follow_up = request.clone();
+        follow_up.destination = Destination::Existing(agent);
+        follow_up.idempotency_key = key.into();
+        submit(&host, &owner, follow_up).unwrap()
+    };
+    let next = prompt(agent, "follow-up");
+    let run = || {
+        registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .agent_run(next.run.id)
+            .unwrap()
+    };
+    assert_eq!(run().state, State::Accepted, "{:?}", run());
+    let refused = process(
+        &host,
+        owner.clone(),
+        Operation::Control {
+            agent,
+            command: Control::Interrupt {
+                including_subagents: false,
+            },
+        },
+    )
+    .unwrap_err();
+    assert!(refused.contains("the console did not start"), "{refused}");
+    // The conversation beside it goes on as if nothing were held.
+    let other = prompt(beside.agent.id, "beside-follow-up");
+    let other = settled(&host, other.run.id);
+    assert_eq!(other.state, State::Succeeded, "{other:?}");
+    assert_eq!(run().state, State::Accepted, "{:?}", run());
+    assert_eq!(prompts(root), 3);
+
+    {
+        let mut state = host.lock().unwrap();
+        state.chats.insert(session.id, attached);
+        state.settle_native_adoption(session.id);
+    }
+    let next = settled(&host, next.run.id);
+    assert_eq!(next.state, State::Succeeded, "{next:?}");
+    assert_eq!(prompts(root), 4);
     drop(courier);
 }
 
@@ -7911,7 +8100,14 @@ fn an_agents_connection_changes_only_the_terminals_its_lineage_controls() {
     let competing_host = host.clone();
     crate::host::state::AFTER_SPAWN_RESERVATION.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(move || {
-            let error = process_request(&competing_host, FULL, request).unwrap_err();
+            // On a thread of its own, as each connection has: unoptimized,
+            // two requests nested on one overflow a test's stack.
+            let error = std::thread::spawn(move || {
+                process_request(&competing_host, FULL, request).map(|_| ())
+            })
+            .join()
+            .unwrap()
+            .unwrap_err();
             assert_eq!(error.code, ProtocolErrorCode::TerminalAlreadyExists);
         }));
     });

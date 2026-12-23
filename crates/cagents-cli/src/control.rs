@@ -58,6 +58,7 @@ mod terminal_list;
 #[cfg(test)]
 mod terminal_start_authority_tests;
 mod transcript;
+mod usage;
 mod work;
 use cagents::{
     agent_execution::Authority,
@@ -1074,6 +1075,7 @@ fn staged_command_requires_daemon(command: &TopCommand) -> bool {
         | TopCommand::Provider { .. }
         | TopCommand::Chat { .. }
         | TopCommand::Whoami(_)
+        | TopCommand::Usage(_)
         | TopCommand::Sessions(_)
         | TopCommand::Transcript(_)
         | TopCommand::Resume(_)
@@ -1200,6 +1202,7 @@ fn execute_with_model_context(
         },
         TopCommand::Whoami(arguments) => sessions::whoami(arguments),
         TopCommand::Account { command } => accounts::execute(command),
+        TopCommand::Usage(arguments) => usage::execute(arguments),
         TopCommand::Provider { command } => providers::execute(command),
         TopCommand::Chat { command } => chat::execute(command),
         TopCommand::Sessions(arguments) => sessions::list(arguments),

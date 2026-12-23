@@ -1,5 +1,7 @@
 //! Read-only saved-pane outcomes carried with the update review.
 use crate::model::TerminalId;
+#[cfg(any(feature = "host", feature = "test-support", test))]
+use crate::workspace_model::NEW_CHAT;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -236,10 +238,10 @@ pub fn is_untitled(title: &str, chat: bool) -> bool {
     title.is_empty()
         || matches!(title, "Claude Code" | "Codex" | "OMP")
         || (chat
-            && matches!(
-                title,
-                "OMP chat" | "Claude chat" | "Codex chat" | "Native chat"
-            ))
+            && (matches!(title, NEW_CHAT | "Native chat")
+                || crate::agent::Provider::ALL
+                    .iter()
+                    .any(|provider| title == provider.chat_title())))
 }
 
 /// Match the sidebar's persisted pane/channel/project names without parsing
@@ -262,8 +264,8 @@ pub fn pane_label(
             format!("{} {month} {}", time.day, time.clock())
         });
         return match started {
-            Some(started) => format!("Untitled conversation in {project}, started {started}"),
-            None => format!("Untitled conversation in {project}, start time unavailable"),
+            Some(started) => format!("{NEW_CHAT} in {project}, started {started}"),
+            None => format!("{NEW_CHAT} in {project}, start time unavailable"),
         };
     }
     let title = if title.is_empty() { "Terminal" } else { title };
@@ -397,7 +399,7 @@ mod tests {
         );
         assert_eq!(
             pane_label("Claude chat", None, "beta", true, None),
-            "Untitled conversation in beta, start time unavailable"
+            "New chat in beta, start time unavailable"
         );
         let started = 1_794_258_120;
         let time = crate::chat::local_time(started).unwrap();
@@ -407,7 +409,7 @@ mod tests {
         assert_eq!(
             pane_label("", None, "beta", true, Some(started)),
             format!(
-                "Untitled conversation in beta, started {} {month} {:02}:{:02}",
+                "New chat in beta, started {} {month} {:02}:{:02}",
                 time.day, time.hour, time.minute
             )
         );
@@ -440,7 +442,7 @@ mod tests {
         for title in ["Claude Code", "Codex", "OMP"] {
             let first = pane_label(title, None, "alpha", true, Some(1_794_232_920));
             let second = pane_label(title, None, "alpha", true, Some(1_794_233_820));
-            assert!(first.starts_with("Untitled conversation in alpha, started "));
+            assert!(first.starts_with("New chat in alpha, started "));
             assert_ne!(first, second);
             assert_eq!(
                 pane_label(title, None, "alpha", false, Some(1_794_232_920)),

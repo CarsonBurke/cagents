@@ -31,6 +31,7 @@ person.
 | A saved Claude conversation the reader steered, to resume | [`tests/fixtures/claude-steered-history.py`](../tests/fixtures/claude-steered-history.py)` PROJECT`, run in a session's fixture with `scripts/native-evidence env python3 ...`; the steer is saved as Claude Code saves one, as an attachment rather than a message |
 | A long saved chat for paging backward and forward | [`tests/fixtures/claude-long-history.py`](../tests/fixtures/claude-long-history.py)` PROJECT`, run through `scripts/native-evidence env python3 ...`; 260 numbered exchanges exceed the retained history window |
 | Many agents at once: eight Claude chats streaming for ten minutes, three side by side | [`tests/fixtures/streaming-chats-scene.sh`](performance.md#many-streaming-chats); its header lists its commands |
+| The Agents view with an agent in every group, one with helpers still at work, then with many finished chats | [`tests/fixtures/agents-view-scene.sh`](../tests/fixtures/agents-view-scene.sh); its header lists its commands |
 | Answered Claude exchanges folding under their Worked for line, with a background helper that is still working, Find inside a fold, or a long conversation going on below a reader who has scrolled back: the helper finishing, and messages arriving after a turn they steered, with what moved on screen printed | [`tests/fixtures/worked-fold-scene.sh`](../tests/fixtures/worked-fold-scene.sh)` [reading]`; in a remote `pair`, a steps file containing `CAGENTS_EVIDENCE_TASK=$task "$tool/tests/fixtures/worked-fold-scene.sh" reading`. Its header lists its shots |
 | A Codex chat that answers offline, with tool rows, subagent errors or terminal escapes | A [Codex peer](#an-offline-codex), installed by `native-evidence start SIDE --codex PEER` |
 | New Codex chats choosing between two accounts, or leaving a default whose allowance is spent (`SPENT_DEFAULT=1`) | [`tests/fixtures/account-route-scene.sh`](../tests/fixtures/account-route-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows`; its header says what it sets up and shoots |
@@ -40,6 +41,7 @@ person.
 | A conversation whose restart the update stopped | [The stopped-restart marker](#a-conversation-the-update-stopped), `home/.cagents-fixture-update-stopped` |
 | An Oh My Pi chat whose subagents failed with oversized diagnostics, one retained in full and one only as a preview | [The offline OMP peer](#an-offline-oh-my-pi), installed by `native-evidence start SIDE --omp` |
 | An offline ACP agent shaped like Antigravity or Muse, with tools, approvals, stops, saved sessions and sign-in failures | [`tests/fixtures/fake-acp-agent.py`](#an-offline-acp-agent) |
+| What chats are called in their tabs, the sidebar and Resume: one asked something longer than a title, an empty one beside it, and Muse conversations, which Muse names with random words | [`tests/fixtures/chat-names-scene.sh`](../tests/fixtures/chat-names-scene.sh), on a side started with `--acp`; its header lists its shots |
 | The offer, after an update, to resume conversations whose work it stopped | [`tests/fixtures/update-resume-scene.sh`](#an-update-that-stopped-work-in-progress), which records an ended update over four offline agents and reopens the window |
 | An agent's browser pane: a terminal agent in a channel runs `cagents browser open` with its own authority, against pages that show which profile's cookies they were sent, and drives one over CDP with its own endpoint | [`tests/fixtures/agent-browser-scene.sh`](../tests/fixtures/agent-browser-scene.sh), with the app built `--integrated` (CEF by default); its header lists its commands |
 | A device window, connected to a second daemon on the same computer | [The fixture device](#a-device), `fixture-device`, reached through the fixture's offline `ssh` |
@@ -224,7 +226,7 @@ To see the list arrive late, set a [forge delay](#an-offline-github) of
 3 seconds right after preparing the fixture, before the project is opened, so
 the app knows none of its pull requests yet; the turn's replay asks GitHub
 nothing. The inspector then shows only Source control for several seconds
-before Work appears above it, and since every `gh` call waits, the settled
+before Work appears below it, and since every `gh` call waits, the settled
 list takes a minute or two. The steps below capture that loading frame
 (`work-loading`), the settled list (`work-populated`) and the list with
 Mentioned expanded (`work-mentioned`), then remove the delay. The inspector may
@@ -801,12 +803,13 @@ scripts/native-evidence cli project open '{fixture}/home/project'
 ```
 
 Open **Pull requests in project** from the Worktrees pane and select
-**Key the response cache by locale**. The review should load its two changed
-files from a fresh fetch and show the review controls. **Check out pull
-request** offers the existing `.worktrees/cache-key` checkout. Use the regular
-cached fixture below for a read-only review with a draft. The forge enables
-fresh review reads per pull request through its `fixtureReviewFiles` array.
-To supply canonical casing for another repository, put its `OWNER/NAME` in
+**Key the response cache by locale**. The review opens on its description, whose
+sections hold a list, a table and code, and should load its two changed files
+from a fresh fetch and show the review controls. **Check out pull request**
+offers the existing `.worktrees/cache-key` checkout. Use the regular cached
+fixture below for a read-only review with a draft. The forge enables fresh
+review reads per pull request through its `fixtureReviewFiles` array. To supply
+canonical casing for another repository, put its `OWNER/NAME` in
 `home/.config/fixture-forge-canonical-repository` inside the fixture.
 
 To review it in a window on a [fixture device](#a-device) instead, add
@@ -860,7 +863,7 @@ requests, CLI commands and subsequent retries keep their normal replies.
 ## An offline cached review
 
 A pull request review the app has read before reopens from its local cache
-while GitHub can't be reached: its files, viewed marks, selected file and any
+while GitHub can't be reached: its description, files, viewed marks and any
 unposted draft, read only until GitHub confirms the review again.
 [`tests/fixtures/offline-review-cache.py`](../tests/fixtures/offline-review-cache.py)
 prepares that state. Run it once the app has started, since the cache lives in
@@ -889,7 +892,7 @@ in `fixture-forge-prs.json` are kept.
 To open the review as a person does, open the Worktrees pane
 (`Ctrl+Shift+E`), press the project heading's pull requests button (its tooltip
 reads *Pull requests in project*) and click #57, "Key the response cache by
-locale", in the list it opens. The draft's
+locale", in the list it opens, then `src/cache.rs`, marked **Draft**. The draft's
 composer sits under line 23; its buttons are below the fold at the default
 height, so scroll the diff to reach them. Don't click a diff gutter in a
 revision without the fix for #3417: that starts a comment the cached review has
@@ -905,6 +908,7 @@ evidence drive click 'Pull requests in project' >/dev/null
 evidence drive wait 'Key the response cache' --timeout 60 >/dev/null
 evidence drive click 'Key the response cache' >/dev/null
 evidence drive wait 'read only' --timeout 30 >/dev/null
+evidence drive click 'Review src/cache.rs' >/dev/null
 evidence drive wait 'empty locale' --timeout 30 >/dev/null
 evidence shot offline-review
 ```
@@ -1280,8 +1284,8 @@ The scene then removes the copies and sends again.
 
 [`tests/fixtures/account-usage-scene.sh`](../tests/fixtures/account-usage-scene.sh)
 shows how each summary of an account's usage leads: the chat footer's ring,
-the status bar's chip, and the rows of the composer's account picker and of
-the status bar's switcher. It gives two offline Codex accounts invented
+the status bar, and the rows of the composer's account picker and of the
+status bar's accounts menu. It gives two offline Codex accounts invented
 figures through the `tool-rows` peer: `first@invalid` has spent 95% of its
 5-hour window and 20% of its week, `second@invalid` 10% and 70%. Start with
 `--codex tool-rows --height 900`; a steps file runs `CAGENTS_EVIDENCE_TASK=$task
@@ -1289,7 +1293,7 @@ figures through the `tool-rows` peer: `first@invalid` has spent 95% of its
 session's width. It needs no seed: it links the second account, and for each
 theme in `THEMES` (default `light dark`) relaunches the app on fresh figures
 and captures the draft, the composer's picker opened with the account
-shortcut, and the switcher.
+shortcut, and the accounts menu.
 
 ### Usage history behind the cached figures
 
@@ -1306,9 +1310,9 @@ root.
 
 [`tests/fixtures/account-forecast-scene.sh`](../tests/fixtures/account-forecast-scene.sh)
 puts the two accounts of the usage summaries scene behind that history and
-captures what the forecasts show: the status bar's account popover, the
-Accounts pane, and the pane with the pointer over its chart where the side
-draws one. Start with `--codex tool-rows --width 1500 --height 900`; a steps
+captures what the forecasts show: the status bar's accounts menu, an
+account's details in it, the Accounts pane, and the pane with the pointer over
+its chart where the side draws one. Start with `--codex tool-rows --width 1500 --height 900`; a steps
 file runs `CAGENTS_EVIDENCE_TASK=$task
 "$tool/tests/fixtures/account-forecast-scene.sh" capture`. It needs no seed,
 and for each theme in `THEMES` (default `light dark`) relaunches the app on
@@ -1380,6 +1384,11 @@ without changing grants, so the Fable reset has nothing to refill and is shown
 as "nothing to refill yet" while the account reset stays available.
 Use `mode claude availability` to add paused, future, limit-required,
 unexplained and unknown-scope resets to the same inventory.
+`mode claude unread` answers both reset reads with HTTP 429 while usage still
+reads, so an account keeps its earlier resets as "couldn't be checked";
+`partly-unread` refuses only the reset list and still answers the read at a
+limit. Any other mode ends that. `mode claude many-limits` uses up the week on
+an account whose one reset clears every weekly limit.
 Codex then fails a turn only while ordinary usage is blocked; after a fake
 reset it emits an ordinary completed assistant reply, so the native flow can
 verify that work continues. Mode changes share the service's state lock.
@@ -1948,8 +1957,8 @@ through the native command palette. Its dedicated app-server `webSearch` item
 contains two invented results. It captures collapsed and expanded rows at the
 550px docked chat width. No web request is sent.
 
-Keep the native window at 1200x900: below the docked inspector's minimum
-workspace width it becomes an overlay that hides the transcript. Run `wide`
+Keep the native window at 1200x900: in a pane with no room to dock it, the
+inspector floats over a side of the transcript. Run `wide`
 then `narrow` once per session. The ancillary modes `web`, `coordination` and
 `diagnostics` each use a separate named workspace and can run independently;
 they need no core reasoning actor or close request. For a remote `pair`, its
@@ -2070,7 +2079,8 @@ its older `models` and `modes` lists. Run as `muse...` or with
 `FAKE_ACP_SHAPE=muse`, it copies Muse 1.4.24 instead: its four modes, a
 `-contributor` model beside each ordinary one, a reasoning option only on
 `muse-spark-1.2` (offering only `xhigh`), a two-word session name sent as
-soon as a session opens, and usage with no context size. Either shape lists
+soon as a session opens, which its session log marks as automatic, and usage
+with no context size. Either shape lists
 `/compact` and `/review` as its commands and `/commits`, `/solve-task` and
 `/writing-copy` as skills, in the one list ACP gives both. It ignores its
 arguments, so a launch recipe written for the real agent runs it unchanged,

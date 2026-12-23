@@ -224,7 +224,7 @@ fn a_pane_closed_elsewhere_takes_its_reopen_failure_with_it() {
     let mut app = super::super::tests::context_inspector_test_app(true);
     let card = app.workspace.focused().unwrap();
     let report = |card: CardId| {
-        TransientNotice::error("Could not reopen a conversation.")
+        TransientNotice::error(Raised::Background, "Could not reopen a conversation.")
             .with_details(format!("{card:?}"))
             .with_key(NoticeKey::ChatAttach(card))
     };
@@ -9968,7 +9968,7 @@ fn only_a_canonical_removal_reports_a_pane_closed_in_another_client() {
             if read == 0 {
                 let notice = format!("{:?}", app.status.take().expect("one notice"));
                 assert_eq!(
-                    notice.contains("closed in another client"),
+                    notice.contains("closed in another window"),
                     retired,
                     "{notice}"
                 );
@@ -10007,7 +10007,7 @@ fn refused_draft_publication_is_kept_without_claiming_another_client_closed_it()
         drop(app.reconcile_shared_views());
         assert!(app.card_state(card).unwrap().existence.is_open());
         assert_eq!(app.workspace.focused(), Some(card));
-        assert!(app.status.is_none(), "nothing was closed in another client");
+        assert!(app.status.is_none(), "nothing was closed in another window");
     }
     assert!(receiver.try_recv().is_err(), "a refusal is not republished");
     assert_eq!(

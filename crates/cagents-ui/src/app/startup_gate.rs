@@ -2019,6 +2019,7 @@ fn incomplete_notice(reason: &str) -> TransientNotice {
     let details = details.map(|details| details.trim_end_matches('.'));
     let mut chars = message.chars();
     let notice = TransientNotice::warning(
+        Raised::Background,
         chars
             .next()
             .map(|first| first.to_uppercase().chain(chars).collect::<String>())
@@ -2090,7 +2091,8 @@ fn inspect_existing_daemon(
 const RETAINED_NOTICE: &str = "The update couldn't reopen every saved session, so cagents is holding them as they were. Their original processes are still running, and nothing was closed or deleted. New conversations and terminals can start meanwhile. To end the hold, let the held sessions finish or close them, then run `cagents daemon stop` and reopen cagents. The update has not been verified.";
 
 fn retained_notice(detail: &str) -> TransientNotice {
-    TransientNotice::warning(RETAINED_NOTICE).with_details(bounded_detail(detail))
+    TransientNotice::warning(Raised::Background, RETAINED_NOTICE)
+        .with_details(bounded_detail(detail))
 }
 
 /// How the retained report begins, in every build that has written one.
@@ -2114,14 +2116,14 @@ pub(super) fn update_failure(message: &str) -> UpdateFailure {
     if grouped.to_lowercase().contains(RETAINED_LEAD) {
         return UpdateFailure {
             summary: "saved sessions could not be fully restored".to_owned(),
-            notice: TransientNotice::warning(RETAINED_NOTICE).with_details(grouped),
+            notice: TransientNotice::warning(Raised::Asked, RETAINED_NOTICE).with_details(grouped),
             #[cfg(test)]
             retained: true,
         };
     }
     let (text, details) = split_details(&grouped);
     let details = details.map(|details| details.trim_end_matches('.'));
-    let notice = TransientNotice::error(text);
+    let notice = TransientNotice::error(Raised::Asked, text);
     let notice = match details {
         Some(details) => notice.with_details(details),
         None => notice,

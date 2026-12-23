@@ -244,7 +244,7 @@ impl State {
         });
     }
 
-    pub(super) fn set_devices(&mut self, devices: Vec<crate::device::Device>) {
+    pub(in crate::app) fn set_devices(&mut self, devices: Vec<crate::device::Device>) {
         self.devices = std::iter::once("local".into())
             .chain(devices.iter().map(|device| device.name.clone()))
             .collect();
@@ -252,6 +252,11 @@ impl State {
             .into_iter()
             .map(|device| (device.name, device.host))
             .collect();
+    }
+
+    /// The SSH host saved for device `name`; this computer has none.
+    pub(in crate::app) fn host(&self, name: &str) -> Option<&str> {
+        self.device_hosts.get(name).map(String::as_str)
     }
 
     /// Whether the open file is Markdown, which can be previewed.
@@ -419,6 +424,14 @@ pub(super) fn open_device_window(
         device_update_ui::error_message(&output).as_deref(),
         device_update_ui::reachability(&output),
     ))
+}
+
+/// Opens this window's counterpart on device `name`, leaving this window
+/// open, and answers with its slot. One already open is brought forward.
+pub(in crate::app) fn open_counterpart(name: &str) -> Result<String, OpenFailure> {
+    open_device_window(name, Target::Switch(window_origin()))?
+        .map(|opened| opened.slot)
+        .ok_or_else(|| OpenFailure::Other(format!("Could not find the window for {name}.")))
 }
 
 /// Why device `name` did not open, given the reason its window reported:

@@ -37,6 +37,12 @@ object DesktopMark {
     val Chat: ImageVector @Composable get() = ImageVector.vectorResource(R.drawable.ic_mark_chat)
     val Plus: ImageVector @Composable get() = ImageVector.vectorResource(R.drawable.ic_mark_plus)
     val WorktreeAdd: ImageVector @Composable get() = ImageVector.vectorResource(R.drawable.ic_mark_worktree_add)
+    val Branch: ImageVector @Composable get() = ImageVector.vectorResource(R.drawable.ic_mark_branch)
+    val Diff: ImageVector @Composable get() = ImageVector.vectorResource(R.drawable.ic_mark_diff)
+    val PullRequest: ImageVector @Composable get() = ImageVector.vectorResource(R.drawable.ic_mark_pull_request)
+    val DraftPullRequest: ImageVector @Composable get() = ImageVector.vectorResource(R.drawable.ic_mark_pull_request_draft)
+    val MergedPullRequest: ImageVector @Composable get() = ImageVector.vectorResource(R.drawable.ic_mark_pull_request_merged)
+    val ClosedPullRequest: ImageVector @Composable get() = ImageVector.vectorResource(R.drawable.ic_mark_pull_request_closed)
 }
 
 /** A provider's mark, and whether it is drawn in the text's colour rather than its own. */

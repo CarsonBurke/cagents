@@ -1,28 +1,8 @@
 name: Script contracts
 
-# scripts/land-pr reads the base from a pull request's run: a run planned
-# against another, before a retarget, says nothing about the merge into main.
-run-name: ${{ github.base_ref && format('{0} (into {1})', github.event.pull_request.title, github.base_ref) }}
-
 # The first job of the suites' plan, with the source checks.
 # script-contracts-more.yml has the plan's other jobs.
 on:
-  pull_request:
-    # Neither the source checks nor a suite reads the website, the mobile
-    # clients or the guides, except for the files that suites declare. GitHub
-    # decides this without a runner. tests/script_contracts.py holds these
-    # paths to the plan, and scripts/land-pr refuses a pull request whose plan
-    # needs a job that did not run.
-    paths:
-      - "**"
-      - "!website/**"
-      - "!mobile/**"
-      - "!docs/**.md"
-      - "!*.md"
-      - "website/releases.json"
-      - "mobile/gradlew"
-      - "mobile/androidApp/build.gradle.kts"
-      - "docs/installation.md"
   push:
     branches:
       - main
@@ -32,9 +12,8 @@ permissions:
 
 concurrency:
   group: script-contracts-${{ github.ref }}
-  # A newer push supersedes a pull request's run. A started main run finishes;
-  # GitHub still replaces a main run that is only queued with the newest one.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # A started run finishes. Pushes made meanwhile share the next one: GitHub
+  # replaces a run that is only queued with the newest.
 
 env:
   RUSTUP_TOOLCHAIN: 1.93.0
@@ -42,9 +21,9 @@ env:
   PYTHONDONTWRITEBYTECODE: "1"
   CARGO_NET_OFFLINE: "true"
 
-# Every job checks out the event's own commit: for a pull request, its merge
-# result, which is also where GitHub reads this workflow from. Suites and the
-# sources they test therefore never come from different revisions.
+# Every job checks out the pushed commit, which is also where GitHub reads this
+# workflow from. Suites and the sources they test therefore never come from
+# different revisions.
 #
 # Each job works out its own part of the plan, which is the same in all of them.
 # A job to plan and another to sum up would each wait for a runner of their own.
@@ -63,13 +42,10 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
 
-      # A pull request runs the suites that test or read a file it changes, and
-      # all of them when it changes one that no suite declares. Every main push
-      # runs them all.
       - name: Plan this job
         id: plan
         run: |
-          units=$(python3 -I -B scripts/script-contracts plan --event "$GITHUB_EVENT_NAME" --job 1)
+          units=$(python3 -I -B scripts/script-contracts plan --job 1)
           printf 'units=%s\n' "$units" >> "$GITHUB_OUTPUT"
 
       - name: Refuse missing, symlinked or unlisted suites and bad shell syntax

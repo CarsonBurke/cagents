@@ -2136,7 +2136,7 @@ fn local_return_reports_peer_settings_changes_and_keeps_the_draft() {
         .recent()
         .find(|entry| entry.notice.key == Some(NoticeKey::ChatReturn(card)))
         .expect("the return reports why the terminal did not open");
-    assert!(notice.notice.answers_request);
+    assert_eq!(notice.notice.raised, Raised::Asked);
     assert!(
         notice
             .notice

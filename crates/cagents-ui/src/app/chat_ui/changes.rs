@@ -1370,7 +1370,10 @@ impl Cagents {
             return Task::none();
         }
         if !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&0) {
-            self.status = Some(TransientNotice::error("The reported file path is invalid."));
+            self.status = Some(TransientNotice::error(
+                Raised::Asked,
+                "That isn't a file's full path, so it can't be opened.",
+            ));
             return Task::none();
         }
         if self.refuse_in_deleting_worktree(&path) || self.refuse_card_elsewhere(target.card) {
@@ -1432,6 +1435,7 @@ impl Cagents {
             }
             Err(error) => {
                 self.status = Some(TransientNotice::failure(
+                    Raised::Asked,
                     "Couldn't open the file the agent reported. It may have been moved or deleted.",
                     error,
                 ));
