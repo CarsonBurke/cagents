@@ -348,7 +348,7 @@ impl Registry {
         if acknowledge_interrupted.is_none()
             && !behind
             && let Some(refusal) =
-                concurrency_refusal(tx, &origin_json, caller_run_limits(origin, limits))?
+                concurrency_refusal(tx, &origin_json, caller_run_limits(tx, origin, limits)?)?
         {
             return Err(AcceptanceError::LimitReached(refusal));
         }
@@ -537,23 +537,33 @@ pub(in crate::host::model) fn limit_reached(
     origin: &Origin,
     limits: Limits,
 ) -> Result<bool, String> {
-    Ok(concurrency_refusal(db, &encode(origin)?, caller_run_limits(origin, limits))?.is_some())
+    let limits = caller_run_limits(db, origin, limits)?;
+    Ok(concurrency_refusal(db, &encode(origin)?, limits)?.is_some())
 }
 
 impl Registry {
     /// Why the person could start no more agents now, if that is so. The
     /// daemon asks before it starts another for them.
     pub(crate) fn person_at_limit(&self) -> Result<Option<LimitReached>, String> {
-        let limits = caller_run_limits(&Origin::User, self.concurrency());
+        let limits = caller_run_limits(&self.db, &Origin::User, self.concurrency())?;
         concurrency_refusal(&self.db, &encode(&Origin::User)?, limits)
     }
 }
 
-fn caller_run_limits(origin: &Origin, mut limits: Limits) -> Limits {
-    if matches!(origin, Origin::Automation { .. }) {
+fn caller_run_limits(
+    db: &Connection,
+    origin: &Origin,
+    mut limits: Limits,
+) -> Result<Limits, String> {
+    if let Origin::Automation { id } = origin {
         limits.per_caller = limits.per_caller.min(MAX_CHILDREN);
+        // The runs that fill the total may themselves wait on the prompts it
+        // answers, and would then keep it waiting for good.
+        if super::super::automation_prompts::answers_prompts(db, *id)? {
+            limits.total = usize::MAX;
+        }
     }
-    limits
+    Ok(limits)
 }
 
 /// How a follow-up is refused when its agent's queue is full.

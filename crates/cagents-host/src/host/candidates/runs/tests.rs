@@ -473,7 +473,9 @@ fn a_part_names_the_account_its_conversation_moved_to() {
         let HostedSession::Chat(previous) = &source else {
             panic!("a part has a chat");
         };
-        registry.stop_agent_process(&source, items::now_ms()).unwrap();
+        registry
+            .stop_agent_process(&source, items::now_ms())
+            .unwrap();
         let mut successor = previous.clone();
         successor.id = TerminalId::new();
         assert!(

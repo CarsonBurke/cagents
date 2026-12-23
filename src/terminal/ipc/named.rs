@@ -1626,6 +1626,8 @@ mod tests {
                 on: false,
             }],
             left: Vec::new(),
+            deciding: Vec::new(),
+            retrying: Vec::new(),
         });
         let response = NamedEnvelope::new(
             305,

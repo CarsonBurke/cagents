@@ -1167,6 +1167,18 @@ impl Cagents {
                     browser.cursor = Some(cursor);
                 }
             }
+            BrowserEvent::Found { current, total } => {
+                if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id)
+                    && let Some(find) = &mut browser.find
+                {
+                    find.found(current, total);
+                }
+            }
+            BrowserEvent::Zoomed(percent) => {
+                if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
+                    browser.zoom = percent;
+                }
+            }
             BrowserEvent::Delegate(delegate) => match delegate {
                 DelegateRequest::ClipboardRead { id: request } => {
                     let Some(CardRuntime::Browser(browser)) = self.cards.get(&id) else {
@@ -1282,7 +1294,11 @@ impl Cagents {
                 // The page that asked is gone.
                 self.refuse_browser_clipboard_read(id);
                 tasks.push(self.browser_menu_document_started(id));
+                tasks.push(self.update_browser_view(id, browser_view::Action::CloseFind));
                 self.browser_document_started(id, arrival);
+            }
+            BrowserEvent::Dialog(dialog) => {
+                tasks.push(self.browser_dialog_changed(id, dialog));
             }
             BrowserEvent::ContextMenu(menu) => tasks.push(self.open_browser_menu(id, menu)),
             BrowserEvent::ContextMenuGone(menu) => {
