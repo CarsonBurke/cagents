@@ -49,6 +49,7 @@ person.
 | A device window, connected to a second daemon on the same computer | [The fixture device](#a-device), `fixture-device`, reached through the fixture's offline `ssh` |
 | A device with projects and agent histories of its own, for Resume chat in a device window | `native-evidence seed-device fixture-device --profile website --seed 5`; see [A device](#a-device) |
 | A day of ten things handed to agents: a usage limit, a restart, a conflict, failed checks and two reviewers' "no", until all ten are merged; or ten things spread over three accounts | [`tests/fixtures/factory-day.py`](#a-day-of-ten-things-handed-over), run over plain SSH with a matched `cagents` and `cagentsd`; it needs no compositor |
+| A chat that carries on by itself, once, when the agents it started end: over a daemon restart, after a Stop, and when one fails or asks | [`tests/fixtures/agents-done.py`](#a-chat-that-goes-on-when-its-agents-end), run over plain SSH with a matched `cagents` and `cagentsd`; it needs no compositor |
 | Test a script's contract without a compositor or Cargo | The stubbed Python suites in `tests/*.py`, such as `tests/native_evidence.py` |
 
 From a terminal or chat that cagents hosts, your shell carries
@@ -672,6 +673,37 @@ how much of the first account's week expired unused and whether a reset was spen
 `accounts` has the agents and helpers each carried. What an hour's work costs is
 the script's own rule, which its header states with every number's meaning, so
 compare two builds with it rather than reading the percentages as a provider's.
+
+## A chat that goes on when its agents end
+
+[`tests/fixtures/agents-done.py`](../tests/fixtures/agents-done.py) has a chat start
+three agents and rest, and checks that it is told once of each batch of ends, and of
+nothing after a Stop. Its header lists the scenes. It opens no window, so it takes no
+native session slot. Run it from a person's shell on the build host with a `cagents`
+and `cagentsd` built together:
+
+```sh
+tests/fixtures/agents-done.py run --binaries DIR
+tests/fixtures/agents-done.py run --binaries DIR --scene down --quiet 12
+```
+
+It reads the daemon's own records, prints each scene's `problems` as JSON and exits 1
+if there are any. All five scenes take about seven minutes, most of it waiting to see
+that nothing more comes. `--keep` leaves the root in place, whose `commands.log` has
+every command with its answer.
+
+`--live` runs three of the scenes with a real Claude Code on Haiku at low effort. It
+uses a login of its own: `prepare` makes the root and prints the command with which a
+person signs in there once.
+
+```sh
+tests/fixtures/agents-done.py prepare --live "$(command -v claude)" --root DIR
+tests/fixtures/agents-done.py run --live "$(command -v claude)" --root DIR --binaries DIR
+```
+
+For a picture of the chat as the person finds it afterwards, run
+`tests/fixtures/agents-done-scene.sh` as the steps file of a
+[native-evidence](development.md#native-evidence) session.
 
 ## An offline GitHub
 
