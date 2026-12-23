@@ -1341,10 +1341,18 @@ impl Cagents {
                             .worktrees()
                             .map(|(_, worktree, path)| (worktree, path))
                             .collect::<Vec<_>>(),
+                        false,
                     ),
                 );
             }
         } else {
+            let working = dialog
+                .targets
+                .iter()
+                .filter_map(|target| target.consent.as_ref())
+                .flat_map(|consent| consent.working_agents(&self.sidebar_state))
+                .collect::<Vec<_>>();
+            rows.extend(self.stopped_cards(&working).map(super::notice_warning));
             let (cascade, note) = self.group_cascade(dialog);
             rows.extend(cascade.map(super::notice_body));
             rows.push(super::notice_detail(note));
