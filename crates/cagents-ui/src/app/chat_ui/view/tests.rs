@@ -8219,7 +8219,7 @@ fn inspector_saved_admission_actions_clear_the_floating_toggle() {
 }
 
 #[test]
-fn inspector_overlay_fills_its_pane_and_escape_restores_the_retained_toggle_focus() {
+fn an_inspector_floats_over_a_side_of_its_pane_and_escape_restores_the_retained_toggle_focus() {
     use iced::advanced::widget::{Operation, operation};
     use iced::futures::StreamExt;
     use iced::runtime::user_interface::{Cache, UserInterface};
@@ -8331,10 +8331,11 @@ fn inspector_overlay_fills_its_pane_and_escape_restores_the_retained_toggle_focu
         );
         assert_eq!(focused, Some(card_control_id(card, "inspector.toggle")));
         let bounds = bounds.expect("actual overlay panel");
+        let floating = crate::layout_metrics::INSPECTOR_FLOATING_WIDTH;
         assert_eq!(
             (bounds.x, bounds.width),
-            (0.0, width),
-            "overlay fills the pane"
+            (width - floating, floating),
+            "the inspector leaves the rest of the pane in view"
         );
         let closed = app.update(Message::KeyEvent {
             event: coded_key(keyboard::key::Named::Escape, keyboard::key::Code::Escape),

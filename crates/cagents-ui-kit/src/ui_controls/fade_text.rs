@@ -257,6 +257,15 @@ impl<'a> FadeText<'a> {
         }
     }
 
+    /// A [`design::section_heading`].
+    pub fn section_heading(content: impl Into<Cow<'a, str>>) -> Self {
+        fade_text(content)
+            .size(design::TEXT_DESCRIPTION)
+            .line_height(LineHeight::Absolute(design::LINE_DESCRIPTION.into()))
+            .font(design::section_heading_font())
+            .class(cosmic::theme::Text::Custom(design::muted_text))
+    }
+
     pub fn size(mut self, size: impl Into<Pixels>) -> Self {
         self.size = Some(size.into().0);
         self

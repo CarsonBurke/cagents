@@ -95,10 +95,9 @@ impl InspectorWidths {
     /// wide to `width`: the inspector is `width` wide there, and the others
     /// change as little as that allows.
     pub(in crate::app) fn dragged(self, pane: f32, place: Place, width: f32) -> Self {
-        let width = width.round().clamp(
-            design::INSPECTOR_MIN_WIDTH,
-            Self::most(pane, place).round(),
-        );
+        let width = width
+            .round()
+            .clamp(design::INSPECTOR_MIN_WIDTH, Self::most(pane, place).round());
         let mut next = self;
         if width == self.width(pane, place) {
             return next;
@@ -109,7 +108,8 @@ impl InspectorWidths {
             return next;
         }
         let part = pane * self.fit.share;
-        let share = (width / pane).clamp(*InspectorFit::SHARES.start(), *InspectorFit::SHARES.end());
+        let share =
+            (width / pane).clamp(*InspectorFit::SHARES.start(), *InspectorFit::SHARES.end());
         if part >= self.widest {
             // A pane with room to spare: how wide any inspector gets.
             next.widest = width;
@@ -211,9 +211,15 @@ mod tests {
             let mut pane = DOCK_WIDTH;
             while pane < 2600.0 {
                 let width = docked(widths, pane);
-                assert!((0.0..=1.0).contains(&(width - last)), "{pane}: {last} {width}");
+                assert!(
+                    (0.0..=1.0).contains(&(width - last)),
+                    "{pane}: {last} {width}"
+                );
                 assert_eq!(width, width.round());
-                assert!(pane - width >= PANE_CONTENT_MIN_WIDTH - 0.5, "{pane}: {width}");
+                assert!(
+                    pane - width >= PANE_CONTENT_MIN_WIDTH - 0.5,
+                    "{pane}: {width}"
+                );
                 last = width;
                 pane += 0.5;
             }
@@ -243,7 +249,11 @@ mod tests {
         }
         let to = widths(380.0).dragged(1660.0, Place::Docked, 460.0);
         assert_eq!(docked(to, 2300.0), 460.0);
-        assert_eq!(docked(to, 766.0), 240.0, "and a wide one leaves a split alone");
+        assert_eq!(
+            docked(to, 766.0),
+            240.0,
+            "and a wide one leaves a split alone"
+        );
     }
 
     #[test]
@@ -273,7 +283,12 @@ mod tests {
 
     #[test]
     fn a_floating_inspector_leaves_part_of_its_pane_in_view() {
-        for (pane, expected) in [(590.0, 300.0), (340.0, 300.0), (300.0, 260.0), (180.0, 180.0)] {
+        for (pane, expected) in [
+            (590.0, 300.0),
+            (340.0, 300.0),
+            (300.0, 260.0),
+            (180.0, 180.0),
+        ] {
             assert_eq!(widths(380.0).width(pane, Place::Floating), expected);
         }
         let to = widths(380.0).dragged(553.0, Place::Floating, 240.0);

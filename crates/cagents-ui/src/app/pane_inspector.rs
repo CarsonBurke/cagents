@@ -1611,9 +1611,10 @@ impl Cagents {
         // handle shows only while it is pointed at, held or focused.
         .quiet();
         widget::container(splitter)
-            .padding(Padding::ZERO.right(
-                (width * progress - (CARD_GAP + crate::splitter::WIDTH) / 2.0).max(0.0),
-            ))
+            .padding(
+                Padding::ZERO
+                    .right((width * progress - (CARD_GAP + crate::splitter::WIDTH) / 2.0).max(0.0)),
+            )
             .align_x(Alignment::End)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -1668,12 +1669,12 @@ impl Cagents {
         // Only the card stops the pointer; below it, an overlay's scrim
         // takes the press.
         widget::container(crate::interaction::opaque(surface))
-        .id(card_control_id(card, "inspector.panel"))
-        .padding(Padding::ZERO.top(CARD_GAP).bottom(CARD_GAP).right(trailing))
-        .align_y(Alignment::Start)
-        .width(width)
-        .height(Length::Fill)
-        .into()
+            .id(card_control_id(card, "inspector.panel"))
+            .padding(Padding::ZERO.top(CARD_GAP).bottom(CARD_GAP).right(trailing))
+            .align_y(Alignment::Start)
+            .width(width)
+            .height(Length::Fill)
+            .into()
     }
 }
 

@@ -703,9 +703,7 @@ impl Cagents {
                 self.resize_pane_inspector(card, width);
                 Task::none()
             }
-            InspectorAction::SetOpen { card, open: false } => {
-                self.close_pane_inspector(card)
-            }
+            InspectorAction::SetOpen { card, open: false } => self.close_pane_inspector(card),
             InspectorAction::SetOpen { card, open: true } => {
                 self.set_pane_inspector_open(card, true)
             }

@@ -1932,8 +1932,8 @@ through the native command palette. Its dedicated app-server `webSearch` item
 contains two invented results. It captures collapsed and expanded rows at the
 550px docked chat width. No web request is sent.
 
-Keep the native window at 1200x900: below the docked inspector's minimum
-workspace width it becomes an overlay that hides the transcript. Run `wide`
+Keep the native window at 1200x900: in a pane with no room to dock it, the
+inspector floats over a side of the transcript. Run `wide`
 then `narrow` once per session. The ancillary modes `web`, `coordination` and
 `diagnostics` each use a separate named workspace and can run independently;
 they need no core reasoning actor or close request. For a remote `pair`, its
