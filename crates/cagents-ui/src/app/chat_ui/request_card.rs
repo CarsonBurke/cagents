@@ -65,6 +65,9 @@ pub(super) struct Card {
 /// A plan's Markdown, parsed once when it arrives.
 pub(super) struct Plan {
     pub(super) items: Arc<[cosmic::widget::markdown::Item]>,
+    /// Whether it is shown as it was written, since its Markdown would leave
+    /// some of it out.
+    pub(super) as_written: bool,
     /// Its fences, highlighted when it was parsed.
     pub(super) fences: crate::code_fence::Fences,
 }
@@ -195,10 +198,18 @@ impl Card {
         let shown = |text: &str| spelled_out(text).into_owned();
         let description = shown(&request.description);
         let plan = (request.kind == chat::RequestKind::Plan).then(|| {
-            let items = crate::code_fence::parse(&description);
+            let drawable = plan_text::drawable(&description);
+            let items = match &drawable {
+                Some(source) => crate::code_fence::parse(source),
+                None => Arc::from([crate::code_fence::as_typed(&description)]),
+            };
             let mut fences = crate::code_fence::Fences::default();
             fences.sync(theme, [&items]);
-            Plan { items, fences }
+            Plan {
+                items,
+                as_written: drawable.is_none(),
+                fences,
+            }
         });
         let subject = request.subject.as_deref().map(|subject| chat::Subject {
             heading: shown(&subject.heading),

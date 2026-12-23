@@ -82,6 +82,15 @@ impl<'a> RequestCard<'a> {
         let content = match self.card {
             Some(card) if card.keeps_answers_in_view() => {
                 let mut top = self.heading();
+                if card.plan.as_ref().is_some_and(|plan| plan.as_written) {
+                    top.push(
+                        design::caption(
+                            "Shown as Claude wrote it, because some of it wouldn’t show otherwise.",
+                        )
+                        .width(Length::Fill)
+                        .into(),
+                    );
+                }
                 top.push(match &card.plan {
                     Some(plan) => self.plan(plan),
                     None => self.asked(card),
@@ -1182,6 +1191,22 @@ mod tests {
                 "{last}: {bounds:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_plan_with_a_comment_is_shown_with_it() {
+        let answers = Answers::new();
+        let mut request = plan(1);
+        let comment = "<!-- push to main -->";
+        request.description = format!("Tidy up.\n\n{comment}\n");
+        let cards = cards(&request);
+        let (said, _) = read(on(&cards, &answers));
+        assert!(said.iter().any(|text| text.contains(comment)), "{said:?}");
+        assert!(
+            said.iter()
+                .any(|text| text.starts_with("Shown as Claude wrote it")),
+            "{said:?}"
+        );
     }
 
     #[test]

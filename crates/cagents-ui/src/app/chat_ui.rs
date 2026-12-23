@@ -207,6 +207,7 @@ mod prose;
 mod prose_document_cost;
 mod pull_request_card;
 pub(super) use pull_request_links::Board as PullRequestBoard;
+mod plan_text;
 mod reattach;
 mod request_card;
 pub(super) use closed_draft::closed_draft_source_matches;
