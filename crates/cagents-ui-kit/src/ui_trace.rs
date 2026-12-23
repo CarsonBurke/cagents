@@ -8,7 +8,7 @@
 //! the totals. It also counts what made the window lay itself out again after
 //! an event, by the code that invalidated the layout. Each window also gives the work and pacing of the frames the
 //! shell presented, from the vendored runtime's frame hook. It also logs each
-//! call over [`SLOW`] as it returns and each frame over [`SLOW_FRAME`] with what
+//! call over [`SLOW`] as it returns and each frame over `SLOW_FRAME` with what
 //! filled it, and, through [`latency_to_next_frame`], how long an input took to reach the screen. Times are
 //! wall-clock time on the UI thread. A nested `update` counts towards the
 //! outermost one. Overlays lay out and draw outside the root, as do the
@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 /// A single call this long is logged as it returns.
 const SLOW: Duration = Duration::from_millis(50);
 /// A frame that took the UI thread this long is logged with what filled it.
+#[cfg(any(test, feature = "development"))]
 const SLOW_FRAME: Duration = Duration::from_millis(100);
 const WINDOW: Duration = Duration::from_secs(5);
 /// How much of a message's `Debug` output is formatted to name it.
