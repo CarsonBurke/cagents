@@ -2021,6 +2021,8 @@ fn observed_half<T>(result: Result<Option<T>, ()>) -> Half<T> {
 #[cfg(feature = "host")]
 struct ForegroundEvidence {
     hint: Half<(Option<String>, Option<reports::ReportedSession>)>,
+    /// Present when `hint` was found.
+    hint_source: Option<HintSource>,
     agent: Half<AgentProcess>,
 }
 
@@ -2029,6 +2031,7 @@ impl ForegroundEvidence {
     fn missing() -> Self {
         Self {
             hint: Half::Missing,
+            hint_source: None,
             agent: Half::Missing,
         }
     }
@@ -2036,6 +2039,7 @@ impl ForegroundEvidence {
     fn failed() -> Self {
         Self {
             hint: Half::Failed,
+            hint_source: None,
             agent: Half::Failed,
         }
     }
@@ -2048,6 +2052,13 @@ impl ForegroundEvidence {
 
     fn merge(&mut self, child: Self) {
         self.hint.merge(child.hint);
+        self.hint_source = match (self.hint_source, child.hint_source) {
+            (Some(one), Some(other)) => Some(HintSource {
+                shown: one.shown || other.shown,
+                ..one
+            }),
+            (one, other) => one.or(other),
+        };
         self.agent.merge(child.agent);
     }
 }
@@ -2059,6 +2070,18 @@ fn foreground_group(pid: libc::pid_t) -> Option<i32> {
     }
     let (group, _) = ProcessView::native(pid).identity()?;
     Some(group)
+}
+
+/// What a resume hint was read from.
+#[cfg(feature = "host")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HintSource {
+    /// The agent, or the launcher that started it and waits for it.
+    pub process: AgentProcessIdentity,
+    /// The process showed the conversation the hint names, as by a file it
+    /// holds. Otherwise only its command line may name one, which it can have
+    /// left since.
+    pub shown: bool,
 }
 
 /// Both kinds of foreground evidence, resolved from a single descent.
@@ -2084,9 +2107,9 @@ pub fn foreground_observation(
     pid: libc::pid_t,
     base: &LaunchRecipe,
     reports: &[reports::Report],
-) -> ForegroundObservation {
+) -> (ForegroundObservation, Option<HintSource>) {
     let Some(group) = foreground_group(pid) else {
-        return ForegroundObservation::default();
+        return Default::default();
     };
     let evidence = walk_foreground(
         &ProcessView::native,
@@ -2100,11 +2123,13 @@ pub fn foreground_observation(
         },
     );
     let (hint, reported_session) = evidence.hint.resolve().ok().flatten().unwrap_or_default();
-    ForegroundObservation {
+    let source = hint.as_ref().and(evidence.hint_source);
+    let observation = ForegroundObservation {
         hint,
         agent: evidence.agent.resolve().ok().flatten(),
         reported_session,
-    }
+    };
+    (observation, source)
 }
 
 /// The environment that decides which permission mode an agent CLI runs in,
@@ -2337,6 +2362,13 @@ fn walk_foreground(
     if launch.recognized.is_none() {
         return evidence;
     }
+    // It outlives the child, and is then recognized by itself.
+    if let Some(source) = &mut evidence.hint_source {
+        source.process = AgentProcessIdentity {
+            pid,
+            start: launch.start,
+        };
+    }
     // A half a child already answered is never re-observed here: the deepest
     // owner of the conversation still wins, exactly as before.
     let observe_hint = request.hint.is_some() && matches!(evidence.hint, Half::Missing);
@@ -2371,7 +2403,13 @@ fn walk_foreground(
                     runtime_environment,
                     reported.as_ref(),
                 );
-                recovery_evidence(hint, reported)
+                let shown = matches!(hint, Ok(Some((_, true))));
+                let hint = recovery_evidence(hint.map(|hint| hint.map(|(hint, _)| hint)), reported);
+                evidence.hint_source = matches!(hint, Half::Found(_)).then_some(HintSource {
+                    process: AgentProcessIdentity { pid, start },
+                    shown,
+                });
+                hint
             }
             None => Half::Failed,
         };
@@ -2414,6 +2452,7 @@ fn recovery_evidence(
     }
 }
 
+/// The hint, and whether the process showed the conversation it names.
 #[cfg(feature = "host")]
 fn recovery_observation(
     view: &ProcessView,
@@ -2422,7 +2461,7 @@ fn recovery_observation(
     start: u64,
     runtime_environment: bool,
     reported: Option<&reports::ReportedSession>,
-) -> Result<Option<String>, ()> {
+) -> Result<Option<(String, bool)>, ()> {
     let launch = Provider::normalize_launch(raw).ok_or(())?;
     let identity = if let Some(reported) = reported {
         Some(if reported.saved {
@@ -2436,7 +2475,10 @@ fn recovery_observation(
         Some(SessionIdentity::Ambiguous)
     };
     let Some(identity) = identity else {
-        return observed_hint_from_launch(&launch).map(Some).ok_or(());
+        return match observed_hint_from_launch(&launch) {
+            Some(hint) => Ok(Some((hint, false))),
+            None => Err(()),
+        };
     };
     // An option the resume cannot carry is no reason to forget the agent.
     let bound = match &identity {
@@ -2446,7 +2488,10 @@ fn recovery_observation(
         SessionIdentity::Ambiguous => None,
     };
     if let Some(bound) = bound {
-        return observed_hint_from_launch(&bound).map(Some).ok_or(());
+        return match observed_hint_from_launch(&bound) {
+            Some(hint) => Ok(Some((hint, true))),
+            None => Err(()),
+        };
     }
     // Recognition still exposes activation, but never stale resume authority.
     // Rerunning the launch is still sound when the conversation it names, if
@@ -2458,7 +2503,7 @@ fn recovery_observation(
         recipe: launch,
     })
     .map_err(|_| ())?;
-    Ok((hint.len() <= MAX_HINT_BYTES).then_some(hint))
+    Ok((hint.len() <= MAX_HINT_BYTES).then_some((hint, confirmed)))
 }
 
 #[cfg(all(test, feature = "host"))]

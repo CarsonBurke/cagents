@@ -280,7 +280,8 @@ impl Cagents {
             }
         };
         self.start_in_remembered_permission_mode(&mut session);
-        let snapshot = self.chat_draft_snapshot(provider);
+        let snapshot = self.chat_draft_snapshot(provider, &session.launch.recipe);
+        let unlisted = self.unlisted_preference(provider, &snapshot);
         let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
             return Task::none();
         };
@@ -291,6 +292,7 @@ impl Cagents {
             "moved an untouched draft off a provider that isn't installed"
         );
         runtime.snapshot = Arc::new(snapshot);
+        runtime.unlisted_preference = unlisted;
         runtime.set_session(session.clone());
         runtime.model_picker = None;
         runtime.close_account_picker();
@@ -1358,7 +1360,9 @@ impl Cagents {
         self.chat_ui.capacity_offers.remove(&card);
         self.chat_ui.blocked_starts.remove(&card);
         self.chat_ui.blocked_details.remove(&card);
-        let mut snapshot = self.chat_draft_snapshot(session.launch.provider);
+        let mut snapshot =
+            self.chat_draft_snapshot(session.launch.provider, &session.launch.recipe);
+        let unlisted = self.unlisted_preference(provider, &snapshot);
         // A reservation can arrive before the peer's started descriptor.
         // Hold the previous choice through that gap without applying it to
         // an unstarted descriptor with a different identity.
@@ -1393,6 +1397,7 @@ impl Cagents {
         );
         runtime.draft_model_chosen = model_chosen;
         runtime.tool_groups_expanded = self.settings.chat_expand_tool_groups;
+        runtime.unlisted_preference = unlisted;
         self.restore_saved_draft(card, &mut runtime);
         // Nothing runs, so there is nothing for the lifecycle to hydrate or
         // hibernate: the card is whole as it stands.

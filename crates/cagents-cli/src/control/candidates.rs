@@ -530,7 +530,7 @@ mod tests {
                 "--description-file",
                 "two",
             ],
-            vec!["comment", ID],
+            vec!["comment", ID, "hello", "--file", "comment.md"],
             vec!["close", ID],
             vec!["feedback", ID, "hello"],
             vec!["feedback", ID, "--author", "--new-session", "hello"],
@@ -559,6 +559,16 @@ mod tests {
         assert!(parse(&["list", "--limit", &MAX_LIMIT.to_string()]).is_ok());
         assert!(parse(&["list", "--limit", &(MAX_LIMIT + 1).to_string()]).is_err());
         assert!(parse(&["update", ID, "--title", "Changed", "--description", ""]).is_ok());
+        let CandidateCommand::Feedback(arguments) = parse(&["feedback", ID, "--author"]).unwrap()
+        else {
+            panic!("expected feedback");
+        };
+        assert!(
+            feedback(arguments)
+                .unwrap_err()
+                .message
+                .contains("--review-file")
+        );
     }
 
     #[test]

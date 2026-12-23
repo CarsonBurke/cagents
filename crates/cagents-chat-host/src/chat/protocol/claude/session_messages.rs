@@ -1364,6 +1364,7 @@ impl Claude {
                                         .unwrap_or(description)
                                 }),
                                 reference,
+                                steered: false,
                             },
                             content => content,
                         },
@@ -1389,6 +1390,7 @@ impl Claude {
                                 reference: None,
                                 path: String::new(),
                                 description: format!("Claude document: {title}"),
+                                steered: false,
                             },
                             started_at: None,
                             at: None,

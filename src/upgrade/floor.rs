@@ -64,6 +64,13 @@ impl StoppedQueue {
         &self.original == source || &self.current == source
     }
 
+    /// Read as bytes, like the record around it, so its messages are compiled
+    /// for one JSON reader.
+    #[cfg(any(feature = "host", test))]
+    fn queue(&self) -> Result<ExitedQueue, String> {
+        serde_json::from_slice(self.queue.get().as_bytes()).map_err(|error| error.to_string())
+    }
+
     fn belongs_to(&self, record: &Record) -> bool {
         self.original.id == self.current.id
             && self.original.proof.as_ref() == Some(&record.source)
@@ -1509,12 +1516,10 @@ impl Record {
             .iter()
             .find(|saved| saved.names(source) && saved.belongs_to(self))
         {
-            return serde_json::from_str(saved.queue.get())
-                .map(Some)
-                .map_err(|error| error.to_string());
+            return saved.queue().map(Some);
         }
         self.read_queue_companion(root, source)?
-            .map(|saved| serde_json::from_str(saved.queue.get()).map_err(|error| error.to_string()))
+            .map(|saved| saved.queue())
             .transpose()
     }
 

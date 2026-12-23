@@ -134,16 +134,28 @@ fn hosting_agents(host: &SharedHost) -> bool {
         .any(|session| session.provider.is_some())
 }
 
+/// The accounts routing compares. New work leaves the reader's default once
+/// it runs out, so its provider is read too, unless that account is the only
+/// one there is.
 fn candidates(registry: &Registry, homes: Option<&Homes>) -> Vec<Account> {
+    let accounts = registry.accounts(homes);
+    let routed = |provider| {
+        registry.automatic(provider)
+            || accounts
+                .iter()
+                .filter(|account| account.provider == provider)
+                .nth(1)
+                .is_some()
+    };
     let mut seen = BTreeSet::new();
-    registry
-        .accounts(homes)
-        .into_iter()
+    accounts
+        .iter()
         .filter(|account| {
             Account::PROVIDERS.contains(&account.provider)
-                && registry.automatic(account.provider)
+                && routed(account.provider)
                 && account.cache_key().is_some_and(|key| seen.insert(key))
         })
+        .cloned()
         .collect()
 }
 
@@ -205,6 +217,30 @@ mod tests {
         process::CommandSpec,
     };
     use std::path::PathBuf;
+
+    #[test]
+    fn a_default_is_read_only_beside_accounts_its_work_can_leave_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let codex = Account::system(Provider::Codex);
+        let mut registry = Registry::default();
+        for provider in Account::PROVIDERS {
+            registry.set_default(&Account::system(provider));
+        }
+        assert!(candidates(&registry, None).is_empty());
+
+        let home = dir.path().join("codex");
+        std::fs::create_dir(&home).unwrap();
+        let key = uuid::Uuid::new_v4();
+        registry
+            .link(Provider::Codex, key, home.clone(), None, None, 0)
+            .unwrap();
+        let read: BTreeSet<_> = candidates(&registry, None)
+            .iter()
+            .map(Account::id)
+            .collect();
+        let other = Account::linked(Provider::Codex, key, home);
+        assert_eq!(read, BTreeSet::from([codex.id(), other.id()]));
+    }
 
     #[test]
     fn automatic_accounts_refresh_on_the_daemon_schedule_only_while_hosting_agents() {
@@ -307,7 +343,10 @@ mod tests {
         store
             .update(|registry| registry.set_default(&codex))
             .unwrap();
-        assert!(tick(start, &mut next).is_empty(), "no Automatic providers");
+        assert!(
+            tick(start, &mut next).is_empty(),
+            "every provider's work has one account to run on"
+        );
 
         store
             .update(|registry| registry.set_automatic(Provider::Codex))

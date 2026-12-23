@@ -31,6 +31,7 @@ person.
 | A saved Claude conversation the reader steered, to resume | [`tests/fixtures/claude-steered-history.py`](../tests/fixtures/claude-steered-history.py)` PROJECT`, run in a session's fixture with `scripts/native-evidence env python3 ...`; the steer is saved as Claude Code saves one, as an attachment rather than a message |
 | A long saved chat for paging backward and forward | [`tests/fixtures/claude-long-history.py`](../tests/fixtures/claude-long-history.py)` PROJECT`, run through `scripts/native-evidence env python3 ...`; 260 numbered exchanges exceed the retained history window |
 | Many agents at once: eight Claude chats streaming for ten minutes, three side by side | [`tests/fixtures/streaming-chats-scene.sh`](performance.md#many-streaming-chats); its header lists its commands |
+| Answered Claude exchanges folding under their Worked for line, with a background helper that is still working, Find inside a fold, or a long conversation going on below a reader who has scrolled back: the helper finishing, and messages arriving after a turn they steered, with what moved on screen printed | [`tests/fixtures/worked-fold-scene.sh`](../tests/fixtures/worked-fold-scene.sh)` [reading]`; in a remote `pair`, a steps file containing `CAGENTS_EVIDENCE_TASK=$task "$tool/tests/fixtures/worked-fold-scene.sh" reading`. Its header lists its shots |
 | A Codex chat that answers offline, with tool rows, subagent errors or terminal escapes | A [Codex peer](#an-offline-codex), installed by `native-evidence start SIDE --codex PEER` |
 | Real Codex app-server ownership, saved-history loading or socket behaviour | [An isolated real executable](#a-real-codex-in-the-fixture), selected by `native-evidence start SIDE --codex-executable /absolute/path/to/codex` |
 | The status bar's phone popover: paired phones, a connected phone, Tailscale up or down, no SSH server | [The phone host marker](#phone-connection-states), `home/.cagents-fixture-mobile-host`, and the fixture HOME's own `.ssh/authorized_keys` |
@@ -1234,21 +1235,23 @@ reply by up to 30 seconds, so the send can wait, be cancelled, or time out.
 If `fixture-rate-limits-audit` exists, the peer appends one line at the start
 of each stdio usage read.
 
-To make that switch meet a busy daemon, create `.cagents-fixture-hold-preflight`
-in the fixture `HOME` and run `cli daemon preflight`; its client gives up
-after a few seconds. A debug daemon whose `HOME` is inside a native-evidence
-task keeps that preflight in ordinary admission while the file exists, for at
-most two minutes, as a slow request would, so a switch sent meanwhile waits at
-the control gate for its deadline and is refused there. A marker reading
-`exclusive` holds the daemon as a long operation such as an update does, so
-even the switch's connection waits. Remove the file to
-free the daemon. Release builds and any other home ignore it.
+To make that switch meet a busy daemon, create `.cagents-fixture-hold-switch`
+in the fixture `HOME`. In a debug daemon whose `HOME` is inside a
+native-evidence task, a switch that arrives while the file exists finds the
+control gate held, as by a long operation such as an update, for at most two
+minutes: it waits there for its deadline and is refused. To have the daemon
+busy before the switch reaches it, so that even its connection waits, write
+`exclusive` to `.cagents-fixture-hold-preflight` instead and run `cli daemon
+preflight`; its client gives up after a few seconds, and the daemon keeps the
+gate held. Without that word the preflight is held as a slow ordinary request,
+which only requests that need the daemon to themselves wait for. Remove the
+file to free the daemon. Release builds and any other home ignore both.
 [`tests/fixtures/account-switch-busy-scene.sh`](../tests/fixtures/account-switch-busy-scene.sh)
 prepares both accounts and plays the refused switch, sending again once the
 daemon is free; see the script for its seed and the exit variant. With
 `CANCEL=1` the scene cancels the waiting send instead, checks that the message
 is still in the composer with nothing reported, frees the daemon and sends it
-again. With the `exclusive` marker that cancel lands before the switch reached
+again. With `VARIANT=exclusive` that cancel lands before the switch reached
 the daemon; otherwise the daemon withdraws the switch it was holding.
 
 A switch the daemon refuses for a reason of its own needs no hold. Its
@@ -2189,7 +2192,8 @@ agy keeps (`brain/ID/.system_generated/logs/transcript.jsonl`), which
 delegates, each message also opens subagent conversations' databases
 (`FAKE_AGY_SUBAGENTS` of them, 3 unless set) that stay open without a
 presence lock. It refuses a `--conversation`, `--resume` or `-r` value that
-is not a UUID. Every other launch,
+is not a UUID. `/release` lets go of the lock while `agy` keeps running, as an
+agent on its way out briefly does. Every other launch,
 `agy acp` among them, goes on to `bin/agy-acp`. There is also a
 `bin/muse` that runs `muse-upstream` behind root options as a reader's own
 wrapper might. Each keeps its sessions in the fixture's `acp/agy` or

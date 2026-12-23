@@ -571,12 +571,26 @@ impl Runtime {
             }
         }
         self.set_source_clock(source_clock);
+        // Against the turn last presented rather than the last snapshot, as
+        // one can begin while nothing is.
+        if snapshot.turn_generation != self.settled_generation {
+            self.settled_generation = snapshot.turn_generation;
+            self.settled_folds = self
+                .turns
+                .iter()
+                .filter_map(|turn| Some(turn.fold.as_ref()?.key.clone()))
+                .collect();
+        }
         let turns = (grouping_dirty
             || plan_was_pinned != view::pinned_plan(&snapshot, self.plan_turn).is_some()
             || working_on_newest(&self.snapshot) != working_on_newest(&snapshot)
             || !turn::same_structure(&self.snapshot.items, &snapshot.items)
             || !same_agents(&self.snapshot.subagents, &snapshot.subagents))
-        .then(|| self.transcript_turns(&snapshot));
+        .then(|| {
+            let mut turns = self.transcript_turns(&snapshot);
+            self.keep_folds_in_view(&mut turns, &snapshot.items);
+            turns
+        });
         if let Some(turns) = &turns {
             carry_step_disclosures(
                 &mut self.opened,

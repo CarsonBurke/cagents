@@ -1693,14 +1693,28 @@ fn dispatch(
                 )
             })?
     } else {
-        let account = selected_account(&accepted.agent.spec).map_err(before)?;
+        let spec = &accepted.agent.spec;
+        let accounts = account_selection::AccountSelection::installation().map_err(before)?;
+        let account = accounts.select(spec).map_err(before)?;
         let mut session = chat::fresh_session(
-            accepted.agent.spec.provider,
+            spec.provider,
             TerminalId::new(),
-            accepted.agent.spec.target.directory.clone(),
+            spec.target.directory.clone(),
             &account,
         )
         .map_err(before)?;
+        // A project's own account isn't recorded: every check reads that
+        // choice anew, and versions that don't would take the agent for one
+        // that may leave it.
+        if accounts.may_route(Some(&spec.target.repository), spec.provider)
+            && let Some(hold) = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .agent_hold(&accepted.agent)
+                .map_err(before)?
+        {
+            hold.record(&mut session.launch.recipe);
+        }
         // Use each provider's existing launch policy before it can receive a
         // prompt. Post-start settings controls are unsupported by some adapters
         // and an asynchronous acknowledgement must not race the first turn.
@@ -2317,6 +2331,46 @@ pub(super) fn stopped(host: &SharedHost, session: &chat::Session) -> Result<(), 
     Ok(())
 }
 
+/// Whether `chat` was given work, before its conversation was reserved, that
+/// its exact attachment has yet to take or to settle.
+pub(super) fn has_work_under_way(
+    host: &SharedHost,
+    chat: TerminalId,
+    instance: uuid::Uuid,
+) -> Result<bool, String> {
+    if host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .chat_work_instances
+        .get(&chat)
+        .is_some_and(|(attached, work)| *attached == instance && work.has_pending())
+    {
+        return Ok(true);
+    }
+    // A run that just ended counts until its outcome is stored.
+    flush_observations(host, chat, instance)?;
+    // Normal interactive sessions still work without the optional registry.
+    let Ok(registry) = registry(host) else {
+        return Ok(false);
+    };
+    let Some(agent) = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent_for_session(chat)?
+    else {
+        return Ok(false);
+    };
+    // A start that found the conversation available claims its prompt under
+    // this gate. Every later one finds it reserved and leaves its prompt
+    // waiting.
+    let starts = start_gate(host, agent.id);
+    let _starts = starts.lock().unwrap_or_else(|p| p.into_inner());
+    registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent_has_unsettled_work(agent.id)
+}
+
 #[derive(Default)]
 struct WorkState {
     pending: usize,
@@ -2398,7 +2452,15 @@ pub(super) fn admit_chat_input(
     let until = Instant::now() + Duration::from_secs(6);
     loop {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(completion) = state.retiring_providers.get(&chat).cloned() {
+        // Waiting for a conversation that changes accounts would only find it
+        // closed. Once it is, its original refuses input itself.
+        let moving = state.account_moves.contains_key(&chat);
+        if moving && !handle.is_completed() {
+            return Err(Rejection::Refused(
+                "The conversation is changing accounts. Send again once it has.".into(),
+            ));
+        }
+        if !moving && let Some(completion) = state.retiring_providers.get(&chat).cloned() {
             drop(state);
             if completion.wait(until) {
                 continue;
@@ -2616,6 +2678,8 @@ fn adopt_successor(
         .unwrap_or_else(|p| p.into_inner())
         .agent(agent.id)?;
     let predecessor_ended = ended_with_its_daemon(host, &registry, &agent, predecessor, successor)?;
+    // Another one than the agent started on, once its conversation moved.
+    let account = account_selection::running_account(host, successor);
     let can_reattach = chat::is_upgrade_recovery(predecessor, successor);
     let (changed, parked) = {
         // Closes outside the dispatch gate reserve the chat before taking
@@ -2641,7 +2705,7 @@ fn adopt_successor(
         if predecessor_ended {
             store.stop_agent_process(&HostedSession::Chat(predecessor.clone()), now())?;
         }
-        let changed = store.adopt_successor(predecessor, successor)?;
+        let changed = store.adopt_successor(predecessor, successor, account.map(|a| a.id()))?;
         let mut parked = None;
         if changed {
             // The successor may have taken work before the durable binding.
@@ -3013,6 +3077,20 @@ pub(super) fn close_owned(
             store.agent_process_ended(id)?,
         )
     };
+    // One changing accounts has ended here and starts under its successor,
+    // which takes the agent over under this gate. Closing it in between would
+    // leave that process to nobody.
+    if let Some(HostedSession::Chat(session)) = agent.session.as_ref()
+        && host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .account_moves
+            .contains_key(&session.id)
+    {
+        return Err(
+            "The agent's conversation is changing accounts. Close the agent once it has.".into(),
+        );
+    }
     if ended {
         super::chat::codex_reconnect::reconcile_startup(host, &registry, id)?;
         close_unpublished_startup()?;

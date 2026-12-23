@@ -170,7 +170,11 @@ JSON
 
     # Terminal agents: one at work, one stopped at a permission prompt, and
     # one that hasn't set a terminal title, so nothing names it yet.
-    cat >"$config/fixture-terminal-turns.json" <<'JSON'
+    # The first prints enough to read back through.
+    jq '."Renew the staging TLS certificates".steps |= .[:1] + [{
+            tool: "Bash", args: "./scripts/check-hosts staging",
+            result: [range(1; 401) | "edge-\(.)  ok  expires in \(. % 60 + 20) days"]
+        }] + .[1:]' >"$config/fixture-terminal-turns.json" <<'JSON'
 {
   "Renew the staging TLS certificates": {
     "title": "Renew staging TLS",

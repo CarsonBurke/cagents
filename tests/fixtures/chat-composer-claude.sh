@@ -1402,9 +1402,11 @@ stream_text() {
     # Keep the loop in this shell; fd 3 still reads the provider input while
     # stdin reads the precomputed frames. No producer survives an interruption.
     # One jq renders every frame, so token-sized deltas cost no process each.
+    # It cuts an array of characters: jq finds each cut in a string by reading
+    # it from the start.
     deltas=$(jq -cRs --argjson chunk "$stream_chunk" \
-        '. as $text | range(0; length; $chunk) as $at
-        | {type:"stream_event",event:{type:"content_block_delta",index:0,delta:{type:"text_delta",text:$text[$at:$at + $chunk]}}}')
+        'explode as $text | range(0; $text | length; $chunk) as $at
+        | {type:"stream_event",event:{type:"content_block_delta",index:0,delta:{type:"text_delta",text:($text[$at:$at + $chunk] | implode)}}}')
     while IFS= read -r delta; do
         # A here-string holds one empty line for no text at all.
         [ -n "$delta" ] || break

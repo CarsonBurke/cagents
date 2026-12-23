@@ -195,8 +195,9 @@ class Streaming(unittest.TestCase):
         def said(name):
             return {"type": "assistant", "uuid": name + "-@TURN@",
                     "message": {"id": name + "-@TURN@", "role": "assistant",
-                                "content": [{"type": "text", "text": name}]}}
-        later = [said(f"later-{index}") for index in range(200)]
+                                "content": [{"type": "text", "text": name + " " * 4096}]}}
+        # More than one short read takes, so that a reader has some left.
+        later = [said(f"later-{index}") for index in range(20)]
         first = self.start_replay({"_await": "go-on"}, *later, {"_end": True})
         # In place, as a shell redirection does, and shorter than what the
         # first conversation has already played.
@@ -206,9 +207,9 @@ class Streaming(unittest.TestCase):
         second.send(prompt(2))
         second.until(lambda f: f.get("uuid", "").startswith("other-"))
         (self.config / "fixture-release.go-on").touch()
-        first.until(lambda f: f.get("uuid") == "later-199-1")
+        first.until(lambda f: f.get("uuid") == "later-19-1")
         self.assertEqual([f["uuid"] for f in first.frames if f.get("uuid", "").startswith("later-")],
-                         [f"later-{index}-1" for index in range(200)])
+                         [f"later-{index}-1" for index in range(20)])
         first.process.stdin.close()
         self.assertEqual(first.process.wait(timeout=HANG_GUARD), 0)
         self.assertEqual(first.process.stderr.read(), b"")

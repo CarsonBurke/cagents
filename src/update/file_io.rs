@@ -143,6 +143,17 @@ pub(super) fn inherited_lock(state: &Path) -> Result<File, UpdateError> {
     Ok(lock.into_file())
 }
 
+/// A bounded command's JSON reply. `serde_json::from_reader` would take the
+/// file one byte per `read(2)`, and would compile every type in the reply again
+/// for a reader nothing else uses; a stopped session's record is most of them.
+pub(super) fn read_json<T: serde::de::DeserializeOwned>(
+    mut output: File,
+) -> Result<T, UpdateError> {
+    let mut bytes = Vec::new();
+    output.read_to_end(&mut bytes)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
 /// Stream a subprocess into sealed storage without buffering a release binary
 /// in memory. Extraction and candidate probes share the downloader's limits.
 pub(super) fn bounded_command(

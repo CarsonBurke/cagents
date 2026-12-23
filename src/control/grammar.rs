@@ -37,7 +37,7 @@ pub use providers::ProviderCommand;
 pub use resume::ResumeArgs;
 pub use sessions::SessionsArgs;
 pub use transcript::TranscriptArgs;
-pub use work::{WorkCommand, WorkListArgs, WorkSetupCommand};
+pub use work::{WorkCommand, WorkCommentsCommand, WorkListArgs, WorkSetupCommand};
 
 use crate::model::{ChannelId, TerminalId};
 
@@ -365,7 +365,7 @@ pub enum TopCommand {
     Reply(ReplyArgs),
     /// Read the messages left for this session.
     Inbox(InboxArgs),
-    /// List, pin or remove this project's worktrees and branches in progress.
+    /// List, pin, comment on or remove this project's worktrees and branches in progress.
     #[command(
         after_help = "Alone, `cagents work` lists them, newest activity first, and takes the list options above."
     )]
@@ -1313,6 +1313,26 @@ mod tests {
             }
         }
         assert!(checked > 100, "only {checked} commands were reached");
+    }
+
+    /// Clap writes a required argument group before the positional arguments,
+    /// even one that holds the last of them.
+    #[test]
+    fn what_a_message_is_about_comes_before_it_in_usage() {
+        for (command, usage) in [
+            ("work comments add", "[OPTIONS] <ITEM> [MESSAGE]"),
+            ("work comments edit", "[OPTIONS] <ID> [MESSAGE]"),
+            ("candidates comment", "[OPTIONS] <ID> [MESSAGE]"),
+            (
+                "candidates feedback",
+                "[OPTIONS] <--author|--new-session> <ID> [MESSAGE]",
+            ),
+        ] {
+            let arguments = ["cagents"].into_iter().chain(command.split(' '));
+            let help = Cli::try_parse_from(arguments.chain(["--help"])).unwrap_err();
+            let usage = format!("Usage: cagents {command} {usage}\n");
+            assert!(help.to_string().contains(&usage), "{help}");
+        }
     }
 
     /// The global options are listed in `cagents --help` alone, yet every

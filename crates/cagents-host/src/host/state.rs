@@ -1833,6 +1833,10 @@ pub(crate) struct HostState {
     /// The exact source a handoff stopped and the execution that may resume it.
     pub(super) direct_chat_resumes: BTreeMap<TerminalId, super::chat::DirectResume>,
     pub(super) chat_spawning: BTreeMap<TerminalId, crate::chat::Session>,
+    /// The session taking over each conversation that is changing accounts.
+    /// The original stays in `chat_spawning` until the successor has taken
+    /// its place, though the move leaves the control gate in between.
+    pub(super) account_moves: BTreeMap<TerminalId, TerminalId>,
     /// Terminal handoffs may resolve a different transcript than the request named.
     pub(super) transcript_handoffs: usize,
     /// Resident releases fence an allocation without advertising a new owner.
@@ -2009,6 +2013,7 @@ impl HostState {
             return false;
         }
         self.chat_spawning.remove(&source.id);
+        self.account_moves.remove(&source.id);
         if let Some(retirement) = self.retiring_providers.remove(&source.id) {
             retirement.finish();
             if let Some(courier) = self.services.mailbox() {
@@ -2127,6 +2132,7 @@ impl HostState {
             chat_handoffs: BTreeMap::new(),
             direct_chat_resumes: BTreeMap::new(),
             chat_spawning: BTreeMap::new(),
+            account_moves: BTreeMap::new(),
             transcript_handoffs: 0,
             chat_releases: BTreeSet::new(),
             chat_close_reservations: BTreeMap::new(),

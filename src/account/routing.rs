@@ -889,9 +889,50 @@ fn offered_levels<'a>(
         .map(Vec::as_slice)
 }
 
-/// Persisted with a native launch. Its absence pins legacy and explicitly
-/// selected sessions; only new automatically routed chats carry this marker.
+/// Persisted with a native launch: how firmly it holds to its account, as
+/// [`Hold`] records it. A launch from before that was kept has no marker,
+/// unless cagents had chosen its account.
 pub const AUTOMATIC_MARKER: &str = "CAGENTS_AUTO_ACCOUNT";
+
+/// How firmly a conversation holds to the account it runs on once that
+/// account can take no more work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    /// Nobody named the account for this conversation: cagents chose it, or
+    /// it is the one the reader usually starts on. The conversation goes on
+    /// under another account.
+    Preferred,
+    /// Someone chose the account for this conversation or its project. The
+    /// conversation stays on it until they move it.
+    Pinned,
+}
+
+impl Hold {
+    /// Keeps this with the launch, so that a resumed or recovered
+    /// conversation still knows it.
+    pub fn record(self, recipe: &mut crate::model::LaunchRecipe) {
+        let marker = match self {
+            Self::Preferred => "1",
+            Self::Pinned => "0",
+        };
+        recipe
+            .environment
+            .insert(AUTOMATIC_MARKER.into(), marker.into());
+    }
+
+    /// What the launch says, where it says anything;
+    /// [`Registry::hold`](super::registry::Registry::hold) answers for the
+    /// rest and for the project's own choice.
+    pub fn recorded(recipe: &crate::model::LaunchRecipe) -> Option<Self> {
+        recipe
+            .environment
+            .get(AUTOMATIC_MARKER)
+            .map(|marker| match marker.as_str() {
+                "1" => Self::Preferred,
+                _ => Self::Pinned,
+            })
+    }
+}
 
 /// A recently reported exhausted account cannot admit another turn. A reset
 /// invalidates the observation; it does not prove a fresh allowance.
@@ -985,18 +1026,55 @@ pub fn admission_block(
             }
         });
     }
-    exhausted(snapshot, now).then(|| {
-        let windows = snapshot
-            .windows
-            .iter()
-            .filter(|window| window.kind != WindowKind::Scoped);
-        AdmissionBlock::Exhausted {
-            reset_ms: resets_after_exhaustion(windows, now),
-        }
+    exhausted(snapshot, now).then(|| AdmissionBlock::Exhausted {
+        reset_ms: back_at(snapshot, now),
     })
 }
 
+/// Whether what `account`'s provider last reported says it refuses `model`
+/// now: the account is spent or signed out, or that model's own allowance is
+/// spent.
 #[cfg(feature = "host")]
+pub fn refuses(
+    account: &super::Account,
+    reading: &super::cache::RoutingEntry,
+    now: u64,
+    model: Option<&str>,
+    reasoning_effort: Option<&str>,
+) -> bool {
+    if matches!(
+        admission_block(account, reading, now, model, reasoning_effort),
+        Some(AdmissionBlock::Exhausted { .. } | AdmissionBlock::LoginNeeded)
+    ) {
+        return true;
+    }
+    let variant = CommandVariant {
+        provider: account.provider,
+        model,
+        effort: reasoning_effort,
+    };
+    let snapshot = &reading.entry.snapshot;
+    // The check above reads the pool an Antigravity model draws on.
+    account.provider != Provider::Antigravity
+        && snapshot.windows.iter().any(|window| {
+            window.used >= 1.0
+                && model_scope(account.provider, window).is_some()
+                && command_window_kind(&variant, None, window).is_some()
+                && window_is_current(snapshot, window, now)
+        })
+}
+
+/// When a spent account can take work again, where its usage says so.
+#[cfg(any(feature = "ui", feature = "host"))]
+pub fn back_at(snapshot: &UsageSnapshot, now: u64) -> Option<u64> {
+    let windows = snapshot
+        .windows
+        .iter()
+        .filter(|window| window.kind != WindowKind::Scoped);
+    resets_after_exhaustion(windows, now)
+}
+
+#[cfg(any(feature = "ui", feature = "host"))]
 fn resets_after_exhaustion<'a>(
     windows: impl Iterator<Item = &'a super::UsageWindow>,
     now: u64,
@@ -1030,8 +1108,9 @@ pub fn available(snapshot: &UsageSnapshot, now: u64) -> bool {
 
 /// Daemon-side automatic choice for new work, by the capacity of each of the
 /// provider's accounts given the conversations already on it (`load`).
-/// Explicit CLI `--account` requests and fixed project or global choices
-/// bypass this function and remain concrete choices.
+/// An explicit CLI `--account` and a project's own choice bypass this
+/// function and remain concrete choices, as does the reader's default for as
+/// long as it can take work.
 ///
 /// `preferred` is the account new work would use without routing. It stays
 /// the choice wherever evidence is lacking: another login is chosen only on
@@ -1677,6 +1756,7 @@ mod tests {
                 &account.cache_key().unwrap(),
                 entry,
                 None,
+                None,
                 account,
                 Some(catalog),
                 quota,
@@ -1781,7 +1861,13 @@ mod tests {
         assert_eq!(choose(Some("claude-sonnet"), None), preferred);
         publish(&alternate, alternative.clone(), true, &known);
         assert_eq!(choose(Some("claude-sonnet"), None), alternate);
-        assert!(cache.retain_antigravity_quota(&alternate.cache_key().unwrap(), now, None, None));
+        assert!(cache.retain_antigravity_quota(
+            &alternate.cache_key().unwrap(),
+            now,
+            None,
+            None,
+            None
+        ));
         assert_eq!(
             cache.load(now)[&alternate.cache_key().unwrap()].snapshot,
             alternative.snapshot
