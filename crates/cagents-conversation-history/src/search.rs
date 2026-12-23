@@ -15,7 +15,10 @@ use std::path::Path;
 #[cfg(feature = "host")]
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -347,19 +350,70 @@ fn place(search: &Search, directory: &Path) -> Option<usize> {
         .map(|(_, index)| index)
 }
 
+/// A reading kept for the next search, and the cache it holds with it.
+#[cfg(feature = "host")]
+#[derive(Default)]
+struct Kept {
+    index: Mutex<Option<Index>>,
+    /// Whether a thread waits to let the reading go.
+    expiring: AtomicBool,
+}
+
+#[cfg(feature = "host")]
+impl Kept {
+    /// Lets the reading go once nobody has searched it for `idle`. One thread
+    /// sleeps until then, however many searches come.
+    fn expire(&'static self, idle: Duration) {
+        if self.expiring.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let waiting = std::thread::Builder::new()
+            .name("cagents-history-index".into())
+            .spawn(move || {
+                let mut left = idle;
+                loop {
+                    std::thread::sleep(left);
+                    let mut index = self.index.lock().unwrap_or_else(|p| p.into_inner());
+                    left = index.as_ref().map_or(Duration::ZERO, |index| {
+                        idle.saturating_sub(index.used.elapsed())
+                    });
+                    if left.is_zero() {
+                        let gone = index.take();
+                        // Under the lock, so the next search waits for it anew.
+                        self.expiring.store(false, Ordering::Release);
+                        drop(index);
+                        drop(gone);
+                        return;
+                    }
+                }
+            });
+        if let Err(error) = waiting {
+            // The next search asks again.
+            self.expiring.store(false, Ordering::Release);
+            tracing::warn!(%error, "a search's reading of the histories stays until the next search");
+        }
+    }
+}
+
 /// Searches the histories of the accounts this computer has, keeping what
 /// it read for the next search.
 #[cfg(feature = "host")]
 pub(crate) fn installation(search: Search, store: Option<PathBuf>) -> Result<wire::Found, String> {
-    static INDEX: Mutex<Option<Index>> = Mutex::new(None);
-    let mut index = INDEX.lock().unwrap_or_else(|poison| poison.into_inner());
+    static KEPT: Kept = Kept {
+        index: Mutex::new(None),
+        expiring: AtomicBool::new(false),
+    };
+    let mut index = KEPT
+        .index
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
     let now = Instant::now();
     // Held across a new reading, which then reads only what changed.
     let cache = crate::device::cache();
-    if index.as_ref().is_some_and(|index| {
-        !index.reading() && now.duration_since(index.opened) > FRESH
-            || now.duration_since(index.used) > IDLE
-    }) {
+    if index
+        .as_ref()
+        .is_some_and(|index| !index.reading() && now.duration_since(index.opened) > FRESH)
+    {
         *index = None;
     }
     if index.is_none() {
@@ -380,6 +434,7 @@ pub(crate) fn installation(search: Search, store: Option<PathBuf>) -> Result<wir
     }
     let index = index.as_mut().expect("opened above");
     index.used = now;
+    KEPT.expire(IDLE);
     index.read_on(now + READING);
     Ok(index.search(&search))
 }
@@ -453,6 +508,38 @@ mod tests {
         };
         let reply = serde_json::to_string(&crate::wire::Reply::Search(found.clone())).unwrap();
         assert_eq!(wire::Found::of_reply(&reply).unwrap(), found);
+    }
+
+    #[test]
+    fn a_reading_goes_once_nobody_has_searched_it_for_a_while() {
+        const IDLE: Duration = Duration::from_millis(300);
+        let kept: &'static Kept = Box::leak(Box::default());
+        let cache = Arc::<Cache>::default();
+        let search = || {
+            let mut index = kept.index.lock().unwrap();
+            index
+                .get_or_insert_with(|| Index::open(Vec::new(), None, cache.clone()))
+                .used = Instant::now();
+            kept.expire(IDLE);
+        };
+        let gone = || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            // The cache goes with it.
+            while Arc::strong_count(&cache) > 1 {
+                assert!(Instant::now() < deadline, "the reading stayed");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Instant::now()
+        };
+        search();
+        std::thread::sleep(IDLE / 2);
+        let last = Instant::now();
+        search();
+        assert!(gone() - last >= IDLE, "it went while it was searched");
+        assert!(kept.index.lock().unwrap().is_none());
+        // So does a later one.
+        search();
+        gone();
     }
 
     #[test]
