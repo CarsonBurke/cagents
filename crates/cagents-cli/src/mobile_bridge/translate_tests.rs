@@ -389,6 +389,7 @@ fn delegated_sessions_show_their_owners_and_own_task_titles() {
         cache: None,
         context: None,
         request: None,
+        background: None,
     };
     let translated = session(&member, &HashMap::new(), &mut unnamed);
     assert_eq!(translated.id, id.to_string());
@@ -461,6 +462,7 @@ fn a_session_names_its_place_and_what_it_waits_for() {
         cache: None,
         context: None,
         request: None,
+        background: None,
     };
     let translated = session(&member, &HashMap::new(), &mut by_directory);
     assert_eq!(

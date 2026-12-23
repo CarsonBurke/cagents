@@ -1308,6 +1308,7 @@ fn session(
         provider,
         title: None,
         state,
+        background: None,
     }
 }
 

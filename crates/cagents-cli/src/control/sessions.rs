@@ -427,6 +427,7 @@ fn format_member_line(member: &Member) -> String {
     if let Some(request) = &member.request {
         extras.push(format!("needs: {}", request.summary));
     }
+    extras.extend(left_going(member, now_ms()));
     if extras.is_empty() {
         format!("{short}  {provider}  {state}  {title}")
     } else {
@@ -475,10 +476,14 @@ fn topology_human(topology: &cagents::agent_execution::topology::Topology) -> St
         flags.push(format!("{} limited", topology.rate_limited_sessions));
     }
     let mut lines = vec![format!(
-        "Sessions: {} total ({} working, {} waiting, {} idle, {} exited; {})",
+        "Sessions: {} total ({} working, {} waiting, {}{} idle, {} exited; {})",
         topology.total_sessions,
         topology.active_sessions,
         topology.waiting_sessions,
+        match topology.background_sessions {
+            0 => String::new(),
+            count => format!("{count} background, "),
+        },
         topology.idle_sessions,
         topology.exited_sessions,
         flags.join(", "),
@@ -511,6 +516,9 @@ fn format_scope_summary(rollup: &cagents::agent_execution::topology::ScopeRollup
     }
     if rollup.waiting_sessions > 0 {
         states.push(format!("{} waiting", rollup.waiting_sessions));
+    }
+    if rollup.background_sessions > 0 {
+        states.push(format!("{} background", rollup.background_sessions));
     }
     if rollup.idle_sessions > 0 {
         states.push(format!("{} idle", rollup.idle_sessions));
@@ -723,7 +731,8 @@ fn beside(directory: &Sessions) -> impl Fn(&Entry) -> bool + '_ {
 /// How soon a listing shows `member`, and so whether a limit keeps it,
 /// lowest first: the caller; its parent and agents; live sessions held up,
 /// being limited, waiting on the user, failed or running an agent that
-/// needs attention; working ones; peers `beside` the caller; then the rest.
+/// needs attention; working ones, or with something running in the
+/// background; peers `beside` the caller; then the rest.
 /// A session that has exited is held up by nothing, however it ended.
 fn urgency(member: &Member, beside: &impl Fn(&Entry) -> bool) -> u8 {
     let entry = &member.session;
@@ -733,7 +742,16 @@ fn urgency(member: &Member, beside: &impl Fn(&Entry) -> bool) -> u8 {
         Relation::Myself => 0,
         Relation::Parent | Relation::Child => 1,
         Relation::Peer if held => 2,
-        Relation::Peer if live && entry.state == cagents::agent::ActivityState::Working => 3,
+        Relation::Peer
+            if live
+                && matches!(
+                    entry.state,
+                    cagents::agent::ActivityState::Working
+                        | cagents::agent::ActivityState::Background
+                ) =>
+        {
+            3
+        }
         Relation::Peer if beside(entry) => 4,
         Relation::Peer => 5,
     }
@@ -875,7 +893,8 @@ pub(super) fn listing_json<'a>(
 /// `relation` is `me`, `parent` or `child`, and left out for a peer.
 /// `surface` is left out for a chat. `state` is the one a listing shows:
 /// `exited` or `limited` outrank the provider's last activity, and a live
-/// terminal with no observed agent has none. `project`
+/// terminal with no observed agent has none. `background` says, for a person,
+/// what an agent at rest left running or when it runs again. `project`
 /// is the open project's name, `worktree` the checkout containing
 /// `directory` where that is not `directory` itself, and `account` the ID
 /// the listing's `accounts` describe. `channel` is left out where the
@@ -918,6 +937,7 @@ pub(super) fn session_row(
         )
         .put_unless("surface", surface, entry.surface == Surface::Chat)
         .put("state", member.state_label())
+        .put("background", left_going(member, now))
         .put("title", &entry.title)
         .put("project", &entry.project_name)
         .put("directory", &entry.directory)
@@ -1324,6 +1344,23 @@ impl<'a> From<&'a Member> for Row<'a> {
     }
 }
 
+/// What an agent that does nothing itself left running, or when it runs
+/// again, in the words every view says it.
+fn left_going(member: &Member, now: u64) -> Option<String> {
+    member
+        .background
+        .as_ref()
+        .filter(|_| {
+            !member.exited
+                && matches!(
+                    member.session.state,
+                    cagents::agent::ActivityState::Background
+                        | cagents::agent::ActivityState::Scheduled
+                )
+        })
+        .map(|left| super::format::plain(&left.sentence(now)))
+}
+
 pub(super) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1654,6 +1691,11 @@ fn context_parts(
     let mut context = Vec::new();
     if let Some(limit) = row.limit {
         context.push(Part::Kept(stopped_phrase(limit, now)));
+    }
+    if row.limit.is_none()
+        && let Some(going) = left_going(row.member, now)
+    {
+        context.push(Part::Kept(going));
     }
     if let Some(tokens) = row.member.cold_context(now) {
         context.push(Part::Optional(

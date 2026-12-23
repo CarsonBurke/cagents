@@ -584,6 +584,7 @@ pub(in crate::control) fn live(session: Entry) -> Member {
         cache: None,
         context: None,
         request: None,
+        background: None,
     }
 }
 
@@ -1099,6 +1100,7 @@ fn a_channel_lists_how_each_member_ended_and_when_it_last_worked() {
         cache: None,
         context: None,
         request: None,
+        background: None,
     };
     let mut members = Members {
         channel,

@@ -195,6 +195,7 @@ mod tests {
             provider: Some(Provider::Claude),
             title: None,
             state,
+            background: None,
         }
     }
 

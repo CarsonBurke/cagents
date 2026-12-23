@@ -1531,6 +1531,16 @@ fn sessions(sessions: &[cagents::work::Session]) -> String {
             "waiting",
         ),
         (
+            count(|state| {
+                matches!(
+                    state,
+                    Some(ActivityState::Background | ActivityState::Scheduled)
+                )
+            }),
+            "background",
+            "background",
+        ),
+        (
             count(|state| state == Some(ActivityState::Idle)),
             "idle",
             "idle",

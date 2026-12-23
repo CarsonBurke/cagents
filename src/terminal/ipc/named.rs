@@ -3205,6 +3205,7 @@ mod tests {
                     declines: false,
                 }],
             }),
+            background: None,
         };
         let feature = MobileSessions::CAPABILITY;
         assert_eq!(fixture["feature"], feature.name());

@@ -1639,6 +1639,7 @@ mod tests {
                 budget: Some(200_000),
             }),
             request: None,
+            background: None,
         }
     }
 

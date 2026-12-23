@@ -130,8 +130,13 @@ fn observed_claude_progress(
     current: ActivityState,
 ) -> Option<AttentionClear> {
     match (previous?, current) {
-        (ActivityState::Idle, ActivityState::Working) => Some(AttentionClear::TurnStarted),
-        (previous, ActivityState::Idle | ActivityState::Working) if previous.waits_on_user() => {
+        (previous, ActivityState::Working) if previous.at_rest() => {
+            Some(AttentionClear::TurnStarted)
+        }
+        (previous, current)
+            if previous.waits_on_user()
+                && (current.at_rest() || current == ActivityState::Working) =>
+        {
             Some(AttentionClear::RequestResolved)
         }
         _ => None,
@@ -198,9 +203,7 @@ impl ClaudeOrdering {
             } else {
                 match fence {
                     ClaudeFence::AwaitingInput => false,
-                    ClaudeFence::InputObservedIdle => {
-                        exact_transcript && state == ActivityState::Idle
-                    }
+                    ClaudeFence::InputObservedIdle => exact_transcript && state.at_rest(),
                     ClaudeFence::InputObservedActive => true,
                 }
             };
@@ -216,7 +219,7 @@ impl ClaudeOrdering {
                 // exact transcript is observed again while idle.
                 self.deferred = Some(candidate);
             }
-            if edges.notice.is_none() && exact_transcript && state == ActivityState::Idle {
+            if edges.notice.is_none() && exact_transcript && state.at_rest() {
                 edges.notice = self.deferred.take();
             }
             if edges.notice.is_some() {
@@ -224,15 +227,17 @@ impl ClaudeOrdering {
                 self.deferred = None;
             } else if edges.claude_input {
                 self.fence = Some(match state {
-                    ActivityState::Idle | ActivityState::Unknown => ClaudeFence::InputObservedIdle,
+                    state if state.at_rest() || state == ActivityState::Unknown => {
+                        ClaudeFence::InputObservedIdle
+                    }
                     _ => ClaudeFence::InputObservedActive,
                 });
             }
         }
-        if state != ActivityState::Idle || edges.notice.is_some() {
+        if !state.at_rest() || edges.notice.is_some() {
             self.idle_input = false;
         }
-        if state == ActivityState::Idle && edges.claude_input {
+        if state.at_rest() && edges.claude_input {
             // A root input can reach disk before the census shows Working.
             // Retain it as ordering evidence without treating it as a start.
             self.idle_input = !edges.claude_ordered_notice;
@@ -584,12 +589,13 @@ fn add(census: &mut Census, cwd: &str, state: ActivityState) -> ProbeResult<()> 
     // Unknown poisons a worktree rather than hiding an unsupported live status.
     let rank = |state| match state {
         ActivityState::Idle => 0,
+        ActivityState::Background | ActivityState::Scheduled => 1,
         ActivityState::Waiting
         | ActivityState::Approval
         | ActivityState::Question
-        | ActivityState::Plan => 1,
-        ActivityState::Working => 2,
-        ActivityState::Unknown => 3,
+        | ActivityState::Plan => 2,
+        ActivityState::Working => 3,
+        ActivityState::Unknown => 4,
     };
     if rank(state) > rank(*current) {
         *current = state;

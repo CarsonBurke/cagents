@@ -61,6 +61,7 @@ pub(super) fn item() -> Item {
             provider: Some(cagents::agent::Provider::Claude),
             title: None,
             state: cagents::agent::ActivityState::Working,
+            background: None,
         }],
         last_activity: Some(Activity {
             at_unix_ms: NOW - 60_000,
@@ -219,6 +220,7 @@ fn a_cards_sessions_are_counted_busiest_first() {
         provider: Some(cagents::agent::Provider::Claude),
         title: None,
         state,
+        background: None,
     };
     assert_eq!(sessions(&[]), "-");
     assert_eq!(
@@ -244,6 +246,7 @@ fn a_cards_shells_are_counted_apart_from_its_agents() {
         provider,
         title: None,
         state,
+        background: None,
     };
     let shell = || session(None, Unknown);
     let claude = Some(cagents::agent::Provider::Claude);

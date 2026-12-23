@@ -131,6 +131,9 @@ pub struct ScopeRollup {
     pub active_sessions: usize,
     pub waiting_sessions: usize,
     pub idle_sessions: usize,
+    /// See [`Topology::background_sessions`].
+    #[serde(default)]
+    pub background_sessions: usize,
     pub exited_sessions: usize,
     pub delegated_agents: usize,
     #[serde(default)]
@@ -357,6 +360,7 @@ pub fn build_topology(sessions: &Sessions) -> Topology {
         active_sessions: totals.active_sessions,
         waiting_sessions: totals.waiting_sessions,
         idle_sessions: totals.idle_sessions,
+        background_sessions: totals.background_sessions,
         exited_sessions: totals.exited_sessions,
         delegated_agents: totals.delegated_agents,
         pending_requests: totals.pending_requests,
@@ -608,6 +612,7 @@ mod tests {
             cache: None,
             context: tokens.map(|(tokens, budget)| ContextUsage { tokens, budget }),
             request: None,
+            background: None,
         }
     }
 

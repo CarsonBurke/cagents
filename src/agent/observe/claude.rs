@@ -310,7 +310,12 @@ fn census_rows(rows: &[Value], sessions: Option<&fs_safety::Root>) -> ProbeResul
             Some("busy") => ActivityState::Working,
             Some("waiting") => ActivityState::Waiting,
             Some("idle") => ActivityState::Idle,
-            _ => return Err(()),
+            // Its turn ended with a shell command still running.
+            Some("shell") => ActivityState::Background,
+            // A status from a later Claude Code says nothing of this row, and
+            // leaves the others' as they are.
+            Some(_) => ActivityState::Unknown,
+            None => return Err(()),
         };
         let title = row["name"]
             .as_str()

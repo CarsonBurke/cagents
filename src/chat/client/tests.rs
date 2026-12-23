@@ -5233,6 +5233,7 @@ fn a_read_ahead_is_one_quiet_read_of_a_hidden_chat() {
                             crate::agent::ActivityState::Approval
                         },
                         generation: reads,
+                        background: None,
                     },
                 );
             }
@@ -5649,6 +5650,7 @@ fn a_read_refused_because_the_chat_just_hid_leaves_its_kept_body_unmarked() {
                 chat_id,
                 state: ActivityState::Working,
                 generation: 2,
+                background: None,
             },
         );
         // Shown again, it reads after the body it kept.
@@ -6399,6 +6401,7 @@ fn hidden_control_subscribers_advance_metadata_without_rehydration_loops() {
                 chat_id,
                 state: ActivityState::Working,
                 generation: 2,
+                background: None,
             },
         );
         stage_tx.send(()).unwrap();

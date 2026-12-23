@@ -650,6 +650,7 @@ mod tests {
             cache: None,
             context: None,
             request,
+            background: None,
         };
         let line = |summary: &str| RequestSummary {
             kind: RequestKind::Approval,
