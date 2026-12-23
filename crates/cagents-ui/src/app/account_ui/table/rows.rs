@@ -1136,7 +1136,9 @@ pub(super) fn archived_row<'a>(
 pub(super) const POOL_CHART_HEIGHT: f32 = 184.0;
 
 /// What a provider's accounts have left this week together, how fast it
-/// drains and what runs out first, and the chart of both: shown above the
+/// drains and what runs out first, and the chart of both. One account's row
+/// already says what it has left and when it runs out, so above a single
+/// account only the pace and the chart remain. Shown above the
 /// accounts while the heading's history control is on, as
 /// [`Cagents::shows_usage_history`] says.
 pub(super) fn pool_summary<'a>(
@@ -1147,15 +1149,20 @@ pub(super) fn pool_summary<'a>(
     let forecast = state.forecasts.providers.get(&provider)?;
     let pool = &forecast.pool;
     let now = unix_seconds(state.now_ms) as u64;
-    let figure = usage_figure(1.0 - pool.left as f32, app.settings.account_usage_display);
+    // The pool names its unmeasured accounts too.
+    let together = forecast.accounts.len().saturating_sub(pool.unmeasured) > 1;
     let outlook = forecast::pool_outlook(forecast, now, |id| {
         state.account(id).map(|account| state.name(account, false))
     });
-    let mut headline: Vec<Element<'a, Message>> = vec![
-        design::heading(figure.text)
-            .wrapping(cosmic::iced::widget::text::Wrapping::None)
-            .into(),
-    ];
+    let mut headline: Vec<Element<'a, Message>> = Vec::new();
+    if together {
+        let figure = usage_figure(1.0 - pool.left as f32, app.settings.account_usage_display);
+        headline.push(
+            design::heading(figure.text)
+                .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                .into(),
+        );
+    }
     let mut words: Vec<String> = Vec::new();
     if let Some(pace) = outlook.as_ref().and_then(|outlook| outlook.pace.clone()) {
         words.push(pace);
@@ -1166,22 +1173,25 @@ pub(super) fn pool_summary<'a>(
     if !words.is_empty() {
         headline.push(crate::ui_controls::FadeText::caption(words.join(" · ")).into());
     }
-    headline.push(iced::widget::Space::new().width(Length::Fill).into());
     // Older readings may fall within the other range, so the choice stays
     // wherever there are any.
     if forecast.has_history() {
+        headline.push(iced::widget::Space::new().width(Length::Fill).into());
         headline.push(chart_range(state.table.range));
     }
-    let mut parts: Vec<Element<'a, Message>> = vec![
-        widget::row::with_children(headline)
-            .spacing(space::S)
-            .align_y(Alignment::Center)
-            .into(),
-    ];
+    let mut parts: Vec<Element<'a, Message>> = Vec::new();
+    if !headline.is_empty() {
+        parts.push(
+            widget::row::with_children(headline)
+                .spacing(space::S)
+                .align_y(Alignment::Center)
+                .into(),
+        );
+    }
     // What runs out first, where it warns; a verdict that all is well is
     // what the chart already shows.
     if let Some(verdict) = outlook
-        .filter(|outlook| outlook.warning)
+        .filter(|outlook| together && outlook.warning)
         .and_then(|outlook| outlook.verdict)
     {
         parts.push(
@@ -1219,7 +1229,7 @@ pub(super) fn pool_summary<'a>(
             } else if forecast.latest_reading.is_some() {
                 format!(
                     "Nothing to chart from the last {} days yet. The chart fills in as cagents checks these accounts.",
-                    state.forecasts.range.seconds() / 86_400,
+                    state.forecasts.range.days(),
                 )
             } else {
                 "History starts now. The chart fills in as cagents checks these accounts."

@@ -2320,6 +2320,85 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
     assert_eq!(app.settings.usage_history_shown(Provider::Claude), None);
 }
 
+/// A summary of several accounts leads with what they have left together. One
+/// account's row already says that, so its summary doesn't.
+#[test]
+fn a_summary_of_one_account_leaves_its_figure_to_the_row() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let now = 1_790_000_000_000;
+    app.account_ui.now_ms = now;
+    let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "", now);
+    snapshot.windows = vec![UsageWindow {
+        key: "weekly".into(),
+        kind: account::WindowKind::Weekly,
+        label: "Weekly".into(),
+        used: 0.4,
+        resets_at: Some(unix_seconds(now) + 3 * 86_400),
+        span_secs: Some(7 * 86_400),
+        binding: false,
+    }];
+    let second = app.account_ui.add_managed_fixture(Provider::Claude, 7104);
+    let second = app.account_ui.account(&second).unwrap().account.clone();
+    let accounts = [Account::system(Provider::Claude), second];
+    for (count, leads) in [(1, false), (2, true)] {
+        let inputs = accounts[..count]
+            .iter()
+            .map(|account| forecast::Input {
+                id: account.id(),
+                name: "claude".into(),
+                cache_key: None,
+                account: account.clone(),
+                snapshot: Some(snapshot.clone()),
+                listed: true,
+                enabled: true,
+                signed_in: true,
+            })
+            .collect();
+        app.account_ui.forecasts = Arc::new(forecast::compute_from_remote_result(
+            inputs,
+            Ok(None),
+            &forecast::Forecasts::default(),
+            now,
+            forecast::ChartRange::ThreeDays,
+        ));
+        let summary = pool_summary(&app, Provider::Claude).expect("a measured account");
+        let texts = rendered_texts(summary, 1_000.0);
+        assert_eq!(
+            texts.iter().any(|text| text == "60% left"),
+            leads,
+            "{count}: {texts:?}"
+        );
+    }
+}
+
+/// The range picked for the usage charts is the one the app starts with.
+#[test]
+fn the_chart_range_is_remembered() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.settings_path = Some(path.clone());
+    app.settings_write_blocked = false;
+    let task = app.update(Message::AccountUi(Action::ChartRange(
+        forecast::ChartRange::SevenDays,
+    )));
+    crate::app::tests::settle_settings_task(&mut app, task);
+    let mut saved = crate::settings::load(&path).unwrap();
+    let mut started = crate::app::tests::context_inspector_test_app(false);
+    started.account_ui.start_chart_range(&saved);
+    assert_eq!(
+        started.account_ui.table.range,
+        forecast::ChartRange::SevenDays
+    );
+    // A range this build doesn't offer reads as the default.
+    saved.usage_history_days = 30;
+    started.account_ui.start_chart_range(&saved);
+    assert_eq!(
+        started.account_ui.table.range,
+        forecast::ChartRange::ThreeDays
+    );
+}
+
 /// A provider with usage history shows it without being asked, even when
 /// none of it falls in the chart's range, until the person hides it: a choice
 /// kept in the settings, for that provider alone.

@@ -1048,6 +1048,12 @@ impl State {
             .filter(|provider| self.turned_off.contains(provider))
     }
 
+    /// Starts the usage charts at the range last picked, in this window or
+    /// another. Each window then keeps its own until it closes.
+    pub(super) fn start_chart_range(&mut self, settings: &AppSettings) {
+        self.table.range = forecast::ChartRange::from_days(settings.usage_history_days);
+    }
+
     /// Takes the providers `settings` turns off; whether that changed them.
     pub(super) fn set_turned_off(&mut self, settings: &AppSettings) -> bool {
         let turned_off: BTreeSet<Provider> = Provider::ALL

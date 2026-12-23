@@ -2617,7 +2617,8 @@ impl Cagents {
                     return Task::none();
                 }
                 self.account_ui.table.range = range;
-                self.refresh_forecasts()
+                self.settings.usage_history_days = range.days();
+                Task::batch([self.save_settings_task(false), self.refresh_forecasts()])
             }
         }
     }
