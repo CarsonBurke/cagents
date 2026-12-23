@@ -3,6 +3,7 @@ use super::tests::{
     chat_runtime, chat_runtime_mut, draft_chat_in, live_chat_for_provider, permission_key, submit,
 };
 use super::*;
+use crate::account::routing::Hold;
 use crate::app::sidebar::{SidebarProject, SidebarWorktree};
 use crate::instance::new_chat::{self, Answer, NewChat};
 use crate::model::WorktreeId;
@@ -169,6 +170,66 @@ fn choosing_a_project_moves_the_chat_with_what_was_written_and_chosen() {
     );
     let scope = app.new_chat_scope(moved).unwrap();
     assert_eq!(scope.project.as_deref(), Some("web-shop"));
+}
+
+/// Moves the only new chat to `project` and returns the account it is then on
+/// and what its launch says of it.
+fn account_after_moving(app: &mut Cagents, project: ProjectId) -> (AccountId, Option<Hold>) {
+    let target = drafts(app)[0].target;
+    drop(app.handle_chat_ui(Action::ChooseProject(target, project)));
+    let drafts = drafts(app);
+    assert_eq!(drafts.len(), 1);
+    assert_ne!(drafts[0].target.card, target.card, "it moved");
+    let launch = &drafts[0].session.launch;
+    let account = app.chat_account(launch.provider, &launch.recipe).unwrap();
+    (account, Hold::recorded(&launch.recipe))
+}
+
+/// The project's own account is for the chats nobody chose one for.
+#[test]
+fn a_chat_with_no_account_chosen_takes_each_projects_own() {
+    let Fixture {
+        mut app, api, shop, ..
+    } = new_chat();
+    let docs = add_project(&mut app, "docs", "/workspace/docs");
+    let home = tempfile::tempdir().unwrap();
+    let usual = app.default_account(Provider::Claude).id();
+    let own = app.account_ui.link_project_default_fixture(
+        Provider::Claude,
+        Path::new(SHOP),
+        &home.path().canonicalize().unwrap(),
+    );
+    assert_ne!(own, usual);
+
+    // Nothing is recorded in a project that chose, which says so itself.
+    let preferred = (usual, Some(Hold::Preferred));
+    assert_eq!(account_after_moving(&mut app, docs), preferred);
+    assert_eq!(account_after_moving(&mut app, shop), (own, None));
+    assert_eq!(account_after_moving(&mut app, api), preferred);
+}
+
+#[test]
+fn a_chat_keeps_the_account_chosen_for_it_in_a_project_with_its_own() {
+    let Fixture {
+        mut app,
+        api,
+        shop,
+        target,
+        ..
+    } = new_chat();
+    let home = tempfile::tempdir().unwrap();
+    app.account_ui.link_project_default_fixture(
+        Provider::Claude,
+        Path::new(SHOP),
+        &home.path().canonicalize().unwrap(),
+    );
+    // The one it is already on, which only the choice itself tells apart.
+    let chosen = app.default_account(Provider::Claude).id();
+    drop(app.choose_chat_account(target, chosen.clone()));
+
+    let pinned = (chosen, Some(Hold::Pinned));
+    assert_eq!(account_after_moving(&mut app, shop), pinned);
+    assert_eq!(account_after_moving(&mut app, api), pinned);
 }
 
 #[test]

@@ -11,6 +11,7 @@
 
 use super::draft_permissions::{draft_permission_modes, set_draft_permission_mode};
 use super::*;
+use crate::account::routing::Hold;
 use crate::app::device_ui::{self, OpenFailure};
 use crate::app::sidebar::SidebarProject;
 use crate::instance::new_chat::{self, Answer, NewChat};
@@ -530,27 +531,24 @@ impl Cagents {
     }
 
     /// The draft in `target` as a new one in `directory`. It keeps its
-    /// provider, model, permissions and an account chosen for it; one that
-    /// was on its folder's default account takes the new folder's.
+    /// provider, model, permissions and an account chosen for it. One that
+    /// nobody chose an account for takes the one its new folder starts on.
     fn redraft_in(&self, target: Target, directory: PathBuf) -> Result<chat::Session, String> {
         let source = &self
             .chat_runtime(target)
             .ok_or("This draft changed. Choose the project again.")?
             .session;
         let provider = source.launch.provider;
-        let automatic = |session: &chat::Session| {
-            session
-                .launch
-                .recipe
-                .environment
-                .contains_key(account::routing::AUTOMATIC_MARKER)
+        let follows_folder = match Hold::recorded(&source.launch.recipe) {
+            Some(hold) => hold == Hold::Preferred,
+            // Its project chose for it, unless it is on another account.
+            None => self
+                .new_draft_session(provider, source.launch.recipe.working_directory.clone())
+                .is_ok_and(|usual| {
+                    chat_account_home(&usual) == chat_account_home(source)
+                        && Hold::recorded(&usual.launch.recipe).is_none()
+                }),
         };
-        let usual =
-            self.new_draft_session(provider, source.launch.recipe.working_directory.clone());
-        let follows_folder = usual.is_ok_and(|usual| {
-            chat_account_home(&usual) == chat_account_home(source)
-                && automatic(&usual) == automatic(source)
-        });
         let mut session = source.clone();
         session.id = TerminalId::new();
         session.launch.recipe.working_directory = directory.clone();
@@ -558,14 +556,16 @@ impl Cagents {
         draft_choice::carry(source, &mut session);
         if follows_folder {
             let account = self.default_account_for_directory(provider, &directory);
-            bind_chat_account(&mut session.launch.recipe, &account).map_err(|error| {
+            let recipe = &mut session.launch.recipe;
+            bind_chat_account(recipe, &account).map_err(|error| {
                 format!("Couldn't use that project's account, so the chat wasn't moved. {error}")
             })?;
-            let environment = &mut session.launch.recipe.environment;
-            if self.automatic_accounts_for_directory(provider, &directory) {
-                environment.insert(account::routing::AUTOMATIC_MARKER.into(), "1".into());
+            if self.project_leaves_account(provider, &directory) {
+                Hold::Preferred.record(recipe);
             } else {
-                environment.remove(account::routing::AUTOMATIC_MARKER);
+                recipe
+                    .environment
+                    .remove(account::routing::AUTOMATIC_MARKER);
             }
         }
         Ok(session)
