@@ -45,7 +45,7 @@ pub use authored::AuthoredPullRequests;
 pub use branch_heads::{BRANCH_HEAD_BATCH, BranchHead, BranchPullRequest};
 pub use conditional::{ProbeOutcome, ProbeState, Revalidation, checks_settling, issues_probe_path};
 pub use merging::{ChecksOutcome, MergeMethod, MergeStatus, Mergeability};
-pub use numbered::{Issue, Numbered, PULL_REQUEST_NUMBER_BATCH};
+pub use numbered::{Issue, Numbered, PULL_REQUEST_CHECKS_BATCH, PULL_REQUEST_NUMBER_BATCH};
 pub use review_batches::VIEWED_BATCH_SIZE;
 pub use review_refresh::ReviewRefresh;
 pub use sidebar::{
@@ -2083,32 +2083,8 @@ impl<E: ProcessExecutor> GitHubService<E> {
         key: &PullRequestKey,
         cancellation: &CancellationToken,
     ) -> Result<PullRequest, GitHubError> {
-        self.view_with_budget(key, cancellation, None)
-    }
-
-    /// A targeted read can use a smaller process budget without changing the
-    /// defaults of unrelated GitHub operations. Cancellation also bounds its
-    /// wait for the shared process permit.
-    pub fn view_with_timeout(
-        &self,
-        key: &PullRequestKey,
-        cancellation: &CancellationToken,
-        timeout: Duration,
-    ) -> Result<PullRequest, GitHubError> {
-        self.view_with_budget(key, cancellation, Some(timeout))
-    }
-
-    fn view_with_budget(
-        &self,
-        key: &PullRequestKey,
-        cancellation: &CancellationToken,
-        timeout: Option<Duration>,
-    ) -> Result<PullRequest, GitHubError> {
         key.validate()?;
-        let mut command = self.view_command(key);
-        if let Some(timeout) = timeout {
-            command = command.timeout(timeout);
-        }
+        let command = self.view_command(key);
         let output = self.run_checked(&command, &key.repository, cancellation)?;
         let pull_request =
             attach_process(parse_pull_request(&output.stdout, &key.repository), &output)?;
@@ -2134,25 +2110,6 @@ impl<E: ProcessExecutor> GitHubService<E> {
         }
     }
 
-    /// Resolve branch identity before fetching auxiliary checks and discussion.
-    /// Ambiguous fork branches must never borrow another pull request's facts.
-    pub fn resolve_branch(
-        &self,
-        repository: &GitHubRepoKey,
-        head_repository: &GitHubRepoKey,
-        branch: &str,
-        head_oid: Option<&str>,
-        cancellation: &CancellationToken,
-    ) -> Result<Option<PullRequest>, GitHubError> {
-        let candidates = self.branch_candidates(
-            repository,
-            branch,
-            PullRequestStateFilter::All,
-            cancellation,
-        )?;
-        Ok(select_branch_pull_request(&candidates, head_repository, branch, head_oid)?.cloned())
-    }
-
     /// The open pull requests of `repository` from `branch` of
     /// `head_repository`, whichever branch each goes into.
     pub fn open_from_branch(
@@ -2162,12 +2119,17 @@ impl<E: ProcessExecutor> GitHubService<E> {
         branch: &str,
         cancellation: &CancellationToken,
     ) -> Result<Vec<PullRequest>, GitHubError> {
-        let mut open = self.branch_candidates(
-            repository,
-            branch,
-            PullRequestStateFilter::Open,
-            cancellation,
-        )?;
+        let mut command = self.list_command(&ListPullRequestsRequest {
+            repository: repository.clone(),
+            state: PullRequestStateFilter::Open,
+            limit: BRANCH_LISTING_LIMIT,
+        });
+        command
+            .arguments
+            .extend([OsString::from("--head"), branch.into()]);
+        let output = self.run_checked(&command, repository, cancellation)?;
+        let mut open =
+            attach_process(parse_pull_request_list(&output.stdout, repository), &output)?;
         if open.len() >= usize::from(BRANCH_LISTING_LIMIT) {
             return Err(GitHubError::Inspection(format!(
                 "Too many open pull requests come from branches named {branch} to tell which are its own."
@@ -2179,32 +2141,6 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 && pull.belongs_to_head(head_repository)
         });
         Ok(open)
-    }
-
-    fn branch_candidates(
-        &self,
-        repository: &GitHubRepoKey,
-        branch: &str,
-        state: PullRequestStateFilter,
-        cancellation: &CancellationToken,
-    ) -> Result<Vec<PullRequest>, GitHubError> {
-        let mut command = self.list_command(&ListPullRequestsRequest {
-            repository: repository.clone(),
-            state,
-            limit: BRANCH_LISTING_LIMIT,
-        });
-        // pr list supports the detail fields: one request supplies the initial UI.
-        // The repository selection already established authentication, and the
-        // real request still reports revoked credentials through run_checked.
-        *command.arguments.last_mut().expect("JSON fields argument") = PR_VIEW_FIELDS.into();
-        command
-            .arguments
-            .extend([OsString::from("--head"), branch.into()]);
-        let output = self.run_checked(&command, repository, cancellation)?;
-        let pull_requests =
-            attach_process(parse_pull_request_list(&output.stdout, repository), &output)?;
-        record_discovered_pull_requests(repository, &pull_requests, cancellation);
-        Ok(pull_requests)
     }
 
     pub fn inspect_pull_request(
@@ -2280,8 +2216,23 @@ impl<E: ProcessExecutor> GitHubService<E> {
         variables: Vec<(&str, GraphQlValue)>,
         cancellation: &CancellationToken,
     ) -> Result<serde_json::Value, GitHubError> {
+        self.graphql_within(repository, query, variables, None, cancellation)
+    }
+
+    /// As [`Self::graphql`], taking at most `timeout` rather than the default.
+    fn graphql_within(
+        &self,
+        repository: &GitHubRepoKey,
+        query: &str,
+        variables: Vec<(&str, GraphQlValue)>,
+        timeout: Option<Duration>,
+        cancellation: &CancellationToken,
+    ) -> Result<serde_json::Value, GitHubError> {
         self.with_transport_scope(&repository.authority(), "graphql", || {
-            let command = self.graphql_command(repository, query, variables);
+            let mut command = self.graphql_command(repository, query, variables);
+            if let Some(timeout) = timeout {
+                command = command.timeout(timeout);
+            }
             let output = self.run_checked(&command, repository, cancellation)?;
             let result = attach_process(parse_graphql(&output.stdout), &output);
             if let Err(error) = &result {
@@ -3709,44 +3660,6 @@ pub fn pull_request_number(
         .ok()
         .filter(|number| *number > 0)
         .ok_or_else(|| GitHubValidationError::InvalidPullRequestUrl(url.to_string()))
-}
-
-fn select_branch_pull_request<'a>(
-    candidates: &'a [PullRequest],
-    head_repository: &GitHubRepoKey,
-    branch: &str,
-    head_oid: Option<&str>,
-) -> Result<Option<&'a PullRequest>, GitHubError> {
-    if candidates.len() >= usize::from(BRANCH_LISTING_LIMIT) {
-        return Err(GitHubError::Inspection(
-            "This branch has too many pull requests to resolve safely. Open GitHub to inspect them.".into(),
-        ));
-    }
-    let matching: Vec<_> = candidates
-        .iter()
-        .filter(|pr| pr.head_ref_name == branch && pr.belongs_to_head(head_repository))
-        .collect();
-    let open: Vec<_> = matching
-        .iter()
-        .copied()
-        .filter(|pr| pr.state.0 == "OPEN")
-        .collect();
-    let relevant = if open.is_empty() { &matching } else { &open };
-    if relevant.len() <= 1 {
-        return Ok(relevant.first().copied());
-    }
-    let mut exact = relevant
-        .iter()
-        .copied()
-        .filter(|pr| head_oid.is_some_and(|oid| !oid.is_empty() && pr.head_ref_oid == oid));
-    if let Some(candidate) = exact.next()
-        && exact.next().is_none()
-    {
-        return Ok(Some(candidate));
-    }
-    Err(GitHubError::Inspection(
-        "Multiple pull requests match this branch. Fetch the matching head or inspect them on GitHub.".into(),
-    ))
 }
 
 fn decode_value<T: DeserializeOwned>(value: &serde_json::Value) -> Result<T, GitHubError> {

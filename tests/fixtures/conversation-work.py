@@ -42,6 +42,10 @@ With --merged N the conversation also merged N more pull requests, #100
 onwards (`gh pr merge`), so its Work list is long and mostly merged, as a
 long-running conversation's becomes.
 
+With --survey the turn answers with a table of other people's pull requests
+instead, #211 to #300: eight are among the fifty newest, which the window's own
+listing holds, and twelve are older, which only the conversation's list names.
+
 With --author-pushed, octocat has since pushed to #47 from elsewhere: its
 head is a commit this repository has not fetched, nor can, so #47 can't be
 reviewed then. Run it again with the flag while the app shows the conversation
@@ -383,6 +387,50 @@ def merge_frames(count):
     return lines
 
 
+SURVEY_AREAS = [
+    ("Sign-in and billing", (300, 297, 240, 238, 235)),
+    ("Desktop startup", (294, 232, 291, 229, 226)),
+    ("Archive accuracy", (288, 223, 220, 285, 217)),
+    ("Settings and sale", (282, 279, 214, 211, 239)),
+]
+
+
+def survey_pull_requests(oids):
+    """Ninety of other people's pull requests, newest first as GitHub lists
+    them; every third older one has merged."""
+    pulls = []
+    for number in range(300, 210, -1):
+        merged = number <= 250 and number % 3 == 0
+        at = f"2026-11-{1 + (number - 211) // 6:02d}T{number % 24:02d}:00:00Z"
+        pulls.append({
+            "id": f"PR_fixture{number}", "number": number,
+            "title": MERGED_TITLES[number % len(MERGED_TITLES)], "body": "",
+            "state": "MERGED" if merged else "OPEN", "isDraft": False,
+            "headRefName": f"hubot/change-{number}", "headRefOid": f"{number:040d}",
+            "baseRefName": "main", "baseRefOid": oids["base"],
+            "headRepositoryOwner": {"login": "octo-org"}, "headRepository": {"name": "fixture-app"},
+            "author": {"login": "hubot"}, "createdAt": at, "updatedAt": at,
+            **({"mergedAt": at, "closedAt": at} if merged else {}),
+            "url": f"{REMOTE}/pull/{number}", "labels": [], "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN", "reviewDecision": None, "statusCheckRollup": [],
+            "additions": number % 40, "deletions": number % 17, "changedFiles": 1 + number % 5,
+        })
+    return pulls
+
+
+def survey_frames():
+    rows = "\n".join(f"| {area} | {', '.join(f'#{number}' for number in numbers)} |"
+                     for area, numbers in SURVEY_AREAS)
+    text = ("Four reviewers are now covering 20 pull requests by area:\n\n"
+            f"| Area | Pull requests |\n|---|---|\n{rows}\n\n"
+            "I'll merge the clear ones as their reviews come in.")
+    answer = {"type": "assistant", "uuid": "survey-answer-@TURN@", "message": {
+        "id": "survey-answer-@TURN@", "role": "assistant", "content": [{"type": "text", "text": text}]}}
+    result = {"type": "result", "uuid": "survey-result-@TURN@", "subtype": "success", "is_error": False}
+    return "".join(json.dumps(line, ensure_ascii=False, separators=(",", ":")) + "\n"
+                   for line in (answer, result, {"_end": True}))
+
+
 def frames(project, oids, merged=0):
     template = (HERE / "conversation-work" / "frames.jsonl").read_text()
     replacements = {"@PROJECT@": str(project), "@RETRY_BASE@": oids["retry_base"][:7],
@@ -422,6 +470,8 @@ def main():
     arguments = sys.argv[1:]
     author_pushed = "--author-pushed" in arguments
     arguments = [argument for argument in arguments if argument != "--author-pushed"]
+    survey = "--survey" in arguments
+    arguments = [argument for argument in arguments if argument != "--survey"]
     merged = 0
     if "--merged" in arguments:
         at = arguments.index("--merged")
@@ -434,7 +484,7 @@ def main():
     if len(arguments) == 2 and arguments[0] == "--device" and re.fullmatch(r"[A-Za-z0-9_-]+", arguments[1]):
         device = arguments[1]
     elif arguments:
-        fail(f"takes only --device NAME, --merged N and --author-pushed; run it as: scripts/native-evidence env python3 {sys.argv[0]}")
+        fail(f"takes only --device NAME, --merged N, --survey and --author-pushed; run it as: scripts/native-evidence env python3 {sys.argv[0]}")
     fixture = os.environ.get("CAGENTS_EVIDENCE_FIXTURE")
     if not fixture:
         fail("run it in a native-evidence fixture: scripts/native-evidence env python3 " + sys.argv[0])
@@ -470,10 +520,12 @@ def main():
     (config / "fixture-forge").touch()
     served, oids = serve(project, oids)
     seeds = pull_requests(served, oids, author_pushed) + merged_pull_requests(oids, merged)
+    if survey:
+        seeds = survey_pull_requests(oids) + seeds
     write(config / "fixture-forge-prs.json", json.dumps(seeds, indent=1) + "\n")
     if "origin" not in git(project, "remote").split():
         git(project, "remote", "add", "origin", REMOTE)
-    write(claude / "fixture-frames.jsonl", frames(project, oids, merged))
+    write(claude / "fixture-frames.jsonl", survey_frames() if survey else frames(project, oids, merged))
     print(json.dumps({"project": str(project),
                       "worktrees": sorted(str(path) for path in (project / ".worktrees").iterdir())}))
 

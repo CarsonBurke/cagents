@@ -153,7 +153,7 @@ fn references_resolve_through_the_project_s_board() {
     // A branch the board does not list is asked about, in this repository.
     assert!(matches!(
         resolve(&branch(Some("upstream"), "new"), &facts, &BTreeMap::new()),
-        Resolved::Branch { base, head, branch }
+        Resolved::Branch { base, head, branch, again: None }
             if base == repo("me") && head == repo("upstream") && branch == "new"
     ));
 }
@@ -192,6 +192,7 @@ fn a_branch_known_to_have_no_pull_request_is_not_asked_about_again_soon() {
         BranchLookup {
             number: None,
             checked,
+            failures: 0,
         },
     );
     assert!(matches!(
@@ -203,11 +204,25 @@ fn a_branch_known_to_have_no_pull_request_is_not_asked_about_again_soon() {
         BranchLookup {
             number: Some(30),
             checked: Instant::now(),
+            failures: 0,
         },
     );
     assert!(matches!(
         resolve(&branch(None, "found"), &facts, &branches),
         Resolved::Key(found) if found == key("me", 30)
+    ));
+    // One GitHub gave no answer about is asked again, after its backoff.
+    branches.insert(
+        ((&repo("me")).into(), "failing".to_owned()),
+        BranchLookup {
+            number: None,
+            checked,
+            failures: 2,
+        },
+    );
+    assert!(matches!(
+        resolve(&branch(None, "failing"), &facts, &branches),
+        Resolved::Branch { again: Some(due), .. } if due == checked + backoff(2)
     ));
 }
 
@@ -615,6 +630,9 @@ fn failed_lookups_back_off() {
     assert_eq!(backoff(40), FINISHED_FOR);
     state.succeeded();
     assert!(state.lookup_retry().is_none());
+    // One answer does not say the error is over; the pass does at its end.
+    assert!(state.forge_error.is_some());
+    state.recovered();
     assert!(state.forge_error.is_none());
 }
 
@@ -641,11 +659,11 @@ fn lookups_skip_spent_graphql_hosts_without_using_up_the_pass() {
                     .join(" "),
             );
             Ok(ProcessOutput {
-                success: false,
-                exit_code: Some(1),
+                success: true,
+                exit_code: Some(0),
                 signal: None,
-                stdout: Vec::new(),
-                stderr: b"Could not resolve to a PullRequest".to_vec(),
+                stdout: br#"{"data":{"repository":{"p0":null}}}"#.to_vec(),
+                stderr: Vec::new(),
             })
         }
     }
@@ -664,6 +682,7 @@ fn lookups_skip_spent_graphql_hosts_without_using_up_the_pass() {
         })
     };
 
+    let published = work.0.conversations.signal.observe();
     let reset = polling::now() + 600;
     let next = polling::with_scope(scope, || {
         for (repository, resource) in [(&spent, "graphql"), (&rest_spent, "core")] {
@@ -701,13 +720,90 @@ fn lookups_skip_spent_graphql_hosts_without_using_up_the_pass() {
         state.lookup_retry().is_none(),
         "rate limits do not start an outage backoff"
     );
-    assert!(
-        state
-            .forge_error
-            .as_deref()
-            .unwrap()
-            .contains("Retrying at")
+    assert!(state.reported_error().unwrap().contains("Retrying at"));
+    drop(state);
+
+    // The spent quota is published once: asking again while it lasts has
+    // nothing new to say, so the threads do not keep waking each other.
+    let signal = &work.0.conversations.signal;
+    let told = signal.observe();
+    assert_ne!(told, published);
+    polling::with_scope(scope, || {
+        work.run_lookups(&gh, [(Relation::Edited, view(&spent, 1))])
+    });
+    assert_eq!(signal.observe(), told);
+}
+
+/// A failure ends the pass, so a branch that always fails is asked about
+/// after everything else, as a pull request that does is.
+#[test]
+fn a_branch_that_fails_does_not_hold_up_the_rest() {
+    let forge = Arc::new(BatchForge::default());
+    let gh = GitHubService::new("gh", forge.clone());
+    let work = Handle::idle(Weak::new());
+    let slow = || Lookup::Branch {
+        base: (&repo("me")).into(),
+        head: (&repo("me")).into(),
+        branch: "slow".into(),
+    };
+    let ask = |lookups: Vec<(Relation, Lookup)>| {
+        polling::with_scope("conversation-failed-branch-test", || {
+            work.run_lookups(&gh, lookups)
+        })
+    };
+    let conversation = TerminalId::new();
+    let chat = watched(&[
+        (branch(None, "slow"), Relation::Pushed, false),
+        (
+            Reference::PullRequest(key("me", 20)),
+            Relation::Mentioned,
+            false,
+        ),
+    ]);
+    work.conversations().watched.insert(conversation, chat);
+    let facts = BTreeMap::from([(conversation, Some(Arc::new(facts("/w/app"))))]);
+    let due = || work.conversations().due_lookups(&[conversation], &facts);
+    // Asked first, as the conversation's own, it ends the pass.
+    ask(due().0);
+    assert_eq!(work.conversations().lookup_failures(&slow()), 1);
+    assert!(work.conversations().observed.is_empty());
+    // Once its wait is over, it goes after what has not failed.
+    for lookup in work.conversations().branches.values_mut() {
+        lookup.checked -= backoff(1);
+    }
+    ask(due().0);
+    let state = work.conversations();
+    assert!(state.observed[&key("me", 20)].pull_request.is_some());
+    assert_eq!(state.lookup_failures(&slow()), 2);
+    drop(state);
+
+    // Another's answer ends neither its wait nor the report of its failure,
+    // as no row says it went unanswered.
+    ask(vec![(
+        Relation::Mentioned,
+        Lookup::PullRequest(key("me", 21)),
+    )]);
+    let (lookups, again) = due();
+    assert!(lookups.is_empty() && again.is_some());
+    assert!(work.conversations().lookup_retry().is_none());
+    assert!(work.conversations().forge_error.is_some());
+
+    // A quota spent and renewed meanwhile leaves the failure to report.
+    let failure = work.conversations().reported_error();
+    work.conversations().limited = Some("spent".into());
+    assert_eq!(
+        work.conversations().reported_error().as_deref(),
+        Some("spent")
     );
+    ask(vec![(
+        Relation::Mentioned,
+        Lookup::PullRequest(key("me", 22)),
+    )]);
+    assert_eq!(work.conversations().reported_error(), failure);
+
+    // GitHub answering a listing again does.
+    work.listing_recovered();
+    assert!(due().0 == [(Relation::Pushed, slow())]);
 }
 
 #[test]
@@ -767,11 +863,11 @@ fn a_new_rate_limit_ends_an_outage_but_a_near_reset_backs_off() {
     }
 }
 
-/// Answers the batched query with every asked number as a pull request but
+/// Answers every asked number as a merged pull request, open from 500, but
 /// 13, which names nothing, 14, whose answer is another pull request's, and
-/// those from 900, which are issues, open below 950; a repository owned by
-/// `ghost` GitHub can't resolve; and `gh pr view` with the one pull request
-/// asked.
+/// those from 900, which are issues, open below 950; and every branch `bN` as
+/// pull request N's, any other as none's, but fails a request that asks about
+/// `slow`. GitHub can't resolve a repository owned by `ghost`.
 #[derive(Default)]
 struct BatchForge(Mutex<Vec<String>>);
 
@@ -791,10 +887,24 @@ impl crate::repository::ProcessExecutor for BatchForge {
             .iter()
             .find_map(|argument| argument.strip_prefix("owner="))
             .unwrap_or("me");
+        let checks = arguments
+            .iter()
+            .any(|argument| argument.contains("contexts("));
         let pull_request = |number: u64| {
+            let rollup = if checks {
+                serde_json::json!({"state": "SUCCESS", "contexts": {
+                    "totalCount": 1, "pageInfo": {"hasNextPage": false},
+                    "nodes": [{"__typename": "CheckRun", "name": "unit",
+                               "status": "COMPLETED", "conclusion": "SUCCESS"}],
+                }})
+            } else {
+                serde_json::Value::Null
+            };
             serde_json::json!({
                 "__typename": "PullRequest",
-                "number": number, "title": format!("PR {number}"), "state": "MERGED",
+                "number": number, "title": format!("PR {number}"),
+                "state": if number >= 500 { "OPEN" } else { "MERGED" },
+                "commits": {"nodes": [{"commit": {"statusCheckRollup": rollup}}]},
                 "isDraft": false, "headRefName": format!("b{number}"), "headRefOid": "abc",
                 "baseRefName": "main", "updatedAt": "2026-11-01T00:00:00Z",
                 "url": format!("https://github.com/{owner}/repo/pull/{number}"),
@@ -802,9 +912,16 @@ impl crate::repository::ProcessExecutor for BatchForge {
                 "headRepositoryOwner": {"login": owner},
             })
         };
-        let stdout = if arguments.first().map(String::as_str) != Some("api") {
-            pull_request(arguments[2].parse().unwrap())
-        } else if owner == "ghost" {
+        if arguments.iter().any(|argument| argument.ends_with("=slow")) {
+            return Ok(crate::repository::ProcessOutput {
+                success: false,
+                exit_code: Some(1),
+                signal: None,
+                stdout: Vec::new(),
+                stderr: b"HTTP 502".to_vec(),
+            });
+        }
+        let stdout = if owner == "ghost" {
             serde_json::json!({
                 "data": {"repository": null},
                 "errors": [{"type": "NOT_FOUND", "path": ["repository"],
@@ -844,6 +961,19 @@ impl crate::repository::ProcessExecutor for BatchForge {
                     repository.insert(name.into(), pull_request(number));
                 }
             }
+            for (name, branch) in arguments
+                .iter()
+                .filter_map(|argument| argument.split_once('='))
+                .filter(|(name, _)| name.starts_with('b') && name[1..].parse::<u8>().is_ok())
+            {
+                let nodes = branch
+                    .strip_prefix('b')
+                    .and_then(|number| number.parse().ok())
+                    .map(pull_request)
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                repository.insert(name.into(), serde_json::json!({ "nodes": nodes }));
+            }
             let mut body = serde_json::json!({"data": {"repository": repository}});
             if !errors.is_empty() {
                 body["errors"] = errors.into();
@@ -866,20 +996,21 @@ fn mentioned_pull_requests_are_read_in_one_request_per_repository() {
     let forge = Arc::new(BatchForge::default());
     let gh = GitHubService::new("gh", forge.clone());
     let work = Handle::idle(Weak::new());
-    // More mentions than single reads in a pass, and one pull request the
-    // conversation worked on.
-    let lookups = (10..30)
-        .map(|number| (Relation::Mentioned, Lookup::PullRequest(key("me", number))))
-        .chain([(Relation::Pushed, Lookup::PullRequest(key("me", 7)))]);
+    let lookups = [(Relation::Pushed, Lookup::PullRequest(key("me", 7)))]
+        .into_iter()
+        .chain(
+            (10..30).map(|number| (Relation::Mentioned, Lookup::PullRequest(key("me", number)))),
+        );
     polling::with_scope("conversation-batched-mentions-test", || {
         work.run_lookups(&gh, lookups)
     });
 
     let commands = forge.0.lock().unwrap();
     assert_eq!(commands.len(), 2, "{commands:#?}");
-    // What the conversation worked on is read first, still with its checks.
-    assert!(commands[0].starts_with("pr view 7 "));
+    // What the conversation worked on is read first, and with its checks.
+    assert!(commands[0].contains("contexts(") && commands[0].contains("p0=7"));
     assert!(commands[1].contains("query CagentsNumbered("));
+    assert!(!commands[1].contains("contexts("));
     let state = work.conversations();
     assert_eq!(state.observed.len(), 21);
     assert!(state.observed[&key("me", 13)].missing);
@@ -980,6 +1111,111 @@ fn every_mention_kept_is_read_however_many_there_are() {
     assert!(due().is_empty());
 }
 
+/// What each request asks: whether it lists checks, and how many numbers or
+/// branches it asks about.
+fn asked(forge: &BatchForge) -> Vec<(bool, usize, usize)> {
+    let commands = forge.0.lock().unwrap();
+    commands
+        .iter()
+        .map(|command| {
+            (
+                command.contains("contexts("),
+                command.matches(":issueOrPullRequest(").count(),
+                command.matches(":pullRequests(").count(),
+            )
+        })
+        .collect()
+}
+
+/// A coordinator works on dozens of pull requests and branches at once, which
+/// used to take a request each, and one each a minute while they stayed open.
+#[test]
+fn many_worked_on_pull_requests_and_branches_take_a_few_requests() {
+    let forge = Arc::new(BatchForge::default());
+    let gh = GitHubService::new("gh", forge.clone());
+    let work = Handle::idle(Weak::new());
+    let conversation = TerminalId::new();
+    // Eleven open and one merged, which only GitHub knows, and the branches of
+    // nineteen more.
+    let mut signals = (501..=511)
+        .chain([30])
+        .map(|number| {
+            (
+                Reference::PullRequest(key("me", number)),
+                Relation::Created,
+                false,
+            )
+        })
+        .collect::<Vec<_>>();
+    signals.extend(
+        (600..619).map(|number| (branch(None, &format!("b{number}")), Relation::Pushed, false)),
+    );
+    work.conversations()
+        .watched
+        .insert(conversation, watched(&signals));
+    let facts = BTreeMap::from([(conversation, Some(Arc::new(facts("/w/app"))))]);
+    let requests = || {
+        let lookups = work.conversations().due_lookups(&[conversation], &facts).0;
+        polling::with_scope("conversation-many-worked-on-test", || {
+            work.run_lookups(&gh, lookups)
+        });
+        let requests = asked(&forge);
+        forge.0.lock().unwrap().clear();
+        requests
+    };
+    assert_eq!(requests(), [(true, 10, 0), (true, 2, 0), (false, 0, 19)]);
+    let checks = |number| {
+        let state = work.conversations();
+        state.observed[&key("me", number)].detail.checks.clone()
+    };
+    assert_eq!(checks(501).len(), 1);
+    // The pull requests the branches named are read with their checks next.
+    assert!(checks(600).is_empty());
+    assert_eq!(requests(), [(true, 10, 0), (true, 9, 0)]);
+    assert_eq!(checks(600).len(), 1);
+    assert!(requests().is_empty());
+
+    // A minute later the open ones are read again, and once #30's time comes,
+    // it goes with what shows no checks.
+    for read in work.conversations().observed.values_mut() {
+        read.checked = read.checked.and_then(|at| at.checked_sub(FINISHED_FOR));
+    }
+    let again = requests();
+    assert_eq!(
+        again.iter().map(|(_, numbers, _)| numbers).sum::<usize>(),
+        31
+    );
+    assert!(again.contains(&(false, 1, 0)), "{again:?}");
+    assert_eq!(again.len(), 4);
+}
+
+/// Branches in a repository GitHub can't resolve wait out their own backoff,
+/// without an outage that would hold up the rest.
+#[test]
+fn branches_in_a_repository_github_cannot_resolve_wait_alone() {
+    let forge = Arc::new(BatchForge::default());
+    let gh = GitHubService::new("gh", forge.clone());
+    let work = Handle::idle(Weak::new());
+    let lost = || Lookup::Branch {
+        base: (&repo("ghost")).into(),
+        head: (&repo("ghost")).into(),
+        branch: "b9".into(),
+    };
+    polling::with_scope("conversation-missing-branch-repository-test", || {
+        work.run_lookups(
+            &gh,
+            [
+                (Relation::Pushed, lost()),
+                (Relation::Mentioned, Lookup::PullRequest(key("me", 20))),
+            ],
+        )
+    });
+    let state = work.conversations();
+    assert_eq!(state.lookup_failures(&lost()), 1);
+    assert!(state.observed[&key("me", 20)].pull_request.is_some());
+    assert!(state.failed.is_none() && state.forge_error.is_none());
+}
+
 /// A placeholder such as `ghost/repo#5` names a repository GitHub can't
 /// resolve: its numbers name no pull request, as `gh pr view` used to say,
 /// without failing the pass or holding up any other lookup.
@@ -1008,43 +1244,129 @@ fn mentions_in_a_repository_github_cannot_resolve_are_missing() {
     assert!(state.failed.is_none() && state.forge_error.is_none());
 }
 
-/// Mentions in many repositories take one read each, but never all of a
-/// pass's reads before what the conversation worked on.
+/// Mentions in many repositories take one request each, which wait for what
+/// the conversation worked on.
 #[test]
-fn mentions_in_many_repositories_leave_reads_for_what_was_worked_on() {
+fn what_was_worked_on_is_read_before_mentions_in_many_repositories() {
     let forge = Arc::new(BatchForge::default());
     let gh = GitHubService::new("gh", forge.clone());
     let work = Handle::idle(Weak::new());
-    let lookups = ["a", "b", "c", "d", "e"]
-        .map(|owner| (Relation::Mentioned, Lookup::PullRequest(key(owner, 20))))
+    let conversation = TerminalId::new();
+    let signals = ["a", "b", "c", "d", "e"]
+        .map(|owner| (owner, 20, Relation::Mentioned))
         .into_iter()
-        .chain(
-            [7, 8, 9, 10, 11]
-                .map(|number| (Relation::Pushed, Lookup::PullRequest(key("me", number)))),
-        );
+        .chain([7, 8, 9, 10, 11].map(|number| ("me", number, Relation::Pushed)))
+        .map(|(owner, number, relation)| {
+            (Reference::PullRequest(key(owner, number)), relation, false)
+        })
+        .collect::<Vec<_>>();
+    work.conversations()
+        .watched
+        .insert(conversation, watched(&signals));
+    let facts = BTreeMap::from([(conversation, Some(Arc::new(facts("/w/app"))))]);
+    let lookups = work.conversations().due_lookups(&[conversation], &facts).0;
     polling::with_scope("conversation-crowded-mentions-test", || {
         work.run_lookups(&gh, lookups)
     });
-    let commands = forge.0.lock().unwrap();
-    assert_eq!(commands.len(), LOOKUPS_PER_PASS, "{commands:#?}");
-    for (command, number) in commands.iter().zip(7..) {
-        if command.contains("query CagentsNumbered(") {
-            break;
-        }
-        assert!(
-            command.starts_with(&format!("pr view {number} ")),
-            "{command}"
-        );
-    }
-    // More worked on than a pass reads still leaves the last read for the
-    // mentions.
-    assert!(commands[LOOKUPS_PER_PASS - 1].contains("query CagentsNumbered("));
+    assert_eq!(
+        asked(&forge),
+        [(true, 5, 0), (false, 1, 0), (false, 1, 0), (false, 1, 0)]
+    );
 }
 
-/// A worked-on read that failed before goes after the mentions, so one that
-/// keeps failing doesn't end every pass before they are asked.
+/// One pull request or branch can fail the request it shares, so those that
+/// failed together are asked in smaller groups until it is alone.
 #[test]
-fn a_worked_on_read_that_failed_before_waits_behind_the_mentions() {
+fn what_keeps_failing_comes_to_be_asked_alone() {
+    let mut state = State::default();
+    let sizes = |state: &State, relation, count: u64| {
+        let lookups =
+            (0..count).map(|index| (relation, Lookup::PullRequest(key("me", 100 + index))));
+        state
+            .requests(lookups)
+            .into_iter()
+            .map(|request| match request.asked {
+                Asked::Numbers { numbers, .. } => numbers.len(),
+                Asked::Branches(branches) => branches.len(),
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(sizes(&state, Relation::Pushed, 10), [10]);
+    assert_eq!(sizes(&state, Relation::Mentioned, 50), [50]);
+    for (failures, worked_on, mentioned) in [(1, 2, 12), (2, 1, 3), (3, 1, 1), (40, 1, 1)] {
+        for number in 100..150 {
+            state
+                .observed
+                .entry(key("me", number))
+                .or_default()
+                .failures = failures;
+        }
+        assert_eq!(sizes(&state, Relation::Pushed, 10)[0], worked_on);
+        assert_eq!(sizes(&state, Relation::Mentioned, 50)[0], mentioned);
+    }
+}
+
+/// A branch's answer is of the pull request too, which an earlier read may
+/// have missed, but one read since it last changed keeps its checks.
+#[test]
+fn a_branchs_answer_replaces_only_what_says_less() {
+    let forge = Arc::new(BatchForge::default());
+    let gh = GitHubService::new("gh", forge.clone());
+    let work = Handle::idle(Weak::new());
+    let read = |updated: &str| {
+        let mut found = listed(503, "b503", "OPEN");
+        found.updated_at = updated.into();
+        found.title = "Read before".into();
+        observed_now(&found, 1, None)
+    };
+    work.conversations().observed.extend([
+        (
+            key("me", 501),
+            Observed {
+                failures: 3,
+                checked: Some(Instant::now()),
+                ..Observed::default()
+            },
+        ),
+        (
+            key("me", 502),
+            // Read once, then said to be missing, as when access lapses.
+            Observed {
+                missing: true,
+                ..read("2026-11-01T00:00:00Z")
+            },
+        ),
+        (key("me", 503), read("2026-11-01T00:00:00Z")),
+        (key("me", 504), read("2026-10-01T00:00:00Z")),
+    ]);
+    let lookups = [501, 502, 503, 504].map(|number| {
+        (
+            Relation::Pushed,
+            Lookup::Branch {
+                base: (&repo("me")).into(),
+                head: (&repo("me")).into(),
+                branch: format!("b{number}"),
+            },
+        )
+    });
+    polling::with_scope("conversation-branch-answer-test", || {
+        work.run_lookups(&gh, lookups)
+    });
+    let state = work.conversations();
+    for (number, replaced) in [(501, true), (502, true), (503, false), (504, true)] {
+        let read = &state.observed[&key("me", number)];
+        assert!(!read.missing && read.failures == 0);
+        // What was replaced is still to be read with its checks.
+        assert_eq!(read.checked.is_none(), replaced, "#{number}");
+        let title = &read.pull_request.as_ref().unwrap().title;
+        assert_eq!(*title == format!("PR {number}"), replaced, "{title}");
+    }
+}
+
+/// What failed before is asked apart from the rest, so one that keeps failing
+/// takes nothing beside it down.
+#[test]
+fn what_failed_before_is_asked_apart() {
     let forge = Arc::new(BatchForge::default());
     let gh = GitHubService::new("gh", forge.clone());
     let work = Handle::idle(Weak::new());
@@ -1057,18 +1379,18 @@ fn a_worked_on_read_that_failed_before_waits_behind_the_mentions() {
         },
     );
     let lookups = [
-        (Relation::Pushed, Lookup::PullRequest(key("me", 7))),
         (Relation::Pushed, Lookup::PullRequest(key("me", 8))),
         (Relation::Mentioned, Lookup::PullRequest(key("me", 20))),
+        (Relation::Pushed, Lookup::PullRequest(key("me", 7))),
     ];
     polling::with_scope("conversation-failed-worked-on-test", || {
         work.run_lookups(&gh, lookups)
     });
     let commands = forge.0.lock().unwrap();
     assert_eq!(commands.len(), 3, "{commands:#?}");
-    assert!(commands[0].starts_with("pr view 8 "));
-    assert!(commands[1].contains("query CagentsNumbered("));
-    assert!(commands[2].starts_with("pr view 7 "));
+    for (command, number) in commands.iter().zip([8, 20, 7]) {
+        assert!(command.contains(&format!("p0={number}")), "{command}");
+    }
 }
 
 /// A number too large to ask about names no pull request, but asks
@@ -2513,6 +2835,7 @@ fn closing_projects_and_watches_releases_branch_history_but_keeps_reads_before_r
                 BranchLookup {
                     number: Some(9),
                     checked: Instant::now(),
+                    failures: 0,
                 },
             ),
             (
@@ -2520,6 +2843,7 @@ fn closing_projects_and_watches_releases_branch_history_but_keeps_reads_before_r
                 BranchLookup {
                     number: None,
                     checked: Instant::now(),
+                    failures: 0,
                 },
             ),
         ]);
@@ -2915,6 +3239,156 @@ fn an_inspected_claude_chat_finds_its_first_transcript_when_a_turn_starts() {
     let _ = record.handle().close();
 }
 
+/// A long conversation's newest work is at the end of its transcript. The
+/// backlog before it is read without pauses, and the list is published from
+/// it without waiting for GitHub, which a thread of its own asks.
+#[test]
+fn a_backlog_is_read_and_listed_without_waiting_for_github() {
+    let host = crate::host::service::test_host();
+    let work = Handle::idle(Arc::downgrade(&host));
+    let home = tempfile::Builder::new()
+        .prefix("cagents-conversations-backlog-")
+        .tempdir()
+        .unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let project = root.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let session = uuid::Uuid::new_v4().to_string();
+    let directory = root.join(".claude/projects").join(
+        project
+            .to_str()
+            .unwrap()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect::<String>(),
+    );
+    std::fs::create_dir_all(&directory).unwrap();
+    let filler = format!(
+        "{}\n",
+        serde_json::json!({"type": "user", "message": {"content": "x".repeat(1024 * 1024)}})
+    );
+    let passes = 3;
+    let mut transcript = mention(20);
+    while (transcript.len() as u64) < (passes - 1) * READ_PER_PASS {
+        transcript.push_str(&filler);
+    }
+    transcript.push_str(&mention(21));
+    std::fs::write(directory.join(format!("{session}.jsonl")), transcript).unwrap();
+    let id = host_chat(
+        &host,
+        Provider::Claude,
+        crate::model::LaunchRecipe {
+            program: "claude".into(),
+            arguments: Vec::new(),
+            working_directory: project,
+            environment: [("HOME".into(), root.to_string_lossy().into_owned())].into(),
+            unset_environment: Default::default(),
+        },
+        Some(session),
+        Vec::new(),
+    );
+    let queue = Arc::new(DeliveryQueue::new(1, 16));
+    work.watch_conversation(&host, 1, id, Arc::downgrade(&queue))
+        .unwrap();
+    let conversations = &work.0.conversations;
+    let mut files = files::Watches::new(|| {});
+
+    let asked = conversations.lookups.observe();
+    for pass in 1..=passes {
+        let next = work.conversation_pass(&host, &mut files);
+        let read = work.conversations().watched[&id].coverage == TranscriptCoverage::Complete;
+        assert_eq!(read, pass == passes, "pass {pass}");
+        assert!(read || next.due(), "the rest is read at once");
+    }
+    let listed = |work: &Handle| {
+        let state = work.conversations();
+        let list = state.watched[&id].sent.clone().unwrap();
+        list.pull_requests
+            .iter()
+            .map(|row| (row.number, row.pull_request.is_some()))
+            .collect::<BTreeSet<_>>()
+    };
+    // Both are listed, their states still to come.
+    assert_eq!(listed(&work), BTreeSet::from([(20, false), (21, false)]));
+    assert_ne!(conversations.lookups.observe(), asked);
+
+    // GitHub's answers have the list sent again, once.
+    let forge = Arc::new(BatchForge::default());
+    let gh = GitHubService::new("gh", forge.clone());
+    let lookup = || polling::with_scope("conversation-backlog-test", || work.lookup_pass(&gh));
+    let published = conversations.signal.observe();
+    assert!(lookup().1);
+    assert_ne!(conversations.signal.observe(), published);
+    work.conversation_pass(&host, &mut files);
+    assert_eq!(listed(&work), BTreeSet::from([(20, true), (21, true)]));
+
+    // Nothing more is due, so the two threads leave each other alone.
+    let published = conversations.signal.observe();
+    let (next, asked) = lookup();
+    assert!(!asked && !next.due());
+    assert_eq!(conversations.signal.observe(), published);
+    assert_eq!(forge.0.lock().unwrap().len(), 1);
+
+    let record = host.lock().unwrap().chats.remove(&id).unwrap();
+    let _ = record.handle().close();
+}
+
+/// Git can be slow on a large worktree, so what is already known of the
+/// conversation is sent before its lines are counted, and again after.
+#[test]
+fn a_list_is_sent_before_git_measures_its_worktrees() {
+    let host = crate::host::service::test_host();
+    let work = Handle::idle(Arc::downgrade(&host));
+    let conversation = TerminalId::new();
+    let edited = PathBuf::from("/w/app/.worktrees/feat");
+    let mut facts = facts("/w/app");
+    let local = facts.project.as_mut().unwrap().local.as_mut().unwrap();
+    // Clean, so its measure is known without running Git here.
+    Arc::get_mut(local).unwrap().worktrees[1].dirty = Some(Default::default());
+    let queue = Arc::new(DeliveryQueue::new(1, 16));
+    let mut watched = Watched::new();
+    watched.edited_in(edited.clone(), false);
+    watched.facts = Some((0, Some(Arc::new(facts))));
+    watched.watchers.insert(1, Arc::downgrade(&queue));
+    work.conversations().watched.insert(conversation, watched);
+
+    let mut files = files::Watches::new(|| {});
+    // Git is left alone while there is more of the conversation to read.
+    work.conversation_pass(&host, &mut files);
+    assert!(work.conversations().measured.is_empty());
+    work.conversations()
+        .watched
+        .get_mut(&conversation)
+        .unwrap()
+        .coverage = TranscriptCoverage::Complete;
+    work.conversation_pass(&host, &mut files);
+    // Made again, which is also later activity, it is measured again.
+    {
+        let mut state = work.conversations();
+        let watched = state.watched.get_mut(&conversation).unwrap();
+        let facts = Arc::get_mut(watched.facts.as_mut().unwrap().1.as_mut().unwrap()).unwrap();
+        let local = facts.project.as_mut().unwrap().local.as_mut().unwrap();
+        Arc::get_mut(local).unwrap().worktrees[1].created_at_unix_ms = Some(1);
+    }
+    work.conversation_pass(&host, &mut files);
+    let remeasured = work.conversations().measured[&edited].fingerprint.clone();
+    assert_eq!(remeasured.created_at_unix_ms, Some(1));
+
+    queue.close_after_drain();
+    let diffs = std::iter::from_fn(|| queue.pop())
+        .map(|outbound| match outbound.into_message() {
+            ServerMessage::ConversationPullRequests { pull_requests, .. } => {
+                pull_requests.worktrees[0].diff
+            }
+            message => panic!("unexpected {message:?}"),
+        })
+        .collect::<Vec<_>>();
+    // While it is read, once it is, with what Git said, and with the later
+    // activity: its lines never go missing while Git counts them again.
+    let counted = Some(DiffStat::default());
+    assert_eq!(diffs, [None, None, counted, counted]);
+}
+
 #[test]
 fn checkout_facts_change_with_what_a_left_behind_branch_reads() {
     let local = |ahead: u32| {
@@ -3153,9 +3627,20 @@ fn a_recovered_listing_ends_the_lookups_backoff() {
     work.conversations()
         .failed(&GitHubError::NoActiveAccount("github.com".into()));
     assert!(work.conversations().lookup_retry().is_some());
+    work.conversations().observed.insert(
+        key("me", 9),
+        Observed {
+            failures: 7,
+            checked: Some(Instant::now()),
+            ..Observed::default()
+        },
+    );
     work.listing_recovered();
     let state = work.conversations();
     assert!(state.lookup_retry().is_none());
+    // What went unanswered in the outage is asked about again at once.
+    let unanswered = &state.observed[&key("me", 9)];
+    assert_eq!((unanswered.failures, unanswered.checked), (0, None));
     assert!(state.forge_error.is_none());
 }
 

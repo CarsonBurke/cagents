@@ -202,6 +202,12 @@ folds them.
 the pull requests, branches and edited directories the table names, with
 their relations.
 
+Add `--survey` for a chat that names many of other people's pull requests at
+once: the turn answers with a table of 20, some among the fifty newest, which
+the window lists itself, and some older, which link by number alone until
+the inspector's list names them. Every one should become a link, with the
+inspector open or closed.
+
 An Antigravity or Muse chat can replay the same turn. Start the session with
 `--acp`, run the script, then send the chat a prompt that contains the word
 `work`. The offline ACP agent reports each step the way Antigravity does: a
@@ -450,9 +456,8 @@ before the limit keep their pull requests and say they may be out of date.
 tool_projects=$(evidence env python3 "$tool/tests/fixtures/work-board-projects.py" |
     python3 -c 'import json, sys; print("\n".join(json.load(sys.stdin)["projects"]))')
 for project in $tool_projects; do evidence cli project open "$project" >/dev/null; done
-evidence drive key ctrl+shift+p >/dev/null
-evidence drive type 'Open Work board' >/dev/null
-evidence drive key Return >/dev/null
+. "$tool/tests/fixtures/lib/palette.sh"
+palette 'Open Work board'
 evidence drive wait 'In review' --timeout 30 >/dev/null
 sleep 10    # the first poll of every project
 evidence env python3 "$tool/tests/fixtures/work-board-projects.py" rate-limit >/dev/null

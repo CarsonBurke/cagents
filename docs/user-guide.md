@@ -1467,6 +1467,11 @@ selected. Reloading the page or opening another also closes the bar.
 size, as does the percentage the toolbar shows while a page is zoomed. Each
 site keeps its zoom.
 
+A page that asks something, with a dialog of its own or before you leave it with
+unsaved changes, waits while you answer under its toolbar: **Enter** accepts and
+**Escape** refuses. When a page keeps asking, **Block more dialogs** refuses the
+rest until it loads again. Closing the pane doesn't ask.
+
 ## Native agent chat
 
 Run `cagents provider status` to see which provider CLIs the daemon finds,

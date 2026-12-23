@@ -8,6 +8,8 @@ mod branch_ui;
 #[cfg(target_os = "linux")]
 mod browser_clipboard;
 #[cfg(target_os = "linux")]
+mod browser_dialog;
+#[cfg(target_os = "linux")]
 mod browser_import_ui;
 #[cfg(target_os = "linux")]
 mod browser_menu;
@@ -2433,7 +2435,7 @@ impl Application for Cagents {
         let surface = crate::file_drop::surface(surface, self.core.scale_factor());
         let surface = crate::reorder::channel_scope(
             surface,
-            widget::Id::new("workspace.tabs"),
+            chrome_ui::tabs_id(),
             self.workspace_view_generation,
             !self.workspace_inputs_blocked(),
             |card, channel| {
@@ -2725,6 +2727,7 @@ fn spawn_browser(
             document: None,
             find: None,
             zoom: cagents_browser::zoom::FULL,
+            dialog: None,
         })
         .map_err(|error| error.to_string())
 }

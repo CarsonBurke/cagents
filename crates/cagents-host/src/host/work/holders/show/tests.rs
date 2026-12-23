@@ -25,8 +25,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// GitHub as `gh pr view` reads it: it has the pull requests `known`, and
-/// can't be reached while it is `down`.
+/// GitHub as a pull request is read from it by its number: it has the pull
+/// requests `known`, and can't be reached while it is `down`.
 #[derive(Default)]
 struct GitHub {
     known: Vec<Value>,
@@ -59,24 +59,36 @@ impl ProcessExecutor for GitHub {
             .iter()
             .map(|argument| argument.to_str().unwrap())
             .collect::<Vec<_>>();
-        let ["pr", "view", number, "-R", repository, ..] = arguments[..] else {
-            panic!("gh {}", arguments.join(" "));
+        let value = |name: &str| {
+            arguments
+                .iter()
+                .find_map(|argument| argument.strip_prefix(name))
+                .unwrap_or_else(|| panic!("gh {}", arguments.join(" ")))
         };
+        let number = value("p0=");
         self.asked
             .lock()
             .unwrap()
-            .push(format!("{repository}#{number}"));
+            .push(format!("{}/{}#{number}", value("owner="), value("name=")));
         let known = self
             .known
             .iter()
             .find(|known| known["number"].as_u64() == number.parse().ok());
         let (stdout, stderr) = match known {
             _ if self.down => (String::new(), "error connecting to api.github.com"),
-            Some(known) => (known.to_string(), ""),
-            None => (
-                String::new(),
-                "GraphQL: Could not resolve to a PullRequest with that number.",
-            ),
+            Some(known) => {
+                let mut known = known.clone();
+                known["__typename"] = json!("PullRequest");
+                let answer = json!({"data": {"repository": {"p0": known}}});
+                (answer.to_string(), "")
+            }
+            None => {
+                let answer = json!({
+                    "data": {"repository": {"p0": null}},
+                    "errors": [{"type": "NOT_FOUND", "path": ["repository", "p0"]}],
+                });
+                (answer.to_string(), "gh: Could not resolve to a PullRequest")
+            }
         };
         let success = stderr.is_empty();
         Ok(ProcessOutput {
@@ -177,7 +189,7 @@ fn github_is_asked_about_a_pull_request_listed_a_while_ago() {
         assert!(shown.others.is_empty());
     }
     // What it answered is good for a while.
-    assert_eq!(github.asked(), ["github.com/me/repo#7"]);
+    assert_eq!(github.asked(), ["me/repo#7"]);
 }
 
 #[test]
@@ -209,7 +221,7 @@ fn a_holder_is_known_without_github() {
         assert_eq!(worked.map(|worked| worked.session), Some(maker));
     }
     // It isn't asked again at once.
-    assert_eq!(github.asked(), ["github.com/me/repo#7"]);
+    assert_eq!(github.asked(), ["me/repo#7"]);
 }
 
 /// Its address is unknown until GitHub was read, and with it part of what was
