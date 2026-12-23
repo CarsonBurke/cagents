@@ -4615,6 +4615,67 @@ fn row_selection_is_explicit_and_delete_targets_the_focused_row_unless_selected(
     );
 }
 
+/// Resting on one of a row's actions opens that action's tooltip alone.
+/// Beside it, the row's own opens.
+#[test]
+fn a_row_and_its_actions_show_one_tooltip_at_a_time() {
+    use cosmic::iced::{
+        Event, Point, Rectangle,
+        advanced::{Shell, clipboard},
+        mouse, window,
+    };
+    use std::time::{Duration, Instant};
+    let control = |name: &'static str, width: f32| {
+        crate::interaction::tooltip(
+            button::custom(design::body(name))
+                .name(name)
+                .width(width)
+                .height(32)
+                .on_press(SidebarAction::OpenRepositoryPicker),
+            name,
+        )
+    };
+    let renderer = headless_renderer();
+    let mut element = RowInteraction::actions(
+        control("Collapse", 200.0),
+        widget::container(control("Discard", 32.0))
+            .align_right(Length::Fill)
+            .into(),
+        0.0,
+    );
+    let mut tree = Tree::new(&element);
+    let viewport = Rectangle::with_size(Size::new(200.0, 32.0));
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, viewport.size()),
+    );
+    let mut now = Instant::now();
+    let mut rest = |at: Point| {
+        now += Duration::from_secs(2);
+        for event in [
+            Event::Mouse(mouse::Event::CursorMoved { position: at }),
+            Event::Window(window::Event::RedrawRequested(now)),
+        ] {
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Available(at),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut Vec::new()),
+                &viewport,
+            );
+        }
+        let open = |child: usize| crate::interaction::open_tooltips(&tree.children[child]);
+        (open(0), open(1))
+    };
+    assert_eq!(rest(Point::new(20.0, 16.0)), (1, 0), "on the row");
+    assert_eq!(rest(Point::new(184.0, 16.0)), (0, 1), "on its action");
+    assert_eq!(rest(Point::new(20.0, 16.0)), (1, 0), "back on the row");
+}
+
 #[test]
 fn a_row_without_focus_pointer_or_menu_leaves_keys_alone() {
     use cosmic::iced::{
@@ -12884,6 +12945,8 @@ fn rows_out_of_view_let_frame_broadcasts_pass() {
     );
 
     let over_scrolled = mouse::Cursor::Available(Point::new(10.0, 1010.0));
+    // The row the pointer moved over asked whether it was on an action.
+    drop(Logs::take(&logs.queries));
     let _ = list.as_widget().mouse_interaction(
         tree,
         Layout::new(&node),
