@@ -6796,10 +6796,10 @@ fn the_focused_file_stays_in_view_as_the_staged_list_grows() {
     panel.height = 420.0;
     let source = at(0);
     panel.focus(&source, ChangeArea::Unstaged, names[0], 0);
-    for staged in 0..40 {
+    for (staged, name) in names.iter().enumerate() {
         assert_eq!(
             panel.space(&at(staged)),
-            Some(("stage", names[staged].to_owned()))
+            Some(("stage", (*name).to_owned()))
         );
         let next = at(staged + 1);
         // One frame moves the keyboard and scrolls, the next lays that out.

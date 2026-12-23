@@ -296,8 +296,9 @@ The Source control and Files views:
   whether to discard its changes. The focus stays on that file while others come
   and go, and moves to the next one when it leaves the list, from **Unstaged** on
   to **Untracked**. At the end it moves to the one before, and once no file is
-  left to a heading. After a discard, **Undo** in the panel puts the files back;
-  it stays until you use it, dismiss it or close the window.
+  left to a heading. After a discard, **Undo** in the panel puts the files back,
+  except any changed since. It stays until you use it, dismiss it or close the
+  window.
 
 File lists support **Tree** and **Flat** modes, and filters open from their
 search icons. Change rows color their status and line counts and swap them for
