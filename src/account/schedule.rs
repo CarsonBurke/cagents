@@ -291,6 +291,13 @@ impl Schedule {
         self.awaiting_login_until = Some(now.saturating_add(LOGIN_WATCH));
     }
 
+    /// A sign-in finished. An explicit check made before it was of the
+    /// login it replaced, so it does not hold back the check of this one.
+    pub fn login_finished(&mut self) {
+        self.last_manual = None;
+        self.retry_at = None;
+    }
+
     /// The account answered as signed in, so the watch is over.
     pub fn login_settled(&mut self) {
         self.awaiting_login_until = None;
@@ -425,6 +432,16 @@ mod tests {
         schedule.start(Trigger::Manual, T0 + 120_000);
         schedule.abandon();
         assert!(schedule.manual_ready(T0 + 121_000));
+    }
+
+    #[test]
+    fn a_finished_sign_in_is_checked_however_recent_the_last_check() {
+        let mut schedule = Schedule::default();
+        schedule.start(Trigger::Manual, T0);
+        schedule.succeed(T0 + 1_000);
+        assert!(!schedule.manual_ready(T0 + 5_000));
+        schedule.login_finished();
+        assert!(schedule.manual_ready(T0 + 5_000));
     }
 
     /// The moment a debounced refresh control comes back is known in

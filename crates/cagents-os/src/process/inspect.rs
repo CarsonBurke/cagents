@@ -118,7 +118,6 @@ fn kernel_pid(pid: u32) -> io::Result<libc::c_int> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid pid"))
 }
 
-#[cfg(any(feature = "host", feature = "ui"))]
 fn working_directory_record(pid: u32) -> io::Result<libc::proc_vnodepathinfo> {
     let pid = kernel_pid(pid)?;
     // PROC_FLAG_THCWD in <sys/proc_info.h>. A single process-wide path
@@ -154,7 +153,6 @@ fn working_directory_record(pid: u32) -> io::Result<libc::proc_vnodepathinfo> {
     Ok(paths)
 }
 
-#[cfg(any(feature = "host", feature = "ui"))]
 pub(super) fn working_directory_identity(pid: u32) -> io::Result<(u64, u64)> {
     let status = working_directory_record(pid)?.pvi_cdir.vip_vi.vi_stat;
     Ok((status.vst_dev as i32 as u64, status.vst_ino))

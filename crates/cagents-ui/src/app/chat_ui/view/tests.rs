@@ -7607,6 +7607,7 @@ fn composer_status_bar_hides_branch_cost_and_schedule_by_default_and_toggles_eve
     let place = Place {
         works_in: None,
         branch: Some("feat/status-bar".into()),
+        scope: None,
     };
     let (mut runtime, _handle) = furnished_runtime();
     // A chat on a loop, every half hour.
@@ -15358,7 +15359,7 @@ fn a_send_now_under_way_says_how_it_stands() {
 
 /// What the queue draws at `width`: its height, and the names of what it
 /// shows and offers.
-fn queue_shown(runtime: &Runtime, width: f32) -> (f32, Vec<String>) {
+pub(in crate::app::chat_ui) fn queue_shown(runtime: &Runtime, width: f32) -> (f32, Vec<String>) {
     let renderer = crate::app::tests::headless_renderer();
     let mut element = runtime.queue_view(false, width).unwrap();
     let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 400.0));

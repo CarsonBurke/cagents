@@ -1,5 +1,24 @@
 # Configuration for additional accounts
 
+cagents uses the accounts you are already signed in to in `claude`, `codex` and
+other agents. You can add more for Claude, Codex and Antigravity, and choose one for
+each new conversation.
+
+## Add an account or sign in
+
+1. Open **Settings → Accounts** and choose **Open Accounts**.
+2. Choose **Add account**, then the agent, and finish signing in the way it asks.
+   To add a login that already has its own folder, choose **Existing Claude
+   home** or the one for your agent.
+
+With more than one account for an agent, its new chats have an account menu under
+the message box.
+To sign in to an agent that **Add account** doesn't list, use its own command in a
+terminal.
+
+An account that needs it says **Signed out** in the same list, with **Sign in
+again** beside it.
+
 The Accounts pane creates a separate provider home for every added login.
 Existing system and linked homes are left unchanged.
 
@@ -112,10 +131,14 @@ refills Fable, but `--scope Fable` never spends that Weekly reset. To spend a
 reset that clears more account limits than you named, give its full label,
 such as `--scope 'Weekly + Fable'` or `--scope 'Session + Weekly'`. A Claude
 reset with nothing to refill, such as a Fable reset while Fable is unused,
-can't be spent. The app marks it "nothing to refill yet" and the command line
-marks it "not usable now". The app also shows when Claude has paused a reset,
-when its window starts, and whether it requires reaching a limit. A reset
-with no recognized limits reads "can't be used from cagents".
+can't be spent, and reads "nothing to refill yet". The app also shows when
+Claude has paused a reset, when it can first be used, and whether it requires
+reaching a limit. A reset with no recognized limits reads "can't be used from
+cagents".
+If cagents couldn't read a reset, it reads "couldn't be checked", with the
+reason. It may still be usable: select **Check again** in the app, or run
+`cagents account info --account ACCOUNT --refresh`. cagents checks again
+before spending and never spends a reset it couldn't read.
 Spending a reset cannot be undone.
 A hosted agent may spend a reset when you ask it to, using the full account
 ID and `--yes`. It must select the scope if the available grants differ. The
@@ -177,6 +200,9 @@ To refresh an existing login, choose **Sign in again** in its account menu.
 Local Codex accounts also offer **Sign in again with a code**, which keeps
 the same home and works without an available local browser callback port.
 Finish or close an account's current sign-in terminal before starting another.
+When it finishes, its tab closes and the pane you started it from comes back; if
+you have gone elsewhere meanwhile, the tab stays and says that you're signed in.
+If it doesn't finish, the tab offers to try again.
 Re-login stays watched while its terminal runs, even during a long browser
 handoff; after it finishes, cagents verifies the account before accepting its
 new identity. This explicit re-login intent belongs to the window that started

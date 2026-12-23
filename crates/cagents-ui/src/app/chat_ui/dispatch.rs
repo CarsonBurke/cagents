@@ -104,9 +104,9 @@ impl Cagents {
             _ => action.mutation_target(),
         };
         let recovery_target = match &action {
-            Action::CommandFinished(target, ..) | Action::ProviderParkedBeforeSend(target, _) => {
-                Some(*target)
-            }
+            Action::CommandFinished(target, ..)
+            | Action::ProviderParkedBeforeSend(target, _)
+            | Action::MessageRefused(target, ..) => Some(*target),
             _ => mutation,
         };
         let insertion_before = mutation.filter(|target| {
@@ -218,6 +218,7 @@ impl Cagents {
         if let Some(target) = restore
             && let Some(runtime) = self.chat_runtime_mut(target)
             && !runtime.account_picker
+            && runtime.scope_picker.is_none()
             && !runtime.permission_picker
             && runtime.model_picker.is_none()
         {
@@ -762,6 +763,7 @@ impl Cagents {
                 runtime.picker_opener = None;
                 runtime.account_picker = listed.is_some() && runtime.choosing();
                 runtime.model_picker = None;
+                runtime.close_scope_picker();
                 runtime.permission_picker = false;
                 // A reopened search starts empty, as the model picker's does.
                 runtime.account_query = listed
@@ -779,6 +781,26 @@ impl Cagents {
                     .map(cosmic::Action::App);
                 }
             }
+            Action::ScopePicker(target, kind, open) => {
+                return self.open_scope_picker(target, kind, open);
+            }
+            Action::ScopeQuery(target, query) => return self.search_scope(target, query),
+            Action::ChooseProject(target, project) => {
+                return self.choose_chat_project(target, project);
+            }
+            Action::OpenProjectFolder(target) => return self.open_folder_for_chat(target),
+            Action::ChooseDevice(target, device) => {
+                return self.place_new_chat_on_device(target, device);
+            }
+            Action::ConnectDevice(target) => return self.connect_device_for_chat(target),
+            Action::DeviceWindowOpened(target, device, window) => {
+                return self.hand_chat_to_window(target, device, window);
+            }
+            Action::ChatHandedOver(target, device, sent, result) => {
+                return self.settle_handover(target, device, &sent, result);
+            }
+            Action::KeepChatHere(target) => return self.keep_new_chat_here(target),
+            Action::ReceiveNewChat => return self.receive_new_chat(),
             Action::AccountQuery(target, query) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)
                     && runtime.account_picker
@@ -1774,9 +1796,11 @@ impl Cagents {
                     return Task::none();
                 };
                 let open = runtime.account_picker
+                    || runtime.scope_picker.is_some()
                     || runtime.permission_picker
                     || runtime.model_picker.is_some();
                 runtime.close_account_picker();
+                runtime.close_scope_picker();
                 runtime.permission_picker = false;
                 runtime.model_picker = None;
                 runtime.picker_keyboard = false;
@@ -1795,6 +1819,7 @@ impl Cagents {
                     if open {
                         runtime.model_picker = None;
                         runtime.close_account_picker();
+                        runtime.close_scope_picker();
                         runtime.permissions_form.page = permissions::Page::Blocked;
                         if runtime.reads_permission_settings() {
                             return self.chat_send(target, Command::RefreshPermissions, false);
@@ -2585,6 +2610,7 @@ impl Cagents {
                     && !runtime.composer_has_draft()
                     && runtime.commands.unsent().nth(1).is_none()
                     && runtime.followups.is_empty();
+                runtime.commands.never_delivered(id);
                 let snapshot = Arc::make_mut(&mut runtime.snapshot);
                 snapshot.provider_parked = true;
                 snapshot.exited = true;
@@ -2600,6 +2626,13 @@ impl Cagents {
                 };
                 return Task::batch([restored, submit]);
             }
+            Action::MessageRefused(target, id, error) => {
+                let Some(runtime) = self.chat_runtime_mut(target) else {
+                    return Task::none();
+                };
+                runtime.commands.never_delivered(id);
+                return self.handle_chat_ui_inner(Action::CommandFinished(target, id, Err(error)));
+            }
             Action::CommandFinished(target, id, result) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
@@ -2611,6 +2644,15 @@ impl Cagents {
                 // scheduled, and Stop offered again.
                 if pending.stops_scheduled() && result.is_err() {
                     runtime.schedule_stops.clear();
+                }
+                // Nobody asked for this check. One refused, as when another
+                // window's had already mended the conversation, says nothing.
+                if result.is_err() && runtime.automatic_check_refused(id) {
+                    return Task::batch([
+                        self.next_chat_command(target),
+                        self.dispatch_queued(target),
+                        self.resume_history_navigation(target),
+                    ]);
                 }
                 let provider = runtime.session.launch.provider;
                 if pending.prompt_source.is_some() {
@@ -2657,8 +2699,9 @@ impl Cagents {
                 let mut due = Task::none();
                 // A message whose outcome is unknown, with what the
                 // provider said of it, where it said anything. One sent
-                // again stays unknown whatever went wrong this time: its
-                // first sending may still arrive.
+                // again stays unknown whatever went wrong this time, as its
+                // first sending may still arrive, unless the daemon says
+                // that was refused too: see [`Action::MessageRefused`].
                 let unconfirmed = match &result {
                     Err(error) => {
                         let outcome = chat::failure::DeliveryOutcome::parse(error)
@@ -3124,6 +3167,11 @@ impl Cagents {
                         .as_deref()
                         .filter(|_| runtime.account_picker)
                         .map(|query| Action::AccountQuery(target, extended(query))),
+                    SearchPicker::Scope => runtime
+                        .scope_picker
+                        .as_ref()
+                        .and_then(|picker| picker.query.as_deref())
+                        .map(|query| Action::ScopeQuery(target, extended(query))),
                 };
                 let Some(query) = query else {
                     return Task::none();
@@ -3140,7 +3188,7 @@ impl Cagents {
             }
             Action::SearchFocused(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)
-                    && runtime.account_picker
+                    && (runtime.account_picker || runtime.scope_picker.is_some())
                 {
                     runtime.picker_focus = 0;
                 }
@@ -4194,7 +4242,8 @@ impl Cagents {
                 // without an outcome: a draft written since is the reader's,
                 // and a turn begun since has made the question moot.
                 if !runtime.composer_is_untouched()
-                    || runtime.finished_outcome() != view::TurnOutcome::Unknown
+                    || (runtime.finished_outcome() != view::TurnOutcome::Unknown
+                        && runtime.unanswered() != Some(unanswered::Unanswered::Unfinished))
                 {
                     return Task::none();
                 }
@@ -4206,6 +4255,7 @@ impl Cagents {
                 // the composer to send.
                 return self.handle_chat_ui_inner(Action::Submit(target, PromptMode::Send));
             }
+            Action::SendUnanswered(target) => return self.send_unanswered_again(target),
             Action::Complete(target, choice, otherwise) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
@@ -4369,6 +4419,7 @@ impl Cagents {
                 // last time is not the model they are looking for now.
                 runtime.model_picker = open.then(ModelPicker::default);
                 runtime.close_account_picker();
+                runtime.close_scope_picker();
                 runtime.permission_picker = false;
                 if open {
                     // The field takes focus with the popup, so opening the

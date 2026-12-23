@@ -5475,6 +5475,48 @@ fn linux_provider_path_preserves_recorded_and_relative_order() {
     assert!(!recipe.environment.contains_key("PATH"));
 }
 
+/// The window returns a message to its composer only where nothing was
+/// delivered, and keeps one whose outcome is unknown.
+#[test]
+fn a_failed_command_says_whether_its_message_was_delivered() {
+    use chat::{failure::delivery::LOST_DELIVERY_OUTCOME, runtime::Rejection};
+    let read = |rejection, undelivered, awaits_receipt| {
+        let error = command_failure(rejection, undelivered, awaits_receipt);
+        (error.code, error.message)
+    };
+    let refused = || Rejection::Refused("Codex RPC error: not now".into());
+    let unanswered = || Rejection::Unacknowledged("no answer".into());
+    for awaits_receipt in [false, true] {
+        assert_eq!(
+            read(refused(), true, awaits_receipt),
+            (
+                ProtocolErrorCode::NotAdmitted,
+                "Codex RPC error: not now".into()
+            )
+        );
+        assert_eq!(
+            read(refused(), false, awaits_receipt),
+            (
+                ProtocolErrorCode::TerminalUnavailable,
+                "Codex RPC error: not now".into()
+            )
+        );
+    }
+    for undelivered in [false, true] {
+        assert_eq!(
+            read(unanswered(), undelivered, true),
+            (
+                ProtocolErrorCode::TerminalUnavailable,
+                LOST_DELIVERY_OUTCOME.into()
+            )
+        );
+        assert_eq!(
+            read(unanswered(), undelivered, false),
+            (ProtocolErrorCode::TerminalUnavailable, "no answer".into())
+        );
+    }
+}
+
 #[test]
 fn an_answer_given_outside_a_conversation_reads_as_what_became_of_it() {
     use chat::runtime::Rejection;

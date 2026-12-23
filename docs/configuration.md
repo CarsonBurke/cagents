@@ -200,6 +200,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `editor_auto_save` | boolean | `true` | Saves edited files after a pause. Auto-save stops when there is a conflict or a save error |
 | `editor_wrap_lines` | boolean | `false` | Wraps long lines in the native editor. When it is off, you scroll sideways |
 | `editor_wrap_prose` | boolean | `true` | Wraps Markdown and plain-text (`.txt`, `.text`) files even when `editor_wrap_lines` is off. Code files follow `editor_wrap_lines` only |
+| `expand_description_sections` | boolean | `false` | Whether the sections of a pull request's description start open instead of folded to a line each. The description's **Expand all sections** and **Collapse all sections** button sets it |
 | `editor_find_options` | table | all options `false` | Persisted Find matching options; see the three fields below |
 | `editor_find_options.case_sensitive` | boolean | `false` | Match case in the native editor Find strip |
 | `editor_find_options.regex` | boolean | `false` | Interpret Find queries as bounded regular expressions |
@@ -519,12 +520,14 @@ The notice's ignored-file inventory skips the default disposable-directory names
 `node_modules`, `target`, `dist`, `build`, `.venv`, `__pycache__`,
 `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.tox`, `.gradle`, `.next`,
 `.nuxt`, `.svelte-kit`, `.turbo`, `.parcel-cache` and `coverage`. A directory
-name matches at any depth, including its nested contents; a regular file with
-the same name is still reported. Other ignored content, including `.env`, is
-reported as user data. `cagents work rm --landed` also reads this list: it leaves
-a worktree that holds any other ignored content, and one with an ignored file in
-a listed directory that Git doesn't ignore as a whole. This
-repository's `mise run prune:worktrees` reads it too. The list never deletes
+name matches at any depth, including its nested contents, but only where Git
+ignores the directory as a whole. With only `.env` in `.gitignore`, `build/.env`
+is reported. A regular file with a listed name is reported too, and so is other
+ignored content, such as `.env`. The notice leaves out `.pyc` files in
+`__pycache__`. `cagents work rm --landed` also reads this list: it leaves a
+worktree that holds any other ignored content, and one with an ignored file in
+a listed directory that Git doesn't ignore as a whole. This repository's
+`mise run prune:worktrees` reads it too. The list never deletes
 anything by itself.
 
 There is no settings control for this list. To change it for one clone, set its

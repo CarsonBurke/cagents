@@ -11049,6 +11049,126 @@ fn repeated_failed_verifications_keep_only_bounded_latest_detail_and_history() {
     assert_eq!(state.items, retained);
 }
 
+/// A provider can take a message off cagents' hands and refuse it afterwards,
+/// as Codex can a steer. Each sender waits for the answer to its own message,
+/// also behind another, while the conversation goes on taking commands.
+#[test]
+fn each_message_the_provider_answers_later_is_answered_by_itself() {
+    struct Answers(crossbeam_channel::Sender<()>);
+    impl Adapter for Answers {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            Ok(match command {
+                Command::Compact => Step {
+                    events: vec![
+                        Event::Ready(true),
+                        Event::Status {
+                            busy: true,
+                            detail: String::new(),
+                        },
+                    ],
+                    ..Step::default()
+                },
+                Command::Prompt { text, .. } => {
+                    self.0.send(()).unwrap();
+                    Step {
+                        prompt_acknowledgement: Some(PromptAcknowledgement::Pending(text)),
+                        ..Step::default()
+                    }
+                }
+                // The provider's answer to the message `model` names.
+                Command::SetModel { model, .. } => Step {
+                    prompt_acknowledgement: Some(PromptAcknowledgement::Settled {
+                        result: if model.starts_with("refused") {
+                            Err(format!("fixture refuses {model}"))
+                        } else {
+                            Ok(())
+                        },
+                        request: model,
+                    }),
+                    ..Step::default()
+                },
+                _ => return Err("unsupported fixture command".into()),
+            })
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: std::env::temp_dir(),
+        environment: BTreeMap::new(),
+    };
+    let mut initial = Step::default();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let (taken, submitted) = crossbeam_channel::unbounded();
+    let handle =
+        LocalHandle::start(spec, Box::new(Answers(taken)), initial, store, None, |_| {}).unwrap();
+    handle.command(Command::Compact).unwrap();
+    for mode in [
+        super::super::PromptMode::Steer,
+        super::super::PromptMode::Queue,
+    ] {
+        let send = |text: &str| {
+            let (handle, text) = (handle.clone(), text.to_owned());
+            let sender = thread::spawn(move || {
+                handle.try_command(Command::Prompt {
+                    text,
+                    attachments: Vec::new(),
+                    mode,
+                })
+            });
+            submitted.recv_timeout(Duration::from_secs(5)).unwrap();
+            sender
+        };
+        let answer = |message: &str| {
+            handle
+                .command(Command::SetModel {
+                    model: message.into(),
+                    reasoning: None,
+                })
+                .unwrap();
+        };
+        let refused = send("refused");
+        let kept = send("kept");
+        answer("kept");
+        assert_eq!(kept.join().unwrap(), Ok(()));
+        assert!(!refused.is_finished(), "its own answer is still to come");
+        answer("refused");
+        assert_eq!(
+            refused.join().unwrap(),
+            Err(Rejection::Refused("fixture refuses refused".into()))
+        );
+    }
+    // One the provider never answers may have been taken.
+    let unanswered = thread::spawn({
+        let handle = handle.clone();
+        move || {
+            handle.try_command(Command::Prompt {
+                text: "unanswered".into(),
+                attachments: Vec::new(),
+                mode: super::super::PromptMode::Steer,
+            })
+        }
+    });
+    submitted.recv_timeout(Duration::from_secs(5)).unwrap();
+    handle.close().unwrap();
+    assert!(matches!(
+        unanswered.join().unwrap(),
+        Err(Rejection::Unacknowledged(_))
+    ));
+}
+
 #[test]
 fn a_message_given_to_a_running_turn_keeps_what_the_provider_said_it_is_doing() {
     struct Turns;

@@ -295,7 +295,8 @@ run = "scripts/check-format --write"
 description = "Check formatting without rewriting anything"
 run = "scripts/check-format"
 
-# What GitHub CI runs, except the Rust lanes, which test:cli and test:editor run.
+# What GitHub CI runs, except the Rust lanes, which test:cli, test:editor, test:ui and
+# test:host run.
 [tasks.ci]
 description = "Run the checks GitHub CI runs, except its Rust lanes: formatting, protocol contracts, bundled asset hashes and script suites"
 usage = 'arg "[unexpected]..." var=#true hide=#true'

@@ -67,6 +67,8 @@ mod actions;
 mod address_display;
 mod forecast;
 pub(super) mod resets;
+mod sign_in_return;
+pub(super) use sign_in_return::{SignInEnd, sign_in_name};
 mod table;
 mod views;
 use address_display::AddressDisplay;
@@ -259,7 +261,7 @@ impl State {
     }
 
     #[cfg(test)]
-    pub(super) fn probe_owner(&self, id: &AccountId) -> Option<u64> {
+    pub(in crate::app) fn probe_owner(&self, id: &AccountId) -> Option<u64> {
         self.account(id).map(|state| state.owner)
     }
 
@@ -296,6 +298,32 @@ impl State {
     #[cfg(test)]
     pub(super) fn pending_probe_for_test(&self, id: &AccountId) -> Option<Request> {
         self.account(id)?.probe.pending_for_test()
+    }
+
+    /// What a reading of `id` that found `status` delivers.
+    #[cfg(test)]
+    pub(in crate::app) fn reading_for_test(
+        &mut self,
+        id: &AccountId,
+        status: UsageStatus,
+    ) -> Action {
+        let now = now_ms();
+        let read = self.begin_probe_for_test(id, Trigger::Manual, now);
+        Action::ProbeFinished(read.answered(
+            Outcome::Answered {
+                catalog: None,
+                identity: None,
+                snapshot: Box::new(account::UsageSnapshot::state(status, "fixture", now)),
+            },
+            false,
+        ))
+    }
+
+    /// Whether a reading of account `id` is under way.
+    #[cfg(test)]
+    pub(in crate::app) fn is_reading_for_test(&self, id: &AccountId) -> bool {
+        self.account(id)
+            .is_some_and(|state| state.schedule().in_flight(now_ms()))
     }
 
     #[cfg(test)]
@@ -1357,7 +1385,23 @@ struct AccountState {
     /// This window's explicit re-login intent lasts through its terminal,
     /// including browser handoffs that outlive the usual polling grace.
     sign_in_terminal: Option<TerminalId>,
+    /// Whether that sign-in ended without a reading since that found the
+    /// account signed in.
+    sign_in_unread: bool,
+    /// When a sign-in worked whose reading of the account is on its way.
+    reading_sign_in: Option<Millis>,
+    confirmed: LoginConfirmed,
     reset: resets::State,
+}
+
+/// How often this window has read an account as signed in, for conversations
+/// to tell a reading made since their sign-in failed from an older one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::app) struct LoginConfirmed {
+    /// Readings that found it signed in.
+    pub(in crate::app) readings: u64,
+    /// Those that followed a sign-in, or a reading that found it signed out.
+    pub(in crate::app) sign_ins: u64,
 }
 
 enum QueuedProbes {
@@ -1379,6 +1423,7 @@ impl AccountState {
         self.limit_refresh_identity = None;
         self.limit_wake = None;
         self.queued = None;
+        self.reading_sign_in = None;
         self.probe.begin_sign_in(now);
     }
 
@@ -1393,6 +1438,9 @@ impl AccountState {
             limit_wake: None,
             next_limit_wake: 0,
             sign_in_terminal: None,
+            sign_in_unread: false,
+            reading_sign_in: None,
+            confirmed: LoginConfirmed::default(),
             reset: resets::State::default(),
         }
     }
@@ -1404,6 +1452,19 @@ impl AccountState {
 
     fn usage(&self) -> &Usage {
         self.probe.usage()
+    }
+
+    /// Lets go of the sign-in this window started, whose end the next reading
+    /// answers for.
+    fn end_sign_in(&mut self) {
+        self.sign_in_unread |= self.sign_in_terminal.take().is_some();
+    }
+
+    fn login_confirmed(&self) -> bool {
+        let usage = self.usage();
+        usage.snapshot.as_ref().is_some_and(|snapshot| {
+            crate::account::probe::confirms_login(usage.identity.as_ref(), snapshot.status)
+        })
     }
 
     fn schedule(&self) -> &Schedule {
@@ -1720,6 +1781,13 @@ pub enum Action {
         Result<Box<crate::device_service::AccountSnapshot>, String>,
     ),
     RemoteLogin(AccountId, u64, Result<LaunchRecipe, String>),
+    /// A sign-in's terminal ended with its login finished.
+    SignInWorked(CardId),
+    /// Closes a finished sign-in's terminal for where it was started from.
+    LeaveSignIn(CardId),
+    /// The conversation a sign-in led back to shows what sends its message
+    /// again, or `None` where something else holds the keyboard.
+    SendAgainShown(Option<CardId>),
     Install(Provider),
     Tick,
     /// Forecasts were computed from the usage history.
@@ -2838,33 +2906,37 @@ fn account_gauge(
     // Each kind of reset is a row of its own: what it clears, how many, and
     // when the first expires and whether it can be spent.
     rows.extend(
-        account::resets::inventory_groups(&snapshot.resets, now_seconds)
-            .into_iter()
-            .map(|group| {
-                let scope = account::resets::inventory_scope(&group.scopes);
-                let mut letters = scope.chars();
-                let label = format!(
-                    "{}{} reset{}",
-                    letters
-                        .next()
-                        .map(|first| first.to_uppercase().to_string())
-                        .unwrap_or_default(),
-                    letters.as_str(),
-                    if group.count == 1 { "" } else { "s" }
-                );
-                let row = TipRow::new(label, group.count.to_string());
-                let expiry = account::resets::inventory_expiry(&group, now_seconds);
-                match group.availability.qualifier(now_seconds) {
-                    None => row.detail_maybe(expiry),
-                    Some(qualifier) => {
-                        let detail = match expiry {
-                            Some(expiry) => format!("{qualifier} · {expiry}"),
-                            None => qualifier.into_owned(),
-                        };
-                        row.detail(detail).secondary()
-                    }
+        account::resets::inventory_groups(
+            &snapshot.resets,
+            snapshot.unread_resets().is_some(),
+            now_seconds,
+        )
+        .into_iter()
+        .map(|group| {
+            let scope = account::resets::inventory_scope(&group.scopes);
+            let mut letters = scope.chars();
+            let label = format!(
+                "{}{} reset{}",
+                letters
+                    .next()
+                    .map(|first| first.to_uppercase().to_string())
+                    .unwrap_or_default(),
+                letters.as_str(),
+                if group.count == 1 { "" } else { "s" }
+            );
+            let row = TipRow::new(label, group.count.to_string());
+            let expiry = account::resets::inventory_expiry(&group, now_seconds);
+            match group.availability.qualifier(now_seconds) {
+                None => row.detail_maybe(expiry),
+                Some(qualifier) => {
+                    let detail = match expiry {
+                        Some(expiry) => format!("{qualifier} · {expiry}"),
+                        None => qualifier.into_owned(),
+                    };
+                    row.detail(detail).secondary()
                 }
-            }),
+            }
+        }),
     );
     let mut notes = Vec::new();
     if limited {
@@ -3009,6 +3081,12 @@ pub(super) struct SignIns {
     /// The [`Accounts`] revision each sign-in's accounts were matched at.
     accounts: u64,
     running: Vec<RunningSignIn>,
+    /// The pane each open sign-in was started from, which it leads back to.
+    returns: HashMap<CardId, CardId>,
+    /// The account a conversation just asked to sign in, and that
+    /// conversation, until the sign-in's terminal opens.
+    asked_in: Option<(AccountId, CardId)>,
+    returned: Option<sign_in_return::Returned>,
 }
 
 /// An open terminal whose sign-in process has not ended.

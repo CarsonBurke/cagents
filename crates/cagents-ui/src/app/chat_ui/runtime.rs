@@ -1673,6 +1673,8 @@ impl Runtime {
             usage_limit: None,
             limit_refresh_pending: false,
             visible_limit_episode: None,
+            sign_in_check: None,
+            signed_in_turn: None,
             agent_addresses: Default::default(),
             agents_beside: std::cell::Cell::new(false),
             helper_rows: std::cell::RefCell::new(None),
@@ -1820,6 +1822,8 @@ impl Runtime {
             permissions_form: permissions::Form::default(),
             account_picker: false,
             account_query: None,
+            scope_picker: None,
+            placing: None,
             picker_focus: 0,
             picker_keyboard: false,
             picker_opener: None,
@@ -1915,6 +1919,8 @@ impl Runtime {
         self.failure_ui = failure::State::default();
         self.visible_limit_episode = None;
         self.limit_refresh_pending = false;
+        self.sign_in_check = None;
+        self.signed_in_turn = None;
         self.agents_hold = None;
         self.finished_agents_shown = false;
         self.agents_limit = agents::PAGE;
