@@ -14,6 +14,10 @@ The new worktree dialog then shows a **Worktree setup** section with what it wil
 copy and run. Choose **Trust commands** once you have read them; they run in a
 terminal in the new worktree. **Skip setup** leaves both out for that worktree.
 
+The Worktrees pane shows how it went on the worktree's row while that terminal is
+open: **Setting up**, **Setup finished** or **Setup failed**. Choose it to go to
+the terminal.
+
 ## CLI commands
 
 Inspect, trust, and prepare a worktree's setup from the command line (add
