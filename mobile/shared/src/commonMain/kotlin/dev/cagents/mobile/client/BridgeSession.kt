@@ -77,6 +77,11 @@ class BridgeSession(
     var service: String? = null
         private set
 
+    /** What the computer drew for this connection for the phone to sign, once it has answered; see [dev.cagents.mobile.protocol.PushProof]. */
+    @kotlin.concurrent.Volatile
+    var challenge: String? = null
+        private set
+
     private val lock = Mutex()
     private var nextId = 1L
     private val pending = HashMap<Long, CompletableDeferred<ServerLine.Ok>>()
@@ -93,6 +98,7 @@ class BridgeSession(
             return when (val decoded = decode(line)) {
                 is ServerLine.WelcomeLine -> decoded.welcome.also { welcome ->
                     service = welcome.service.takeIf { welcome.supports(Feature.MessageKeys) }
+                    challenge = welcome.push?.challenge
                 }
                 is ServerLine.Error -> throw ConnectFailure.Refused(
                     decoded.error.message,

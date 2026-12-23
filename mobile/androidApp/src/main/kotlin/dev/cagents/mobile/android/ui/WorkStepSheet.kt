@@ -59,6 +59,7 @@ import dev.cagents.mobile.client.steps
 import dev.cagents.mobile.protocol.BranchPush
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.CommitOffer
+import dev.cagents.mobile.protocol.FirstStaged
 import dev.cagents.mobile.protocol.PullRequestOffer
 import dev.cagents.mobile.protocol.WorkNext
 
@@ -79,6 +80,8 @@ internal fun stepLabel(step: WorkStep, next: WorkNext): String = when (step) {
 }
 
 private val CommitOffer.everyFile: Long get() = files.size.toLong() + moreFiles
+
+private val FirstStaged.everyFile: Long get() = files.size.toLong() + moreFiles
 
 /** The next step with a branch, in reach of a thumb, and beside it one that can be taken as well. Each opens a sheet that shows it first. */
 @Composable
@@ -116,14 +119,16 @@ internal fun StepSheet(item: String, model: WorkItemModel, steps: WorkSteps, wor
     LaunchedEffect(steps.next, shown) { if (shown == null) shown = steps.next }
     val busy = steps.taking != null
     val latestBusy by rememberUpdatedState(busy)
+    // While it is under way the sheet stays, to say how it went.
+    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true, confirmValueChange = { it != SheetValue.Hidden || !latestBusy })
     ModalBottomSheet(
         onDismissRequest = { if (!latestBusy) model.open = null },
-        // While it is under way the sheet stays, to say how it went.
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true, confirmValueChange = { it != SheetValue.Hidden || !latestBusy }),
+        sheetState = sheet,
         contentWindowInsets = { WindowInsets.safeDrawing.only(WindowInsetsSides.Top) },
     ) {
         Column(
             Modifier
+                .keepSheetInView(sheet)
                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
                 .clearOfSidesCentred(BottomSheetDefaults.SheetMaxWidth)
                 .padding(bottom = 16.dp),
@@ -193,7 +198,8 @@ private fun ColumnScope.CommitSheet(
     val message = draft.message
     val latest by rememberUpdatedState(draft)
     val write: (TextFieldValue) -> Unit = { onDraft(latest.copy(message = it)) }
-    val staged = draft.stagedOnly && offer.staged.isNotEmpty()
+    val alone = offer.stagedAlone
+    val staged = alone?.takeIf { draft.stagedOnly }
     val dictating = rememberDictating(Unit, { latest.message }, write)
     Heading("Commit to ${offer.branch}")
     if (working) {
@@ -204,11 +210,11 @@ private fun ColumnScope.CommitSheet(
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
         )
     }
-    if (offer.staged.isNotEmpty()) {
+    if (alone != null) {
         SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-            listOf("Everything ${offer.everyFile}", "Only staged ${offer.staged.size}").forEachIndexed { index, label ->
+            listOf("Everything ${offer.everyFile}", "Only staged ${alone.everyFile}").forEachIndexed { index, label ->
                 SegmentedButton(
-                    selected = staged == (index == 1),
+                    selected = (staged != null) == (index == 1),
                     onClick = { onDraft(draft.copy(stagedOnly = index == 1)) },
                     shape = SegmentedButtonDefaults.itemShape(index, 2),
                     enabled = !busy,
@@ -219,8 +225,9 @@ private fun ColumnScope.CommitSheet(
         }
     }
     LazyColumn(Modifier.weight(1f, fill = false)) {
-        items(if (staged) offer.staged else offer.files, key = { it.path }) { FileRow(it, onOpen = null) }
-        if (!staged && offer.moreFiles > 0) item { SheetNote("And ${count(offer.moreFiles.toLong(), "more file")}, too many to list.") }
+        items(staged?.files ?: offer.files, key = { it.path }) { FileRow(it, onOpen = null) }
+        val more = staged?.moreFiles ?: offer.moreFiles
+        if (more > 0) item { SheetNote("And ${count(more.toLong(), "more file")}, too many to list.") }
     }
     problem?.let { SheetProblem(it) }
     DictationStatus(dictating)
@@ -233,10 +240,10 @@ private fun ColumnScope.CommitSheet(
         keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(top = 8.dp),
     )
-    val files = if (staged) offer.staged.size.toLong() else offer.everyFile
+    val files = staged?.everyFile ?: offer.everyFile
     GoOnButton("Commit ${count(files, "file")}", "Committing…", busy, enabled = live && message.text.isNotBlank()) {
         dictating.stop()
-        onCommit(message.text.trim(), staged)
+        onCommit(message.text.trim(), staged != null)
     }
 }
 

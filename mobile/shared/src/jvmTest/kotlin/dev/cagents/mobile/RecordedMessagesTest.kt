@@ -11,6 +11,7 @@ import dev.cagents.mobile.protocol.Check
 import dev.cagents.mobile.protocol.CheckCounts
 import dev.cagents.mobile.protocol.CheckState
 import dev.cagents.mobile.protocol.CommandAction
+import dev.cagents.mobile.protocol.CommitOffer
 import dev.cagents.mobile.protocol.DeliveryKind
 import dev.cagents.mobile.protocol.DetailKind
 import dev.cagents.mobile.protocol.ErrorCode
@@ -18,6 +19,7 @@ import dev.cagents.mobile.protocol.Event
 import dev.cagents.mobile.protocol.FastModeState
 import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.FieldAnswer
+import dev.cagents.mobile.protocol.FirstStaged
 import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.ItemBody
 import dev.cagents.mobile.protocol.LimitWait
@@ -259,6 +261,22 @@ class RecordedMessagesTest {
         assertEquals(AccountState.SignedOut, other.state)
         assertTrue(muse.automatic && muse.unreported)
         assertEquals("Muse didn't answer in time", muse.accounts.single().detail)
+        // From a computer that doesn't take a choice of the default.
+        assertNull(accounts.revision)
+        assertNull(work.id)
+
+        assertNull(welcome.now)
+        assertEquals(1_700_000_000_000, assertIs<ServerLine.WelcomeLine>(server("welcome with its clock")).welcome.now)
+        assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome account default")).welcome.supports(Feature.AccountDefault))
+        val chosen = assertNotNull(assertIs<ServerLine.Ok>(server("ok accounts with a default chosen")).accounts)
+        assertEquals(13L, chosen.revision)
+        val codex = chosen.providers.single()
+        assertTrue(codex.shells && codex.accounts.single().default)
+        assertEquals("codex/6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a46", codex.accounts.single().id)
+        // From a computer that doesn't say who is signed in.
+        assertNull(codex.accounts.single().login)
+        val signedIn = assertNotNull(assertIs<ServerLine.Ok>(server("ok accounts with a login")).accounts)
+        assertEquals("3f9a1c0be27d45688c1d0e5f7a2b9364", signedIn.providers.single().accounts.single().login)
 
         assertEquals(
             LimitWait(LimitWaitState.Ended, until = 1_700_009_000_000, account = "Work"),
@@ -267,6 +285,10 @@ class RecordedMessagesTest {
         assertEquals(
             LimitWait(LimitWaitState.Overdue, until = 1_699_900_000_000, back = true, own = true),
             assertIs<ServerLine.Ok>(server("ok limit of its own account")).limit,
+        )
+        assertEquals(
+            LimitWait(LimitWaitState.Waiting, allOut = true),
+            assertIs<ServerLine.Ok>(server("ok limit of every account")).limit,
         )
         assertEquals(
             SessionLimit(resetsAt = 1_700_009_000_000, reset = "3am (UTC)"),
@@ -699,6 +721,11 @@ class RecordedMessagesTest {
         assertEquals("src/totals.rs", commit.files.single().path)
         assertEquals(2, commit.moreFiles)
         assertEquals("src/totals.rs", commit.staged.single().path)
+        assertEquals(FirstStaged(commit.staged), commit.stagedAlone)
+        val many = assertNotNull(assertIs<ServerLine.Ok>(server("ok work next with many staged")).next?.commit)
+        assertEquals(1500, many.moreFiles)
+        assertEquals(FirstStaged(commit.staged, moreFiles = 1200), many.stagedAlone)
+        assertNull(CommitOffer("9d2a", files = commit.files).stagedAlone, "nothing is staged apart from the rest")
         val push = assertNotNull(next.push)
         assertEquals("Total invoices by currency", push.commits.single().subject)
         assertTrue(push.moreCommits && push.creates)
@@ -745,6 +772,9 @@ class RecordedMessagesTest {
                 "claude/system:f0e49307-af96-4edd-b23f-60b185fe4fea", "Now round the shipping too.", "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e95",
             ),
             "accounts.read" to Call.ReadAccounts,
+            "accounts.set_default" to Call.SetDefaultAccount("codex", "codex/6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a46", 12),
+            "accounts.set_default of a login" to Call.SetDefaultAccount("claude", "claude/system", 12, "3f9a1c0be27d45688c1d0e5f7a2b9364"),
+            "accounts.set_default to automatic" to Call.SetDefaultAccount("codex", null, 12),
             "limit.read" to Call.ReadLimitWait(session),
             "limit.change" to Call.ChangeLimitWait(session, LimitWaitChange.Start),
             "conversation.read_checkpoint" to Call.RefreshReadCheckpoint(session),

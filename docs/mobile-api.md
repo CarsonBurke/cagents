@@ -233,6 +233,10 @@ computer, by the name the person knows it by, rather than offering an action
 that fails.
 Decide by features, never by comparing `server_version`.
 
+`now` in the welcome is the computer's clock as it answered, in Unix
+milliseconds, when it says so. Every moment the computer sends is on that
+clock, so count how long until one from it: the phone's own may be off.
+
 | Feature | Capability |
 | --- | --- |
 | `conversation_details` | `conversation.output`, `conversation.diff`, `conversation.image` and `conversation.send_image`. |
@@ -257,6 +261,7 @@ Decide by features, never by comparing `server_version`.
 | `message_keys` | The welcome's `service`, a message's `key`, and `message.outcome`: finding out what became of a message whose answer was lost. See [Messages whose answer was lost](#messages-whose-answer-was-lost). |
 | `history` | `history.search`, and, for a phone paired to start work, `history.reopen` and `history.resume`: finding the conversations the computer's providers keep and going on with one. See [Saved conversations](#saved-conversations). |
 | `usage` | `accounts.read`, for a phone paired to start work, and each session's `limit`: what the computer's accounts have left and when it resets, and which agents ran out. See [Accounts and usage limits](#accounts-and-usage-limits). |
+| `account_default` | `accounts.set_default`, for a phone paired to start work, with the accounts' `revision` and `id` and a provider's `shells`: choosing the account new agents start on. See [Accounts and usage limits](#accounts-and-usage-limits). |
 | `limit_waits` | `limit.read`, and, for a phone paired to start work, `limit.change`: how a conversation that ran out of usage goes on. See [Accounts and usage limits](#accounts-and-usage-limits). |
 
 - An absent `features` means the computer predates the list and has no
@@ -380,6 +385,7 @@ Detail requests return one page in the request's `ok` reply.
 | `history.reopen` | `session` | Opens the session a saved conversation is open in, reopening it if its provider stopped, and answers with `session`. |
 | `history.resume` | `conversation`, `prompt`, `idempotency_key` | Starts an agent that goes on with a saved conversation from `prompt`, and answers as `session.start` does. |
 | `accounts.read` | | Answers with `accounts`: each provider's accounts and what they have left. See [Accounts and usage limits](#accounts-and-usage-limits). |
+| `accounts.set_default` | `provider`, `account`, `login`, `revision` | Has the provider's new agents start on `account`, or on whichever the computer picks without one, and answers with `accounts` as they then are, where they can be read. See [Accounts and usage limits](#accounts-and-usage-limits). |
 | `limit.read` | `session` | Answers with `limit`: how a conversation that ran out of usage goes on. Without it, the conversation doesn't wait for usage. |
 | `limit.change` | `session`, `change` | Has it go on now (`start`), stay stopped (`stop`) or go on by itself again (`again`), and answers with its `limit` as it then is. |
 
@@ -1158,24 +1164,31 @@ when there is nothing to do or it can't be done yet:
 
 - `commit` has every changed `files` entry, with `more_files` saying how many
   are left out, and `staged` when only part of them is staged, which
-  `staged_only` commits alone. Files Git ignores are never among them.
+  `staged_only` commits alone. When more than 1,000 are staged, `staged` is
+  absent and `first_staged` has the first of them as its `files`, with
+  `more_files` saying how many it leaves out. Files Git ignores are never among them.
 - `push` has the `commits` the remote lacks, and where they go: the `remote`'s
-  name, its `address` without credentials and the `remote_branch`, which
-  `creates` says isn't there yet. `more_commits` says older ones go too.
+  name, the `address` Git sends them to, without credentials, and the
+  `remote_branch`, which `creates` says isn't there yet. A branch that Git is
+  configured to push elsewhere than it follows, as to a fork, goes there.
+  `more_commits` says older ones go too.
 - `pull_request` is offered once the branch is pushed and has no open one. It
   has the `repository` it is opened in, its `base` and `head`, and a `title`
   and `body` to begin with from the commits.
 - `blocked` says what stands in the way of the rest, for the person to read:
-  an unfinished merge, commits only the remote has, the branch the project's
-  work lands on, or GitHub not being signed in.
+  an unfinished merge, commits only the remote has, submodules at commits no
+  remote has, the branch the project's work lands on, or GitHub not being
+  signed in.
 
 Show the person all of an offer before sending its op, with the offer's
 `seen`. The computer reads the checkout again first and does nothing, with
 `bad_request`, when it would do other than what was shown, as when an agent
 has changed another file. So a repeated op does nothing twice. Nothing is
 ever forced, and no hook is skipped. `unavailable` means it wasn't done, with
-what Git, a hook or GitHub said; a commit a hook refused leaves its files
-staged. `outcome_unknown` means it may have been: read `work.next` again.
+what Git, a hook or GitHub said. What was staged for a commit a hook refused is
+unstaged again, except what an agent staged since; the message says what stays
+staged, and what was staged before and isn't any more. `outcome_unknown` means
+it may have been done: read `work.next` again.
 `done` has a `text` for the person and the `url` of a new pull request. The
 `work` event follows by itself. One step runs at a time on a connection.
 
@@ -1455,6 +1468,24 @@ sign-ins aren't listed. Each account has:
 | `windows` | Its limits, each a `label`, a `left_percent` from 0 to 100, `resets_at` when known, and `refilled` when it has reset since it was read, so that `left_percent` no longer holds. |
 | `extra` | Paid use beyond the plan, in words. |
 
+On a computer with the `account_default` feature, `accounts.set_default`
+chooses the account a provider's new agents start on, as the desktop's
+Accounts does, and needs the phone to be paired to start work. `account` is
+the `id` an account in `accounts.read` then has; without it, the choice is
+`automatic` again. `revision` is the `revision` of the `accounts` the person
+chose from: when the computer's accounts have changed since, the change is
+refused and nothing is done, so read them again and have the person choose
+again. Send the account's `login` too, where it has one: it stands for who is
+signed in there without naming them. A CLI's own login keeps its `id` when
+someone else signs in, and the change is then refused in the same way. After
+`outcome_unknown` it may have been made: read `accounts` to see.
+
+Say what the change does before asking for it. New chats and agents of the
+provider on this computer start on that account, and where the provider has
+`shells`, so do new shell terminals. While the account is out of usage or
+signed out, new work starts on another. Agents that are open stay on the
+account they have, and a project with an account of its own keeps to it.
+
 A session's `limit` is there while a usage limit keeps its agent from going
 on. `resets_at` is when that limit resets. Without it, `reset` is when the
 provider said it does, in its own words, when it said so. A limit whose
@@ -1472,8 +1503,9 @@ doesn't wait, or is about to go on. It has:
 | `until`, `back` | When it can go on, when known, and whether that has passed. |
 | `own` | It goes on only with its own account. |
 | `account` | The person's name for the account it waits for. |
+| `all_out` | Every account of its provider was read as out of usage. Without it, one may not have been read: don't say that they all are. |
 
-`account` is left out for a phone that may not start work.
+`account` and `all_out` are left out for a phone that may not start work.
 
 `limit.change` does what the desktop's buttons do, and needs the phone to be
 paired to start work. With `start`, the computer reads usage again, picks an

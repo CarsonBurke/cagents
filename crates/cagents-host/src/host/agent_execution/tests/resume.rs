@@ -1026,11 +1026,11 @@ fn assert_boot_leaves_automation_chat_stopped(workspace_visible: bool) {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn a_stopped_console_keeps_its_provider_and_lineage_after_a_reboot() {
+fn an_agent_whose_console_ended_with_the_computer_reopens_with_another() {
     use crate::{model::CardId, workspace_model::views::Pane};
 
     if isolated_with_console_cli(
-        "host::agent_execution::tests::resume::a_stopped_console_keeps_its_provider_and_lineage_after_a_reboot",
+        "host::agent_execution::tests::resume::an_agent_whose_console_ended_with_the_computer_reopens_with_another",
     )
     .is_some()
     {
@@ -1038,9 +1038,7 @@ fn a_stopped_console_keeps_its_provider_and_lineage_after_a_reboot() {
     }
     let (host, mut request, path) = fixture();
     let root = path.parent().unwrap();
-    let cli = root.join("console/cagents");
-    std::fs::write(&cli, "#!/bin/sh\nexec cat >/dev/null\n").unwrap();
-    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    install_console(root);
     let Destination::New(spec) = &mut request.destination else {
         unreachable!();
     };
@@ -1108,10 +1106,7 @@ fn a_stopped_console_keeps_its_provider_and_lineage_after_a_reboot() {
         &agent_id.to_string(),
     )
     .unwrap_err();
-    assert!(
-        error.contains("must reopen with its saved terminal"),
-        "{error}"
-    );
+    assert!(error.contains("Send the agent a prompt"), "{error}");
 
     let accepted = submit(
         &host,
@@ -1119,39 +1114,37 @@ fn a_stopped_console_keeps_its_provider_and_lineage_after_a_reboot() {
         Submit {
             name: None,
             destination: Destination::Existing(agent_id),
-            prompt: "Keep the original console".into(),
+            prompt: "Go on with a console".into(),
             idempotency_key: "after-console-reboot".into(),
         },
     )
     .unwrap();
-    let attempted = settled(&host, accepted.run.id);
-    assert_eq!(attempted.state, State::Failed, "{attempted:?}");
-    assert!(
-        attempted
-            .result
-            .diagnostic
-            .as_deref()
-            .is_some_and(|reason| reason.contains("managed agent console")),
-        "{attempted:?}"
-    );
+    let ended = settled(&host, accepted.run.id);
+    assert_eq!(ended.state, State::Succeeded, "{ended:?}");
     assert_eq!(
         std::fs::read_to_string(root.join("spawns")).unwrap(),
-        "spawn\n"
+        "spawn\nspawn\n"
     );
     assert_eq!(
         std::fs::read_to_string(root.join("prompts")).unwrap(),
-        "prompt\n"
+        "prompt\nprompt\n"
     );
     let store = store.lock().unwrap();
+    let bound = store.agent(agent_id).unwrap();
+    let Some(HostedSession::Chat(reopened)) = &bound.session else {
+        panic!("the agent has a conversation: {bound:?}");
+    };
+    assert_ne!(reopened.proof, session.proof);
+    let opened = bound.console.unwrap();
+    assert_ne!(opened, console, "the console is another one");
     assert_eq!(
         store.pane_view(pane_id).unwrap().unwrap().panes[0].kind,
-        CardKind::Terminal(console.clone())
+        CardKind::Terminal(opened.clone())
     );
-    let bound = store.agent(agent_id).unwrap();
-    assert_eq!(bound.console, Some(console));
-    assert_eq!(bound.session, Some(HostedSession::Chat(session)));
     let state = host.lock().unwrap();
-    assert!(state.chats.is_empty() && state.terminals.is_empty());
+    assert_eq!(state.chats.len(), 1);
+    assert_eq!(state.terminals.len(), 1);
+    assert!(!state.terminals[&opened.id].handle.is_completed());
 }
 
 /// The first daemon of a boot cannot tell whether a conversation this boot

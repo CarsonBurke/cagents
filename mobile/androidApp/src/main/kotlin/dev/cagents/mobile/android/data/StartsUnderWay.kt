@@ -82,6 +82,10 @@ class StartsUnderWay(private val store: StartStore, private val now: () -> Long 
 
     fun forget(sheet: String) = store.remove(listOf(sheet))
 
+    /** Forgets what was kept for the computer called [computerId], whose drafts [draftKey] names. */
+    fun forgetAll(computerId: String) =
+        store.remove(store.all().filterValues { decode(it)?.draft?.startsWith(draftKey(computerId, "")) == true }.keys)
+
     private fun Kept.start(): KeptStart? = StartMemory.decode(memory)?.let { KeptStart(it, error) }
 
     private fun decode(text: String): Kept? = try {
@@ -92,7 +96,10 @@ class StartsUnderWay(private val store: StartStore, private val now: () -> Long 
         null
     }
 
-    private companion object {
-        const val MAX_AGE_MS = 7L * 24 * 60 * 60 * 1000
+    companion object {
+        /** Names a first message kept as [draft] for the computer called [computerId]. */
+        fun draftKey(computerId: String, draft: String) = "$computerId $draft"
+
+        private const val MAX_AGE_MS = 7L * 24 * 60 * 60 * 1000
     }
 }

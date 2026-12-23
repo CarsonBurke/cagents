@@ -4484,8 +4484,9 @@ pub(super) struct Runtime {
     edits_unfolded: Revised<HashSet<String>>,
     pub(super) tool_groups_expanded: bool,
     composer: quotes::Composer,
-    /// The message still on its way whose quotes are shown, by its source.
-    open_local_prompt: Option<u64>,
+    /// The quote whose lines are shown in a message still on its way, by the
+    /// message's source and the quote's place in it.
+    open_local_quote: Option<(u64, usize)>,
     revision: u64,
     attachments: Vec<Attachment>,
     /// Images whose `[Image N]` reference an edit took out of the draft,

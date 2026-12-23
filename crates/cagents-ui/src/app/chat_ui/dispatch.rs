@@ -1989,26 +1989,7 @@ impl Cagents {
                 return self.find_whole(target, epoch, ask, found);
             }
             Action::FindFrom(target, seen) => return self.find_from(target, seen),
-            Action::FindAvailable => {
-                let targets: Vec<_> = self
-                    .cards
-                    .values()
-                    .filter_map(|card| match card {
-                        CardRuntime::Chat(runtime)
-                            if runtime.visible.load(Ordering::Relaxed)
-                                && runtime.find.is_some() =>
-                        {
-                            Some(runtime.target)
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                return Task::batch(
-                    targets
-                        .into_iter()
-                        .map(|target| self.resume_current_find(target, true)),
-                );
-            }
+            Action::FindAvailable => return self.find_available(),
             Action::FindGroups(target, epoch, query_epoch, run, result) => {
                 return self.find_groups(target, epoch, query_epoch, run, result);
             }
@@ -2037,9 +2018,7 @@ impl Cagents {
                 };
                 return Task::batch([copy, self.resume_current_find(target, true)]);
             }
-            Action::FindResume(target, intent, geometry_changed) => {
-                return self.resume_find_navigation(target, intent, geometry_changed);
-            }
+            Action::FindResume(target, intent) => return self.resume_due(target, intent),
             Action::FindExpired(target, intent) => self.expire_find_navigation(target, intent),
             Action::FindIndexed(target, intent, epoch, attempt, hit) => {
                 return self.find_indexed(target, intent, epoch, attempt, hit);
@@ -3485,7 +3464,13 @@ impl Cagents {
                         let removed_find = runtime.find_unfolded_rows.contains(&choice)
                             && runtime.find_unfolded_rows.edit().remove(&choice);
                         if !removed_find && !runtime.row_unfolded.edit().remove(&choice) {
-                            runtime.row_unfolded.edit().insert(choice);
+                            let unfolded = runtime.row_unfolded.edit();
+                            if prompt::is_quote_part(&choice.1) {
+                                unfolded.retain(|(row, part)| {
+                                    row != &choice.0 || !prompt::is_quote_part(part)
+                                });
+                            }
+                            unfolded.insert(choice);
                         }
                         runtime.note_disclosure_item(&item);
                         if step_part_toggled {
@@ -3517,6 +3502,17 @@ impl Cagents {
                         runtime.unfolded.edit()
                     };
                     if !unfolded.remove(&key) {
+                        // A message shows one of its quotes at a time.
+                        if let Some(row) = key
+                            .rsplit_once('#')
+                            .and_then(|(row, part)| prompt::is_quote_part(part).then_some(row))
+                        {
+                            unfolded.retain(|open| {
+                                open.rsplit_once('#').is_none_or(|(other, part)| {
+                                    other != row || !prompt::is_quote_part(part)
+                                })
+                            });
+                        }
                         unfolded.insert(key);
                     }
                     runtime.note_disclosure_item(&item);
@@ -3983,10 +3979,10 @@ impl Cagents {
                     runtime.composer.toggle_quote(index);
                 }
             }
-            Action::ToggleLocalQuotes(target, source) => {
+            Action::ToggleLocalQuote(target, source, index) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.open_local_prompt =
-                        (runtime.open_local_prompt != Some(source)).then_some(source);
+                    let quote = Some((source, index));
+                    runtime.open_local_quote = quote.filter(|_| runtime.open_local_quote != quote);
                 }
             }
             Action::ComposerCopied(target) => {

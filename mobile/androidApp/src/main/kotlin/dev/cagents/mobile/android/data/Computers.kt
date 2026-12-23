@@ -1,5 +1,6 @@
 package dev.cagents.mobile.android.data
 
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
@@ -13,19 +14,38 @@ data class Computers(val all: List<ConnectionSettings> = emptyList(), private va
     /** The computer Projects and Work show; null before any is set up. */
     val current: ConnectionSettings? get() = all.firstOrNull { it.key == chosen } ?: all.firstOrNull()
 
+    /**
+     * What to call each, by its [ConnectionSettings.computerId]. Those with
+     * the same name say where they are too, or as whom.
+     */
+    val names: Map<String, String> by lazy {
+        fun told(by: (ConnectionSettings) -> String) = all.groupBy(by).filterValues { it.size == 1 }.keys
+        val named = told { it.label }
+        val placed = told { "${it.label}\u0000${it.host}" }
+        all.associate { one ->
+            one.computerId to when {
+                one.label in named -> one.label
+                "${one.label}\u0000${one.host}" in placed -> "${one.label} (${one.host})"
+                else -> "${one.label} (${one.user}@${one.host}, ${one.hostKeys.values.firstOrNull()?.removePrefix("SHA256:")?.take(4) ?: one.port})"
+            }
+        }
+    }
+
+    fun byKey(key: String): ConnectionSettings? = all.firstOrNull { it.key == key }
+
     fun byId(computerId: String): ConnectionSettings? = all.firstOrNull { it.computerId == computerId }
 
     /** Shows the computer called [key], if it is one of these. */
     fun choosing(key: String): Computers = if (all.any { it.key == key }) copy(chosen = key) else this
 
     /**
-     * Adds [settings] and shows it. In place of [known], one of these, it
+     * Adds [settings], and shows it if asked to [show]. In place of [known], one of these, it
      * keeps its place, and everything kept for it as long as it is still the
      * same account and command on it. Whether another address is the same
      * computer shows once it presents its host key; see [trusting]. With no
      * key ever known, that couldn't show, so it is another.
      */
-    fun saving(settings: ConnectionSettings, known: ConnectionSettings? = null): Computers {
+    fun saving(settings: ConnectionSettings, known: ConnectionSettings? = null, show: Boolean = true): Computers {
         val clean = settings.cleaned()
         val before = known?.let { old -> all.firstOrNull { it.key == old.key } }
         val same = before != null && before.user == clean.user && before.command == clean.command && when {
@@ -38,7 +58,7 @@ data class Computers(val all: List<ConnectionSettings> = emptyList(), private va
             hostKeys = hostKeys,
             ownPins = if (same) before.ownPins else true,
         )
-        return putting(saved, before?.key)
+        return putting(saved, before?.key, show)
     }
 
     /**
@@ -47,13 +67,27 @@ data class Computers(val all: List<ConnectionSettings> = emptyList(), private va
      * nothing written for the old one can reach it. That holds for a key of a
      * type not seen before too: it says nothing of whose it is, and the
      * computer is asked for the keys it is known by first.
+     *
+     * When it is the [twin] of another of these, one never connected to
+     * before only says where else that one is reached. A known one stays as
+     * it is: what was written for it isn't the other's.
      */
     fun trusting(key: String, type: String, fingerprint: String): Computers {
         val before = all.firstOrNull { it.key == key } ?: return this
         if (before.hostKeys[type] == fingerprint) return this
+        twin(before, type, fingerprint)?.let { twin ->
+            if (before.hostKeys.isNotEmpty()) return this
+            val hosts = if (twin.port == before.port) (before.hosts + twin.hosts).distinct() else before.hosts
+            return removing(key).putting(twin.copy(hosts = hosts, port = before.port), twin.key, show = chosen == key)
+        }
         if (before.hostKeys.isEmpty()) return putting(before.copy(hostKeys = mapOf(type to fingerprint)), key, show = false)
         val other = before.copy(hostKeys = mapOf(type to fingerprint), ownPins = true)
         return putting(other.copy(key = unusedKey(other)), key, show = false)
+    }
+
+    /** Another of these that is [one]'s account and command on the computer whose host key of [type] is [fingerprint]. */
+    fun twin(one: ConnectionSettings, type: String, fingerprint: String): ConnectionSettings? = all.firstOrNull {
+        it.key != one.key && it.hostKeys[type] == fingerprint && it.user == one.user && it.command == one.command
     }
 
     /** [saved] in place of the one at [key], or after the rest. */
@@ -71,9 +105,6 @@ data class Computers(val all: List<ConnectionSettings> = emptyList(), private va
             .map { if (it == 0) identity else "$identity\u0000$it" }
             .first { candidate -> all.none { it.key == candidate } }
     }
-
-    /** With only the one that shows. */
-    fun onlyCurrent(): Computers = Computers(listOfNotNull(current), current?.key)
 
     /** Calls the computer [key] [name], or, when that is blank, leaves its name. */
     fun naming(key: String, name: String): Computers {
@@ -99,11 +130,12 @@ data class Computers(val all: List<ConnectionSettings> = emptyList(), private va
         val name: String = "",
         val hostKeys: Map<String, String> = emptyMap(),
         val ownPins: Boolean = true,
+        val paired: Boolean? = null,
     ) {
         constructor(saved: ConnectionSettings) :
-            this(saved.key, saved.hosts, saved.port, saved.user, saved.command, saved.name, saved.hostKeys, saved.ownPins)
+            this(saved.key, saved.hosts, saved.port, saved.user, saved.command, saved.name, saved.hostKeys, saved.ownPins, saved.paired)
 
-        fun settings() = ConnectionSettings(hosts, port, user, command, name, key, hostKeys, ownPins)
+        fun settings() = ConnectionSettings(hosts, port, user, command, name, key, hostKeys, ownPins, paired ?: name.isNotEmpty())
     }
 
     companion object {
@@ -127,6 +159,13 @@ data class Computers(val all: List<ConnectionSettings> = emptyList(), private va
             return Computers(listOf(one.copy(key = one.reach, hostKeys = keys, ownPins = false)))
         }
     }
+}
+
+/** The computers as they are saved. */
+interface SavedComputers {
+    val computers: StateFlow<Computers>
+
+    fun update(change: (Computers) -> Computers)
 }
 
 /** These settings without what typing leaves around them. */

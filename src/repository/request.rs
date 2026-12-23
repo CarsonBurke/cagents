@@ -147,6 +147,16 @@ pub enum RepositoryRequest {
         branch: ValidatedBranchName,
         how: PullHow,
     },
+    /// [`RepositoryService::push_remote`]. Appended.
+    PushRemote {
+        worktree: PathBuf,
+        branch: ValidatedBranchName,
+    },
+    /// [`RepositoryService::push_preview`]. Appended.
+    PushPreview {
+        request: PushRequest,
+        commit: Oid,
+    },
 }
 
 /// How a device's daemon begins its refusal of a request it can't read,
@@ -193,6 +203,8 @@ pub enum RepositoryReply {
     /// Latest first.
     SavedDiscards(Vec<SavedDiscard>),
     CommitMessage(String),
+    PushRemote(Option<String>),
+    PushPreview(PushPreview),
 }
 
 /// One discard whose files can be put back.
@@ -257,7 +269,8 @@ impl RepositoryRequest {
             | Self::SavedDiscards { worktree }
             | Self::CommitMessage { worktree, .. }
             | Self::Fetch { worktree, .. }
-            | Self::Pull { worktree, .. } => worktree,
+            | Self::Pull { worktree, .. }
+            | Self::PushRemote { worktree, .. } => worktree,
             Self::ReadFile(request) => &request.worktree,
             Self::WriteFile(request) => &request.worktree,
             Self::History(request) => &request.worktree,
@@ -267,7 +280,9 @@ impl RepositoryRequest {
             Self::ApplyIndexPatch(request) => &request.worktree,
             Self::Discard(request) | Self::DiscardUndoably(request) => &request.worktree,
             Self::Commit { request, .. } => &request.worktree,
-            Self::Push(request) | Self::PushCommit { request, .. } => &request.worktree,
+            Self::Push(request)
+            | Self::PushCommit { request, .. }
+            | Self::PushPreview { request, .. } => &request.worktree,
         }
     }
 
@@ -295,6 +310,8 @@ impl RepositoryRequest {
                 | Self::ReadFile(_)
                 | Self::WorkRange { .. }
                 | Self::CommitMessage { .. }
+                | Self::PushRemote { .. }
+                | Self::PushPreview { .. }
         )
     }
 
@@ -336,7 +353,9 @@ impl RepositoryRequest {
             | Self::FileInventory { .. }
             | Self::ReadFile(_)
             | Self::WorkRange { .. }
-            | Self::CommitMessage { .. } => return,
+            | Self::CommitMessage { .. }
+            | Self::PushRemote { .. }
+            | Self::PushPreview { .. } => return,
         };
         *worktree = selected.to_path_buf();
     }
@@ -449,6 +468,20 @@ impl RepositoryReply {
         match self {
             Self::WorkRange(range) => Ok(range),
             _ => Err(unexpected("a range of commits")),
+        }
+    }
+
+    pub fn into_push_remote(self) -> Result<Option<String>, String> {
+        match self {
+            Self::PushRemote(remote) => Ok(remote),
+            _ => Err(unexpected("where a branch is pushed")),
+        }
+    }
+
+    pub fn into_push_preview(self) -> Result<PushPreview, String> {
+        match self {
+            Self::PushPreview(preview) => Ok(preview),
+            _ => Err(unexpected("what a push would meet")),
         }
     }
 
@@ -609,6 +642,12 @@ mod tests {
                 oid: oid.clone(),
             }),
             RepositoryReply::Push(PushOutcome::NotPushed { failure: process }),
+            RepositoryReply::PushPreview(PushPreview {
+                address: Some("git@example.invalid:acme/shop".into()),
+                elsewhere: true,
+                branch: RemoteBranch::At(oid.clone()),
+                unpushed_submodules: vec!["lib".into()],
+            }),
             RepositoryReply::Diff(DiffContent::Unmerged {
                 base: DiffSide::Absent,
                 ours: text(3),

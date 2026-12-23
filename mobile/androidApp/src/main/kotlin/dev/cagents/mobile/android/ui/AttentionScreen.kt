@@ -20,6 +20,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.CloudOff
+import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.DoneAll
 import androidx.compose.material.icons.outlined.MarkChatUnread
 import androidx.compose.material.icons.outlined.PauseCircle
@@ -35,12 +37,15 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -59,8 +64,12 @@ import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.cagents.mobile.client.AgentAlerts
@@ -68,111 +77,248 @@ import dev.cagents.mobile.client.Ask
 import dev.cagents.mobile.client.AttentionAside
 import dev.cagents.mobile.client.AttentionEntry
 import dev.cagents.mobile.client.ChannelPlace
+import dev.cagents.mobile.client.ConnectFailure
+import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.limitDetail
 import dev.cagents.mobile.client.limitHeadline
 import dev.cagents.mobile.protocol.QuickAnswer
 import dev.cagents.mobile.protocol.Surface as SessionSurface
 import kotlin.time.TimeSource
 
+/** The card whose conversation is open beside the list, [session] on [computer]. */
+data class Selected(val computer: String, val session: String)
+
+/** One of the computers in the list, with what its cards need of it. */
+private data class Listed(val vm: MainViewModel, val standing: Standing, val channels: Map<String, String>, val named: Boolean) {
+    val live: Boolean get() = standing.link.live
+}
+
 /**
- * What needs the person: requests waiting on them first, then failures,
- * then what finished since they last looked. Each says what it asks.
+ * What needs the person on any computer: requests waiting on them first,
+ * then failures, then what finished since they last looked. Each says what
+ * it asks, and with several computers on which. What one asked that can't
+ * be reached follows what can be answered, under a note that says so.
  */
 @Composable
 fun AttentionScreen(
-    vm: MainViewModel,
+    app: AppViewModel,
     snackbar: SnackbarHostState,
-    selected: String?,
-    onOpen: (String) -> Unit,
+    selected: Selected?,
+    onOpen: (MainViewModel, session: String) -> Unit,
     /** Opens a channel a chat was just started in, by its [ChannelPlace] key. */
-    onOpenChannel: (place: String) -> Unit,
-    onSettings: () -> Unit,
+    onOpenStarted: (computer: String, place: String) -> Unit,
+    /** Shows what to know or change of a computer, such as why it can't be reached. */
+    onComputer: (String) -> Unit,
 ) {
-    val shown by vm.attention.collectAsStateWithLifecycle()
-    val inbox = shown.inbox
+    val merged by app.attention.collectAsStateWithLifecycle()
+    val standings by app.standings.collectAsStateWithLifecycle()
+    val current by app.current.collectAsStateWithLifecycle()
+    val computers by app.computers.collectAsStateWithLifecycle()
     val now = rememberNow()
-    val answering by vm.answering.collectAsStateWithLifecycle()
-    val deciding by vm.deciding.collectAsStateWithLifecycle()
-    val link by vm.link.collectAsStateWithLifecycle()
-    var newWork by rememberSaveable(stateSaver = NewWorkTarget.Saver) { mutableStateOf<NewWorkTarget?>(null) }
-    newWork?.let { target ->
-        NewWorkSheet(vm, target, onStarted = { onOpenChannel(ChannelPlace.channelKey(it.channel)) }, onDismiss = { newWork = null })
+    val deciding by app.deciding.collectAsStateWithLifecycle()
+    val several = computers.size > 1
+    val listed = remember(computers, standings) {
+        standings.mapNotNull { standing ->
+            val vm = computers.firstOrNull { it.id == standing.id } ?: return@mapNotNull null
+            val channels = standing.link.projects.orEmpty().flatMap { project -> project.channels.map { it.id to it.title } }.toMap()
+            Listed(vm, standing, channels, named = several)
+        }.associateBy { it.vm.id }
     }
-    DestinationScaffold(
-        "Attention", vm, snackbar, onSettings,
-        onNewChat = ({ newWork = NewWorkTarget.of(vm.projectToStartIn()) }).takeIf { link.canStartChat },
-    ) { remote, padding ->
-        // Showing, the news in it is seen, and so is news that arrives while
-        // it shows; but not while a conversation opened from it holds the
-        // person's eye beside it, as on a tablet.
-        LaunchedEffect(inbox, selected, remote.loaded) { if (selected == null) vm.attentionSeen() }
-        val acts = remember(vm, onOpen) {
-            CardActs(onOpen, onDecide = vm::decide, onAnswer = vm::answer, onClear = { vm.clear(listOf(it)) })
+    var newWork by rememberSaveable(stateSaver = NewWorkTarget.Saver) { mutableStateOf<NewWorkTarget?>(null) }
+    newWork?.let { target -> NewChatSheet(app, target, onChange = { newWork = it }, onOpenStarted, onDismiss = { newWork = null }) }
+    // On the computer that shows, or else the first that can start one.
+    val startOn = (listOfNotNull(current) + computers).firstOrNull { listed[it.id]?.standing?.link?.canStartChat == true }
+    val onNewChat = startOn?.let { vm -> { newWork = NewWorkTarget.of(vm.projectToStartIn(), computer = vm.id) } }
+
+    // Showing, the news in it is seen, and so is news that arrives while
+    // it shows; but not while a conversation opened from it holds the
+    // person's eye beside it, as on a tablet.
+    listed.values.forEach { one ->
+        key(one.vm.id) {
+            LaunchedEffect(one.standing.attention.inbox, selected, one.standing.link.loaded) { if (selected == null) one.vm.attentionSeen() }
         }
-        deciding?.let { session ->
-            // In the list's place while it shows: a decision made is a card gone.
-            DecisionOverList(
-                vm, session, snackbar,
-                onOpen = {
-                    vm.endDeciding()
-                    onOpen(session)
-                },
-                onClose = vm::endDeciding,
-            )
-        }
-        val channels = remember(remote.projects) {
-            remote.projects.orEmpty().flatMap { project -> project.channels.map { it.id to it.title } }.toMap()
-        }
-        if (inbox.isEmpty) {
-            EmptyState(
-                Icons.Outlined.DoneAll,
-                "Nothing needs you",
-                "Approvals, questions, failures and finished work from your agents appear here.",
-                Modifier.padding(padding),
-            )
+    }
+    deciding?.let { asked ->
+        val vm = computers.firstOrNull { it.id == asked.computer }
+        if (vm == null) {
+            LaunchedEffect(asked) { app.endDeciding() }
         } else {
-            val list = rememberLazyListState()
-            LazyColumn(
-                state = list,
-                contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding() + if (link.canStartChat) NewChatRoom else 16.dp),
-                modifier = Modifier.fillMaxSize(),
-            ) {
-                section(list, shown.computerChanges, vm::alertSeen, "Needs you", inbox.needsYou, channels, selected, now, live = remote.live, answering, acts, onClearAll = null)
-                section(list, shown.computerChanges, vm::alertSeen, "Failed", inbox.failed, channels, selected, now, live = remote.live, answering, acts, onClearAll = vm::clear)
-                section(list, shown.computerChanges, vm::alertSeen, "Finished", inbox.finished, channels, selected, now, live = remote.live, answering, acts, onClearAll = vm::clear)
+            // In the list's place while it shows: a decision made is a card gone.
+            key(asked) {
+                DecisionOverList(
+                    vm, asked.session, snackbar,
+                    onOpen = {
+                        app.endDeciding()
+                        onOpen(vm, asked.session)
+                    },
+                    onClose = app::endDeciding,
+                )
             }
+        }
+    }
+    val acts = remember(app, onOpen) {
+        CardActs(
+            onOpen,
+            onDecide = { vm, session -> app.decide(vm.id, session) },
+            onAnswer = { vm, entry, answer -> vm.answer(entry, answer) },
+            onClear = { vm, entry -> vm.clear(listOf(entry)) },
+        )
+    }
+    val scroll = rememberLazyListState()
+    // A card's answers are where the button is, so it gives them its words' room.
+    val inFull by remember { derivedStateOf { scroll.endIsClear } }
+    val list = @Composable { padding: PaddingValues ->
+        AttentionList(scroll, merged, listed, several, selected, now, acts, onComputer, room = if (onNewChat != null) NewChatRoom else 16.dp, padding)
+    }
+    if (several) {
+        DestinationFrame("Attention", "On ${computers.size} computers", snackbar, onChooseComputer = null, onNewChat, { inFull }, content = list)
+    } else {
+        val vm = computers.firstOrNull() ?: return
+        DestinationScaffold("Attention", vm, snackbar, onSettings = { onComputer(vm.id) }, onNewChat = onNewChat, newChatInFull = { inFull }) { _, padding -> list(padding) }
+    }
+}
+
+@Composable
+private fun AttentionList(
+    list: LazyListState,
+    merged: MergedAttention,
+    listed: Map<String, Listed>,
+    several: Boolean,
+    selected: Selected?,
+    now: Long,
+    acts: CardActs,
+    onComputer: (String) -> Unit,
+    /** Room beneath the last card. */
+    room: Dp,
+    padding: PaddingValues,
+) {
+    // As the merged list has them, so no card is in it twice while the two are a moment apart.
+    val away = merged.away.mapNotNull { one -> listed[one.id]?.copy(standing = one) }
+    // Of the ones that may still answer; the only computer's own page says how it stands.
+    val connecting = if (several) listed.values.filter { !it.standing.away && !it.standing.link.loaded } else emptyList()
+    if (merged.needsYou.isEmpty() && merged.failed.isEmpty() && merged.finished.isEmpty() && away.isEmpty() && connecting.isEmpty()) {
+        EmptyState(
+            Icons.Outlined.DoneAll,
+            "Nothing needs you",
+            "Approvals, questions, failures and finished work from your agents appear here.",
+            Modifier.padding(padding),
+        )
+        return
+    }
+    LazyColumn(
+        state = list,
+        contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding() + room),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        if (merged.needsYou.isEmpty() && (away.isNotEmpty() || connecting.isNotEmpty())) {
+            item(key = "none", contentType = "none") {
+                Text(
+                    if (away.any { it.standing.needsYou > 0 }) "Nothing else needs you" else "Nothing needs you",
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.fillMaxWidth().clearOfSides().padding(horizontal = 16.dp, vertical = 16.dp),
+                )
+            }
+        }
+        section(list, "Needs you", merged.needsYou, listed, selected, now, acts, clears = false)
+        connecting.forEach { one ->
+            item(key = "connecting/${one.vm.id}", contentType = "connecting") { Connecting(one.standing.name) }
+        }
+        away.forEach { one ->
+            item(key = "away/${one.vm.id}", contentType = "away") { Away(one, onComputer) }
+            // Kept to read; it can be answered once the computer is back.
+            cards(list, one.standing.attention.inbox.needsYou.map { PlacedEntry(one.vm.id, it) }, listed, selected, now, acts)
+        }
+        section(list, "Failed", merged.failed, listed, selected, now, acts, clears = true)
+        section(list, "Finished", merged.finished, listed, selected, now, acts, clears = true)
+    }
+}
+
+/** [name] is being reached for the first time since the app opened. */
+@Composable
+private fun Connecting(name: String) {
+    Row(
+        Modifier.fillMaxWidth().clearOfSides().padding(horizontal = 16.dp).heightIn(min = 48.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+        Spacer(Modifier.width(12.dp))
+        Text("Connecting to $name…", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+/** Says that a computer can't be reached, how old what it asked is, and what the person can do about it. */
+@Composable
+private fun Away(one: Listed, onComputer: (String) -> Unit) {
+    val vm = one.vm
+    val name = one.standing.name
+    val link = one.standing.link
+    val failure = (link.connection as? ConnectionState.NeedsAction)?.failure
+    val (action, act) = when (failure) {
+        is ConnectFailure.UnknownHostKey, is ConnectFailure.HostKeyChanged -> "Review" to vm::reviewHostKey
+        is ConnectFailure.Unauthorized -> "Settings" to { onComputer(vm.id) }
+        else -> "Try again" to vm::retryNow
+    }
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = MaterialTheme.shapes.medium,
+        modifier = Modifier.fillMaxWidth().clearOfSides().padding(horizontal = 12.dp, vertical = 8.dp),
+    ) {
+        Row(Modifier.padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Outlined.CloudOff, null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.error)
+            Spacer(Modifier.width(14.dp))
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    when {
+                        link.connection == ConnectionState.Offline -> "This phone is offline, so $name can’t be reached"
+                        failure != null -> "Can’t connect to $name"
+                        else -> "$name can’t be reached"
+                    },
+                    style = MaterialTheme.typography.titleSmall,
+                )
+                val age = link.lastHeard?.let { ageOf(it) }
+                val asked = one.standing.needsYou > 0
+                listOfNotNull(
+                    failure?.message,
+                    when {
+                        age == null -> null
+                        asked -> "What it asked is from $age."
+                        else -> "Last heard from $age."
+                    },
+                ).joinToString(" ").ifEmpty { null }?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            TextButton(onClick = act, modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "$action: $name" }) { Text(action) }
         }
     }
 }
 
-/** What a card does when it, or a button on it, is tapped. */
+/** What a card does when it, or a button on it, is tapped, always on the computer it is from. */
 @Immutable
 private class CardActs(
-    val onOpen: (String) -> Unit,
+    val onOpen: (MainViewModel, String) -> Unit,
     /** Opens the session's request over the list, to read in full and answer. */
-    val onDecide: (String) -> Unit,
-    val onAnswer: (AttentionEntry, QuickAnswer) -> Unit,
-    val onClear: (AttentionEntry) -> Unit,
+    val onDecide: (MainViewModel, String) -> Unit,
+    val onAnswer: (MainViewModel, AttentionEntry, QuickAnswer) -> Unit,
+    val onClear: (MainViewModel, AttentionEntry) -> Unit,
 )
 
 private fun LazyListScope.section(
     list: LazyListState,
-    changes: Int,
-    onSeen: (String, Int) -> Unit,
     title: String,
-    entries: List<AttentionEntry>,
-    channels: Map<String, String>,
-    selected: String?,
+    entries: List<PlacedEntry>,
+    listed: Map<String, Listed>,
+    selected: Selected?,
     now: Long,
-    live: Boolean,
-    answering: Map<Answering, String>,
     acts: CardActs,
-    /** Clears the section's news at once; null where nothing can be cleared in bulk. */
-    onClearAll: ((List<AttentionEntry>) -> Unit)?,
+    /** Whether the section's news can be cleared at once. */
+    clears: Boolean,
 ) {
     if (entries.isEmpty()) return
     item(key = "section/$title", contentType = "section") {
-        val clearable = entries.count { it.clearable }
+        // A notice is cleared on its computer, so only where that can be reached.
+        val clearable = entries.filter { it.entry.clearable && (it.entry.notices.isEmpty() || listed[it.computer]?.live == true) }
         Row(
             Modifier
                 .fillMaxWidth()
@@ -190,23 +336,38 @@ private fun LazyListScope.section(
                 Text("${entries.size}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             // Only with more than one: a single card has its own Clear.
-            if (onClearAll != null && clearable > 1) {
+            if (clears && entries.count { it.entry.clearable } > 1) {
                 TextButton(
-                    onClick = { onClearAll(entries) },
-                    enabled = live || entries.none { it.clearable && it.notices.isNotEmpty() },
+                    onClick = {
+                        clearable.groupBy { it.computer }.forEach { (computer, its) -> listed[computer]?.vm?.clear(its.map { it.entry }) }
+                    },
+                    enabled = clearable.isNotEmpty(),
                     modifier = Modifier
                         .defaultMinSize(minHeight = 48.dp)
-                        .semantics { contentDescription = "Clear all $clearable ${title.lowercase()}" },
+                        .semantics { contentDescription = "Clear all ${clearable.size} ${title.lowercase()}" },
                 ) { Text("Clear all") }
             }
         }
     }
-    items(entries, key = { it.key }, contentType = { "entry" }) { entry ->
-        if (entry.ask.needsAnswer || entry.ask == Ask.Failed) {
-            MarkAlertSeen(list, entry.key, AgentAlerts.seenKey(entry), changes, onSeen)
-        }
-        AttentionCard(entry, channels, selected == entry.session?.id, now, live, Answering.of(entry)?.let(answering::get), acts)
+    cards(list, entries, listed, selected, now, acts)
+}
+
+private fun LazyListScope.cards(
+    list: LazyListState,
+    entries: List<PlacedEntry>,
+    listed: Map<String, Listed>,
+    selected: Selected?,
+    now: Long,
+    acts: CardActs,
+) = items(entries, key = { it.key }, contentType = { "entry" }) { placed ->
+    val on = listed[placed.computer] ?: return@items
+    val entry = placed.entry
+    if (entry.ask.needsAnswer || entry.ask == Ask.Failed) {
+        MarkAlertSeen(list, placed.key, AgentAlerts.seenKey(entry), on.standing.attention.computerChanges, on.vm::alertSeen)
     }
+    val answering by on.vm.answering.collectAsStateWithLifecycle()
+    val isSelected = selected != null && selected.computer == placed.computer && selected.session == entry.session?.id
+    AttentionCard(entry, on, isSelected, now, Answering.of(entry)?.let(answering::get), acts)
 }
 
 /** What [ask] says, as the card's headline: what is asked, not that something is. */
@@ -258,18 +419,22 @@ internal fun askIcon(ask: Ask): ImageVector = when (ask) {
 @Composable
 private fun AttentionCard(
     entry: AttentionEntry,
-    channels: Map<String, String>,
+    /** The computer it is from. */
+    on: Listed,
     selected: Boolean,
     now: Long,
-    live: Boolean,
     /** The answer given to its request that is under way, by its label. */
     answering: String?,
     acts: CardActs,
 ) {
     val status = LocalStatusColors.current
     val session = entry.session
+    val vm = on.vm
+    val live = on.live
+    val computer = on.standing.name.takeIf { on.named }
     // A limit says until when, rather than only that something stopped it.
-    val clock = LocalContext.current.let { context -> remember(context, now) { localClock(context, now) } }
+    val there = now + on.standing.link.clockAhead
+    val clock = LocalContext.current.let { context -> remember(context, there) { localClock(context, there) } }
     val limited = session?.takeIf { entry.ask == Ask.Problem || entry.ask == Ask.Failed }?.let { limitHeadline(it, clock) }
     val accent: Color = when {
         entry.ask.needsAnswer -> status.attention
@@ -279,14 +444,14 @@ private fun AttentionCard(
     }
     // Its channel opens on its tab: a conversation, or a terminal agent's screen.
     val target = session?.takeIf(::opensOnPhone)?.id
-    val channel = session?.channel?.let(channels::get)?.ifBlank { "New channel" }
+    val channel = session?.channel?.let(on.channels::get)?.ifBlank { "New channel" }
     val name = session?.let(::sessionName)
     val project = session?.project?.takeIf { it.isNotBlank() }
     val place = listOfNotNull(
         if (name != null) name.placeBesideIt(project) else project,
         channel,
     ).joinToString(" / ")
-    val title = name?.text ?: "On the computer"
+    val title = name?.text ?: "On ${computer ?: "the computer"}"
     val context = listOfNotNull(
         place.ifBlank { null },
         name?.besideIt(session.providerLabel),
@@ -294,9 +459,9 @@ private fun AttentionCard(
     ).joinToString(" · ").ifBlank { null }
     val elsewhere = when {
         // The phone only shows a terminal.
-        session?.surface == SessionSurface.Terminal -> "Answer it in its terminal on the computer.".takeIf { entry.ask.needsAnswer }
+        session?.surface == SessionSurface.Terminal -> "Answer it in its terminal on ${computer ?: "the computer"}.".takeIf { entry.ask.needsAnswer }
         target != null -> null
-        session != null && entry.ask.needsAnswer -> "Answer it on the computer."
+        session != null && entry.ask.needsAnswer -> "Answer it on ${computer ?: "the computer"}."
         else -> null
     }
 
@@ -319,14 +484,26 @@ private fun AttentionCard(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-                context?.let {
-                    Text(
-                        it,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                if (computer != null || context != null) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (computer != null) {
+                            Icon(Icons.Outlined.Computer, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Spacer(Modifier.width(6.dp))
+                        }
+                        Text(
+                            buildAnnotatedString {
+                                computer?.let {
+                                    withStyle(SpanStyle(fontWeight = FontWeight.Medium, color = MaterialTheme.colorScheme.onSurface)) { append(it) }
+                                    if (context != null) append(" · ")
+                                }
+                                context?.let(::append)
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
                 (session?.takeIf { limited != null }?.let(::limitDetail) ?: entry.detail)?.let {
                     // Answered from here, all of what is asked shows.
@@ -356,11 +533,11 @@ private fun AttentionCard(
                     Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 if (entry.answers.isNotEmpty()) {
-                    QuickAnswers(entry.answers, entry.request?.token, title, live, answering) { acts.onAnswer(entry, it) }
+                    QuickAnswers(entry.answers, entry.request?.token, listOfNotNull(title, computer).joinToString(", "), live, answering) { acts.onAnswer(vm, entry, it) }
                 } else if (target != null && session.surface == SessionSurface.Chat && entry.request != null) {
                     // What takes more than a tap, or more reading than fits here, opens over the list.
                     FilledTonalButton(
-                        onClick = { acts.onDecide(target) },
+                        onClick = { acts.onDecide(vm, target) },
                         enabled = live,
                         modifier = Modifier.align(Alignment.End).padding(top = 8.dp).heightIn(min = 48.dp),
                     ) { Text(decideLabel(entry.ask)) }
@@ -370,7 +547,7 @@ private fun AttentionCard(
                     // desktop alike, and waits for the connection; a problem
                     // with none is only dismissed here.
                     TextButton(
-                        onClick = { acts.onClear(entry) },
+                        onClick = { acts.onClear(vm, entry) },
                         enabled = live || entry.notices.isEmpty(),
                         modifier = Modifier.align(Alignment.End).defaultMinSize(minHeight = 48.dp),
                     ) { Text("Clear") }
@@ -382,18 +559,18 @@ private fun AttentionCard(
         .fillMaxWidth()
         .clearOfSides()
         .padding(horizontal = 12.dp, vertical = 4.dp)
-        .then(target?.let { returnFocusTo(it) } ?: Modifier)
+        .then(target?.let { returnFocusTo(it, vm.id) } ?: Modifier)
         .semantics { this.selected = selected }
     // A card with nothing to open on the phone isn't a button.
     when {
         target != null && entry.ask.needsAnswer -> ElevatedCard(
-            onClick = { acts.onOpen(target) },
-            modifier = modifier.semantics { onClick(label = openLabel(channel)) { acts.onOpen(target); true } },
+            onClick = { acts.onOpen(vm, target) },
+            modifier = modifier.semantics { onClick(label = openLabel(channel)) { acts.onOpen(vm, target); true } },
             colors = if (selected) CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer) else CardDefaults.elevatedCardColors(),
         ) { content() }
         target != null -> OutlinedCard(
-            onClick = { acts.onOpen(target) },
-            modifier = modifier.semantics { onClick(label = openLabel(channel)) { acts.onOpen(target); true } },
+            onClick = { acts.onOpen(vm, target) },
+            modifier = modifier.semantics { onClick(label = openLabel(channel)) { acts.onOpen(vm, target); true } },
             colors = if (selected) CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer) else CardDefaults.outlinedCardColors(),
         ) { content() }
         else -> OutlinedCard(modifier = modifier) { content() }

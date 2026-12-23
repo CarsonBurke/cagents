@@ -64,7 +64,9 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
+import kotlin.math.absoluteValue
 import kotlin.random.Random
+import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
@@ -140,6 +142,11 @@ data class RemoteState(
     val work: Work? = null,
     /** Why the computer won't list its work, once it has refused to. */
     val workFailure: String? = null,
+    /**
+     * How far the computer's clock is ahead of the phone's, in milliseconds;
+     * 0 while they agree to within a few seconds, or it hasn't said.
+     */
+    val clockAhead: Long = 0,
 ) {
     /**
      * Whether what is shown is up to date and an action reaches the
@@ -220,6 +227,8 @@ class RemoteController(
     private val config: ControllerConfig = ControllerConfig(),
     private val random: Random = Random.Default,
     private val timeSource: TimeSource = TimeSource.Monotonic,
+    /** The phone's own clock, in Unix milliseconds. */
+    private val phoneClock: () -> Long = { Clock.System.now().toEpochMilliseconds() },
 ) : StartRemote {
     private val _state = MutableStateFlow(RemoteState())
     val state: StateFlow<RemoteState> = _state.asStateFlow()
@@ -707,11 +716,18 @@ class RemoteController(
         _state.update { state -> state.copy(notices = state.notices.filterNot { it.id == notice }) }
     }
 
-    /** Asks the computer to wake this phone; see [Call.RegisterPush]. */
-    suspend fun registerPush(request: Call.RegisterPush) = call(request)
+    /** Asks the computer to wake this phone, on the connection that drew [challenge]; see [Call.RegisterPush]. */
+    suspend fun registerPush(challenge: String, request: Call.RegisterPush) = callSigned(challenge, request)
 
-    /** Asks the computer to stop waking this phone; see [Call.UnregisterPush]. */
-    suspend fun unregisterPush(request: Call.UnregisterPush) = call(request)
+    /** Asks the computer to stop waking this phone, on the connection that drew [challenge]; see [Call.UnregisterPush]. */
+    suspend fun unregisterPush(challenge: String, request: Call.UnregisterPush) = callSigned(challenge, request)
+
+    /** Sends [call] only on the connection whose [challenge] it was signed for: any later one would refuse the phone. */
+    private suspend fun callSigned(challenge: String, call: Call) {
+        val bridge = current?.takeIf { it.challenge == challenge }
+            ?: throw ConnectionLost("The connection this was signed for has ended.", unsent = true)
+        bridge.call(call)
+    }
 
     /**
      * What a new agent in [project], or in its [worktree], can start on, and
@@ -770,7 +786,23 @@ class RemoteController(
     }
 
     /** The computer's accounts and what each has left; see docs/mobile-api.md#accounts-and-usage-limits. */
-    suspend fun readAccounts(): Accounts = answer(Call.ReadAccounts).accounts ?: throw unexpected("its accounts")
+    suspend fun readAccounts(): Accounts {
+        val accounts = answer(Call.ReadAccounts).accounts ?: throw unexpected("its accounts")
+        // An older computer says what time it has only here.
+        _state.update { it.copy(clockAhead = clockAhead(accounts.readAt, it.clockAhead)) }
+        return accounts
+    }
+
+    /** How far the computer's clock is ahead of the phone's when it just said [now]; as it [was] while that is about right. */
+    private fun clockAhead(now: Long?, was: Long): Long {
+        val ahead = (now ?: return was) - phoneClock()
+        // An answer takes a moment to arrive, which is no difference between the clocks.
+        return if ((ahead - was).absoluteValue < CLOCKS_AGREE.inWholeMilliseconds) was else ahead
+    }
+
+    /** Has new agents start as [choice] says, and says how the accounts then are; null when the computer couldn't read them again. */
+    suspend fun setDefaultAccount(choice: DefaultChoice): Accounts? =
+        answer(Call.SetDefaultAccount(choice.provider.id, choice.account?.id, choice.revision, choice.account?.login)).accounts
 
     /** How [session]'s conversation goes on after a usage limit; null when none stops it. */
     suspend fun readLimitWait(session: String): LimitWait? = answer(Call.ReadLimitWait(session)).limit
@@ -903,7 +935,7 @@ class RemoteController(
                     current = bridge
                     resumeChecks = resumes
                 }
-                _state.update { it.copy(connection = ConnectionState.Connected, welcome = welcome) }
+                _state.update { it.copy(connection = ConnectionState.Connected, welcome = welcome, clockAhead = clockAhead(welcome.now, it.clockAhead)) }
                 launch(start = CoroutineStart.UNDISPATCHED) {
                     watchOverview(
                         bridge, foreground, Call.WatchSessions, Call.UnwatchSessions,
@@ -1348,6 +1380,9 @@ class RemoteController(
         }
 
         const val MAX_RECOVERIES = 3
+
+        /** How far apart two readings of the clocks may be and still say the same. */
+        val CLOCKS_AGREE = 10.seconds
 
         /** How many keepalive deadlines an answer may take while the connection stays busy. */
         const val PING_GIVE_UP = 3

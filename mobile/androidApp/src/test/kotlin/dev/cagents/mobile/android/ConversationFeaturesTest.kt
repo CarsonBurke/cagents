@@ -1,6 +1,5 @@
 package dev.cagents.mobile.android
 
-import dev.cagents.mobile.android.data.ConnectionSettings
 import dev.cagents.mobile.android.ui.ConversationView
 import dev.cagents.mobile.android.ui.updateHint
 import dev.cagents.mobile.client.RemoteState
@@ -15,9 +14,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class ConversationFeaturesTest {
-    private val settings = ConnectionSettings(hosts = listOf("10.0.0.5"), user = "me", name = "desk")
-
-    private fun view(welcome: Welcome?) = ConversationView.of(RemoteState(welcome = welcome), settings, "s")
+    private fun view(welcome: Welcome?) = ConversationView.of(RemoteState(welcome = welcome), "desk", "s")
 
     private val ConversationView.details get() = capabilities.can(Feature.ConversationDetails)
     private val ConversationView.detailsNeedUpdate get() = capabilities.updateFor(Feature.ConversationDetails) != null
@@ -46,9 +43,6 @@ class ConversationFeaturesTest {
         val welcome = Welcome(api = 1, serverVersion = "0.1.0", host = "workstation")
         assertEquals("desk", view(welcome).computer)
         assertEquals("desk", view(welcome).capabilities.updateFor(Feature.ConversationDetails))
-        val byHand = settings.copy(name = "")
-        assertEquals("workstation", ConversationView.of(RemoteState(welcome = welcome), byHand, "s").computer)
-        assertEquals("10.0.0.5", ConversationView.of(RemoteState(), byHand, "s").computer)
     }
 
     @Test

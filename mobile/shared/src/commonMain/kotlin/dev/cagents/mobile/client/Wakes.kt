@@ -141,6 +141,47 @@ suspend fun glance(
 }
 
 /**
+ * Connects once through [transport], on a connection of its own, does [what]
+ * with the computer's welcome and a way to call it, and hangs up. Throws
+ * [ConnectFailure] or [ConnectionLost] when the computer can't be reached,
+ * and what [what] throws, such as [RequestFailed].
+ */
+suspend fun <T : Any> onOwnConnection(
+    transport: BridgeTransport,
+    clientName: String,
+    clientVersion: String,
+    timeout: Duration = 30.seconds,
+    what: suspend (welcome: Welcome, call: suspend (Call) -> Unit) -> T,
+): T {
+    var bridge: BridgeSession? = null
+    var opened: LineChannel? = null
+    try {
+        return withTimeoutOrNull(timeout) {
+            val channel = transport.open().also { opened = it }
+            val session = BridgeSession(channel, clientName, clientVersion).also { bridge = it }
+            val welcome = session.handshake()
+            coroutineScope {
+                launch {
+                    try {
+                        session.run {}
+                    } catch (_: ConnectFailure) {
+                        // The calls below end with the connection.
+                    }
+                }
+                try {
+                    what(welcome) { session.call(it) }
+                } finally {
+                    // Ends the reader, which a blocked read would otherwise keep waiting.
+                    session.close()
+                }
+            }
+        } ?: throw ConnectFailure.Network("The computer didn't answer within ${timeout.inWholeSeconds} seconds.")
+    } finally {
+        bridge?.close() ?: opened?.close()
+    }
+}
+
+/**
  * What a woken phone does: checks the computer for each run of wakes,
  * keeping [gap] between checks, and shows what it finds.
  *
@@ -191,8 +232,8 @@ class WakeCheck(
             val wait = current.waitBeforeCheck(now(), gap)
             if (checks == maxChecks) return Outcome.Later(wait)
             if (wait > Duration.ZERO) {
-                // Started too soon, as after a check another run made: run again later rather than hold here.
-                if (checks == 0) return Outcome.Later(wait)
+                // Waited out here, even before the first check: several runs
+                // queued by a burst of wakes would otherwise each queue another.
                 sleep(wait)
                 continue
             }

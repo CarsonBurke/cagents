@@ -58,6 +58,11 @@ android {
         buildConfig = true
     }
 
+    testOptions {
+        // The JVM's Android stubs do nothing, as android.util.Log should there, rather than throw.
+        unitTests.isReturnDefaultValues = true
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

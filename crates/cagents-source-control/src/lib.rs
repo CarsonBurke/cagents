@@ -221,6 +221,12 @@ fn run<E: ProcessExecutor>(
         } => {
             RepositoryReply::WorkRange(service.work_range(&worktree, &base, &head, cancellation)?)
         }
+        RepositoryRequest::PushRemote { worktree, branch } => {
+            RepositoryReply::PushRemote(service.push_remote(&worktree, &branch, cancellation)?)
+        }
+        RepositoryRequest::PushPreview { request, commit } => {
+            RepositoryReply::PushPreview(service.push_preview(&request, &commit, cancellation)?)
+        }
     })
 }
 

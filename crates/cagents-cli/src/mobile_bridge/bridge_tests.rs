@@ -81,6 +81,7 @@ fn a_phone_from_before_features_still_connects_and_keeps_its_details() {
             "work",
             "publish",
             "usage",
+            "account_default",
             "answer_unwatched",
             "history",
             "limit_waits",
@@ -101,6 +102,7 @@ fn every_advertised_feature_is_named_and_the_legacy_flag_agrees() {
     assert!(welcome.features.contains(&api::Feature::PushWake));
     assert!(welcome.features.contains(&api::Feature::AnswerUnwatched));
     assert_eq!(welcome.push, Some(push));
+    assert!(welcome.now.is_some());
     let bare = super::welcome(api::API_VERSION, ALL, None, Daemon::default());
     assert!(!bare.features.contains(&api::Feature::PushWake));
     // A daemon that doesn't take answers outside a conversation leaves the
@@ -157,6 +159,16 @@ fn a_phone_paired_without_start_work_is_told_it_is_withheld() {
     };
     let refused = earlier.admit(&push).unwrap_err();
     assert_eq!(refused.code, api::ErrorCode::NotAllowed);
+    // Which account new work spends is only for one that may start work.
+    let default = api::Call::SetDefaultAccount {
+        provider: "claude".into(),
+        account: None,
+        login: None,
+        revision: 1,
+    };
+    let kept_back = follow.admit(&default).unwrap_err();
+    assert_eq!(kept_back.code, api::ErrorCode::NotAllowed);
+    assert!(earlier.admit(&default).is_ok());
     assert!(
         refused.message.contains("commit, push"),
         "{}",

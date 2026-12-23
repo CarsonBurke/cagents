@@ -1201,7 +1201,7 @@ fn cold_reader_wheel_reports_saved_geometry_and_dispatches_real_history_edges() 
             }
             Next::Find => {
                 app.chat_runtime_mut(target).unwrap().find = Some("needle".into());
-                let find = app.begin_find_navigation(target, None);
+                let find = app.begin_find_navigation(target, "answer".into(), "answer".into());
                 let runtime = app.chat_runtime_mut(target).unwrap();
                 assert!(runtime.find_navigation.pending());
                 drop(find);
