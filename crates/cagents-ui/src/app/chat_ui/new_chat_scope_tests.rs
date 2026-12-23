@@ -440,6 +440,16 @@ fn a_chat_going_to_another_device_closes_here_only_once_it_is_open_there() {
     answer(&mut app, sent, Ok(Answer::Taken));
     assert!(note(&app, card).contains("stayed here"));
 
+    // A file still loading has nowhere else to land.
+    let sent = offer(&mut app, target);
+    let runtime = chat_runtime_mut(&mut app, card);
+    runtime.drop_attempt_note();
+    let insert = runtime.begin_attachment_insert();
+    answer(&mut app, sent, Ok(Answer::Taken));
+    assert!(note(&app, card).contains("stayed here"));
+    assert!(app.workspace.pending_close().is_none());
+    chat_runtime_mut(&mut app, card).finish_attachment_insert(&insert, "", Vec::new());
+
     let sent = offer(&mut app, target);
     answer(&mut app, sent, Ok(Answer::Taken));
     // Its pane gives up the keyboard, then goes.

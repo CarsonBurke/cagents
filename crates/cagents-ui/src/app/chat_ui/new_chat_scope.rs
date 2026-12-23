@@ -768,7 +768,9 @@ impl Cagents {
         };
         if let Some(note) = self
             .chat_runtime(target)
-            .filter(|runtime| !runtime.attachments.is_empty())
+            .filter(|runtime| {
+                !runtime.attachments.is_empty() || runtime.attachment_inserts.count() != 0
+            })
             .map(|_| "Attached files stay on this device. Remove them, then choose the device again; your message is kept.")
         {
             if let Some(runtime) = self.chat_runtime_mut(target) {
@@ -827,9 +829,12 @@ impl Cagents {
     ) -> Task<Message> {
         let label = device_ui::device_label(&device).to_owned();
         // Anything about it may have changed meanwhile, its model as much as
-        // its text, and the other window has only what it was sent.
+        // its text or a file still loading, and the other window has only what
+        // it was sent.
         let unchanged = self.chat_runtime(target).is_some_and(|runtime| {
-            runtime.attachments.is_empty() && self.portable_chat(runtime) == *sent
+            runtime.attachments.is_empty()
+                && runtime.attachment_inserts.count() == 0
+                && self.portable_chat(runtime) == *sent
         });
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
