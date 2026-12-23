@@ -638,7 +638,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 is Before.Doubt -> return@launch done(Sending.Doubted(before.key))
             }
             val text = draft.text.trim()
-            val chat = remote.value.sessions?.firstOrNull { it.id == session }?.let(::sessionTitle) ?: "Conversation"
+            val chat = remote.value.sessions?.firstOrNull { it.id == session }?.let(::sessionTitle) ?: "Chat"
             val sent = unconfirmed.begin(computer, now(session), chat, draft)
             key = sent
             val goes: suspend (String?) -> Unit = { service -> unconfirmed.goes(sent, service) }

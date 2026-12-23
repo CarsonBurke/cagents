@@ -166,7 +166,7 @@ internal fun ComposerSheet(
             if (offer.compact) {
                 // As on the desktop, compaction waits for the turn to end.
                 Action(
-                    Icons.Outlined.Compress, "Compact conversation",
+                    Icons.Outlined.Compress, "Compact chat",
                     if (state.busy) "Available when this turn ends" else "Summarise the history to free context",
                     enabled = connected && !state.busy,
                 ) {
