@@ -635,7 +635,7 @@ mod tests {
             remote_refs: Vec::new(),
             remote_heads: Vec::new(),
             operation: None,
-            upstream_replaced: false,
+            upstream_replaced: 0,
         }
     }
 

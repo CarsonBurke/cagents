@@ -266,11 +266,11 @@ fn a_pull_does_not_bring_back_a_commit_the_branch_replaced() {
         git(&fixture.work, &["push", "origin", "main"]);
         git(&fixture.work, &["rm", "--cached", "secret"]);
         commit(&fixture.work, "ours", "ours\n");
-        assert!(!replaced(&fixture), "it still has what it pushed");
+        assert_eq!(replaced(&fixture), 0, "it still has what it pushed");
         git(&fixture.work, &["reset", "--soft", "HEAD~2"]);
         git(&fixture.work, &["commit", "-m", "amended"]);
         assert_eq!(fixture.tracking(), (1, 1));
-        assert!(replaced(&fixture));
+        assert_eq!(replaced(&fixture), 1);
         let outcome = fixture.pull(how);
         let MutationOutcome::NotApplied {
             failure: MutationFailure::Rejected { reason },
@@ -287,7 +287,18 @@ fn a_pull_does_not_bring_back_a_commit_the_branch_replaced() {
     commit(&fixture.work, "ours", "ours\n");
     git(&fixture.work, &["fetch"]);
     assert_eq!(fixture.tracking(), (1, 1));
-    assert!(!replaced(&fixture), "it never had what it is missing");
+    assert_eq!(replaced(&fixture), 0, "it never had what it is missing");
+    // Its own two commits, replaced by one once someone had pushed another.
+    git(&fixture.work, &["pull", "--rebase"]);
+    commit(&fixture.work, "more", "more\n");
+    git(&fixture.work, &["push", "origin", "main"]);
+    git(&fixture.source, &["pull"]);
+    fixture.advance("later", "later\n");
+    git(&fixture.work, &["reset", "--soft", "HEAD~2"]);
+    git(&fixture.work, &["commit", "-m", "squashed"]);
+    git(&fixture.work, &["fetch"]);
+    assert_eq!(fixture.tracking(), (1, 3));
+    assert_eq!(replaced(&fixture), 2, "the third is someone else's");
 }
 
 /// Someone took the user's pushed commit back off the remote. Rebasing keeps
@@ -367,6 +378,31 @@ fn a_join_cut_off_in_a_hook_is_undone() {
         assert_eq!(fixture.operation(), None, "{how:?}");
         assert_eq!(fixture.subjects(), "more\nours\nfile\n", "{how:?}");
         assert!(!fixture.work.join("theirs").exists(), "{how:?}");
+        assert!(
+            git_output(&fixture.work, &["status", "--porcelain"]).is_empty(),
+            "{how:?}"
+        );
+    }
+}
+
+/// By the time Git runs this hook the branch has its new commits, which
+/// `git merge --abort` leaves in place, so they are not said to be missing.
+#[cfg(unix)]
+#[test]
+fn a_join_cut_off_in_the_hook_after_it_is_not_reported_as_undone() {
+    for (how, ours) in [(PullHow::Merge, true), (PullHow::FastForward, false)] {
+        let fixture = Fixture::new();
+        fixture.advance("theirs", "theirs\n");
+        if ours {
+            commit(&fixture.work, "ours", "ours\n");
+        }
+        let outcome = pull_cancelled_in_hook(&fixture, how, "post-merge");
+        assert!(
+            matches!(outcome, MutationOutcome::PartiallyApplied { .. }),
+            "{how:?}: {outcome:?}"
+        );
+        assert_eq!(fixture.operation(), None, "{how:?}");
+        assert_eq!(fixture.tracking().1, 0, "{how:?}");
         assert!(
             git_output(&fixture.work, &["status", "--porcelain"]).is_empty(),
             "{how:?}"

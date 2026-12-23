@@ -6294,19 +6294,31 @@ fn a_push_refused_for_missing_commits_offers_to_pull_them() {
         let names = accessible_names(&renderer, git_panel(&model, &state, 380.0, false));
         (pulls, names.join("\n"))
     };
-    assert_eq!(shows(refused(clean("main", false), true)).0, 2);
+    assert_eq!(shows(refused(clean("main", 0), true)).0, 2);
     assert_eq!(
-        shows(refused(clean("main", false), false)).0,
+        shows(refused(clean("main", 0), false)).0,
         0,
         "a hook's refusal is not solved by it"
     );
     // Joining them would undo the amend that made the remote refuse.
-    let (pulls, names) = shows(refused(clean("main", true), true));
+    let (pulls, names) = shows(refused(clean("main", 1), true));
     assert_eq!(pulls, 0);
     assert!(names.contains("would bring them back"), "{names}");
+    assert!(names.contains("--force-if-includes"), "{names}");
+    // Nor would replacing them be safe with someone else's on top.
+    let mut shared = clean("main", 1);
+    shared.tracking = TrackingState::Compared {
+        upstream: "refs/remotes/origin/main".into(),
+        ahead: 1,
+        behind: 2,
+    };
+    let (pulls, names) = shows(refused(shared, true));
+    assert_eq!(pulls, 0);
+    assert!(names.contains("1 commit from elsewhere"), "{names}");
+    assert!(!names.contains("--force"), "{names}");
     // The refusal was another branch's.
-    let mut switched = clean("other", false);
-    refused(clean("main", false), true).carry_mutation_into(&mut switched);
+    let mut switched = clean("other", 0);
+    refused(clean("main", 0), true).carry_mutation_into(&mut switched);
     assert!(switched.error.is_some_and(|problem| !problem.behind));
 }
 
@@ -14825,7 +14837,7 @@ fn branch_only_changes_keep_historical_paths_and_accent() {
             remote_refs: Vec::new(),
             remote_heads: Vec::new(),
             operation: None,
-            upstream_replaced: false,
+            upstream_replaced: 0,
         },
     );
     assert!(!source.has_changes());

@@ -126,7 +126,7 @@ impl SourceControlModel {
             error: None,
             staged_count: 0,
             operation: None,
-            upstream_replaced: false,
+            upstream_replaced: 0,
             files: Vec::new(),
             ignored_directory_errors: BTreeMap::new(),
             groups: Vec::new(),
@@ -1315,7 +1315,7 @@ impl MutationReport {
                             format!("Skipped a step{in_loc}, then stopped.")
                         }
                         MutationOperation::Pull => {
-                            format!("Pulled{in_loc}, but joining the branches stopped partway.")
+                            format!("Pulled{in_loc}, but it didn't finish cleanly.")
                         }
                         _ => format!("Only part of the operation finished{in_loc}."),
                     }

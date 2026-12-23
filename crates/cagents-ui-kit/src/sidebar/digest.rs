@@ -147,8 +147,9 @@ pub enum NextStep {
     Push {
         ahead: u64,
         behind: u64,
-        /// What the branch is behind by is what it replaced, as amending does.
-        replaces: bool,
+        /// How many of those it is behind by the branch replaced, as amending
+        /// does.
+        replaces: u64,
         destination: String,
     },
     /// The branch has no upstream yet.
@@ -261,19 +262,15 @@ impl ChangesDigest {
             NextStep::Push {
                 ahead,
                 behind,
-                replaces: true,
+                replaces,
                 destination,
-            } => Some(format!(
-                "{} to push · {} replaced on {destination}",
-                commits(*ahead),
-                commits(*behind)
-            )),
-            NextStep::Push {
-                ahead,
-                behind,
-                replaces: false,
-                destination,
-            } => Some(if *behind > 0 {
+            } => Some(if *replaces > 0 {
+                format!(
+                    "{} to push · {}",
+                    commits(*ahead),
+                    replaced(*replaces, *behind, destination)
+                )
+            } else if *behind > 0 {
                 format!(
                     "{} to push · {} to pull from {destination}",
                     commits(*ahead),
@@ -300,8 +297,8 @@ impl ChangesDigest {
                 replaces,
                 destination,
                 ..
-            } if beside_push => Some(if *replaces {
-                format!("Replaces {} on {destination}", commits(*behind))
+            } if beside_push => Some(if *replaces > 0 {
+                replaced(*replaces, *behind, destination)
             } else if *behind > 0 {
                 format!("{} to pull from {destination}", commits(*behind))
             } else {
@@ -309,6 +306,15 @@ impl ChangesDigest {
             }),
             _ => self.branch_state(),
         }
+    }
+}
+
+/// What `destination` has that the branch replaced, and beside it what is
+/// someone else's.
+fn replaced(count: u64, behind: u64, destination: &str) -> String {
+    match behind.saturating_sub(count) {
+        0 => format!("{} replaced on {destination}", commits(count)),
+        new => format!("{} replaced and {new} new on {destination}", commits(count)),
     }
 }
 
@@ -618,7 +624,7 @@ mod tests {
         digest.branch = NextStep::Push {
             ahead: 5,
             behind: 401,
-            replaces: false,
+            replaces: 0,
             destination: "origin/fix/very-long-branch-name".into(),
         };
         for inspector_width in [design::INSPECTOR_MIN_WIDTH, design::INSPECTOR_DEFAULT_WIDTH] {
@@ -878,7 +884,7 @@ mod tests {
             ahead: 1,
             behind: 1,
         };
-        snapshot.upstream_replaced = true;
+        snapshot.upstream_replaced = 1;
         let source = SourceControlModel::ready(main_key(), &snapshot);
         let digest = digest_of(&source, None).unwrap();
         assert_eq!(
@@ -887,7 +893,18 @@ mod tests {
         );
         assert_eq!(
             digest.branch_caption(true).as_deref(),
-            Some("Replaces 1 commit on origin/main")
+            Some("1 commit replaced on origin/main")
+        );
+        // Someone has pushed on top of it since.
+        snapshot.status.tracking = TrackingState::Compared {
+            upstream: "refs/remotes/origin/main".into(),
+            ahead: 1,
+            behind: 3,
+        };
+        let source = SourceControlModel::ready(main_key(), &snapshot);
+        assert_eq!(
+            digest_of(&source, None).unwrap().branch_state().as_deref(),
+            Some("1 commit to push · 1 commit replaced and 2 new on origin/main")
         );
     }
 

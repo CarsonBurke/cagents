@@ -3268,7 +3268,7 @@ fn download_control<'a>(
     let idle = !modal_open && !source.busy();
     let (icon, label, action) = match source.tracking {
         TrackingState::Compared { ahead, behind, .. }
-            if behind > 0 && !source.upstream_replaced =>
+            if behind > 0 && source.upstream_replaced == 0 =>
         {
             let label = format!(
                 "Pull {} from {}",
@@ -3342,10 +3342,26 @@ fn pull_choice<'a>(
     let destination = digest::destination(target);
     let caption =
         |text: String| design::caption(text).wrapping(cosmic::iced::widget::text::Wrapping::Word);
-    if source.upstream_replaced {
+    if source.upstream_replaced > 0 {
+        let new = match source.tracking {
+            TrackingState::Compared { behind, .. } => {
+                behind.saturating_sub(source.upstream_replaced)
+            }
+            _ => 0,
+        };
         return refused.then(|| {
+            let advice = if new > 0 {
+                format!(
+                    "It also has {} from elsewhere, which a force push would delete.",
+                    digest::commits(new)
+                )
+            } else {
+                // The lease alone is no protection once a fetch has read
+                // what someone else pushed.
+                "In a terminal, “git push --force-with-lease --force-if-includes” replaces them there too, unless someone else has pushed.".to_owned()
+            };
             caption(format!(
-                "{} replaced commits that {destination} still has, as amending or rebasing does, and pulling would bring them back. If nobody else has pushed there, “git push --force-with-lease” in a terminal replaces them there too.",
+                "{} replaced commits that {destination} still has, as amending or rebasing does, and pulling would bring them back. {advice}",
                 branch.as_str()
             ))
             .into()

@@ -1204,11 +1204,11 @@ pub struct RepositorySnapshot {
     /// The merge, rebase, cherry-pick or revert this worktree stopped in.
     #[serde(default)]
     pub operation: Option<InProgressOperation>,
-    /// The upstream still has commits the branch was at and has replaced, as
-    /// amending or rebasing after a push does. Joining the two brings them
-    /// back.
+    /// How many of the commits the branch is behind by are ones it had and
+    /// replaced, as amending or rebasing after a push does. Joining the two
+    /// brings them back.
     #[serde(default)]
-    pub upstream_replaced: bool,
+    pub upstream_replaced: u64,
 }
 
 impl RepositorySnapshot {

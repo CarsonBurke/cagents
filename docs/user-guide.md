@@ -287,9 +287,10 @@ The Source control and Files views:
   worktree until it finishes, including after leaving and returning. Files you
   stage or unstage during a push or fetch, or while others are being staged,
   wait their turn instead. **Cancel** stops a commit, push or fetch. Cancelling
-  a pull stops its fetch; once the commits have arrived, Git finishes joining
-  them. Only a hook that still runs ten seconds later is stopped, and a rebase
-  or merge it leaves half done is undone.
+  a pull stops its fetch; once the commits have arrived, Git has ten seconds to
+  finish joining them. After that it is stopped, and a rebase or merge left half
+  done is undone. If only a hook that runs after a merge was left, the commits
+  stay.
   `Ctrl+Enter` commits when either field is focused and staged changes are ready.
 
 File lists support **Tree** and **Flat** modes, and filters open from their

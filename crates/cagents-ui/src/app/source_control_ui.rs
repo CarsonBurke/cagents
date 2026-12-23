@@ -466,6 +466,14 @@ impl Cagents {
         };
         let kind = mutation.queue.behind.unwrap_or(mutation.kind);
         let fetched = kind == MutationKind::Fetch && report.is_none();
+        // Otherwise "Cancelling…" would end with nothing said.
+        let outran_cancel = match kind {
+            _ if report.is_some() || !mutation.cancellation.is_cancelled() => None,
+            MutationKind::Commit => Some("The commit finished before it could be cancelled"),
+            MutationKind::Push => Some("The push finished before it could be cancelled"),
+            MutationKind::Pull => Some("The pull finished before it could be cancelled"),
+            _ => None,
+        };
         let notice_key = match kind {
             MutationKind::Commit => Some(NoticeKey::GitCommit(key.clone())),
             MutationKind::Push => Some(NoticeKey::GitPush(key.clone())),
@@ -547,6 +555,8 @@ impl Cagents {
         if fetched {
             // It may have found nothing, and then nothing else would change.
             self.status = Some(TransientNotice::success("Fetched the remote’s commits"));
+        } else if let Some(notice) = outran_cancel {
+            self.status = Some(TransientNotice::success(notice));
         }
         // Navigation does not cancel Git. Only this exact completion
         // releases the worktree, then the index is read afresh.
@@ -1175,7 +1185,7 @@ mod tests {
             remote_refs: Vec::new(),
             remote_heads: Vec::new(),
             operation: None,
-            upstream_replaced: false,
+            upstream_replaced: 0,
         }
     }
 

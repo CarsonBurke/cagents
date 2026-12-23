@@ -13253,6 +13253,15 @@ fn a_slow_push_can_be_cancelled_from_any_panel_and_ends_without_a_failure() {
         Some("Push cancelled.")
     );
     assert_eq!(app.notices.len(), 0, "the user knows: they cancelled it");
+
+    // One that Git had already finished says so.
+    let pull = app.begin_mutation(&key, MutationKind::Pull, None).unwrap();
+    cancel(&mut app, &key);
+    source_control_mutated(&mut app, &key, pull, None, false);
+    assert_eq!(
+        app.status.as_ref().map(|notice| notice.message.as_str()),
+        Some("The pull finished before it could be cancelled")
+    );
 }
 
 /// Cancel reaches the hook that is running, not only the panel's state.

@@ -104,7 +104,7 @@ fn pull_with_grace<E: ProcessExecutor>(
         return Ok(refusal);
     }
     if how != PullHow::FastForward
-        && repository.upstream_was_replaced(worktree, branch, cancellation)?
+        && repository.upstream_replaced(worktree, branch, cancellation)? > 0
     {
         return Ok(rejected(format!(
             "The remote branch still has commits that {} replaced, as amending or rebasing does. Pulling would bring them back.",
@@ -166,8 +166,24 @@ fn pull_with_grace<E: ProcessExecutor>(
         // It was cut off. Continuing a rebase stopped inside a commit skips
         // that commit, so what was begun is undone rather than offered.
         MutationOutcome::OutcomeUnknown { failure } => {
+            // Git runs the last hook once the branch has moved, and for a
+            // merge before it clears away what `--abort` looks for.
+            let joined = || -> Result<bool, RepositoryError> {
+                Ok(repository.resolve_head(worktree, observation)? != before)
+            };
+            let hook_stopped = || MutationOutcome::PartiallyApplied {
+                paths: Vec::new(),
+                failures: vec![MutationFailure::Rejected {
+                    reason: "The commits are in. A hook that runs after them was stopped early."
+                        .into(),
+                }],
+            };
             let Some(operation) = repository.operation_kind(worktree, observation)? else {
-                return Ok(MutationOutcome::OutcomeUnknown { failure });
+                return Ok(if joined()? {
+                    hook_stopped()
+                } else {
+                    MutationOutcome::OutcomeUnknown { failure }
+                });
             };
             let undone = repository.run_mutation(
                 &repository.git_mutation(worktree, [operation.command(), "--abort"]),
@@ -176,6 +192,7 @@ fn pull_with_grace<E: ProcessExecutor>(
                 observation,
             );
             Ok(match undone {
+                MutationOutcome::Applied { .. } if joined()? => hook_stopped(),
                 MutationOutcome::Applied { .. } => MutationOutcome::NotApplied { failure },
                 MutationOutcome::NotApplied { failure: undoing }
                 | MutationOutcome::OutcomeUnknown { failure: undoing } => {
@@ -198,6 +215,14 @@ fn pull_with_grace<E: ProcessExecutor>(
         }
         outcome => Ok(outcome),
     }
+}
+
+/// Whether `command` is a pull's second step, joining the branches.
+pub(crate) fn is_join(command: &CommandSpec) -> bool {
+    command
+        .arguments
+        .iter()
+        .any(|argument| argument == "--no-autostash")
 }
 
 fn rejected(reason: String) -> MutationOutcome {
