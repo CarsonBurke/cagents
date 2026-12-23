@@ -384,7 +384,7 @@ impl Memory {
             .contexts
             .iter()
             .find(|saved| saved.subagent.as_deref() == context)
-            .is_none_or(|saved| saved.rows.is_empty())
+            .is_none_or(|saved| !saved.read)
     }
 
     /// Only cold sources intersecting the saved reading window can delay its
@@ -435,6 +435,7 @@ impl Memory {
             content: Size::new(720.0, HEIGHT * (rows.len() + 10) as f32),
         });
         saved.top = Some(0.0);
+        saved.read = true;
         saved.rows = rows
             .iter()
             .enumerate()
@@ -1326,6 +1327,9 @@ struct Context {
     history_layout: Option<view::HistoryLayout>,
     pending_wheel: Option<(view::HistoryLayout, view::Page)>,
     rows: Vec<Row>,
+    /// Whether messages were ever shown here. The rows don't say: moving
+    /// while some are prepared clears them.
+    read: bool,
     top: Option<f32>,
     used: u64,
     follow_end: bool,
@@ -2575,6 +2579,12 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             state.needs_layout = state.revealing && !self.restoration_pending;
             let _relayout_part = layout_part("anchored relayout");
             node = self.content.as_widget_mut().layout(child, renderer, limits);
+        }
+        if !state.revealing
+            && let Some(index) = anchor.active
+        {
+            let context = &mut anchor.contexts[index];
+            context.read |= !context.rows.is_empty();
         }
         node
     }

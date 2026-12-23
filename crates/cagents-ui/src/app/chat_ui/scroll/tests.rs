@@ -5217,3 +5217,52 @@ fn transcript_anchor_shift_preserves_in_flight_wheel_animation() {
     assert!(!landed.2);
     assert!((landed.0.unwrap() - 740.0).abs() < 1e-3);
 }
+
+/// Scrolling onto a message still being prepared forgets the rows it left,
+/// and must not hide the conversation as if it had never been read.
+#[test]
+fn moving_while_a_message_is_prepared_keeps_the_conversation_on_screen() {
+    let renderer = crate::app::tests::headless_renderer();
+    let target = Target {
+        card: CardId::new(),
+        generation: 0,
+    };
+    let memory = Memory::default();
+    let make = |pending| {
+        let ids = ["first", "middle", "last"];
+        Observed {
+            items: ids.iter().map(|id| (item_id(id), *id)).collect(),
+            memory: memory.clone(),
+            pending,
+            ..Observed::new(target)
+        }
+        .view(widget::column::with_children(
+            ids.map(|id| item(id, widget::Space::new().height(500).width(Length::Fill)))
+                .into(),
+        ))
+    };
+    let limits = layout::Limits::new(Size::ZERO, Size::new(720.0, 400.0));
+    assert!(memory.unread(None));
+    let mut element = make(false);
+    let mut tree = Tree::new(&element);
+    drop(
+        element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits),
+    );
+    assert!(!memory.unread(None));
+
+    let mut element = make(true);
+    tree.diff(element.as_widget_mut());
+    let node = element
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &limits);
+    operated(&mut element, &mut tree, &node, &renderer, SetBottom(700.0));
+    assert!(memory.0.borrow().contexts[0].rows.is_empty());
+    drop(
+        element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits),
+    );
+    assert!(!tree.state.downcast_ref::<ReaderState>().revealing);
+}

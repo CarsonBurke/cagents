@@ -1962,14 +1962,21 @@ impl Runtime {
             if covered >= REACH {
                 break;
             }
-            if cache
-                .get(self.cache_key(item))
-                .is_some_and(|cached| cached.placeholder)
+            // A prompt is drawn from its own text, ready or not.
+            let prompt = item.role == chat::Role::User
+                && !matches!(item.content, ItemContent::Delivery { .. });
+            if !prompt
+                && cache
+                    .get(self.cache_key(item))
+                    .is_some_and(|cached| cached.placeholder)
             {
                 return true;
             }
+            // Finished steps fold into one line, so they may fill nothing.
             let rhythm = Rhythm::of(item, turn::slot_of(item), false);
-            covered += row_estimate(item, rhythm, 0.0, content_width);
+            if rhythm != Rhythm::Line {
+                covered += row_estimate(item, rhythm, 0.0, content_width);
+            }
         }
         false
     }
