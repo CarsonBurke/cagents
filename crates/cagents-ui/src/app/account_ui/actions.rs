@@ -84,6 +84,7 @@ impl Cagents {
     pub(super) fn accounts_surface_visible(&self) -> bool {
         self.settings.show_status_bar
             || self.accounts_pane_on_screen()
+            || self.start_page_lists_agents()
             || [Provider::Claude, Provider::Codex]
                 .into_iter()
                 .any(|provider| self.account_ui.registry.automatic(provider))
@@ -133,6 +134,7 @@ impl Cagents {
             return false;
         }
         self.settings.show_status_bar
+            || self.start_page_lists_agents()
             || self
                 .workspace
                 .mounted_visibility()
@@ -195,7 +197,12 @@ impl Cagents {
         } else {
             Subscription::none()
         };
-        Subscription::batch([usage, logins])
+        let clock = if self.start_page_checking() {
+            cosmic::iced::time::every(CLOCK_TICK).map(|_| Message::AccountUi(Action::Clock))
+        } else {
+            Subscription::none()
+        };
+        Subscription::batch([usage, logins, clock])
     }
 
     /// Reads the registry - finishing, under its lock, any removal an earlier
@@ -537,6 +544,7 @@ impl Cagents {
     /// becoming unoccluded).
     pub(in crate::app) fn accounts_watching_regained(&mut self) -> Task<Message> {
         self.account_ui.focus_discovery_pending = true;
+        self.account_ui.look_again();
         let discovery = if crate::device::is_remote() {
             Task::none() // reload_registry already refreshes remote CLI presence.
         } else {
@@ -1614,6 +1622,10 @@ impl Cagents {
                 }
                 task
             }
+            Action::Clock => {
+                self.account_ui.now_ms = now_ms();
+                Task::none()
+            }
             Action::Tick => {
                 let probe = self.probe_accounts(Trigger::Tick);
                 Task::batch([probe, self.refresh_forecasts()])
@@ -1681,7 +1693,7 @@ impl Cagents {
                     }
                 }
                 self.refresh_chat_drafts();
-                let drafts = self.move_drafts_off_missing_providers();
+                let drafts = self.move_drafts_off_unusable_providers();
                 let changed = owners_before != self.account_ui.discovery_owners();
                 let follow_up = if (current_discovery && loaded.provisional) || changed {
                     self.locate_accounts()
@@ -1719,7 +1731,7 @@ impl Cagents {
                 self.account_ui.restore(restored);
                 // With presence settled, so a moved draft picks its account
                 // as a new one would.
-                let drafts = self.move_drafts_off_missing_providers();
+                let drafts = self.move_drafts_off_unusable_providers();
                 Task::batch([self.probe_after_discovery(), drafts])
             }
             Action::ModelsRead(id, provider, listed) => {
@@ -1740,7 +1752,10 @@ impl Cagents {
             }
             Action::ProbeFinished(reply) => {
                 let probed = self.account_probed(reply);
-                Task::batch([probed, self.refresh_forecasts()])
+                // An answer can say that a new conversation's agent is signed
+                // out, or that another is ready.
+                let drafts = self.move_drafts_off_unusable_providers();
+                Task::batch([probed, drafts, self.refresh_forecasts()])
             }
             Action::OmpRead(history) => {
                 let now = now_ms();
@@ -2364,12 +2379,9 @@ impl Cagents {
                 }
                 Task::none()
             }
-            Action::Install(provider) => match install_url(provider) {
-                Some(link) => {
-                    self.open_clicked_link(url::Url::parse(link).expect("fixed install URL"))
-                }
-                None => Task::none(),
-            },
+            Action::Install(provider) => self.open_clicked_link(
+                url::Url::parse(install_url(provider)).expect("fixed install URL"),
+            ),
             Action::RenameCommit => {
                 let Some((id, draft)) = self.account_ui.table.rename.take() else {
                     return Task::none();

@@ -32,6 +32,9 @@ const LISTING_FRESH: std::time::Duration = std::time::Duration::from_secs(10);
 #[derive(Default)]
 pub(super) struct State {
     pub open: bool,
+    /// Whether the start page lists the latest conversations from these rows,
+    /// with the picker closed. The two never list at once.
+    on_page: bool,
     generation: u64,
     pub(super) query: String,
     rows: Vec<Row>,
@@ -1314,12 +1317,47 @@ impl Cagents {
             self.resume_ui.restore_keyboard_nav = Some(self.core.keyboard_nav());
             self.core.set_keyboard_nav(false);
         }
+        self.resume_ui.open = true;
+        self.resume_ui.on_page = false;
+        let listing = self.list_conversations(scope);
+        Some(Task::batch([
+            iced::widget::operation::focus(focus_id()).map(cosmic::Action::App),
+            listing,
+        ]))
+    }
+
+    /// Keeps the start page's list of saved conversations to whether it is
+    /// shown: read once it is, and dropped with it. The picker takes the rows
+    /// over while it is open, and the page reads them again after.
+    pub(super) fn sync_start_page_conversations(&mut self, shown: bool) -> Task<Message> {
+        if self.resume_ui.open || shown == self.resume_ui.on_page {
+            return Task::none();
+        }
+        if !shown {
+            // A conversation chosen on the page may still be opening; its
+            // own completion says when that is done.
+            if !self.resume_ui.loading {
+                self.close_resume();
+            }
+            return Task::none();
+        }
+        self.resume_ui.on_page = true;
+        self.list_conversations(None)
+    }
+
+    /// Whether the picker or the start page is listing conversations.
+    fn resume_listed_somewhere(&self) -> bool {
+        self.resume_ui.open || self.resume_ui.on_page
+    }
+
+    /// Starts reading the conversations within `scope` afresh, newest first,
+    /// in place of whatever was listed.
+    fn list_conversations(&mut self, scope: Option<Scope>) -> Task<Message> {
         let state = &mut self.resume_ui;
         state.cancel.store(true, Ordering::Relaxed);
         if let Some(indexer) = state.indexer.take() {
             indexer.abort();
         }
-        state.open = true;
         state.generation = state.generation.wrapping_add(1);
         state.query.clear();
         state.rows.clear();
@@ -1489,10 +1527,7 @@ impl Cagents {
         }))
         .abortable();
         self.resume_ui.indexer = Some(handle);
-        Some(Task::batch([
-            iced::widget::operation::focus(focus_id()).map(cosmic::Action::App),
-            indexer,
-        ]))
+        indexer
     }
 
     pub(super) fn update_resume(&mut self, action: Action) -> Task<Message> {
@@ -1546,14 +1581,27 @@ impl Cagents {
                 Task::none()
             }
             Action::Indexed(generation, progress) => {
-                if !self.resume_ui.open || generation != self.resume_ui.generation {
+                if !self.resume_listed_somewhere() || generation != self.resume_ui.generation {
                     return Task::none();
                 }
-                self.resume_indexed(progress)
+                // The first page holds the newest, which is all the start
+                // page lists: the rest of the histories stay unread.
+                let enough =
+                    self.resume_ui.on_page && matches!(progress, Progress::Found { .. });
+                let task = self.resume_indexed(progress);
+                if enough {
+                    let state = &mut self.resume_ui;
+                    state.cancel.store(true, Ordering::Relaxed);
+                    if let Some(indexer) = state.indexer.take() {
+                        indexer.abort();
+                    }
+                    state.indexing = None;
+                }
+                task
             }
             Action::Listed(listened) => self.resume_listed(*listened),
             Action::Resume(card) => {
-                if !self.resume_ui.open || self.refuse_busy_resume() {
+                if !self.resume_listed_somewhere() || self.refuse_busy_resume() {
                     return Task::none();
                 }
                 let Some(row) = self.resume_ui.rows.iter().find(|row| row.card == card) else {
@@ -1634,8 +1682,9 @@ impl Cagents {
         attempt: u64,
         missing: bool,
     ) -> Task<Message> {
+        let listed = self.resume_listed_somewhere();
         let state = &mut self.resume_ui;
-        if !state.open
+        if !listed
             || state.generation != generation
             || state
                 .transcript_check
@@ -1909,7 +1958,10 @@ impl Cagents {
                 state.seed_homes = homes;
                 state.error = error;
                 state.rows.extend(rows);
-                asking = self.ask_agents();
+                // Asking starts each agent, which only the picker is for.
+                if self.resume_ui.open {
+                    asking = self.ask_agents();
+                }
             }
             Progress::Finished => self.resume_ui.indexing = None,
             Progress::Counted(total) => {
@@ -3845,6 +3897,7 @@ impl Cagents {
             state.loading = false;
         }
         state.open = false;
+        state.on_page = false;
         state.ask_agents_when_writable = false;
         state.indexing = None;
         state.replace = None;

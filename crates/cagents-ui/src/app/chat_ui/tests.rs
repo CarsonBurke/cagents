@@ -36565,7 +36565,7 @@ fn a_provisional_discovery_moves_no_draft() {
     app.account_ui.set_cli_for_test(Provider::Codex, false);
     app.account_ui.set_cli_for_test(Provider::Claude, true);
     app.account_ui.set_provisional_for_test();
-    drop(app.move_drafts_off_missing_providers());
+    drop(app.move_drafts_off_unusable_providers());
     assert_eq!(
         chat_runtime(&app, card).session.launch.provider,
         Provider::Codex

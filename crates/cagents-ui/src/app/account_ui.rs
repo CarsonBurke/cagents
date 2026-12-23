@@ -30,15 +30,26 @@ static NEXT_ACCOUNT_OWNER: AtomicU64 = AtomicU64::new(1);
 
 use super::*;
 
-/// Where to install a provider's CLI, for one that publishes it.
-pub(super) fn install_url(provider: Provider) -> Option<&'static str> {
+/// Where a provider says how to install its CLI.
+pub(super) fn install_url(provider: Provider) -> &'static str {
     match provider {
-        Provider::Claude => Some("https://code.claude.com/docs/en/setup"),
-        Provider::Codex => Some("https://developers.openai.com/codex/cli/"),
-        Provider::Omp => Some("https://github.com/can1357/oh-my-pi"),
-        Provider::Antigravity => Some("https://antigravity.google/"),
-        // Meta distributes Muse only to its employees.
-        Provider::Muse => None,
+        Provider::Claude => "https://code.claude.com/docs/en/setup",
+        Provider::Codex => "https://developers.openai.com/codex/cli/",
+        Provider::Omp => "https://github.com/can1357/oh-my-pi",
+        Provider::Antigravity => "https://antigravity.google/docs/cli/install",
+        Provider::Muse => "https://dev.meta.ai/docs/muse-code",
+    }
+}
+
+/// The command each provider publishes for installing its CLI on Linux and
+/// macOS, for the person to run themselves.
+pub(super) fn install_command(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Claude => "curl -fsSL https://claude.ai/install.sh | bash",
+        Provider::Codex => "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+        Provider::Omp => "curl -fsSL https://omp.sh/install | sh",
+        Provider::Antigravity => "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+        Provider::Muse => "curl -fsSL https://dev.meta.ai/install.sh | bash",
     }
 }
 #[cfg(test)]
@@ -65,10 +76,12 @@ use crate::settings::AccountUsageDisplay;
 mod actions;
 mod address_display;
 mod forecast;
+mod readiness;
 pub(super) mod resets;
 mod table;
 mod views;
 use address_display::AddressDisplay;
+pub(super) use readiness::Readiness;
 #[cfg(test)]
 pub(super) use table::tests as table_tests;
 #[cfg(test)]
@@ -107,6 +120,9 @@ const TICK: Duration = Duration::from_secs(30);
 /// ended. The check reads only this window's own state; the CLI is asked
 /// who it signed in as once, when the terminal ends.
 const LOGIN_TICK: Duration = Duration::from_secs(1);
+/// How often the clock moves while the start page shows an agent being
+/// checked.
+const CLOCK_TICK: Duration = Duration::from_secs(1);
 /// How long live figures wait before they are written to the cache, so a
 /// conversation reporting on every response rewrites the file at most this
 /// often.
@@ -159,6 +175,9 @@ pub(super) struct State {
     /// this rather than reading the clock themselves, so a frame is a pure
     /// function of the state and a test can state the time.
     now_ms: Millis,
+    /// When this window last set out to learn which agents are ready, which
+    /// bounds how long one it knows nothing of reads as being checked.
+    looking_since: Millis,
     popover: Option<AccountId>,
     pub(super) cache: Option<Cache>,
     logins: Vec<Login>,
@@ -327,31 +346,9 @@ impl State {
     }
 
     pub(super) fn provider_status(&self, provider: Provider) -> &'static str {
-        match self.installed.get(&provider) {
-            None => "Checking provider…",
-            Some(false) => "CLI not found on PATH",
-            Some(true)
-                if self.of(provider).any(|account| {
-                    account.usage().identity.is_some()
-                        && !account
-                            .usage()
-                            .snapshot
-                            .as_ref()
-                            .is_some_and(|snapshot| snapshot.status == UsageStatus::NeedsLogin)
-                }) =>
-            {
-                "Account available"
-            }
-            Some(true)
-                if self
-                    .of(provider)
-                    .any(|account| account.usage().identity.is_some()) =>
-            {
-                "Sign in again"
-            }
-            Some(true) => "Installed · sign in to get started",
-        }
+        self.readiness(provider).label()
     }
+
     /// The state of a real window, sharing figures with every other window
     /// of this installation through the cache in its state directory, and
     /// accounts through the registry in its configuration directory.
@@ -402,6 +399,7 @@ impl State {
             remote_system_homes: BTreeMap::new(),
             remote_cache_keys: BTreeMap::new(),
             now_ms: now_ms(),
+            looking_since: now_ms(),
             popover: None,
             cache,
             logins: Vec::new(),
@@ -1687,6 +1685,9 @@ pub enum Action {
     RemoteLogin(AccountId, u64, Result<LaunchRecipe, String>),
     Install(Provider),
     Tick,
+    /// Moves the clock while an agent on the start page is being checked, so
+    /// a check that takes too long stops reading as one.
+    Clock,
     /// Forecasts were computed from the usage history.
     Forecasted(Arc<forecast::Forecasts>),
     Loaded(Box<Loaded>),
