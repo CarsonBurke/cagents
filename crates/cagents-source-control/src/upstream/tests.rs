@@ -481,6 +481,27 @@ fn a_pull_does_not_replace_an_ignored_file() {
     }
 }
 
+/// A rebase writes the file again for the commit that added it, and removes
+/// it with the one that stopped tracking it.
+#[test]
+fn a_rebase_does_not_delete_a_file_the_branch_stopped_tracking() {
+    let fixture = Fixture::new();
+    fixture.advance("theirs", "theirs\n");
+    std::fs::write(fixture.work.join(".git/info/exclude"), ".env\n").unwrap();
+    std::fs::write(fixture.work.join(".env"), "mine\n").unwrap();
+    git(&fixture.work, &["add", "-f", ".env"]);
+    git(&fixture.work, &["commit", "-qm", "track"]);
+    git(&fixture.work, &["rm", "-q", "--cached", ".env"]);
+    git(&fixture.work, &["commit", "-qm", "untrack"]);
+    let outcome = fixture.pull(PullHow::Rebase);
+    let MutationOutcome::NotApplied { failure } = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(failure.to_string().contains(".env"), "{failure}");
+    let kept = std::fs::read_to_string(fixture.work.join(".env")).unwrap();
+    assert_eq!(kept, "mine\n");
+}
+
 /// By the time Git runs this hook the branch has its new commits, which
 /// `git merge --abort` leaves in place, so they are not said to be missing.
 #[cfg(unix)]
