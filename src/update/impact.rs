@@ -48,6 +48,11 @@ pub const STOPPED_WITH_UNSETTLED_WORK: &str = "Its provider stopped but may stil
 pub const PROVIDER_ENDED: &str =
     "Its provider already stopped. The saved conversation will reopen with a new provider process.";
 
+/// A conversation mid-turn whose review can offer both updates: once it is
+/// idle, and at once. It names the update that waits, so it stays true beside
+/// a button that interrupts the turn instead.
+pub(super) const FINISHING_TURN: &str = "Finishing its turn; updating when idle waits for it.";
+
 const BACKGROUND_WORK: &str = "Its turn finished, but background agents are still running. Review stopping them to continue the update.";
 const BACKGROUND_UNSTOPPABLE: &str = "Its provider cannot stop its background agents for an update, so the update waits for them to finish.";
 const RETURNING_TO_TERMINAL: &str =
@@ -463,7 +468,7 @@ impl SessionImpact {
                     let (keeps, them) = if one { ("keeps", "it") } else { ("keep", "them") };
                     format!("{subject} {keeps} running; the update waits for {them} to finish, then interrupts its turn if it is still running.")
                 } else if tasks == 0 {
-                    "Finishing its turn; the update waits.".into()
+                    FINISHING_TURN.into()
                 } else {
                     format!("Finishing its turn; interrupting now also stops {}{listed}; background work will not resume automatically.", its_background_tasks(tasks))
                 }
@@ -2408,9 +2413,24 @@ impl Preview {
         })
     }
 
-    /// `session`'s review, naming the background tasks it stops.
+    /// `session`'s review, naming the background tasks and commands it stops.
     pub fn session_review(&self, session: &SessionImpact) -> SessionReview {
-        session.review_naming(self.labels.subagents.get(&session.id))
+        let mut review = session.review_naming(self.labels.subagents.get(&session.id));
+        if session.disposition != Disposition::Blocked
+            && let Some(commands) = self.stopped_commands(session)
+        {
+            review.reason.push_str(&format!(" {commands}."));
+        }
+        review
+    }
+
+    /// The commands stopping `session`'s provider ends, in words. A blocked
+    /// one stops only once the person says so, which names them then.
+    pub fn stopped_commands(&self, session: &SessionImpact) -> Option<String> {
+        if session.disposition == Disposition::Continues {
+            return None;
+        }
+        crate::chat::running_commands::will_stop(self.labels.running_commands.get(&session.id)?)
     }
 
     /// What an idle wait still waits for, each named as the review names
@@ -2539,11 +2559,16 @@ impl Preview {
         // Editor census entries describe independent companions; their protocol
         // preflight remains separate from consent to this update's consequences.
         settled.editors.clone_from(&observed.editors);
-        // Names only label the tasks the daemon comparison bound by ID.
+        // Names only label the tasks the daemon comparison bound by ID, and
+        // commands start and end while an update waits.
         settled
             .labels
             .subagents
             .clone_from(&observed.labels.subagents);
+        settled
+            .labels
+            .running_commands
+            .clone_from(&observed.labels.running_commands);
         if let (Some(previous), Some(current)) = (&mut settled.daemon, &observed.daemon) {
             for session in &mut previous.sessions {
                 let Some(now) = current

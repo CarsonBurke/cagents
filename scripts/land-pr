@@ -12,6 +12,8 @@ The merge is pinned to the head it read, or --expect-head's, and the merge with
 the current main must also pass scripts/check-older-clients and, when it changes
 what they cover, scripts/check-protocol-contract against that main: main's own
 runs skip commits, so they could miss a protocol number that two PRs both took.
+Nor may it add a link that scripts/check-docs-links finds broken, which would
+stop the website deploying.
 Its message is built from the PR's commit messages with AI attribution removed;
 the landing is refused if attribution remains. The branch is brought up to date with main only when
 GitHub reports a conflict that Git merges cleanly, or with --update: by a merge
@@ -70,6 +72,7 @@ def script_module(name, file):
 
 
 older_clients = script_module("check_older_clients", "check-older-clients")
+docs_links = script_module("check_docs_links", "check-docs-links")
 protocol_contract = script_module("check_protocol_contract", "check-protocol-contract")
 sentinel = script_module("main_build_sentinel", "main-build-sentinel")
 # Each test lane's package and feature selection, as main's test sentinel runs it.
@@ -1029,7 +1032,18 @@ def contract_problem(root, tree):
     return (result.stderr.strip() or f"exit {result.returncode}") if result.returncode else None
 
 
-def check_merged_protocol(root, number, target):
+def docs_problems(root, tree):
+    """What scripts/check-docs-links says against TREE that it doesn't say
+    against main, whose own broken links are not this PR's."""
+    base = git(root, "rev-parse", f"refs/remotes/origin/{BASE}").stdout.strip()
+    if not git(root, "diff-tree", "-r", "--name-only", base, tree, "--", *docs_links.PATHS).stdout:
+        return []
+    found = docs_links.problems_in_tree(root, tree)
+    known = set(docs_links.problems_in_tree(root, base)) if found else set()
+    return [problem for problem in found if problem not in known]
+
+
+def check_merged_tree(root, number, target):
     fetch_main(root)
     tree, _ = merged_tree(root, target)
     if tree is None:
@@ -1042,6 +1056,11 @@ def check_merged_protocol(root, number, target):
     problem = contract_problem(root, tree)
     if problem:
         raise Stop(REFUSED, f"#{number} merged with the current {BASE} fails the protocol contract: {problem}")
+    problems = docs_problems(root, tree)
+    if problems:
+        raise Stop(REFUSED, f"#{number} merged with the current {BASE} breaks a link or section of the guides, "
+                   "which stops the website deploying: "
+                   f"{'; '.join(problems)}")
     return None
 
 
@@ -1188,7 +1207,7 @@ def merge_after_base_moved(root, repository, number, head, title, body, error):
     if pr.get("mergeable_state") == "dirty":
         say(f"#{number} now conflicts with {BASE}")
         return None
-    if check_merged_protocol(root, number, head) == "conflict":
+    if check_merged_tree(root, number, head) == "conflict":
         say(f"#{number} now conflicts with {BASE}")
         return None
     try:
@@ -1239,7 +1258,7 @@ def land(root, repository, number, update=False, dry_run=False, allow_restore=Fa
             if not dry_run and target != head:
                 superseded.add(head)
                 settled(repository, number, target, superseded)
-            if check_merged_protocol(root, number, target) == "conflict":
+            if check_merged_tree(root, number, target) == "conflict":
                 continue
             if dry_run:
                 say(f"dry run: would merge {target[:12]} as:")

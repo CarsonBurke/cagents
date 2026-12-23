@@ -31,6 +31,7 @@ pub mod prompt_cache;
 pub mod readable;
 mod request_answer;
 mod request_summary;
+pub mod running_commands;
 pub mod schedule;
 pub mod sent;
 pub(crate) mod shell;
@@ -42,6 +43,7 @@ pub use request_answer::{AnswerError, PlainAnswer, QUICK_CHOICES, QUICK_LABEL_CH
 pub use request_summary::{
     ApprovalLine, ApprovalTarget, CLAUDE_QUESTION_WAITING, CODEX_OPTIONAL_QUESTION,
     CODEX_QUESTION_WAITING, QUESTION_WAITING, RequestReading, RequestSummary, SUMMARY_CHARS,
+    redact_credentials,
 };
 pub use schedule::{Schedule, ScheduledJob, Wakeup};
 

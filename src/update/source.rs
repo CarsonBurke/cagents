@@ -10,19 +10,20 @@ pub(super) use turns::TurnReview;
 use super::{UpdateError, impact, invalid};
 use crate::{
     control::{ChatCloseError, ControlClient, ControlError},
-    model::HostSessionProof,
+    model::{HostSessionProof, TerminalId},
     pinned_process::{PinnedProcess, peer_credentials},
+};
+use std::{
+    collections::BTreeMap,
+    io,
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 #[cfg(test)]
 use std::{
     fs::{self, File},
     os::fd::AsRawFd,
-};
-use std::{
-    io,
-    os::unix::net::UnixStream,
-    path::{Path, PathBuf},
-    time::{Duration, Instant},
 };
 
 /// A source daemon authenticated at the protocol it serves: its exact local
@@ -480,6 +481,37 @@ impl Client {
         self.verified()?
             .upgrade_impact_with_deadline(policy, deadline)
             .map_err(|error| invalid(error.to_string()))
+    }
+
+    /// The commands the conversations in `daemon` run in the background, for
+    /// a review to name. Naming them must not hold an update back, so a
+    /// source that cannot say names none.
+    pub(crate) fn running_commands(
+        &mut self,
+        daemon: &impact::DaemonImpact,
+    ) -> BTreeMap<TerminalId, Vec<String>> {
+        let stops = |id: TerminalId| {
+            daemon.sessions.iter().any(|session| {
+                session.id == id
+                    && session.kind == impact::SessionKind::NativeChat
+                    && session.disposition != impact::Disposition::Continues
+            })
+        };
+        if !daemon.sessions.iter().any(|session| stops(session.id)) {
+            return BTreeMap::new();
+        }
+        self.verified()
+            .and_then(|client| {
+                client
+                    .chat_running_commands()
+                    .map_err(|error| invalid(error.to_string()))
+            })
+            .inspect_err(|error| tracing::warn!(%error, "running commands were not read"))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|running| stops(running.session))
+            .map(|running| (running.session, running.commands))
+            .collect()
     }
 
     pub(crate) fn prepare_confirmed_upgrade(

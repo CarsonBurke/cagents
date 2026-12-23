@@ -1297,12 +1297,20 @@ pub(super) fn observe_impact(
     } else {
         None
     };
+    let running_commands = client
+        .as_mut()
+        .zip(daemon.as_ref())
+        .map(|(client, daemon)| client.running_commands(daemon))
+        .unwrap_or_default();
     Ok(impact::Preview {
         from_version: String::new(),
         windows: 0,
         stopped: Vec::new(),
         stopped_windows: Vec::new(),
-        labels: Default::default(),
+        labels: super::source_inspection::ReviewInventory {
+            running_commands,
+            ..Default::default()
+        },
         editors: crate::install_guard::editor_companions(),
         candidate: candidate.clone(),
         replaces_daemon,
