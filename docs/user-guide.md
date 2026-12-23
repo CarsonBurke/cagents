@@ -1979,8 +1979,8 @@ it, and provider session storage remains the source for resumed history.
   that pane, not every session in the worktree.
 - An agent that ended its turn with something still running says so wherever
   it is shown, and names it: **Waiting for a background command: cargo build**
-  when the agent goes on once it ends, **A background command is still
-  running: npm run dev** when it doesn't. One waiting for its subagents'
+  while its answer waits for that, and **A background command is still
+  running: npm run dev** once it has finished what you asked. One waiting for its subagents'
   commands, or set to run again by itself, says that instead. Claude Code and
   Codex report their running commands, so one that ends or is lost is
   no longer shown. A Claude Code agent in a terminal says only that something
