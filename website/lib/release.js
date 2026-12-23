@@ -22,7 +22,7 @@ export const INSTALL_GUIDE = guide;
 // The stable vMAJOR.MINOR.PATCH tags the release publisher uses.
 export const STABLE_TAG = /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
 
-function releaseTag(release) {
+export function releaseTag(release) {
   const tag = release?.tag_name;
   return typeof tag === "string" && STABLE_TAG.test(tag) ? tag : null;
 }

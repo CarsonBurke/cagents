@@ -149,7 +149,7 @@ pub(super) use sidebar::{
 pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
     match message {
         #[cfg(target_os = "linux")]
-        Message::BrowserDialog(..) => true,
+        Message::BrowserDialog(_, action) => action.is_user_action(),
         Message::TerminalFailure(action) => action.is_user_action(),
         Message::SavedTerminal(action) => action.is_user_action(),
         Message::TerminalTransfer(action) => action.is_user_action(),
@@ -436,6 +436,7 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
             | Message::ChatUi(chat_ui::Action::OpenUrl(_))
             | Message::PullRequestUi(
                 pull_request_ui::Action::Open { .. }
+                    | pull_request_ui::Action::OpenChanges { .. }
                     | pull_request_ui::Action::OpenCheck(_)
                     | pull_request_ui::Action::OpenInBrowser(_)
             )

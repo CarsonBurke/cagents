@@ -449,7 +449,7 @@ impl LocalHandle {
                     scanned: 0,
                     pending: VecDeque::new(),
                     first_model_reply: None,
-                    prompt_reply: None,
+                    prompt_replies: VecDeque::new(),
                     courier_reply: None,
                     output_read: false,
                     stdout_reserve: None,
@@ -474,6 +474,7 @@ impl LocalHandle {
                     attention_baselined: false,
                     waiting_fingerprint: None,
                     published_schedule: Default::default(),
+                    published_commands: Vec::new(),
                     published_error: None,
                     last_present: Instant::now(),
                     first_frame: false,
@@ -561,6 +562,11 @@ impl LocalHandle {
                 // take seconds. Reject commands now so a caller is told the provider
                 // exited instead of waiting out an acknowledgement nobody will send.
                 let cancelled = actor.stop.load(Ordering::Acquire);
+                {
+                    let mut state = actor.state.lock().unwrap_or_else(|p| p.into_inner());
+                    let worked = state.activity() != crate::agent::ActivityState::Idle;
+                    state.worked_at_exit = Some(worked);
+                }
                 draining.store(true, Ordering::Release);
                 let result = if !cancelled
                     && actor.native_holder.as_ref().is_some_and(Holder::memory_exit)
@@ -1085,19 +1091,21 @@ impl LocalHandle {
         })
     }
 
-    pub(super) fn deliver<F: FnOnce(bool)>(
+    pub(super) fn deliver<F: FnOnce(bool) + Send + 'static>(
         &self,
-        deliveries: &Deliveries,
+        deliveries: &Arc<Deliveries>,
         chat: crate::model::TerminalId,
         command: Command,
         key: DeliveryKey,
+        aside: bool,
         begin_work: impl FnOnce() -> Result<F, Rejection>,
-    ) -> Result<(), Rejection> {
-        deliveries.deliver_observed(
+    ) -> Delivery {
+        deliveries.begin(
             chat,
             key,
             COMMAND_ACKNOWLEDGEMENT,
             unacknowledged_command,
+            aside,
             || {
                 let (reply, settled) = match begin_work() {
                     Ok(settled) => (
@@ -1170,13 +1178,17 @@ impl LocalHandle {
         Ok(())
     }
 
-    pub(super) fn ownership_command(&self, command: ActorCommand) -> Result<(), String> {
+    pub(super) fn ownership_command(&self, command: ActorCommand) -> Result<(), Rejection> {
         let (reply, response) = crossbeam_channel::bounded(1);
-        self.enqueue_ownership_request(CommandRequest::Actor(command, reply))?;
+        self.enqueue_ownership_request(CommandRequest::Actor(command, reply))
+            .map_err(Rejection::Refused)?;
         response
             .recv_timeout(OWNERSHIP_ACKNOWLEDGEMENT)
-            .map_err(|_| "Provider ownership command acknowledgement timed out".to_string())?
-            .map_err(String::from)
+            .map_err(|_| {
+                Rejection::Unacknowledged(
+                    "Provider ownership command acknowledgement timed out".into(),
+                )
+            })?
     }
 
     pub(super) fn claim_idle_close(
@@ -1307,6 +1319,7 @@ impl LocalHandle {
     #[cfg(target_os = "macos")]
     pub(crate) fn verify_update_release(&self) -> Result<(), String> {
         self.ownership_command(ActorCommand::VerifyUpdateRelease)
+            .map_err(String::from)
     }
 
     /// Ask the holder whether preparing could release its app-server, to
@@ -1357,7 +1370,7 @@ impl LocalHandle {
         &self,
         run: Option<crate::model::RunId>,
         including_subagents: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), Rejection> {
         self.ownership_command(ActorCommand::Interrupt {
             run,
             including_subagents,
@@ -1366,6 +1379,7 @@ impl LocalHandle {
 
     pub(super) fn interrupt_turn(&self, generation: u64) -> Result<(), String> {
         self.ownership_command(ActorCommand::InterruptTurn { generation })
+            .map_err(String::from)
     }
 
     pub(super) fn wake(&self) {
@@ -2114,6 +2128,25 @@ impl LocalHandle {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .background_tasks
+    }
+
+    /// See [`super::super::Snapshot::background_commands`].
+    pub(crate) fn background_commands(&self) -> Vec<String> {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .background_commands
+            .clone()
+    }
+
+    /// See [`super::super::Snapshot::worked_at_exit`].
+    pub(crate) fn worked_at_exit(&self) -> Option<bool> {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .worked_at_exit
     }
 
     pub(crate) fn background_stops(&self) -> super::super::BackgroundStops {

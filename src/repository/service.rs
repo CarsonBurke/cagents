@@ -1248,16 +1248,12 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         page: u32,
         path: Option<&RepoPath>,
     ) -> CommandSpec {
-        let mut arguments = vec![
-            OsString::from("log"),
-            OsString::from("--no-color"),
-            OsString::from("-z"),
-            format!("--format={HISTORY_FORMAT}").into(),
-            OsString::from("--date=raw"),
+        let mut arguments = log_arguments();
+        arguments.extend([
             format!("--skip={}", u64::from(page) * u64::from(HISTORY_PAGE_SIZE)).into(),
             format!("--max-count={HISTORY_PAGE_SIZE}").into(),
             OsString::from(start.as_str()),
-        ];
+        ]);
         if let Some(path) = path {
             arguments.push(OsString::from("--"));
             arguments.push(path.as_os_str().to_owned());
@@ -1302,6 +1298,85 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         invalid_output(parsed, output)
     }
 
+    /// What `head` adds to `base`: the commits it reaches and `base` doesn't,
+    /// and the files they change since the two parted. `None` when either
+    /// names no commit this repository has, as none is fetched, or the two
+    /// have no history in common. Everything is read for the commits the two
+    /// named when it began.
+    pub fn work_range(
+        &self,
+        worktree: &Path,
+        base: &HistoryRevision,
+        head: &HistoryRevision,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<WorkRange>, RepositoryError> {
+        let resolve = |revision: &HistoryRevision| {
+            let name = match revision {
+                HistoryRevision::Head => return self.resolve_head(worktree, cancellation),
+                HistoryRevision::Object { oid } => oid.as_str(),
+                HistoryRevision::Reference { name } => name.as_str(),
+            };
+            self.resolve_optional_revision(worktree, name, cancellation)
+        };
+        let Some((base, head)) = resolve(base)?.zip(resolve(head)?) else {
+            return Ok(None);
+        };
+        let Some(merge_base) = self.merge_base(worktree, &base, &head, cancellation)? else {
+            return Ok(None);
+        };
+        let entries = self.range_entries(worktree, Some(&merge_base), &head, cancellation)?;
+        let mut arguments = log_arguments();
+        arguments.extend([
+            // Bringing the base up to date is no work of the branch's own.
+            OsString::from("--no-merges"),
+            format!("--max-count={}", WORK_RANGE_COMMITS + 1).into(),
+            format!("{base}..{head}").into(),
+        ]);
+        let command = self
+            .git_literal_read(worktree, arguments)
+            .env("GIT_NO_LAZY_FETCH", "1");
+        let output = self.run_checked(&command, cancellation)?;
+        let parsed = parse_history(&output.stdout);
+        let mut commits = invalid_output(parsed, output)?;
+        let more_commits = commits.len() > WORK_RANGE_COMMITS;
+        commits.truncate(WORK_RANGE_COMMITS);
+        Ok(Some(WorkRange {
+            head,
+            merge_base,
+            entries,
+            commits,
+            more_commits,
+        }))
+    }
+
+    /// Where the history of two commits parted, if they have any in common.
+    fn merge_base(
+        &self,
+        worktree: &Path,
+        base: &Oid,
+        head: &Oid,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<Oid>, RepositoryError> {
+        let command = self
+            .git_read(worktree, ["merge-base", base.as_str(), head.as_str()])
+            .env("GIT_NO_LAZY_FETCH", "1");
+        let output = self.run(&command, cancellation)?;
+        if !output.success {
+            return if output.exit_code == Some(1) {
+                Ok(None)
+            } else {
+                Err(git_failure(&command, output).into())
+            };
+        }
+        let line = parse_utf8_line(&output.stdout, "merge_base")?;
+        Oid::parse_object(line)
+            .map(Some)
+            .map_err(|error| RepositoryError::InvalidOutput {
+                field: "merge_base",
+                reason: error.to_string(),
+            })
+    }
+
     /// The merge base of `base_ref` and HEAD, which is what a branch
     /// comparison must diff against: comparing against the base tip would also
     /// show every commit the base gained since this branch left it.
@@ -1334,15 +1409,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 field: "base_ref",
                 reason: format!("{base_ref} does not resolve to a commit"),
             })?;
-        let command = self
-            .git_read(worktree, ["merge-base", base.as_str(), head.as_str()])
-            .env("GIT_NO_LAZY_FETCH", "1");
-        let output = self.run_checked(&command, cancellation)?;
-        let line = parse_utf8_line(&output.stdout, "merge_base")?;
-        let merge_base =
-            Oid::parse_object(line).map_err(|error| RepositoryError::InvalidOutput {
+        let merge_base = self
+            .merge_base(worktree, &base, &head, cancellation)?
+            .ok_or_else(|| RepositoryError::InvalidOutput {
                 field: "merge_base",
-                reason: error.to_string(),
+                reason: format!("{base_ref} and HEAD have no history in common"),
             })?;
         Ok((head, merge_base, base))
     }
@@ -1435,8 +1506,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         Ok(())
     }
 
-    /// Fetches one pull request's head and base branch into the private
+    /// Fetches one pull request's head and base into the private
     /// [`PULL_REQUEST_REF_NAMESPACE`] and resolves the range to review.
+    ///
+    /// The base is asked for by its commit, which GitHub serves whether or not
+    /// a ref still leads to it; see [`PullRequestFetch::base`].
     ///
     /// The fetch names exactly two refspecs and forces only the private refs,
     /// with `--no-tags`, no submodule recursion and no `FETCH_HEAD` write, so
@@ -1446,27 +1520,25 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     /// configured fetch mapping to every ref it transferred, so fetching the
     /// base branch would advance `refs/remotes/<remote>/<base>` as well, and
     /// with it the ahead/behind counts and the expectation an implicit
-    /// `--force-with-lease` checks. Fetches
+    /// `--force-with-lease` checks. Both ends come in one fetch, so opening a
+    /// pull request waits on one connection to the remote, not two. Fetches
     /// for one repository are serialized process-wide: two review panes
     /// opening at once would otherwise race Git's own ref lock and one of
     /// them would fail for no reason the user can see.
     ///
-    /// `expected_head` is the commit the caller read from the forge. When the
-    /// remote now serves a different head, the fetch has still updated the
-    /// private ref, and the caller gets [`RepositoryError::PullRequestHeadMoved`]
-    /// rather than a range whose line numbers no longer match the review
-    /// comments it was about to anchor.
+    /// When the remote now serves another head than [`PullRequestFetch::head`],
+    /// the fetch has still updated the private refs, and the caller gets
+    /// [`RepositoryError::PullRequestHeadMoved`] rather than a range whose line
+    /// numbers no longer match the review comments it was about to anchor.
     pub fn fetch_pull_request_range(
         &self,
         worktree: &Path,
-        remote: &str,
-        number: u64,
-        base_branch: &ValidatedBranchName,
-        expected_head: &Oid,
+        fetch: &PullRequestFetch,
         cancellation: &CancellationToken,
     ) -> Result<PullRequestRange, RepositoryError> {
+        let remote = fetch.remote.as_str();
         let _remote = self.checked_remote(worktree, remote, cancellation)?;
-        let (head_ref, base_ref) = pull_request_refs(number)?;
+        let (head_ref, base_ref) = pull_request_refs(fetch.number)?;
         let output = self.run_checked(
             &self.git_read(
                 worktree,
@@ -1476,8 +1548,10 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         )?;
         let common_dir = parse_path_line(&output.stdout, "common_dir")?;
         let _guard = PULL_REQUEST_FETCH_LOCKS.lock(&common_dir);
-        let fetch = |refspec: String| {
-            self.git_mutation(
+        let base_source = fetch.base_source();
+        // `fetch_lacks` reads Git's refusals.
+        let command = self
+            .git_mutation(
                 worktree,
                 [
                     "fetch",
@@ -1488,10 +1562,22 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     "--refmap=",
                     "--end-of-options",
                     remote,
-                    &refspec,
+                    &format!("+refs/pull/{}/head:{head_ref}", fetch.number),
+                    &format!("+{base_source}:{base_ref}"),
                 ],
             )
-        };
+            .env("LC_ALL", "C");
+        self.run_checked(&command, cancellation)
+            .map_err(|failure| {
+                if fetch_lacks(&failure, &base_source) {
+                    RepositoryError::PullRequestBaseUnavailable {
+                        base: fetch.base_label(),
+                        failure: Box::new(failure),
+                    }
+                } else {
+                    failure.into()
+                }
+            })?;
         let resolve = |reference: &ValidatedRefName, field: &'static str| {
             self.resolve_optional_revision(worktree, reference.as_str(), cancellation)?
                 .ok_or_else(|| RepositoryError::InvalidOutput {
@@ -1499,30 +1585,12 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     reason: format!("{reference} was not written by the fetch"),
                 })
         };
-        // The head is fetched on its own first: a moved head is settled before
-        // any time is spent on the base, and a base the remote no longer
-        // serves cannot take the head down with it in one refused fetch.
-        self.run_checked(
-            &fetch(format!("+refs/pull/{number}/head:{}", head_ref.as_str())),
-            cancellation,
-        )?;
         let head = resolve(&head_ref, "pull_request_head")?;
-        if head != *expected_head {
+        if head != fetch.head {
             return Err(RepositoryError::PullRequestHeadMoved {
-                expected: expected_head.clone(),
+                expected: fetch.head.clone(),
                 actual: head,
             });
-        }
-        let base_refspec = format!("+refs/heads/{}:{}", base_branch.as_str(), base_ref.as_str());
-        match self.run_checked(&fetch(base_refspec), cancellation) {
-            Ok(_) => {}
-            Err(failure) if base_ref_is_missing(&failure) => {
-                return Err(RepositoryError::PullRequestBaseUnavailable {
-                    base_branch: base_branch.clone(),
-                    failure: Box::new(failure),
-                });
-            }
-            Err(failure) => return Err(failure.into()),
         }
         let base_tip = resolve(&base_ref, "pull_request_base")?;
         let command = self
@@ -1536,8 +1604,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 reason: error.to_string(),
             })?;
         Ok(PullRequestRange {
-            number,
-            base_branch: base_branch.clone(),
+            number: fetch.number,
+            base_branch: fetch.base_branch.clone(),
             head_mirror: head_ref,
             base_mirror: base_ref,
             head,

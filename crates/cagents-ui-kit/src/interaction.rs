@@ -168,7 +168,22 @@ pub fn unclaimed_key<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     Effect {
         content: content.into(),
-        kind: Kind::UnclaimedKey,
+        kind: Kind::UnclaimedKey { focused: false },
+        tip: None,
+        on_focused_key: Some(Box::new(on_key)),
+    }
+    .into()
+}
+
+/// As [`unclaimed_key`], but only while a control inside `content` has the
+/// keyboard: for a surface that shares the window with others being typed in.
+pub fn focused_unclaimed_key<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    on_key: impl Fn(&cosmic::iced::keyboard::Event) -> Option<Message> + 'a,
+) -> Element<'a, Message> {
+    Effect {
+        content: content.into(),
+        kind: Kind::UnclaimedKey { focused: true },
         tip: None,
         on_focused_key: Some(Box::new(on_key)),
     }
@@ -2668,7 +2683,10 @@ enum Kind {
         radio: bool,
     },
     KeyboardModal,
-    UnclaimedKey,
+    /// Answers only while a control inside has the keyboard if `focused`.
+    UnclaimedKey {
+        focused: bool,
+    },
     /// Keeps focus among its controls; a `form` only for Tab: see
     /// [`form_focus_scope`].
     FocusScope {
@@ -3200,7 +3218,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             Kind::A11yTarget => tree::Tag::of::<A11yTargetTag>(),
             Kind::KeyboardList(_) => tree::Tag::of::<KeyboardListTag>(),
             Kind::FocusedKey => tree::Tag::of::<FocusedKeyTag>(),
-            Kind::UnclaimedKey => tree::Tag::of::<UnclaimedKeyTag>(),
+            Kind::UnclaimedKey { .. } => tree::Tag::of::<UnclaimedKeyTag>(),
             Kind::ListRow | Kind::ListEntry => tree::Tag::of::<ListRowTag>(),
             Kind::TabHistory(_) => tree::Tag::of::<TabHistoryTag>(),
             Kind::Hover => tree::Tag::of::<HoverTag>(),
@@ -3670,7 +3688,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             }
             return;
         }
-        if matches!(self.kind, Kind::UnclaimedKey)
+        if let Kind::UnclaimedKey { focused } = self.kind
             && !shell.is_event_captured()
             && let Event::Keyboard(event) = event
             && let Some(message) = self
@@ -3678,9 +3696,20 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 .as_ref()
                 .and_then(|on_key| on_key(event))
         {
-            shell.publish(message);
-            shell.capture_event();
-            return;
+            let mut focus = ChildFocus::default();
+            if focused {
+                self.content.as_widget_mut().operate(
+                    &mut tree.children[0],
+                    layout,
+                    renderer,
+                    &mut focus,
+                );
+            }
+            if !focused || focus.0 {
+                shell.publish(message);
+                shell.capture_event();
+                return;
+            }
         }
         // A popover overlay sees Tab before the window. Leave the opener
         // available unless the overlay claims the key or already has focus.

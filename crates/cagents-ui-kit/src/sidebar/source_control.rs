@@ -73,6 +73,14 @@ impl SourceControlModel {
         Self::empty(key, SidebarDataState::Error(reason.into()), false)
     }
 
+    /// Why the last load failed, while nothing has loaded since.
+    pub fn failure(&self) -> Option<&str> {
+        match &self.data_state {
+            SidebarDataState::Error(reason) => Some(reason),
+            SidebarDataState::Loading | SidebarDataState::Ready => None,
+        }
+    }
+
     /// A folder project's panel after its listing failed, which names the
     /// folder rather than a worktree.
     pub fn failed_folder(key: ActiveWorktreeKey, reason: impl Into<String>) -> Self {

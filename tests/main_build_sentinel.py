@@ -1,6 +1,8 @@
 #!/usr/bin/python3
 """Exercise the watcher against real disposable Git history, with no Rust builds or API writes."""
+import contextlib
 import fcntl
+import io
 import json
 import os
 import signal
@@ -218,6 +220,15 @@ with open({str(self.prunes)!r}, 'a') as out:
     out.write(json.dumps([sys.argv[1:], os.environ.get('CAGENTS_BUILD_PRUNE_ROOTS')]) + '\\n')
 ''')
         pruner.chmod(0o755)
+        # Never the host's own bundles.
+        prebuilt = patch.object(sentinel, "PREBUILD_STORE", self.root / "no-bundles")
+        prebuilt.start()
+        self.addCleanup(prebuilt.stop)
+        # What GitHub says of its own runs, which most ticks here hear nothing of.
+        self.github_runs = {}
+        reading = patch.object(sentinel.github_runs, "read", side_effect=lambda *_: self.github_runs)
+        self.reading = reading.start()
+        self.addCleanup(reading.stop)
         self.pruner = patch.object(sentinel, "PRUNER", pruner)
         self.pruner.start()
         self.addCleanup(self.pruner.stop)
@@ -1945,6 +1956,97 @@ if Path('warning-' + lane).exists():
         self.assertEqual(calls, ["comment", "close", "close"])
         self.assertEqual(json.loads((self.state / "watcher-issue.json").read_text()),
                          {"github_repository": "fixture/repository", "issue": 42})
+
+    def test_release_bundles_that_stopped_coming_are_reported_until_they_resume(self):
+        prebuilder = self.root / "prebuild-release"
+        answer = self.root / "answer"
+        prebuilder.write_text(f"""#!/bin/sh
+echo "$CAGENTS_PREBUILD_HANDED_OVER $*" >> {self.root}/asked
+cat {answer}
+""")
+        prebuilder.chmod(0o755)
+        store = self.root / "prebuilt"
+        self.tick()
+
+        def issues(problem=None, healthy=True, after=sentinel.PREBUILD_CHECK_SECONDS, text=None):
+            answer.write_text(text if text is not None else json.dumps(
+                {"healthy": healthy if problem is None else False, "problem": problem}))
+            before = len(self.recorded())
+            self.now += after
+            with patch.object(sentinel, "PREBUILDER", prebuilder), patch.object(sentinel, "PREBUILD_STORE", store):
+                self.tick()
+            return [entry for entry in self.recorded()[before:] if entry[0] == "issue"]
+
+        # A host that makes no bundles is not asked for any.
+        self.assertEqual(issues("nothing is built"), [])
+        self.assertFalse((self.root / "asked").exists())
+        store.mkdir()
+        self.assertEqual(issues(), [])
+        self.assertEqual((self.root / "asked").read_text(),
+                         f"1 --repository {self.repo} --store {store} --sentinel-state {self.state} status --json\n")
+        # Asked hourly, however often it ticks.
+        self.assertEqual(issues("the cache is refused", after=120), [])
+        opened = issues("the cache is refused")
+        self.assertEqual([entry[1] for entry in opened], ["list", "create"])
+        self.assertIn(sentinel.PREBUILD_TITLE, opened[1])
+        self.assertIn("the cache is refused", opened[1][opened[1].index("--body") + 1])
+        self.assertEqual(issues("the cache is refused"), [])
+        self.assertEqual([entry[1] for entry in issues("another reason")], ["edit", "reopen"])
+        self.assertEqual(issues(healthy=None), [])
+        self.assertEqual([entry[1] for entry in issues()], ["comment", "close"])
+        self.assertEqual(issues(), [])
+        # A prebuilder that can't answer is a problem of its own.
+        broken = issues(text="Traceback")
+        self.assertEqual([entry[1] for entry in broken], ["edit", "reopen"])
+        self.assertIn("status exited 0", broken[0][broken[0].index("--body") + 1])
+        prebuilder.chmod(0o644)
+        broken = issues()
+        self.assertEqual([entry[1] for entry in broken], ["edit", "reopen"])
+        self.assertIn("can't run: Permission denied", broken[0][broken[0].index("--body") + 1])
+
+    def test_a_failed_github_run_has_an_issue_until_a_later_run_passes(self):
+        rust, mobile = ".github/workflows/rust.yml", ".github/workflows/mobile.yml"
+
+        def issues(said):
+            self.github_runs = said
+            before = len(self.recorded()) if self.calls.exists() else 0
+            self.now += 120
+            self.tick()
+            return [entry for entry in self.recorded()[before:] if entry[0] == "issue"]
+
+        passed = {"opening": "", "detail": None, "recovery": "GitHub's Rust run 8 passed."}
+        self.assertEqual(issues({rust: passed}), [])
+        failed = {"opening": "GitHub's Rust run 9 failed.", "detail": "Run 9\n\nRust cli: failed in Test"}
+        opened = issues({rust: failed, mobile: passed})
+        self.assertEqual([entry[1] for entry in opened], ["list", "create"])
+        self.assertIn("Main GitHub sentinel: Rust failed", opened[1])
+        body = opened[1][opened[1].index("--body") + 1]
+        self.assertTrue(body.startswith("GitHub's Rust run 9 failed.\n\n```text\nRun 9\n"), body)
+        self.assertEqual(issues({rust: failed}), [])
+        self.assertEqual([entry[1] for entry in issues({rust: failed | {"detail": "Run 10"}})], ["edit", "reopen"])
+        closed = issues({rust: passed})
+        self.assertEqual([entry[1] for entry in closed], ["comment", "close"])
+        self.assertIn("GitHub's Rust run 8 passed.", closed[0])
+        self.assertEqual(issues({rust: passed}), [])
+
+    def test_a_long_tick_reads_github_again_after_each_lane(self):
+        failed = {".github/workflows/rust.yml": {"opening": "Failed.", "detail": "Run 9"}}
+        # The run fails once the tick has begun and checked its first lane.
+        self.reading.side_effect = lambda *_: failed if self.reading.call_count > 1 else {}
+        self.tick()
+        recorded = self.recorded()
+        created = next(index for index, entry in enumerate(recorded) if entry[:2] == ["issue", "create"])
+        lanes = [index for index, entry in enumerate(recorded) if entry[0] == self.first]
+        # The issue is opened while the tick goes on, not once it ends.
+        self.assertTrue(lanes[0] < created < lanes[1], recorded)
+        self.assertGreater(self.reading.call_count, len(lanes))
+
+    def test_github_that_cannot_be_read_does_not_stop_a_tick(self):
+        self.reading.side_effect = ValueError("fixture")
+        with contextlib.redirect_stderr(io.StringIO()) as said:
+            self.tick()
+        self.assertIn("could not be read: ValueError('fixture')", said.getvalue())
+        self.assertEqual(json.loads((self.state / "state.json").read_text())["checked"], self.first)
 
     def test_checkout_cannot_overwrite_an_ignored_file_that_the_new_tip_tracks(self):
         filename = "ignored-build-output"

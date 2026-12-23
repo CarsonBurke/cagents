@@ -1,29 +1,25 @@
 #!/usr/bin/python3
 """Plan, run and report the Rust lanes GitHub CI covers, on hosted runners.
 
-  scripts/rust-ci plan LANE --event pull_request
+  scripts/rust-ci plan LANE --event push
   scripts/rust-ci plan LANE --event workflow_dispatch --lanes LANE,... --sha SHA
-        print `true` when LANE has to run, else `false`. A pull request needs
-        the lanes its merge result changes something in, judged as
-        scripts/land-pr judges them, of those every pull request runs; one that
-        changes how the lanes run needs all of those. A dispatch needs the lanes
-        it names, and is refused unless it runs on a branch at exactly SHA
+        print `true` when LANE has to run, else `false`. A push to main needs
+        every lane. A dispatch needs the lanes it names, and is refused unless
+        it runs on a branch at exactly SHA
   scripts/rust-ci request NUMBER|BRANCH [--lanes LANE,...]
         start that dispatch, for the `ui` and `host` lanes unless --lanes says
         otherwise, and print the run's address. It tests the head the pull request or
         branch has now, not its merge with main, and the head must have this
         command's version of the workflow. A lane that already ran at that head,
-        or is going to, as a request or for the pull request, is named and not
-        started again. While a merge train's lane or a check of a pull request
-        that is not a draft waits for a runner, this waits too, half an hour at
-        most, unless the branch is a merge train's or its own. Requests for the
-        branch's older heads that have not started are cancelled if this one has
-        all their lanes. Nothing that lands a pull request looks at a requested run, so
-        read its verdict
+        or is going to, is named and not started again. Requests for the
+        branch's older heads that have not started are cancelled if this one
+        has all their lanes.
+        Nothing that lands a pull request looks at a run, so read its verdict
   scripts/rust-ci hide-scripts LANE
         take the files under scripts/ that LANE is not known to use out of this
-        checkout, which must be a throwaway one. A pull request that changes
-        only those does not run the lane, so it must not come to need one unseen
+        checkout, which must be a throwaway one. scripts/land-pr and the main
+        sentinel say a change to those cannot affect the lane, so it must not
+        come to need one unseen
   scripts/rust-ci build LANE
   scripts/rust-ci test LANE
         what `mise run test:LANE` runs, in two steps and with this machine's
@@ -56,8 +52,6 @@ Logs and the verdict go to the directory RUST_CI_OUT names. verdict.json has:
 Only the lanes in LANES run here. The rest still need the build host.
 """
 import argparse
-from datetime import datetime
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -76,26 +70,23 @@ sys.dont_write_bytecode = True
 import lane_manifest
 import script_reads
 
-# Those a pull request runs whenever its change needs them, and those too long
-# for that, which run when asked for: before a merge train or a review.
-PULL_REQUEST_LANES = ("cli", "editor")
+# Every push to main runs them all; a request names some.
+LANES = ("cli", "editor", "ui", "host")
 REQUESTED_LANES = ("ui", "host")
-LANES = (*PULL_REQUEST_LANES, *REQUESTED_LANES)
+# The steps that judge a lane.
+RUST_STEPS = {"Build and lint", "Test"}
 # What a lane's mise task adds to its selection when it tests every target.
 FEATURES = {"ui": "cagents-ui/measurements,cagents-ui/browser-protocol-fixture", "host": "cagents-host/qualification"}
 # Compilers at once, for a lane whose largest crates would not fit in the
 # machine's memory together, one to a core.
 JOBS = {"ui": 3}
 REPOSITORY = "CarsonBurke/cagents"
-# Branches with a merge train's union, whose requests are never held back.
-MERGE_TRAIN = "merge-train/"
 # How GitHub calls a run or job that no runner has taken up.
 WAITING = ("queued", "pending", "requested", "waiting")
 # The step that decides whether a lane has to run, and refuses a bad request.
 PLAN_STEP = "Decide whether the lane has to run"
-# Seconds a new job takes to start where a runner is free, those between looks at
-# what holds requests back, the longest one is held, and the longest GitHub gets.
-SETTLING, HOLD_INTERVAL, HOLD, GITHUB_TIMEOUT = 60, 120, 1800, 60
+# The longest, in seconds, that GitHub gets to answer, and to list a run it has started.
+GITHUB_TIMEOUT, LISTING = 60, 30
 # Tests bind sockets below this, so it is short; it is private and on disk.
 TEMPORARY = Path("/var/tmp/ct/t")
 # The daemon the `host` lane's tests start, which the build gate builds for them
@@ -121,17 +112,6 @@ def landing():
     return script_loader.load_sibling(__file__, "land_pr", "land-pr", register=False)
 
 
-def changed_lanes(root):
-    """The lanes of every pull request that this one's merge result changes, against main.
-    scripts/land-pr refuses a head one of these never ran on, so its
-    `lanes_needed` has to follow the same rule."""
-    land = landing()
-    changed = git(root, "diff", "--no-renames", "--name-only", "-z", "HEAD^1", "HEAD").split("\0")
-    if land.RUST_CI_FILES & set(changed):
-        return set(PULL_REQUEST_LANES)
-    return land.touched_lanes(root, "HEAD^1", "HEAD") & set(PULL_REQUEST_LANES)
-
-
 def dispatched_lanes(names, sha, environment):
     lanes = {name.strip() for name in names.split(",") if name.strip()}
     if not lanes or lanes - set(LANES):
@@ -143,10 +123,10 @@ def dispatched_lanes(names, sha, environment):
     return lanes
 
 
-def needed(root, lane, event, names, sha, environment):
+def needed(lane, event, names, sha, environment):
     """Whether the event calls for LANE."""
-    if event == "pull_request":
-        return lane in changed_lanes(root)
+    if event == "push":
+        return True
     if event == "workflow_dispatch":
         return lane in dispatched_lanes(names, sha, environment)
     raise Refused(f"no plan for the event {event!r}")
@@ -169,11 +149,7 @@ def hide_scripts(root, lane):
 
 
 class Unread(Refused):
-    """GitHub did not answer a read; RETRY_AT is when it said to ask again, or 0."""
-
-    def __init__(self, message, retry_at=0):
-        super().__init__(message)
-        self.retry_at = retry_at
+    """GitHub did not answer a read."""
 
 
 class Requests:
@@ -188,19 +164,11 @@ class Requests:
         except subprocess.TimeoutExpired as error:
             raise Unread(f"gh {arguments[0]} did not answer in {GITHUB_TIMEOUT} seconds") from error
         if result.returncode:
-            headers = dict(re.findall(r"^([\w-]+): *(.*?)\r?$", result.stdout.lower(), re.MULTILINE))
-            retry_at = 0
-            if (after := headers.get("retry-after", "")).isdecimal():
-                retry_at = time.time() + int(after)
-            elif headers.get("x-ratelimit-remaining") == "0" and headers.get("x-ratelimit-reset", "").isdecimal():
-                retry_at = int(headers["x-ratelimit-reset"])
-            raise Unread(result.stderr.strip() or f"gh {arguments[0]} exited {result.returncode}", retry_at)
+            raise Unread(result.stderr.strip() or f"gh {arguments[0]} exited {result.returncode}")
         return result.stdout
 
     def read(self, path):
-        # With its headers, which say when to ask again after a refusal.
-        _, _, body = self.github("api", "--include", f"repos/{REPOSITORY}/{path}").replace("\r\n", "\n").partition("\n\n")
-        return json.loads(body)
+        return json.loads(self.github("api", f"repos/{REPOSITORY}/{path}"))
 
     def head(self, target):
         """The branch TARGET names, itself or by its pull request, and the commit it has."""
@@ -223,73 +191,24 @@ class Requests:
     def judged(self, sha):
         """The lanes that have run at SHA, or are going to, each with its run and job.
         One that was refused, or found nothing to do, has not run."""
-        found, both = {}, landing().RUST_STEPS
+        found = {}
         for run in self.runs(head_sha=sha):
             for lane, job in self.jobs(run).items():
                 passed = {step["name"] for step in job.get("steps") or [] if step["conclusion"] == "success"}
-                ran = passed >= both if job["conclusion"] == "success" else PLAN_STEP in passed
+                ran = passed >= RUST_STEPS if job["conclusion"] == "success" else PLAN_STEP in passed
                 if job["status"] != "completed" or job["conclusion"] not in ("cancelled", "skipped") and ran:
                     found.setdefault(lane, (run, job))
         return found
 
-    def landing_waits(self):
-        """What is about to land and has waited for a runner, each with its
-        branch: a merge train's lanes, and the workflows of pull requests that
-        are ready, where no job has started."""
-        def waits(entry):
-            return entry["status"] in WAITING and time.time() - timestamp(entry["created_at"]) > SETTLING
-
-        waiting = [(f"{run['head_branch']}'s {lane} lane", run["head_branch"])
-                   for status in ("queued", "in_progress") for run in self.runs(event="workflow_dispatch", status=status)
-                   if run["head_branch"].startswith(MERGE_TRAIN)
-                   for lane, job in self.jobs(run).items() if waits(job)]
-        queued = self.read("actions/runs?per_page=100&event=pull_request&status=queued")["workflow_runs"]
-        if queued := [run for run in queued if waits(run)]:
-            ready = {pull["head"]["sha"]: pull["number"] for pull in self.read("pulls?state=open&per_page=100")
-                     if not pull["draft"]}
-            waiting += [(f"a check of #{ready[run['head_sha']]}, which is ready to land,", run["head_branch"])
-                        for run in queued if run["head_sha"] in ready]
-        return waiting
-
-    def look(self):
-        """`landing_waits`, or None where GitHub did not say, and when to look again."""
+    def wait_until_listed(self, sha, address):
+        """Until GitHub lists the run at ADDRESS among SHA's, which takes it some
+        seconds. A request made sooner would neither find that run nor replace it."""
+        deadline = time.time() + LISTING
         try:
-            waiting, again = self.landing_waits(), 0
-        except Unread as error:
-            waiting, again = None, error.retry_at
-        return waiting, max(again, time.time() + HOLD_INTERVAL)
-
-    def shared_waits(self, deadline):
-        """A `look` that every request held on this machine shares, or None at
-        DEADLINE if another has not finished it by then."""
-        folder = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache", "cagents-rust-ci")
-        try:
-            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-            with open(folder / "landing-waits.json", "a+") as shared:
-                while True:
-                    try:
-                        fcntl.flock(shared, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        break
-                    except BlockingIOError:
-                        if time.time() >= deadline:
-                            return None, deadline
-                        time.sleep(1)
-                shared.seek(0)
-                now = time.time()
-                try:
-                    seen = json.loads(shared.read())
-                    waiting = seen["waiting"] and [(what, whose) for what, whose in seen["waiting"]]
-                    # A look is later than that only if the clock was set back, and a refusal if GitHub said so.
-                    if now < seen["again"] and (waiting is None or seen["again"] <= now + HOLD_INTERVAL):
-                        return waiting, seen["again"]
-                except (ValueError, KeyError, TypeError):
-                    pass  # New, or cut short.
-                waiting, again = self.look()
-                shared.truncate(0)
-                shared.write(json.dumps({"waiting": waiting, "again": again}))
-                return waiting, again
-        except OSError:
-            return self.look()  # Nowhere to share it.
+            while all(run["html_url"] != address for run in self.runs(head_sha=sha)) and time.time() < deadline:
+                time.sleep(2)
+        except (Unread, ValueError, KeyError):
+            pass  # It has started, and that is what was asked.
 
     def unstarted(self, branch, sha, lanes):
         """BRANCH's requests for a commit other than SHA that no runner has
@@ -300,46 +219,18 @@ class Requests:
                 and all(job["status"] in WAITING for job in jobs.values())]
 
 
-def timestamp(text):
-    return datetime.fromisoformat(text).timestamp()
-
-
-def hold(ask, branch, lanes, deadline):
-    """Waits until nothing about to land, but for BRANCH's own, waits for a
-    runner, or until DEADLINE."""
-    said = None
-    while time.time() < deadline:
-        waiting, again = ask.shared_waits(deadline)
-        if waiting is None:
-            reason = "GitHub did not say whether something about to land is waiting for a runner"
-        elif others := [what for what, whose in waiting if whose != branch]:
-            reason = f"{others[0]} is waiting for a runner"
-        else:
-            return
-        if said is None:
-            print(f"holding {','.join(lanes)} for {branch}, with nothing started yet: {reason}. This command starts them "
-                  f"once nothing is, by {time.strftime('%H:%M', time.localtime(deadline))} at the latest, so leave it "
-                  "running, in the background if your shell stops long commands", file=sys.stderr, flush=True)
-        elif reason != said:
-            print(f"still holding: {reason}", file=sys.stderr, flush=True)
-        said = reason
-        time.sleep(max(1, min(again, deadline) - time.time()))
-
-
 def request(root, target, names):
     """Starts the lanes NAMES at the head of a pull request or branch, but for
-    those that already ran there, once nothing about to land waits for a runner."""
+    those that already ran there."""
     lanes = list(dict.fromkeys(names.split(",")))
     if unknown := set(lanes) - set(LANES):
         raise Refused(f"these lanes do not run here: {', '.join(sorted(unknown))}; name some of {', '.join(LANES)}")
     ask, older = Requests(root), []
     branch, sha = ask.head(target)
-    judged = ask.judged(sha)
-    if not judged.keys() >= set(lanes) and not branch.startswith(MERGE_TRAIN):
-        hold(ask, branch, [lane for lane in lanes if lane not in judged], time.time() + HOLD)
+    judged = {}
     try:
         # What to cancel is listed while SHA is still the head, so that none of it is newer. A
-        # branch that moved, during the hold or since, has its new head tested.
+        # branch that moved meanwhile has its new head tested.
         while True:
             older = ask.unstarted(branch, sha, lanes)
             judged = ask.judged(sha)
@@ -356,15 +247,14 @@ def request(root, target, names):
             state = {None: "is already running or queued", "success": "already passed"}.get(
                 job["conclusion"], f"already ended in {job['conclusion']}; to repeat it, "
                                    f"gh run rerun {run['id']} --failed -R {REPOSITORY}")
-            by = "for its pull request" if run["event"] == "pull_request" else "as requested"
-            print(f"{lane} at {sha} ({branch}): {run['html_url']} {state}, {by}")
+            print(f"{lane} at {sha} ({branch}): {run['html_url']} {state}")
     if not wanted:
         return
     chosen = ",".join(wanted)
     shown = ask.github("workflow", "run", "rust.yml", "-R", REPOSITORY, "--ref", branch, "-f", f"lanes={chosen}", "-f", f"sha={sha}")
     # gh may follow the address with advice.
     run = next((line for line in shown.splitlines() if line.startswith("https://")), None)
-    print(f"{chosen} at {sha} ({branch}): {run or f'started; see gh run list -R {REPOSITORY} --commit {sha}'}")
+    print(f"{chosen} at {sha} ({branch}): {run or f'started; see gh run list -R {REPOSITORY} --commit {sha}'}", flush=True)
     for old in older:
         what = f"{old['html_url']}, this branch's request at {old['head_sha'][:12]}"
         try:
@@ -373,6 +263,8 @@ def request(root, target, names):
                 print(f"cancelled {what}, which had not started")
         except Unread as error:
             print(f"could not cancel {what}, so it will run too: {error}")
+    if run:
+        ask.wait_until_listed(sha, run)
 
 
 def lane_command(root, lane, *options):
@@ -551,7 +443,7 @@ def main(arguments=None):
             request(ROOT, options.target, options.lanes)
             return 0
         if options.command == "plan":
-            wanted = needed(ROOT, options.lane, options.event, options.lanes, options.sha, os.environ)
+            wanted = needed(options.lane, options.event, options.lanes, options.sha, os.environ)
             print("true" if wanted else "false")
             return 0
         out = Path(os.environ["RUST_CI_OUT"])
