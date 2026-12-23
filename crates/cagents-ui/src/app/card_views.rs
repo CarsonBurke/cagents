@@ -133,10 +133,15 @@ impl Cagents {
         ) {
             main.push(toolbar);
         } else {
+            let heading = if review.is_open() {
+                "Changes"
+            } else {
+                "Pull requests"
+            };
             main.push(
                 widget::container(
                     widget::row::with_children(vec![
-                        design::heading("Changes").width(Length::Fill).into(),
+                        design::heading(heading).width(Length::Fill).into(),
                         file_panel_toggle().into(),
                     ])
                     .align_y(Alignment::Center),
