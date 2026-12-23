@@ -7535,7 +7535,7 @@ fn commit_messages_come_back_for_the_checkout_they_were_written_for() {
     });
     state.sync_active_worktree(&model, &focus_on(&fix_key()));
     let mut last = SourceControlModel::ready(fix_key(), &snapshot());
-    last.head_oid = Some("1".repeat(40));
+    last.head_oid = Some("1".repeat(40).into());
     state.apply(&SidebarAction::AmendChanged {
         key: fix_key(),
         amend: true,
