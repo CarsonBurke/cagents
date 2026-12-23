@@ -432,6 +432,10 @@ class Awaiting(unittest.TestCase):
                         for name in passed), {"verdict.json": json.dumps({**passed, "skipped_tests": [1]})}):
             with self.subTest(files=files):
                 self.assertEqual(self.follow({"status": "completed"}, files=files)[1], ci.UNJUDGED)
+        repeats = [{"program": "it", "test": "a::b", "says": "failed both times"},
+                   {"program": "it", "test": None, "says": "crashed beside others, passed alone"}]
+        shown, _ = self.follow({"status": "completed"}, files={"verdict.json": json.dumps({**passed, "repeats": repeats})})
+        self.assertIn("rust-ci: it: a::b failed both times\nrust-ci: it crashed beside others, passed alone\n", shown)
         failed = {"status": "completed", "conclusion": "failure"}
         self.assertEqual(self.follow(failed, files={"verdict.json": json.dumps(passed)})[1], ci.UNJUDGED)
         for unread in ("etag: x", {}):

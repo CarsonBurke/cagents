@@ -3275,14 +3275,14 @@ to start or keep running. The train merges what is queued onto the current
 `origin/main`, checks that union out in `.worktrees/merge-train` and runs every
 lane the changes need once, as `land-pr` works those out. The `ui` and `host`
 lanes run [on GitHub](#rust-lanes-in-ci), which gets the union as a branch named
-`merge-train/queue-` and its commit, deleted once they end. `mise run test:LANE`
-runs the others, and also those two when GitHub can't be asked or gives no
-verdict. It goes ahead of other builds that wait for a slot, up to [a
-limit](#building-on-another-host). A lane that GitHub CI runs on the pull
-request counts only from there, and a change that waits only for its CI waits
-for no union. If CI never ran a lane the change needs, the change leaves the
-queue: close and reopen the pull request to start it, then add the change again
-with `--retry`.
+`merge-train/queue-` and its commit. Its runs are cancelled and it is deleted
+once nobody needs it. `mise run test:LANE` runs the others, and also those two
+when GitHub can't be asked or gives no verdict. It goes ahead of other builds
+that wait for a slot, up to [a limit](#building-on-another-host). A lane that
+GitHub CI runs on the pull request counts only from there, and a change that
+waits only for its CI waits for no union. If CI never ran a lane the change
+needs, the change leaves the queue: close and reopen the pull request to start
+it, then add the change again with `--retry`.
 
 `--reviewed` is your claim, recorded with your worktree's name or `--by NAME`;
 it is refused when the pull request is at another commit. A change to an
@@ -3301,6 +3301,12 @@ there, and running yours again rejoins. If nobody follows a group any more once
 part of it has landed, adding a landed one again names what is still queued, and
 `run` lands it. One train runs at a time. `scripts/merge-train run` runs it
 until the queue is empty, `list` shows it, and `drop PR` takes one out.
+
+Tests that GitHub's machine skipped, for a tool it lacks, run on the build host
+before their lane has passed, and the changes that need the lane say which. A
+lane that doesn't compile on GitHub is built on the build host first. If it
+compiles there, the lane runs there and nobody is blamed, but the changes that
+need it say that GitHub failed it and where its log is.
 
 A lane that doesn't compile stops the others, since they would test a union that
 can't land. When the compiler's messages show that two changes may not compile

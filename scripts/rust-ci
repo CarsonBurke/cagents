@@ -419,14 +419,17 @@ def follow(ask, run_id, lane, sha):
             # The tested commit's own script wrote it, which may not be this one.
             found = json.loads((out / "verdict.json").read_text())
             sha_found, lane_found, result, step = (found[name] for name in ("sha", "lane", "result", "step"))
-            skipped = [f"rust-ci: skipped {test['test']}: {test['says']}" for test in found["skipped_tests"]]
+            notes = [f"rust-ci: skipped {test['test']}: {test['says']}" for test in found["skipped_tests"]]
+            # How each failed test ended when it ran again, where the lane does that.
+            notes += [f"rust-ci: {': '.join(filter(None, (again['program'], again['test'])))} {again['says']}"
+                      for again in found.get("repeats", [])]
         except (OSError, ValueError, KeyError, TypeError) as error:
             print(f"rust-ci: {job['html_url']} ended ({job['conclusion']}) without a verdict to read: "
                   f"{why or repr(error)}")
             return UNJUDGED
         step = "build" if step == "build" else "test"
         sys.stdout.write(read(out / f"{step}.log"))
-        print(*skipped, f"rust-ci: {lane} {result} at {sha_found}: {job['html_url']}", sep="\n")
+        print(*notes, f"rust-ci: {lane} {result} at {sha_found}: {job['html_url']}", sep="\n")
         if (sha_found, lane_found) != (sha, lane):
             print(f"rust-ci: that is not {lane} at {sha}")
             return UNJUDGED

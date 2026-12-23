@@ -422,6 +422,7 @@ def train(root, names, chosen, evidence, merge_only):
 #   union: the one being tested: its merges in order, each lane's result, and
 #          what was found while tracing a failure
 #   left:  the last outcome of each change that is no longer queued
+#   branches: those pushed for GitHub to test, until they are deleted there
 
 QUEUE_COMMANDS = {"add", "run", "list", "drop"}
 PASSED, BROKE, REFUSED, WARNS, UNKNOWN = "passed", "failed", "does not compile", "has warnings", "no result"
@@ -918,6 +919,10 @@ def verdict(status, log):
     return UNKNOWN, [], []
 
 
+def count_run(log):
+    return sum(map(int, re.findall(r"^running (\d+) tests?$", plain(log), re.MULTILINE)))
+
+
 def rerun_command(worktree, lane, targets, tests):
     """Runs exactly TESTS as the lane's own task builds them, so that on a
     union it just tested nothing is compiled again."""
@@ -1027,7 +1032,7 @@ class Trial:
             else:
                 return set()
             if point == self.last:
-                ran = sum(map(int, re.findall(r"^running (\d+) tests?$", plain(log), re.MULTILINE)))
+                ran = count_run(log)
                 if result == REFUSED or ran < len(tests):
                     raise NoResult(f"{lane}: only {ran} of its {len(tests)} failing tests ran again; "
                                    f"see {self.logs}/{name}.log")
@@ -1164,15 +1169,15 @@ class Trial:
         runs = {lane: number for lane, number in self.union.get("hosted", {}).items() if lane in lanes}
         if left := [lane for lane in lanes if lane not in runs]:
             sha, branch = self.union["sha"], hosted_branch(self.union)
-            with recorded(self.directory) as state:
-                state["union"].setdefault("hosted", {})  # So that the branch is deleted whatever happens next.
+            with recorded(self.directory) as state:  # Before it is there, so that it is deleted whatever happens.
+                state["branches"] = [*dict.fromkeys([*state.get("branches", ()), branch])]
             try:
                 git(self.root, "push", "--quiet", "--force", "origin", f"{sha}:refs/heads/{branch}", timeout=FETCHING)
                 asked = subprocess.run([f"{SCRIPTS}/rust-ci", "request", branch, "--lanes", ",".join(left)],
                                        cwd=self.root, capture_output=True, text=True, timeout=FETCHING)
-                # A line for each run, with what became of it if it isn't new.
-                named = re.findall(rf"^(\S+) at {sha} \(\S+\): \S+/actions/runs/(\d+)( ?)", asked.stdout, re.MULTILINE)
-                found = {lane: int(number) for names, number, _ in named for lane in names.split(",")}
+                # A line for each run, which one asked for before a train was cut off may be.
+                named = re.findall(rf"^(\S+) at {sha} \(\S+\): \S+/actions/runs/(\d+)", asked.stdout, re.MULTILINE)
+                found = {lane: int(number) for names, number in named for lane in names.split(",")}
                 if asked.returncode or not set(left) <= found.keys():
                     raise Stop(1, (asked.stderr or asked.stdout).strip() or f"rust-ci exited {asked.returncode}")
             except PASSING_ERRORS as error:
@@ -1180,17 +1185,34 @@ class Trial:
                 return runs
             say(f"GitHub runs {', '.join(left)}:\n{asked.stdout.strip()}")
             runs.update((lane, found[lane]) for lane in left)
-            hosted = {"hosted": {**self.union.get("hosted", {}), **runs},
-                      "requested": [*self.union.get("requested", ()), *(int(run) for _, run, old in named if not old)]}
+            hosted = {**self.union.get("hosted", {}), **runs}
             with recorded(self.directory) as state:
-                state["union"].update(hosted)
-            self.union.update(hosted)
+                state["union"]["hosted"] = hosted
+            self.union["hosted"] = hosted
         return runs
+
+    def judged_there(self, lane):
+        """Whether a lane's result is GitHub's own."""
+        here = {*self.union["unclear"], *self.union.get("read", {})}
+        return lane in self.union.get("hosted", {}) and lane not in here
+
+    def skipped(self, lane, tests):
+        """How the tests that GitHub's machine skipped end here."""
+        name = f"{lane}-skipped"
+        result, _, log = self.probe(name, self.last, lambda worktree: rerun_command(
+            worktree, lane, [("--all-targets",)], tests))
+        if result == BROKE:
+            read = {**self.union.get("read", {}), lane: name}
+            with recorded(self.directory) as state:
+                state["union"]["read"] = read
+            self.union["read"] = read
+            return BROKE
+        return PASSED if result == PASSED and count_run(log) >= len(tests) else UNKNOWN
 
     def blame(self, lane):
         """The changes a failed lane is due to, each with why, and what is not
         any change's fault."""
-        log = self.log(lane)
+        log = self.log(self.union.get("read", {}).get(lane, lane))
         # Its status was judged when it ended; only a complete account got here.
         _, tests, targets = verdict(CODE_FAILURE, log)
         base = f"{land.BASE} at {self.union['base'][:12]}"
@@ -1211,7 +1233,9 @@ class Trial:
 
         if tests:
             again = self.rerun(lane, self.last, targets, tests)
-            notes += [f"{lane}: {test} failed once and passed when run again" for test in tests if test not in again]
+            failed = "failed on GitHub and passed on the build host" if self.judged_there(lane) else (
+                "failed once and passed when run again")
+            notes += [f"{lane}: {test} {failed}" for test in tests if test not in again]
             tests = [test for test in tests if test in again]
             settled = first_failing(self.last, tests, {test: self.guess(self.sources(test)) for test in tests},
                                     lambda point, asked: self.rerun(lane, point, targets, asked))
@@ -1249,21 +1273,39 @@ def hosted_branch(union):
     return f"merge-train/queue-{union['sha'][:12]}"
 
 
-def cancel(union):
-    """Stops what this queue asked GitHub to run and nobody waits for any more."""
-    waited = {number for lane, number in union.get("hosted", {}).items() if union["lanes"].get(lane) is None}
-    for number in waited & set(union.get("requested", ())):
-        subprocess.run(["gh", "run", "cancel", str(number), "-R", rust_ci.REPOSITORY], capture_output=True)
+def stop(root, branch):
+    """Cancels what GitHub still runs for a branch, which is only ever the queue's own."""
+    ask = rust_ci.Requests(root)
+    for run in ask.runs(branch=branch):
+        if run["head_branch"] == branch and run["status"] != "completed":
+            ask.github("api", "-X", "POST", f"repos/{rust_ci.REPOSITORY}/actions/runs/{run['id']}/cancel")
+
+
+def clean(root, directory):
+    """Stops and deletes what GitHub still has of unions that are tested no
+    more. What can't be now stays recorded for the next time."""
+    state = look(directory)
+    current = state["union"] and hosted_branch(state["union"])
+    for branch in state.get("branches", ()):
+        if branch == current:
+            continue
+        try:
+            stop(root, branch)
+            gone = git(root, "push", "--quiet", "origin", "--delete", branch, check=False, timeout=FETCHING)
+            if gone.returncode and git(root, "ls-remote", "origin", f"refs/heads/{branch}", timeout=FETCHING).stdout:
+                raise Stop(1, gone.stderr.strip())
+        except (*PASSING_ERRORS, rust_ci.Refused) as error:
+            say(f"{branch} could not be deleted on GitHub, so the queue tries again later: {error}")
+            continue
+        with recorded(directory) as state:
+            state["branches"].remove(branch)
 
 
 def forget(root, directory):
     """Drops the recorded union, and what GitHub still has or does of it."""
     with recorded(directory) as state:
-        union, state["union"] = state["union"], None
-    if union and "hosted" in union:
-        cancel(union)
-        with contextlib.suppress(*PASSING_ERRORS):
-            git(root, "push", "--quiet", "origin", "--delete", hosted_branch(union), check=False, timeout=FETCHING)
+        state["union"] = None
+    clean(root, directory)
 
 
 def riding(state):
@@ -1303,10 +1345,23 @@ def test_union(root, directory):
                             other not in beside and queued(state, *other) for other in kept)):
                         entry["passed"][lane] = {"on": union["sha"], "with": beside, "reached": reached}
 
+    def tell(lane, note):
+        """Notes something for the changes that need a lane."""
+        say(note)
+        with recorded(directory) as state:
+            for change in riding(state):
+                notes = queued(state, change["number"])["notes"]
+                if lane in change["lanes"] and note not in notes:
+                    notes.append(note)
+
+    skipped = {}
+
     def ended(lane, status):
         result, _, _ = verdict(status, log := trial.log(lane))
-        for skipped in re.findall(r"^rust-ci: skipped (.+)$", log, re.MULTILINE) if result == PASSED else ():
-            say(f"{lane} on GitHub did not check {skipped}")
+        if result == PASSED and lane in hosted and (missed := re.findall(
+                r"^rust-ci: skipped (.+?): (.+)$", log, re.MULTILINE)):
+            skipped[lane] = missed  # It hasn't passed before those have run here.
+            return False
         settle(lane, result)
         # The other lanes would test what doesn't compile.
         return result == REFUSED
@@ -1327,10 +1382,36 @@ def test_union(root, directory):
         trial.run(union["sha"], lambda _: {
             lane: [f"{SCRIPTS}/rust-ci", "await", str(hosted[lane]), lane, "--sha", union["sha"]] if lane in hosted
             else ["mise", "run", f"test:{lane}"] for lane in pending}, ended)
+        for lane, missed in skipped.items() if REFUSED not in look(directory)["union"]["lanes"].values() else ():
+            for test, says in missed:
+                tell(lane, f"{lane}: GitHub skipped {test} ({says}), so it ran on the build host")
+            settle(lane, trial.skipped(lane, [test for test, _ in missed]))
         lanes = look(directory)["union"]["lanes"]
         if REFUSED not in lanes.values() and any(lanes[lane] is None for lane in pending):
             return
-    cancel(look(directory)["union"])  # Tracing can take longer than what nobody needs any more.
+    lanes = look(directory)["union"]["lanes"]
+    for lane, result in lanes.items():
+        if result not in (REFUSED, WARNS) or not trial.judged_there(lane) or not any(
+                lane in change["lanes"] for change in riding(look(directory))):
+            continue
+        with contextlib.suppress(NoResult):  # Tracing says so.
+            if trial.refused(lane, trial.last):
+                continue
+            # Something of GitHub's machine, so the lane runs here, once.
+            shutil.copyfile(trial.logs / f"{lane}.log", trial.logs / f"{lane}-github.log")
+            why = (f"{lane}: it failed on GitHub, where it doesn't compile without warnings, and compiles on the build "
+                   f"host, which ran it instead; GitHub's log is {trial.logs}/{lane}-github.log")
+            tell(lane, why)
+            with recorded(directory) as state:
+                state["union"]["unclear"].append(lane)
+                state["union"]["lanes"][lane] = None
+                state["union"].setdefault("github", {})[lane] = why
+            return
+    if any(lanes[lane] is None for lane in union.get("hosted", ())):
+        # Tracing can take longer than what nobody needs any more.
+        with contextlib.suppress(*PASSING_ERRORS, rust_ci.Refused):
+            stop(root, hosted_branch(union))
+    there = {lane: f". Also, {why}" for lane, why in union.get("github", {}).items()}
     traced = False
     for lane, result in look(directory)["union"]["lanes"].items():
         if result in (PASSED, None) or not any(lane in change["lanes"] for change in riding(look(directory))):
@@ -1349,16 +1430,14 @@ def test_union(root, directory):
                     # One that has passed the lane before only rode along.
                     if lane in lacks(state, queued(state, change["number"])):
                         leave(state, change["number"], change["head"], LEFT_QUEUE,
-                              f"{unknown}; add it with --retry to run that lane once more")
+                              f"{unknown}; add it with --retry to run that lane once more{there.get(lane, '')}")
             continue
+        for note in notes:
+            tell(lane, note)
         with recorded(directory) as state:
-            for note in notes:
-                say(note)
-                for change in riding(state):
-                    if lane in change["lanes"]:
-                        queued(state, change["number"])["notes"].append(note)
             for (number, head), reasons in culprits.items():
-                leave(state, number, head, FAILED, f"{'; '.join(reasons[:SHOWN])}. Logs are in {trial.logs}")
+                leave(state, number, head, FAILED,
+                      f"{'; '.join(reasons[:SHOWN])}. Logs are in {trial.logs}{there.get(lane, '')}")
         traced = traced or bool(culprits) and result in (REFUSED, WARNS)
         if not culprits:
             settle(lane, PASSED)
@@ -1368,6 +1447,9 @@ def test_union(root, directory):
 def drive(root, directory, decided, done=lambda state: False):
     """Tests and lands what is queued until DECIDED, or the queue is empty.
     Once DONE, it still lands what has passed, but starts no other union."""
+    # What a train that was cut off, or couldn't reach GitHub, left there.
+    state = look(directory)
+    (clean if state["union"] is None or riding(state) else forget)(root, directory)
     failed = 0
 
     def pause(until):

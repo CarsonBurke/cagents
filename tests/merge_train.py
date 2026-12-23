@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -346,6 +347,7 @@ if [ -s "$FIXTURE_ROOT/mute" ]; then sed -i 1d "$FIXTURE_ROOT/mute"; exit 75; fi
 compile
 [ "$what" = test:ui ] || finish
 lib=($(grep -rhosE 'BREAK [a-z]+' src | sort -u | sed 's/BREAK /a::tests::/'))
+[ -z "$ON" ] || [ ! -e "$FIXTURE_ROOT/skips" ] || lib=("${lib[@]/a::tests::speaks/}") lib=(${lib[@]})
 [ ! -e "$FIXTURE_ROOT/flaky" ] || lib+=(a::tests::sometimes)
 report --lib "${lib[@]}"
 [ ! -e "$FIXTURE_ROOT/cut" ] || exit 255
@@ -381,18 +383,45 @@ RUST_CI = r"""#!/bin/bash
 echo "$*" >>"$FIXTURE_ROOT/hosted"
 case $1 in
     request) [ ! -e "$FIXTURE_ROOT/offline" ] || { echo "rust-ci: no such workflow" >&2; exit 2; }
-        sha=$(git ls-remote --exit-code origin "refs/heads/$2") || exit 3
-        run="($2): https://github.com/o/r/actions/runs/$(wc -l <"$FIXTURE_ROOT/hosted")"
-        # A lane that ran there before is named on a line of its own.
-        if [ -e "$FIXTURE_ROOT/known" ]; then
-            printf "%s at ${sha%%[[:space:]]*} $run is already running or queued, as requested\n" ${4//,/ }
-        else echo "$4 at ${sha%%[[:space:]]*} $run"; fi ;;
+        sha=$(git ls-remote --exit-code origin "refs/heads/$2") || exit 3; sha=${sha%%[[:space:]]*}
+        run=$(grep -s " $2 $sha" "$FIXTURE_ROOT/runs"); run=${run%% *}
+        if [ -n "$run" ]; then
+            printf "%s at $sha ($2): https://github.com/o/r/actions/runs/$run is already running or queued\n" ${4//,/ }
+        else
+            run=$(($(cat "$FIXTURE_ROOT/runs" 2>/dev/null | wc -l) + 1)); echo "$run $2 $sha $4" >>"$FIXTURE_ROOT/runs"
+            echo "$4 at $sha ($2): https://github.com/o/r/actions/runs/$run"
+        fi ;;
     await) [ "$5" = "$(git rev-parse HEAD)" ] || exit 4
         [ "$3" != "$(cat "$FIXTURE_ROOT/slow" 2>/dev/null)" ] || exec sleep 60
+        echo "$2 $3" >>"$FIXTURE_ROOT/ended"
         [ ! -s "$FIXTURE_ROOT/unjudged" ] || { rm "$FIXTURE_ROOT/unjudged"; exit 75; }
-        [ ! -e "$FIXTURE_ROOT/skips" ] || echo "rust-ci: skipped a::tests::speaks: skipped: no tool"
+        if [ "$3" = "$(cat "$FIXTURE_ROOT/older" 2>/dev/null)" ]; then
+            echo "hosted-test:$3 $5" >>"$FIXTURE_ROOT/commands"
+            printf 'error[E0658]: use of an unstable feature\n --> src/a.rs:1:1\n'; exit 101
+        fi
+        [ ! -e "$FIXTURE_ROOT/skips" ] || [ "$3" != ui ] || echo "rust-ci: skipped a::tests::speaks: skipped: no tool"
         exec env ON=hosted- mise run "test:$3" ;;
 esac
+"""
+# What GitHub answers about those runs. One is over once each of its lanes is.
+GH = r"""#!/usr/bin/python3
+import json, os, pathlib, sys
+root = pathlib.Path(os.environ["FIXTURE_ROOT"])
+def lines(name):
+    return (root / name).read_text().splitlines() if (root / name).exists() else []
+if (root / "unreachable").exists():
+    sys.exit("HTTP 502")
+path = sys.argv[-1]
+if path.endswith("/cancel"):
+    with open(root / "cancelled", "a") as file:
+        print(path.split("/")[-2], file=file)
+    sys.exit()
+branch = path.split("branch=")[1].replace("%2F", "/")
+runs = [line.split() for line in lines("runs")]
+print("HTTP/2.0 200 OK\n\n" + json.dumps({"workflow_runs": [
+    {"id": int(run), "head_branch": name, "status": "completed" if run in lines("cancelled") or all(
+        f"{run} {lane}" in lines("ended") for lane in lanes.split(",")) else "in_progress"}
+    for run, name, _, lanes in runs if name == branch]}))
 """
 
 
@@ -407,7 +436,7 @@ class Queue(Fixture):
         scripts = self.root / "scripts"
         scripts.mkdir()
         for path, text in ((scripts / "land-pr", LAND), (scripts / "rust-ci", RUST_CI),
-                           (self.root / "bin/gh", '#!/bin/bash\necho "$*" >>"$FIXTURE_ROOT/gh"\n')):
+                           (self.root / "bin/gh", GH)):
             path.write_text(text)
             path.chmod(0o755)
         self.commit("mise.toml", '[tasks."test:ui"]\nrun = ["... --all-targets --features app/fixture ;; esac"]\n')
@@ -527,7 +556,6 @@ class Queue(Fixture):
 
     def test_github_runs_its_lanes_on_the_union_and_keeps_no_branch(self):
         self.hosted()
-        (self.root / "skips").touch()
         self.pull(3, "src/a_three.rs", "three\n")
         self.ride(1, 2, 3)
         ran = [line.split() for line in self.lines("commands")]
@@ -537,8 +565,47 @@ class Queue(Fixture):
         self.assertEqual(self.lines("hosted")[0], f"request merge-train/queue-{union[:12]} --lanes host,ui")
         self.assertEqual(sorted(self.lines("hosted")[1:]),
                          [f"await 1 {lane} --sha {union}" for lane in ("host", "ui")])
-        self.assertEqual((sorted(self.landed()), self.branches(), self.lines("gh")), ([1, 2, 3], ["main"], []))
-        self.assertIn("ui on GitHub did not check a::tests::speaks: skipped: no tool", self.output)
+        self.assertEqual((sorted(self.landed()), self.branches(), self.lines("cancelled")), ([1, 2, 3], ["main"], []))
+
+    def test_what_github_skipped_runs_here_before_the_lane_has_passed(self):
+        self.hosted()
+        (self.root / "skips").touch()
+        self.ride(1, 2)
+        self.assertEqual(sorted(self.commands()), ["hosted-test:host", "hosted-test:ui", "rerun"])
+        self.assertIn("--all-targets -- --exact a::tests::speaks", next(
+            line for line in self.lines("commands") if line.startswith("rerun")))
+        note = "ui: GitHub skipped a::tests::speaks (skipped: no tool), so it ran on the build host"
+        self.assertEqual((self.left(1)["notes"], self.left(2)["notes"]), ([note], []))
+        # One that fails here is traced like any other.
+        self.pull(3, "src/a_break.rs", "BREAK speaks\n")
+        self.pull(4, "src/a_four.rs", "four\n")
+        self.ride(3, 4)
+        self.assertLeft(3, train.FAILED, "a::tests::speaks fails with it and not without it")
+        self.assertIn(4, self.landed())
+
+    def test_skipped_tests_that_do_not_all_run_here_send_the_whole_lane_here(self):
+        self.hosted()
+        for name in ("skips", "renamed"):
+            (self.root / name).touch()
+        self.ride(1)
+        self.assertEqual((self.commands(), self.landed()), (["hosted-test:ui", "rerun", "test:ui"], [1]))
+
+    def test_what_only_github_cannot_compile_runs_here(self):
+        self.hosted()
+        (self.root / "older").write_text("ui")
+        self.ride(1, 2)
+        self.assertEqual(sorted(self.landed()), [1, 2])
+        ran = [name for name in self.commands() if name != "hosted-test:host"]
+        self.assertEqual(ran, ["hosted-test:ui", "build:ui", "test:ui"])
+        note, = self.left(1)["notes"]
+        self.assertIn("ui: it failed on GitHub, where it doesn't compile without warnings, and compiles on the", note)
+        self.assertEqual(self.left(2)["notes"], [])
+        self.assertIn("unstable", Path(re.search(r"\S+-github\.log", note)[0]).read_text())
+        # Whoever leaves over what it does here is told of GitHub too.
+        self.pull(3, "src/a_break.rs", "BREAK far\n")
+        self.ride(3)
+        self.assertLeft(3, train.FAILED, "a::tests::far fails with it and not without it")
+        self.assertIn("it failed on GitHub", self.left(3)["reason"])
 
     def test_a_failure_on_github_is_traced_here(self):
         self.hosted()
@@ -557,7 +624,7 @@ class Queue(Fixture):
         blame = train.Trial.blame
 
         def traced(trial, lane):
-            self.assertEqual(self.lines("gh"), ["run cancel 1 -R CarsonBurke/cagents"])
+            self.assertEqual(self.lines("cancelled"), ["1"])
             (self.root / "slow").unlink()
             return blame(trial, lane)
 
@@ -589,22 +656,51 @@ class Queue(Fixture):
         self.assertEqual([line.split()[0] for line in self.lines("hosted")], ["request", "await"])
         self.assertEqual((self.landed(), self.branches()), ([1], ["main"]))
 
-    def test_a_run_the_queue_did_not_start_counts_and_is_not_cancelled(self):
-        self.hosted()
-        (self.root / "known").touch()
-        self.ride(1, 2)
-        self.assertEqual([line.rpartition(" --sha")[0] for line in sorted(self.lines("hosted")[1:])],
-                         ["await 1 host", "await 1 ui"])
-        self.assertEqual(sorted(self.landed()), [1, 2])
-        self.pull(3, "src/a_three.rs", "three\n")
-        self.queue(3)
-        with patch.object(train, "run", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+    def cut_off(self, where, name):
+        """A train killed as it calls NAME."""
+        with patch.object(where, name, side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             self.run_train("run")
-        self.assertEqual(self.run_train("drop", "3"), 0, self.output)
+
+    def test_a_run_asked_for_by_a_train_cut_off_before_it_said_so_is_taken_up(self):
+        self.hosted()
+        self.queue(1)
+        self.cut_off(train.re, "findall")
+        self.assertNotIn("hosted", train.look(self.directory)["union"])
         self.assertEqual(self.run_train("run"), 0, self.output)
-        self.pull(4, "src/a_four.rs", "four\n")
-        self.ride(4)
-        self.assertEqual((self.lines("gh"), self.branches()), ([], ["main"]))
+        self.assertEqual([line.split()[0] for line in self.lines("hosted")], ["request", "request", "await"])
+        self.assertEqual((self.landed(), self.branches(), len(self.lines("runs"))), ([1], ["main"], 1))
+        # Nor does it run on when nobody waits for that union any more.
+        self.queue(2)
+        self.cut_off(train.re, "findall")
+        self.assertEqual(self.run_train("drop", "2"), 0, self.output)
+        self.pull(3, "docs/three.md", "three\n")
+        self.ride(3)
+        self.assertEqual((self.lines("cancelled"), self.branches()), (["2"], ["main"]))
+
+    def test_a_branch_a_train_could_not_delete_is_deleted_later(self):
+        self.hosted()
+        self.queue(1)
+        clean = train.clean
+        calls = []
+
+        def cut(*arguments):
+            calls.append(1)
+            if len(calls) == 3:
+                raise KeyboardInterrupt
+            return clean(*arguments)
+
+        with patch.object(train, "clean", cut), self.assertRaises(KeyboardInterrupt):
+            self.run_train("run")
+        self.assertIsNone(train.look(self.directory)["union"])
+        self.assertEqual(len(self.branches()), 2)
+        (self.root / "unreachable").touch()
+        self.assertEqual(self.run_train("run"), 0, self.output)
+        self.assertEqual((self.landed(), len(self.branches())), ([1], 2))
+        self.assertIn("could not be deleted on GitHub, so the queue tries again later", self.output)
+        (self.root / "unreachable").unlink()
+        self.pull(3, "docs/three.md", "three\n")
+        self.ride(3)
+        self.assertEqual((self.branches(), train.look(self.directory)["branches"]), (["main"], []))
 
     def test_a_union_nobody_waits_for_is_stopped_on_github_too(self):
         self.hosted()
@@ -615,8 +711,7 @@ class Queue(Fixture):
         self.pull(3, "docs/three.md", "three\n")
         self.assertEqual(self.add(3), 0, self.output)
         self.ride(2)
-        self.assertEqual(self.lines("gh"), ["run cancel 1 -R CarsonBurke/cagents"])
-        self.assertEqual(self.branches(), ["main"])
+        self.assertEqual((self.lines("cancelled"), self.branches()), (["1"], ["main"]))
 
     # ---- What may land
 
