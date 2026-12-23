@@ -291,6 +291,15 @@ The queued line covers winit key presses, including ones handled by an overlay
 before reaching the traced widgets. Read both for keys that type or move.
 A key that changes nothing visible still reports the wait for the next frame
 on any surface.
+`ui-trace startup STEP MS` gives how long the process had been running at each
+step of a launch: the window lease, the daemon's answer, the saved workspace,
+the application's start, its window and its first frame, and once for every
+conversation that connects. The first launch of a native evidence session also
+counts the harness's wait before the executable replaces it, so compare later
+launches. `ui-trace latency first conversations shown MS`, `channel shown MS`
+and `comparison shown MS` run from asking for a view to the first frame where
+nothing in the visible panes is still loading; opening another view first
+starts the time over. `palette shown MS` runs to the palette's first frame.
 `scripts/native-evidence start SIDE --ui-trace` sets the variable for a session;
 the lines go to its `logs/ui-SIDE.log`. Without the variable a scope reads one
 flag, and other builds compile the trace out.
@@ -769,6 +778,18 @@ The UI thread's CPU comes from `/proc/PID/task/PID/schedstat` and includes
 presentation, which the traced phases leave out: working spinners present about
 60 frames a second without redrawing a widget, so frames a second alone says
 little about how much is being rebuilt.
+
+## Launching and opening in a busy workspace
+
+`tests/fixtures/busy-workspace-scene.sh` times what a person waits for in a
+long lived workspace: the `realistic` seed, plus thirty Claude chats in five
+projects, five of them long and five still streaming. It relaunches the window,
+goes between the long chats, opens the command palette and a comparison of a
+6,000-line file, counts what the daemon does with its chats at rest, and
+samples the memory of both processes while the window goes from channel to
+channel. Its header has the commands, and
+`busy-workspace-scene/summary.py` prints the figures. Build both sides
+optimized, as above: a launch is mostly application code.
 
 ## Workspace model edits
 

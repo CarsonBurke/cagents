@@ -1701,6 +1701,7 @@ impl Cagents {
         query: String,
         configure: impl FnOnce(&mut State),
     ) -> Task<Message> {
+        crate::ui_trace::latency_to_next_frame("palette shown", Instant::now());
         self.chrome_ui.close();
         self.set_command_run_aside();
         self.palette.open_page(query);

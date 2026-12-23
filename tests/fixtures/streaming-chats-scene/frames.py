@@ -1,16 +1,18 @@
 #!/usr/bin/python3
 """Writes the frames one streaming-chats-scene chat replays.
 
-usage: frames.py CHAT PATH
+usage: frames.py [--history N] [--cycles N | --finished] CHAT PATH
 
 CHAT, a number, seeds the invented text and chooses the history's length, so
-the chats differ but every run of the scene replays the same ones.
+the chats differ but every run of the scene replays the same ones. A cycle is
+one streamed message and one command, about two and a half seconds. A
+finished chat ends its turn after its history.
 """
 
+import argparse
 import json
 from pathlib import Path
 import random
-import sys
 
 WORDS = ("daemon window frame report chart budget reader parser change review "
          "branch commit layout signal worker queue").split()
@@ -56,19 +58,32 @@ def command(rng, index):
         {"type": "tool_result", "tool_use_id": tool, "is_error": False, "content": output}]}}
 
 
-def frames(chat):
+def frames(chat, history, cycles):
     rng = random.Random(chat)
-    for index in range(HISTORY[(chat - 1) % len(HISTORY)]):
+    for index in range(history):
         yield text(f"history-{index}", reply(rng, index))
-    for index in range(CYCLES):
+    if not cycles:
+        yield {"type": "result", "uuid": "scene-result-@TURN@", "subtype": "success",
+               "is_error": False, "result": "Done."}
+        yield {"_end": True}
+        return
+    for index in range(cycles):
         yield text(f"streamed-{index}", reply(rng, index), _streamed=True)
         yield from command(rng, index)
     yield {"_sleep": 3600}
 
 
 def main():
-    chat, path = int(sys.argv[1]), Path(sys.argv[2])
-    path.write_text("".join(json.dumps(frame) + "\n" for frame in frames(chat)))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--history", type=int)
+    parser.add_argument("--cycles", type=int, default=CYCLES)
+    parser.add_argument("--finished", action="store_const", dest="cycles", const=0)
+    parser.add_argument("chat", type=int)
+    parser.add_argument("path", type=Path)
+    given = parser.parse_args()
+    history = HISTORY[(given.chat - 1) % len(HISTORY)] if given.history is None else given.history
+    given.path.write_text("".join(
+        json.dumps(frame) + "\n" for frame in frames(given.chat, history, given.cycles)))
 
 
 if __name__ == "__main__":

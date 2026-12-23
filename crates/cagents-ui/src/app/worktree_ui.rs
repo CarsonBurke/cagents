@@ -1468,6 +1468,7 @@ impl Cagents {
                 _ => Task::none(),
             };
         }
+        crate::ui_trace::opening("channel shown");
         self.materialize_replica_snapshot();
         self.snapshot_workspace_scope();
         let left = self

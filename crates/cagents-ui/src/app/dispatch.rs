@@ -1234,6 +1234,7 @@ impl Cagents {
                 if self.core.main_window_id() != Some(window) {
                     return Task::none();
                 }
+                crate::ui_trace::startup("window opened");
                 // The workspace is on screen: a daemon startup notice has
                 // nothing left to explain.
                 instance::dismiss_startup_wait_notice();
