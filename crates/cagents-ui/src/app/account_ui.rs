@@ -1,6 +1,6 @@
-//! Accounts: the status bar's per-provider chips and the popover each one
-//! opens, the Accounts pane's table, adding and removing accounts, and the
-//! account a new conversation starts on.
+//! Accounts: the status bar's account control and the popup it opens, the
+//! Accounts pane's table, adding and removing accounts, and the account a
+//! new conversation starts on.
 //!
 //! Figures come from [`crate::account::probe`], which runs each provider's
 //! own CLI from an async task and does its file work on the blocking pool;
@@ -69,6 +69,7 @@ mod forecast;
 pub(super) mod resets;
 mod sign_in_return;
 pub(super) use sign_in_return::{SignInEnd, sign_in_name};
+mod status_bar;
 mod table;
 mod views;
 use address_display::AddressDisplay;
@@ -104,8 +105,9 @@ const POPOVER_CHART_HEIGHT: f32 = 91.0;
 static ROUTING_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
 
 /// How often a visible, focused window re-reads the clock and asks the
-/// schedule whether an account is due.
-const TICK: Duration = Duration::from_secs(30);
+/// schedule whether an account is due. The times the figures are shown with
+/// count minutes, so waking for them more often would redraw nothing new.
+const TICK: Duration = Duration::from_secs(60);
 /// How often a sign-in in progress is checked for its terminal having
 /// ended. The check reads only this window's own state; the CLI is asked
 /// who it signed in as once, when the terminal ends.
@@ -125,16 +127,16 @@ const OMP_REREAD: Millis = 20_000;
 pub(super) const STATUS_BAR_HEIGHT: f32 = 24.0;
 const CHIP_HEIGHT: f32 = 20.0;
 const CHIP_ICON_SIZE: u16 = 12;
+/// How many characters of a name the status bar keeps where it is short of
+/// room, and where it is shorter still.
+const SHORT_NAME: usize = 18;
+const SHORTEST_NAME: usize = 10;
 const POPOVER_WIDTH: f32 = 320.0;
 
 /// The width of an account popover's scrolling body.
 pub(super) fn account_popover_width() -> f32 {
     crate::ui_controls::scrolling_width(POPOVER_WIDTH)
 }
-
-/// Below this window width a chip keeps its glyph and ring and drops its
-/// words, so the bar never pushes against the window edge.
-const COMPACT_WIDTH: f32 = design::OVERLAY_DOCK_BREAKPOINT;
 
 pub(super) struct State {
     address_display: AddressDisplay,
@@ -162,6 +164,8 @@ pub(super) struct State {
     /// this rather than reading the clock themselves, so a frame is a pure
     /// function of the state and a test can state the time.
     now_ms: Millis,
+    /// The account whose details the status bar's accounts popup shows, or
+    /// None while it lists every account or is closed.
     popover: Option<AccountId>,
     pub(super) cache: Option<Cache>,
     logins: Vec<Login>,
@@ -1478,10 +1482,8 @@ impl LoginConflict {
     }
 }
 
-/// A provider's status bar chip, which opens its usage popover.
-pub(super) fn chip_id(provider: Provider) -> widget::Id {
-    widget::Id::new(format!("account.chip.{provider:?}"))
-}
+/// The status bar's account control, which opens the accounts popup.
+pub(super) const BAR_CONTROL_ID: &str = "account.bar";
 
 struct AccountState {
     /// Replacements get a new owner even when a home changes back to its old path.
@@ -1943,9 +1945,13 @@ pub enum Action {
     },
     /// Live figures are due to be written to the cache.
     SaveLive,
-    /// Opens the popover for an account, or closes it with `None` or by
-    /// naming the account whose popover is already open.
+    /// Shows an account's details in the status bar's accounts popup,
+    /// opening it if it is closed. `None`, or the account already shown,
+    /// closes it.
     Popover(Option<AccountId>),
+    /// Lists every account in the status bar's accounts popup, opening it if
+    /// it is closed.
+    AccountList,
     /// Escape closed the open popover or menu: focus goes back to `opener`.
     Dismiss(widget::Id),
     /// Escape on the open popover's or menu's own surface: it withdraws the
@@ -1957,8 +1963,6 @@ pub enum Action {
         key: String,
         included: bool,
     },
-    /// Shows an account and, when Cagents owns the choice, makes it default.
-    ShowAccount(AccountId),
     OpenPane,
     SignIn(AccountId),
     UseReportedLogin {
@@ -2076,15 +2080,16 @@ pub enum Action {
 impl Action {
     /// Whether this is the reader acting on the account surfaces, which a
     /// dialog in front of them must stop. Closing a popup never is.
-    /// Whether the action is one a chip's popover sends, which goes on
-    /// while it holds the keyboard as the chrome popup open.
+    /// Whether the action is one the status bar's accounts popup sends, which
+    /// goes on while it holds the keyboard as the chrome popup open.
     pub(super) fn sent_by_popover(&self) -> bool {
         matches!(
             self,
             Self::Popover(_)
                 | Self::Escape(_)
                 | Self::Dismiss(_)
-                | Self::ShowAccount(_)
+                | Self::AccountList
+                | Self::SetDefault(_)
                 | Self::OpenPane
                 | Self::Refresh(_)
                 | Self::Install(_)
@@ -2109,7 +2114,7 @@ impl Action {
                 | Self::Refresh(_)
                 | Self::Install(_)
                 | Self::Popover(Some(_))
-                | Self::ShowAccount(_)
+                | Self::AccountList
                 | Self::OpenPane
                 | Self::UseReportedLogin { .. }
                 | Self::SignIn(_)
@@ -2334,6 +2339,22 @@ impl ChipTone {
         }
     }
 
+    /// A figure where only an account in trouble says so, such as the status
+    /// bar's: there a healthy account is one quiet figure, so the words take
+    /// the warning too and can be read from across the window.
+    pub(super) fn alert_class(self) -> cosmic::theme::Text {
+        match self {
+            Self::Low | Self::Attention => cosmic::theme::Text::Custom(design::warning_text),
+            Self::Exhausted => cosmic::theme::Text::Custom(design::destructive_text),
+            Self::Current | Self::Stale => self.text_class(),
+        }
+    }
+
+    /// Whether the account can't, or soon can't, take work.
+    pub(super) fn warns(self) -> bool {
+        matches!(self, Self::Low | Self::Exhausted | Self::Attention)
+    }
+
     /// Detailed bars retain their accent while current and healthy.
     fn bar_tone(self) -> design::Tone {
         design::Tone::Themed(match self {
@@ -2348,14 +2369,56 @@ impl ChipTone {
 /// What an account's chip says.
 #[derive(Debug, Clone, PartialEq)]
 struct Chip {
+    /// What is left, or the state that stands in for it.
     text: String,
+    /// When that resets, or how old it is.
+    when: Option<String>,
     /// The displayed usage fraction of the binding window, drawn as the ring.
     usage_fraction: Option<f32>,
     tone: ChipTone,
-    /// Kept when the bar is too narrow for the rest of the text.
-    essential: bool,
+    /// Whether it says anything of the account's allowance. Without, as while
+    /// a check runs or where the provider reports nothing, the status bar
+    /// shows the account's name alone.
+    known: bool,
     /// The account's name and its figures, or one sentence when it has none.
     tooltip: RichTip<'static>,
+}
+
+impl Chip {
+    /// The figure and when it resets, as one line.
+    fn words(&self) -> Cow<'_, str> {
+        match &self.when {
+            Some(when) => format!("{} · {when}", self.text).into(),
+            None => self.text.as_str().into(),
+        }
+    }
+}
+
+/// What an account that is out of usage says wherever it is named: until
+/// when, where that is known. One with a limit of its own names when that
+/// limit resets; an account waits for every limit it has used up.
+///
+/// `shown` is the window its summary leads with.
+fn out_of_usage(snapshot: &UsageSnapshot, shown: Option<&UsageWindow>, now: Millis) -> String {
+    let back = match shown {
+        Some(window) if window.kind == account::WindowKind::Scoped => window.reset_ms(),
+        _ => account::routing::back_at(snapshot, now),
+    };
+    match back.filter(|at| *at > now) {
+        Some(at) => format!(
+            "Out of usage until {}",
+            account::format_local_moment(unix_seconds(at), unix_seconds(now))
+        ),
+        None => "Out of usage".to_owned(),
+    }
+}
+
+/// Whether `shown`, the window an account's summary leads with, leaves the
+/// account nothing as of `now`.
+fn is_out(snapshot: &UsageSnapshot, shown: Option<&UsageWindow>, now: Millis) -> bool {
+    snapshot.limited_beyond(shown, now)
+        || (snapshot.summary_status(now) == UsageStatus::Limited
+            && shown.is_some_and(|window| window.used >= 1.0))
 }
 
 /// Why a working account of a provider that always reports limits has none
@@ -2494,7 +2557,7 @@ fn preview_chips(
                 if refilled {
                     summary = refilled_chip(account, name, mode);
                 } else if multiple {
-                    summary.text = usage_figure(window.used, mode).text;
+                    summary.when = None;
                 }
             }
             summary.text = format!("{}: {}", window.label, summary.text);
@@ -2504,16 +2567,16 @@ fn preview_chips(
     if selected.iter().any(|key| key == "credits")
         && let Some(credits) = &snapshot.credits
     {
-        let text = format!("Extra: {}", credits.summary());
         chips.push(Chip {
-            text: text.clone(),
+            text: format!("Extra: {}", credits.summary()),
+            when: None,
             usage_fraction: None,
             tone: if is_stale(snapshot, now) {
                 ChipTone::Stale
             } else {
                 ChipTone::Current
             },
-            essential: false,
+            known: true,
             tooltip: RichTip::new(name.to_owned()).row(TipRow::new("Extra", credits.summary())),
         });
     }
@@ -2588,6 +2651,13 @@ fn choice_chip(account: &AccountState, now: Millis, mode: AccountUsageDisplay) -
     );
     if summary.usage_fraction.is_some()
         && let Some(window) = account.headline(now)
+        // An account that is out waits for all of its limits.
+        && (window.kind == account::WindowKind::Scoped
+            || !account
+                .usage()
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| is_out(snapshot, Some(window), now)))
     {
         summary.text = format!("{}: {}", window.label, summary.text);
     }
@@ -2601,9 +2671,10 @@ fn refilled_chip(account: &AccountState, name: &str, mode: AccountUsageDisplay) 
     }
     Chip {
         text: "Refilled".into(),
+        when: None,
         usage_fraction: Some(usage_figure(0.0, mode).fraction),
         tone: ChipTone::Stale,
-        essential: false,
+        known: true,
         tooltip,
     }
 }
@@ -2621,23 +2692,26 @@ fn chip_with_window(
             // popover offers to settle with Sign in.
             Some(failure) if account.account.provider.speaks_acp() => Chip {
                 text: "Check failed".into(),
+                when: None,
                 usage_fraction: None,
                 tone: ChipTone::Stale,
-                essential: false,
+                known: false,
                 tooltip: RichTip::new(format!("cagents could not check {name}: {failure}")),
             },
             Some(failure) => Chip {
                 text: "Unavailable".into(),
+                when: None,
                 usage_fraction: None,
                 tone: ChipTone::Stale,
-                essential: false,
+                known: false,
                 tooltip: RichTip::new(format!("{name} usage could not be read: {failure}")),
             },
             None => Chip {
                 text: "Checking…".into(),
+                when: None,
                 usage_fraction: None,
                 tone: ChipTone::Stale,
-                essential: false,
+                known: false,
                 tooltip: RichTip::new(format!("Checking {name} usage…")),
             },
         };
@@ -2646,17 +2720,19 @@ fn chip_with_window(
     let status = snapshot.summary_status(now);
     match snapshot.status {
         UsageStatus::NeedsLogin => Chip {
-            text: "Sign in".into(),
+            text: "Signed out".into(),
+            when: None,
             usage_fraction: None,
             tone: ChipTone::Attention,
-            essential: true,
+            known: true,
             tooltip: RichTip::new(format!("{name} is signed out. Sign in to see its usage.")),
         },
         UsageStatus::Unavailable => Chip {
             text: "Unavailable".into(),
+            when: None,
             usage_fraction: None,
             tone: ChipTone::Stale,
-            essential: false,
+            known: false,
             tooltip: RichTip::new(
                 snapshot
                     .detail
@@ -2671,18 +2747,20 @@ fn chip_with_window(
                 // A provider that reports no limits is limited only by a
                 // login with no allowance at all, not one that will reset.
                 text: if account::reports_usage_limits(account.account.provider) {
-                    "Limited"
+                    out_of_usage(snapshot, window, now)
                 } else {
-                    "No allowance"
-                }
-                .into(),
+                    "No allowance".into()
+                },
+                when: None,
                 usage_fraction: None,
                 tone: if is_stale(snapshot, now) || account.usage().failure.is_some() {
                     ChipTone::Stale
+                } else if window.is_some() {
+                    ChipTone::Exhausted
                 } else {
                     ChipTone::Attention
                 },
-                essential: true,
+                known: true,
                 // Only a window-less limit says why in its detail; another
                 // limit's detail describes its windows, not the limit.
                 tooltip: RichTip::new(
@@ -2704,18 +2782,20 @@ fn chip_with_window(
                 if let Some(reason) = unread_limits(account.account.provider, snapshot) {
                     return Chip {
                         text: "Limits unavailable".into(),
+                        when: None,
                         usage_fraction: None,
                         tone: ChipTone::Stale,
-                        essential: false,
+                        known: false,
                         tooltip: RichTip::new(name.to_owned()).note(reason),
                     };
                 }
                 return if account::reports_usage_limits(account.account.provider) {
                     Chip {
                         text: "No limits".into(),
+                        when: None,
                         usage_fraction: None,
                         tone: ChipTone::Current,
-                        essential: false,
+                        known: false,
                         tooltip: RichTip::new(format!(
                             "{name} reports no usage limits for this account"
                         )),
@@ -2723,9 +2803,10 @@ fn chip_with_window(
                 } else {
                     Chip {
                         text: "Limits not reported".into(),
+                        when: None,
                         usage_fraction: None,
                         tone: ChipTone::Current,
-                        essential: false,
+                        known: false,
                         tooltip: RichTip::new(format!(
                             "{name} is signed in. It does not report its usage limits, so cagents cannot show them."
                         )),
@@ -2738,7 +2819,12 @@ fn chip_with_window(
             let remaining = window
                 .resets_at
                 .filter(|reset| *reset > now_seconds)
-                .map(|reset| account::format_remaining(reset - now_seconds));
+                .map(|reset| {
+                    format!(
+                        "resets in {}",
+                        account::format_remaining(reset - now_seconds)
+                    )
+                });
             let as_of = stale
                 .then(|| crate::ui_controls::recorded_ms(snapshot.window_observed_at(window)))
                 .flatten()
@@ -2750,11 +2836,12 @@ fn chip_with_window(
                             .in_sentence()
                     )
                 });
-            let mut text = figure.text.clone();
-            if let Some(when) = as_of.as_ref().or(remaining.as_ref()) {
-                text.push_str(" · ");
-                text.push_str(when);
-            }
+            // Out of usage already says until when.
+            let (text, when) = if is_out(snapshot, Some(window), now) {
+                (out_of_usage(snapshot, Some(window), now), as_of.clone())
+            } else {
+                (figure.text.clone(), as_of.clone().or(remaining))
+            };
             let lead = window_row(window, mode, now_seconds);
             let mut tooltip =
                 RichTip::new(name.to_owned()).row(if status == UsageStatus::Limited {
@@ -2794,11 +2881,10 @@ fn chip_with_window(
             let tone = account.usage_tone(window, now);
             Chip {
                 text,
+                when,
                 usage_fraction: Some(figure.fraction),
                 tone,
-                // An account that cannot take new work keeps its figure even
-                // in a bar too narrow for the others'.
-                essential: tone == ChipTone::Exhausted,
+                known: true,
                 tooltip,
             }
         }
@@ -2913,14 +2999,6 @@ impl StartsNewWork {
             .is_some_and(|default| default != &self.account)
             .then(|| self.tag(id))?
             .map(|(_, why)| why)
-    }
-
-    /// `id`'s tag on a row whose check already marks it as where new work
-    /// starts: nothing for a default the reader set, which the check says,
-    /// but why it is another account, which it does not.
-    pub(super) fn checked_tag(&self, id: &AccountId) -> Option<(&'static str, &'static str)> {
-        let (tag, why) = self.tag(id)?;
-        (self.default.as_ref() != Some(id)).then_some((tag, why))
     }
 }
 
@@ -3078,6 +3156,14 @@ fn account_gauge(
     if let Some(failure) = &account.usage().failure {
         notes.push((format!("Last check failed: {failure}"), TipTone::Error));
     }
+    // In the words the status bar and the pickers use.
+    let out = || {
+        if account::reports_usage_limits(account.account.provider) {
+            out_of_usage(snapshot, lead, now)
+        } else {
+            "No allowance".to_owned()
+        }
+    };
     let (fraction, mut label) = match lead {
         Some(lead) => {
             let figure = usage_figure(lead.used, mode);
@@ -3087,7 +3173,7 @@ fn account_gauge(
             )
         }
         // A limit with no figure reads as an empty allowance.
-        None if limited => (usage_figure(1.0, mode).fraction, "Limited".to_owned()),
+        None if limited => (usage_figure(1.0, mode).fraction, out()),
         // Refilled windows read as full ones until the next check.
         None => (
             usage_figure(0.0, mode).fraction,
@@ -3095,7 +3181,7 @@ fn account_gauge(
         ),
     };
     if limited && lead.is_some() {
-        label = format!("Limited, {label}");
+        label = format!("{}, {label}", out());
     }
     if stale && lead.is_some() {
         label.push_str(", not current");
@@ -3505,11 +3591,12 @@ impl ProviderChoices {
                 detail.push(plan);
             }
             let window = account.headline(state.now_ms);
-            let limited = account
-                .usage()
-                .snapshot
-                .as_ref()
-                .is_some_and(|snapshot| snapshot.limited_beyond(window, state.now_ms));
+            let snapshot = account.usage().snapshot.as_ref();
+            let limited =
+                snapshot.is_some_and(|snapshot| snapshot.limited_beyond(window, state.now_ms));
+            let out = snapshot
+                .filter(|snapshot| is_out(snapshot, window, state.now_ms))
+                .map(|snapshot| out_of_usage(snapshot, window, state.now_ms));
             // Windows that have all refilled read as unused, as the chip and
             // the ring read them, until the next check gives their figures.
             let refilled = window.is_none() && account.refilled(state.now_ms);
@@ -3519,8 +3606,11 @@ impl ProviderChoices {
             let tone = window.map_or(ChipTone::Stale, |window| {
                 account.usage_tone(window, state.now_ms)
             });
-            match (&account.usage().snapshot, window.zip(usage.as_ref())) {
-                _ if limited => detail.push("Limited".into()),
+            match (snapshot, window.zip(usage.as_ref())) {
+                _ if limited && !account::reports_usage_limits(provider) => {
+                    detail.push("No allowance".into())
+                }
+                _ if out.is_some() => detail.extend(out),
                 // Rows of different accounts may lead with different
                 // windows, so each names its own.
                 (_, Some((window, figure))) => {

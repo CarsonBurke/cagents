@@ -1396,11 +1396,19 @@ every key are documented in [Configuration](configuration.md).
 
 ### Account usage in the window
 
+The bar at the bottom of the window names the account that the agent in front
+runs on, with what is left of the limit that will stop it first and when that
+resets. Any other account you are using that is nearly out, out of usage or
+signed out follows it in the warning colour. While a file or a page is in
+front, the bar goes on naming the account of the last agent that was. Press it
+for every account, those running low first; pressing one shows each of its
+limits and offers **Use for new chats**.
+
 Account usage keeps itself current, so the Accounts pane and the status bar's
-account menus have no refresh button. While one of them is on screen in the
+accounts menu have no refresh button. While one of them is on screen in the
 focused window, each account's usage is read again once it is ten minutes old
 (two minutes for a Claude account close to a limit), and as soon as you return
-to the window, open an account menu or bring the pane back into view once it is
+to the window, open the accounts menu or bring the pane back into view once it is
 five minutes old. A conversation that hits a limit has its account read at
 once. A running conversation's own usage reports, and other windows' reads,
 count as reads, and a window in the background reads nothing. Each row and
@@ -1939,8 +1947,8 @@ credentials, history, or files. Saved conversations keep their original home;
 global and project defaults move to the retained login (preferably the provider's
 own login). To restore an archived account, link its existing home again.
 New managed sign-ins cannot duplicate a listed system, managed, or linked login.
-The account picker compares weekly allowances consistently; the status bar still
-highlights the limit currently constraining the selected account.
+The account picker compares weekly allowances consistently; the status bar
+shows whichever limit will stop the account first.
 
 A Claude account's **Weekly · Fable** row is Fable's own weekly allowance.
 Reaching it stops only Fable: the account's other models keep working, so a
