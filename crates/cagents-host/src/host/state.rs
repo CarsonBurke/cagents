@@ -50,7 +50,7 @@ pub(super) use presentation::snapshot as client_snapshot;
 #[cfg(test)]
 use std::fs;
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry},
     path::PathBuf,
     sync::{
         Arc, Mutex, OnceLock, Weak,
@@ -503,7 +503,52 @@ pub(super) struct StartupCustody {
     /// waits for none of them, and each is held until it is closed or its
     /// publication succeeds on a retry.
     held: BTreeMap<TerminalId, String>,
+    /// Retained agents whose console could not reconnect, by the ID the
+    /// console and its conversation share. Each is held until it is adopted
+    /// again or proved closed.
+    agents: BTreeMap<TerminalId, HeldAgent>,
     lifecycle: SharedLifecycle,
+}
+
+/// A retained agent whose provider still runs, but whose console could not
+/// reconnect to it. Its accepted work is the provider's to finish, so the
+/// evidence of what it owns outlives the failed attachment.
+#[derive(Debug, Clone)]
+pub(super) struct HeldAgent {
+    pub agent: Option<crate::model::AgentId>,
+    pub reason: String,
+    /// Every descriptor the helper authenticated for its conversation.
+    pub sources: Vec<crate::chat::Session>,
+    /// The runs its helper says it owns, or `None` when it could not be asked.
+    pub runs: Option<Vec<crate::model::RunId>>,
+}
+
+impl HeldAgent {
+    /// Takes the newer failure, keeping what an earlier one established.
+    fn supersede(&mut self, newer: Self) {
+        self.reason = newer.reason;
+        self.agent = newer.agent.or(self.agent);
+        for source in newer.sources {
+            if !self.sources.contains(&source) {
+                self.sources.push(source);
+            }
+        }
+        if let Some(newer) = newer.runs {
+            let runs = self.runs.get_or_insert_default();
+            for run in newer {
+                if !runs.contains(&run) {
+                    runs.push(run);
+                }
+            }
+        }
+    }
+}
+
+/// One original held by itself, and what ends its hold.
+#[derive(Clone, Copy)]
+pub(super) enum Hold<'a> {
+    Terminal { id: TerminalId, reason: &'a str },
+    Agent(&'a HeldAgent),
 }
 
 impl StartupCustody {
@@ -511,6 +556,7 @@ impl StartupCustody {
         Self {
             ids: BTreeSet::new(),
             held: BTreeMap::new(),
+            agents: BTreeMap::new(),
             lifecycle,
         }
     }
@@ -537,9 +583,29 @@ impl StartupCustody {
         self.publish_counts();
     }
 
+    fn hold_agent(&mut self, id: TerminalId, held: HeldAgent) {
+        match self.agents.entry(id) {
+            Entry::Occupied(mut entry) => entry.get_mut().supersede(held),
+            Entry::Vacant(entry) => {
+                entry.insert(held);
+            }
+        }
+        self.publish_counts();
+    }
+
+    fn release_agent(&mut self, id: TerminalId) -> bool {
+        let released = self.agents.remove(&id).is_some();
+        if released {
+            self.publish_counts();
+        }
+        released
+    }
+
     fn publish_counts(&self) {
-        self.lifecycle
-            .set_startup_custody_count(self.awaiting() as u64, self.held.len() as u64);
+        self.lifecycle.set_startup_custody_count(
+            self.awaiting() as u64,
+            (self.held.len() + self.agents.len()) as u64,
+        );
     }
 
     /// Ends the hold on `id` as its record leaves. One whose outcome is still
@@ -4161,10 +4227,18 @@ impl HostState {
         self.startup_custody.contains(&id)
     }
 
-    /// Why `id` is held by itself, when only its own restore failed.
+    /// Why the terminal `id` is held by itself, when only its own restore
+    /// failed.
     pub(super) fn original_hold(&self, id: TerminalId) -> Option<&str> {
         let reason = self.startup_custody.held.get(&id)?;
         self.needs_close(id).then_some(reason.as_str())
+    }
+
+    /// The hold on `id` alone, whether as a terminal or as an agent.
+    pub(super) fn hold_on(&self, id: TerminalId) -> Option<Hold<'_>> {
+        self.original_hold(id)
+            .map(|reason| Hold::Terminal { id, reason })
+            .or_else(|| self.held_agent(id).map(Hold::Agent))
     }
 
     /// Whether a held original still owes its Close: one that exited with its
@@ -4186,10 +4260,46 @@ impl HostState {
             .map(|(id, reason)| (*id, reason.as_str()))
     }
 
+    /// The agents held by themselves until their console reconnects.
+    pub(super) fn held_agents(&self) -> impl Iterator<Item = (TerminalId, &HeldAgent)> {
+        self.startup_custody
+            .agents
+            .iter()
+            .map(|(id, held)| (*id, held))
+    }
+
+    pub(super) fn held_agent(&self, id: TerminalId) -> Option<&HeldAgent> {
+        self.startup_custody.agents.get(&id)
+    }
+
     /// Holds one original whose own restore failed, and nothing else: what
     /// became of it is unknown, but every other restore is unaffected.
     pub(super) fn hold_original(&mut self, id: TerminalId, reason: String) {
         self.startup_custody.hold(id, reason);
+        self.held_by_itself();
+    }
+
+    /// Holds one agent whose console could not reconnect, and nothing else:
+    /// its provider and accepted work stay owned by its helper.
+    pub(super) fn hold_agent(&mut self, id: TerminalId, held: HeldAgent) {
+        self.startup_custody.hold_agent(id, held);
+        self.held_by_itself();
+    }
+
+    /// The retained conversation `id` was adopted again or proved closed, so
+    /// nothing is left to hold for it or to explain.
+    pub(super) fn settle_native_adoption(&mut self, id: TerminalId) {
+        self.native_adoption_failures.clear(id);
+        if self.startup_custody.release_agent(id) {
+            crate::daemon::wake();
+            // What was sent to it meanwhile is still queued.
+            if let Some(courier) = self.services.mailbox() {
+                courier.wake();
+            }
+        }
+    }
+
+    fn held_by_itself(&mut self) {
         if self.startup_state() == StartupState::Ready {
             self.recheck_history_readers();
         }

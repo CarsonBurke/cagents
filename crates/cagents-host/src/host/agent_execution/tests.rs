@@ -5092,6 +5092,95 @@ fn a_message_to_an_agent_whose_window_holds_a_followup_waits_behind_it() {
     drop(courier);
 }
 
+/// The provider of a held agent still runs, so nothing opens its conversation
+/// again: a prompt waits, and controls say what is wrong.
+#[test]
+fn a_prompt_for_a_held_agent_waits_until_its_console_reconnects() {
+    use crate::host::state::HeldAgent;
+    if isolated("a_prompt_for_a_held_agent_waits_until_its_console_reconnects").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let owner = Authority::default();
+    let accepted = submit(&host, &owner, request.clone()).unwrap();
+    assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+    let agent = accepted.agent.id;
+    let mut beside = request.clone();
+    beside.idempotency_key = "beside".into();
+    let beside = submit(&host, &owner, beside).unwrap();
+    assert_eq!(settled(&host, beside.run.id).state, State::Succeeded);
+    let saved = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent(agent)
+        .unwrap();
+    let Some(HostedSession::Chat(session)) = saved.session else {
+        unreachable!()
+    };
+    // As after a restart whose console did not reconnect, only its helper
+    // still has the conversation.
+    let attached = {
+        let mut state = host.lock().unwrap();
+        state.hold_agent(
+            session.id,
+            HeldAgent {
+                agent: Some(agent),
+                reason: "the console did not start".into(),
+                sources: vec![session.clone()],
+                runs: None,
+            },
+        );
+        state.chats.remove(&session.id).unwrap()
+    };
+    let courier = mailbox::Courier::start(&host).unwrap();
+    let prompt = |agent, key: &str| {
+        let mut follow_up = request.clone();
+        follow_up.destination = Destination::Existing(agent);
+        follow_up.idempotency_key = key.into();
+        submit(&host, &owner, follow_up).unwrap()
+    };
+    let next = prompt(agent, "follow-up");
+    let run = || {
+        registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .agent_run(next.run.id)
+            .unwrap()
+    };
+    assert_eq!(run().state, State::Accepted, "{:?}", run());
+    let refused = process(
+        &host,
+        owner.clone(),
+        Operation::Control {
+            agent,
+            command: Control::Interrupt {
+                including_subagents: false,
+            },
+        },
+    )
+    .unwrap_err();
+    assert!(refused.contains("the console did not start"), "{refused}");
+    // The conversation beside it goes on as if nothing were held.
+    let other = prompt(beside.agent.id, "beside-follow-up");
+    let other = settled(&host, other.run.id);
+    assert_eq!(other.state, State::Succeeded, "{other:?}");
+    assert_eq!(run().state, State::Accepted, "{:?}", run());
+    assert_eq!(prompts(root), 3);
+
+    {
+        let mut state = host.lock().unwrap();
+        state.chats.insert(session.id, attached);
+        state.settle_native_adoption(session.id);
+    }
+    let next = settled(&host, next.run.id);
+    assert_eq!(next.state, State::Succeeded, "{next:?}");
+    assert_eq!(prompts(root), 4);
+    drop(courier);
+}
+
 #[test]
 fn only_an_agents_owner_reads_its_requests_and_controls_it() {
     if isolated("only_an_agents_owner_reads_its_requests_and_controls_it").is_some() {
