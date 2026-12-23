@@ -208,6 +208,7 @@ fn image(id: &str) -> chat::Item {
             path: String::new(),
             description: "Synthetic image".into(),
             reference: None,
+            steered: false,
         },
     }
 }

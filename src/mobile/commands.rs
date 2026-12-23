@@ -1,6 +1,6 @@
 //! Browser and mobile replies for daemon command runs.
 
-use cagents_mobile_api::{Error, ErrorCode, ServerLine};
+use cagents_mobile_api::{Error, ErrorCode, Reply, ServerLine};
 
 use crate::{commands::RunOutcome, model::TerminalId};
 
@@ -32,13 +32,10 @@ pub fn run_reply(
         RunOutcome::Started(_) | RunOutcome::Replayed(_) | RunOutcome::ContinuedInBackground(_) => {
             Some(ServerLine::Ok {
                 id,
-                page: None,
-                commands: None,
-                session: Some(conversation?.to_string()),
-                start: None,
-                worktree: None,
-                channel: None,
-                agent: None,
+                reply: Reply {
+                    session: Some(conversation?.to_string()),
+                    ..Reply::default()
+                },
             })
         }
     }

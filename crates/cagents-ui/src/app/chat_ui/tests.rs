@@ -628,6 +628,7 @@ fn image_actions_follow_the_displayed_pixels_into_the_clipboard() {
         path: "shots/result.png".into(),
         description: "Generated image".into(),
         reference: None,
+        steered: false,
     };
     let mut cached = CachedItem::new(&content, runtime.syntax_theme);
     let shown = iced::widget::image::Handle::from_rgba(1, 1, vec![9, 8, 7, 255]);
@@ -794,6 +795,7 @@ fn only_literal_image_paths_are_offered_for_copying() {
         path: path.into(),
         description: String::new(),
         reference,
+        steered: false,
     };
     let path = |runtime: &Runtime, content: ItemContent| {
         images::clipboard::copyable_path(runtime, &content)
@@ -855,6 +857,7 @@ fn image_loads_ignore_replaced_items_and_retired_runtime_generations() {
                 path: path.into(),
                 description: "Image".into(),
                 reference: None,
+                steered: false,
             },
         )
     };
@@ -921,6 +924,7 @@ fn image_refresh_invalidates_tail_token_collisions_and_accepts_equal_content_rep
                 path: format!("/{prefix}/{}.png", "same-tail".repeat(20)),
                 description: "Image".into(),
                 reference: None,
+                steered: false,
             },
         )
     };
@@ -1006,6 +1010,7 @@ fn preview_item(id: &str) -> Arc<chat::Item> {
             path: format!("/{id}.png"),
             description: id.into(),
             reference: None,
+            steered: false,
         },
     )
 }
@@ -1357,6 +1362,7 @@ fn image_loading_only_subscribes_recent_visible_images_and_explicit_older_reques
                     path: format!("/image-{index}.png"),
                     description: "Image".into(),
                     reference: None,
+                    steered: false,
                 },
                 started_at: None,
                 at: None,
@@ -1380,6 +1386,7 @@ fn image_loading_only_subscribes_recent_visible_images_and_explicit_older_reques
             path: "/child.png".into(),
             description: "Child".into(),
             reference: None,
+            steered: false,
         },
     );
     let mut cached = CachedItem::new(&child.content, runtime.syntax_theme);
@@ -5763,6 +5770,63 @@ fn history_explicit_latest_survives_leaving_bottom() {
         chat_runtime(&app, card).commands.in_flight().unwrap().page,
         Some(view::Page::Latest)
     );
+}
+
+/// A reader up in the history who sends a message is taken to it, and to
+/// the newest history where the window held an older part. What the agent
+/// says by itself leaves them where they are reading.
+#[test]
+fn a_sent_message_takes_its_reader_to_the_end() {
+    for has_later in [false, true] {
+        let (mut app, card, target, handle) = history_app();
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.has_later = has_later;
+        });
+        let reading = view::Scroll::new(300.0, 1000.0, 400.0);
+        scrolled(&mut app, target, reading, None);
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot
+                .items
+                .push(presentation_text("by-itself", "Still working"));
+        });
+        assert_eq!(chat_runtime(&app, card).scroll_memory.edge(None), None);
+
+        write(&mut app, card, "What did you find?");
+        submit(&mut app, card);
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(
+            runtime.scroll_memory.edge(None),
+            Some(scroll::Edge::Latest),
+            "has_later: {has_later}"
+        );
+        assert!(runtime.commands.outgoing().next().is_some());
+        settle(&mut app, card, Ok(()));
+        assert_eq!(
+            chat_runtime(&app, card)
+                .commands
+                .in_flight()
+                .and_then(|command| command.page),
+            has_later.then_some(view::Page::Latest)
+        );
+    }
+}
+
+/// A message sent while a subagent's transcript is open is in the main one:
+/// the reader keeps their place, and finds it when they go back.
+#[test]
+fn a_message_sent_from_a_subagent_leaves_its_transcript_in_place() {
+    const CHILD: &str = "tool:release";
+    let (mut app, card, target, handle) = history_app_for(Provider::Claude);
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.subagents = vec![presentation_child(CHILD, child_find_tool("make check"))];
+    });
+    drop(app.handle_chat_ui(Action::SelectSubagent(target, Some(CHILD.into()))));
+    write(&mut app, card, "What did it find?");
+    submit(&mut app, card);
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.outgoing().next().is_some());
+    assert_eq!(runtime.scroll_memory.edge(Some(CHILD)), None);
+    assert_eq!(runtime.scroll_memory.edge(None), Some(scroll::Edge::Latest));
 }
 
 #[test]
@@ -13324,6 +13388,66 @@ fn multiline_prompt_history_restores_the_exact_unsent_draft_and_attachments() {
 }
 
 #[test]
+fn recalled_local_commands_return_to_the_unsent_draft() {
+    for command in [
+        "/permissions",
+        "/resume history query",
+        "/btw what changed?",
+    ] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let project = tempfile::tempdir().unwrap();
+        let resumes = command.starts_with("/resume");
+        let card = if resumes {
+            draft_in(&mut app, project.path())
+        } else {
+            live_chat_for_provider(&mut app, Provider::Claude, Some("local-commands"))
+        };
+        let original = "Unsent draft\nwith a second line";
+        // A side question can't carry the files the draft keeps.
+        let attachments = if command.starts_with("/btw") {
+            vec![]
+        } else {
+            vec![Attachment::file("/workspace/attachment.txt")]
+        };
+        write(&mut app, card, original);
+        let target = chat_runtime(&app, card).target;
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.history.seed_texts(&[command]);
+        runtime.attach(attachments.iter().map(|attachment| attachment.path.clone()));
+        let capabilities = &mut Arc::make_mut(&mut runtime.snapshot).capabilities;
+        capabilities.permission_modes = vec!["manual".into(), "auto".into()];
+        capabilities.side_questions = true;
+
+        drop(app.handle_chat_ui(Action::HistoryOlder(target)));
+        assert_eq!(chat_runtime(&app, card).composer.text(), command);
+        submit(&mut app, card);
+
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text(), original, "{command}");
+        assert_eq!(runtime.attachments, attachments, "{command}");
+        assert_eq!(runtime.permission_picker, command == "/permissions");
+        assert_eq!(runtime.side_question.is_some(), command.starts_with("/btw"));
+        assert_eq!(app.resume_ui.open, resumes);
+        // The draft is back, so nothing resumed takes its pane.
+        assert_eq!(app.resume_ui.replace, None);
+        // The walk is over: writing on keeps the draft.
+        write(&mut app, card, "!");
+        let written = chat_runtime(&app, card).composer.text();
+        assert!(written.contains("with a second line"), "{written:?}");
+        let saved = app.persistent_workspace();
+        assert_eq!(saved.chat_drafts[&card], written);
+        assert_eq!(
+            saved
+                .chat_draft_attachments
+                .get(&card)
+                .cloned()
+                .unwrap_or_default(),
+            attachments
+        );
+    }
+}
+
+#[test]
 fn appended_provider_draft_leaves_history_and_persists_the_visible_text() {
     let (mut app, card, _) = live_app(Some("history"));
     write(&mut app, card, "original unsent draft");
@@ -13997,6 +14121,7 @@ fn refreshed_history_keeps_identical_prose_turns_separate_and_replays_all_image_
                     path: attachment.path.to_str().unwrap().into(),
                     description: attachment.label(),
                     reference: attachment.reference.clone(),
+                    steered: false,
                 },
             )
         };
@@ -16823,7 +16948,6 @@ impl PullRequestSurfaces {
             subject: None,
             summary: None,
             size: None,
-            record: Default::default(),
         };
         drop(
             self.app
@@ -17661,6 +17785,8 @@ fn send_now_goes_to_the_provider_only_when_the_turn_can_take_the_queue() {
     let runtime = chat_runtime(&app, card);
     assert!(runtime.commands.in_flight().is_some());
     assert!(runtime.commands.repeats(&Command::SendQueuedNow));
+    // Their messages join the end of the conversation, and so do they.
+    assert_eq!(runtime.scroll_memory.edge(None), Some(scroll::Edge::Latest));
     settle(&mut app, card, Ok(()));
 
     // Once the provider has it, a second press waits for its answer.
@@ -39304,6 +39430,7 @@ fn an_attached_file_opens_with_the_system_application() {
             path: path.into(),
             description: "Q3 budget.xlsx".into(),
             reference: None,
+            steered: false,
         },
         started_at: None,
         at: None,

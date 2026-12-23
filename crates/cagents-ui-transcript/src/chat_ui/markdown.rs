@@ -234,11 +234,11 @@ impl Content {
         // A syntax-free single-line paragraph cannot change interpretation
         // while more ordinary text arrives. Delimiters/newlines return to the
         // CommonMark path, including markers split across provider deltas.
-        // A colon can make the word being written a bare reference that
-        // `linked` turns into a link, so that word is parsed again.
+        // The word being written can become a bare reference that `linked`
+        // turns into a link, so that word is parsed again.
         if self.open_plain
             && markdown.chars().all(plain_character)
-            && !markdown.contains(':')
+            && !may_reference(&self.state.leftover, markdown)
             && matches!(self.items.back().map(Arc::as_ref), Some(Item::Paragraph(_)))
         {
             let suffix = visible_suffix(markdown, &mut self.pending_spaces);
@@ -394,12 +394,7 @@ impl Content {
             .next()
             .is_some_and(char::is_alphabetic)
             && self.state.leftover.chars().all(plain_character)
-            && !self
-                .state
-                .leftover
-                .rsplit(' ')
-                .next()
-                .is_some_and(|word| word.contains(':'))
+            && !may_reference(&self.state.leftover, "")
             && matches!(self.items.back().map(Arc::as_ref), Some(Item::Paragraph(text)) if text.is_plain_source(rendered_source));
 
         // A reference destination/title may grow, disappear, or be shadowed
@@ -639,6 +634,19 @@ fn plain_character(ch: char) -> bool {
             ch,
             ' ' | '.' | ',' | ':' | ';' | '?' | '!' | '/' | '(' | ')' | '=' | '+' | '-'
         )
+}
+
+/// Whether `appended`, which can finish the last word of `text`, has a word
+/// that [`linked`] could turn into a link: one with a position or a scheme, a
+/// folder, or an extension.
+fn may_reference(text: &str, appended: &str) -> bool {
+    let start = text.rfind(' ').map_or(0, |space| space + 1);
+    let mut after_dot = false;
+    text[start..].chars().chain(appended.chars()).any(|ch| {
+        let extension = after_dot && ch.is_ascii_alphabetic();
+        after_dot = ch == '.';
+        extension || matches!(ch, ':' | '/')
+    })
 }
 
 /// Only a zero-indented top-level fence is fast-pathed. Nested/indented
@@ -3191,6 +3199,28 @@ const HOST_SUFFIXES: [&str; 17] = [
     "svc",
 ];
 
+/// Dotfiles common enough to link by name in a code span, where `.items` and
+/// `.env` as often read a field.
+const KNOWN_DOTFILES: [&str; 17] = [
+    ".dockerignore",
+    ".editorconfig",
+    ".env.example",
+    ".env.local",
+    ".eslintignore",
+    ".eslintrc.json",
+    ".gitattributes",
+    ".gitignore",
+    ".gitmodules",
+    ".mailmap",
+    ".npmrc",
+    ".nvmrc",
+    ".prettierignore",
+    ".prettierrc",
+    ".prettierrc.json",
+    ".python-version",
+    ".travis.yml",
+];
+
 /// File names that are conventionally written without an extension.
 const EXTENSIONLESS_FILES: [&str; 12] = [
     "Makefile",
@@ -3220,16 +3250,36 @@ const FILE_EXTENSIONS: [&str; 64] = [
     "hpp", "cs", "css", "scss", "sh", "bash", "fish", "sql", "zip", "gz", "tar", "patch",
 ];
 
+/// [`FILE_EXTENSIONS`] of documents, which nothing but a file is named with: a
+/// bare name with one of these is a file in prose too, as in "Wrote
+/// report.html".
+const DOCUMENT_EXTENSIONS: [&str; 15] = [
+    "html", "htm", "pdf", "svg", "png", "jpg", "jpeg", "gif", "webp", "csv", "tsv", "txt", "md",
+    "mdx", "ipynb",
+];
+
+/// Packages whose modules are named like files, as in `ruamel.yaml`,
+/// `django.utils.html` and `java.util.zip`.
+const PACKAGES: [&str; 6] = ["django", "java", "javax", "kotlin", "lxml", "ruamel"];
+
+/// Projects named like a script, where they are written in lowercase.
+const SCRIPT_PROJECTS: [&str; 22] = [
+    "alpine", "backbone", "chart", "d3", "day", "discord", "ember", "express", "knockout",
+    "moment", "next", "node", "nuxt", "p5", "pdf", "react", "require", "socket", "solid", "three",
+    "video", "vue",
+];
+
 /// [`FILE_EXTENSIONS`] that also end a member access or a project's name, as
 /// in `console.log`, `response.json`, `mutex.lock`, `mock.patch` and
 /// `Next.js`. A bare name with one of these reads as a file only with a
-/// hyphen in its stem, which no identifier has, or as a [`KNOWN_FILE_NAMES`]
-/// entry.
+/// hyphen in its stem, which no identifier has, as a [`KNOWN_FILE_NAMES`]
+/// entry, or, for a script, with a lowercase stem that names none of
+/// [`SCRIPT_PROJECTS`].
 const MEMBER_EXTENSIONS: [&str; 8] = ["log", "json", "lock", "patch", "js", "ts", "c", "h"];
 
 /// Bare file names common enough to link despite a [`MEMBER_EXTENSIONS`]
 /// extension.
-const KNOWN_FILE_NAMES: [&str; 16] = [
+const KNOWN_FILE_NAMES: [&str; 31] = [
     "package.json",
     "package-lock.json",
     "tsconfig.json",
@@ -3246,6 +3296,21 @@ const KNOWN_FILE_NAMES: [&str; 16] = [
     "uv.lock",
     "bun.lock",
     "angular.json",
+    "app.json",
+    "config.json",
+    "output.json",
+    "settings.json",
+    "build.log",
+    "debug.log",
+    "error.log",
+    "output.log",
+    "common.h",
+    "config.h",
+    "main.c",
+    "main.h",
+    "types.h",
+    "utils.c",
+    "utils.h",
 ];
 
 /// What a bare reference opens: a web address, or a file.
@@ -3257,13 +3322,16 @@ const KNOWN_FILE_NAMES: [&str; 16] = [
 ///   and an image tag such as `bitnami/redis:7` stay text;
 /// - a directory, as in `docs/report.html` or `/tmp/out.pdf`, so `and/or`
 ///   and `I/O` stay text. A first directory that reads as a host, such as
-///   `localhost` or `docs.rs`, and in prose a lone capitalized one, as in
-///   `React/Next.js`, stay text;
+///   `localhost` or `docs.rs`, a web route, as in `/api/users.json`, and in
+///   prose two projects, as in `React/Next.js`, stay text;
 /// - in a code span, a [`FILE_EXTENSIONS`] extension, as in `index.html`, but
-///   see [`MEMBER_EXTENSIONS`].
+///   see [`MEMBER_EXTENSIONS`]; or a conventional name, as in `Makefile` or
+///   `.gitignore`;
+/// - in prose, a [`DOCUMENT_EXTENSIONS`] extension. Other bare names stay
+///   text there, since `Node.js` names a project as often as a file.
 ///
-/// Bare names in prose stay text, since `Node.js` names a project as often
-/// as a file.
+/// An import alias, as in `@/components/Button.vue` or `$lib/foo.ts`, is no
+/// path at all.
 fn destination(reference: &str, code: bool) -> Option<Uri> {
     // A code span holding a command (`cargo test src/a.rs:3`) is not a link.
     if reference.is_empty() || reference.contains(char::is_whitespace) {
@@ -3277,6 +3345,11 @@ fn destination(reference: &str, code: bool) -> Option<Uri> {
             .is_some_and(|host| !host.is_empty())
             .then(|| Arc::from(reference));
     }
+    if lower.starts_with("file:///") {
+        return url::Url::parse(reference)
+            .is_ok_and(|url| url.path() != "/")
+            .then(|| Arc::from(reference));
+    }
     if reference.contains("://") {
         return None;
     }
@@ -3285,6 +3358,9 @@ fn destination(reference: &str, code: bool) -> Option<Uri> {
     // image's tag, not a line of a file.
     // No host starts with a dot, and dotfiles such as `.env.local` end in one.
     let first = path.split('/').next().unwrap_or(path);
+    if first.starts_with(['@', '$']) {
+        return None;
+    }
     if !first.starts_with('.')
         && first.rsplit_once('.').is_some_and(|(_, suffix)| {
             HOST_SUFFIXES.contains(&suffix.to_ascii_lowercase().as_str())
@@ -3312,25 +3388,50 @@ fn destination(reference: &str, code: bool) -> Option<Uri> {
             // page on a host; no project directory is named like one.
             let host = first.eq_ignore_ascii_case("localhost")
                 || (first.contains('.') && !first.starts_with('.'));
-            // Prose joins two names with a slash, as in `React/Next.js` or
-            // `TypeScript/Node.js`.
+            // Prose joins two names with a slash, as in `React/Next.js`,
+            // `TypeScript/Node.js` or `Java/ASP.NET`; `Models/User.cs` is a
+            // folder's file.
+            let capitalized = |name: &str| name.starts_with(|ch: char| ch.is_ascii_uppercase());
+            let project = match extension {
+                Some((stem, extension)) => {
+                    !FILE_EXTENSIONS.contains(&extension)
+                        || (matches!(extension, "js" | "py") && capitalized(stem))
+                }
+                None => !EXTENSIONLESS_FILES.contains(&name),
+            };
             let pairing = !code
                 && position.is_none()
                 && !rest.contains('/')
-                && first.starts_with(|ch: char| ch.is_ascii_uppercase())
-                && first.chars().all(|ch| ch.is_ascii_alphabetic());
-            !host && !pairing
+                && capitalized(first)
+                && first.chars().all(|ch| ch.is_ascii_alphabetic())
+                && project;
+            let route = first.is_empty() && rest.starts_with("api/");
+            !host && !pairing && !route
         });
-    let named = code
+    // A capitalized extension is an exported name, as in Go's `template.HTML`.
+    let named = !path.contains('/')
         && extension.is_some_and(|(stem, extension)| {
-            let extension = extension.to_ascii_lowercase();
-            stem.starts_with(|ch: char| ch.is_ascii_alphanumeric())
-                && FILE_EXTENSIONS.contains(&extension.as_str())
-                && (!MEMBER_EXTENSIONS.contains(&extension.as_str())
-                    || stem.contains('-')
-                    || KNOWN_FILE_NAMES.contains(&name))
+            let root = stem.split('.').next().unwrap_or(stem);
+            let member = MEMBER_EXTENSIONS.contains(&extension)
+                && !stem.contains('-')
+                && !KNOWN_FILE_NAMES.contains(&name)
+                && !(matches!(extension, "js" | "ts")
+                    && stem.starts_with(|ch: char| ch.is_ascii_lowercase())
+                    && !SCRIPT_PROJECTS.contains(&stem));
+            let known = if code {
+                FILE_EXTENSIONS.contains(&extension) && !member
+            } else {
+                DOCUMENT_EXTENSIONS.contains(&extension) && !stem.contains('@')
+            };
+            stem.starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_')
+                && stem.contains(|ch: char| ch.is_ascii_alphanumeric())
+                && known
+                && !PACKAGES.contains(&root)
         });
-    (file && (position.is_some() || directory || named)).then(|| Arc::from(reference))
+    let conventional =
+        code && (EXTENSIONLESS_FILES.contains(&path) || KNOWN_DOTFILES.contains(&path));
+    (conventional || file && (position.is_some() || directory || named))
+        .then(|| Arc::from(reference))
 }
 
 #[cfg(test)]

@@ -49,15 +49,15 @@ impl Cagents {
             CardRuntime::Chat(runtime) => Some((runtime.session.id, runtime.waiting_requests())),
             _ => None,
         });
-        if !self.prompt_answering.deciding(waiting) {
+        if !self.prompt_answering.undecided(waiting) {
             return Subscription::none();
         }
         cosmic::iced::time::every(REFRESH).map(|_| Message::PromptAnswering(Action::Refresh))
     }
 }
 
-/// How often a waiting prompt's status is read again: well within the
-/// minute an automation has to decide it.
+/// How often a waiting prompt's status is read again while an automation
+/// decides it.
 const REFRESH: Duration = Duration::from_secs(5);
 
 #[cfg(test)]

@@ -704,7 +704,8 @@ impl Definition {
                 }
             }
             When::PermissionPrompt { .. } => {
-                // A prompt waits a minute at most; a precheck would spend it.
+                // An agent is stopped until its prompt is answered; a precheck
+                // would only hold it longer.
                 if self.precheck.is_some() {
                     return Err(
                         "An automation that answers permission prompts runs without a precheck"

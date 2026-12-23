@@ -132,9 +132,23 @@ pub fn focusable_bounds<Message>(
 /// Each named control in `element`'s accessibility tree, laid out `width`
 /// wide, with the bounds it reports: every node but text, images and groups.
 pub fn control_bounds<Message>(
-    mut element: Element<'_, Message>,
+    element: Element<'_, Message>,
     width: f32,
 ) -> Vec<(String, cosmic::iced::Rectangle)> {
+    named_controls(element, width)
+        .into_iter()
+        .map(|control| (control.name, control.bounds))
+        .collect()
+}
+
+struct NamedControl {
+    name: String,
+    bounds: Rectangle,
+    /// A text field, which scrolls its text in whatever width it is given.
+    field: bool,
+}
+
+fn named_controls<Message>(mut element: Element<'_, Message>, width: f32) -> Vec<NamedControl> {
     use iced_accessibility::accesskit::Role;
     let renderer = headless_renderer();
     let mut tree = Tree::new(element.as_widget());
@@ -160,23 +174,25 @@ pub fn control_bounds<Message>(
         })
         .filter_map(|node| {
             let bounds = node.bounds()?;
-            Some((
-                node.label()?.to_owned(),
-                Rectangle::new(
+            Some(NamedControl {
+                name: node.label()?.to_owned(),
+                bounds: Rectangle::new(
                     cosmic::iced::Point::new(bounds.x0 as f32, bounds.y0 as f32),
                     Size::new(
                         (bounds.x1 - bounds.x0) as f32,
                         (bounds.y1 - bounds.y0) as f32,
                     ),
                 ),
-            ))
+                field: node.role() == Role::TextInput,
+            })
         })
         .collect()
 }
 
 /// Asserts that each named control `view` lays out in a pane of each of
 /// `widths` lies inside the pane, overlapping no other, at the size it has
-/// `wide` wide, and returns the controls' names `wide`.
+/// `wide` wide, though a text field may be narrower, and returns the
+/// controls' names `wide`.
 pub fn assert_controls_whole<'a, Message: 'a>(
     view: impl Fn() -> Element<'a, Message>,
     wide: f32,
@@ -195,35 +211,49 @@ pub fn assert_controls_whole_at<'a, Message: 'a>(
     widths: &[f32],
 ) -> Vec<String> {
     for width in widths {
-        let whole = control_bounds(view(*width), wide);
-        let laid = control_bounds(view(*width), *width);
-        for (index, (name, bounds)) in laid.iter().enumerate() {
-            for (other, other_bounds) in &laid[index + 1..] {
+        let whole = named_controls(view(*width), wide);
+        let laid = named_controls(view(*width), *width);
+        for (index, NamedControl { name, bounds, .. }) in laid.iter().enumerate() {
+            for other in &laid[index + 1..] {
                 let overlap = bounds
-                    .intersection(other_bounds)
+                    .intersection(&other.bounds)
                     .map_or(0.0, |shared| shared.width * shared.height);
                 assert!(
                     overlap < 1.0,
-                    "{width}: {name} {bounds:?} overlaps {other} {other_bounds:?}"
+                    "{width}: {name} {bounds:?} overlaps {} {:?}",
+                    other.name,
+                    other.bounds
                 );
             }
         }
         assert_eq!(names_of(&laid), names_of(&whole), "{width}");
-        for ((name, bounds), (_, whole)) in laid.iter().zip(&whole) {
+        for (
+            NamedControl {
+                name,
+                bounds,
+                field,
+            },
+            whole,
+        ) in laid.iter().zip(&whole)
+        {
+            let whole = whole.bounds;
             assert!(
                 bounds.x >= 0.0 && bounds.x + bounds.width <= width + 0.5,
                 "{width}: {name} leaves the pane: {bounds:?}"
             );
             assert!(
-                (bounds.width - whole.width).abs() < 0.5
+                (*field || (bounds.width - whole.width).abs() < 0.5)
                     && (bounds.height - whole.height).abs() < 0.5,
                 "{width}: {name} is cut to {bounds:?} from {whole:?}"
             );
         }
     }
-    names_of(&control_bounds(view(wide), wide))
+    names_of(&named_controls(view(wide), wide))
 }
 
-fn names_of(controls: &[(String, Rectangle)]) -> Vec<String> {
-    controls.iter().map(|(name, _)| name.clone()).collect()
+fn names_of(controls: &[NamedControl]) -> Vec<String> {
+    controls
+        .iter()
+        .map(|control| control.name.clone())
+        .collect()
 }

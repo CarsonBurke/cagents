@@ -138,7 +138,7 @@ impl Draft {
                     Action::Scope,
                 ))
                 .push(crate::design::caption(
-                    "Each run is shown the prompts waiting, after its instructions, and answers each as you would or leaves it for you. One answering this project's prompts comes before one answering every project's. A prompt not answered within a minute stays yours.",
+                    "Each run is shown the prompts waiting, after its instructions, and answers each as you would or leaves it for you. One answering this project's prompts comes before one answering every project's. You can answer any prompt first.",
                 ));
         } else {
             schedule = schedule.push(crate::design::caption("Repeat")).push(
@@ -261,8 +261,8 @@ impl Draft {
         .width(Length::Fill);
         if self.advanced && self.answers_prompts() {
             // Its agent reads conversation anyone could have put words in, so
-            // it never writes or stops to ask, and a precheck would spend the
-            // minute a prompt waits.
+            // it never writes or stops to ask, and a precheck would only keep
+            // the prompt waiting.
             fields = fields.push(form_section(
                 "Execution",
                 "Fixed for an automation that answers prompts",
