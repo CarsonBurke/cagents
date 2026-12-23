@@ -1119,6 +1119,7 @@ impl RepositoryRuntime {
                     }
                 }
             }
+            RepositoryAction::DiffText { card, command } => self.diff_text_command(card, command),
             RepositoryAction::ContextMenuAt { at, .. } => {
                 self.language.context_menu_at = at;
                 Task::none()
@@ -1751,6 +1752,7 @@ impl RepositoryRuntime {
                 }
                 self.capture_native_viewport();
                 self.capture_diff_viewport();
+                self.relay_diff_selection(mode);
                 let mut previous = self.current_diff_viewport();
                 // On the first visit to the other layout, keep the same line
                 // on screen: the layouts number their rows differently.

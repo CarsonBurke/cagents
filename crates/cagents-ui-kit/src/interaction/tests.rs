@@ -3128,6 +3128,53 @@ mod context_menus {
         ]
     }
 
+    /// A menu made on demand is made as it opens, for what is there then, and
+    /// while it is open; one that has closed costs later frames nothing.
+    #[test]
+    fn a_closed_lazy_menu_is_not_built() {
+        let builds = std::rc::Rc::new(std::cell::Cell::new(0));
+        let row = || -> Element<'static, Act> {
+            let builds = builds.clone();
+            context_menu_lazy(bare_row(), move || {
+                builds.set(builds.get() + 1);
+                menu(3)
+            })
+        };
+        let mut frames = Frames::new();
+        frames.frame(row(), &[], ANCHOR);
+        assert_eq!(builds.get(), 0);
+        frames.frame(row(), &right_click(), ANCHOR);
+        frames.frame(row(), &[redraw()], ANCHOR);
+        assert!(frames.menu_is_open(row()));
+
+        let escape = cosmic::iced::keyboard::Key::Named(cosmic::iced::keyboard::key::Named::Escape);
+        frames.frame(
+            row(),
+            &[Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed {
+                key: escape.clone(),
+                modified_key: escape,
+                physical_key: cosmic::iced::keyboard::key::Physical::Unidentified(
+                    cosmic::iced::keyboard::key::NativeCode::Unidentified,
+                ),
+                location: cosmic::iced::keyboard::Location::Standard,
+                modifiers: cosmic::iced::keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            })],
+            ANCHOR,
+        );
+        frames.frame(row(), &[redraw()], ANCHOR);
+        let closed = builds.get();
+        for _ in 0..3 {
+            frames.frame(row(), &[redraw()], ANCHOR);
+        }
+        assert_eq!(builds.get(), closed);
+        frames.frame(row(), &right_click(), ANCHOR);
+        frames.frame(row(), &[redraw()], ANCHOR);
+        assert!(builds.get() > closed);
+        assert!(frames.menu_is_open(row()));
+    }
+
     /// A menu open beneath a front such as the command palette closes as
     /// the front takes the keyboard, though it has no message of its own
     /// to close with: it isn't there once the front closes.
