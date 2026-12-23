@@ -218,7 +218,10 @@ fn rows_name_every_fact_a_card_carries() {
         ]
     );
     // Across projects, a worktree keeps its whole path.
-    assert_eq!(row(&item(), None, None, None, NOW)[9], "/repo/.worktrees/login");
+    assert_eq!(
+        row(&item(), None, None, None, NOW)[9],
+        "/repo/.worktrees/login"
+    );
     // A detached worktree is named by that path, in its own cell.
     let mut detached = item();
     detached.key = ItemKey::Worktree("/repo/.worktrees/login".into());
