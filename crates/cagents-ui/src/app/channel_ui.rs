@@ -556,7 +556,7 @@ pub struct State {
     /// are projected again then.
     pub(super) schedule_changes_at: Option<u64>,
     /// The same for the rows outside the channels; see
-    /// [`Cagents::refresh_row_schedules`].
+    /// [`Cagents::refresh_chat_rows`].
     pub(super) row_schedule_changes_at: Option<u64>,
     /// A confirmed deletion waiting while the user saves or discards the
     /// unsaved editors it named, with the consent they gave.
@@ -3643,6 +3643,7 @@ impl Cagents {
                 let mut has_panes = false;
                 let mut members = sidebar::ChannelMembers::default();
                 let mut schedules = Vec::new();
+                let mut unfinished = Vec::new();
                 let mut notification_preview: Option<&super::notification_ui::Preview> = None;
                 let mut session_channel_title = None;
                 let panes = match &active_order {
@@ -3686,6 +3687,7 @@ impl Cagents {
                     {
                         chats += 1;
                     }
+                    unfinished.extend(self.notification_ui.unfinished.fact(card));
                     let attention = state.card_attention(*id);
                     // Only a chat's connection reports a schedule, so one
                     // left from a chat since handed to a terminal is stale.
@@ -3760,6 +3762,7 @@ impl Cagents {
                 }
                 let activity = attention.activity();
                 let unread = attention.unread != 0;
+                let unfinished = sidebar::Unfinished::of(unfinished);
                 let scheduled =
                     super::chat_ui::schedule_row_headline(schedules.iter().copied(), now);
                 if let Some(at) = schedules
@@ -3824,6 +3827,7 @@ impl Cagents {
                         && row.deletion == deletion
                         && row.notification_preview.as_ref() == notification_preview
                         && row.scheduled == scheduled
+                        && row.unfinished == unfinished
                         && row.branch.as_deref() == branch
                 });
                 if !unchanged {
@@ -3851,6 +3855,7 @@ impl Cagents {
                     row = row
                         .with_notification_preview(notification_preview.cloned())
                         .with_scheduled(scheduled)
+                        .with_unfinished(unfinished)
                         .with_branch(branch.map(str::to_owned));
                     changed_rows.push((position, index, row));
                 }
@@ -3862,7 +3867,7 @@ impl Cagents {
         }
         self.work_ui.place_sessions(places);
         self.channel_ui.schedule_changes_at = schedule_changes_at;
-        self.refresh_row_schedules(now);
+        self.refresh_chat_rows(now);
         if changed_rows.is_empty() && row_counts.is_empty() {
             return;
         }
@@ -3884,11 +3889,12 @@ impl Cagents {
 
 impl Cagents {
     /// What the rows outside the channels say of the scheduled chats they
-    /// show, as a channel's row says of its own: a worktree's or checkout's,
-    /// a pane's, and a folded header's. Where a chat shows depends on the
-    /// pane checkouts and attention owners the worktree pass derives after
-    /// the channels', so both passes end here.
-    pub(super) fn refresh_row_schedules(&mut self, now: u64) {
+    /// show, and of what stopped ones left unfinished, as a channel's row
+    /// says of its own: a worktree's or checkout's, a pane's, and a folded
+    /// header's. Where a chat shows depends on the pane checkouts and
+    /// attention owners the worktree pass derives after the channels', so
+    /// both passes end here.
+    pub(super) fn refresh_chat_rows(&mut self, now: u64) {
         let mut changes_at = None::<u64>;
         let mut row_schedules = BTreeMap::new();
         for (row, schedules) in self
@@ -3908,6 +3914,17 @@ impl Cagents {
         }
         self.sidebar_state.set_row_schedules(row_schedules);
         self.channel_ui.row_schedule_changes_at = changes_at;
+        let unfinished = self
+            .sidebar_state
+            .chat_rows(
+                &self.durable,
+                &self.sidebar_model.projects,
+                self.unfinished_cards(),
+            )
+            .into_iter()
+            .filter_map(|(row, facts)| Some((row, sidebar::Unfinished::of(facts)?)))
+            .collect();
+        self.sidebar_state.set_row_unfinished(unfinished);
     }
 
     /// Folds attention into the rows the sidebar draws: counts first, then

@@ -108,6 +108,8 @@ fun ChannelScreen(
     onSettings: () -> Unit,
     /** The person settled on a tab; the route keeps it, for the list's selection and Back. */
     onShown: (session: String) -> Unit,
+    /** Opens a branch or pull request in progress, by its item. */
+    onOpenWork: (item: String) -> Unit,
     /** Opens the place on [session]'s tab, once it is open, as for an agent just started. */
     onOpenTab: (session: String) -> Unit,
 ) {
@@ -124,7 +126,7 @@ fun ChannelScreen(
     val computer = computerName(settings.name, link.host, settings.host).ifBlank { "your computer" }
     // A short window, as a phone on its side, keeps the chrome to a line each.
     val short = !currentWindowAdaptiveInfoV2().windowSizeClass.isHeightAtLeastBreakpoint(WindowSizeClass.HEIGHT_DP_MEDIUM_LOWER_BOUND)
-    val frame = PlaceFrame(vm, link, computer, snackbar, onBack, onSettings, onShown, short)
+    val frame = PlaceFrame(vm, link, computer, snackbar, onBack, onSettings, onShown, onOpenWork, short)
     // A closed tab's conversation is no longer followed, even when it was the place's last.
     val stores = viewModel { TabStores() }
     val open = place?.tabs?.map { it.id }.orEmpty()
@@ -204,6 +206,7 @@ private class PlaceFrame(
     val onBack: (() -> Unit)?,
     val onSettings: () -> Unit,
     val onShown: (session: String) -> Unit,
+    val onOpenWork: (item: String) -> Unit,
     /** The window is short: the bar leaves out its second line, and a tab's header its name. */
     val short: Boolean,
 )
@@ -348,6 +351,9 @@ private fun Tabs(
     val showingView by remember(vm, showing.id) {
         combine(vm.remote, vm.settings) { remote, settings -> ConversationView.of(remote, settings, showing.id) }.distinctUntilChanged()
     }.collectAsStateWithLifecycle(remember(showing.id) { ConversationView.of(vm.remote.value, vm.settings.value, showing.id) })
+    FollowWork(vm)
+    val work by vm.work.collectAsStateWithLifecycle()
+    val changes = remember(work, showing.id) { work.work?.items?.firstOrNull { showing.id in it.sessions }?.id }
     // The sheet has something to offer beyond the tab showing.
     val switchable = tabs.size > 1 || onNewTab != null || pending != null || place.channel != null
     if (showingTabs) {
@@ -383,6 +389,7 @@ private fun Tabs(
                 live = if (conversation != null) showingView.live && !conversation.stale else frame.link.live,
                 plan = conversation?.state?.plan.orEmpty(),
                 onSettings = { asks.settingsFor = showing.id }.takeIf { conversation != null && showingView.settingsOpen },
+                onChanges = changes?.let { item -> { frame.onOpenWork(item) } },
                 tabs = TabsBadge(
                     // A tab still starting counts, as the strip of tabs showed it.
                     count = tabs.size + (if (pending?.takeIf { !it.late && tabs.none(it::isOf) } != null) 1 else 0),

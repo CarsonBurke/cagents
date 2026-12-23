@@ -237,14 +237,18 @@ impl Cagents {
     /// a control that takes focus - a find field, transcript text being
     /// selected, a terminal - keeps it; a press anywhere else in a chat,
     /// terminal or editor puts the keyboard in that pane's own control,
-    /// with the draft and caret as they were.
+    /// with the draft and caret as they were. So does one in a browser whose
+    /// page waits on a dialog, which only its own controls answer.
     pub(super) fn focus_pane_keyboard_after_press(&mut self, card: CardId) -> Task<Message> {
-        if !self.card_holds_keyboard(card)
-            || !matches!(
-                self.cards.get(&card),
-                Some(CardRuntime::Chat(_) | CardRuntime::Terminal(_) | CardRuntime::Repository(_))
-            )
-        {
+        let has_control = match self.cards.get(&card) {
+            Some(CardRuntime::Chat(_) | CardRuntime::Terminal(_) | CardRuntime::Repository(_)) => {
+                true
+            }
+            #[cfg(target_os = "linux")]
+            Some(CardRuntime::Browser(browser)) => browser.dialog.is_some(),
+            _ => false,
+        };
+        if !has_control || !self.card_holds_keyboard(card) {
             return Task::none();
         }
         self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);

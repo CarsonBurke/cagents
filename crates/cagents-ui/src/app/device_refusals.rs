@@ -191,6 +191,8 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::OpenPaletteResultInNewSlot(_)
         // Marking read is this window's own record of what was seen.
         | A::MarkChannelRead(_)
+        // Only this computer's daemon says what a chat left unfinished.
+        | A::MarkDone(_)
         // A pull request opens on GitHub; reviewing it here checks the
         // project's device first.
         | A::OpenPullRequest { .. }
@@ -459,19 +461,16 @@ pub(super) fn github_pull_requests_url(
     repository: &crate::github::GitHubRepoKey,
     number: Option<u64>,
 ) -> Option<url::Url> {
-    let authority = match repository.port {
-        Some(port) => format!("{}:{port}", repository.host),
-        None => repository.host.clone(),
-    };
     let page = match number {
-        Some(number) => format!("pull/{number}"),
-        None => "pulls".to_owned(),
+        Some(number) => repository.pull_request_url(number),
+        None => format!(
+            "https://{}/{}/{}/pulls",
+            repository.authority(),
+            repository.owner,
+            repository.name
+        ),
     };
-    url::Url::parse(&format!(
-        "https://{authority}/{}/{}/{page}",
-        repository.owner, repository.name
-    ))
-    .ok()
+    url::Url::parse(&page).ok()
 }
 
 #[cfg(test)]

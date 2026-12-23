@@ -2555,6 +2555,9 @@ impl Application for Cagents {
             Some(refresh) => Task::batch([task, refresh]),
             None => task,
         };
+        // A scroll too brings a dialog into view, or takes it out.
+        #[cfg(target_os = "linux")]
+        self.reconcile_browser_dialogs();
         // Before the chrome popup's surface follows what is open.
         self.reconcile_account_popover();
         #[cfg(target_os = "linux")]

@@ -60,6 +60,12 @@ impl<Message> Widget<Message, cosmic::Theme, cosmic::Renderer> for Probe {
 }
 
 pub fn headless_renderer() -> cosmic::Renderer {
+    headless_renderer_in(cosmic::iced::Font::DEFAULT)
+}
+
+/// A [`headless_renderer`] that sets text naming no font of its own in
+/// `font`, which in the application is [`cosmic::font::default`].
+pub fn headless_renderer_in(font: cosmic::iced::Font) -> cosmic::Renderer {
     use cosmic::iced::advanced::renderer::Headless;
 
     tokio::runtime::Builder::new_current_thread()
@@ -67,7 +73,7 @@ pub fn headless_renderer() -> cosmic::Renderer {
         .build()
         .unwrap()
         .block_on(<cosmic::Renderer as Headless>::new(
-            cosmic::iced::Font::DEFAULT,
+            font,
             cosmic::iced::Pixels::from(16),
             Some("tiny-skia"),
         ))

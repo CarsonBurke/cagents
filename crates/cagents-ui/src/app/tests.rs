@@ -1551,7 +1551,7 @@ fn pending_pull_request_checkout_fences_actual_window_close_and_update_dispatch(
         assert!(
             app.notices
                 .recent()
-                .any(|entry| entry.notice.message.contains("checkout reconciliation"))
+                .any(|entry| entry.notice.message.contains("still being checked out"))
         );
     }
     app.workspace.request_close(card).unwrap();
@@ -1566,7 +1566,7 @@ fn pending_pull_request_checkout_fences_actual_window_close_and_update_dispatch(
     assert!(
         app.window_update_blocker()
             .unwrap()
-            .contains("checkout reconciliation")
+            .contains("still being checked out")
     );
     drop(app.update_update_ui(update_ui::Action::StartApply));
     assert!(
@@ -1574,7 +1574,7 @@ fn pending_pull_request_checkout_fences_actual_window_close_and_update_dispatch(
             .as_ref()
             .unwrap()
             .message
-            .contains("checkout reconciliation")
+            .contains("still being checked out")
     );
     drop(app.update(Message::WindowCloseRequested(window)));
     assert!(app.window_exit.exit.is_none());
@@ -2339,6 +2339,21 @@ pub(super) fn app_showing_a_page() -> (Cagents, CardId) {
     (app, card)
 }
 
+/// Gives the sidebar a project, which its search needs to be drawn.
+#[cfg(target_os = "linux")]
+pub(super) fn with_a_project(app: &mut Cagents) {
+    app.sidebar_model
+        .projects
+        .push(sidebar::SidebarProject::new(
+            crate::model::ProjectId::new(),
+            crate::repository::RepositoryId(uuid::Uuid::new_v4()),
+            "Project".into(),
+            "/repo".into(),
+            Vec::new(),
+            Vec::new(),
+        ));
+}
+
 /// Draws the window's frame with the keyboard in `control`, as a focus
 /// operation leaves it, and applies what the frame's widgets report.
 #[cfg(target_os = "linux")]
@@ -2363,7 +2378,11 @@ pub(super) fn draw_focused(app: &mut Cagents, control: Option<&widget::Id>) {
     );
     drop(ui);
     for message in published {
-        if let cosmic::Action::App(message @ Message::BrowserTyping { .. }) = message {
+        if let cosmic::Action::App(
+            message @ (Message::BrowserTyping { .. }
+            | Message::BrowserDialog(_, browser_dialog::Action::Focused(_))),
+        ) = message
+        {
             drop(app.update(message));
         }
     }
@@ -3980,9 +3999,9 @@ fn review_file_panel_control_remains_accessible_across_pane_widths() {
     };
     let mut pane = app.pull_request_pane(&view);
     let renderer = headless_renderer();
-    // Until a file is chosen the panel holds what to choose from, the pull
-    // requests or the review's files, so only a file's diff folds it away on
-    // a narrow card unasked.
+    // The panel holds the pull requests to choose from until one is chosen,
+    // so only a review folds it away on a narrow card unasked: its
+    // description, and then a file's diff, needs the room.
     #[derive(Clone, Copy)]
     enum Review {
         Browsing,
@@ -3994,9 +4013,11 @@ fn review_file_panel_control_remains_accessible_across_pane_widths() {
         (260.0, None, Review::Browsing, "Hide pull requests"),
         (260.0, Some(true), Review::Browsing, "Show pull requests"),
         (500.0, None, Review::Browsing, "Hide pull requests"),
-        (260.0, None, Review::Opened, "Hide review files"),
-        (500.0, None, Review::Opened, "Hide review files"),
-        (500.0, Some(true), Review::Opened, "Show review files"),
+        (260.0, None, Review::Opened, "Show review files"),
+        (260.0, Some(false), Review::Opened, "Hide review files"),
+        (500.0, None, Review::Opened, "Show review files"),
+        (900.0, None, Review::Opened, "Hide review files"),
+        (900.0, Some(true), Review::Opened, "Show review files"),
         (260.0, None, Review::FileChosen, "Show review files"),
         (260.0, Some(false), Review::FileChosen, "Hide review files"),
         (500.0, None, Review::FileChosen, "Show review files"),
@@ -4005,7 +4026,7 @@ fn review_file_panel_control_remains_accessible_across_pane_widths() {
         pane.file_panel_collapsed = collapsed;
         pane.review = match review {
             Review::Browsing => app.pull_request_pane(&view).review,
-            Review::Opened => ready_unselected(),
+            Review::Opened => ready_unselected().with_descriptions(false),
             Review::FileChosen => ready(),
         };
         drop(app.workspace.resize_viewport(width));
@@ -4964,6 +4985,11 @@ fn active_save_fences_direct_adjacent_pan_and_wheel_navigation() {
             repository: GitHubRepoKey::new("github.com", None, "o", "r").unwrap(),
             number: 1,
             url: Url::parse("https://github.com/o/r/pull/1").unwrap(),
+            changes: false,
+        }),
+        Message::PullRequestUi(pull_request_ui::Action::OpenChanges {
+            card: focused,
+            path: PathBuf::from("/worktree"),
         }),
         Message::PullRequestUi(pull_request_ui::Action::OpenCheck(
             Url::parse("https://example.com").unwrap(),

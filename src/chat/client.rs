@@ -33,11 +33,14 @@ use std::{
 // and a busy desktop scheduler.
 mod append;
 mod handshake;
+mod places;
 mod publication;
 mod retirement;
 
 use handshake::*;
 pub use handshake::{Cancelled, SwitchCancel, is_parked_codex_retry_source};
+pub use places::Place;
+use places::Places;
 use publication::*;
 pub use publication::{SourceClock, UpgradeRecovery};
 use retirement::*;
@@ -489,6 +492,7 @@ struct InnerPayload {
     agent_addresses: Arc<Mutex<AgentAddresses>>,
     schedule: Arc<Mutex<ScheduleObservation>>,
     next: Arc<AtomicU64>,
+    places: Arc<Places>,
     alive: Arc<AtomicBool>,
     visible: Arc<AtomicBool>,
     reads: Arc<Reads>,
@@ -982,6 +986,16 @@ impl ClientHandle {
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn fixture(session: Session, snapshot: Snapshot) -> Self {
+        let (handle, peer) = Self::fixture_with_peer(session, snapshot);
+        std::mem::forget(peer);
+        handle
+    }
+
+    /// [`Self::fixture`], with the daemon's end of its connection, where a
+    /// test reads what the handle sent. Nothing answers it.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn fixture_with_peer(session: Session, snapshot: Snapshot) -> (Self, UnixStream) {
         let retirement = ClientRetirement::shared().expect("start fixture client retirement");
         let body_requested = Arc::new(AtomicBool::new(true));
         let user_item_seen = snapshot
@@ -993,7 +1007,6 @@ impl ClientHandle {
         let (stream, peer) = UnixStream::pair().expect("socket pair");
         let (cancel, cancel_peer) = UnixStream::pair().expect("socket pair");
         let (visibility_tx, visibility_rx) = crossbeam_channel::bounded(1);
-        std::mem::forget(peer);
         std::mem::forget(cancel_peer);
         std::mem::forget(visibility_rx);
         let proof = HostSessionProof {
@@ -1001,7 +1014,7 @@ impl ClientHandle {
             boot_id: crate::model::BootId::new("fixture-boot"),
             host_incarnation: crate::model::HostIncarnation::new("fixture-incarnation"),
         };
-        Self {
+        let handle = Self {
             inner: Arc::new(Inner::new(
                 InnerPayload {
                     id: session.id,
@@ -1033,6 +1046,7 @@ impl ClientHandle {
                     agent_addresses: Arc::default(),
                     schedule: Arc::new(Mutex::new(schedule)),
                     next: Arc::new(AtomicU64::new(1)),
+                    places: Arc::default(),
                     alive: Arc::new(AtomicBool::new(true)),
                     visible: Arc::new(AtomicBool::new(true)),
                     wake: Arc::new(|_| {}),
@@ -1048,7 +1062,8 @@ impl ClientHandle {
                 },
                 retirement,
             )),
-        }
+        };
+        (handle, peer)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -2397,6 +2412,7 @@ impl ClientHandle {
                 agent_addresses: agent_addresses.clone(),
                 schedule: schedule.clone(),
                 next: next.clone(),
+                places: Arc::default(),
                 alive: alive.clone(),
                 wake: wake.clone(),
                 visible: visible.clone(),
@@ -3027,11 +3043,17 @@ impl ClientHandle {
         Ok(pending)
     }
 
+    /// Sends `request` and waits for its answer. One with a `place` goes once
+    /// everything given before it has gone.
     fn request_response(
         &self,
         request: ClientRequest,
+        place: Option<Place>,
     ) -> Result<Option<crate::model::TerminalSession>, StartFailure> {
         let disconnected = "Chat is disconnected; exact reattachment is required";
+        if let Some(place) = &place {
+            place.reach();
+        }
         if !self.is_connected() {
             return Err(disconnected.into());
         }
@@ -3067,7 +3089,9 @@ impl ClientHandle {
                 },
             );
         }
-        let result = transmit(&self.inner.wire, &self.inner.proof, id, request)
+        let sent = transmit(&self.inner.wire, &self.inner.proof, id, request);
+        drop(place);
+        let result = sent
             .map_err(|error| {
                 if awaits_prompt_receipt {
                     super::failure::delivery::LOST_DELIVERY_OUTCOME.into()
@@ -3094,7 +3118,7 @@ impl ClientHandle {
         result
     }
     fn request(&self, request: ClientRequest) -> Result<(), String> {
-        self.request_response(request)
+        self.request_response(request, None)
             .map(|_| ())
             .map_err(|failure| failure.message)
     }
@@ -3103,9 +3127,12 @@ impl ClientHandle {
     /// Credentials stay entirely within the host's native/PTY execution context.
     pub fn return_terminal(&self) -> Result<crate::model::TerminalSession, StartFailure> {
         let terminal = self
-            .request_response(ClientRequest::ChatReturnTerminal {
-                chat_id: self.inner.id,
-            })?
+            .request_response(
+                ClientRequest::ChatReturnTerminal {
+                    chat_id: self.inner.id,
+                },
+                None,
+            )?
             .ok_or("Daemon did not return the exact replacement terminal")?;
         if terminal.continuity.live_proof().as_ref() != Some(&self.inner.proof) {
             return Err("Replacement terminal has no matching daemon ownership proof".into());
@@ -3265,22 +3292,36 @@ impl ClientHandle {
     /// describes, so that sending it again after an unknown outcome cannot
     /// deliver it twice.
     pub fn send_once(&self, command: Command, key: super::DeliveryKey) -> Result<(), String> {
-        self.send_once_with_receipt(command, key)
+        self.send_from(self.place(), command, Some(key))
             .map_err(|failure| failure.message)
     }
 
-    /// Keeps the daemon's admission classification with a refused delivery.
-    pub fn send_once_with_receipt(
+    /// Takes a command's place in the order this connection writes them.
+    /// Taken where the command is given, it holds that order however late the
+    /// thread that sends it runs.
+    pub fn place(&self) -> Place {
+        self.inner.places.take()
+    }
+
+    /// Sends `command` from `place`, after everything given before it, and
+    /// once under `key` where it has one, as [`Self::send_once`] does. Keeps
+    /// the daemon's admission classification with a refused delivery.
+    pub fn send_from(
         &self,
+        place: Place,
         command: Command,
-        key: super::DeliveryKey,
+        key: Option<super::DeliveryKey>,
     ) -> Result<(), StartFailure> {
-        self.request_response(ClientRequest::ChatDeliver {
-            chat_id: self.inner.id,
-            command,
-            delivery: key,
-        })
-        .map(|_| ())
+        let chat_id = self.inner.id;
+        let request = match key {
+            Some(delivery) => ClientRequest::ChatDeliver {
+                chat_id,
+                command,
+                delivery,
+            },
+            None => ClientRequest::ChatCommand { chat_id, command },
+        };
+        self.request_response(request, Some(place)).map(|_| ())
     }
     pub fn known_append(&self, previous: &Arc<super::Item>, current: &Arc<super::Item>) -> bool {
         self.inner
