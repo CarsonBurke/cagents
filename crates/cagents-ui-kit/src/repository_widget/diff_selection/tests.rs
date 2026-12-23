@@ -2,7 +2,6 @@
 //! view as the pointer and keyboard would drive it.
 use super::*;
 use crate::diff_view::build_diff;
-use crate::text_selection::document::Document as _;
 use cosmic::iced::advanced::clipboard::Kind;
 use cosmic::iced::advanced::mouse;
 use cosmic::iced::keyboard::{self, key::Named};
