@@ -4,7 +4,6 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
@@ -142,8 +141,7 @@ internal fun FindField(
 @Composable
 internal fun StateChips(counts: Map<AgentState, Int>, chosen: AgentState?, onChoose: (AgentState?) -> Unit) {
     Row(
-        // The same height without chips, so what matches doesn't move up and down as the person types.
-        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).clearOfSides().padding(horizontal = 16.dp).heightIn(min = 48.dp),
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).clearOfSides().padding(horizontal = 16.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
