@@ -900,7 +900,7 @@ impl Runtime {
         full: String,
         again: Option<String>,
     ) -> Element<'static, Message> {
-        let outcome = self.finished_outcome();
+        let outcome = self.closing_outcome();
         let base = turn_state_row(
             TurnStateGlyph::Icon(outcome.icon()),
             caption,
@@ -1302,7 +1302,7 @@ impl Runtime {
             return None;
         }
         let stamp = self.finished_stamp.as_ref()?;
-        let caption = self.finished_outcome().caption(&stamp.when);
+        let caption = self.closing_outcome().caption(&stamp.when);
         // A chat the provider will run again by itself is not done.
         let again = schedule::again(&self.snapshot.schedule, chat::now_ms().unwrap_or_default());
         // What failed it is drawn right above, and says so.
@@ -1469,6 +1469,17 @@ impl Runtime {
                 self.reported_errors()
                     .any(|error| !self.expected_remote_close_error(error)),
             )
+    }
+
+    /// [`Self::finished_outcome`] as the closing row says it. A turn that a
+    /// usage limit cut short only stopped, while the chat goes on by itself.
+    pub(in crate::app::chat_ui) fn closing_outcome(&self) -> TurnOutcome {
+        match self.finished_outcome() {
+            TurnOutcome::FinishedWithError | TurnOutcome::Failed if self.goes_on_after_limit() => {
+                TurnOutcome::Stopped
+            }
+            outcome => outcome,
+        }
     }
 
     /// The errors this conversation reports as its state: its own and its

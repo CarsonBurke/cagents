@@ -2579,21 +2579,9 @@ fn preview_window_key(provider: Provider, window: &UsageWindow) -> String {
     format!("window:{key}")
 }
 
-fn preview_row_included(
-    provider: Provider,
-    snapshot: &UsageSnapshot,
-    now: Millis,
-    selected: Option<&Vec<String>>,
-    key: &str,
-) -> bool {
-    selected.map_or_else(
-        || {
-            snapshot
-                .lead_window(now)
-                .is_some_and(|window| preview_window_key(provider, window) == key)
-        },
-        |rows| rows.iter().any(|row| row == key),
-    )
+/// Whether the reader chose the row `key` for the status bar.
+fn preview_row_included(selected: Option<&Vec<String>>, key: &str) -> bool {
+    selected.is_some_and(|rows| rows.iter().any(|row| row == key))
 }
 
 /// What the reader knows a saved status-bar row as, for one the account no
@@ -3128,6 +3116,9 @@ pub(super) struct AccountGauge {
     /// what is left, or what is used.
     pub fraction: f32,
     pub tone: ChipTone,
+    /// Whether the account has nothing left, also where that was read long
+    /// ago.
+    pub out: bool,
     /// The ring's window and figure, such as `Weekly: 4% left`, for a
     /// reader who hears the ring rather than sees it.
     pub label: String,
@@ -3306,6 +3297,7 @@ fn account_gauge(
     Some(AccountGauge {
         fraction,
         tone,
+        out: limited || tone == ChipTone::Exhausted,
         label,
         rows,
         notes,

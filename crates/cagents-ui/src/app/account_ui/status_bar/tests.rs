@@ -88,15 +88,127 @@ fn places(element: Element<'_, Message>, width: f32) -> Vec<(String, f64, f64)> 
 #[test]
 fn the_bar_names_the_account_of_the_chat_in_front_and_when_it_resets() {
     let mut app = app();
-    let id = account(&mut app, Provider::Claude, 1, 0.41);
+    let id = account(&mut app, Provider::Claude, 1, 0.85);
     chat_on(&mut app, &id);
     assert_eq!(named(&app), (Some(id.clone()), Vec::new()));
     let segment = app.segment(app.account_ui.account(&id).unwrap(), true, NOW);
     assert_eq!(segment.agent, Some(Provider::Claude.label()));
     assert_eq!(segment.figures.len(), 1);
-    assert_eq!(segment.figures[0].words(), "59% left · resets in 1h 00m");
+    assert_eq!(segment.figures[0].words(), "15% left · resets in 1h 00m");
     let heard = spoken(&app, 900.0).unwrap();
-    assert!(heard.contains("59% left · resets in 1h 00m"), "{heard}");
+    assert!(heard.contains("15% left · resets in 1h 00m"), "{heard}");
+}
+
+/// An account with plenty left is no news, unless the reader chose its
+/// figures for the bar.
+#[test]
+fn an_account_with_plenty_left_is_in_the_bar_only_where_the_reader_put_it() {
+    let mut app = app();
+    let id = account(&mut app, Provider::Claude, 1, 0.41);
+    chat_on(&mut app, &id);
+    assert_eq!(named(&app), (None, Vec::new()));
+    assert_eq!(spoken(&app, 900.0).as_deref(), Some("Accounts"));
+    let rows = |app: &mut Cagents, rows| {
+        app.settings
+            .usage_preview_rows
+            .insert(Provider::Claude.executable().to_owned(), rows);
+    };
+    rows(&mut app, vec!["window:session".into()]);
+    assert_eq!(named(&app), (Some(id), Vec::new()));
+    let heard = spoken(&app, 900.0).unwrap();
+    assert!(heard.contains("59% left"), "{heard}");
+    rows(&mut app, Vec::new());
+    assert_eq!(named(&app), (None, Vec::new()));
+}
+
+/// A live chat in front on `id`'s account, in a window wide enough for its
+/// composer to name that.
+fn live_chat_on(app: &mut Cagents, card: CardId, id: &AccountId) {
+    let account = app.account_ui.account(id).unwrap().account.clone();
+    let session = crate::chat::fresh_session(
+        account.provider,
+        crate::model::TerminalId::new(),
+        "/w".into(),
+        &account,
+    )
+    .unwrap();
+    runtime(app, card).session.launch.recipe = session.launch.recipe;
+    let _ = app.workspace.resize_viewport(1_200.0);
+    let _ = app.workspace.focus(card);
+    app.note_agent_in_front();
+    assert_eq!(
+        app.workspace.visibility(card),
+        Some(VisibilityClass::Visible)
+    );
+}
+
+fn runtime(app: &mut Cagents, card: CardId) -> &mut crate::app::chat_ui::Runtime {
+    match app.cards.get_mut(&card) {
+        Some(CardRuntime::Chat(runtime)) => runtime,
+        _ => panic!("a chat"),
+    }
+}
+
+/// The line above a chat's composer says that its account is out, so the bar
+/// doesn't. Every account the line doesn't speak for stays in the bar, and
+/// the popup lists them all.
+#[test]
+fn an_account_a_chat_in_view_says_is_out_is_not_in_the_bar_too() {
+    let mut app = app();
+    let card = crate::app::chat_ui::tests::live_chat_for_provider(&mut app, Provider::Claude, None);
+    let front = account(&mut app, Provider::Claude, 1, 1.0);
+    let other = account(&mut app, Provider::Claude, 2, 1.0);
+    let codex = account(&mut app, Provider::Codex, 3, 1.0);
+    chat_on(&mut app, &other);
+    chat_on(&mut app, &codex);
+    live_chat_on(&mut app, card, &front);
+    let listed = |app: &Cagents| {
+        let mut low = named(app).1;
+        low.sort_by_key(|id| *id != other);
+        (named(app).0, low)
+    };
+    assert_eq!(
+        listed(&app),
+        (Some(front.clone()), vec![other.clone(), codex.clone()]),
+        "nothing else says it"
+    );
+    runtime(&mut app, card).wait_for_usage_for_test(SaidOut::Own);
+    assert_eq!(listed(&app), (None, vec![other.clone(), codex.clone()]));
+    runtime(&mut app, card).wait_for_usage_for_test(SaidOut::Every);
+    assert_eq!(listed(&app), (None, vec![codex]));
+    assert!(
+        app.low_accounts_in_use()
+            .iter()
+            .any(|account| account.id == front)
+    );
+    // Put there by the reader, it stays.
+    app.settings.usage_preview_rows.insert(
+        Provider::Claude.executable().to_owned(),
+        vec!["window:session".into()],
+    );
+    assert_eq!(named(&app).0, Some(front));
+}
+
+/// The composer names the account of the chat in view, so the bar right
+/// below names its agent and what is left.
+#[test]
+fn the_bar_leaves_out_an_address_the_composer_shows() {
+    let mut app = app();
+    let card = crate::app::chat_ui::tests::live_chat_for_provider(&mut app, Provider::Claude, None);
+    let id = account(&mut app, Provider::Claude, 1, 0.9);
+    live_chat_on(&mut app, card, &id);
+    let name = app
+        .account_ui
+        .display_name(app.account_ui.account(&id).unwrap());
+    let heard = spoken(&app, 1_500.0).unwrap();
+    let agent = Provider::Claude.label();
+    assert_eq!(
+        heard,
+        format!("Accounts: {agent} 10% left · resets in 1h 00m")
+    );
+    app.settings.composer_status_bar.account = false;
+    let heard = spoken(&app, 1_500.0).unwrap();
+    assert!(heard.contains(&name), "{heard}");
 }
 
 /// The bar shows the limit that will stop the agent first, with that same
@@ -138,12 +250,12 @@ fn another_account_is_named_only_while_it_is_in_use_and_nearly_out() {
     // Nothing runs on the other two, and new chats start elsewhere.
     let default = app.account_ui.account(&front).unwrap().account.clone();
     app.choose_accounts_for_test(|registry| registry.set_default(&default));
-    assert_eq!(named(&app), (Some(front.clone()), Vec::new()));
+    assert_eq!(named(&app), (None, Vec::new()));
     chat_on(&mut app, &other);
     assert_eq!(named(&app), (Some(other.clone()), Vec::new()));
     let _ = app.workspace.focus(front_card);
     app.note_agent_in_front();
-    assert_eq!(named(&app), (Some(front.clone()), vec![other.clone()]));
+    assert_eq!(named(&app), (None, vec![other.clone()]));
     // The one with the least left comes first, and one that is out before
     // any that is low.
     chat_on(&mut app, &idle);
@@ -185,7 +297,7 @@ fn one_login_in_two_homes_is_named_once() {
 fn the_bar_keeps_the_last_agents_account_while_another_kind_of_pane_is_in_front() {
     let mut app = app();
     let first = account(&mut app, Provider::Claude, 1, 0.41);
-    let second = account(&mut app, Provider::Codex, 2, 0.2);
+    let second = account(&mut app, Provider::Codex, 2, 0.9);
     chat_on(&mut app, &first);
     let last = chat_on(&mut app, &second);
     drop(app.update(Message::AccountUi(Action::OpenPane)));
@@ -205,28 +317,25 @@ fn an_account_with_no_figures_is_named_without_one() {
     chat_on(&mut app, &id);
     let segment = app.segment(app.account_ui.account(&id).unwrap(), true, NOW);
     assert!(segment.figures.is_empty());
+    app.settings.usage_preview_rows.insert(
+        Provider::Claude.executable().to_owned(),
+        vec!["window:session".into()],
+    );
     let heard = spoken(&app, 900.0).unwrap();
+    assert!(heard.starts_with("Accounts: "), "{heard}");
     assert!(!heard.contains("Checking"), "{heard}");
 }
 
 #[test]
-fn with_no_agent_in_front_the_bar_says_only_whether_an_account_is_low() {
+fn with_no_agent_in_front_the_bar_names_only_an_account_that_is_low() {
     let mut app = app();
     assert_eq!(spoken(&app, 900.0), None, "no account, no control");
     let id = account(&mut app, Provider::Codex, 1, 0.2);
-    assert_eq!(
-        spoken(&app, 900.0).as_deref(),
-        Some("Accounts: No account is running low")
-    );
-    // One that nothing runs on is no warning, but the claim would be false.
-    let idle = account(&mut app, Provider::Claude, 2, 0.97);
+    assert_eq!(spoken(&app, 900.0).as_deref(), Some("Accounts"));
+    // One that nothing runs on is no warning.
+    account(&mut app, Provider::Claude, 2, 0.97);
     assert_eq!(named(&app), (None, Vec::new()));
     assert_eq!(spoken(&app, 900.0).as_deref(), Some("Accounts"));
-    // Nor is it made while one account's figures aren't known.
-    app.account_ui.set_session_usage_fixture(&idle, None);
-    assert_eq!(spoken(&app, 900.0).as_deref(), Some("Accounts"));
-    app.account_ui.set_session_usage_fixture(&id, None);
-    assert_eq!(spoken(&app, 900.0).as_deref(), Some("Accounts"),);
     // New chats start on it, so it matters though none is open.
     let default = app.account_ui.account(&id).unwrap().account.clone();
     app.choose_accounts_for_test(|registry| registry.set_default(&default));
@@ -300,7 +409,7 @@ fn the_devices_figures_stay_in_the_bar_from_1200_pixels_up() {
     use crate::device_stats::{Cpu, DeviceStats, Disk, Memory};
 
     let mut app = app();
-    let front = account(&mut app, Provider::Claude, 1, 0.41);
+    let front = account(&mut app, Provider::Claude, 1, 0.85);
     let low = account(&mut app, Provider::Codex, 2, 0.9);
     for id in [&front, &low] {
         let account = app.account_ui.account(id).unwrap().account.clone();

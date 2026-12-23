@@ -2993,6 +2993,29 @@ impl Cagents {
         }
     }
 
+    /// What `id`'s tab marks. A chat that is out of usage says so in the
+    /// sidebar and above its composer, so its tab does only where neither is
+    /// in sight: the folded sidebar speaks for whole projects.
+    fn tab_attention(&self, id: CardId) -> sidebar::AttentionSummary {
+        let attention = self.sidebar_state.card_attention(id);
+        if attention.limited == 0 {
+            return attention;
+        }
+        let row = self.projects_sidebar_mode() == SidebarMode::Expanded
+            && channels_holding(&self.durable.channels, id)
+                .next()
+                .is_some();
+        let line = self.workspace.visibility(id) == Some(VisibilityClass::Visible)
+            && matches!(
+                self.cards.get(&id),
+                Some(CardRuntime::Chat(runtime)) if runtime.limit_line_in_view()
+            );
+        sidebar::AttentionSummary {
+            limited: if row || line { 0 } else { attention.limited },
+            ..attention
+        }
+    }
+
     fn column_header(&self, id: CardId, focused: bool, width: f32) -> Element<'_, Message> {
         let card = self.card_state(id);
         let labels = self.card_labels(card.map(|card| &card.kind));
@@ -3132,7 +3155,7 @@ impl Cagents {
                     .into(),
             );
         }
-        if let Some(indicator) = sidebar::attention_indicator(attention) {
+        if let Some(indicator) = sidebar::attention_indicator(self.tab_attention(id)) {
             children.push(indicator);
         }
         // A shrunk tab keeps its room for the title: the switch stays in

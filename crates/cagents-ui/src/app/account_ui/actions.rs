@@ -1901,16 +1901,11 @@ impl Cagents {
                 if !known {
                     return Task::none();
                 }
-                let automatic = snapshot
-                    .lead_window(self.account_ui.now_ms)
-                    .map(|window| preview_window_key(provider, window))
-                    .into_iter()
-                    .collect();
                 let rows = self
                     .settings
                     .usage_preview_rows
-                    .entry(account.account.provider.executable().to_owned())
-                    .or_insert(automatic);
+                    .entry(provider.executable().to_owned())
+                    .or_default();
                 rows.retain(|row| row != &key);
                 if included {
                     rows.push(key);

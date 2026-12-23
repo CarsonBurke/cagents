@@ -3464,6 +3464,38 @@ impl Cagents {
             .map(|listed| &listed.catalog)
     }
 
+    /// The accounts the composer of `runtime`'s chat shows. Its ring makes
+    /// way while the line above the composer says the account is out.
+    pub(super) fn composer_accounts(&self, runtime: &Runtime) -> Option<ChatAccounts<'_>> {
+        let launch = &runtime.session.launch;
+        let mut accounts = self.chat_accounts(launch.provider, &launch.recipe)?;
+        if runtime.said_out_of_usage().is_some() {
+            accounts.gauge = accounts.gauge.filter(|gauge| !gauge.out);
+        }
+        Some(accounts)
+    }
+
+    /// Whether the composer of the chat in `card` names its account.
+    pub(in crate::app) fn composer_names_account(&self, card: CardId) -> bool {
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
+            return false;
+        };
+        self.settings.composer_status_bar.account
+            && !runtime.awaiting_admission()
+            && !runtime.closed_elsewhere
+            && FooterFit::for_width(self.chat_width(card)) != FooterFit::Tight
+            && self.composer_accounts(runtime).is_some()
+    }
+
+    /// The width the chat in `card` is drawn at.
+    fn chat_width(&self, card: CardId) -> f32 {
+        self.workspace
+            .presentation_geometry()
+            .card(card)
+            .map_or(self.workspace.viewport_width(), |card| card.width())
+            .min(super::layout::READING_COLUMN)
+    }
+
     pub(in crate::app) fn chat_view(&self, card: CardId) -> Element<'_, Message> {
         let trailing_clearance = if self.pane_shows_inspector_toggle(card) {
             crate::app::pane_inspector::TOGGLE_CLEARANCE
@@ -3479,10 +3511,7 @@ impl Cagents {
             }
             Some(CardRuntime::Chat(runtime)) => {
                 let place = self.chat_place(runtime);
-                let accounts = self.chat_accounts(
-                    runtime.session.launch.provider,
-                    &runtime.session.launch.recipe,
-                );
+                let accounts = self.composer_accounts(runtime);
                 // A draft chooses among every provider it could start on,
                 // its own first; a started conversation only among its own
                 // provider's models.
@@ -3528,11 +3557,7 @@ impl Cagents {
                     self.settings.context_usage_display,
                     self.settings.composer_status_bar,
                     &self.settings.keyboard_shortcuts,
-                    self.workspace
-                        .presentation_geometry()
-                        .card(card)
-                        .map_or(self.workspace.viewport_width(), |card| card.width())
-                        .min(super::layout::READING_COLUMN),
+                    self.chat_width(card),
                     self.body_height(),
                     trailing_clearance,
                     place,

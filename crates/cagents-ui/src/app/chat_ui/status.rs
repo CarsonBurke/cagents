@@ -290,7 +290,7 @@ impl Runtime {
                 && !silently_parked
                 && self.session.owns_codex_listener(),
             wait,
-            limited: self.usage_limit.is_some(),
+            limited: self.usage_limit.is_some() || self.goes_on_after_limit(),
             busy: snapshot.busy,
             activity: view::activity_label(snapshot),
             finished: snapshot.finished_at.map(|at| {

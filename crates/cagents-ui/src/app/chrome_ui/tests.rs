@@ -3003,3 +3003,56 @@ fn the_tabs_chat_switch_says_why_it_is_unavailable() {
     let (app, card, _directory) = super::super::tests::live_codex_view_app();
     assert_eq!(switch(&app, card), (true, None));
 }
+
+/// A chat's tab says that it is out of usage only where neither its row in
+/// the sidebar nor the line above its composer does.
+#[test]
+fn a_tab_marks_a_usage_limit_only_where_nothing_else_in_sight_does() {
+    use super::super::chat_ui::{limit_wait::SaidOut, tests::live_chat_for_provider};
+    use crate::model::{ChannelId, ChannelTitleSource, ProjectChannel, ProjectId};
+
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let card = live_chat_for_provider(&mut app, crate::agent::Provider::Claude, None);
+    let _ = app.workspace.resize_viewport(1_200.0);
+    let _ = app.workspace.focus(card);
+    app.sidebar_state.set_card_activity(
+        card,
+        crate::agent::Activity::new(
+            crate::agent::Provider::Claude,
+            crate::agent::ActivityState::Idle,
+        ),
+    );
+    app.sidebar_state.set_card_limited(card, true);
+    let marked = |app: &Cagents| app.tab_attention(card).limited != 0;
+    Arc::make_mut(&mut app.durable).channels.clear();
+    app.set_projects_collapsed(false);
+    assert!(marked(&app), "a chat in no channel has no row");
+
+    Arc::make_mut(&mut app.durable)
+        .channels
+        .push(ProjectChannel {
+            id: ChannelId::new(),
+            project_id: ProjectId::new(),
+            title: "Webhook retries".into(),
+            title_source: ChannelTitleSource::Manual,
+            ordinal: 0,
+            shared: false,
+            focused: Some(card),
+            cards: vec![card],
+            checkout: None,
+        });
+    assert!(!marked(&app), "its row says it");
+    app.set_projects_collapsed(true);
+    assert!(marked(&app), "the folded sidebar doesn't say which chat");
+
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
+        panic!("a chat");
+    };
+    runtime.wait_for_usage_for_test(SaidOut::Own);
+    assert!(!marked(&app), "the line above its composer says it");
+    assert_ne!(
+        app.sidebar_state.card_attention(card).limited,
+        0,
+        "the sidebar keeps its mark"
+    );
+}
