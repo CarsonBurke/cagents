@@ -561,6 +561,11 @@ a cut link does once SSH notices, and refuses new ones while it exists.
 `freeze` instead stops open connections carrying anything either way until it
 is removed.
 
+To have SSH turn the connection away for what it can't ask, write what it
+would print to `devices/fixture-device/refuses`, such as `Host key
+verification failed.` or `me@fixture-device: Permission denied
+(publickey,password).`
+
 To make one connection silently lose replies, write the number of initial
 reply bytes to keep in `devices/fixture-device/blackhole-next-after-bytes`
 before opening it. The next SSH stream consumes the marker, forwards that

@@ -258,6 +258,8 @@ pub enum Action {
     CardMenu(CardRef),
     OpenDestination(CardRef, Destination),
     OpenUrl(CardRef, String),
+    /// Chooses a folder to open as a project, where none is open.
+    OpenFolder,
     FocusSession(CardRef, TerminalId),
     /// Drafts a chat about the card's pull request, of this number, whose
     /// agent the person closed.
@@ -300,6 +302,7 @@ pub enum Effect {
         url: String,
     },
     OpenUrl(String),
+    OpenFolder,
     FocusSession(TerminalId),
     /// Draft a chat about pull request `number`, in its worktree if it has
     /// one, for the person to send.
@@ -782,6 +785,7 @@ impl State {
                 self.close_card_menu(&card);
                 Some(Effect::OpenUrl(url))
             }
+            Action::OpenFolder => Some(Effect::OpenFolder),
             Action::FocusSession(card, id) => {
                 if !self
                     .item(&card)?
@@ -1201,6 +1205,9 @@ impl State {
                 .detail(
                     "Open a Git project and its worktrees, branches and pull requests appear here.",
                 )
+                .action(crate::ui_controls::open_folder(
+                    (!modal_open).then_some(Action::OpenFolder),
+                ))
                 .into(),
             Some(_) => match self.layout {
                 Layout::Board => self.board_view(width),

@@ -91,7 +91,7 @@ pub use list_row::{ListRow, list_row, row_label};
 pub use option_row::{OptionRow, inline_tag, option_check, option_row, option_row_style};
 pub use owned::owned;
 pub use pane_toolbar::{PaneToolbar, field_toolbar, pane_toolbar};
-pub use placeholder::{Placeholder, placeholder};
+pub use placeholder::{Placeholder, open_folder, placeholder};
 #[cfg(test)]
 pub(crate) use popover::focuses;
 pub(crate) use popover::whole_pixel_surface;

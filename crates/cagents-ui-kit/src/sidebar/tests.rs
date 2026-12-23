@@ -62,7 +62,7 @@ fn worktree_group_row(
 }
 
 fn empty(state: &SidebarState, compact: bool, modal_open: bool) -> Element<'static, SidebarAction> {
-    super::empty(&state.nav, compact, modal_open)
+    super::empty(&state.nav, compact, modal_open, false)
 }
 
 #[test]
@@ -10509,6 +10509,7 @@ fn no_two_controls_in_one_frame_share_an_identity() {
                     external_editors: SharedRevisioned::default(),
                     file_management: false,
                     device: None,
+                    beside_start_page: false,
                 };
                 for selection in &selections {
                     for controls_expanded in [false, true] {
@@ -15796,6 +15797,12 @@ fn every_pane_state_offers_its_action_under_an_accessible_name() {
                 .any(|label| label == expected || label.starts_with(&format!("{expected} · "))),
             "the empty state's action must be named {expected:?}"
         );
+    }
+
+    // The start page has the button, so the list beside it has only words.
+    for compact in [false, true] {
+        let beside = super::empty(&SidebarState::default().nav, compact, false, true);
+        assert_eq!(button_labels(beside), Vec::<String>::new());
     }
 }
 

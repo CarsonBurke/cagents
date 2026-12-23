@@ -169,6 +169,9 @@ impl Cagents {
                 Ok(url) if matches!(url.scheme(), "https" | "http") => self.open_clicked_link(url),
                 _ => Task::none(),
             },
+            Effect::OpenFolder => {
+                self.dispatch(Message::Sidebar(SidebarAction::OpenRepositoryPicker))
+            }
             // Session links find the session in whichever window shows it.
             Effect::FocusSession(session) => {
                 self.handle_chat_ui(chat_ui::Action::OpenSession(session.to_string()))

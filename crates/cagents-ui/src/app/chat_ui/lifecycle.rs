@@ -218,10 +218,20 @@ impl Cagents {
         self.new_chat_harness(None).provider
     }
 
-    /// Moves untouched private drafts off providers Accounts now finds missing.
-    /// Shared drafts keep their provider because another window may have
-    /// unsent work. Their composers offer a model change instead (#4507).
-    pub(in crate::app) fn move_drafts_off_missing_providers(&mut self) -> Task<Message> {
+    /// Whether every agent this window could start a conversation on is known
+    /// to be missing or signed out, so a new one would lead nowhere.
+    pub(in crate::app) fn no_agent_usable(&self) -> bool {
+        Provider::ALL
+            .into_iter()
+            .filter(|provider| provider.has_native_chat() && self.account_ui.uses(*provider))
+            .all(|provider| self.account_ui.readiness(provider).is_unusable())
+    }
+
+    /// Moves untouched private drafts off providers Accounts now finds
+    /// missing, or signed out while another is ready. Shared drafts keep their
+    /// provider because another window may have unsent work. Their composers
+    /// offer a model change instead (#4507).
+    pub(in crate::app) fn move_drafts_off_unusable_providers(&mut self) -> Task<Message> {
         let drafts = self
             .cards
             .iter()
@@ -233,27 +243,33 @@ impl Cagents {
         Task::batch(
             drafts
                 .into_iter()
-                .map(|card| self.move_draft_off_missing_provider(card)),
+                .map(|card| self.move_draft_off_unusable_provider(card)),
         )
     }
 
-    /// Moves a private draft whose CLI is missing if the window can establish
-    /// that it has no text, attachments, explicit options, or pending start.
-    pub(super) fn move_draft_off_missing_provider(&mut self, card: CardId) -> Task<Message> {
+    /// Moves a private draft whose CLI is missing, or signed out while another
+    /// is ready, if the window can establish that it has no text, attachments,
+    /// explicit options, or pending start.
+    pub(super) fn move_draft_off_unusable_provider(&mut self, card: CardId) -> Task<Message> {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
             return Task::none();
         };
         let provider = runtime.session.launch.provider;
         if !runtime.is_draft()
             || draft_choice::get(&runtime.session).is_some()
-            || !self.account_ui.cli_missing(provider)
+            || runtime.draft_mode_chosen
+            || !self.account_ui.readiness(provider).is_unusable()
             || !self.chat_is_unused(card)
             || self.pane_is_shared(card)
         {
             return Task::none();
         }
         match self.default_chat_provider() {
-            Some(replacement) if replacement != provider => {
+            Some(replacement)
+                if replacement != provider
+                    && (self.account_ui.cli_missing(provider)
+                        || self.account_ui.readiness(replacement).is_ready()) =>
+            {
                 self.move_untouched_draft(card, replacement)
             }
             _ => Task::none(),
@@ -294,7 +310,7 @@ impl Cagents {
         let mut session = match fresh_chat_session(provider, id, directory, &account, movable) {
             Ok(session) => session,
             Err(error) => {
-                tracing::debug!(%card, %error, "kept a draft on a missing provider");
+                tracing::debug!(%card, %error, "kept a draft on a provider that can't answer");
                 return Task::none();
             }
         };
@@ -326,28 +342,6 @@ impl Cagents {
         self.clear_chat_account_recovery(card);
         self.replace_chat_conversation(card, session);
         Task::batch([self.load_draft_details(target), self.save_snapshot_soon()])
-    }
-
-    /// What the start page says when no provider can start a conversation:
-    /// each one is turned off or, as Accounts found, missing on this
-    /// window's device.
-    pub(in crate::app) fn no_chat_provider_note(&self) -> Option<String> {
-        if self.available_chat_provider().is_some() {
-            return None;
-        }
-        if !Provider::ALL
-            .into_iter()
-            .any(|provider| provider.has_native_chat() && self.account_ui.uses(provider))
-        {
-            return Some(
-                "Every agent is turned off. Turn one on in Settings to start a conversation."
-                    .into(),
-            );
-        }
-        Some(format!(
-            "No agent you use is installed on {}. Install one there, such as Claude Code or Codex, then open Accounts to check again.",
-            conversation_place()
-        ))
     }
 
     /// A start the daemon refused because its provider isn't installed, in
@@ -429,6 +423,9 @@ impl Cagents {
                 self.shared_views.creating_default = None;
                 task
             }
+            // With every agent missing or signed out, the start page says how
+            // to get one going; a composer nothing can answer would hide it.
+            settings::DefaultPane::NativeChat if self.no_agent_usable() => Task::none(),
             settings::DefaultPane::NativeChat => self.new_native_chat_with_lifetime(
                 self.preferred_chat_provider(),
                 Some(directory),

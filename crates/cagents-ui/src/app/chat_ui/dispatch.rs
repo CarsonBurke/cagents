@@ -3680,7 +3680,7 @@ impl Cagents {
                 if matches!(self.cards.get(&target.card),
                     Some(CardRuntime::Chat(runtime)) if runtime.target == target)
                 {
-                    return self.move_draft_off_missing_provider(target.card);
+                    return self.move_draft_off_unusable_provider(target.card);
                 }
             }
             Action::CopyQueued(target, source) => {
