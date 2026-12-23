@@ -1774,12 +1774,12 @@ mod tests {
         report_activity(&mut app, chat, ActivityState::Working);
         assert_eq!(counted(&app), (0, 0));
 
+        // A run that failed counts once it is over, until it is tried again.
         let failed = [(chat, crate::sidebar::Failure::Failed)];
         app.sidebar_state.set_failures(failed.into());
-        app.sync_decision_inbox_for(chat, session);
+        report_activity(&mut app, chat, ActivityState::Idle);
         assert_eq!(counted(&app), (0, 1));
-        app.sidebar_state.set_failures(Default::default());
-        app.sync_decision_inbox_for(chat, session);
+        report_activity(&mut app, chat, ActivityState::Working);
         assert_eq!(counted(&app), (0, 0));
         assert!(!app.decision_inbox_outdated_by(chat, session));
     }
