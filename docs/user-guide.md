@@ -1089,7 +1089,8 @@ project you open, still off until you turn it on.
 They never race you. You can answer a prompt at any time, and if you answer
 first, the automation's answer is dropped. A prompt has no time limit: when many
 arrive at once, they wait their turn. One is left for you when the automation
-can't tell what you'd want, and when it was already waiting as you turned the
+can't tell what you'd want, when it asks about more than a run can read, such as
+a very large patch, and when it was already waiting as you turned the
 automation on. When a run fails, or is ended because it made no progress for six
 minutes, its prompts wait a minute and are then tried one at a time in a new
 conversation, taking turns with new prompts. While runs keep failing, as in an

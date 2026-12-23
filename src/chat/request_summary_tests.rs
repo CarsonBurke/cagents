@@ -287,6 +287,17 @@ fn a_codex_approval_reads_as_its_command_not_its_reason() {
         summary(&patch).as_deref(),
         Some("Edit src/invoice.rs (+1 more)")
     );
+    // A reason that looks like a path isn't one of the files, and a file's
+    // name may hold spaces.
+    let one_word = request(
+        RequestKind::Approval,
+        "File change approval",
+        "Cleanup.\n/work/shop/src/old invoice.rs\n\n```diff\n-old\n```",
+    );
+    assert_eq!(
+        summary(&one_word).as_deref(),
+        Some("Edit src/old invoice.rs")
+    );
     let child_patch = request(
         RequestKind::Approval,
         "Child agent \u{b7} File change approval",

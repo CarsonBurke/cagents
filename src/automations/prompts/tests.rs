@@ -330,6 +330,43 @@ fn the_prompt_fences_untrusted_text_and_lists_what_can_be_chosen() {
 }
 
 #[test]
+fn a_prompt_too_long_to_read_whole_is_only_ever_refused_or_left() {
+    let mut request = approval();
+    request.description = format!("{}é tail", "x".repeat(MAX_DETAILS_BYTES - 1));
+    let context = PromptContext {
+        reference: "P1".into(),
+        request: request.clone(),
+        provider: Provider::Codex,
+        directory: "/work/tree".into(),
+        permission_mode: None,
+        title: None,
+        task: None,
+        transcript: String::new(),
+    };
+    let text = input(&[context]);
+    assert!(text.len() < MAX_DETAILS_BYTES + 8 * 1024);
+    assert!(text.contains("refuse or defer this prompt"));
+    assert!(!text.contains("tail"));
+
+    // Whatever it answers, what it couldn't read isn't granted.
+    let allow = verdict(
+        r#"{"prompts": [{"ref": "P1", "decision": "answer", "action": "allow", "reason": "Fine."}]}"#,
+    );
+    let left = resolve(&request, &allow).unwrap();
+    assert_eq!((left.outcome, left.answer), (Outcome::Deferred, None));
+    let deny = verdict(
+        r#"{"prompts": [{"ref": "P1", "decision": "answer", "action": "deny", "reason": "No."}]}"#,
+    );
+    assert_eq!(resolve(&request, &deny).unwrap().outcome, Outcome::Denied);
+
+    request.description.truncate(MAX_DETAILS_BYTES - 1);
+    assert_eq!(
+        resolve(&request, &allow).unwrap().outcome,
+        Outcome::Approved
+    );
+}
+
+#[test]
 fn only_an_agent_that_can_only_read_may_answer_prompts() {
     let mode = read_only_mode(Provider::Codex).unwrap();
     Provider::Codex.check_permission_mode(mode).unwrap();

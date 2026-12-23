@@ -388,14 +388,23 @@ fn approval(request: &Request, directory: Option<&Path>) -> Read {
     };
     match fence {
         // An edit's patch does not say which file it is for; the lines
-        // before it name each one.
+        // just before it name each one, and all alike, absolute or not: a
+        // reason above them, such as "Cleanup.", can look like a path too.
         Some(("diff", _)) => {
-            let paths: Vec<&str> = prose_text
+            let mut lines = prose_text
+                .trim_end()
                 .lines()
+                .rev()
                 .map(str::trim)
-                .filter(|line| looks_like_path(line))
+                .peekable();
+            let absolute = lines.peek().is_some_and(|last| last.starts_with('/'));
+            let paths: Vec<&str> = lines
+                .take_while(|line| match absolute {
+                    true => line.starts_with('/'),
+                    false => looks_like_path(line) && !line.starts_with('/'),
+                })
                 .collect();
-            match paths.split_first() {
+            match paths.split_last() {
                 Some((first, rest)) => {
                     // Codex titles the request, not the tool; a child
                     // agent's keeps the name of the agent asking.
