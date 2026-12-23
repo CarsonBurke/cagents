@@ -124,6 +124,32 @@ fn a_daemon_refusal_reaches_a_person_as_its_own_sentence() {
     assert_eq!(other.reason(), "could not connect to the daemon: refused");
 }
 
+/// A stopping daemon's refusal is its own explanation: neither the CLI nor a
+/// window shows it with the transport's code, whatever advice follows it.
+#[test]
+fn a_stopping_daemons_refusal_shows_only_its_sentence() {
+    use cagents::terminal_ipc::{DAEMON_DRAINING, ProtocolErrorCode};
+    let refused = |code, message: String| {
+        ControlError::Remote {
+            code,
+            message,
+            retryable: false,
+        }
+        .to_string()
+    };
+    let advised = format!("{DAEMON_DRAINING} Run `cagents daemon status` to check progress.");
+    for message in [DAEMON_DRAINING.to_owned(), advised] {
+        assert_eq!(
+            refused(ProtocolErrorCode::TerminalUnavailable, message.clone()),
+            message
+        );
+    }
+    assert_eq!(
+        refused(ProtocolErrorCode::TerminalUnavailable, "gone".into()),
+        "daemon rejected the request (TerminalUnavailable): gone"
+    );
+}
+
 /// Every caller that formats a refusal (CLI, tray, stop dialog, update)
 /// shows a busy daemon as busy, not as a rejected request with an
 /// internal-error code. Anything else keeps its code.

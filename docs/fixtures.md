@@ -31,8 +31,10 @@ person.
 | A saved Claude conversation the reader steered, to resume | [`tests/fixtures/claude-steered-history.py`](../tests/fixtures/claude-steered-history.py)` PROJECT`, run in a session's fixture with `scripts/native-evidence env python3 ...`; the steer is saved as Claude Code saves one, as an attachment rather than a message |
 | A long saved chat for paging backward and forward | [`tests/fixtures/claude-long-history.py`](../tests/fixtures/claude-long-history.py)` PROJECT`, run through `scripts/native-evidence env python3 ...`; 260 numbered exchanges exceed the retained history window |
 | Many agents at once: eight Claude chats streaming for ten minutes, three side by side | [`tests/fixtures/streaming-chats-scene.sh`](performance.md#many-streaming-chats); its header lists its commands |
+| The Agents view with an agent in every group, one with helpers still at work, then with many finished chats | [`tests/fixtures/agents-view-scene.sh`](../tests/fixtures/agents-view-scene.sh); its header lists its commands |
 | Answered Claude exchanges folding under their Worked for line, with a background helper that is still working, Find inside a fold, or a long conversation going on below a reader who has scrolled back: the helper finishing, and messages arriving after a turn they steered, with what moved on screen printed | [`tests/fixtures/worked-fold-scene.sh`](../tests/fixtures/worked-fold-scene.sh)` [reading]`; in a remote `pair`, a steps file containing `CAGENTS_EVIDENCE_TASK=$task "$tool/tests/fixtures/worked-fold-scene.sh" reading`. Its header lists its shots |
 | A Codex chat that answers offline, with tool rows, subagent errors or terminal escapes | A [Codex peer](#an-offline-codex), installed by `native-evidence start SIDE --codex PEER` |
+| A chat whose account runs out in the middle of a turn | [`tests/fixtures/account-continue-scene.sh`](../tests/fixtures/account-continue-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows`; its header says what it sets up and shoots |
 | New Codex chats choosing between two accounts, or leaving a default whose allowance is spent (`SPENT_DEFAULT=1`) | [`tests/fixtures/account-route-scene.sh`](../tests/fixtures/account-route-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows`; its header says what it sets up and shoots |
 | Real Codex app-server ownership, saved-history loading or socket behaviour | [An isolated real executable](#a-real-codex-in-the-fixture), selected by `native-evidence start SIDE --codex-executable /absolute/path/to/codex` |
 | The status bar's phone popover: paired phones, a connected phone, Tailscale up or down, no SSH server | [The phone host marker](#phone-connection-states), `home/.cagents-fixture-mobile-host`, and the fixture HOME's own `.ssh/authorized_keys` |
@@ -40,10 +42,12 @@ person.
 | A conversation whose restart the update stopped | [The stopped-restart marker](#a-conversation-the-update-stopped), `home/.cagents-fixture-update-stopped` |
 | An Oh My Pi chat whose subagents failed with oversized diagnostics, one retained in full and one only as a preview | [The offline OMP peer](#an-offline-oh-my-pi), installed by `native-evidence start SIDE --omp` |
 | An offline ACP agent shaped like Antigravity or Muse, with tools, approvals, stops, saved sessions and sign-in failures | [`tests/fixtures/fake-acp-agent.py`](#an-offline-acp-agent) |
+| What chats are called in their tabs, the sidebar and Resume: one asked something longer than a title, an empty one beside it, and Muse conversations, which Muse names with random words | [`tests/fixtures/chat-names-scene.sh`](../tests/fixtures/chat-names-scene.sh), on a side started with `--acp`; its header lists its shots |
 | The offer, after an update, to resume conversations whose work it stopped | [`tests/fixtures/update-resume-scene.sh`](#an-update-that-stopped-work-in-progress), which records an ended update over four offline agents and reopens the window |
 | An agent's browser pane: a terminal agent in a channel runs `cagents browser open` with its own authority, against pages that show which profile's cookies they were sent, and drives one over CDP with its own endpoint | [`tests/fixtures/agent-browser-scene.sh`](../tests/fixtures/agent-browser-scene.sh), with the app built `--integrated` (CEF by default); its header lists its commands |
 | A device window, connected to a second daemon on the same computer | [The fixture device](#a-device), `fixture-device`, reached through the fixture's offline `ssh` |
 | A device with projects and agent histories of its own, for Resume conversation in a device window | `native-evidence seed-device fixture-device --profile website --seed 5`; see [A device](#a-device) |
+| A day of ten things handed to agents: a usage limit, a restart, a conflict, failed checks and two reviewers' "no", until all ten are merged | [`tests/fixtures/factory-day.py`](#a-day-of-ten-things-handed-over), run over plain SSH with a matched `cagents` and `cagentsd`; it needs no compositor |
 | Test a script's contract without a compositor or Cargo | The stubbed Python suites in `tests/*.py`, such as `tests/native_evidence.py` |
 
 From a terminal or chat that cagents hosts, your shell carries
@@ -607,6 +611,35 @@ to let the daemon go on.
 
 Processes the device starts carry `CAGENTS_FIXTURE_DEVICE_OF`, so `stop`
 reaps its daemon with the session's.
+
+## A day of ten things handed over
+
+[`tests/fixtures/factory-day.py`](../tests/fixtures/factory-day.py) walks work
+from "do these ten" to ten merged pull requests and counts what that cost the
+person. It opens no window, so it takes no native session slot. Its agents
+really commit and push, in an invented repository under `/var/tmp`, and its
+GitHub is the offline one below. Run it from a person's shell on the build
+host with a `cagents` and `cagentsd` built together:
+
+```sh
+tests/fixtures/factory-day.py run --binaries DIR --restart killed
+```
+
+`--restart` is `update` (the default), `crash` (the daemon dies), `killed` (its
+agents die too) or `reboot`, which gives the daemon a new boot ID and an empty
+runtime directory. `--limits 32,32` sets how many agents may run, for each
+caller and in all. `--patience 60` waits that many seconds for cagents to tell
+an agent about a conflict, a failed check or a "no" by itself before the person
+does. `--keep` leaves the root in place, whose `commands.log` has every command
+with its answer and `ledger.jsonl` what every agent did.
+
+It prints JSON. The first four numbers are the measure: how many of the ten
+cagents told the truth about after the restart, how many were launched twice,
+how many decisions were lost and how often the person stepped in. `turns` and
+`sent` say what fewer steps cost. The script's header explains each.
+
+The person in it is a script: it merges what cagents shows nothing against, so
+a "no" that cagents doesn't show is merged and counts as a lost decision.
 
 ## An offline GitHub
 
@@ -2077,7 +2110,8 @@ its older `models` and `modes` lists. Run as `muse...` or with
 `FAKE_ACP_SHAPE=muse`, it copies Muse 1.4.24 instead: its four modes, a
 `-contributor` model beside each ordinary one, a reasoning option only on
 `muse-spark-1.2` (offering only `xhigh`), a two-word session name sent as
-soon as a session opens, and usage with no context size. Either shape lists
+soon as a session opens, which its session log marks as automatic, and usage
+with no context size. Either shape lists
 `/compact` and `/review` as its commands and `/commits`, `/solve-task` and
 `/writing-copy` as skills, in the one list ACP gives both. It ignores its
 arguments, so a launch recipe written for the real agent runs it unchanged,

@@ -353,7 +353,7 @@ async fn a_save_whose_answer_was_lost_is_read_back() {
     assert!(
         runtime
             .save_error()
-            .is_some_and(|warning| warning.contains("its answer was lost")),
+            .is_some_and(|warning| warning.contains("might not survive a power cut")),
         "{:?}",
         runtime.save_error()
     );

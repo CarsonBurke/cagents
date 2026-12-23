@@ -252,12 +252,22 @@ enum Source {
     Listed { seed: usize, id: String },
 }
 
+/// What a conversation's row says for its own `title`, which is empty of one
+/// where cagents saved it before anything named it.
+fn shown_title(title: &str, provider: Provider) -> String {
+    if crate::workspace_model::is_unnamed_chat(title, provider) {
+        crate::workspace_model::NEW_CHAT.into()
+    } else {
+        title.to_owned()
+    }
+}
+
 impl Row {
     fn saved(entry: SavedConversation, account: String, place: String) -> Self {
         let launch = &entry.session.launch;
         let mut row = Self {
             card: entry.card,
-            title: entry.title.clone(),
+            title: shown_title(&entry.title, launch.provider),
             provider: launch.provider,
             directory: launch.recipe.working_directory.clone(),
             account,
@@ -309,7 +319,7 @@ impl Row {
             title: listed
                 .title
                 .clone()
-                .unwrap_or_else(|| provider.chat_title().into()),
+                .unwrap_or_else(|| crate::workspace_model::NEW_CHAT.into()),
             provider,
             directory: listed.directory.clone(),
             account,
@@ -845,14 +855,19 @@ fn index(
     let mut seen = HashMap::new();
     let entries = entries
         .into_iter()
-        .filter_map(|entry| {
+        .filter_map(|mut entry| {
+            let launch = &entry.session.launch;
+            // Builds before this saved the names Muse picks at random.
+            if let Some(title) = crate::agent::muse::instead_of_own_name(launch, &entry.title) {
+                entry.title = title;
+            }
             let launch = &entry.session.launch;
             let key = identity(
                 launch.provider,
                 launch.session_id.as_deref(),
                 &launch.recipe,
             );
-            let untitled = entry.title == launch.provider.chat_title();
+            let untitled = crate::workspace_model::is_unnamed_chat(&entry.title, launch.provider);
             let first = !seen.contains_key(&key);
             if first {
                 seen.insert(key.clone(), Some((entry.card, untitled)));
@@ -1690,6 +1705,16 @@ impl Cagents {
             .or_else(|| shared.and_then(|pane| pane.agent_title.as_deref()))
     }
 
+    /// What the row of `card` says once its conversation is titled `own`.
+    fn resume_shown_title<'a>(&'a self, card: CardId, own: &'a str) -> &'a str {
+        self.resume_pane_given_name(card)
+            .or_else(|| {
+                self.card_state(card)
+                    .map(|card| self.chat_display_title(card, own))
+            })
+            .unwrap_or(own)
+    }
+
     fn resume_pane_user_title(&self, card: CardId) -> Option<String> {
         self.chrome_ui.user_titles.get(&card).cloned().or_else(|| {
             self.workspace_model
@@ -1869,9 +1894,12 @@ impl Cagents {
                     // pane's display name (including cross-window names and
                     // channel/agent titles) instead (#7854).
                     let display = self.resume_pane_given_name(row.card).or_else(|| {
-                        self.card_state(row.card)
-                            .map(|card| self.card_display_title(card))
-                            .filter(|title| !title.is_empty())
+                        let card = self.card_state(row.card)?;
+                        Some(match &card.kind {
+                            CardKind::Chat(_) => self.chat_display_title(card, &row.title),
+                            _ => self.card_display_title(card),
+                        })
+                        .filter(|title| !title.is_empty())
                     });
                     if let Some(name) = display
                         && name != row.title
@@ -1919,12 +1947,13 @@ impl Cagents {
                 matched,
                 read,
             } => {
-                let learned_titles = titles.into_iter().collect::<HashMap<_, _>>();
-                let renamed: HashSet<_> = learned_titles
-                    .keys()
-                    .copied()
-                    .filter(|card| self.resume_pane_given_name(*card).is_some())
-                    .collect();
+                let learned_titles = titles
+                    .into_iter()
+                    .map(|(card, title)| {
+                        let shown = self.resume_shown_title(card, &title).to_owned();
+                        (card, (title, shown))
+                    })
+                    .collect::<HashMap<_, _>>();
                 // Saved conversations learn what their transcripts say.
                 let matched = matched
                     .into_iter()
@@ -1938,13 +1967,11 @@ impl Cagents {
                     let Some((found, place)) = matched.get(&row.card) else {
                         continue;
                     };
-                    if let Some(title) = learned_titles.get(&row.card) {
+                    if let Some((title, shown)) = learned_titles.get(&row.card) {
                         if let Source::Saved(entry) = &mut row.source {
                             entry.title.clone_from(title);
                         }
-                        if !renamed.contains(&row.card) {
-                            row.title.clone_from(title);
-                        }
+                        row.title.clone_from(shown);
                     }
                     row.summary = Some(found.summary.clone());
                     row.bytes = Some(found.bytes);
@@ -2194,17 +2221,16 @@ impl Cagents {
             let key = (provider, Some(listed.id.clone()), home.clone());
             let held = listing.held.contains(&listed.id);
             if let Some(&index) = saved.get(&key) {
-                let renamed = self
-                    .resume_pane_given_name(self.resume_ui.rows[index].card)
-                    .is_some();
+                let shown = listed.title.as_deref().map(|title| {
+                    self.resume_shown_title(self.resume_ui.rows[index].card, title)
+                        .to_owned()
+                });
                 let row = &mut self.resume_ui.rows[index];
-                if let Some(title) = listed.title.as_ref() {
+                if let (Some(title), Some(shown)) = (listed.title.as_ref(), shown) {
                     if let Source::Saved(entry) = &mut row.source {
                         entry.title.clone_from(title);
                     }
-                    if !renamed {
-                        row.title.clone_from(title);
-                    }
+                    row.title = shown;
                 }
                 row.updated_at_unix_ms = row
                     .updated_at_unix_ms

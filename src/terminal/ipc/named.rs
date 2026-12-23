@@ -360,6 +360,22 @@ impl Operation for ChatUnfinished {
     type Reply = ChatUnfinishedReply;
 }
 
+/// Reads what each chat was last asked and last said, as far as it changed;
+/// see [`crate::chat::latest`]. As JSON, so an exchange can gain fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatLatest(#[serde(with = "automation_reply_json")] pub crate::chat::latest::Request);
+
+/// None from a daemon that could not open its record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatLatestReply(
+    #[serde(with = "automation_reply_json")] pub Option<crate::chat::latest::Reply>,
+);
+
+impl Operation for ChatLatest {
+    const CAPABILITY: Capability = Capability::ChatLatest;
+    type Reply = ChatLatestReply;
+}
+
 /// Lists the agents a conversation started through cagents: those whose
 /// origin is its lineage, open or closed, newest first. The person's window
 /// may read any conversation's; an agent session only its own lineage's.
@@ -491,24 +507,41 @@ impl Operation for CandidateList {
     type Reply = crate::candidates::ListRowsPage;
 }
 
-/// Manages and inspects the daemon-owned candidate steward queue (JSON-encoded
-/// so new steward fields and outcomes stay wire-compatible). Mutations require
-/// user authority (`actor.require_user()`).
+/// Which session holds each card on the Work board of `scope`; see
+/// [`crate::work::holders`]. JSON-encoded, so what is told of a holder can
+/// grow. An older daemon knows no holders, and a caller then shows none.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CandidateSteward {
-    pub authority: crate::agent_execution::Authority,
+pub struct WorkHolders {
     #[serde(with = "automation_reply_json")]
-    pub request: crate::candidates::StewardRequest,
+    pub scope: crate::work::Scope,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CandidateStewardReply(
-    #[serde(with = "automation_reply_json")] pub crate::candidates::StewardResponse,
+pub struct WorkHoldersReply(
+    #[serde(with = "automation_reply_json")] pub crate::work::holders::Holders,
 );
 
-impl Operation for CandidateSteward {
-    const CAPABILITY: Capability = Capability::CandidateSteward;
-    type Reply = CandidateStewardReply;
+impl Operation for WorkHolders {
+    const CAPABILITY: Capability = Capability::WorkHolders;
+    type Reply = WorkHoldersReply;
+}
+
+/// One pull request or card, and who worked on it; see
+/// [`crate::work::show`]. JSON-encoded as [`WorkHolders`] is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkShow {
+    /// Whose session the answer marks as the one that asks.
+    pub authority: crate::agent_execution::Authority,
+    #[serde(with = "automation_reply_json")]
+    pub asked: crate::work::show::Asked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkShowReply(#[serde(with = "automation_reply_json")] pub crate::work::show::Shown);
+
+impl Operation for WorkShow {
+    const CAPABILITY: Capability = Capability::WorkShow;
+    type Reply = WorkShowReply;
 }
 
 /// Reads and keeps what the person did with items of the Work board: the
@@ -1303,6 +1336,63 @@ mod tests {
     }
 
     #[test]
+    fn chat_latest_frames_match_the_recording() {
+        use crate::chat::latest::{Chat, Latest, Mark, Reply, Request};
+        // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1. The payload is JSON, so
+        // an exchange can gain fields without changing how these frames read.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/chat.latest.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let mark = Mark {
+            daemon: uuid::Uuid::from_u128(1),
+            change: 7,
+        };
+        let all = ChatLatest(Request::default());
+        let framed =
+            NamedEnvelope::new(319, 46, proof.clone(), ChatLatest::CAPABILITY, &all).unwrap();
+        assert_eq!(framed.decode_payload::<ChatLatest>().unwrap(), all);
+        let since = ChatLatest(Request { since: Some(mark) });
+        let reply = ChatLatestReply(Some(Reply {
+            mark,
+            all: false,
+            chats: vec![Chat {
+                session: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+                latest: Latest {
+                    asked: "Rank the results".into(),
+                    said: "Recency wins.".into(),
+                    started_at: Some(1),
+                    finished_at: Some(2),
+                },
+            }],
+        }));
+        let mut frames = serde_json::Map::new();
+        frames.insert("feature".into(), ChatLatest::CAPABILITY.name().into());
+        let request =
+            NamedEnvelope::new(319, 46, proof.clone(), ChatLatest::CAPABILITY, &since).unwrap();
+        assert_eq!(request.decode_payload::<ChatLatest>().unwrap(), since);
+        let response = NamedEnvelope::new(319, 46, proof, ChatLatest::CAPABILITY, &reply).unwrap();
+        assert_eq!(response.decode_payload::<ChatLatestReply>().unwrap(), reply);
+        for (name, envelope) in [("request", request), ("response", response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            frames.insert(name.into(), hex(&bytes).into());
+        }
+        let current = serde_json::Value::Object(frames);
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
+    }
+
+    #[test]
     fn arrange_frames_match_the_recording() {
         use crate::workspace_model::arrange::{Arranged, ArrangedItem, Arrangement, Place};
         // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1; the payload never
@@ -1809,110 +1899,130 @@ mod tests {
         assert_eq!(current, recorded);
     }
 
+    /// A session with everything there is to say of one that worked on a
+    /// card. A field added later needs a default, so that either side may be
+    /// the older one.
+    fn contributor() -> crate::work::holders::Contributor {
+        use crate::{
+            agent::Provider,
+            agent_execution::{
+                Lineage,
+                directory::{PromptCache, TtlBasis, UsageLimit},
+            },
+            work::{
+                Relation,
+                holders::{Contributor, Standing},
+            },
+        };
+        Contributor {
+            session: TerminalId::from_uuid(uuid::Uuid::from_u128(2)),
+            lineage: Lineage(TerminalId::from_uuid(uuid::Uuid::from_u128(1))),
+            provider: Some(Provider::Claude),
+            title: Some("Fix the login page".into()),
+            state: Standing::Limited,
+            account: Some("claude/system".parse().unwrap()),
+            limit: Some(UsageLimit {
+                summary: "Claude weekly limit reached".into(),
+                reset: None,
+                resets_at: Some(1_800_000_000),
+            }),
+            cache: Some(PromptCache {
+                requested_at: 1_799_000_000_000,
+                ttl_ms: 3_600_000,
+                basis: TtlBasis::Reported,
+                context_tokens: 120_000,
+            }),
+            relation: Relation::Pushed,
+            first_at_unix_ms: 1_798_000_000_000,
+            last_at_unix_ms: 1_799_000_000_000,
+            by_subagent: true,
+            moved_on: false,
+        }
+    }
+
     #[test]
-    fn candidate_steward_frames_match_the_recording() {
+    fn work_holders_frames_match_the_recording() {
+        use crate::work::{
+            ItemKey, Scope,
+            holders::{Held, Holders},
+        };
+        exchange_matches_its_recording(
+            318,
+            &WorkHolders {
+                scope: Scope::Project("/work/project/.git".into()),
+            },
+            &WorkHoldersReply(Holders {
+                cards: vec![Held {
+                    project: "/work/project/.git".into(),
+                    key: ItemKey::Branch("fix/login".into()),
+                    holder: contributor(),
+                }],
+                reading: true,
+            }),
+        );
+    }
+
+    #[test]
+    fn work_show_frames_match_the_recording() {
         use crate::{
             agent_execution::Authority,
-            candidates::{
-                StewardAttempt, StewardMode, StewardQueueItem, StewardRequest, StewardResponse,
-                StewardStatus, StewardWaitReason,
+            github_identity::GitHubRepoKey,
+            work::{
+                CheckOutcome, Column, PullRequestState, Relation, Review, Scope,
+                holders::{Contributor, Standing},
+                show::{Asked, Occupant, Place, PullRequest, Shown, Subject},
             },
         };
-
-        // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1; the payload never
-        // changes shape afterwards.
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/wire-formats/capabilities/candidate.steward.v1.json");
-        let proof = HostSessionProof {
-            host_session_id: "session".into(),
-            boot_id: "boot".into(),
-            host_incarnation: "incarnation".into(),
-        };
-        let feature = CandidateSteward::CAPABILITY;
-        let candidate = uuid::Uuid::from_u128(1);
-        let attempt = uuid::Uuid::from_u128(2);
-        let automation = uuid::Uuid::from_u128(3);
-        let request = CandidateSteward {
-            authority: Authority::default(),
-            request: StewardRequest::Queue {
-                candidate,
-                mode: StewardMode::Merge,
-                attempt,
-                automation,
+        let holder = contributor();
+        exchange_matches_its_recording(
+            318,
+            &WorkShow {
+                authority: Authority::session("token".into()),
+                asked: Asked {
+                    scope: Scope::All,
+                    subject: Subject::PullRequest {
+                        repository: Some(
+                            GitHubRepoKey::new("github.com", None, "acme", "app").unwrap(),
+                        ),
+                        number: 7,
+                    },
+                },
             },
-        };
-        let reply = CandidateStewardReply(StewardResponse::Status(vec![StewardQueueItem {
-            attempt: StewardAttempt {
-                queue_order: 11,
-                attempt,
-                candidate,
-                mode: StewardMode::Merge,
-                automation: Some(automation),
-                automation_revision: Some(2),
-                checkout_path: "/repo/.worktrees/feat".into(),
-                checkout_identity: Some(crate::automations::DirectoryIdentity {
-                    device: 7,
-                    inode: 99,
+            &WorkShowReply(Shown {
+                project: Some(Place {
+                    repository: "/work/project/.git".into(),
+                    name: "project".into(),
+                    root: Some("/work/project".into()),
                 }),
-                branch: "feat".into(),
-                base_branch: "refs/heads/main".into(),
-                reviewed_commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
-                reviewed_base: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
-                status: StewardStatus::Queued,
-                firing_id: None,
-                agent_id: None,
-                run_id: None,
-                decision: None,
-                evidence: None,
-                created_ms: 1_000,
-                updated_ms: 1_000,
-            },
-            candidate_title: "Carry delegated work".into(),
-            automation_name: Some("Candidate steward".into()),
-            wait_reason: Some(StewardWaitReason::AheadInQueue { position: 1 }),
-        }]));
-
-        let framed = NamedEnvelope::new(
-            crate::terminal_ipc::AUTOMATION_STEWARD,
-            1,
-            proof.clone(),
-            feature,
-            &request,
-        )
-        .unwrap();
-        let response = NamedEnvelope::new(
-            crate::terminal_ipc::AUTOMATION_STEWARD,
-            1,
-            proof,
-            feature,
-            &reply,
-        )
-        .unwrap();
-        assert_eq!(
-            framed.decode_payload::<CandidateSteward>().unwrap(),
-            request
+                branch: Some("fix/login".into()),
+                worktree: Some("/work/project/.worktrees/login".into()),
+                column: Some(Column::InReview),
+                pull_request: Some(PullRequest {
+                    number: 7,
+                    title: Some("Fix the login page".into()),
+                    url: Some("https://github.com/acme/app/pull/7".into()),
+                    state: Some(PullRequestState::Open),
+                    draft: true,
+                    checks: Some(CheckOutcome::Passing),
+                    review: Some(Review::Required),
+                }),
+                others: vec![Contributor {
+                    relation: Relation::Reviewed,
+                    ..holder.clone()
+                }],
+                present: vec![Occupant {
+                    session: holder.session,
+                    lineage: holder.lineage,
+                    provider: holder.provider,
+                    title: holder.title.clone(),
+                    state: Standing::Working,
+                }],
+                asker: Some(holder.lineage),
+                holder: Some(holder),
+                reading: true,
+                forge_error: Some("GitHub did not answer".into()),
+            }),
         );
-        assert_eq!(
-            response.decode_payload::<CandidateStewardReply>().unwrap(),
-            reply
-        );
-        let mut frames = serde_json::Map::new();
-        frames.insert("feature".into(), feature.name().into());
-        for (name, envelope) in [("request", framed), ("response", response)] {
-            let mut bytes = Vec::new();
-            write_frame(&mut bytes, &envelope.wire()).unwrap();
-            frames.insert(name.into(), hex(&bytes).into());
-        }
-        let current = serde_json::Value::Object(frames);
-        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
-            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
-            std::fs::write(&path, &text).unwrap();
-            println!("{}\n{text}", path.display());
-            return;
-        }
-        let recorded: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(current, recorded);
     }
 
     #[test]

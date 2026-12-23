@@ -174,6 +174,7 @@ use cagents_ui_settings::{
     SettingsDecision, SettingsDraft, SettingsFeedback, refusal, settings_update,
 };
 mod candidates_selection_ui;
+mod same_names;
 mod shared_views;
 mod sidebar_selection_ui;
 mod sidebar_ui;

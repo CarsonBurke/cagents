@@ -46,6 +46,7 @@ pub(super) mod browser_owners;
 mod channel_replay_tests;
 mod channel_retirement;
 mod chat_activity;
+pub(in crate::host) mod chat_names;
 mod command_rollback;
 pub(super) mod command_runs;
 mod command_schema;
@@ -64,12 +65,11 @@ mod lineage;
 mod mailbox;
 mod main_channel_names;
 pub(super) use execution::{
-    AgentRunUpdateRisk, EARLIER_MESSAGES, UNVERIFIED_BEHIND, UpdateSuspension,
+    AgentRunUpdateRisk, EARLIER_MESSAGES, HeldRun, UNVERIFIED_BEHIND, UpdateSuspension,
 };
 pub(super) use mailbox::{ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff};
 pub(crate) use mailbox::{DeliveredFrames, MailPosted};
 pub(super) mod automation_prompts;
-pub(in crate::host) mod automation_steward;
 mod native_actor;
 mod native_actor_collection;
 mod native_actor_retirement;
@@ -89,6 +89,7 @@ mod navigation;
 mod project_order;
 #[cfg(test)]
 mod public_delta_tests;
+mod retired_automation_steward;
 mod retired_channel_work;
 mod schema;
 mod terminal_owners;
@@ -101,7 +102,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 65;
+const SCHEMA_VERSION: u32 = 67;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -134,6 +135,8 @@ const CHANNEL_CREATOR_SCHEMA: u32 = 64;
 /// Automations can steward queued candidates, keeping compact receipts after
 /// history pruning and per-firing verified checkout overrides.
 const AUTOMATION_STEWARD_SCHEMA: u32 = 65;
+/// Nothing stewards queued candidates any more.
+const STEWARD_QUEUE_RETIRED_SCHEMA: u32 = 67;
 pub(in crate::host) use execution::live_agent_source;
 
 /// Wait for another connection's writer rather than failing at admission.
@@ -737,17 +740,32 @@ impl Registry {
             .transpose()
     }
 
-    /// The channels that show no name yet: none given by a person, an agent
-    /// or their conversation.
+    /// The channels that may show no name yet: none given by a person, an
+    /// agent or their conversation. One named after a Muse conversation is
+    /// among them, since builds before Muse's own names were told from a
+    /// title saved those.
     pub(crate) fn unnamed_channels(&self) -> Result<Vec<ChannelId>, String> {
         self.db
             .prepare_cached(
                 "SELECT id FROM channels
-                  WHERE title = '' AND agent_title IS NULL AND internal = 0",
+                  WHERE agent_title IS NULL AND internal = 0
+                    AND (title = '' OR (title = ?1 AND title_source = ?2)
+                         OR (title_source = ?3 AND EXISTS (
+                               SELECT 1 FROM view_scopes s JOIN panes p ON p.scope = s.id
+                                WHERE s.channel = channels.id AND p.kind = 'chat'
+                                  AND p.provider = ?4)))",
             )
             .and_then(|mut statement| {
                 statement
-                    .query_map([], |row| row.get::<_, String>(0))?
+                    .query_map(
+                        params![
+                            crate::workspace_model::UNNAMED_CONVERSATION,
+                            ChannelTitleSource::Prompt as i64,
+                            ChannelTitleSource::Provider as i64,
+                            "Muse",
+                        ],
+                        |row| row.get::<_, String>(0),
+                    )?
                     .collect::<rusqlite::Result<Vec<_>>>()
             })
             .map_err(|error| error.to_string())?
@@ -1765,10 +1783,15 @@ impl ChannelColumns {
             2 => ChannelTitleSource::Manual,
             _ => return Err("invalid stored channel title source".into()),
         };
-        let named_by_person = title_source == ChannelTitleSource::Manual && !self.title.is_empty();
+        // Builds before a chat could be a new one called one that opened with
+        // nothing to name it "Conversation", which is no name.
+        let unnamed = title_source == ChannelTitleSource::Prompt
+            && self.title == crate::workspace_model::UNNAMED_CONVERSATION;
+        let title = if unnamed { String::new() } else { self.title };
+        let named_by_person = title_source == ChannelTitleSource::Manual && !title.is_empty();
         let (title, title_source) = match &self.agent_title {
             Some(agent) if !named_by_person => (agent.clone(), ChannelTitleSource::Agent),
-            _ => (self.title, title_source),
+            _ => (title, title_source),
         };
         Ok(ModelChannel {
             title_source,
@@ -2223,8 +2246,16 @@ fn migrate_through(
         schema::migration_checkpoint(CHANNEL_CREATOR_SCHEMA)?;
     }
     if version < AUTOMATION_STEWARD_SCHEMA && target >= AUTOMATION_STEWARD_SCHEMA {
-        automation_steward::migrate(tx)?;
+        retired_automation_steward::migrate(tx)?;
         schema::migration_checkpoint(AUTOMATION_STEWARD_SCHEMA)?;
+    }
+    if version < 66 && target >= 66 {
+        execution::limits::migrate(tx)?;
+        schema::migration_checkpoint(66)?;
+    }
+    if version < STEWARD_QUEUE_RETIRED_SCHEMA && target >= STEWARD_QUEUE_RETIRED_SCHEMA {
+        retired_automation_steward::remove(tx)?;
+        schema::migration_checkpoint(STEWARD_QUEUE_RETIRED_SCHEMA)?;
     }
     Ok(())
 }

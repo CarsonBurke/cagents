@@ -27,6 +27,7 @@ use crate::{
     agent::Provider,
     chat,
     model::{AgentId, ChannelId, RunId, TerminalId, TerminalSession},
+    workspace_model::request_title,
 };
 
 pub const MAX_PROMPT_BYTES: usize = 256 * 1024;
@@ -38,18 +39,27 @@ pub const MAX_PARENT_DEPTH: usize = 8;
 /// The identity shown for a delegated agent, before or after its conversation
 /// loads. The accepted task supplies a stable preview, independent of provider
 /// titles; individual surfaces truncate this shared label to their own width.
-/// An agent spawned without a name goes by its task alone.
+/// An agent spawned without a name goes by its task alone, as does one whose
+/// name is its task in the same words, such as `fix-login` for "Fix login".
 pub fn agent_label(name: &str, task: Option<&str>) -> String {
+    fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_lowercase)
+    }
+
     let (name, task) = agent_label_parts(name, task);
     match task {
+        Some(task) if words(&name).eq(words(&task)) => task,
         Some(task) => format!("{name} · {task}"),
         None => name,
     }
 }
 
 /// The name and task line shared by pane titles and coordination rows.
-/// An agent without a name is named by its task line ([`task_line`]), with no task
-/// after it; "an agent" names only an agent with neither.
+/// An agent without a name is named by its task's short form
+/// ([`request_title`]), as its conversation is, with no task after it; "an
+/// agent" names only an agent with neither.
 pub fn agent_label_parts(name: &str, task: Option<&str>) -> (String, Option<String>) {
     fn preview(text: &str, limit: usize) -> Option<String> {
         let text = crate::names::normalize_card_name(text)?;
@@ -61,47 +71,13 @@ pub fn agent_label_parts(name: &str, task: Option<&str>) -> (String, Option<Stri
         Some(preview)
     }
 
-    // A conversation title, already normalized and bounded.
-    let task = task.and_then(task_line);
+    // Already normalized and bounded.
+    let task = task.and_then(request_title);
     match (preview(name, 60), task) {
         (Some(name), task) => (name, task),
         (None, Some(task)) => (task, None),
         (None, None) => ("an agent".into(), None),
     }
-}
-
-/// The line of a task that names it: its first line that could title a
-/// conversation, shaped as that title would be. It passes over headings of one
-/// word such as "# Task", fences, greetings and commands. A task with no such
-/// line, such as a single word or a title in a script written without spaces,
-/// is named by its first line with words, less any heading marker.
-pub fn task_line(task: &str) -> Option<String> {
-    crate::workspace_model::first_title_line(task).or_else(|| {
-        task.lines().take(32).find_map(|line| {
-            let line = line.trim();
-            if line.starts_with("```") || line.starts_with("~~~") {
-                return None;
-            }
-            let unmarked = line.trim_start_matches('#');
-            let line = if line.len() - unmarked.len() <= 6
-                && (unmarked.is_empty() || unmarked.starts_with(char::is_whitespace))
-            {
-                unmarked.trim()
-            } else {
-                line
-            };
-            let line = ["**", "__"]
-                .iter()
-                .find_map(|marker| line.strip_prefix(marker)?.strip_suffix(marker))
-                .unwrap_or(line)
-                .trim_end_matches(':')
-                .trim();
-            line.chars()
-                .any(char::is_alphanumeric)
-                .then(|| crate::workspace_model::channel_title(line))
-                .flatten()
-        })
-    })
 }
 
 /// How the daemon begins refusing a follow-up run for an agent that a usage
@@ -480,6 +456,19 @@ pub struct Submit {
     /// Stable within the authenticated origin. Retrying an identical request
     /// returns its original acceptance; reusing the key for other work fails.
     pub idempotency_key: String,
+}
+
+impl Submit {
+    /// What names the agent this starts: its first task, or for a
+    /// conversation it goes on with, that conversation's title.
+    pub fn subject(&self) -> &str {
+        match &self.destination {
+            Destination::Saved(_, saved) => saved.title.as_deref(),
+            Destination::New(_) | Destination::Existing(_) => None,
+        }
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or(&self.prompt)
+    }
 }
 
 /// Prefixes the idempotency key of the run an agent takes a message as, so
@@ -1348,13 +1337,22 @@ mod tests {
             ),
             "Fix the token refresh race"
         );
+        // One named for its task says it once, in the task's spelling.
+        assert_eq!(
+            agent_label("check-expiry-alerts", Some("Check expiry alerts")),
+            "Check expiry alerts"
+        );
+        assert_eq!(
+            agent_label("check-expiry", Some("Check expiry alerts")),
+            "check-expiry · Check expiry alerts"
+        );
         let label = agent_label(&"界".repeat(100), Some(&"界".repeat(300)));
         assert_eq!(label.chars().count(), 60 + 1 + 3 + 80);
         assert!(!label.chars().any(char::is_control));
     }
 
     #[test]
-    fn a_task_is_named_by_the_line_a_conversation_title_would_take() {
+    fn a_task_is_named_as_its_conversation_is() {
         for (task, line) in [
             ("Fix the race\nThen test", Some("Fix the race")),
             (
@@ -1370,7 +1368,7 @@ mod tests {
                 Some("Fix the race"),
             ),
             ("Steps:\n1. Fix the race\n2. Test it", Some("Fix the race")),
-            ("Task: fix the race", Some("fix the race")),
+            ("Task: fix the race", Some("Fix the race")),
             ("**Task:**", Some("Task")),
             ("```rust\n```", None),
             ("Instructions:", Some("Instructions")),
@@ -1391,18 +1389,12 @@ mod tests {
             ("", None),
             ("#\n\n```\n**\n", None),
         ] {
-            assert_eq!(task_line(task).as_deref(), line, "{task:?}");
+            assert_eq!(request_title(task).as_deref(), line, "{task:?}");
         }
-        // The first line that could title the task, not the best one.
+        // The first of two tasks.
         assert_eq!(
-            task_line("Review the one-row cards\nCheck the narrow layout too").as_deref(),
+            request_title("Review the one-row cards\nCheck the narrow layout too").as_deref(),
             Some("Review the one-row cards")
-        );
-        // Shaped as a conversation title, so one named for it matches.
-        let task = "# Task\n\nPlease fix the token refresh race.";
-        assert_eq!(
-            task_line(task),
-            crate::workspace_model::channel_title_from_prompt(task)
         );
     }
 

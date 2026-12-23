@@ -177,6 +177,15 @@ impl State {
         }
     }
 
+    /// The mark of what a stopped chat left unfinished: a failure's, or that
+    /// of work that may not be finished.
+    pub fn of_left(fact: &Fact) -> Self {
+        match Failure::of(fact) {
+            Some(_) => Self::Failed,
+            None => Self::Unconfirmed,
+        }
+    }
+
     /// The state an agent's reported activity alone gives it, if any. One
     /// that only has a turn scheduled is idle until then, and shows its
     /// clock.

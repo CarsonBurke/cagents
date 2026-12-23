@@ -531,7 +531,7 @@ pub(super) fn render_review_changes(previous: &Preview, current: &Preview) -> St
 /// When merging outcomes, carry only activity; this review owns the destination.
 fn live_fact(session: &SessionReview) -> String {
     if session.disposition == Disposition::WaitsForIdle
-        && session.reason == "Finishing its turn; the update waits."
+        && session.reason == super::impact::FINISHING_TURN
     {
         "finishing its turn".into()
     } else {
@@ -999,9 +999,7 @@ mod tests {
             "{review}"
         );
         assert_eq!(
-            review
-                .matches("    Untitled conversation in alpha, started ")
-                .count(),
+            review.matches("    New chat in alpha, started ").count(),
             2,
             "{review}"
         );

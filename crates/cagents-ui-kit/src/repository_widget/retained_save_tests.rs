@@ -779,7 +779,7 @@ async fn resolved_cleanup_keeps_warning_until_a_real_save_qualifies_the_baseline
         runtime
             .save_error()
             .unwrap()
-            .contains("injected source-parent directory sync failure")
+            .contains("might not survive a power cut")
     );
     let DocumentState::Editable(document) = &runtime.document else {
         panic!("editable");

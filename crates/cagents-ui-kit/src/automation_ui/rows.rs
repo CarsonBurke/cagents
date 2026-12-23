@@ -261,11 +261,9 @@ fn run_label(firing: &Firing, named: bool, calendar: &Calendar) -> String {
             "{} · {repository}#{number} merged",
             ago(calendar, firing.created_ms)
         ),
-        Trigger::CandidateSteward { mode, .. } => format!(
-            "{} · Candidate steward ({})",
-            ago(calendar, firing.created_ms),
-            mode.label()
-        ),
+        Trigger::RetiredCandidateSteward { .. } => {
+            format!("{} · Candidate steward", ago(calendar, firing.created_ms))
+        }
     };
     format!(
         "{}{origin} · {}{}",

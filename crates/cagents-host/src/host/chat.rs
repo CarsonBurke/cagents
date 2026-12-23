@@ -24,6 +24,8 @@ pub(in crate::host) use account_recovery::{
     AutomaticSwitch, DirectResume, can_resume_parked_direct, can_resume_stopped_login,
     recover_account, reopened_unnamed_login, resume_direct,
 };
+#[cfg(test)]
+pub(in crate::host) use account_recovery::{REACHED, Reached};
 mod lost_execution;
 pub(in crate::host) use lost_execution::lost_processes;
 use lost_execution::*;
@@ -836,6 +838,12 @@ fn changed_for_instance(
             Update::BackgroundCommands(commands) => {
                 if !stream.handle.is_ending() {
                     super::unfinished::commands(&host, &stream.current_session(), commands);
+                }
+                return;
+            }
+            Update::Latest(latest) => {
+                if let Some(record) = host.services().unfinished() {
+                    record.latest(id, latest);
                 }
                 return;
             }

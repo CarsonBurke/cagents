@@ -631,7 +631,7 @@ cagents_tool_results() {
 # line marks, so a scene may then rewrite the file for the next conversation
 # without cutting this one short.
 frames_turn() {
-    local command_uuid=$1 kind specs
+    local command_uuid=$1 kind specs frames_file=${2:-$frames_file}
     mapfile -t specs < "$frames_file"
     log_turn frames
     open_tools=
@@ -750,6 +750,36 @@ frames_turn() {
     done
     open_tools=
 } </dev/null
+
+# Optional real work: while the config directory holds an executable
+# fixture-work, each turn is that program's. It runs in the conversation's
+# directory with the transcript's path, the turn number and the step number as
+# arguments, the prompt on its input, and in FIXTURE_ANSWER the last answer the
+# turn got to a permission or question request, and prints frames as
+# fixture-frames.jsonl holds them. They are played, and it runs again for the
+# next step, until a frame ends the turn or it prints nothing. So a scene's
+# agents can really edit, commit and push, and wait for something with a short
+# `_sleep` each step, which leaves the turn open to a stop, an answer or the
+# provider's end.
+work_file=$config/fixture-work
+control_answer=
+work_turn() {
+    local command_uuid=$1 prompt=$2 step=0 frames=$config/fixture-work.$$
+    control_answer=
+    frames_ended=0
+    while [ "$frames_ended" = 0 ]; do
+        step=$((step + 1))
+        printf '%s' "$prompt" | FIXTURE_ANSWER=$control_answer \
+            "$work_file" "$history" "$turn" "$step" 3<&- >"$frames" || {
+            printf '%s\n' "fixture: $work_file failed at step $step" >&2
+            rm -f -- "$frames"
+            exit 2
+        }
+        [ -s "$frames" ] || break
+        frames_turn "$command_uuid" "$frames"
+    done
+    rm -f -- "$frames"
+}
 
 # Optional real command: every turn runs the first line of
 # fixture-run-command as a Bash call, in a child of this provider process as
@@ -1400,7 +1430,10 @@ wait_stream_input() {
             kind=$(printf '%s' "$frame" | jq -r '.type')
             case $kind in
                 control_request) handle_control "$frame" ;;
-                control_response) settle_control "$(jq -c '.response.request_id' <<< "$frame")" ;;
+                control_response)
+                    control_answer=$frame
+                    settle_control "$(jq -c '.response.request_id' <<< "$frame")"
+                    ;;
                 user) queue_user "$frame" ;;
             esac
             if [ "$busy" = false ]; then return 1; fi
@@ -1584,7 +1617,10 @@ while next_frame; do
                 if [ "$subagents" = 1 ]; then subagents_turn; fi
                 if [ -f "$tools_file" ]; then tools_turn; fi
                 if [ -n "$long_history" ] && [ "$turn" -eq 1 ]; then long_history_turn; fi
-                if [ -f "$frames_file" ]; then
+                if [ -x "$work_file" ]; then
+                    work_turn "$uuid" "$(jq -r '.message.content | if type == "array" then map(.text // "") | join("") else . end' <<< "$frame")"
+                    if [ "$frames_ended" = 1 ]; then continue; fi
+                elif [ -f "$frames_file" ]; then
                     frames_turn "$uuid"
                     if [ "$frames_ended" = 1 ]; then continue; fi
                 fi

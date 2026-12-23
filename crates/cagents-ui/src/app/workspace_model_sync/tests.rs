@@ -5966,6 +5966,12 @@ fn unloaded_spawn_label_is_stable_across_opening_and_all_chrome_surfaces() {
         app.card_chrome[&pane.id].title, label,
         "tabs and overflow use shared chrome"
     );
+    let session = notification_ui::card_session(app.card_state(pane.id).unwrap()).unwrap();
+    assert_eq!(
+        app.agents_window().panes[&session].name.as_ref(),
+        Some(&label),
+        "the Agents view tells a helper from the agent it helps"
+    );
     drop(app.select_channel(destination));
     drop(app.focus_workspace_card(pane.id));
     drop(app.sync_window_title());
@@ -6191,7 +6197,7 @@ fn unloaded_spawn_label_reaches_the_sidebar_attention_row_without_a_model_change
     app.chrome_ui.agent_labels.remove(&agent.id);
     app.card_state_mut(pane.id).unwrap().title = pane.title.clone();
     app.refresh_attention_card_rows();
-    assert_eq!(row_title(&app), pane.title);
+    assert_eq!(row_title(&app), crate::workspace_model::NEW_CHAT);
     let sequence = app.workspace_model.sequence;
     drop(app.update(Message::WorkspaceModelObserved(Box::new(
         ModelUpdate::AgentLabels(vec![(agent.id, label.clone())]),
@@ -10786,7 +10792,8 @@ fn window_holding_a_channel_name() -> (Cagents, ChannelId, ModelUpdate) {
                 working_directory: PathBuf::from("/tmp"),
                 environment: Default::default(),
             },
-            session_id: None,
+            // Begun, so the name its channel took from it is its own.
+            session_id: Some("0197a1f2-0000-7000-8000-000000000001".into()),
             draft_model: None,
         },
         proof: None,

@@ -840,6 +840,12 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
             }) = event
             && modifiers.is_empty()
         {
+            // Nothing is above the field, and the pane beside it must not
+            // take the key for its own list.
+            if *key == keyboard::key::Named::ArrowUp {
+                shell.capture_event();
+                return;
+            }
             let action = match key {
                 keyboard::key::Named::ArrowDown => Some(SidebarAction::FocusFirstSearchResult),
                 keyboard::key::Named::Escape => Some(SidebarAction::ToggleControls),

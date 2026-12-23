@@ -32,6 +32,25 @@ pub(super) fn unfinished(
     reply::<ChatUnfinished>(frame, proof, ChatUnfinishedReply(answer), Vec::new())
 }
 
+pub(super) fn latest(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let ChatLatest(request) = payload::<ChatLatest>(frame)?;
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // The words of every chat, which only what may read the window's
+    // notifications of them may read.
+    admit_shared_request(host, client_id, &ClientRequest::ReadNotifications)?;
+    let answer = host
+        .services()
+        .unfinished()
+        .map(|record| record.latest_since(request));
+    reply::<ChatLatest>(frame, proof, ChatLatestReply(answer), Vec::new())
+}
+
 pub(super) fn open_history(
     host: &SharedHost,
     client_id: ClientId,
