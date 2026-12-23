@@ -657,7 +657,7 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
     let checking = name(&item);
     assert!(
         checking.contains(
-            "#48, 2 checks fail, Checking for merge conflicts, Checks: 2 failing, 3 passed, "
+            "#48, 2 checks fail, Checks: 2 failing, 3 passed, Checking for merge conflicts, "
         ),
         "{checking}"
     );

@@ -1082,11 +1082,20 @@ impl<'a> Entry<'a> {
     /// may yet, how its checks went, and changes nobody committed.
     fn said(&self) -> Vec<String> {
         let mut said = self.blocked();
-        said.extend(
-            self.awaits_merge_answer()
-                .then(|| "Checking for merge conflicts".to_owned()),
-        );
-        said.extend(self.checks_summary().map(|checks| checks.name()));
+        let awaited = self
+            .awaits_merge_answer()
+            .then(|| "Checking for merge conflicts".to_owned());
+        // In the order the mark goes by.
+        match self.checks_summary() {
+            Some(checks) if unsettled(checks.worst) => {
+                said.push(checks.name());
+                said.extend(awaited);
+            }
+            checks => {
+                said.extend(awaited);
+                said.extend(checks.map(|checks| checks.name()));
+            }
+        }
         said.extend(
             self.uncommitted()
                 .map(|paths| ui_controls::uncommitted_label(u64::from(paths), "")),
@@ -1103,9 +1112,7 @@ impl<'a> Entry<'a> {
             Some((Icon::Warning, design::destructive_color as Toned))
         } else {
             match self.checks_summary().map(|checks| checks.worst) {
-                Some(worst @ (CheckState::Failed | CheckState::Pending)) => {
-                    Some(ui_controls::check_state_look(worst))
-                }
+                Some(worst) if unsettled(worst) => Some(ui_controls::check_state_look(worst)),
                 _ if self.uncommitted().is_some() => {
                     Some((Icon::Changes, design::muted_icon_color as Toned))
                 }
@@ -1143,6 +1150,11 @@ impl<'a> Entry<'a> {
             full: calendar.full(at),
         })
     }
+}
+
+/// Whether checks that come to `worst` fail or still run.
+const fn unsettled(worst: CheckState) -> bool {
+    matches!(worst, CheckState::Failed | CheckState::Pending)
 }
 
 /// Where a line is among those the keyboard stops on, and whether it is the
