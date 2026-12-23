@@ -726,7 +726,7 @@ fn a_close_that_waits_for_no_move_also_finds_where_the_conversation_went() {
     assert_eq!(running, [successor]);
     assert!(matches!(
         close(chat.chat.id),
-        Ok(ServerResponse::ChatClosed { chat_id, .. }) if chat_id == chat.chat.id
+        Ok((ServerResponse::ChatClosed { chat_id, .. }, ..)) if chat_id == chat.chat.id
     ));
     assert_eq!(chat.running(), []);
 }
