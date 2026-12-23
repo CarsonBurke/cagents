@@ -108,6 +108,51 @@ fn a_p256_phone_signature_made_elsewhere_verifies_with_either_s() {
     );
 }
 
+#[test]
+fn a_p256_signature_is_two_minimal_positive_numbers() {
+    const ECDSA: &[u8] = b"ecdsa-sha2-nistp256";
+    let (key, _) = p256_phone([3; 32]);
+    let check = |algorithm: &[u8], raw: &[u8]| key.verify(b"proof", &ssh_blob(&[algorithm, raw]));
+    let one: &[u8] = &[1];
+    // Well-formed, but not this key's; zero, which no signature holds, is
+    // written as no bytes.
+    let zero: &[u8] = &[];
+    for (r, s) in [(one, one), (zero, one), (one, zero)] {
+        assert_eq!(
+            check(ECDSA, &ssh_blob(&[r, s])),
+            Err(SignatureError::Wrong),
+            "{r:?} {s:?}"
+        );
+    }
+    let malformed: [&[u8]; 5] = [
+        // Zero, and one, with a leading zero they don't need.
+        &[0],
+        &[0, 1],
+        // Negative.
+        &[0x80, 1],
+        // Longer than a P-256 number, without and with a leading zero.
+        &[1; 33],
+        &[&[0u8][..], &[0x80; 33]].concat(),
+    ];
+    for number in malformed {
+        for raw in [ssh_blob(&[number, one]), ssh_blob(&[one, number])] {
+            assert_eq!(
+                check(ECDSA, &raw),
+                Err(SignatureError::Malformed),
+                "{number:?}"
+            );
+        }
+    }
+    let trailing = [ssh_blob(&[one, one]), vec![0]].concat();
+    assert_eq!(check(ECDSA, &trailing), Err(SignatureError::Malformed));
+    assert_eq!(
+        check(ECDSA, &ssh_blob(&[one])),
+        Err(SignatureError::Malformed)
+    );
+    // Another algorithm's signature is another key's, whatever it holds.
+    assert_eq!(check(b"ssh-ed25519", &[0; 64]), Err(SignatureError::Wrong));
+}
+
 struct Home {
     root: tempfile::TempDir,
     keys: AuthorizedKeys,
