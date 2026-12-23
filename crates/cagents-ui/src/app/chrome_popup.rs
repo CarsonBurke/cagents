@@ -441,8 +441,13 @@ impl Cagents {
             // The window dims itself until the surface, with its own scrim,
             // is up, so a slow compositor leaves no undimmed wait. Its copy
             // stays, undrawn, while the dialog is open: a key that reaches
-            // the window as the surface takes the keyboard over still finds
-            // the control focused there.
+            // the window before the surface takes the keyboard over still
+            // finds the control focused there. From then on the focus is the
+            // surface's alone, or the two copies of a field would take it
+            // from each other.
+            Some(shown) if shown.focus_moved => {
+                crate::ui_controls::dialog_in_window(content, InWindow::HandedOver)
+            }
             Some(shown) if shown.opened => {
                 crate::ui_controls::dialog_in_window(content, InWindow::Hidden)
             }
@@ -1082,6 +1087,10 @@ impl Cagents {
 pub(super) mod tests {
     use super::*;
     use crate::app::palette_ui::{Action as PaletteAction, MessageBox};
+    use cosmic::iced::advanced::{
+        Layout, layout,
+        widget::{Operation, Tree, operation},
+    };
 
     thread_local! {
         /// Has this thread's tests run as though the window system had
@@ -1887,6 +1896,135 @@ pub(super) mod tests {
             Some(widget::Id::new("dialog.reset-settings.cancel")),
         ));
         assert!(takes_keyboard(focused));
+    }
+
+    /// What one of the application's surfaces keeps between the views it is
+    /// given.
+    struct Kept {
+        tree: Tree,
+        node: layout::Node,
+        renderer: cosmic::Renderer,
+    }
+
+    impl Kept {
+        fn new() -> Self {
+            Self {
+                tree: Tree::empty(),
+                node: layout::Node::default(),
+                renderer: crate::app::tests::headless_renderer(),
+            }
+        }
+
+        /// Runs `walk` over `view`, built afresh as after an update.
+        fn operate(&mut self, mut view: Element<'_, Message>, walk: &mut dyn Operation) {
+            self.tree.diff(view.as_widget_mut());
+            self.node = view.as_widget_mut().layout(
+                &mut self.tree,
+                &self.renderer,
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(1600.0, 1000.0)),
+            );
+            view.as_widget_mut().operate(
+                &mut self.tree,
+                Layout::new(&self.node),
+                &self.renderer,
+                walk,
+            );
+        }
+
+        fn focused(&mut self, view: Element<'_, Message>) -> Vec<widget::Id> {
+            struct Focused(Vec<widget::Id>);
+            impl Operation for Focused {
+                fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                    visit(self);
+                }
+                fn focusable(
+                    &mut self,
+                    id: Option<&widget::Id>,
+                    _bounds: iced::Rectangle,
+                    state: &mut dyn operation::Focusable,
+                ) {
+                    if state.is_focused() {
+                        self.0.extend(id.cloned());
+                    }
+                }
+            }
+            let mut focused = Focused(Vec::new());
+            self.operate(view, &mut focused);
+            focused.0
+        }
+    }
+
+    /// Runs what `task` asks of the widgets over the window's copy of the
+    /// open dialog and over `surface`'s, in either order, as the runtime does.
+    fn run_over_both(
+        app: &Cagents,
+        window: &mut Kept,
+        (id, surface): (window::Id, &mut Kept),
+        surface_first: bool,
+        task: Task<Message>,
+    ) {
+        use cosmic::iced::futures::{StreamExt, executor::block_on};
+        let Some(mut actions) = cosmic::iced::runtime::task::into_stream(task) else {
+            return;
+        };
+        while let Some(action) = block_on(actions.next()) {
+            let cosmic::iced::runtime::Action::Widget(mut walk) = action else {
+                continue;
+            };
+            loop {
+                for surfaces_turn in [surface_first, !surface_first] {
+                    if surfaces_turn {
+                        surface.operate(app.chrome_popup_view(id), walk.as_mut());
+                    } else {
+                        window.operate(app.window_dialog().expect("a dialog"), walk.as_mut());
+                    }
+                }
+                match walk.finish() {
+                    operation::Outcome::Chain(next) => walk = next,
+                    _ => break,
+                }
+            }
+        }
+    }
+
+    /// Resume conversation opens with the keyboard in its search field, in
+    /// the surface that shows it, whichever of the window's copy and the
+    /// surface's is asked first; and so it is after the field is focused
+    /// again, as choosing where to look does.
+    #[test]
+    fn a_dialogs_field_has_the_keyboard_in_its_surface() {
+        let _surfaces = WithSurfaces::on();
+        for surface_first in [false, true] {
+            let mut app = sized_app();
+            app.resume_ui.open = true;
+            drop(app.reconcile_chrome_popup(Task::none()));
+            let field = crate::app::resume_ui::focus_id();
+            let focus = || iced::widget::operation::focus::<cosmic::Action<Message>>(field.clone());
+            let (_, surface) = shown_surface(&app).expect("the picker's surface");
+            let (mut window, mut popup) = (Kept::new(), Kept::new());
+
+            // The window's copy has it while the surface opens.
+            window.operate(
+                app.window_dialog().expect("a dialog"),
+                &mut operation::focusable::focus::<()>(field.clone()),
+            );
+            drop(app.chrome_popup_surface_opened(surface));
+            let moved = app.update_chrome_popup(Action::ModalFocused(surface, Some(field.clone())));
+            for (when, task) in [("opened", moved), ("focused again", focus())] {
+                run_over_both(
+                    &app,
+                    &mut window,
+                    (surface, &mut popup),
+                    surface_first,
+                    task,
+                );
+                assert_eq!(
+                    popup.focused(app.chrome_popup_view(surface)),
+                    [field.clone()],
+                    "{when}, the surface first: {surface_first}"
+                );
+            }
+        }
     }
 
     /// Every open dialog has something to show, so its surface is never an
