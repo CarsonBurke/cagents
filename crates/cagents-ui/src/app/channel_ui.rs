@@ -1079,14 +1079,22 @@ impl Cagents {
         let there = |chat: &CardId| {
             self.workspace.order().any(|card| card == *chat) && !self.closes_out_of_sight(*chat)
         };
-        self.sign_in_origin_chat(front)
-            .filter(|chat| channel.cards.contains(chat))
+        // The one they came from, which needn't be the channel's first.
+        let came_from = self
+            .workspace
+            .arrived_from(front)
+            .filter(|card| self.is_chat_card(*card));
+        [self.sign_in_origin_chat(front), came_from]
+            .into_iter()
+            .flatten()
+            .find(|chat| channel.cards.contains(chat))
             .or_else(|| self.channel_primary_chat(channel))
             .filter(there)
     }
 
-    /// Has channel `id` open on its conversation rather than on a sign-in
-    /// left in front of it, which is an errand and not where the reader was.
+    /// Has channel `id` open on its conversation rather than on a finished
+    /// sign-in left in front of it, which is an errand and not where the
+    /// reader was. One still running is what they come back to.
     fn set_aside_sign_in(&mut self, id: ChannelId) {
         let Some(index) = self
             .durable
@@ -1097,10 +1105,16 @@ impl Cagents {
             return;
         };
         let channel = &self.durable.channels[index];
-        let sign_in = channel
-            .focused
-            .is_some_and(|card| self.card_signs_in_to(card).is_some());
-        if sign_in && let Some(chat) = self.channel_primary_chat(channel) {
+        let Some(sign_in) = channel.focused.filter(|card| {
+            self.card_signs_in_to(*card).is_some() && self.ended_terminal(*card).is_some()
+        }) else {
+            return;
+        };
+        let chat = self
+            .sign_in_started_in(sign_in)
+            .filter(|chat| channel.cards.contains(chat) && self.is_chat_card(*chat))
+            .or_else(|| self.channel_primary_chat(channel));
+        if let Some(chat) = chat {
             Arc::make_mut(&mut self.durable).channels[index].focused = Some(chat);
         }
     }

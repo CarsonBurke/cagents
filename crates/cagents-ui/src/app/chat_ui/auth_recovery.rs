@@ -26,6 +26,8 @@ pub(super) struct Recovery {
     pub(super) account: Account,
     label: String,
     signing_in: bool,
+    /// Whether a sign-in just worked and the answer about it is on its way.
+    checking: bool,
     login_change: Option<String>,
     /// Whether the account has been read as signed in since it failed here.
     confirmed: bool,
@@ -87,6 +89,15 @@ impl Runtime {
         ) && self.connected()
             && (!self.provider_stopped()
                 || self.snapshot.provider_parked && self.resumes_in_place())
+    }
+    /// Whether the provider is being asked if a new sign-in works, without
+    /// the reader having asked.
+    fn checking_sign_in(&self) -> bool {
+        matches!(
+            (&self.sign_in_check, self.commands.in_flight()),
+            (Some(Check { state: Asked::By(Some(command)), .. }), Some(pending))
+                if pending.id == *command
+        )
     }
     /// Whether `command`, which was refused, is a check nobody asked for.
     pub(super) fn automatic_check_refused(&mut self, command: u64) -> bool {
@@ -188,6 +199,7 @@ impl Cagents {
             }),
             draft: runtime.is_draft(),
             signing_in: self.account_sign_in_running(&account),
+            checking: self.account_reading_sign_in(&account) || runtime.checking_sign_in(),
             login_change: self.account_login_change(&account),
             account,
         })
@@ -320,6 +332,30 @@ pub(super) fn view(
             .on_press(Message::AccountUi(account_ui::Action::OpenPane))
             .into()
     };
+    // The sign-in worked, so nothing here says it expired; what sends the
+    // message again takes this card's place once the provider agrees.
+    if let Some(recovery) = recovery
+        .as_ref()
+        .filter(|recovery| recovery.checking && recovery.login_change.is_none())
+    {
+        return runtime.failure_card(
+            crate::ui_controls::tinted_icon(
+                Icon::Check,
+                design::LEADING_ICON_SIZE,
+                design::success_color,
+            ),
+            format!("Signed in · {}", recovery.label),
+            vec![failure::card_text(
+                "Making sure this chat can carry on.".to_owned(),
+            )],
+            vec![
+                crate::ui_controls::button::primary("Sign in again")
+                    .instead("Checking…", true)
+                    .into(),
+            ],
+            None,
+        );
+    }
     let mut controls = Vec::new();
     let mut captions = Vec::new();
     let title = if let Some(recovery) = recovery {

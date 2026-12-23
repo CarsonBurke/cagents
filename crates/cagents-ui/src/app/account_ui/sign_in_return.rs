@@ -13,6 +13,10 @@ pub(in crate::app) enum SignInEnd {
     Unfinished,
 }
 
+/// How long the keyboard waits in a conversation for what sends its message
+/// again. Later than that, moving it would surprise whoever is there.
+const SEND_AGAIN_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The conversation a sign-in just led back to, until its message has been
 /// offered again and the keyboard put there.
 #[derive(Debug, Clone, Copy)]
@@ -20,6 +24,7 @@ pub(super) struct Returned {
     card: CardId,
     /// The turn it was at. A later one is the reader's own way on.
     turn: u64,
+    at: Instant,
 }
 
 /// What signing in to `provider` is called on the tab it runs in: by whose
@@ -73,15 +78,22 @@ impl Cagents {
         task
     }
 
-    /// The pane `card`'s sign-in was started from, while it can be shown.
-    fn sign_in_origin(&self, card: CardId) -> Option<CardId> {
+    /// The open pane `card`'s sign-in was started from, in view or not.
+    pub(in crate::app) fn sign_in_started_in(&self, card: CardId) -> Option<CardId> {
         let origin = *self.sign_ins.returns.get(&card)?;
-        (self.workspace.order().any(|id| id == origin)
-            && !self.closes_out_of_sight(origin)
+        (!self.closes_out_of_sight(origin)
             && self
                 .card_state(origin)
                 .is_some_and(|state| state.existence.is_open()))
         .then_some(origin)
+    }
+
+    /// The pane `card`'s sign-in was started from, while it can be shown. In
+    /// the workspace the sign-in may have taken its slot.
+    fn sign_in_origin(&self, card: CardId) -> Option<CardId> {
+        self.sign_in_started_in(card).filter(|origin| {
+            self.slots_shown() || self.workspace.order().any(|id| id == *origin)
+        })
     }
 
     /// The conversation `card`'s sign-in was started from.
@@ -135,6 +147,17 @@ impl Cagents {
             return Task::none();
         }
         let terminal = session.id;
+        // Another window that shows this pane leaves both to the one the
+        // sign-in was started in.
+        if !self.sign_ins.returns.contains_key(&card)
+            && !self
+                .account_ui
+                .accounts
+                .iter()
+                .any(|state| state.sign_in_terminal == Some(terminal))
+        {
+            return Task::none();
+        }
         let accounts: Vec<_> = self
             .account_ui
             .accounts
@@ -154,6 +177,7 @@ impl Cagents {
             // account was told of.
             if let Some(state) = self.account_ui.account_mut(&id) {
                 state.sign_in_terminal = Some(terminal);
+                state.reading_sign_in = Some(now);
             }
             self.refresh_login_watch(&id, now);
             tasks.extend(self.probe_account(&id, Trigger::Manual, now));
@@ -175,32 +199,39 @@ impl Cagents {
         }
         match self.sign_in_origin(card) {
             Some(origin) => self.return_from_sign_in(card, origin),
-            None => self.close_card_unasked(card),
+            None => self.begin_card_close(card),
         }
     }
 
     fn return_from_sign_in(&mut self, card: CardId, origin: CardId) -> Task<Message> {
+        let shown = self.open_in_slot(origin).unwrap_or_else(Task::none);
         let focus = match self.workspace.focus(origin) {
             Ok(update) => {
+                let focus = self.apply_viewport(update, true, DurableChange::None);
                 // A control outside the panes, as a name being typed in the
-                // sidebar, keeps the keyboard.
-                self.workspace.discard_widget_focus_request(origin);
-                self.apply_viewport(update, true, DurableChange::None)
+                // sidebar, keeps the keyboard. A pane still travelling into
+                // view is given it when it gets there.
+                if self.card_holds_keyboard(origin) {
+                    self.workspace.discard_widget_focus_request(origin);
+                }
+                focus
             }
             // It began to close since it was looked up.
-            Err(_) => return Task::none(),
+            Err(_) => return shown,
         };
         let mut tasks = vec![
+            shown,
             focus,
             self.note_chosen(origin),
             self.focus_pane_keyboard_unless_held_outside(origin),
-            self.close_card_unasked(card),
+            self.tidy_ended_terminal(card),
         ];
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&origin) {
             let target = runtime.target;
             self.sign_ins.returned = Some(Returned {
                 card: origin,
                 turn: runtime.turn(),
+                at: Instant::now(),
             });
             // The message to send again is the last thing there.
             tasks.push(self.handle_chat_ui(chat_ui::Action::Latest(target)));
@@ -210,7 +241,8 @@ impl Cagents {
 
     /// Puts the keyboard on what sends the message again, once the
     /// conversation a sign-in led back to offers that. A reader who has
-    /// begun something else there, or gone elsewhere, keeps the keyboard.
+    /// begun something else there, such as a search, or gone elsewhere,
+    /// keeps the keyboard.
     pub(in crate::app) fn settle_sign_in_return(&mut self) -> Task<Message> {
         let Some(returned) = self.sign_ins.returned else {
             return Task::none();
@@ -218,7 +250,9 @@ impl Cagents {
         let after = match self.cards.get(&returned.card) {
             Some(CardRuntime::Chat(runtime))
                 if self.remembered_focus() == Some(returned.card)
-                    && runtime.turn() == returned.turn =>
+                    && !self.workspace_inputs_blocked()
+                    && runtime.turn() == returned.turn
+                    && returned.at.elapsed() < SEND_AGAIN_WAIT =>
             {
                 runtime.after_sign_in()
             }
@@ -232,18 +266,21 @@ impl Cagents {
             }
             // The transcript may draw the control only after a later update,
             // so this stands until the control says it is there.
-            AfterSignIn::Offers(control) => self.focus_unless_held_outside(
+            AfterSignIn::Offers(control) => workspace_widget::offer_focus(
+                [
+                    self.card_header_widget_id(returned.card),
+                    card_control_id(returned.card, "chat-composer"),
+                ],
                 control,
-                Some(Message::AccountUi(Action::SendAgainShown(None))),
-                Some(Message::AccountUi(Action::SendAgainShown(Some(
-                    returned.card,
-                )))),
-            ),
+                Message::AccountUi(Action::SendAgainShown(Some(returned.card))),
+                Message::AccountUi(Action::SendAgainShown(None)),
+            )
+            .map(cosmic::Action::App),
         }
     }
 
     /// Ends [`Self::settle_sign_in_return`]: focuses the control `card` was
-    /// found to show, or leaves the keyboard where something else holds it.
+    /// found to show, or leaves the keyboard where the reader has put it.
     pub(super) fn send_again_shown(&mut self, card: Option<CardId>) -> Task<Message> {
         let returned = self.sign_ins.returned.take();
         match (card, returned) {

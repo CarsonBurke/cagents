@@ -2581,6 +2581,10 @@ impl Cagents {
         if effects.clear_login_terminal {
             state.end_sign_in();
         }
+        // One begun before the sign-in worked has the next one behind it.
+        if state.queued.is_none() {
+            state.reading_sign_in = None;
+        }
         if state.login_confirmed() {
             let signed_in = std::mem::take(&mut state.sign_in_unread) || !was_confirmed;
             state.confirmed.readings += 1;
@@ -2906,6 +2910,17 @@ impl Cagents {
             .account(id)
             .map(|state| state.confirmed)
             .unwrap_or_default()
+    }
+
+    /// Whether a sign-in to `account` has just worked in this window, which
+    /// is still reading what it signed in as.
+    pub(in crate::app) fn account_reading_sign_in(&self, account: &Account) -> bool {
+        /// A reading that takes longer has no answer to wait for.
+        const WAIT_MS: Millis = 30_000;
+        self.account_ui
+            .account(&account.id())
+            .and_then(|state| state.reading_sign_in)
+            .is_some_and(|since| now_ms().saturating_sub(since) < WAIT_MS)
     }
 
     pub(in crate::app) fn account_sign_in_running(&self, account: &Account) -> bool {

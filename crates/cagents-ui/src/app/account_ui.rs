@@ -1381,6 +1381,8 @@ struct AccountState {
     /// Whether that sign-in ended without a reading since that found the
     /// account signed in.
     sign_in_unread: bool,
+    /// When a sign-in worked whose reading of the account is on its way.
+    reading_sign_in: Option<Millis>,
     confirmed: LoginConfirmed,
     reset: resets::State,
 }
@@ -1414,6 +1416,7 @@ impl AccountState {
         self.limit_refresh_identity = None;
         self.limit_wake = None;
         self.queued = None;
+        self.reading_sign_in = None;
         self.probe.begin_sign_in(now);
     }
 
@@ -1429,6 +1432,7 @@ impl AccountState {
             next_limit_wake: 0,
             sign_in_terminal: None,
             sign_in_unread: false,
+            reading_sign_in: None,
             confirmed: LoginConfirmed::default(),
             reset: resets::State::default(),
         }

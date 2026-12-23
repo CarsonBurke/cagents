@@ -568,7 +568,7 @@ fn diagnostic_disclosure_keeps_copy_action_and_focus_when_expanded() {
         element
             .as_widget_mut()
             .operate(&mut tree, layout, &renderer, &mut focus);
-        assert_eq!(focus.controls[0], true);
+        assert!(focus.controls[0]);
         assert_eq!(focus.controls.len(), buttons.len());
     }
 }

@@ -225,12 +225,12 @@ pub(super) fn terminal_end_report(session: &TerminalSession) -> TerminalEndRepor
         },
         None => headline,
     };
-    // Its own words for that would only repeat it.
+    // A status code says nothing about a sign-in to whoever signs in.
     let status = match outcome {
-        TerminalOutcome::Clean if sign_in_provider(&session.launch).is_some() => {
-            "Finished".to_owned()
-        }
-        _ => status,
+        _ if sign_in_provider(&session.launch).is_none() => status,
+        TerminalOutcome::Clean => "Finished".to_owned(),
+        TerminalOutcome::Failed | TerminalOutcome::Stopped => "Not finished".to_owned(),
+        TerminalOutcome::Unknown => status,
     };
     TerminalEndReport {
         headline,
@@ -689,7 +689,11 @@ impl Cagents {
         let actions = (!pane_offers_actions).then(|| {
             let relaunch = self.terminal_relaunch(card, session);
             EndedTerminalActionsProps {
-                process_name: terminal_process_name(session).into_owned(),
+                process_name: if crate::account::login::is_sign_in(&session.launch) {
+                    "sign-in".to_owned()
+                } else {
+                    terminal_process_name(session).into_owned()
+                },
                 relaunch,
                 relaunch_explanation: relaunch.explanation(session),
                 may_open_conversation: self.terminal_relaunch_may_open_conversation(card, session),
