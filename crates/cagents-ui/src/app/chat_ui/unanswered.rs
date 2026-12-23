@@ -101,20 +101,25 @@ impl Runtime {
     /// aside; sending that draft is the other way on.
     pub(super) fn unanswered_notice(&self) -> Option<Element<'static, Message>> {
         let signed_in = self.signed_in_turn == Some(self.snapshot.turn_generation);
-        let severity = if signed_in {
-            crate::app::NoticeSeverity::Success
+        let mark = if signed_in {
+            crate::ui_controls::tinted_icon(
+                Icon::Check,
+                design::LEADING_ICON_SIZE,
+                design::success_color,
+            )
         } else {
-            crate::app::NoticeSeverity::Warning
+            crate::ui_controls::tinted_icon(
+                Icon::Warning,
+                design::LEADING_ICON_SIZE,
+                design::warning_color,
+            )
         };
-        let (text, label, name, message) = match self.unanswered()? {
+        let (heading, guidance, label, name, message) = match self.unanswered()? {
             Unanswered::Untouched => {
                 let whole = self.last_message().is_some();
                 (
-                    if whole {
-                        "Your last message wasn't answered."
-                    } else {
-                        "Your last message wasn't answered. Write it again to continue; its attachments aren't kept."
-                    },
+                    "Your last message wasn't answered.",
+                    (!whole).then_some("Write it again to continue; its attachments aren't kept."),
                     "Send again",
                     "Send your last message again",
                     whole.then_some(Action::SendUnanswered(self.target)),
@@ -122,38 +127,73 @@ impl Runtime {
             }
             Unanswered::Unfinished => (
                 "The agent stopped partway through your last message.",
+                None,
                 view::CHECK_AND_CONTINUE_LABEL,
                 "Ask the agent to check its work, then carry on",
                 Some(Action::CheckAndContinue(self.target)),
             ),
         };
-        let text = if signed_in {
-            format!("Signed in. {text}")
+        let heading = if signed_in {
+            format!("Signed in. {heading}")
         } else {
-            text.to_owned()
+            heading.to_owned()
         };
         let control = message
             .filter(|_| self.composer_is_untouched())
             .map(|message| {
-                crate::app::notice_surface_action(
-                    severity,
-                    label,
-                    name,
-                    card_control_id(self.target.card, "send-again"),
-                    action(message),
-                )
+                crate::ui_controls::button::primary(label)
+                    .name(name)
+                    .id(send_again_id(self.target.card))
+                    .on_press(action(message))
+                    .into()
             });
         Some(
-            widget::container(crate::app::notice_surface(
-                severity,
-                crate::app::notice_body(text),
-                control,
-                false,
-            ))
-            .max_width(layout::READING_COLUMN)
-            .into(),
+            self.failure_card(
+                mark,
+                heading,
+                guidance
+                    .into_iter()
+                    .map(|text| failure::card_text(text.to_owned()))
+                    .collect(),
+                control.into_iter().collect(),
+                None,
+            ),
         )
     }
+
+    /// What there is to wait for in a chat whose sign-in was just mended, so
+    /// that the reader's keyboard can start on the way on.
+    pub(in crate::app) fn after_sign_in(&self) -> AfterSignIn {
+        // The transcript, the provider's answer about the sign-in, or the
+        // turn it ended is still on its way.
+        if self.auth_error().is_some() || !self.settled() {
+            return AfterSignIn::Waiting;
+        }
+        if self.composer_is_untouched()
+            && match self.unanswered() {
+                Some(Unanswered::Untouched) => self.last_message().is_some(),
+                Some(Unanswered::Unfinished) => true,
+                None => false,
+            }
+        {
+            AfterSignIn::Offers(send_again_id(self.target.card))
+        } else {
+            AfterSignIn::Nothing
+        }
+    }
+}
+
+/// See [`Runtime::after_sign_in`].
+pub(in crate::app) enum AfterSignIn {
+    Waiting,
+    /// To send the message again, with this control.
+    Offers(widget::Id),
+    Nothing,
+}
+
+/// The control that sends `card`'s last message again.
+pub(in crate::app) fn send_again_id(card: CardId) -> widget::Id {
+    card_control_id(card, "send-again")
 }
 
 impl Cagents {

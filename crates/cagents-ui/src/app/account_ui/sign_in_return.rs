@@ -1,0 +1,259 @@
+//! The way back from a sign-in's terminal: once the sign-in worked, its tab
+//! closes and the pane it was started from comes forward, with the keyboard
+//! on what sends that conversation's message again.
+use super::*;
+use crate::app::chat_ui::AfterSignIn;
+
+/// What became of a sign-in's terminal, for the tab that still shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::app) enum SignInEnd {
+    /// It worked. `to_chat` is whether a conversation waits behind it.
+    Worked { to_chat: bool },
+    /// It failed or was called off, so the account is still signed out.
+    Unfinished,
+}
+
+/// The conversation a sign-in just led back to, until its message has been
+/// offered again and the keyboard put there.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Returned {
+    card: CardId,
+    /// The turn it was at. A later one is the reader's own way on.
+    turn: u64,
+}
+
+/// What signing in to `provider` is called on the tab it runs in: by whose
+/// account it is, as Claude's own sign-in says it.
+pub(in crate::app) fn sign_in_name(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Claude => "Claude",
+        _ => provider.label(),
+    }
+}
+
+impl Cagents {
+    /// Opens `id`'s sign-in, prepared as `launch`, in a terminal of its own
+    /// that leads back to the pane it was asked for in.
+    pub(super) fn open_account_sign_in(
+        &mut self,
+        id: &AccountId,
+        launch: LaunchRecipe,
+    ) -> Task<Message> {
+        let Some(state) = self.account_ui.account_mut(id) else {
+            return Task::none();
+        };
+        let title = format!("Sign in to {}", sign_in_name(state.account.provider));
+        state.begin_sign_in(now_ms());
+        let from = self
+            .sign_ins
+            .asked_in
+            .take()
+            .filter(|(asked, _)| asked == id)
+            .map(|(_, card)| card)
+            .or_else(|| self.remembered_focus());
+        let (task, terminal) = self.open_login_terminal(launch, title);
+        if let Some(from) = from
+            && let Some(card) = self.workspace.focused().filter(|card| {
+                sign_in_terminal(self.card_state(*card)) == Some(terminal) && *card != from
+            })
+        {
+            self.sign_ins.returns.insert(card, from);
+        }
+        if let Some(state) = self.account_ui.account_mut(id) {
+            state.sign_in_terminal = Some(terminal);
+        }
+        task
+    }
+
+    /// Asks for `id`'s sign-in from the conversation `card`, which is where
+    /// it leads back to whatever has the focus once it has been prepared.
+    pub(in crate::app) fn sign_in_from(&mut self, card: CardId, id: AccountId) -> Task<Message> {
+        let task = self.sign_in(id.clone(), false);
+        self.sign_ins.asked_in = Some((id, card));
+        task
+    }
+
+    /// The pane `card`'s sign-in was started from, while it can be shown.
+    fn sign_in_origin(&self, card: CardId) -> Option<CardId> {
+        let origin = *self.sign_ins.returns.get(&card)?;
+        (self.workspace.order().any(|id| id == origin)
+            && !self.closes_out_of_sight(origin)
+            && self
+                .card_state(origin)
+                .is_some_and(|state| state.existence.is_open()))
+        .then_some(origin)
+    }
+
+    /// The conversation `card`'s sign-in was started from.
+    pub(in crate::app) fn sign_in_origin_chat(&self, card: CardId) -> Option<CardId> {
+        self.sign_in_origin(card)
+            .filter(|origin| self.is_chat_card(*origin))
+    }
+
+    /// How the sign-in that ran as `session` in `card` ended, or `None` for
+    /// a terminal that ran anything else or hasn't ended.
+    pub(in crate::app) fn sign_in_end(
+        &self,
+        card: CardId,
+        session: &TerminalSession,
+    ) -> Option<SignInEnd> {
+        (is_sign_in(&session.launch) && terminal_ended(session)).then(|| {
+            if signed_in(session) {
+                SignInEnd::Worked {
+                    to_chat: self.sign_in_origin_chat(card).is_some(),
+                }
+            } else {
+                SignInEnd::Unfinished
+            }
+        })
+    }
+
+    /// The provider whose sign-in `card` is a terminal for.
+    pub(in crate::app) fn card_signs_in_to(&self, card: CardId) -> Option<Provider> {
+        match &self.card_state(card)?.kind {
+            CardKind::Terminal(session) => sign_in_provider(&session.launch),
+            _ => None,
+        }
+    }
+
+    /// Whether the sign-in `card` runs has ended with its login finished.
+    pub(super) fn sign_in_finished(&self, card: CardId) -> bool {
+        matches!(self.card_state(card).map(|state| &state.kind),
+            Some(CardKind::Terminal(session)) if signed_in(session))
+    }
+
+    /// Takes up a sign-in that worked: its accounts are read at once, rather
+    /// than when their next reading is due, and a reader still looking at
+    /// its tab goes back to where they started it. One who has gone
+    /// elsewhere stays there, and the tab says it worked.
+    pub(super) fn sign_in_worked(&mut self, card: CardId) -> Task<Message> {
+        let Some(CardKind::Terminal(session)) = self.card_state(card).map(|state| &state.kind)
+        else {
+            return Task::none();
+        };
+        if !signed_in(session) {
+            return Task::none();
+        }
+        let terminal = session.id;
+        let accounts: Vec<_> = self
+            .account_ui
+            .accounts
+            .iter()
+            .filter(|state| signs_in(&state.account, &session.launch))
+            .map(|state| state.id.clone())
+            .collect();
+        // Adding an account registers what it signed in as first, and closes
+        // its own tab once it has (see `close_settled_sign_in`).
+        if accounts.is_empty() {
+            return Task::none();
+        }
+        let now = now_ms();
+        let mut tasks = Vec::new();
+        for id in accounts {
+            // A relaunched sign-in runs in another terminal than the one its
+            // account was told of.
+            if let Some(state) = self.account_ui.account_mut(&id) {
+                state.sign_in_terminal = Some(terminal);
+            }
+            self.refresh_login_watch(&id, now);
+            tasks.extend(self.probe_account(&id, Trigger::Manual, now));
+        }
+        if self.remembered_focus() == Some(card)
+            && !self.workspace_inputs_blocked()
+            && let Some(origin) = self.sign_in_origin(card)
+        {
+            tasks.push(self.return_from_sign_in(card, origin));
+        }
+        Task::batch(tasks)
+    }
+
+    /// Closes a finished sign-in's tab at the reader's word, and goes back
+    /// to where it was started from while that is there to go to.
+    pub(in crate::app) fn leave_sign_in(&mut self, card: CardId) -> Task<Message> {
+        if self.ended_terminal(card).is_none() {
+            return Task::none();
+        }
+        match self.sign_in_origin(card) {
+            Some(origin) => self.return_from_sign_in(card, origin),
+            None => self.close_card_unasked(card),
+        }
+    }
+
+    fn return_from_sign_in(&mut self, card: CardId, origin: CardId) -> Task<Message> {
+        let focus = match self.workspace.focus(origin) {
+            Ok(update) => {
+                // A control outside the panes, as a name being typed in the
+                // sidebar, keeps the keyboard.
+                self.workspace.discard_widget_focus_request(origin);
+                self.apply_viewport(update, true, DurableChange::None)
+            }
+            // It began to close since it was looked up.
+            Err(_) => return Task::none(),
+        };
+        let mut tasks = vec![
+            focus,
+            self.note_chosen(origin),
+            self.focus_pane_keyboard_unless_held_outside(origin),
+            self.close_card_unasked(card),
+        ];
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&origin) {
+            let target = runtime.target;
+            self.sign_ins.returned = Some(Returned {
+                card: origin,
+                turn: runtime.snapshot.turn_generation,
+            });
+            // The message to send again is the last thing there.
+            tasks.push(self.handle_chat_ui(chat_ui::Action::Latest(target)));
+        }
+        Task::batch(tasks)
+    }
+
+    /// Puts the keyboard on what sends the message again, once the
+    /// conversation a sign-in led back to offers that. A reader who has
+    /// begun something else there, or gone elsewhere, keeps the keyboard.
+    pub(in crate::app) fn settle_sign_in_return(&mut self) -> Task<Message> {
+        let Some(returned) = self.sign_ins.returned else {
+            return Task::none();
+        };
+        let after = match self.cards.get(&returned.card) {
+            Some(CardRuntime::Chat(runtime))
+                if self.remembered_focus() == Some(returned.card)
+                    && runtime.snapshot.turn_generation == returned.turn =>
+            {
+                runtime.after_sign_in()
+            }
+            _ => AfterSignIn::Nothing,
+        };
+        match after {
+            AfterSignIn::Waiting => Task::none(),
+            AfterSignIn::Nothing => {
+                self.sign_ins.returned = None;
+                Task::none()
+            }
+            // The transcript may draw the control only after a later update,
+            // so this stands until the control says it is there.
+            AfterSignIn::Offers(control) => self.focus_unless_held_outside(
+                control,
+                Some(Message::AccountUi(Action::SendAgainShown(None))),
+                Some(Message::AccountUi(Action::SendAgainShown(Some(
+                    returned.card,
+                )))),
+            ),
+        }
+    }
+
+    /// Ends [`Self::settle_sign_in_return`]: focuses the control `card` was
+    /// found to show, or leaves the keyboard where something else holds it.
+    pub(super) fn send_again_shown(&mut self, card: Option<CardId>) -> Task<Message> {
+        let returned = self.sign_ins.returned.take();
+        match (card, returned) {
+            (Some(card), Some(returned))
+                if returned.card == card && self.remembered_focus() == Some(card) =>
+            {
+                iced::widget::operation::focus(chat_ui::send_again_id(card))
+                    .map(cosmic::Action::App)
+            }
+            _ => Task::none(),
+        }
+    }
+}

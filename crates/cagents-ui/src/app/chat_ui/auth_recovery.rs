@@ -300,15 +300,15 @@ impl Cagents {
         {
             return Task::none();
         }
-        self.update_account_ui(account_ui::Action::SignIn(account.id()))
+        self.sign_in_from(target.card, account.id())
     }
 }
-pub(super) fn view<'a>(
+pub(super) fn view(
     runtime: &Runtime,
     recovery: Option<Recovery>,
     enabled: bool,
     waiting_for_workspace: bool,
-) -> Element<'a, Message> {
+) -> Element<'static, Message> {
     let target = runtime.target;
     let provider = runtime.session.launch.provider;
     let claude = (provider == Provider::Claude)
@@ -396,32 +396,24 @@ pub(super) fn view<'a>(
         controls.push(open_accounts());
         "Sign-in required · Unregistered session account".into()
     };
-    let mut rows = vec![design::body(title).into()];
-    rows.extend(
-        captions
-            .into_iter()
-            .map(|text| design::caption(text).into()),
-    );
-    rows.push(
-        widget::flex_row(controls)
-            .spacing(step::GAP_S as u16)
-            .into(),
-    );
-    for incident in runtime
+    let incident = runtime
         .failure_ui
         .incidents
         .iter()
-        .filter(|incident| incident.active_recovery)
-    {
-        rows.push(
-            widget::container(runtime.failure_diagnostics(incident, design::base))
-                .id(runtime.find_anchor(&format!("failure:{}", incident.key)))
-                .into(),
-        );
+        .find(|incident| incident.active_recovery);
+    let card = runtime.failure_card(
+        crate::ui_controls::passive_icon(Icon::Warning, design::LEADING_ICON_SIZE),
+        title,
+        captions.into_iter().map(failure::card_text).collect(),
+        controls,
+        incident,
+    );
+    match incident {
+        Some(incident) => widget::container(card)
+            .id(runtime.find_anchor(&format!("failure:{}", incident.key)))
+            .into(),
+        None => card,
     }
-    widget::column::with_children(rows)
-        .spacing(step::GAP_XS)
-        .into()
 }
 
 #[cfg(test)]

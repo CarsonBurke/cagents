@@ -6,7 +6,9 @@
 //! daemon for that final screen again; only when the daemon no longer holds
 //! it does the card fall back to saying so.
 
+use super::account_ui::{SignInEnd, sign_in_name};
 use super::*;
+use crate::account::login::sign_in_provider;
 use cagents_terminal_client::HostedTerminalHandle;
 
 /// How long a restored card waits for the daemon to hand back a final screen.
@@ -57,6 +59,12 @@ pub(super) enum TerminalRelaunch {
     /// Running the command again could reopen a conversation the agent has
     /// since left, and nothing else can restart it, so a shell opens instead.
     NewTerminal,
+    /// A sign-in that didn't finish starts over.
+    SignInAgain,
+    /// A sign-in that worked goes back to the conversation it was for.
+    BackToChat,
+    /// A sign-in that worked, with no conversation behind it, is over.
+    Done,
 }
 
 impl TerminalRelaunch {
@@ -67,7 +75,16 @@ impl TerminalRelaunch {
             Self::Choose => "Choose conversation",
             Self::Restart => "Restart",
             Self::NewTerminal => "Open new terminal",
+            Self::SignInAgain => "Try signing in again",
+            Self::BackToChat => "Back to chat",
+            Self::Done => "Done",
         }
+    }
+
+    /// Whether the action closes the pane itself, so that a Close beside it
+    /// would say the same twice.
+    fn closes(self) -> bool {
+        matches!(self, Self::BackToChat | Self::Done)
     }
 
     /// What pressing the action does, in the reader's terms.
@@ -87,6 +104,9 @@ impl TerminalRelaunch {
             Self::NewTerminal => format!(
                 "Open a new terminal: running {name} again could reopen a conversation it has since left"
             ),
+            Self::SignInAgain => "Start this sign-in over".into(),
+            Self::BackToChat => "Close this and go back to the chat you signed in for".into(),
+            Self::Done => "Close this tab".into(),
         }
     }
 
@@ -100,7 +120,11 @@ impl TerminalRelaunch {
             | Self::ShowOpen
             | Self::Resume
             | Self::Choose
-            | Self::Restart => Message::RetryCard(card),
+            | Self::Restart
+            | Self::SignInAgain => Message::RetryCard(card),
+            Self::BackToChat | Self::Done => {
+                Message::AccountUi(super::account_ui::Action::LeaveSignIn(card))
+            }
         }
     }
 }
@@ -190,6 +214,24 @@ pub(super) fn terminal_end_report(session: &TerminalSession) -> TerminalEndRepor
                 "ended".to_owned(),
             ),
         };
+    // Which program signed the reader in isn't news; whether it did is.
+    let headline = match sign_in_provider(&session.launch).map(sign_in_name) {
+        Some(name) => match outcome {
+            TerminalOutcome::Clean => format!("Signed in to {name}"),
+            TerminalOutcome::Failed | TerminalOutcome::Stopped => {
+                format!("Signing in to {name} didn't finish")
+            }
+            TerminalOutcome::Unknown => format!("Sign-in to {name} ended"),
+        },
+        None => headline,
+    };
+    // Its own words for that would only repeat it.
+    let status = match outcome {
+        TerminalOutcome::Clean if sign_in_provider(&session.launch).is_some() => {
+            "Finished".to_owned()
+        }
+        _ => status,
+    };
     TerminalEndReport {
         headline,
         status,
@@ -374,13 +416,15 @@ pub(super) fn ended_terminal_footer_view<'a>(
         ));
     }
     if let Some(action_props) = &props.actions {
-        actions.push(
-            crate::ui_controls::button::secondary("Close")
-                .id(card_control_id(card, "ended.close"))
-                .name(format!("Close {}", action_props.process_name))
-                .on_press(Message::CloseCard(card))
-                .into(),
-        );
+        if !action_props.relaunch.closes() {
+            actions.push(
+                crate::ui_controls::button::secondary("Close")
+                    .id(card_control_id(card, "ended.close"))
+                    .name(format!("Close {}", action_props.process_name))
+                    .on_press(Message::CloseCard(card))
+                    .into(),
+            );
+        }
         // The final screen keeps keyboard focus, and Enter there presses
         // this; the tooltip is where that is said without crowding the row.
         actions.push(crate::interaction::tooltip(
@@ -448,6 +492,13 @@ impl Cagents {
         card: CardId,
         session: &TerminalSession,
     ) -> TerminalRelaunch {
+        if let Some(end) = self.sign_in_end(card, session) {
+            return match end {
+                SignInEnd::Worked { to_chat: true } => TerminalRelaunch::BackToChat,
+                SignInEnd::Worked { to_chat: false } => TerminalRelaunch::Done,
+                SignInEnd::Unfinished => TerminalRelaunch::SignInAgain,
+            };
+        }
         if self.completed_terminal_has_native_owner(card) {
             TerminalRelaunch::OpenConversation
         } else if self.relaunch_already_open(card).is_some() {
@@ -498,6 +549,7 @@ impl Cagents {
             TerminalRelaunch::NewTerminal => {
                 self.update_terminal_failure(super::terminal_failure::Action::NewTerminal(card))
             }
+            TerminalRelaunch::BackToChat | TerminalRelaunch::Done => self.leave_sign_in(card),
             _ => self.retry_card(card),
         }
     }

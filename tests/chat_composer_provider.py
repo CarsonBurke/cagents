@@ -258,12 +258,22 @@ esac
                     for f in output if "error" in f]
 
         self.assertEqual(failure(), [("authentication_failed", refused)])
-        # The app's terminals put their message hooks ahead of the command.
-        signed_in = subprocess.run(
-            [str(SCRIPT), "--plugin-dir=/hooks", "auth", "login", "--claudeai"],
-            cwd=self.project, env={"HOME": str(self.root / "home"), "CLAUDE_CONFIG_DIR": str(self.config),
-                                   "PATH": "/usr/local/bin:/usr/bin:/bin"},
-            capture_output=True, text=True, timeout=HANG_GUARD, check=True)
+
+        def sign_in():
+            # The app's terminals put their message hooks ahead of the command.
+            return subprocess.run(
+                [str(SCRIPT), "--plugin-dir=/hooks", "auth", "login", "--claudeai"],
+                cwd=self.project, env={"HOME": str(self.root / "home"), "CLAUDE_CONFIG_DIR": str(self.config),
+                                       "PATH": "/usr/local/bin:/usr/bin:/bin"},
+                capture_output=True, text=True, timeout=HANG_GUARD)
+
+        fails = self.config / "fixture-login-fails"
+        fails.touch()
+        self.assertEqual(sign_in().returncode, 1)
+        self.assertEqual(failure(), [("authentication_failed", refused)])
+        fails.unlink()
+        signed_in = sign_in()
+        self.assertEqual(signed_in.returncode, 0, signed_in.stderr)
         self.assertIn("Login successful.", signed_in.stdout)
         self.assertFalse((self.config / "fixture-login-refused").exists())
         self.assertEqual(failure(), [])

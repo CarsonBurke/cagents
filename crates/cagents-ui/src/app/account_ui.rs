@@ -67,6 +67,8 @@ mod actions;
 mod address_display;
 mod forecast;
 pub(super) mod resets;
+mod sign_in_return;
+pub(super) use sign_in_return::{SignInEnd, sign_in_name};
 mod table;
 mod views;
 use address_display::AddressDisplay;
@@ -1768,6 +1770,13 @@ pub enum Action {
         Result<Box<crate::device_service::AccountSnapshot>, String>,
     ),
     RemoteLogin(AccountId, u64, Result<LaunchRecipe, String>),
+    /// A sign-in's terminal ended with its login finished.
+    SignInWorked(CardId),
+    /// Closes a finished sign-in's terminal for where it was started from.
+    LeaveSignIn(CardId),
+    /// The conversation a sign-in led back to shows what sends its message
+    /// again, or `None` where something else holds the keyboard.
+    SendAgainShown(Option<CardId>),
     Install(Provider),
     Tick,
     /// Forecasts were computed from the usage history.
@@ -3061,6 +3070,12 @@ pub(super) struct SignIns {
     /// The [`Accounts`] revision each sign-in's accounts were matched at.
     accounts: u64,
     running: Vec<RunningSignIn>,
+    /// The pane each open sign-in was started from, which it leads back to.
+    returns: HashMap<CardId, CardId>,
+    /// The account a conversation just asked to sign in, and that
+    /// conversation, until the sign-in's terminal opens.
+    asked_in: Option<(AccountId, CardId)>,
+    returned: Option<sign_in_return::Returned>,
 }
 
 /// An open terminal whose sign-in process has not ended.

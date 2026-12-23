@@ -507,11 +507,16 @@ fn diagnostic_disclosure_keeps_copy_action_and_focus_when_expanded() {
         attempts: 1,
     };
     let renderer = crate::app::tests::headless_renderer();
-    let mut tree = Tree::new(
-        runtime
-            .failure_diagnostics(&incident, design::sunken)
-            .as_widget(),
-    );
+    let card = |runtime: &Runtime| {
+        runtime.failure_card(
+            crate::ui_controls::passive_icon(Icon::Warning, design::LEADING_ICON_SIZE),
+            incident.summary.clone(),
+            Vec::new(),
+            Vec::new(),
+            Some(&incident),
+        )
+    };
+    let mut tree = Tree::new(card(&runtime).as_widget());
     for (index, open) in [false, true, false].into_iter().enumerate() {
         if open {
             runtime
@@ -522,7 +527,7 @@ fn diagnostic_disclosure_keeps_copy_action_and_focus_when_expanded() {
         } else {
             runtime.failure_ui.expanded.edit().remove(&incident.key);
         }
-        let mut element = runtime.failure_diagnostics(&incident, design::sunken);
+        let mut element = card(&runtime);
         tree.diff(element.as_widget_mut());
         let node = element.as_widget_mut().layout(
             &mut tree,
@@ -540,7 +545,8 @@ fn diagnostic_disclosure_keeps_copy_action_and_focus_when_expanded() {
             .chain(accessible.children())
             .filter(|node| node.node().role() == Role::Button)
             .collect::<Vec<_>>();
-        assert_eq!(buttons.len(), 2);
+        // Copying is for details that are there to read.
+        assert_eq!(buttons.len(), if open { 2 } else { 1 });
         assert_eq!(
             buttons[0].node().label(),
             Some(if open {
@@ -549,10 +555,12 @@ fn diagnostic_disclosure_keeps_copy_action_and_focus_when_expanded() {
                 "Show technical details for The command failed"
             })
         );
-        assert_eq!(
-            buttons[1].node().label(),
-            Some("Copy original diagnostics for The command failed")
-        );
+        if open {
+            assert_eq!(
+                buttons[1].node().label(),
+                Some("Copy original diagnostics for The command failed")
+            );
+        }
         let mut focus = Focus {
             first: index == 0,
             controls: Vec::new(),
@@ -560,7 +568,8 @@ fn diagnostic_disclosure_keeps_copy_action_and_focus_when_expanded() {
         element
             .as_widget_mut()
             .operate(&mut tree, layout, &renderer, &mut focus);
-        assert_eq!(focus.controls, [true, false]);
+        assert_eq!(focus.controls[0], true);
+        assert_eq!(focus.controls.len(), buttons.len());
     }
 }
 

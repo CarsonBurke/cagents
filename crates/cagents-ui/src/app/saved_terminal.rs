@@ -910,6 +910,9 @@ impl Cagents {
         if entry.show_relaunch {
             let plan = relaunch_plan;
             let label = match plan {
+                _ if crate::account::login::is_sign_in(&entry.source.launch) => {
+                    super::terminal_end_ui::TerminalRelaunch::SignInAgain.label()
+                }
                 Ok(super::Relaunch::Resume) => "Resume session",
                 Ok(super::Relaunch::Picker(_)) => "Choose conversation",
                 Ok(super::Relaunch::Rerun) | Err(_) => "Restart",
