@@ -459,8 +459,9 @@ class Workflow(unittest.TestCase):
         choices = [(set(re.findall(r"contains\(inputs\.lanes, '(\w+)'\)", names)), {entry["lane"] for entry in json.loads(jobs)})
                    for names, jobs in re.findall(r"^          (contains.+) && '(\[.*?\])'", dispatched, re.MULTILINE)]
         self.assertTrue(all(named == given for named, given in choices), choices)
-        self.assertEqual([named for named, _ in choices], [{"ui", "host"}, {"ui"}, {"host"}])
-        self.assertEqual({"ui", "host"}, set(ci.REQUESTED_LANES))
+        self.assertEqual([named for named, _ in choices], [{"ui", "host", "link"}, {"ui", "host"}, {"ui", "link"}, {"host", "link"},
+                                                             {"ui"}, {"host"}, {"link"}])
+        self.assertEqual({"ui", "host", "link"}, set(ci.REQUESTED_LANES))
         self.assertIn("    name: Rust ${{ matrix.lane }}\n    runs-on: ", WORKFLOW)
 
     def test_the_host_lane_gets_the_zig_the_repository_pins(self):

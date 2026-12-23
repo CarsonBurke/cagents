@@ -21,7 +21,7 @@ def load_script(name: str, relative: str):
 class LaneManifestTests(unittest.TestCase):
     def test_parses_all_mise_lanes_with_locked_packages(self):
         lanes = lane_manifest.load_lanes(ROOT)
-        for required in ("cli", "host", "ui", "editor", "dictate", "cef", "transcript"):
+        for required in ("cli", "host", "ui", "editor", "dictate", "link", "cef", "transcript"):
             self.assertIn(required, lanes)
             self.assertTrue(lanes[required].locked, required)
             self.assertTrue(lanes[required].packages, required)
