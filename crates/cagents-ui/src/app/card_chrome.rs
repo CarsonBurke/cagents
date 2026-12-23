@@ -7,6 +7,7 @@ impl Cagents {
     pub(super) fn card_state(&self, id: CardId) -> Option<&CardState> {
         self.card_index(id)
             .and_then(|index| self.durable.cards.get(index))
+            .or_else(|| self.quick_chat.card(id))
     }
 
     pub(super) fn card_index(&self, id: CardId) -> Option<usize> {
@@ -16,7 +17,9 @@ impl Cagents {
     /// Copy-on-write access; callers must confirm a change is needed first, as
     /// this clones the workspace while the writer thread holds the last snapshot.
     pub(super) fn card_state_mut(&mut self, id: CardId) -> Option<&mut CardState> {
-        let index = self.card_index(id)?;
+        let Some(index) = self.card_index(id) else {
+            return self.quick_chat.card_mut(id);
+        };
         Arc::make_mut(&mut self.durable).cards.get_mut(index)
     }
 

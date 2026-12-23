@@ -9,6 +9,7 @@ pub enum Message {
     DeviceUpdate(device_update_ui::Action),
     Phone(phone_ui::Action),
     Start(start_ui::Action),
+    QuickChat(chat_ui::composer_box::BoxAction),
     ReviewFilePanelToggle {
         card: CardId,
         collapsed: bool,

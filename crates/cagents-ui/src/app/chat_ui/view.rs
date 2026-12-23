@@ -3426,7 +3426,7 @@ impl Cagents {
         let directory = &runtime.session.launch.recipe.working_directory;
         Place {
             scope: self.new_chat_scope(runtime),
-            fitted: false,
+            fitted: self.quick_chat.card(card).is_some(),
             works_in: self
                 .card_chrome
                 .get(&card)
@@ -3466,7 +3466,8 @@ impl Cagents {
     }
 
     pub(in crate::app) fn chat_view(&self, card: CardId) -> Element<'_, Message> {
-        let trailing_clearance = if self.pane_shows_inspector_toggle(card) {
+        let in_box = self.quick_chat.card(card).is_some();
+        let trailing_clearance = if !in_box && self.pane_shows_inspector_toggle(card) {
             crate::app::pane_inspector::TOGGLE_CLEARANCE
         } else {
             0.0
@@ -3520,12 +3521,20 @@ impl Cagents {
                     self.settings.context_usage_display,
                     self.settings.composer_status_bar,
                     &self.settings.keyboard_shortcuts,
-                    self.workspace
-                        .presentation_geometry()
-                        .card(card)
-                        .map_or(self.workspace.viewport_width(), |card| card.width())
-                        .min(super::layout::READING_COLUMN),
-                    self.body_height(),
+                    if in_box {
+                        self.quick_chat_width()
+                    } else {
+                        self.workspace
+                            .presentation_geometry()
+                            .card(card)
+                            .map_or(self.workspace.viewport_width(), |card| card.width())
+                            .min(super::layout::READING_COLUMN)
+                    },
+                    if in_box {
+                        self.quick_chat_height()
+                    } else {
+                        self.body_height()
+                    },
                     trailing_clearance,
                     place,
                     !self.composer_covered(card),

@@ -1272,6 +1272,24 @@ pub fn window_input_reporting_steps<'a, Message: Clone + 'a>(
     .into()
 }
 
+/// `content`, the whole window, with every key offered to `on_key` first,
+/// whatever control has the keyboard. A key it answers goes no further: a
+/// terminal or an editor never sees it. What is typed at a surface that is
+/// opening goes through here until the surface has the keyboard, so none of it
+/// reaches the control the surface opened over.
+pub fn window_key<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    on_key: impl Fn(&cosmic::iced::keyboard::Event) -> Option<Message> + 'a,
+) -> Element<'a, Message> {
+    Effect {
+        content: content.into(),
+        kind: Kind::WindowKey,
+        tip: None,
+        on_focused_key: Some(Box::new(on_key)),
+    }
+    .into()
+}
+
 /// Where `event` presses, by mouse or touch, for an overlay told `cursor`:
 /// `None` when it is no press, or one on something raised over the overlay.
 pub(crate) fn press_position(event: &Event, cursor: mouse::Cursor) -> Option<Point> {
@@ -2926,6 +2944,9 @@ enum Kind {
     WindowInput {
         keyboard_nav: bool,
     },
+    /// Offers every key to the window before the control that has the
+    /// keyboard: see [`window_key`].
+    WindowKey,
 }
 
 struct Effect<'a, Message> {
@@ -3103,6 +3124,7 @@ struct SpacePressesTag;
 struct ContextMenuTag;
 struct RevealWidthTag;
 struct NotesInputTag;
+struct WindowKeyTag;
 
 fn effect_layout<'a>(kind: &Kind, layout: Layout<'a>) -> Layout<'a> {
     if matches!(kind, Kind::RevealWidth { .. }) {
@@ -3490,6 +3512,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             Kind::ContextMenu => tree::Tag::of::<ContextMenuTag>(),
             Kind::RevealWidth { .. } => tree::Tag::of::<RevealWidthTag>(),
             Kind::NotesInput { .. } | Kind::WindowInput { .. } => tree::Tag::of::<NotesInputTag>(),
+            Kind::WindowKey => tree::Tag::of::<WindowKeyTag>(),
         }
     }
     fn state(&self) -> tree::State {
@@ -3650,6 +3673,18 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             {
                 return;
             }
+        }
+        if matches!(self.kind, Kind::WindowKey)
+            && !shell.is_event_captured()
+            && let Event::Keyboard(event) = event
+            && let Some(message) = self
+                .on_focused_key
+                .as_ref()
+                .and_then(|on_key| on_key(event))
+        {
+            shell.publish(message);
+            shell.capture_event();
+            return;
         }
         if matches!(self.kind, Kind::FocusedKey)
             && let Some(on_key) = &self.on_focused_key
@@ -4100,6 +4135,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 | Kind::A11yTarget
                 | Kind::NotesInput { .. }
                 | Kind::WindowInput { .. }
+                | Kind::WindowKey
         ) {
             return;
         }

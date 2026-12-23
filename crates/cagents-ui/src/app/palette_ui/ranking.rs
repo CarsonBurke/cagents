@@ -223,6 +223,7 @@ fn command_names(command: Command) -> &'static [&'static str] {
             "thread",
             "new thread",
         ],
+        Command::QuickChat => &["chat anywhere", "ask an agent", "new chat here"],
         Command::ToggleInspector => &["inspector", "details"],
         Command::OpenSettings => &["settings", "preferences", "options", "configuration"],
         Command::OpenWorktrees => &["worktrees", "checkouts"],

@@ -2566,7 +2566,7 @@ impl Cagents {
         if captured {
             return None;
         }
-        let card = self.workspace.focused()?;
+        let card = self.composing_card()?;
         if !self.card_holds_keyboard(card) {
             return None;
         }

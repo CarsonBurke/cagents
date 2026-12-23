@@ -158,6 +158,7 @@ mod close_refusal;
 pub(in crate::app) use close_refusal::{close_refusal_dismiss_id, close_refusal_end_id};
 mod closed_draft;
 mod commands;
+pub(in crate::app) mod composer_box;
 use commands::ChosenModel;
 mod completion;
 mod composer_history;

@@ -4787,6 +4787,47 @@ fn an_older_table_keeps_its_own_use_of_the_open_candidates_chord() {
     }
 }
 
+/// Quick chat has a chord of its own on each platform. A table from before
+/// it existed keeps a chord it bound to something else, and takes the new
+/// default only where it is free.
+#[test]
+fn quick_chat_takes_its_chord_only_where_it_is_free() {
+    let linux = KeyboardShortcuts::for_platform(ShortcutPlatform::Linux);
+    let mac = KeyboardShortcuts::for_platform(ShortcutPlatform::MacOs);
+    assert_eq!(linux.quick_chat, ["Ctrl+Shift+A"]);
+    assert_eq!(mac.quick_chat, ["Cmd+Shift+A"]);
+    assert_eq!(
+        linux.fault_on(ShortcutPlatform::Linux).map(|f| f.action),
+        None
+    );
+    assert_eq!(
+        mac.fault_on(ShortcutPlatform::MacOs).map(|f| f.action),
+        None
+    );
+
+    let chord = KeyboardShortcuts::default().quick_chat;
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    for taken in [false, true] {
+        let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+        let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+        shortcuts.remove("quick_chat");
+        if taken {
+            shortcuts.insert("new_terminal".into(), chord.clone().into());
+        }
+        fs::write(&path, toml::to_string_pretty(&document).unwrap()).unwrap();
+        let loaded = load(&path).unwrap();
+        if taken {
+            assert_eq!(loaded.keyboard_shortcuts.new_terminal, chord);
+            assert!(loaded.keyboard_shortcuts.quick_chat.is_empty());
+        } else {
+            assert_eq!(loaded.keyboard_shortcuts.quick_chat, chord);
+        }
+        save(&path, &loaded).unwrap();
+        assert_eq!(load(&path).unwrap(), loaded);
+    }
+}
+
 #[test]
 fn experiment_keys_are_unique_and_name_their_experiment() {
     let keys: std::collections::BTreeSet<_> = Experiment::ALL

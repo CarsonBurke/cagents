@@ -14216,12 +14216,32 @@ impl<'a> Keyboard<'a> {
     /// Presses `key` on what is drawn, and returns the messages of the
     /// control that took it and the one the window hears of the key by.
     pub(super) fn deliver(&mut self, key: keyboard::key::Named) -> (Vec<Message>, Message) {
-        let event = KeyPress::named(key).event();
-        let (messages, captured) = self.events(
-            &[iced::Event::Keyboard(event.clone())],
-            iced::mouse::Cursor::Unavailable,
-        );
-        (messages, Message::KeyEvent { event, captured })
+        self.deliver_event(KeyPress::named(key).event())
+    }
+
+    /// As [`Self::deliver`], for any key press.
+    pub(super) fn deliver_event(&mut self, event: keyboard::Event) -> (Vec<Message>, Message) {
+        let (messages, mut heard) = self.deliver_together(vec![event]);
+        (messages, heard.remove(0))
+    }
+
+    /// As [`Self::deliver_event`], for keys that come before the window has
+    /// answered the first of them.
+    pub(super) fn deliver_together(
+        &mut self,
+        events: Vec<keyboard::Event>,
+    ) -> (Vec<Message>, Vec<Message>) {
+        let delivered: Vec<_> = events.iter().cloned().map(iced::Event::Keyboard).collect();
+        let (messages, statuses) = self.events(&delivered, iced::mouse::Cursor::Unavailable);
+        let heard = events
+            .into_iter()
+            .zip(statuses)
+            .map(|(event, status)| Message::KeyEvent {
+                event,
+                captured: status == iced::event::Status::Captured,
+            })
+            .collect();
+        (messages, heard)
     }
 
     /// Clicks `control`.
@@ -14274,7 +14294,9 @@ impl<'a> Keyboard<'a> {
         let executor = self.executor.handle().clone();
         let mut ready = || {
             let _entered = executor.enter();
-            stream.next().now_or_never().flatten()
+            // Iced answers a mapped widget result one turn after its
+            // operation has run.
+            (0..4).find_map(|_| stream.next().now_or_never().flatten())
         };
         while let Some(action) = ready() {
             match action {
@@ -14309,10 +14331,10 @@ impl<'a> Keyboard<'a> {
         &mut self,
         events: &[iced::Event],
         cursor: iced::mouse::Cursor,
-    ) -> (Vec<Message>, bool) {
+    ) -> (Vec<Message>, Vec<iced::event::Status>) {
         use cosmic::iced::advanced::clipboard;
         let mut published = Vec::new();
-        let captured = self.window(|ui, renderer| {
+        let statuses = self.window(|ui, renderer| {
             let (_, statuses) = ui.update(
                 events,
                 cursor,
@@ -14320,7 +14342,7 @@ impl<'a> Keyboard<'a> {
                 &mut clipboard::Null,
                 &mut published,
             );
-            statuses.contains(&iced::event::Status::Captured)
+            statuses
         });
         let messages = published
             .into_iter()
@@ -14329,7 +14351,7 @@ impl<'a> Keyboard<'a> {
                 _ => None,
             })
             .collect();
-        (messages, captured)
+        (messages, statuses)
     }
 
     /// Does `work` in the frame `app` draws now, over what the last one left.
@@ -15291,6 +15313,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         card_indices: card_index::CardIndex::default(),
         place_index: inspector_place::PlaceIndex::default(),
         palette: palette_ui::State::default(),
+        quick_chat: Default::default(),
         commands: command_ui::Commands::default(),
         recently_closed: Vec::new(),
         presence: HashMap::new(),

@@ -176,9 +176,10 @@ impl Cagents {
         // automation's approval, the image viewer, form dialogs, close
         // questions), the palette and shortcut recording, a rename and a
         // chrome popup all answer keys their fields captured, and some
-        // answer releases.
+        // answer releases. The message box over the window answers a typing
+        // key only when its composer didn't take it.
         #[allow(unused_mut)]
-        let mut holds = self.workspace_inputs_blocked()
+        let mut holds = self.inputs_blocked_over_quick_chat()
             || self.chrome_ui.workspace_preview.is_some()
             || self.chat_picker_owns_keyboard();
         #[cfg(target_os = "linux")]
@@ -186,6 +187,7 @@ impl Cagents {
             holds |= self.browser_menu_open() || self.window_overlay_holds_surface();
         }
         let chooses_pane = !holds
+            && !self.quick_chat.is_shown()
             && self.input_focus.hover_focus.is_some_and(|hover| {
                 !hover.keyboard_outside && self.workspace.focused() == Some(hover.card)
             });

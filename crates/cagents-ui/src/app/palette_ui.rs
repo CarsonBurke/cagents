@@ -736,7 +736,7 @@ fn command_icon(command: Command) -> crate::ui_controls::Icon {
         Command::ToggleCheckouts | Command::OpenWorktrees => Icon::Worktree,
         Command::OpenProject => Icon::OpenFolder,
         Command::RenamePane => Icon::Rename,
-        Command::NewThread => Icon::Chat,
+        Command::NewThread | Command::QuickChat => Icon::Chat,
         Command::ChatAccount => Icon::Avatar,
         Command::ChatModel => Icon::Agent,
         Command::ChatPermissions => Icon::Permission,
@@ -3300,6 +3300,7 @@ impl Cagents {
             Command::NewThread => {
                 self.update_chrome(chrome_ui::Action::Launch(chrome_ui::NewTab::Thread))
             }
+            Command::QuickChat => self.open_quick_chat(),
             Command::ToggleInspector => self.dispatch(Message::ToggleContextInspector),
             Command::ToggleAllInspectors => self.dispatch(Message::ToggleAllInspectors),
             Command::OpenSettings => self.dispatch(Message::Sidebar(SidebarAction::OpenSettings)),

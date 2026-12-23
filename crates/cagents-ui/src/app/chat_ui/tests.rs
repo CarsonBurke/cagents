@@ -14379,7 +14379,11 @@ pub(in crate::app) fn submit(app: &mut Cagents, card: CardId) {
     submit_target(app, target);
 }
 
-fn settle_first_start_checkpoint(app: &mut Cagents, card: CardId, mut task: Task<Message>) {
+pub(super) fn settle_first_start_checkpoint(
+    app: &mut Cagents,
+    card: CardId,
+    mut task: Task<Message>,
+) {
     if matches!(
         app.cards.get(&card),
         Some(CardRuntime::Chat(runtime)) if runtime.draft_permission.checking_start.is_some()
@@ -16848,7 +16852,7 @@ fn open_session(app: &mut Cagents, directory: &Path) {
 }
 
 /// Gives `app` a session writer on a fresh store at `path`, for `boot`.
-fn open_session_at(app: &mut Cagents, path: PathBuf, boot: &str) {
+pub(super) fn open_session_at(app: &mut Cagents, path: PathBuf, boot: &str) {
     let (writer, _) =
         crate::session::SessionRuntime::open(path, crate::model::BootId::new(boot)).unwrap();
     app.session = Some(writer);

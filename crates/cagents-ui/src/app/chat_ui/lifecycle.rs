@@ -1,5 +1,18 @@
 use super::*;
 
+/// Says why [`Cagents::new_draft_session`] made no draft: only binding the
+/// folder's account to the launch can fail.
+pub(super) fn account_binding_failed(provider: Provider, error: String) -> TransientNotice {
+    TransientNotice::failure(
+        Raised::Asked,
+        format!(
+            "Couldn't start a {} chat with the account this folder uses. Pick a different account for it in Accounts, then try again.",
+            provider.label()
+        ),
+        error,
+    )
+}
+
 impl Cagents {
     /// The conversation this window's own first send from draft `card` has
     /// already queued for storage, while that send is still saving.
@@ -1095,15 +1108,7 @@ impl Cagents {
         let session = match self.new_draft_session(provider, working_directory.clone()) {
             Ok(session) => session,
             Err(error) => {
-                // Only binding the folder's account to the launch can fail.
-                self.status = Some(TransientNotice::failure(
-                    Raised::Asked,
-                    format!(
-                        "Couldn't start a {} chat with the account this folder uses. Pick a different account for it in Accounts, then try again.",
-                        provider.label()
-                    ),
-                    error,
-                ));
+                self.status = Some(account_binding_failed(provider, error));
                 return (None, Task::none());
             }
         };
@@ -1468,7 +1473,8 @@ impl Cagents {
             snapshot.reasoning = reasoning;
         }
         let target = self.chat_ui.next_target(card);
-        let visible = self.workspace.visibility(card) == Some(VisibilityClass::Visible);
+        let visible = self.workspace.visibility(card) == Some(VisibilityClass::Visible)
+            || self.quick_chat.shown_card() == Some(card);
         let mut runtime = Runtime::draft(
             target,
             session,

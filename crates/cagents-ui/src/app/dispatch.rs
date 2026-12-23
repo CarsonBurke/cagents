@@ -190,9 +190,12 @@ impl Cagents {
                 None => return ControlFlow::Break(Task::none()),
             }
         }
-        // A press on a pane beneath the palette focuses neither the pane
-        // nor a control in it: the palette keeps the keyboard.
-        if matches!(message, Message::PaneWidgetFocused(_)) && self.window_overlay_open() {
+        // A press on a pane beneath the palette or the message box focuses
+        // neither the pane nor a control in it: what is over it keeps the
+        // keyboard.
+        if matches!(message, Message::PaneWidgetFocused(_))
+            && (self.window_overlay_open() || self.quick_chat.is_shown())
+        {
             return ControlFlow::Break(Task::none());
         }
         if self.modal_is_open() && user_workspace_message_blocked_while_modal(&message) {
@@ -356,6 +359,12 @@ impl Cagents {
             Message::DeviceUpdate(action) => self.update_device_update(action),
             Message::Phone(action) => self.update_phone(action),
             Message::Start(action) => self.update_start(action),
+            Message::QuickChat(action) => {
+                if action.stays_in_box() {
+                    projection = self.palette_projection();
+                }
+                self.update_quick_chat(action)
+            }
             Message::Palette(action) => {
                 // Opening, closing, dismissing, switching modes, recording,
                 // typing a query, or scrolling updates only `self.palette`
@@ -387,6 +396,7 @@ impl Cagents {
                     command,
                     workspace_widget::GlobalShortcut::CommandPalette
                         | workspace_widget::GlobalShortcut::RunSavedCommand
+                        | workspace_widget::GlobalShortcut::QuickChat
                 ) && !self.update_tail_may_close_or_commit()
                 {
                     projection = Projection::Unchanged;
