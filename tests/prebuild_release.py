@@ -1128,6 +1128,30 @@ class Prebuild(unittest.TestCase):
         self.assertTrue(locked_cache.is_dir())
         self.assertTrue(unrelated.is_dir())
 
+    def test_a_build_reclaims_the_smoke_images_of_earlier_versions(self):
+        def smoke(name, version):
+            image = self.root / name
+            (image / "rootfs").mkdir(parents=True)
+            image.chmod(0o700)
+            (image / ".cagents-release-smoke-cache").write_text(f"cagents-release-smoke-v{version} fixture\n")
+            return image
+
+        current, first, earlier = smoke("smoke-image-v6", 6), smoke("smoke-image", 1), smoke("smoke-image-v5", 5)
+        interrupted, in_use = smoke(".evict-smoke-image-v4", 4), smoke("smoke-image-v3", 3)
+        (interrupted / ".lock").touch(mode=0o600)
+        other, unmarked = smoke("smoke-image-v5-mine", 5), self.root / "smoke-image-v2"
+        unmarked.mkdir(mode=0o700)
+        lock = (in_use / ".lock").open("a")
+        self.addCleanup(lock.close)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        self.compiled(self.commit("newer"))
+        with patch.object(prebuild, "SMOKE_CACHE", current):
+            self.assertEqual(self.run_once(), 0)
+        for kept in (current, in_use, other, unmarked):
+            self.assertTrue(kept.is_dir(), kept)
+        for removed in (first, earlier, interrupted):
+            self.assertFalse(removed.exists(), removed)
+
     def test_builder_cache_id_parser_and_reclaim_safety_boundaries(self):
         # Supports legacy scripts/build-release-linux, ${VAR}, unquoted, single-quoted,
         # inline comments, ignores indented assignments, and resets variables per file.

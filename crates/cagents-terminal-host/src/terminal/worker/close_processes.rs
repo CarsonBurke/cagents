@@ -894,7 +894,7 @@ impl FrozenFamily {
     }
 }
 
-/// A terminal's process family as one census saw it, stopping nothing. What
+/// A terminal's process family as it was last seen, stopping nothing. What
 /// it says can change as soon as it is read, so it can only predict what a
 /// [`FrozenFamily`] captured later will find.
 pub(super) struct ObservedFamily {

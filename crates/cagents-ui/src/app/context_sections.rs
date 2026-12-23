@@ -1,14 +1,14 @@
 //! A pane's inspector as vertical, collapsible sections.
 //!
-//! A chat pane's conversation is its inspector's subject, so it leads with
-//! what that conversation produced: its Work, each pull request it worked on
-//! and each worktree it edited. Then what it runs and what it will do next:
-//! its Agents, the subagents it started, and what is Scheduled to run it
-//! again by itself. Then the pull requests it only Mentioned.
-//! Beneath them, one switch shows the changes or files of the worktree that
-//! work is in, and its header names the branch, so the changes shown never
-//! belong to a worktree the reader has to guess at. An editor pane adds what
-//! its language server found. Each section says how much it holds in its
+//! A chat pane's conversation is its inspector's subject. One switch shows
+//! the changes or files of the worktree its work is in, and that section's
+//! header names the branch, so the changes shown never belong to a worktree
+//! the reader has to guess at. Beneath it is what the conversation produced:
+//! its Work, each pull request it worked on and each worktree it edited. Then
+//! what it runs and what it will do next: its Agents, the subagents it
+//! started, and what is Scheduled to run it again by itself. Then the pull
+//! requests it only Mentioned. An editor pane adds what its language server
+//! found. Each section says how much it holds in its
 //! header, so a collapsed one still reads at a glance.
 //!
 //! Which sections are expanded is the window's, so every pane's inspector
@@ -79,7 +79,23 @@ impl WorkspaceView {
 
 impl Section {
     /// Every section, in the order they stack until the reader moves one.
+    /// The workspace is a summary of two lines until it is unfolded and the
+    /// lists of a chat's work have no limit, so it comes before them: the
+    /// changes to commit are never beneath every pull request of a long chat.
     pub const ALL: [Self; 8] = [
+        Self::Environment,
+        Self::Workspace,
+        Self::Work,
+        Self::Agents,
+        Self::Scheduled,
+        Self::Mentioned,
+        Self::Problems,
+        Self::Locations,
+    ];
+
+    /// The order [`Self::ALL`] was while a worktree's changes sat beneath its
+    /// row in Work. See [`Order::CHANGES_LEAD`].
+    const FORMER_DEFAULT: [Self; 8] = [
         Self::Environment,
         Self::Work,
         Self::Agents,
@@ -120,6 +136,13 @@ impl Default for Order {
 }
 
 impl Order {
+    /// Saved after the sections' names since [`Section::Workspace`] comes
+    /// before [`Section::Work`] by default. A window saves its order whether
+    /// or not the reader moved anything, so one without this that is
+    /// [`Section::FORMER_DEFAULT`] was never arranged, and one with it was.
+    /// A build that doesn't know the name skips it, as it does any other.
+    const CHANGES_LEAD: &'static str = "ChangesLead";
+
     fn rank(&self, section: Section) -> usize {
         self.0
             .iter()
@@ -194,14 +217,25 @@ fn lead_with_environment(order: &mut [Section]) {
 
 impl serde::Serialize for Order {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.0.iter().map(|section| section.saved_name()))
+        serializer.collect_seq(
+            self.0
+                .iter()
+                .map(|section| section.saved_name())
+                .chain([Self::CHANGES_LEAD]),
+        )
     }
 }
 
 impl<'de> serde::Deserialize<'de> for Order {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let names = Vec::<String>::deserialize(deserializer)?;
-        Ok(Self::from_names(names.iter().map(String::as_str)))
+        let order = Self::from_names(names.iter().map(String::as_str));
+        let arranged = names.iter().any(|name| name == Self::CHANGES_LEAD);
+        Ok(if order.0 == Section::FORMER_DEFAULT && !arranged {
+            Self::default()
+        } else {
+            order
+        })
     }
 }
 
@@ -242,9 +276,9 @@ pub struct Sections {
 }
 
 impl Default for Sections {
-    /// What the conversation did leads, expanded, then a line or two
-    /// summing up its worktree's changes. The file list is a click away
-    /// rather than a tall tree beneath it.
+    /// A line or two summing up the worktree's changes, then what the
+    /// conversation did, expanded. The file list is a click away rather than
+    /// a tall tree above it.
     fn default() -> Self {
         Self {
             environment: false,
@@ -1469,8 +1503,25 @@ impl Cagents {
         let panel = shows_panel.then(|| self.workspace_panel_for(card, view, source, listed));
         if let Some(panel) = panel {
             if let Some((branch, about)) = panel.title {
-                spoken = Some(format!("{title}, {branch}"));
-                title = branch.into();
+                // Work names a pull request by its title and number, so the
+                // number is what says which of its rows this belongs to. It
+                // leads, to outlast the branch in a narrow inspector.
+                let number = key.as_ref().and_then(|key| {
+                    self.pull_request_inspector
+                        .pull_request_on(card, &branch, |path| {
+                            self.sidebar_model.worktree_at(path).as_ref() == Some(key)
+                        })
+                });
+                (title, spoken) = match number {
+                    Some(number) => (
+                        format!("#{number} · {branch}").into(),
+                        Some(format!("{title}, #{number}, {branch}")),
+                    ),
+                    None => {
+                        let spoken = format!("{title}, {branch}");
+                        (branch.into(), Some(spoken))
+                    }
+                };
                 tip = Some(about);
                 // The Uncommitted pill beneath counts the changes.
                 (count, description) = (None, None);
@@ -1846,9 +1897,9 @@ pub(super) mod tests {
     #[test]
     fn the_section_order_is_saved_by_name_and_survives_sections_added_or_dropped_since() {
         let mut order = Order::default();
-        order.place(Section::Workspace, Some(Section::Work), &Section::ALL);
+        order.place(Section::Agents, Some(Section::Workspace), &Section::ALL);
         let saved = serde_json::to_value(order).unwrap();
-        assert_eq!(saved[1], "Workspace");
+        assert_eq!(saved[1], "Agents");
         assert_eq!(serde_json::from_value::<Order>(saved).unwrap(), order);
         // A name this build doesn't know is skipped, and a section the save
         // lacks goes back after the section it follows by default.
@@ -1882,7 +1933,8 @@ pub(super) mod tests {
             serde_json::from_value(serde_json::json!(["Work", "Environment", "Agents"])).unwrap();
         assert_eq!(
             order.0[..3],
-            [Section::Environment, Section::Work, Section::Agents]
+            [Section::Environment, Section::Work, Section::Workspace],
+            "and Workspace, which it lacks, follows where Environment was"
         );
         // A window saved before the order existed keeps the default.
         let sections: Sections =
@@ -1892,42 +1944,64 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_window_that_saved_the_former_order_unmoved_gets_todays() {
+        // As a build that led with Work saved its order.
+        let former =
+            |order: Order| serde_json::to_value(order.0.map(|section| section.saved_name()));
+        let read = |saved| serde_json::from_value::<Order>(saved).unwrap();
+        let restored = read(former(Order(Section::FORMER_DEFAULT)).unwrap());
+        assert_eq!(restored, Order::default());
+        assert_eq!(
+            restored.0[..3],
+            [Section::Environment, Section::Workspace, Section::Work],
+            "the changes come before a list of any length"
+        );
+        // One the reader arranged stays as it was left.
+        let mut moved = Order(Section::FORMER_DEFAULT);
+        moved.place(Section::Agents, Some(Section::Work), &Section::ALL);
+        assert_eq!(read(former(moved).unwrap()), moved);
+        // So does that same order, arranged since it stopped being the default.
+        let arranged = Order(Section::FORMER_DEFAULT);
+        assert_eq!(read(serde_json::to_value(arranged).unwrap()), arranged);
+    }
+
+    #[test]
     fn a_section_dropped_after_the_last_one_shown_lands_there_not_after_hidden_ones() {
-        let shown = [Section::Environment, Section::Work, Section::Workspace];
+        let shown = [Section::Environment, Section::Workspace, Section::Agents];
         let mut order = Order::default();
-        order.place(Section::Work, None, &shown);
-        // Problems and Locations, which this pane doesn't show, stay after
-        // it, so it shows last here and where it was dropped elsewhere.
+        order.place(Section::Workspace, None, &shown);
+        // The sections this pane doesn't show stay after it, so it shows last
+        // here and where it was dropped elsewhere.
         assert_eq!(
             order.0,
             [
                 Section::Environment,
+                Section::Work,
                 Section::Agents,
+                Section::Workspace,
                 Section::Scheduled,
                 Section::Mentioned,
-                Section::Workspace,
-                Section::Work,
                 Section::Problems,
                 Section::Locations,
             ]
         );
         let mut again = order;
-        again.place(Section::Work, None, &shown);
+        again.place(Section::Workspace, None, &shown);
         assert_eq!(again, order, "dropping it where it is moves nothing");
-        order.place(Section::Work, Some(Section::Agents), &shown);
+        order.place(Section::Workspace, Some(Section::Work), &shown);
         assert_eq!(order, Order::default());
     }
 
     #[test]
     fn environment_always_heads_the_inspector() {
-        let shown = [Section::Environment, Section::Work, Section::Workspace];
+        let shown = [Section::Environment, Section::Workspace, Section::Work];
         let mut order = Order::default();
         order.place(Section::Environment, None, &shown);
         assert_eq!(order, Order::default(), "Environment doesn't move");
-        order.place(Section::Workspace, Some(Section::Environment), &shown);
+        order.place(Section::Work, Some(Section::Environment), &shown);
         assert_eq!(
             order.0[..3],
-            [Section::Environment, Section::Workspace, Section::Work],
+            [Section::Environment, Section::Work, Section::Workspace],
             "a section put before Environment goes just after it"
         );
     }
@@ -1948,12 +2022,12 @@ pub(super) mod tests {
         // A move made in another pane, which shows Work, is the window's.
         drop(app.handle_context_section(Action::Move {
             card,
-            section: Section::Workspace,
-            before: Some(Section::Work),
+            section: Section::Work,
+            before: Some(Section::Workspace),
         }));
         assert_eq!(
             app.context_sections.order.0[..3],
-            [Section::Environment, Section::Workspace, Section::Work]
+            [Section::Environment, Section::Work, Section::Workspace]
         );
         assert_eq!(app.context_section_order(card), shown);
         // The order is kept with the window, and a restart restores it.
@@ -2169,6 +2243,31 @@ pub(super) mod tests {
             .chain(accessible.children())
             .filter_map(|node| node.node().label().map(ToOwned::to_owned))
             .collect()
+    }
+
+    /// Work lists a pull request by its title and number, so Source control
+    /// leads its branch with the number of the row it belongs to. A branch
+    /// on a row of its own is named the same in both already.
+    #[test]
+    fn source_control_names_the_pull_request_whose_row_it_belongs_to() {
+        use crate::work::Relation;
+        use pull_request_ui::tests::{edited, working_app};
+        let header = |worktree| {
+            let (mut app, panes) = working_app(&[(4, Relation::Created)], vec![worktree]);
+            app.context_sections.set_open(Section::Workspace, true);
+            let pane = app.workspace_pane(panes.chat, app.work_summary(panes.chat).scope);
+            (pane.title.into_owned(), pane.spoken.unwrap())
+        };
+        assert_eq!(
+            header(edited("/repo/main", Some(4))),
+            ("#4 · main".into(), "Source control, #4, main".into())
+        );
+        let unnumbered = ("main".to_owned(), "Source control, main".to_owned());
+        assert_eq!(header(edited("/repo/main", None)), unnumbered);
+        // Another branch was checked out since the list was built.
+        let mut moved = edited("/repo/main", Some(4));
+        moved.branch = Some("fix".into());
+        assert_eq!(header(moved), unnumbered);
     }
 
     #[test]

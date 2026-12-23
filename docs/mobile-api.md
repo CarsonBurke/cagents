@@ -246,6 +246,7 @@ Decide by features, never by comparing `server_version`.
 | `start_choices` | With `start_work`, what the person can choose for a new agent beyond its provider and permission mode: a provider's `models`, `default_model`, `accounts`, `default_account` and `preferred_account` in `work.options`, and `session.start`'s `account`. See [Starting work](#starting-work). |
 | `step_titles` | Each step item's `step`, each changed file's `preview`, and the state's `finished`: a step named as the desktop's row names it, what it counts as in its group's summary, an edit's first changed lines, and how a settled conversation's last turn ended. See [Steps as the desktop names them](#steps-as-the-desktop-names-them). |
 | `terminal_history` | `terminal.history`, and a `terminal_screen`'s `earlier`: reading what a watched terminal agent printed above its screen. See [What is above the screen](#what-is-above-the-screen). |
+| `work` | The `work` event, and `work.watch`, `work.unwatch`, `work.pull_request`, `work.changes` and `work.file`: the branches and pull requests in progress, and what each says and changes. See [Work in progress](#work-in-progress). |
 
 - An absent `features` means the computer predates the list and has no
   feature beyond what `conversation_details` says.
@@ -349,6 +350,11 @@ Detail requests return one page in the request's `ok` reply.
 | `worktree.create` | `project`, `branch` | Makes a worktree of the project on a new branch, and answers with its name in `worktree`. |
 | `channel.create` | `project`, `channel`, `title`, `worktree` | Adds the channel with the ID the phone chose, and answers with it in `channel`. |
 | `session.start` | `channel`, `surface`, `provider`, `permission_mode`, `model`, `reasoning`, `account`, `prompt`, `idempotency_key` | Starts an agent in the channel with its first message, and answers with `agent` and, when it has one yet, `session`. |
+| `work.watch` | | Sends `work` now and whenever what it lists changes. |
+| `work.unwatch` | | Stops those events. |
+| `work.pull_request` | `item` | Reads a listed item's pull request from GitHub, and answers with it in `pull_request`. See [Work in progress](#work-in-progress). |
+| `work.changes` | `item`, `range` | Answers with the item's commits, the files they change and what is uncommitted, in `changes`. |
+| `work.file` | `item`, `path`, `from`, `range`, `cursor` | Reads one changed file's patch, a `page` at a time. |
 
 The `conversation.load_earlier`, `send`, `interrupt` and `answer` ops, and
 the composing ops after `interrupt`, need the conversation to be watched.
@@ -384,6 +390,7 @@ or what to do instead. A note with any other action is refused with
 | `conversation_ended` | `session`, `message` describe why a watched conversation ended. Watch again to retry. |
 | `terminal_screen` | The current viewport and observed activity of a watched terminal agent. |
 | `terminal_ended` | `session`, `message` describe why a terminal watch ended. |
+| `work` | Every branch and pull request in progress. See [Work in progress](#work-in-progress). |
 | `closing` | `message`: the bridge is about to exit, such as when the daemon stops. |
 
 ### Notifications
@@ -901,6 +908,93 @@ oldest.
 {"type":"ok","id":67,"history":{"columns":80,"lines":["Running tests","  3 passed"],"above":"412-80-8-9f86d081884c7d65"}}
 {"type":"request","id":68,"op":"terminal.history","params":{"session":"0b5f…","above":"412-80-8-9f86d081884c7d65"}}
 ```
+
+### Work in progress
+
+With the `work` feature, a client can show what the person could read,
+change or land: open pull requests, and branches with commits or uncommitted
+changes of their own. It is the list the desktop's Work shows, named in the
+same words. A phone needs no permission for it beyond being paired.
+
+```json
+{"type":"event","event":"work","data":{
+  "projects":[{"id":"/home/me/shop/.git","name":"shop"}],
+  "items":[{"id":"5f0c…","project":"/home/me/shop/.git",
+    "title":"Total invoices by currency",
+    "summary":"Invoices in two currencies no longer add up as one.",
+    "branch":"invoice-totals",
+    "pull_request":{"number":12,"url":"https://github.com/acme/shop/pull/12",
+      "state":"open","review":"required",
+      "checks":{"passed":3,"failed":1,"pending":0,"cancelled":0,"skipped":0},
+      "updated_at":1700000041000},
+    "size":{"added_lines":14,"removed_lines":3,"files":1},
+    "uncommitted":1,"unpushed":true,
+    "touched_at":1700000040000,"sessions":["8d4f…"]}]}}
+```
+
+`projects` has every project the computer follows work in, by the `id` the
+`sessions` event gives it, each with a `problem` when its work may be missing
+or out of date, and `reading` until its branches and pull requests have been
+read once, when none listed doesn't mean there are none. `items` are last touched first. An item keeps its `id` when
+its branch gets a pull request, and names nothing on the computer. `title` is
+the best name there is for the work, and `summary` the first sentence written
+about what it does. `branch` is absent for a pull request whose branch isn't on
+the computer. `size` counts what its commits change, once measured, and
+`uncommitted` the files changed in its checkout since; `unpushed` says the
+computer has commits the pull request lacks. `touched_at` is Unix
+milliseconds to the minute. A `stale` item is one nothing has touched for as
+long as the person's settings call stale, which a client may fold away.
+`sessions` are the `id`s of those at work in its checkout.
+
+A pull request's `state` is `open`, `merged` or `closed`, and `review`, when
+GitHub has a decision, `approved`, `changes_requested` or `required`.
+`checks` counts them by outcome; it is absent when there are none.
+`updated_at` is when GitHub last changed it, so what `work.pull_request` said
+stays good while the item's `pull_request` stays the same.
+
+`work.pull_request` reads the pull request as GitHub has it now: its `title`,
+`body` in GitHub's Markdown, `author`, the `head` branch and the `base` it
+merges into, `draft`, `conflicts` and `review`, and each of its `checks` with
+its `name`, `workflow`, `state` (`failed`, `pending`, `passed`, `cancelled` or
+`skipped`) and the `url` of its log. Those that failed come first. Its
+`range` names the commits it is about.
+
+`work.changes` lists what the commits of that `range` change, and goes on to
+those the computer has beyond the pull request's when the item is `unpushed`.
+Without a `range`, as for a branch with no pull request, it compares the branch
+on the computer with its project's default branch:
+
+```json
+{"type":"ok","id":73,"changes":{"range":"aaaa…..bbbb…",
+  "commits":[{"id":"bbbb…","subject":"Total invoices by currency",
+    "body":"Adding them as one was wrong.","author":"Ada","at":1700000000000}],
+  "files":[{"path":"src/totals.rs","change":"renamed","from":"src/sum.rs",
+    "added_lines":14,"removed_lines":3}],
+  "uncommitted":[{"path":"notes.md","change":"added",
+    "added_lines":2,"removed_lines":0}]}}
+```
+
+A pull request's commits that aren't on the computer are fetched first, into
+refs of cagents' own, which changes no branch or checkout. The answer's own
+`range` is what it compared, and is absent when the computer has nothing to
+compare the commits with. `commits` are
+newest first, at most 100, with `more_commits` when there are older ones.
+`files` is what the commits change and `uncommitted` what is changed in the
+checkout besides, as one change per file whether or not it is staged. They
+list 1,000 files between them, and `more_files` says how many are left out.
+
+`work.file` reads the patch of a listed file. Send its `path` and `from` as
+listed, with the answer's own `range` for one of `files`, and without `range`
+for one of `uncommitted`. The answer is a `page` as in [Transcript details
+and images](#transcript-details-and-images): a `diff` with one patch, whose
+`item` is empty, in pages of up to 64 KiB that end between lines. A file with
+no patch to show, such as one that isn't text, answers with a `note` page,
+whose `text` says why. A `cursor` whose file has changed since is refused
+with `bad_request`; read the file again. An uncommitted file is read only
+while Git lists it as changed, so nothing the person has Git ignore can be
+read by naming it.
+
+A few reads can be under way at once on a connection; more are `unavailable`.
 
 ### Starting work
 

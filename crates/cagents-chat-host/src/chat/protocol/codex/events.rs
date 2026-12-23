@@ -154,6 +154,10 @@ impl Codex {
             if matches!(pending, Pending::History { .. }) {
                 self.history_loading = false;
             }
+            // The composer that wrote the message waits for this answer.
+            let prompt = matches!(pending, Pending::Steer | Pending::QueueAdd)
+                .then(|| string(&frame, "id").map(str::to_owned))
+                .transpose()?;
             let releases_reservation =
                 matches!(pending, Pending::Turn { .. }) && self.activity.is_busy();
             if releases_reservation {
@@ -344,6 +348,12 @@ impl Codex {
                         .map(str::to_owned)
                         .unwrap_or_else(|| error.to_string())
                 );
+                if let Some(request) = prompt {
+                    step.prompt_acknowledgement = Some(PromptAcknowledgement::Settled {
+                        request,
+                        result: Err(message.clone()),
+                    });
+                }
                 step.events
                     .push(if matches!(pending, Pending::History { .. }) {
                         Event::HistoryError(message)
@@ -973,7 +983,7 @@ impl Codex {
                     }
                     self.reread(&mut step)?;
                 }
-                Pending::QueueAdd => self.read_queue(&mut step)?,
+                Pending::QueueAdd | Pending::QueueStart => self.read_queue(&mut step)?,
                 Pending::QueueDelete(id) => {
                     step.events.push(Event::QueueRemoval(chat::QueueRemoval {
                         id,
@@ -1239,6 +1249,13 @@ impl Codex {
                     }
                 }
                 Pending::CourierSteer { .. } => self.courier_steer = Some(Ok(())),
+                Pending::Steer => {}
+            }
+            if let Some(request) = prompt {
+                step.prompt_acknowledgement = Some(PromptAcknowledgement::Settled {
+                    request,
+                    result: Ok(()),
+                });
             }
             if releases_reservation {
                 self.publish_released_start(&mut step);

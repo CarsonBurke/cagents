@@ -31,11 +31,11 @@ use crate::{
     model::{CardId, ChannelId, ProjectId, ProjectKind, ProjectState, WorktreeId},
     repository::{
         BranchComparison, ChangeArea, ChangeKind, ChangedPath, CommitIdentity, CommitSummary,
-        ConflictKind, DiffBasis, DirtyState, DiscardRequest, HISTORY_PAGE_SIZE, HeadState,
-        InProgressOperation, Oid, OperationKind, PathSelection, PushTarget, RemoteRecord, RepoPath,
-        RepositoryId, RepositoryInfo, RepositorySnapshot, SnapshotDigest, StatusSnapshot,
-        TrackingState, ValidatedBranchName, ValidatedRefName, WorktreeRecord, build_file_tree,
-        build_file_tree_with_directories,
+        ConflictKind, DiffBasis, DirtyState, DiscardRequest, Discarded, HISTORY_PAGE_SIZE,
+        HeadState, InProgressOperation, Oid, OperationKind, PathSelection, PushTarget,
+        RemoteRecord, RepoPath, RepositoryId, RepositoryInfo, RepositorySnapshot, SavedDiscard,
+        SnapshotDigest, StatusSnapshot, TrackingState, ValidatedBranchName, ValidatedRefName,
+        WorktreeRecord, build_file_tree, build_file_tree_with_directories,
     },
     splitter::{Edge as SplitterEdge, Splitter},
     ui_controls::Icon,
@@ -67,7 +67,7 @@ mod project_list;
 mod rail;
 mod source_control;
 pub use source_control::{
-    MutationOperation, MutationReport, MutationReportOutcome, commit_report,
+    IndexClicks, MutationOperation, MutationReport, MutationReportOutcome, commit_report,
     join_mutation_failures, mutation_report, push_report,
 };
 mod state;
@@ -2784,6 +2784,8 @@ pub enum MutationKind {
     Stage,
     Unstage,
     Discard,
+    /// Undoing a discard.
+    RestoreDiscarded,
     Commit,
     Push,
     /// Abandoning a merge, rebase, cherry-pick or revert.
@@ -2800,6 +2802,7 @@ impl MutationKind {
             Self::Stage => "Staging…",
             Self::Unstage => "Unstaging…",
             Self::Discard => "Discarding…",
+            Self::RestoreDiscarded => "Restoring…",
             Self::Commit => "Committing…",
             Self::Push => "Pushing…",
             Self::Abort => "Aborting…",
@@ -2810,6 +2813,18 @@ impl MutationKind {
 }
 
 impl MutationKind {
+    /// Whether stage and unstage clicks can wait behind it: it leaves the
+    /// rows they were made on as they are.
+    pub fn queues_index_changes(self) -> bool {
+        matches!(self, Self::Stage | Self::Unstage | Self::Push)
+    }
+
+    /// Whether it replaces files in the worktree, which must not be edited
+    /// meanwhile and are read again afterwards.
+    pub fn rewrites_files(self) -> bool {
+        matches!(self, Self::Discard | Self::RestoreDiscarded)
+    }
+
     /// Whether it runs the repository's hooks or waits on a remote, so that
     /// it has no time limit and can be cancelled instead.
     pub fn runs_long(self) -> bool {
@@ -3109,6 +3124,21 @@ struct CommitDraft {
     /// draft adopted it, with the revision it was adopted at. A draft still
     /// at that revision is Git's text rather than the user's.
     adopted: Option<(String, u64)>,
+    /// What this draft amends, while Amend is ticked.
+    amended: Option<AmendedCommit>,
+}
+
+/// The commit an amending draft replaces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AmendedCommit {
+    /// The last commit when the draft was begun for it. A message written for
+    /// this one must not end up on another.
+    head: String,
+    /// The revision the draft took this commit's own message at: a draft
+    /// still there holds Git's text rather than the user's.
+    revision: Option<u64>,
+    /// Its message couldn't be read, and is worth asking for again.
+    unread: bool,
 }
 
 /// The exact ordered roots the projection owns, borrowed on a cache hit.
@@ -3815,6 +3845,9 @@ pub struct SidebarState {
     files_page: usize,
     publish: Option<PublishDraft>,
     discard: Option<DiscardConfirmation>,
+    /// Each worktree's discards that can be undone, latest last. Kept for the
+    /// window's life, so moving between worktrees does not lose the offer.
+    discard_undos: HashMap<ActiveWorktreeKey, Vec<SavedDiscard>>,
     git_confirmation: Option<GitConfirmation>,
     panel_selection: Option<PanelSelection>,
 }
@@ -4145,6 +4178,14 @@ pub enum SidebarAction {
         request: DiscardRequest,
     },
     CancelDiscard,
+    /// Puts back what the latest discard in this worktree took away.
+    UndoDiscard {
+        key: ActiveWorktreeKey,
+    },
+    /// Stops offering to undo the latest discard in this worktree.
+    DismissDiscardUndo {
+        key: ActiveWorktreeKey,
+    },
     /// Raises the confirmation for staging conflicted paths whose files still
     /// hold conflict markers. The application raises it when Git's stage was
     /// refused for exactly that reason.
@@ -4200,6 +4241,14 @@ pub enum SidebarAction {
     CommitEditorAction {
         key: ActiveWorktreeKey,
         action: cosmic::iced::widget::text_editor::Action,
+    },
+    /// The message of `head`, the last commit, read for a draft that amends
+    /// it.
+    AmendedMessageRead {
+        key: ActiveWorktreeKey,
+        head: String,
+        /// `None` when it couldn't be read.
+        message: Option<String>,
     },
     AmendChanged {
         key: ActiveWorktreeKey,
@@ -4261,6 +4310,13 @@ pub enum SidebarAction {
 }
 
 impl SidebarAction {
+    /// Whether this reports something rather than asks for it, so that it is
+    /// taken whatever dialog or menu is open: the pointer's coming and going,
+    /// which must not leave a hold behind, and a message read for a draft.
+    pub fn is_report(&self) -> bool {
+        matches!(self, Self::ListHover(_) | Self::AmendedMessageRead { .. })
+    }
+
     /// Whether this action answers one of the sidebar's own confirmation
     /// dialogs (discard or destructive Git confirmation).
     ///
