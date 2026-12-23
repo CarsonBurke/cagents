@@ -1654,6 +1654,42 @@ async fn automation_draft_window_close_keeps_work_and_restarts_close_after_disca
     drop(app.update(reply));
     assert!(app.window_exit.exit.is_some());
 }
+/// An update restarts every window, so it waits for what is written only in
+/// one, wherever it was started.
+#[test]
+fn an_update_waits_for_automation_and_command_drafts() {
+    use crate::automation_ui;
+    let mut app = context_inspector_test_app(false);
+    let prepare = |app: &mut Cagents| {
+        let (response, answer) = std::sync::mpsc::sync_channel(1);
+        drop(app.update(Message::UiUpdate(instance::UiUpdateRequest {
+            action: instance::UiUpdateAction::Prepare,
+            response,
+        })));
+        answer.try_recv().ok()
+    };
+    app.automation_ui.update(automation_ui::Action::New);
+    assert!(app.window_update_blocker().is_none(), "nothing typed yet");
+    app.automation_ui.update(automation_ui::Action::Field(
+        automation_ui::Field::Name,
+        "Unsaved automation".into(),
+    ));
+    let answer = prepare(&mut app).expect("the update hears why it waits");
+    assert!(
+        answer.contains("automation has unsaved changes"),
+        "{answer}"
+    );
+    assert!(app.automation_ui.discard_draft_before_close());
+
+    let pane = |action| Message::Commands(command_ui::Action::Pane(action));
+    drop(app.update(pane(crate::command_ui::Action::New)));
+    drop(app.update(pane(crate::command_ui::Action::Field(
+        crate::command_ui::Field::Name,
+        "Unsaved command".into(),
+    ))));
+    let answer = prepare(&mut app).expect("the update hears why it waits");
+    assert!(answer.contains("command has unsaved changes"), "{answer}");
+}
 #[test]
 fn automation_draft_window_close_rejects_discard_from_an_older_prompt() {
     let mut app = context_inspector_test_app(false);
