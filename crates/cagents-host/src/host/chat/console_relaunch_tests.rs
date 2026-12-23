@@ -434,6 +434,8 @@ enum WayOut {
         helper_died: bool,
         console: Console,
     },
+    /// From its pane rather than by its ID.
+    ClosePane,
     /// Its provider was killed with the daemon, and its run goes on by itself.
     GoOn(Left),
 }
@@ -444,8 +446,6 @@ enum Left {
     Nothing,
     Exited,
     Running,
-    /// From its pane rather than by its ID.
-    ClosePane,
 }
 
 /// What a Close of a held agent finds of its console.
