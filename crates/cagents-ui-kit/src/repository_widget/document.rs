@@ -107,7 +107,7 @@ impl EditorDocument {
     pub(super) fn deleted_on_disk(&self) -> bool {
         matches!(
             self.disk_problem,
-            Some(DiskProblem::Deleted | DiskProblem::Relinked { opens: false })
+            Some(DiskProblem::Deleted | DiskProblem::Relinked { .. })
         )
     }
 
