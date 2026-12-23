@@ -184,6 +184,17 @@ pub(super) struct State {
 }
 
 impl State {
+    /// The commit message typed in this window and not committed.
+    pub(super) fn unsent_commit(&self) -> &str {
+        &self.commit_message
+    }
+
+    /// Puts back the commit message this window saved, as it starts.
+    pub(super) fn restore_unsent_commit(&mut self, message: String) {
+        self.commit_message_edited = !message.is_empty();
+        self.commit_message = message;
+    }
+
     /// What the Connect dialog still needs before it can connect.
     fn connection_missing(&self) -> Option<&'static str> {
         let host = self.config_host.trim();

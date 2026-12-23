@@ -13850,6 +13850,49 @@ async fn cancelling_from_the_panel_stops_the_running_hook() {
     assert!(!root.join(".git/index.lock").exists());
 }
 
+/// A commit message is saved with the window as it is typed, comes back for
+/// its checkout, and goes once it is committed.
+#[test]
+fn a_commit_message_that_is_not_committed_is_saved_with_the_window() {
+    let mut app = context_inspector_test_app(false);
+    let key = install_panel(&mut app);
+    app.active_workspace = Some(key.canonical_path.clone());
+    app.navigation_save = None;
+    drop(
+        app.update(Message::Sidebar(SidebarAction::CommitMessageChanged {
+            key: key.clone(),
+            message: "Fix startup".into(),
+        })),
+    );
+    assert!(app.navigation_save.is_some(), "typing alone saves it");
+    app.navigation_save = None;
+    drop(app.update(Message::Device(device_ui::Action::CommitMessage(
+        "Tune the kernel".into(),
+    ))));
+    assert!(app.navigation_save.is_some());
+    assert_eq!(app.window_close_transient_blocker(), None);
+    let saved = app.persistent_workspace().unsent_text.clone();
+    assert_eq!(saved.commits[&key.canonical_path].message, "Fix startup");
+    assert_eq!(saved.device_commit, "Tune the kernel");
+
+    let mut back = context_inspector_test_app(false);
+    let key = install_panel(&mut back);
+    back.active_workspace = Some(key.canonical_path.clone());
+    back.restore_unsent_text(saved.clone());
+    drop(back.rebind_source_control());
+    assert_eq!(back.sidebar_state.commit_message_for(&key), "Fix startup");
+    assert_eq!(back.unsent_text(), saved);
+
+    let revision = back
+        .sidebar_state
+        .submitted_commit_revision(&key, "Fix startup", false);
+    let commit = back
+        .begin_mutation(&key, MutationKind::Commit, revision)
+        .unwrap();
+    source_control_mutated(&mut back, &key, commit, None, true);
+    assert!(back.persistent_workspace().unsent_text.commits.is_empty());
+}
+
 #[test]
 fn git_commit_completion_preserves_later_edits_and_settles_parked_drafts() {
     let mut app = context_inspector_test_app(false);
