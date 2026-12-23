@@ -83,9 +83,10 @@ internal fun markdownBlocks(text: String, finished: Boolean = false): List<Markd
 /**
  * [text] as blocks that show everything it says, or null when only the text
  * itself does. Markdown passes over some of it: where a link leads, the words
- * after a fence's language, a table row's cells past its last column, and the
- * stars of `*.log *.tmp`, which read as emphasis. A person must see those
- * before they agree to them.
+ * after a fence's language, and a table row's cells past its last column. A
+ * person must see those before they agree to them. The stars of `**cache**`
+ * may be emphasis or a glob, and nothing tells which, so whoever draws these
+ * blocks keeps them: `inlineRuns(text, stars = true)`.
  */
 internal fun wholeMarkdown(text: String): List<MarkdownBlock>? {
     val blocks = markdownBlocks(text, finished = true)
@@ -111,28 +112,14 @@ private fun MarkdownBlock.drawsAll(): Boolean = when (this) {
     is MarkdownBlock.Code, MarkdownBlock.Rule -> true
 }
 
-/** Whether the marks [inlineRuns] drops from [text] are surely marks. */
+/** Whether [inlineRuns] says all of [text] with its stars kept: where a link leads can't be seen on a phone. */
 private fun inlineDrawsAll(text: String): Boolean = inlinePattern.findAll(text).all { match ->
     val (_, bold, emphasis, link) = match.destructured
-    when {
-        // Where it leads can't be seen on a phone.
-        link.isNotEmpty() -> false
-        // `*cache*` may be a glob as well as emphasis, and nothing tells which.
-        emphasis.isNotEmpty() -> false
-        bold.isEmpty() -> true
-        // Around whole words, as a person sets them; the stars of a path touch a slash or a dot.
-        else -> bold.first().opensWords() && bold.last().closesWords() &&
-            text.getOrNull(match.range.first - 1).let { it == null || it.isWhitespace() || it in "([\"'" } &&
-            text.getOrNull(match.range.last + 1).let { it == null || it.isWhitespace() || it in ")]\"'.,;:!?" } &&
-            inlineDrawsAll(bold)
-    }
+    link.isEmpty() && inlineDrawsAll(bold) && inlineDrawsAll(emphasis)
 }
 
-private fun Char.opensWords() = isLetterOrDigit() || this in "`([\"'"
-private fun Char.closesWords() = isLetterOrDigit() || this in "`)]\"'.,;:!?"
-
 private fun StringBuilder.said(block: MarkdownBlock) {
-    fun inline(text: String) = inlineRuns(text).forEach { append(it.text) }
+    fun inline(text: String) = inlineRuns(text, stars = true).forEach { append(it.text) }
     when (block) {
         is MarkdownBlock.Paragraph -> inline(block.text)
         is MarkdownBlock.Heading -> inline(block.text)
@@ -691,12 +678,17 @@ internal data class InlineRun(
     val link: String? = null,
 )
 
-/** [text] as the runs it is set in, without the marks that say how. */
-internal fun inlineRuns(text: String): List<InlineRun> = buildList { inlineRuns(text, InlineRun("")) }
+/** [text] as the runs it is set in, without the marks that say how; with [stars], those of bold and emphasis stay. */
+internal fun inlineRuns(text: String, stars: Boolean = false): List<InlineRun> = buildList { inlineRuns(text, InlineRun(""), stars) }
 
-private fun MutableList<InlineRun>.inlineRuns(text: String, set: InlineRun) {
+private fun MutableList<InlineRun>.inlineRuns(text: String, set: InlineRun, stars: Boolean) {
     fun plain(from: Int, to: Int) {
         if (to > from) add(set.copy(text = text.substring(from, to)))
+    }
+    fun starred(inner: String, mark: String, set: InlineRun) {
+        if (stars) add(set.copy(text = mark))
+        inlineRuns(inner, set, stars)
+        if (stars) add(set.copy(text = mark))
     }
     var last = 0
     // Links don't nest, and a web address within one is its text.
@@ -707,9 +699,9 @@ private fun MutableList<InlineRun>.inlineRuns(text: String, set: InlineRun) {
         val groups = match.groupValues
         when {
             groups[1].isNotEmpty() -> add(set.copy(text = groups[1], code = true))
-            groups[2].isNotEmpty() -> inlineRuns(groups[2], set.copy(bold = true))
-            groups[3].isNotEmpty() -> inlineRuns(groups[3], set.copy(emphasis = true))
-            groups.size > 4 && groups[4].isNotEmpty() -> inlineRuns(groups[4], set.copy(link = groups[5].removeSurrounding("<", ">")))
+            groups[2].isNotEmpty() -> starred(groups[2], "**", set.copy(bold = true))
+            groups[3].isNotEmpty() -> starred(groups[3], "*", set.copy(emphasis = true))
+            groups.size > 4 && groups[4].isNotEmpty() -> inlineRuns(groups[4], set.copy(link = groups[5].removeSurrounding("<", ">")), stars)
             else -> {
                 // A sentence's full stop after an address isn't part of it.
                 val address = match.value.trimEnd('.', ',', ';', ':', '!', '?')

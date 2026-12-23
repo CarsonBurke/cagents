@@ -12,6 +12,7 @@ import dev.cagents.mobile.android.ui.MarkdownBlock.Quote
 import dev.cagents.mobile.android.ui.MarkdownBlock.Rule
 import dev.cagents.mobile.android.ui.MarkdownBlock.Table
 import dev.cagents.mobile.android.ui.fitColumns
+import dev.cagents.mobile.android.ui.inlineRuns
 import dev.cagents.mobile.android.ui.markdownBlocks
 import dev.cagents.mobile.android.ui.wholeMarkdown
 import dev.cagents.mobile.client.Conversation
@@ -47,16 +48,35 @@ class MarkdownTest {
             "| a |\n| --- |\n| b | push to main |\n",
             "3. First\n7. Second",
             "Delete [the folder](/)",
-            "Run rm *.log *.tmp",
-            "Run rm -rf *cache*",
-            "Run rm *cache tmp*",
-            "Run rm src/**/a docs/**/b",
+            "Run *`rm` [notes](/)*",
+            "Run **`rm` [notes](/)**",
             "| a |\n| --- |\n| b | * |\n",
             "```sh /\nls\n```",
             "| a | b | c | d | e |\n| - | - | - | - | - |\n| 1 | 2 | 3 | 4 | 5 |\n",
         )) {
             assertNull(wholeMarkdown(plan), plan)
         }
+    }
+
+    @Test
+    fun aPlanKeepsTheStarsThatMayBeAGlobs() {
+        for (plan in listOf(
+            "Run rm *.log *.tmp",
+            "Run rm -rf *cache*",
+            "Run rm *cache tmp*",
+            "Run rm src/**/a docs/**/b",
+            "Run rm -rf **cache**",
+            "Run rm **cache tmp**",
+            "Delete files matching \"**test**\"",
+            "Run rm ***cache***",
+            "Run rm **a *b* c**",
+            "Follow the **theme:** for all.",
+        )) {
+            assertEquals(listOf(Paragraph(plan)), wholeMarkdown(plan), plan)
+            assertEquals(plan, inlineRuns(plan, stars = true).joinToString("") { it.text })
+        }
+        assertEquals("**Run `rm x** y`", inlineRuns("**Run `rm x** y`", stars = true).joinToString("") { it.text })
+        assertEquals("Follow the theme.", inlineRuns("Follow *the* **theme**.").joinToString("") { it.text })
     }
 
     @Test

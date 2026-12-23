@@ -328,7 +328,7 @@ internal fun MarkdownText(
     MarkdownBlocks(remember(text, finished, appendOrigin) { markdown.blocks(text, finished, appendOrigin) }, modifier, style, color)
 }
 
-/** [blocks] one beneath the other, as [MarkdownText] sets them; [whole], none of a block is left to scroll to: code and tables wrap. */
+/** [blocks] one beneath the other, as [MarkdownText] sets them; [whole], none of a block is left to scroll to or passed over: code and tables wrap, and stars stay. */
 @Composable
 internal fun MarkdownBlocks(
     blocks: List<MarkdownBlock>,
@@ -376,11 +376,11 @@ private fun MarkdownBlockView(block: MarkdownBlock, style: TextStyle, color: Col
             whole = whole,
         )
         is MarkdownBlock.Heading -> Text(
-            inlineMarkdown(block.text),
+            inlineMarkdown(block.text, whole),
             style = if (block.level <= 2) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleSmall,
             color = color,
         )
-        is MarkdownBlock.Paragraph -> Text(inlineMarkdown(block.text), style = style, color = color)
+        is MarkdownBlock.Paragraph -> Text(inlineMarkdown(block.text, whole), style = style, color = color)
         is MarkdownBlock.ListItem -> Row(Modifier.padding(start = step * block.depth)) {
             Text(
                 when (val marker = block.marker) {
@@ -395,7 +395,7 @@ private fun MarkdownBlockView(block: MarkdownBlock, style: TextStyle, color: Col
                 modifier = Modifier.widthIn(min = markerWidth),
             )
             Spacer(Modifier.width(MARKER_GAP))
-            Text(inlineMarkdown(block.text), style = style, color = color, modifier = Modifier.weight(1f))
+            Text(inlineMarkdown(block.text, whole), style = style, color = color, modifier = Modifier.weight(1f))
         }
         is MarkdownBlock.Quote -> {
             // The bar drawn rather than laid out, so the quote measures no
@@ -438,7 +438,7 @@ private fun MarkdownTable(table: MarkdownBlock.Table, modifier: Modifier, whole:
     val rule = colors.outlineVariant
     val cell = @Composable { text: String, column: Int, header: Boolean ->
         Text(
-            inlineMarkdown(text),
+            inlineMarkdown(text, whole),
             style = style,
             fontWeight = if (header) FontWeight.SemiBold else null,
             textAlign = when (table.alignments[column]) {
@@ -765,15 +765,15 @@ private fun Modifier.sidewaysScrollAffordance(state: ScrollState, background: Co
     )
 }
 
-/** [text] set as [inlineRuns] reads it, a link to the web opening in the browser; others, as to a file, are only words here. */
+/** [text] set as [inlineRuns] reads it, a link to the web opening in the browser; others, as to a file, are only words here. [whole], the stars of bold and emphasis stay: they may be a glob's. */
 @Composable
-private fun inlineMarkdown(text: String): AnnotatedString {
+private fun inlineMarkdown(text: String, whole: Boolean): AnnotatedString {
     val codeBackground = MaterialTheme.colorScheme.surfaceContainerHigh
     val linkColor = MaterialTheme.colorScheme.primary
-    return remember(text, codeBackground, linkColor) {
+    return remember(text, whole, codeBackground, linkColor) {
         val links = TextLinkStyles(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))
         buildAnnotatedString {
-            for (run in inlineRuns(text)) {
+            for (run in inlineRuns(text, stars = whole)) {
                 val style = SpanStyle(
                     fontFamily = FontFamily.Monospace.takeIf { run.code },
                     background = if (run.code) codeBackground else Color.Unspecified,
