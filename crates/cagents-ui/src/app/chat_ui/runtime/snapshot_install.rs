@@ -7,6 +7,7 @@ impl Runtime {
         self.prepare_local_prompt();
         self.refresh_session();
         self.refresh_snapshot();
+        self.release_refused_send();
         self.settle_draft_echo();
     }
 
