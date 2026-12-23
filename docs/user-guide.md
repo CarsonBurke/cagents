@@ -597,6 +597,11 @@ GitHub.
 Only you can merge this way. cagents never merges by itself, and it refuses
 agents, whatever their permissions, on this computer and on linked ones.
 
+From your phone, open the pull request under **Work** and press **Merge…**. It
+asks the same question and follows the same rules. A phone you paired before it
+could merge has to be allowed first: press **Allow…** beside it in the phone
+menu.
+
 ### Work on a pull request's code
 
 Use **Create worktree from reviewed commit** in the PR header to work on that
