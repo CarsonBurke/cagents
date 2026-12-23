@@ -187,7 +187,8 @@ pub enum ControlError {
     },
     /// A busy refusal reads as the daemon's own sentence, without the
     /// rejected-with-a-code framing that makes it look like a fault: it is
-    /// a wait-and-retry (`is_daemon_busy`), and nothing was admitted.
+    /// a wait-and-retry (`is_daemon_busy`), and nothing was admitted. A
+    /// stopping daemon's refusal likewise says all there is.
     #[error("{}", remote_display(*.code, .message, *.retryable))]
     Remote {
         code: ProtocolErrorCode,
@@ -272,6 +273,8 @@ pub fn remote_display(code: ProtocolErrorCode, message: &str, retryable: bool) -
     if Refusal::from_class(crate::terminal_ipc::FailureClass::new(code, retryable)).is_some()
         || crate::agent_execution::concurrency::LimitReached::recognize(message, retryable)
             .is_some()
+        || (code.legacy_code() == ProtocolErrorCode::TerminalUnavailable
+            && message.starts_with(crate::terminal_ipc::DAEMON_DRAINING))
     {
         message.to_owned()
     } else {
@@ -2765,8 +2768,7 @@ impl ControlClient {
     /// Attach, read and acknowledge a current snapshot, and detach within one budget.
     /// Closing an unfinished exchange lets the daemon release the attachment.
     pub fn snapshot(&mut self, terminal_id: TerminalId) -> Result<RenderedSnapshot, ControlError> {
-        let device =
-            crate::device::is_remote() || crate::device::is_bridge_stream(&self.stream);
+        let device = crate::device::is_remote() || crate::device::is_bridge_stream(&self.stream);
         let timeout = if device {
             DEVICE_SNAPSHOT_TIMEOUT
         } else {

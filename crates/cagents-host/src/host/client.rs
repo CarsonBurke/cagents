@@ -13,7 +13,7 @@ use std::{
 use crate::{
     model::{HostSessionProof, TerminalId},
     terminal_ipc::{
-        ClientEnvelope, ClientRequest, FrameCodec, FrameError, LIST_PAGE_BYTES,
+        ClientEnvelope, ClientRequest, DAEMON_DRAINING, FrameCodec, FrameError, LIST_PAGE_BYTES,
         MAX_CLIENT_FRAME_BYTES, MAX_FRAME_BYTES, MAX_INPUT_BYTES, MAX_RESUME_TERMINALS,
         PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode, ResumeCursor, SHUTDOWN_VERSION,
         ServerEnvelope, ServerEnvelopeRef, ServerMessage, ServerResponse, ShutdownOperation,
@@ -935,17 +935,15 @@ pub(super) fn ensure_open(
             false,
         ));
     }
-    const DRAINING: &str =
-        "The daemon is already shutting down. It is waiting for its session processes to exit.";
     // The CLI qualifies this command for the selected device. Other requests
     // can come from remote native panes that would show a local command.
     let message = if matches!(
         request,
         Some(ClientRequest::Shutdown | ClientRequest::ShutdownV1 { .. })
     ) {
-        format!("{DRAINING} Run `cagents daemon status` to check progress.")
+        format!("{DAEMON_DRAINING} Run `cagents daemon status` to check progress.")
     } else {
-        DRAINING.to_owned()
+        DAEMON_DRAINING.to_owned()
     };
     Err(ProtocolError::new(
         ProtocolErrorCode::TerminalUnavailable,
