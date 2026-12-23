@@ -98,12 +98,12 @@ pub use project_list::{
     PanelScope, ProjectCommand, RowInk, ScheduledRow, WindowControls, WindowControlsEdge,
     WindowCorner, WorkspaceMark, WorktreeIndicators, attention_filter_focus_id,
     attention_indicator, attention_mark, checkouts_toggle_focus_id, clamp_expanded_width,
-    device_menu_commands, effective_width, files_block_id, files_block_id_for,
-    files_filter_focus_id, files_filter_focus_id_for, files_scroll_id, files_scroll_id_for,
-    focused_row, in_progress_focus_id, in_progress_holds_focus, is_primary_worktree,
-    opaque_row_fill, publish_branch_focus_id, publish_branch_focus_id_for, resize_handle_id,
-    search_focus_id, search_is_reachable, search_toggle_focus_id, selected_project, status_glyph,
-    view, view_in_window, workspace_mark, worktree_indicators,
+    commit_message_focus_id_for, device_menu_commands, effective_width, files_block_id,
+    files_block_id_for, files_filter_focus_id, files_filter_focus_id_for, files_scroll_id,
+    files_scroll_id_for, focused_row, in_progress_focus_id, in_progress_holds_focus,
+    is_primary_worktree, opaque_row_fill, publish_branch_focus_id, publish_branch_focus_id_for,
+    resize_handle_id, search_focus_id, search_is_reachable, search_toggle_focus_id,
+    selected_project, status_glyph, view, view_in_window, workspace_mark, worktree_indicators,
 };
 pub use worktree_panel::{
     InspectorPanel, WorktreePanel, bound_source_control, delete_focus_candidates,
@@ -111,7 +111,7 @@ pub use worktree_panel::{
     file_row_page_for, files_inspector_panel, files_inspector_panel_for, focus_and_reveal_file_row,
     folded_git_inspector_panel, folded_git_inspector_panel_for, git_confirmation_cancel_id,
     git_confirmation_confirm_id, git_confirmation_dialog, git_inspector_panel,
-    git_inspector_panel_for, git_panel, new_entry_control_id, resolve_group_command,
+    git_inspector_panel_for, git_panel, new_entry_control_id, offers_commit, resolve_group_command,
     worktree_sidebar, worktree_sidebar_with_body, worktree_sidebar_with_footer,
 };
 #[cfg(test)]
@@ -1618,8 +1618,10 @@ struct ProjectChrome {
     new_worktree_id: Id,
     new_channel_id: Id,
     retry_id: Id,
-    open_name: Box<str>,
-    compact_open_name: Box<str>,
+    /// What its heading is called. Pressing it folds, opens or reads the
+    /// project again, whichever its rows call for, so the name promises none
+    /// of them.
+    heading_name: Box<str>,
     collapse_name: Box<str>,
     expand_name: Box<str>,
     new_worktree_name: Box<str>,
@@ -1636,8 +1638,7 @@ impl ProjectChrome {
             new_worktree_id: entity_id("project.new_worktree", id),
             new_channel_id: entity_id("project.new_channel", id),
             retry_id: entity_id("project.retry", id),
-            open_name: format!("Open project {name}").into_boxed_str(),
-            compact_open_name: format!("Open {name}").into_boxed_str(),
+            heading_name: format!("Project {name}").into_boxed_str(),
             collapse_name: format!("Collapse {name} project").into_boxed_str(),
             expand_name: format!("Expand {name} project").into_boxed_str(),
             new_worktree_name: format!("New worktree for {name}").into_boxed_str(),

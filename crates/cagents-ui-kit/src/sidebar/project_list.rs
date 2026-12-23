@@ -765,6 +765,11 @@ pub fn files_filter_focus_id_for(scope: PanelScope, key: &ActiveWorktreeKey) -> 
     scope.entity("panel.files.query", key.worktree_id)
 }
 
+/// The commit box's first field, which a command that goes to it focuses.
+pub fn commit_message_focus_id_for(scope: PanelScope, key: &ActiveWorktreeKey) -> Id {
+    scope.entity("panel.commit.message", key.worktree_id)
+}
+
 /// The publish form's remote branch field, which takes focus as the form
 /// opens.
 pub fn publish_branch_focus_id(key: &ActiveWorktreeKey) -> Id {
@@ -1568,11 +1573,7 @@ pub(super) fn project_identity_row(
     let chrome = &project.chrome;
     let grid = RowGrid::project(compact);
     let label = (!compact).then(|| project_name_label(project, query));
-    let mut name = if compact {
-        chrome.compact_open_name.to_string()
-    } else {
-        chrome.open_name.to_string()
-    };
+    let mut name = chrome.heading_name.to_string();
     if let Some(contents) = details.contents {
         name.push_str(", ");
         name.push_str(contents);
@@ -1597,7 +1598,7 @@ pub(super) fn project_identity_row(
             project_heading_action(project).and_then(|action| gated(action, modal_open)),
         );
     let tip: Cow<'static, str> = if compact {
-        Cow::Owned(chrome.compact_open_name.to_string())
+        Cow::Owned(chrome.heading_name.to_string())
     } else {
         Cow::Owned(project.folder().display().to_string())
     };

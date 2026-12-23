@@ -2591,6 +2591,10 @@ impl Application for Cagents {
             Some(catch_up) => Task::batch([task, catch_up]),
             None => task,
         };
+        let task = match self.commit_box_due() {
+            Some(focus) => Task::batch([task, focus]),
+            None => task,
+        };
         self.sync_refresh_reconciliation_deadline();
         self.attention_scope_changed = enclosing_scope_changed;
         key_filter::publish(self.key_interest());

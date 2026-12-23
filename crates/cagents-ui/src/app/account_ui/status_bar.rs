@@ -266,6 +266,19 @@ impl Cagents {
             .and_then(|choice| self.account_ui.account(&choice.id))
     }
 
+    /// Opens the bar's popup on the account `card` runs on, or on all of
+    /// them where that isn't known. `None` while the bar is hidden.
+    pub(in crate::app) fn show_account_of(&mut self, card: CardId) -> Option<Task<Message>> {
+        if !self.settings.show_status_bar {
+            return None;
+        }
+        let account = self.agent_account(card).map(|account| account.id.clone());
+        Some(self.dispatch(Message::AccountUi(match account {
+            Some(id) => Action::Popover(Some(id)),
+            None => Action::AccountList,
+        })))
+    }
+
     /// The agent pane the bar speaks for: the one in front, else the last
     /// that was, else the first in sight.
     fn agent_in_front(&self) -> Option<CardId> {

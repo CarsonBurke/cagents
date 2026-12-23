@@ -1915,7 +1915,7 @@ fn renaming_a_project_refreshes_search_and_accessible_labels() {
     assert_eq!(project.name, "Primary Checkout");
     assert!(project.matches("primary checkout"));
     assert!(!project.matches("git-metadata"));
-    assert_eq!(&*project.chrome.open_name, "Open project Primary Checkout");
+    assert_eq!(&*project.chrome.heading_name, "Project Primary Checkout");
     assert_eq!(project.chrome.open_id, open_id);
 }
 
@@ -2315,12 +2315,8 @@ fn worktree_display_rolls_up_strongest_attention_without_opening_group() {
     );
     state.set_sidebar_worktrees(crate::settings::SidebarWorktrees::Hidden);
     let names = accessible_names(&renderer, project_list(&model, &state, false, false));
-    assert!(
-        names
-            .iter()
-            .any(|name| name.starts_with("Open project Cagents")
-                && name.contains("1 agent waiting for your input"))
-    );
+    assert!(names.iter().any(|name| name.starts_with("Project Cagents")
+        && name.contains("1 agent waiting for your input")));
 }
 
 #[test]
@@ -8157,7 +8153,7 @@ fn upward_reveal_keeps_the_channel_below_its_own_sticky_header_and_preserves_foc
     }
     let mut project = project();
     let owner = project.id;
-    let header_label = project.chrome.open_name.clone();
+    let header_label = project.chrome.heading_name.clone();
     project.worktrees = (20..60)
         .map(|id| worktree(id, &format!("branch-{id}"), false))
         .collect();
@@ -9567,7 +9563,7 @@ fn attention_keeps_a_waiting_pane_visible_beside_a_working_pane() {
         collapsed_tree.find(&selection_row_focus_id(row)).is_none(),
         "the wait must be exposed by the header while its child is unmounted"
     );
-    let collapsed_name = format!("{}, 2 worktrees", model.projects[0].chrome.open_name);
+    let collapsed_name = format!("{}, 2 worktrees", model.projects[0].chrome.heading_name);
     let names = accessible_names(&headless_renderer(), collapsed);
     assert!(
         names.contains(&format!("{collapsed_name}, 1 agent waiting for your input")),
@@ -9957,7 +9953,7 @@ fn attention_rows_show_why_they_are_listed_never_the_work_spinner() {
     assert!(
         names.contains(&format!(
             "{}, 1 channel, 2 worktrees, 1 unread conversation",
-            model.projects[0].chrome.open_name
+            model.projects[0].chrome.heading_name
         )),
         "{names:?}"
     );
@@ -11830,7 +11826,7 @@ fn cached_project_list_preserves_actual_accessibility_press_focus_and_overlay_st
     // Nothing is under this folder's heading, so pressing it opens the folder.
     let expected = project_heading_action(&folder).unwrap();
     let id = folder.chrome.open_id.clone();
-    let name = format!("Open project {}", folder.name);
+    let name = format!("Project {}", folder.name);
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![folder]);
     let state = SidebarState::default();
     thread_local! {
@@ -12147,7 +12143,7 @@ fn folder_root_panes_list_as_pane_rows_in_attention() {
             SelectionRow::Card(root.id),
         ]
     );
-    let plain = format!("Open project {}", folder.name);
+    let plain = format!("Project {}", folder.name);
     let pane = "Open pane Agent, 1 agent working, 1 unread conversation";
     let (rows, _) = sidebar.attention_frame();
     assert!(
@@ -12205,7 +12201,7 @@ fn folder_root_panes_list_as_pane_rows_in_attention() {
     assert!(
         !rows
             .iter()
-            .any(|(name, _)| name.starts_with("Open project ") && name.ends_with(", read"))
+            .any(|(name, _)| name.starts_with("Project ") && name.ends_with(", read"))
     );
     let compact = accessible_names(
         &sidebar.renderer,
@@ -12340,7 +12336,7 @@ fn folder_root_attention_is_rendered_and_filtered_without_a_child_worktree() {
     let mut folder = project().with_kind(ProjectKind::Folder);
     folder.worktrees.clear();
     let key = folder.folder_key().unwrap();
-    let plain = format!("Open project {}", folder.name);
+    let plain = format!("Project {}", folder.name);
     let terminal = compact_attention_terminal(CardId::new());
     let card = terminal.id;
     let durable = Arc::new(crate::model::WorkspaceState {
@@ -12690,7 +12686,7 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
             ..AttentionSummary::default()
         }
     );
-    let plain = format!("Open project {}", folder.name);
+    let plain = format!("Project {}", folder.name);
     let (rows, _) = sidebar.attention_frame();
     assert!(
         rows.iter()
@@ -13208,7 +13204,7 @@ fn a_project_waiting_on_its_device_keeps_its_listing_or_waits_quietly() {
     }
     let names = accessible_names(&renderer, body(&model, &state, false, false));
     assert!(
-        names.iter().any(|name| name == "Open project Cagents"),
+        names.iter().any(|name| name == "Project Cagents"),
         "the project's own header is not drawn: {names:?}"
     );
 

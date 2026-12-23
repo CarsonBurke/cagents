@@ -15,7 +15,7 @@ pub use form::{
     settings_update,
 };
 pub use pane::{
-    Action, DefaultChoice, DictationSettings, SettingsContext, UpdateSummary,
+    Action, DefaultChoice, DictationSettings, SettingsContext, UpdateSummary, category_icon,
     record_shortcut_button, settings_pane,
 };
 

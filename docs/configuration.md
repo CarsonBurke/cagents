@@ -262,7 +262,8 @@ modifiers, joined by `+`. Names are case-insensitive.
   act only in a pull request pane. The chords reach terminals outside that scope.
 - `chat_account`, `chat_model`, and `chat_permissions` apply only to the
   focused native chat. `chat_account`'s **Ctrl+E** opens the account
-  picker; a terminal keeps it as end of line. Account selection is available
+  picker, or, where the agent has one account, shows that account in the
+  status bar; a terminal keeps it as end of line. Account selection is available
   before the conversation starts. Up/Down or Tab/Shift+Tab choose an account
   or permission mode, and Enter confirms it. The model picker, and an account picker listing more
   than three accounts, accept a search followed by Enter.

@@ -27,6 +27,9 @@ pub(super) struct State {
     /// on naming the account of the last one while a file or a page is; see
     /// [`Cagents::note_agent_in_front`].
     pub(super) recent_agents: Vec<CardId>,
+    /// The pane whose commit box takes the keyboard once its changes are
+    /// read, and since when; see [`Cagents::commit_box_due`].
+    pub(super) commit_box: Option<(CardId, Instant)>,
     /// The main window's latest input, whichever widget or overlay took it;
     /// hover activation reads it. See [`crate::input_trace`].
     pub(super) input_trace: crate::input_trace::InputTrace,

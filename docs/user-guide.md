@@ -171,8 +171,13 @@ determine which models and permission modes are available.
   enough to reveal the target pane.
 - **Ctrl+Tab** previews recently used panes. Release **Ctrl** to focus the
   highlighted pane, or press **Escape** to cancel.
-- Use the command palette to search actions, saved commands, panes, channels
-  and workspaces. Start the search with `>` for actions only, `/` for saved
+- Use the command palette to search actions, pages of Settings, saved commands,
+  panes, channels and workspaces. What matches best comes first, and of results
+  that match alike, a command comes before a page of Settings, an open pane and
+  a channel or workspace, in that order: `commit` goes to the commit message,
+  not to a channel with the word in its title. Common other words for a command
+  find it too, such as `theme` or `new chat`, and a command that would do
+  nothing now is left out. Start the search with `>` for actions only, `/` for saved
   commands, `@` for panes, or `#` for workspaces. **Up** and **Down**, or
   **Tab** and **Shift+Tab**, move the highlight while you keep typing;
   **Enter** runs the highlighted result, and **Shift+Enter** edits a
