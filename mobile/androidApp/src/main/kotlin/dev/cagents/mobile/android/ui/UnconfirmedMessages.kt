@@ -82,6 +82,12 @@ internal class UnconfirmedMessages(
     /** The keys of those the computer said it has. */
     private val arrived = mutableSetOf<String>()
 
+    /** The keys of those only the note in their chat has told of, which may have said just that it was asking. */
+    private val noted = mutableSetOf<String>()
+
+    /** The chat whose screen shows now, with a note of what became of its draft. */
+    var noteIn: String? = null
+
     private val _left = MutableStateFlow<List<Unconfirmed>>(emptyList())
 
     /** The others, of the computer that shows. */
@@ -172,10 +178,11 @@ internal class UnconfirmedMessages(
         if (going.remove(key) != null) sends.forget(listOf(key))
     }
 
-    /** Nobody said whether the message under [key] arrived, which the person was [told] just now. */
-    fun lost(key: String, told: Boolean) {
+    /** Nobody said whether the message under [key] arrived, which the person was [told] just now, by no more than the note in its chat when [noted]. */
+    fun lost(key: String, told: Boolean, noted: Boolean = false) {
         val message = going.remove(key)?.copy(told = told) ?: return
         sends.update(message)
+        if (noted) this.noted += key
         all = all + Unconfirmed(message, untold = !told)
     }
 
@@ -262,7 +269,13 @@ internal class UnconfirmedMessages(
                 if (!sending && !left.untold) say("Your message to “$chat” wasn’t sent. It is still in the chat.")
             }
             MessageOutcome.Pending -> {}
-            MessageOutcome.Unknown -> change(key) { copy(handed = Handed()) }
+            MessageOutcome.Unknown -> {
+                change(key) { copy(handed = Handed()) }
+                // The person left its chat while the note there still said it was asking.
+                if (noted.remove(key) && !sending && left.message.session != noteIn) {
+                    say("Your message to “$chat” may have been sent. Check the chat before sending it again.")
+                }
+            }
         }
     }
 

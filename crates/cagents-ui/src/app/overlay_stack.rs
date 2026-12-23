@@ -80,6 +80,7 @@ pub(super) enum ModalLayer {
     DirtyRepositoryClose,
     SidebarSelection,
     CandidatesSelection,
+    MergePullRequest,
     Project,
     Channel,
     Worktree,
@@ -109,6 +110,7 @@ impl ModalLayer {
         Self::DirtyRepositoryClose,
         Self::SidebarSelection,
         Self::CandidatesSelection,
+        Self::MergePullRequest,
         Self::Project,
         Self::Channel,
         Self::Worktree,
@@ -135,6 +137,7 @@ impl ModalLayer {
             | Self::DirtyRepositoryClose
             | Self::SidebarSelection
             | Self::CandidatesSelection
+            | Self::MergePullRequest
             | Self::Project
             | Self::Channel => ModalKind::Blocking,
             #[cfg(target_os = "linux")]
@@ -176,6 +179,7 @@ impl Cagents {
             ModalLayer::DirtyRepositoryClose => self.dialogs.dirty_repository_close.is_some(),
             ModalLayer::SidebarSelection => self.sidebar_selection_ui.dialog.is_some(),
             ModalLayer::CandidatesSelection => self.candidates_selection_ui.dialog.is_some(),
+            ModalLayer::MergePullRequest => self.merge_pull_request.is_open(),
             ModalLayer::Project => self.project_ui.modal_open(),
             ModalLayer::Channel => self.channel_ui.modal_open(),
             ModalLayer::Worktree => self.dialogs.worktree.is_some(),
@@ -282,6 +286,7 @@ impl Cagents {
                 | ModalLayer::DirtyRepositoryClose
                 | ModalLayer::SidebarSelection
                 | ModalLayer::CandidatesSelection
+                | ModalLayer::MergePullRequest
                 | ModalLayer::Project
                 | ModalLayer::Channel => {}
                 #[cfg(target_os = "linux")]
@@ -420,6 +425,12 @@ impl Cagents {
                     Projection::Full,
                 )
             }),
+            ModalLayer::MergePullRequest => (!captured).then(|| {
+                (
+                    self.update_merge_pull_request(merge_pull_request::Action::Dismiss),
+                    Projection::Full,
+                )
+            }),
             ModalLayer::Project => (!captured).then(|| {
                 (
                     self.handle_project_action(project_ui::Action::Dismiss),
@@ -536,6 +547,7 @@ impl Cagents {
                 .map(sidebar::GitConfirmation::initial_focus),
             ModalLayer::SidebarSelection => self.sidebar_selection_focus(),
             ModalLayer::CandidatesSelection => self.candidates_dismissal_focus(),
+            ModalLayer::MergePullRequest => self.merge_pull_request_focus(),
             ModalLayer::Project => Some(self.project_dialog_focus()),
             ModalLayer::Channel => Some(self.channel_dialog_focus()),
             ModalLayer::Worktree => Some(worktree_dialog_focus_id()),
@@ -646,6 +658,15 @@ impl Cagents {
                     surface,
                     Some(Message::CandidatesSelection(
                         candidates_selection_ui::Action::Dismiss,
+                    )),
+                    1.0,
+                )
+            }),
+            ModalLayer::MergePullRequest => self.merge_pull_request_dialog().map(|surface| {
+                dialog_ui::overlay(
+                    surface,
+                    Some(Message::MergePullRequest(
+                        merge_pull_request::Action::Dismiss,
                     )),
                     1.0,
                 )

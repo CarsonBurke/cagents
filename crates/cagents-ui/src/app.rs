@@ -139,6 +139,7 @@ use worktree_pr_refresh::*;
 pub use worktree_pr_refresh::{ArchivedPrRefresh, ArchivedWorktreePr, LoadedRepository};
 #[cfg(target_os = "macos")]
 mod macos_window;
+mod merge_pull_request;
 mod notification_ui;
 mod operation_recovery_ui;
 mod overlay_stack;
@@ -551,6 +552,7 @@ pub struct Cagents {
     channel_ui: channel_ui::State,
     sidebar_selection_ui: sidebar_selection_ui::State,
     candidates_selection_ui: candidates_selection_ui::State,
+    merge_pull_request: merge_pull_request::State,
     chat_ui: chat_ui::State,
     resume_ui: resume_ui::State,
     update_ui: update_ui::State,
@@ -1656,6 +1658,7 @@ impl Application for Cagents {
             channel_ui: channel_ui::State::with_saved_worktrees(&worktrees),
             sidebar_selection_ui: sidebar_selection_ui::State::default(),
             candidates_selection_ui: candidates_selection_ui::State::default(),
+            merge_pull_request: merge_pull_request::State::default(),
             chat_ui,
             resume_ui: resume_ui::State::default(),
             update_ui: update_ui::State::new(),
