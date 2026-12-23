@@ -245,6 +245,11 @@ fn a_message_queued_since_the_stop_takes_the_rest_along() {
         })
         .unwrap();
     assert_eq!(written(&sent), ["first", "third"], "older first");
+    assert_eq!(
+        listed(&sent),
+        Some(vec!["second", "first", "third"]),
+        "listed as they go"
+    );
     let late = lifecycle(&mut adapter, &second, "cancelled");
     assert_eq!(written(&late), ["second"]);
     assert!(adapter.held.is_empty());
