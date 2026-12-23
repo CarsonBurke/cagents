@@ -1673,6 +1673,8 @@ impl Runtime {
             usage_limit: None,
             limit_refresh_pending: false,
             visible_limit_episode: None,
+            sign_in_check: None,
+            signed_in_turn: None,
             agent_addresses: Default::default(),
             agents_beside: std::cell::Cell::new(false),
             helper_rows: std::cell::RefCell::new(None),
@@ -1915,6 +1917,8 @@ impl Runtime {
         self.failure_ui = failure::State::default();
         self.visible_limit_episode = None;
         self.limit_refresh_pending = false;
+        self.sign_in_check = None;
+        self.signed_in_turn = None;
         self.agents_hold = None;
         self.finished_agents_shown = false;
         self.agents_limit = agents::PAGE;
@@ -2986,14 +2990,6 @@ impl Runtime {
             let snapshot = self.snapshot.clone();
             self.prepare_transcript_cache(&snapshot);
         }
-    }
-    pub(in crate::app) fn automatic_account_enabled(&self) -> bool {
-        self.session
-            .launch
-            .recipe
-            .environment
-            .get(account::routing::AUTOMATIC_MARKER)
-            .is_some_and(|enabled| enabled == "1")
     }
 
     pub(in crate::app) fn reported_account_limit(&self) -> bool {

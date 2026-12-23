@@ -40,6 +40,7 @@ use older_clients::{is_cli_peer, older_client};
 mod dispatch;
 use dispatch::process_admitted_request;
 mod named;
+mod own_admission;
 mod project_sessions;
 pub(in crate::host) use project_sessions::{close_worktree_sessions, worktree_sessions};
 #[cfg(any(test, feature = "development"))]
@@ -226,7 +227,7 @@ pub(crate) fn serve(stream: UnixStream, client_id: ClientId, host: SharedHost) {
         client_id,
         host,
         |host, client, request, stream, transcript| {
-            process_wire_request(host, client, request, Some(stream), transcript)
+            answer_wire_request(host, client, request, Some(stream), transcript)
         },
     );
 }
@@ -295,7 +296,7 @@ fn peer_runs_cli(pid: u32) -> bool {
 }
 
 #[cfg(test)]
-fn serve_with<R: Into<crate::terminal_ipc::PreparedResponse>>(
+fn serve_with<R: Into<Answer>>(
     stream: UnixStream,
     client_id: ClientId,
     host: SharedHost,
@@ -306,7 +307,7 @@ fn serve_with<R: Into<crate::terminal_ipc::PreparedResponse>>(
     });
 }
 
-fn serve_connection<R: Into<crate::terminal_ipc::PreparedResponse>>(
+fn serve_connection<R: Into<Answer>>(
     stream: UnixStream,
     client_id: ClientId,
     host: SharedHost,
@@ -349,13 +350,13 @@ pub(super) fn serve_with_fixture_user(
         client_id,
         host,
         |host, client, request, reader, transcript| {
-            process_wire_request(host, client, request, Some(reader), transcript)
+            answer_wire_request(host, client, request, Some(reader), transcript)
         },
         fixture_user,
     );
 }
 
-fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
+fn serve_connection_inner<R: Into<Answer>>(
     stream: UnixStream,
     client_id: ClientId,
     host: SharedHost,
@@ -760,8 +761,15 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
                     // stream before its acknowledgement is queued.
                     break;
                 }
-                let proof = current_proof(&host);
                 let response = match response.into() {
+                    Answer::Now(response) => response,
+                    Answer::Later(unanswered) => {
+                        answer_later(&host, client_id, &delivery, request_id, unanswered);
+                        continue;
+                    }
+                };
+                let proof = current_proof(&host);
+                let response = match response {
                     crate::terminal_ipc::PreparedResponse::Decoded(
                         ServerResponse::ChatListed { sessions },
                     ) => match super::chat::inventory::reply(
@@ -993,6 +1001,38 @@ fn disconnect_client(host: &SharedHost, client_id: ClientId) {
     if let Some(work) = work {
         work.unwatch(client_id);
         work.unwatch_conversation(client_id);
+    }
+}
+
+/// What a connection answers a request with.
+// Never stored: the connection unpacks each at once, so boxing would only add
+// an allocation.
+#[allow(clippy::large_enum_variant)]
+pub(in crate::host) enum Answer {
+    Now(crate::terminal_ipc::PreparedResponse),
+    /// A message its provider answers later, while the connection takes its
+    /// next requests.
+    Later(super::chat::Unanswered),
+}
+
+impl From<crate::terminal_ipc::PreparedResponse> for Answer {
+    fn from(response: crate::terminal_ipc::PreparedResponse) -> Self {
+        Self::Now(response)
+    }
+}
+
+impl From<ServerResponse> for Answer {
+    fn from(response: ServerResponse) -> Self {
+        Self::Now(response.into())
+    }
+}
+
+impl From<super::chat::Begun> for Answer {
+    fn from(begun: super::chat::Begun) -> Self {
+        match begun {
+            super::chat::Begun::Done(response) => response.into(),
+            super::chat::Begun::Unanswered(unanswered) => Self::Later(unanswered),
+        }
     }
 }
 
@@ -1918,6 +1958,7 @@ fn hosted_native_provider(
             .hosts_other_live_native_provider(terminal, &provider)
 }
 
+/// Runs `request` and waits for all of its answer.
 pub(in crate::host) fn process_wire_request(
     host: &SharedHost,
     client_id: ClientId,
@@ -1925,13 +1966,29 @@ pub(in crate::host) fn process_wire_request(
     stream: Option<&UnixStream>,
     transcript: Option<&std::path::Path>,
 ) -> Result<RequestOutcome<crate::terminal_ipc::PreparedResponse>, WireFailure> {
+    let (answer, extras, shutdown) =
+        answer_wire_request(host, client_id, request, stream, transcript)?;
+    let response = match answer {
+        Answer::Now(response) => response,
+        Answer::Later(unanswered) => unanswered.settle()?.into(),
+    };
+    Ok((response, extras, shutdown))
+}
+
+/// Runs `request`, holding neither admission nor its connection for a
+/// message the provider answers later.
+fn answer_wire_request(
+    host: &SharedHost,
+    client_id: ClientId,
+    request: ClientRequest,
+    stream: Option<&UnixStream>,
+    transcript: Option<&std::path::Path>,
+) -> Result<RequestOutcome<Answer>, WireFailure> {
     admission(&request, || {
         ensure_request_open(host, &request)?;
         ensure_startup_recovery_request(host, &request)
     })?;
     let gate = control_gate(host);
-    // The GitHub read must not monopolize the exclusive admission fence. All
-    // authorizing local state is checked again only after that fence is held.
     if let ClientRequest::DeviceOperation {
         operation:
             crate::device_service::Operation::RemoveMergedWorktree {
@@ -1939,72 +1996,22 @@ pub(in crate::host) fn process_wire_request(
             },
     } = &request
     {
-        let prepared = {
-            let _shared = gate.shared();
-            ensure_control_open(host)?;
-            super::agent_execution::terminals::admit(host, client_id, &request)?;
-            crate::worktree_cleanup::PreparedRemoval::prepare(removal_request.clone())
-        };
-        let removed = match prepared {
-            Ok(prepared) => {
-                let _exclusive = gate
-                    .exclusive_when_free_until(Instant::now() + MERGED_WORKTREE_REMOVAL_PATIENCE)
-                    .ok_or_else(control_gate::busy)?;
-                ensure_control_open(host)?;
-                super::account_lifecycle::ensure_idle(host)?;
-                prepared
-                    .remove(|windows| {
-                        host.lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .allow_automatic_worktree_cleanup(client_id, windows)
-                    })
-                    .ok()
-            }
-            Err(_) => None,
-        };
-        return Ok((
-            ServerResponse::DeviceOperation {
-                reply: crate::device_service::Reply::MergedWorktreeRemoved(removed),
-            }
-            .into(),
-            Vec::new(),
-            false,
-        ));
+        return own_admission::remove_merged_worktree(
+            host,
+            client_id,
+            &gate,
+            &request,
+            removal_request,
+        );
     }
-    // The proof reads this daemon through its own socket, as a window on this
-    // computer does, so it must not hold admission while it does: an ordinary
-    // request taken inside another's admission can deadlock behind a queued
-    // exclusive one. It is admitted like any request, then runs on this
-    // connection's thread with nothing held, and each read it makes is
-    // admitted on its own.
     if let ClientRequest::DeviceOperation {
         operation: crate::device_service::Operation::CloseTerminalProof(proof),
     } = &request
     {
-        {
-            let _shared = gate.shared();
-            ensure_request_open(host, &request)?;
-            ensure_startup_recovery_request(host, &request)?;
-            super::agent_execution::terminals::admit(host, client_id, &request)?;
-        }
-        if stream.is_some_and(|stream| request_abandoned(stream, true)) {
-            return Err(WireFailure::Abandoned);
-        }
-        let reply = close_terminal_proof(host, (**proof).clone())?;
-        if stream.is_some_and(|stream| request_abandoned(stream, true)) {
-            return Err(WireFailure::Abandoned);
-        }
-        return Ok((
-            ServerResponse::DeviceOperation { reply }.into(),
-            Vec::new(),
-            false,
-        ));
+        return own_admission::prove_terminal_close(
+            host, client_id, &gate, &request, proof, stream,
+        );
     }
-    // Moving an idle conversation to another account copies its history,
-    // closes it and waits for the provider to open it there, which takes
-    // seconds. The switch fences that conversation and leaves the gate for the
-    // slow parts, so nothing else waits for it. Its client can take it back
-    // until the original closes.
     if let ClientRequest::ChatRecoverAccount {
         source,
         replacement,
@@ -2012,100 +2019,30 @@ pub(in crate::host) fn process_wire_request(
         execution_environment,
     } = &request
     {
-        // Compiled only into debug builds, and inert outside a native-evidence
-        // fixture that asks for it.
-        #[cfg(debug_assertions)]
-        super::fixture_hold::hold_from_switch(&gate);
-        let until = Instant::now() + ACCOUNT_SWITCH_PATIENCE;
-        let withdrawn = || stream.is_some_and(|stream| request_abandoned(stream, true));
-        let shared = gate.shared_until_while_connected(until, withdrawn)?;
-        admission(&request, || admit_shared_request(host, client_id, &request))?;
-        let response = super::chat::recover_account(
+        return own_admission::switch_account(
             host,
             client_id,
-            source.clone(),
-            replacement.clone(),
-            Some(super::chat::AutomaticSwitch {
-                generation: *generation,
-                shared: Some(shared),
-                until,
-                withdrawn: &withdrawn,
-            }),
-            execution_environment.clone(),
-        )
-        .map_err(|failure| {
-            if failure.code == ProtocolErrorCode::NotAdmitted && withdrawn() {
-                WireFailure::Abandoned
-            } else {
-                failure.into()
-            }
-        })?;
-        let extras = dispatch::chat_attachment_extras(host, &response);
-        return Ok((response.into(), extras, false));
+            &gate,
+            &request,
+            source,
+            replacement,
+            *generation,
+            execution_environment,
+            stream,
+        );
     }
-    // Install only the physical token under a short writer. Provider and
-    // registry work runs outside global admission while related starts refuse.
     if let ClientRequest::DeviceOperation {
         operation: crate::device_service::Operation::AccountLifecycle { operation },
     } = &request
     {
-        use crate::account::remote::Operation;
-        {
-            let _shared = gate.shared();
-            ensure_control_open(host)?;
-            ensure_startup_recovery_request(host, &request)?;
-            super::agent_execution::terminals::admit(host, client_id, &request)?;
-        }
-        let value = if let Operation::RemovalPlan { id } = operation {
-            crate::account::remote::removal_plan(id)
-        } else {
-            let reservation = match operation {
-                Operation::Restore { .. } => {
-                    super::account_lifecycle::reserve_restore(host, operation)?
-                }
-                _ => super::account_lifecycle::Reservation::for_operation(host, operation)?,
-            };
-            crate::account::remote::execute_reserved(operation.clone(), &reservation)
-        }
-        .map_err(lifecycle_refusal)?;
-        return Ok((
-            ServerResponse::DeviceOperation {
-                reply: crate::device_service::Reply::AccountLifecycle(value),
-            }
-            .into(),
-            Vec::new(),
-            false,
-        ));
+        return own_admission::change_account(host, client_id, &gate, &request, operation);
     }
     use crate::device_service::Operation::{AccountsRead, AccountsRefresh};
     if let ClientRequest::DeviceOperation {
         operation: operation @ (AccountsRead | AccountsRefresh),
     } = &request
     {
-        let refresh = matches!(operation, AccountsRefresh);
-        if refresh || !crate::account::probe::shell_asked() {
-            {
-                let _shared = gate.shared();
-                ensure_request_open(host, &request)?;
-                ensure_startup_recovery_request(host, &request)?;
-                super::agent_execution::terminals::admit(host, client_id, &request)?;
-            }
-            // Shell startup can take seconds. The normal admission below
-            // checks again before reading and sweeping the on-disk registry.
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|error| {
-                    ProtocolError::new(ProtocolErrorCode::Internal, error.to_string(), false)
-                })?;
-            runtime.block_on(async {
-                if refresh {
-                    crate::account::probe::refresh_search_path().await;
-                } else {
-                    crate::account::probe::search_path().await;
-                }
-            });
-        }
+        own_admission::ask_shell(host, client_id, &gate, &request, operation)?;
     }
     // Compiled only into debug builds, and inert outside a native-evidence
     // fixture that asks for it.
@@ -2190,28 +2127,18 @@ pub(in crate::host) fn process_wire_request(
     } = &request
         && let Some(spec) = submit.destination.launch()
     {
-        let accepted = super::agent_execution::spawn(host, authority, submit, spec, |refresh| {
-            // Account probes hold their own account-home lock and launch
-            // admission. Let shutdown and updates take the control gate while
-            // a provider answers, then admit the original request again.
-            drop(shared.take());
-            refresh.run(host)?;
-            shared = Some(gate.shared());
-            if stream.is_some_and(|stream| request_abandoned(stream, false)) {
-                return Err(WireFailure::Abandoned);
-            }
-            admit_shared_request(host, client_id, &request)?;
-            Ok(())
-        })?;
-        return Ok((
-            ServerResponse::Agent(crate::agent_execution::Reply::Accepted(accepted)).into(),
-            Vec::new(),
-            false,
-        ));
+        return own_admission::start_agent(
+            host,
+            client_id,
+            &gate,
+            &mut shared,
+            &request,
+            authority,
+            submit,
+            spec,
+            stream,
+        );
     }
-    // A reply to mail a linked device relayed here goes back to that device,
-    // which may take a while to reach. Like a slow forge, it must not hold
-    // back shutdown, updates or other requests meanwhile.
     if let ClientRequest::Agent {
         authority,
         operation:
@@ -2223,60 +2150,16 @@ pub(in crate::host) fn process_wire_request(
             super::agent_execution::mailbox::device_reply(host, authority, outgoing)
                 .map_err(agent_acceptance_refusal)?
     {
-        use crate::agent_execution::{Operation, Reply, mailbox::Handed};
-
-        drop(shared);
-        if stream.is_some_and(|stream| request_abandoned(stream, false)) {
-            return Err(WireFailure::Abandoned);
-        }
-        let sent = reply.send().map_err(agent_acceptance_refusal)?;
-        let delivery = if sent.needs_record() {
-            let _shared = gate.shared();
-            if ensure_control_open(host).is_ok() {
-                sent.record().map_err(agent_acceptance_refusal)?
-            } else {
-                sent.into_delivery()
-            }
-        } else {
-            sent.into_delivery()
-        };
-        let reply = match operation {
-            Operation::SendMessage(_) => Reply::Sent(delivery.sent),
-            Operation::Send(_) => Reply::Delivered(delivery),
-            _ => Reply::Handed(Handed {
-                delivery,
-                agent: None,
-            }),
-        };
-        return Ok((ServerResponse::Agent(reply).into(), Vec::new(), false));
+        return own_admission::reply_to_device(host, &gate, shared, operation, reply, stream);
     }
     if let ClientRequest::Command {
         authority,
         operation: crate::commands::Request::Run(run),
     } = &request
     {
-        use super::commands::Preparation;
-        use crate::commands::Response;
-
-        // A run may read Git remotes and ask GitHub. Keep those reads outside
-        // control admission so a slow forge cannot hold back other surfaces.
-        drop(shared);
-        let response = match super::commands::prepare(host, authority, run) {
-            Ok(Preparation::Done(response)) => response,
-            Err(error) => Response::Refused(error),
-            Ok(Preparation::Start(prepared)) => {
-                if stream.is_some_and(|stream| request_abandoned(stream, false)) {
-                    return Err(WireFailure::Abandoned);
-                }
-                let _shared = gate.shared();
-                ensure_request_open(host, &request)?;
-                ensure_startup_recovery_request(host, &request)?;
-                super::agent_execution::terminals::admit(host, client_id, &request)?;
-                super::commands::accept(host, authority, run, *prepared)
-                    .unwrap_or_else(Response::Refused)
-            }
-        };
-        return Ok((ServerResponse::Command(response).into(), Vec::new(), false));
+        return own_admission::run_command(
+            host, client_id, &gate, shared, &request, authority, run, stream,
+        );
     }
     // Retained originals are outside the session inventory. Refuse before
     // publishing a preflight capability or requesting termination. This only
@@ -2338,8 +2221,12 @@ pub(in crate::host) fn process_wire_request(
     } = request
     {
         return super::chat::read_presentation(host, client_id, chat_id, after_generation, shared)
-            .map(|response| (response, Vec::new(), false))
+            .map(|response| (response.into(), Vec::new(), false))
             .map_err(WireFailure::from);
+    }
+    if matches!(request, ClientRequest::ChatDeliver { .. }) {
+        let begun = super::chat::begin_admitted(host, client_id, request, &mut shared)?;
+        return Ok((begun.into(), Vec::new(), false));
     }
     if let Some(approval) = sandbox_approval
         && let ClientRequest::Browser(browser_req) = request
@@ -2776,6 +2663,44 @@ fn push_error(
             message: ServerMessage::Error(error),
         })
         .map_err(|_| ())
+}
+
+/// Answers a message once its provider has, on a thread of its own. Stop, an
+/// approval and the transcript share this connection, and a provider that is
+/// slow to answer must not hold them. Each such message keeps its place in
+/// the delivery ledger until then, which bounds how many a conversation has.
+fn answer_later(
+    host: &SharedHost,
+    client_id: ClientId,
+    delivery: &Arc<DeliveryQueue>,
+    request_id: u64,
+    unanswered: super::chat::Unanswered,
+) {
+    let answering = {
+        let (host, delivery) = (Arc::clone(host), Arc::clone(delivery));
+        // A connection that closed meanwhile hears nothing. The outcome is
+        // saved all the same, for whoever asks for the message next.
+        move || {
+            let _ = match unanswered.settle() {
+                Ok(response) => {
+                    push_response(&delivery, &current_proof(&host), request_id, response)
+                }
+                Err(error) => push_error(&delivery, &host, request_id, error),
+            };
+        }
+    };
+    if let Err(error) = thread::Builder::new()
+        .name(format!("cagentsd-answer-{client_id}"))
+        .spawn(answering)
+    {
+        tracing::warn!(client_id, %error, "cannot wait for a message's answer");
+        let _ = push_error(
+            delivery,
+            host,
+            request_id,
+            super::chat::Unanswered::unknown(),
+        );
+    }
 }
 
 fn writer_loop(mut stream: UnixStream, delivery: Arc<DeliveryQueue>) {

@@ -277,9 +277,12 @@ impl Cagents {
             };
             action
         };
+        let narrow = narrow_review(self.pull_request_card_width(card));
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) else {
             return Task::none();
         };
+        let described = pane.review.shows_description();
+        let asked = matches!(&action, pull_request_review::Action::ShowDescription(_));
         // Explicit selection or dismissal supersedes deferred restoration.
         // Otherwise the next GitHub refresh can reopen a dismissed review.
         let dismissed_pending =
@@ -294,6 +297,15 @@ impl Cagents {
         }
         let (review_task, applied) = pane.review.apply_action(card, action, &mut pane.runtime);
         let observed_reads = pane.review.take_observed_reads();
+        // A panel opened to go from the description to a file, or back, has
+        // served its purpose where it leaves no room to read either.
+        let chosen = narrow
+            && pane.review.is_open()
+            && (asked || described != pane.review.shows_description())
+            && pane.file_panel_collapsed == Some(false);
+        if chosen {
+            pane.file_panel_collapsed = None;
+        }
         let mut tasks = vec![
             review_task
                 .map(move |action| Message::PullRequestReview { card, action })
@@ -309,6 +321,7 @@ impl Cagents {
                 .map(|project| (project, target))
         });
         let checkout_open = applied.open_checkout;
+        let descriptions_open = applied.descriptions_open;
         if !observed_reads.is_empty() {
             self.observe_pull_requests(|seen| {
                 seen.take_listed(observed_reads.iter().map(|(pr, read)| (pr.as_ref(), *read)))
@@ -325,6 +338,18 @@ impl Cagents {
             // deferred save would put the previous pull request back.
             self.persist();
         }
+        if chosen
+            && let Some(state) = self.card_state_mut(card)
+            && let CardKind::PullRequests(view) = &mut state.kind
+        {
+            view.file_panel_collapsed = None;
+            self.persist();
+        }
+        if let Some(open) = descriptions_open {
+            self.settings.expand_description_sections = open;
+            self.synchronize_descriptions();
+            tasks.push(self.save_settings_task(false));
+        }
         for url in links {
             tasks.push(self.open_clicked_link_from(Some(card), url));
         }
@@ -337,6 +362,17 @@ impl Cagents {
         self.cancel_stale_pr_creations();
         tasks.push(self.complete_closed_projects());
         Task::batch(tasks)
+    }
+
+    /// Shows every pull request's description with its sections open, or
+    /// folded, as the settings say.
+    pub(super) fn synchronize_descriptions(&mut self) {
+        let open = self.settings.expand_description_sections;
+        for runtime in self.cards.values_mut() {
+            if let CardRuntime::PullRequests(pane) = runtime {
+                pane.review.set_descriptions_open(open);
+            }
+        }
     }
 
     /// Repository panes have no engine surface to hydrate. Start their reads
@@ -677,7 +713,127 @@ fn pull_request_refused(error: &crate::github_identity::GitHubValidationError) -
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::{accessible_nodes, headless_renderer, pull_request_test_app};
     use super::*;
+    use crate::{
+        pull_request_review::{Action, test_support as review},
+        repository::ChangeKind,
+    };
+
+    fn pane(app: &Cagents, card: CardId) -> &PullRequestPane {
+        match app.cards.get(&card) {
+            Some(CardRuntime::PullRequests(pane)) => pane,
+            _ => panic!("a pull request pane"),
+        }
+    }
+
+    /// Opens pull request 7, which changes `a.rs` and `b.rs`, in a pane of
+    /// its own.
+    fn open_review(app: &mut Cagents) -> CardId {
+        let (card, _) = app.add_pull_requests_card("/repo".into());
+        let action = Action::Select(7);
+        drop(app.update(Message::PullRequestReview { card, action }));
+        let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&card) else {
+            panic!("a pull request pane");
+        };
+        let files = ["a.rs", "b.rs"].map(|file| review::entry(file, ChangeKind::Modified));
+        let mut loaded = review::loaded(files.into(), Vec::new());
+        loaded.pull_request = review::pull_request(7);
+        loaded.range.number = 7;
+        review::finish_load(&mut pane.review, loaded);
+        pane.review
+            .describe_now("Reads it once.\n\n## Testing\n\nRan it. Twice.");
+        card
+    }
+
+    /// What is chosen on one description holds for them all, the ones opened
+    /// later and in other windows included.
+    #[test]
+    fn opening_every_section_is_remembered_for_every_description() {
+        let offers = |app: &Cagents, card, control: &str| {
+            accessible_nodes(
+                &mut app.pull_request_card_view(card, pane(app, card)),
+                &headless_renderer(),
+                iced::Size::new(900.0, 600.0),
+            )
+            .iter()
+            .any(|node| node.node().label() == Some(control))
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _) = pull_request_test_app(&[7]);
+        app.settings_path = Some(directory.path().join("settings.toml"));
+        app.settings_write_blocked = false;
+        let (chosen, other) = (open_review(&mut app), open_review(&mut app));
+        assert!(offers(&app, chosen, "Expand all sections"));
+        let saves = app.settings_persistence.save_generation;
+
+        let action = Action::SetDescriptionsOpen(true);
+        drop(app.update(Message::PullRequestReview {
+            card: chosen,
+            action,
+        }));
+        assert!(app.settings.expand_description_sections);
+        assert!(app.settings_persistence.save_generation > saves);
+        let later = open_review(&mut app);
+        for card in [chosen, other, later] {
+            assert!(offers(&app, card, "Collapse all sections"));
+        }
+
+        let previous = app.settings.clone();
+        app.settings.expand_description_sections = false;
+        drop(app.synchronize_settings(&previous));
+        assert!(offers(&app, other, "Expand all sections"));
+    }
+
+    /// Whatever its pane showed of it before, opening a pull request shows
+    /// its description, and reviewing it the first file not viewed.
+    #[test]
+    fn a_pull_request_opens_on_its_description_or_its_changes() {
+        let (mut app, _) = pull_request_test_app(&[7]);
+        let card = open_review(&mut app);
+        let project = app.sidebar_model.projects[0].id;
+        for (changes, file) in [(true, Some("a.rs")), (false, None)] {
+            drop(app.review_pull_request(project, 7, changes));
+            let selected = pane(&app, card).review.selected();
+            assert_eq!(selected.map(|path| path.display()).as_deref(), file);
+        }
+    }
+
+    /// Beside its files a narrow card has no room to read, so they make way for
+    /// what is chosen there.
+    #[test]
+    fn the_files_of_a_narrow_card_fold_away_once_one_is_chosen() {
+        for (width, folds) in [(500.0, true), (3000.0, false)] {
+            let (mut app, _) = pull_request_test_app(&[7]);
+            drop(app.workspace.resize_viewport(width));
+            let card = open_review(&mut app);
+            let shown = |app: &Cagents| app.pull_request_side_shown(card, pane(app, card));
+            let choose = |app: &mut Cagents, file: &str| {
+                let action = Action::SelectFile(RepoPath::parse(file).unwrap());
+                drop(app.update(Message::PullRequestReview { card, action }));
+            };
+            assert_eq!(shown(&app), !folds, "the description has the room");
+            let show = Message::ReviewFilePanelToggle {
+                card,
+                collapsed: false,
+            };
+            drop(app.update(show.clone()));
+            assert!(shown(&app));
+            choose(&mut app, "a.rs");
+            assert_eq!(shown(&app), !folds, "the file has it now");
+
+            // Beside a diff they were asked for on purpose.
+            drop(app.update(show.clone()));
+            choose(&mut app, "b.rs");
+            assert!(shown(&app));
+            for _ in ["from a file", "from the description"] {
+                drop(app.update(show.clone()));
+                let action = Action::ShowDescription(7);
+                drop(app.update(Message::PullRequestReview { card, action }));
+                assert_eq!(shown(&app), !folds, "the description has it again");
+            }
+        }
+    }
 
     /// A pull request the dialog can't send says what to change; the check's
     /// field name stays in the details.

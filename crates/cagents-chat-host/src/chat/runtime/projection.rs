@@ -715,6 +715,7 @@ pub(super) fn apply_projected_event(
         Event::RequestResolved { id } => state.requests.retain(|request| request.id != id),
         Event::Waiting(waiting) => state.waiting = waiting,
         Event::BackgroundTasks(live) => state.background_tasks = live,
+        Event::BackgroundCommands(commands) => state.background_commands = commands,
         Event::Schedule(schedule) => state.schedule = schedule,
         Event::Status { busy, detail } => {
             if busy {

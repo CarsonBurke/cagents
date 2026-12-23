@@ -222,10 +222,16 @@ impl GitFileLock {
         let (file, temporary) =
             fs_safety::create_temporary_in(&parent, 0o600).map_err(|error| error.to_string())?;
         if let Err(error) = fs_safety::rename_new_within(&parent, &temporary, &name) {
-            let reason = format!(
+            let mut reason = format!(
                 "cannot acquire {}: {error}",
                 parent.path().join(&name).display()
             );
+            if error.is_already_exists() {
+                reason.push_str(
+                    "; another Git command is using it, or one that was cut short left it \
+                     behind and it has to be deleted",
+                );
+            }
             let cleanup = fs_safety::unlink_within(&parent, &temporary);
             return Err(match cleanup {
                 Ok(()) => reason,
