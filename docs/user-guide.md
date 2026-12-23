@@ -119,7 +119,8 @@ window to a first finished piece of work.
 - Worktree labels prefer the matching pull request title and fall back to a
   readable branch basename; tooltips and search keep the full branch name.
   Rows show matching pull requests and their CI status. See
-  [what needs you](#sidebar-marks) for how a row says what its agents are doing.
+  [which agents are working or waiting](#see-which-agents-are-working-or-waiting)
+  for how a row says what its agents are doing.
   The All and Attention views keep separate scroll
   positions.
 - Right-click project or worktree rows for their actions. Icon tooltips appear
@@ -2275,7 +2276,7 @@ preserving the original line wrapping and column coordinates.
 
 ### See which agents are working or waiting
 
-- <a id="sidebar-marks"></a>A row's mark says the most pressing thing about the
+- A row's mark says the most pressing thing about the
   agents in it, and tabs, the workspace switcher and the narrow sidebar use the
   same marks:
   - A **filled yellow box**: an agent waits for you, with a question, an
