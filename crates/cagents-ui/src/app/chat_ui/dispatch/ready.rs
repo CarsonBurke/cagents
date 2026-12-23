@@ -194,7 +194,7 @@ impl Cagents {
                     })
                 {
                     self.status = Some(TransientNotice::error(
-                        Raised::Background,
+                        attempt.raised(),
                         "This chat didn't open: what came back wasn't your saved conversation. The saved one is untouched.",
                     ));
                     return Task::none();
@@ -210,7 +210,7 @@ impl Cagents {
                         || handle.snapshot().session_id != replacement.launch.session_id
                     {
                         self.status = Some(TransientNotice::error(
-                            Raised::Background,
+                            attempt.raised(),
                             "This chat didn't open: what came back wasn't your saved conversation. The saved one is untouched.",
                         ));
                         return Task::none();
@@ -255,7 +255,7 @@ impl Cagents {
                         })
                     {
                         self.status = Some(TransientNotice::error(
-                            Raised::Background,
+                            attempt.raised(),
                             "This chat didn't reopen: what came back wasn't your saved conversation. The saved one is untouched.",
                         ));
                         return self.retire_chat(target.card, Some(handle), None);
@@ -290,7 +290,9 @@ impl Cagents {
                         || handle.snapshot().session_id != source.launch.session_id
                     {
                         self.status = Some(TransientNotice::error(
-                            Raised::Background,
+                            // Without a send to carry over, the person chose
+                            // the account.
+                            Raised::asked_if(automatic_submit.is_none()),
                             "This chat didn't continue on the other account: what came back wasn't your saved conversation. It stays on its own account.",
                         ));
                         return self.retire_chat(target.card, Some(handle), None);
@@ -1041,7 +1043,7 @@ impl Cagents {
                         };
                         self.status = Some(
                             TransientNotice::error(
-                                Raised::Background,
+                                attempt.raised(),
                                 format!("Could not {verb} {pane}."),
                             )
                             .with_details(failure.message)

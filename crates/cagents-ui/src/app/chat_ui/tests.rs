@@ -18310,6 +18310,8 @@ fn a_fresh_start_reports_a_start_and_restores_as_an_unstarted_draft() {
     answer_start(&mut app, attempt, Err(chat::StartFailure::fresh(gone)));
     let pane = app.notice_pane_name(card).unwrap();
     assert_eq!(errors(&app), [format!("Could not reopen {pane}.")]);
+    // The app put the saved chat back itself.
+    assert_eq!(attach_failure_raised(&app, card), Some(Raised::Background));
     assert!(app.chat_offers_fresh_conversation(card));
 
     let _ = app.update(Message::ChatUi(Action::StartFresh(card)));
@@ -18323,6 +18325,8 @@ fn a_fresh_start_reports_a_start_and_restores_as_an_unstarted_draft() {
         Err(chat::StartFailure::retry(unavailable)),
     );
     assert_eq!(errors(&app), [format!("Could not start {pane}.")]);
+    // The person pressed for this one, so it answers them.
+    assert_eq!(attach_failure_raised(&app, card), Some(Raised::Asked));
     assert_eq!(
         attach_failure_details(&app, card).as_deref(),
         Some(unavailable)
@@ -22280,6 +22284,14 @@ fn attach_failure_details(app: &Cagents, card: CardId) -> Option<String> {
         .recent()
         .find(|entry| entry.notice.key == Some(crate::app::NoticeKey::ChatAttach(card)))
         .and_then(|entry| entry.notice.details.clone())
+}
+
+/// Whether `card`'s failure to open its conversation answers the person.
+fn attach_failure_raised(app: &Cagents, card: CardId) -> Option<Raised> {
+    app.notices
+        .recent()
+        .find(|entry| entry.notice.key == Some(crate::app::NoticeKey::ChatAttach(card)))
+        .map(|entry| entry.notice.raised)
 }
 
 /// The errors the shell has recorded. `status` is drained into the notice

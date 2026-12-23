@@ -207,6 +207,22 @@ struct Answer<'a> {
     more: usize,
 }
 
+/// What the row says of a failure that `others` share the cause of: its own
+/// words, since the rest are named only in Notices.
+fn with_others(message: &str, others: usize) -> String {
+    let message = message.trim_end();
+    let stop = if message.ends_with(['.', '!', '?', '…']) {
+        ""
+    } else {
+        "."
+    };
+    let others = match others {
+        1 => "1 other".to_owned(),
+        others => format!("{others} others"),
+    };
+    format!("{message}{stop} {others} failed for the same reason.")
+}
+
 /// What `count` things that failed together, `first` among them, come to.
 pub(super) fn joined_message(first: &LoggedNotice, count: usize) -> String {
     if first.unanswered {
@@ -217,23 +233,37 @@ pub(super) fn joined_message(first: &LoggedNotice, count: usize) -> String {
 }
 
 impl Cagents {
-    /// The answers standing, newest first.
-    fn standing_answers(&self) -> Vec<(Source, Instant)> {
+    /// The answers standing, newest first, except that work under way comes
+    /// after them all while any of them is a failure: it goes on for as long as
+    /// it takes, and would hide the failure for all of it.
+    fn standing_answers(&self) -> Vec<Source> {
         let mut answers: Vec<_> = self
             .notices
             .answers()
-            .map(|entry| (Source::Logged(entry.id), entry.raised_at))
+            .map(|entry| {
+                (
+                    Source::Logged(entry.id),
+                    entry.notice.severity,
+                    entry.raised_at,
+                )
+            })
             .chain(
                 self.notice_row
                     .stops
                     .iter()
                     .filter(|stop| !stop.put_away)
-                    .map(|stop| (Source::Stop(stop.id), stop.at)),
+                    .map(|stop| (Source::Stop(stop.id), stop.severity, stop.at)),
             )
             .collect();
+        let failing = answers.iter().any(|(_, severity, _)| severity.is_failure());
         // Stable, so notices of one instant keep the log's own order.
-        answers.sort_by_key(|(_, at)| std::cmp::Reverse(*at));
-        answers
+        answers.sort_by_key(|(_, severity, at)| {
+            (
+                failing && *severity == NoticeSeverity::Progress,
+                std::cmp::Reverse(*at),
+            )
+        });
+        answers.into_iter().map(|(source, ..)| source).collect()
     }
 
     /// Settles what the row says once an update is done: a chat's stop that
@@ -246,9 +276,9 @@ impl Cagents {
             return;
         }
         let answers = self.standing_answers();
-        let holds = |held| answers.iter().any(|(source, _)| *source == held);
+        let holds = |held| answers.contains(&held);
         if !self.notice_row.held.is_some_and(holds) {
-            self.notice_row.held = answers.first().map(|(source, _)| *source);
+            self.notice_row.held = answers.first().copied();
         }
     }
 
@@ -284,14 +314,18 @@ impl Cagents {
                 return recorded;
             }
             Action::DismissAlike(id) => {
-                let Some(shown) = self.notices.get(id).cloned() else {
-                    return Task::none();
-                };
+                // Exactly those listed as one with it.
                 let alike: Vec<_> = self
-                    .joined_notices(&shown)
+                    .listed_notices()
                     .into_iter()
-                    .map(|entry| entry.id)
-                    .collect();
+                    .find_map(|listed| match listed {
+                        Listed::Joined(joined) => joined
+                            .iter()
+                            .any(|entry| entry.id == id)
+                            .then(|| joined.iter().map(|entry| entry.id).collect()),
+                        Listed::One(_) => None,
+                    })
+                    .unwrap_or_else(|| vec![id]);
                 for id in alike {
                     self.notices.dismiss(id);
                 }
@@ -337,7 +371,10 @@ impl Cagents {
             {
                 continue;
             }
-            let joined = self.joined_notices(entry);
+            // Two can each be near a third in time and not near each other,
+            // so one already listed isn't listed again with a later group.
+            let mut joined = self.joined_notices(entry);
+            joined.retain(|entry| !joined_ids.contains(&entry.id));
             listed.push(if joined.len() > 1 {
                 joined_ids.extend(joined.iter().map(|entry| entry.id));
                 Listed::Joined(joined)
@@ -428,10 +465,11 @@ impl Cagents {
     /// What the row says now.
     fn answer(&self) -> Option<Answer<'_>> {
         let answers = self.standing_answers();
-        let (source, _) = *answers
-            .iter()
-            .find(|(source, _)| Some(*source) == self.notice_row.held)
-            .or_else(|| answers.first())?;
+        let source = self
+            .notice_row
+            .held
+            .filter(|held| answers.contains(held))
+            .or_else(|| answers.first().copied())?;
         match source {
             Source::Logged(id) => {
                 let entry = self.notices.get(id)?;
@@ -446,13 +484,9 @@ impl Cagents {
                     message: if alike == 0 {
                         Cow::Borrowed(entry.notice.message.as_str())
                     } else {
-                        Cow::Owned(joined_message(entry, alike + 1))
+                        Cow::Owned(with_others(&entry.notice.message, alike))
                     },
-                    actions: if alike == 0 {
-                        self.logged_actions(entry)
-                    } else {
-                        Vec::new()
-                    },
+                    actions: self.logged_actions(entry),
                     // A failure's words may not fit the row either.
                     detailed: entry.notice.severity.is_failure() || entry.notice.details.is_some(),
                     more: answers.len() - 1 - alike,
@@ -534,25 +568,28 @@ impl Cagents {
                         .into(),
                 ])
                 .spacing(space::XS);
-                widget::container(
-                    widget::column::with_children(vec![
-                        words.into(),
-                        widget::row::with_children(self.answer_controls(answer))
-                            .spacing(space::XS)
-                            .align_y(Alignment::Center)
-                            .into(),
-                    ])
-                    .spacing(space::XS)
-                    .align_x(Alignment::End),
+                // It lies over the sidebar, whose rows a press on it must not
+                // reach.
+                crate::interaction::opaque(
+                    widget::container(
+                        widget::column::with_children(vec![
+                            words.into(),
+                            widget::row::with_children(self.answer_controls(answer))
+                                .spacing(space::XS)
+                                .align_y(Alignment::Center)
+                                .into(),
+                        ])
+                        .spacing(space::XS)
+                        .align_x(Alignment::End),
+                    )
+                    .padding(space::S)
+                    .width(if beside {
+                        CARD_WIDTH
+                    } else {
+                        sidebar - 2.0 * space::XS
+                    })
+                    .class(design::elevated()),
                 )
-                .padding(space::S)
-                .width(if beside {
-                    CARD_WIDTH
-                } else {
-                    sidebar - 2.0 * space::XS
-                })
-                .class(design::elevated())
-                .into()
             }
             None => empty(),
         };
@@ -741,8 +778,7 @@ mod tests {
         assert_eq!(
             says(&app),
             Some((
-                "Cagents' background service stopped responding, so 30 things didn't happen."
-                    .into(),
+                "Couldn't rename channel 29. 29 others failed for the same reason.".into(),
                 1
             ))
         );
@@ -801,6 +837,142 @@ mod tests {
         }
         assert_eq!(says(&app), Some(("Couldn't save b.".into(), 1)));
         assert_eq!(app.listed_notices().len(), 2);
+    }
+
+    /// A failure from a while ago is a failure of its own: a new one of the
+    /// same cause neither joins it nor is put away with it.
+    #[test]
+    fn an_old_failure_does_not_absorb_a_new_one() {
+        let mut app = app();
+        let start = Instant::now();
+        // Each neighbour is near in time; the first and the last are not.
+        for (name, after) in [("a", 0), ("b", 50), ("c", 100)] {
+            app.notices.record_at(
+                TransientNotice::failure(
+                    Raised::Asked,
+                    format!("Couldn't save {name}."),
+                    "disk full",
+                ),
+                start + Duration::from_secs(after),
+            );
+        }
+        app.settle_notice_row();
+        assert_eq!(
+            says(&app),
+            Some((
+                "Couldn't save c. 1 other failed for the same reason.".into(),
+                1
+            ))
+        );
+        let listed = app.listed_notices();
+        assert_eq!(listed.len(), 2, "each is listed once");
+        let Listed::Joined(joined) = &listed[0] else {
+            panic!("the last two are one");
+        };
+        assert_eq!(joined.len(), 2);
+        let newest = joined[0].id;
+        drop(listed);
+
+        drop(app.update(Message::NoticeRow(Action::PutAway(Source::Logged(newest)))));
+        assert_eq!(says(&app), Some(("Couldn't save a.".into(), 0)));
+        drop(app.update(Message::NoticeRow(Action::DismissAlike(newest))));
+        assert_eq!(app.notices.len(), 1);
+    }
+
+    /// Joined failures keep what the newest one offers.
+    #[test]
+    fn the_newest_of_several_failures_keeps_its_actions() {
+        let mut app = app();
+        raise(
+            &mut app,
+            TransientNotice::warning(Raised::Asked, "Couldn't save a.").with_details("disk full"),
+        );
+        raise(
+            &mut app,
+            TransientNotice::warning(Raised::Asked, "Couldn't close it in other windows")
+                .with_details("disk full")
+                .with_key(NoticeKey::SharedWorktreeClose(CardId::new())),
+        );
+        assert_eq!(
+            app.notice_row_says(),
+            Some((
+                "Couldn't close it in other windows. 1 other failed for the same reason.".into(),
+                vec!["Close it there too".into()],
+                0
+            ))
+        );
+    }
+
+    /// Work that takes minutes doesn't hide a failure for all of them.
+    #[test]
+    fn a_failure_comes_before_work_under_way() {
+        let mut app = app();
+        let start = Instant::now();
+        app.notices.record_at(
+            TransientNotice::error(Raised::Asked, "Couldn't close “zsh”."),
+            start,
+        );
+        app.notices.record_at(
+            TransientNotice::progress(Raised::Asked, NoticeKey::ClipboardRead, "Copying the file…"),
+            start + Duration::from_secs(1),
+        );
+        app.settle_notice_row();
+        assert_eq!(says(&app), Some(("Couldn't close “zsh”.".into(), 1)));
+        let failed = app.notices.recent().last().unwrap().id;
+        drop(app.update(Message::NoticeRow(Action::PutAway(Source::Logged(failed)))));
+        assert_eq!(says(&app), Some(("Copying the file…".into(), 0)));
+    }
+
+    /// The card lies over the sidebar: a press on its words stays with it.
+    #[test]
+    fn a_press_on_the_card_does_not_reach_what_is_beneath() {
+        use cosmic::iced::advanced::{Layout, Shell, clipboard, layout, widget::Tree};
+        use cosmic::iced::{Event, Point, Rectangle, Size, mouse};
+
+        let mut app = app();
+        app.settings.show_status_bar = false;
+        app.chrome_ui.projects_collapsed = false;
+        let renderer = headless_renderer();
+        let viewport = Rectangle::with_size(Size::new(1_500.0, 900.0));
+        let reaches_beneath = |app: &Cagents, point: Point| {
+            let beneath: Element<'_, Message> = widget::mouse_area(
+                iced::widget::Space::new()
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            )
+            .on_press(Message::NewTerminal)
+            .into();
+            let mut element = crate::interaction::layer(beneath, app.notice_card());
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, viewport.size()),
+            );
+            let mut messages = Vec::new();
+            element.as_widget_mut().update(
+                &mut tree,
+                &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Layout::new(&node),
+                mouse::Cursor::Available(point),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+            messages
+                .iter()
+                .any(|message| matches!(message, Message::NewTerminal))
+        };
+        // Inside the card's padding, at the foot of the sidebar.
+        let on_card = Point::new(space::XS + 4.0, 900.0 - space::XS - 4.0);
+        assert!(reaches_beneath(&app, on_card), "nothing is there yet");
+        raise(
+            &mut app,
+            TransientNotice::error(Raised::Asked, "Couldn't close “zsh”."),
+        );
+        assert!(!reaches_beneath(&app, on_card));
+        assert!(reaches_beneath(&app, Point::new(900.0, 300.0)));
     }
 
     /// What nobody asked for waits in Notices, without a word in the row.

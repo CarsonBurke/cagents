@@ -799,6 +799,20 @@ struct Attempt {
     reopening_admission: Option<(crate::workspace_model::views::Scope, HostSessionProof)>,
 }
 
+impl Attempt {
+    /// Whether a person's own action led here. Only one starts, resumes or
+    /// reads a conversation; the app itself also puts saved ones back.
+    fn raised(&self) -> Raised {
+        Raised::asked_if(match self.intent {
+            chat::Intent::Start
+            | chat::Intent::RetryStart
+            | chat::Intent::Resume
+            | chat::Intent::OpenHistory => true,
+            chat::Intent::Restore | chat::Intent::RestoreExisting => false,
+        })
+    }
+}
+
 struct LocalReturn {
     /// The conversation being given up.
     session: chat::Session,

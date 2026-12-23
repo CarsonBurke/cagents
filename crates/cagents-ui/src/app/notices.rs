@@ -267,6 +267,10 @@ pub(super) const NOTICE_SUCCESS_LIFETIME: Duration = Duration::from_secs(6);
 /// to read it, decide and reach for the control.
 pub(super) const NOTICE_OFFER_LIFETIME: Duration = Duration::from_secs(15);
 
+/// How far apart two failures of one cause can be and still be one event. A
+/// service that failed an hour ago and fails again now has failed twice.
+pub(super) const ONE_FAILURE_WITHIN: Duration = Duration::from_secs(60);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct LoggedNotice {
     pub(super) id: u64,
@@ -288,11 +292,16 @@ pub(super) struct LoggedNotice {
 }
 
 impl LoggedNotice {
-    /// Whether this failed for the reason `other` did, so that the two are
-    /// one thing gone wrong, told once.
+    /// Whether this failed for the reason `other` did and at about the same
+    /// time, so that the two are one thing gone wrong, told once.
     pub(super) fn shares_cause(&self, other: &Self) -> bool {
+        let apart = self
+            .raised_at
+            .max(other.raised_at)
+            .duration_since(self.raised_at.min(other.raised_at));
         self.notice.severity.is_failure()
             && other.notice.severity.is_failure()
+            && apart <= ONE_FAILURE_WITHIN
             && (self.unanswered && other.unanswered
                 || self.notice.details.is_some() && self.notice.details == other.notice.details)
     }
