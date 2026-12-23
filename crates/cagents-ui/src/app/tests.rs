@@ -3363,6 +3363,9 @@ fn resetting_settings_restores_autosave_for_an_already_open_editor() {
                             outcome.outcome(),
                             outcome.recovery_authority().is_some(),
                         ),
+                        Err(crate::editor::retained_save::RetainedSaveError::Missing(error)) => {
+                            format!("Err(Missing({error:?})), recovery_present=false")
+                        }
                         Err(crate::editor::retained_save::RetainedSaveError::Io(error)) => {
                             format!("Err(Io({error:?})), recovery_present=false")
                         }
