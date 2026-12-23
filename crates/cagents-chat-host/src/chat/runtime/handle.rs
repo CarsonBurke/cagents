@@ -1102,7 +1102,21 @@ impl Handle {
     pub fn activity(&self) -> crate::agent::ActivityState {
         match &self.0 {
             Owner::Local(local) => local.activity(),
-            Owner::Remote(remote) => remote.state().activity,
+            Owner::Remote(remote) => remote.state().status().0,
+        }
+    }
+
+    /// [`Self::activity`], with what goes on for an agent that does nothing
+    /// itself, sampled together.
+    pub fn status(
+        &self,
+    ) -> (
+        crate::agent::ActivityState,
+        Option<crate::agent::background::Background>,
+    ) {
+        match &self.0 {
+            Owner::Local(local) => local.status(),
+            Owner::Remote(remote) => remote.state().status(),
         }
     }
 

@@ -145,6 +145,16 @@ pub fn before_image_steers<T>(_: &T) -> bool {
     encoding_before(IMAGE_STEERS)
 }
 
+/// The first protocol that says what goes on for an agent that does nothing
+/// itself: `ActivityState::Background` and `ActivityState::Scheduled`, and
+/// beside them the tasks it left running. A client before it is told such an
+/// agent is idle, without the tasks.
+pub const BACKGROUND_WORK: u16 = 322;
+
+pub fn before_background_work<T>(_: &T) -> bool {
+    encoding_before(BACKGROUND_WORK)
+}
+
 /// The first protocol whose snapshots distinguish an unreported ACP model's
 /// levels from a confirmed empty list.
 pub const ACP_REASONING_OBSERVATIONS: u16 = 220;

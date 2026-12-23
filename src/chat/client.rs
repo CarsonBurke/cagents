@@ -2,7 +2,7 @@
 use super::{Command, Intent, Session, Snapshot, StartFailure};
 use crate::{
     account::LiveReport,
-    agent::ActivityState,
+    agent::{ActivityState, background::Background},
     device::DeviceEndpoint,
     model::{HostSessionProof, TerminalId},
     terminal_ipc::{
@@ -635,25 +635,32 @@ impl ScheduleObservation {
 struct ActivityObservation {
     generation: u64,
     state: ActivityState,
+    background: Option<Background>,
     pending: bool,
 }
 
 impl ActivityObservation {
-    fn observe(&mut self, generation: u64, state: ActivityState) -> bool {
+    fn observe(
+        &mut self,
+        generation: u64,
+        state: ActivityState,
+        background: Option<Background>,
+    ) -> bool {
         if generation < self.generation {
             return false;
         }
         self.generation = generation;
-        if self.state == state {
+        if self.state == state && self.background == background {
             return false;
         }
         self.state = state;
+        self.background = background;
         !std::mem::replace(&mut self.pending, true)
     }
 
-    fn take(&mut self) -> ActivityState {
+    fn take(&mut self) -> (ActivityState, Option<Background>) {
         self.pending = false;
-        self.state
+        (self.state, self.background.clone())
     }
 }
 fn transmit(
@@ -1025,6 +1032,7 @@ impl ClientHandle {
                     activity: Arc::new(Mutex::new(ActivityObservation {
                         generation: 0,
                         state: ActivityState::Idle,
+                        background: None,
                         pending: false,
                     })),
                     observed: Arc::new(Mutex::new(OutputObservation::default())),
@@ -1290,7 +1298,7 @@ impl ClientHandle {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let generation = activity.generation;
-        activity.observe(generation, state)
+        activity.observe(generation, state, None)
     }
 
     /// Whether the handle has asked its daemon to keep the snapshot current.
@@ -2170,8 +2178,9 @@ impl ClientHandle {
                     chat_id,
                     state,
                     generation,
+                    background,
                 } if chat_id == id && envelope.request_id.is_none() => {
-                    early_activity = Some((generation, state));
+                    early_activity = Some((generation, state, background));
                 }
                 ServerMessage::ChatObserved { chat_id, epoch }
                     if chat_id == id && envelope.request_id.is_none() =>
@@ -2341,10 +2350,11 @@ impl ClientHandle {
         let mut activity = ActivityObservation {
             generation: initial.generation,
             state: initial.activity(),
+            background: initial.background(),
             pending: false,
         };
-        if let Some((generation, state)) = early_activity {
-            activity.observe(generation, state);
+        if let Some((generation, state, background)) = early_activity {
+            activity.observe(generation, state, background);
         }
         let activity = Arc::new(Mutex::new(activity));
         let observed = Arc::new(Mutex::new(early_observed));
@@ -2657,9 +2667,9 @@ impl ClientHandle {
                             wake(Wake::Observed);
                         }
                     },
-                    ServerMessage::ChatActivity { chat_id, state, generation } if chat_id == id => {
+                    ServerMessage::ChatActivity { chat_id, state, generation, background } if chat_id == id => {
                         let changed = activity.lock().unwrap_or_else(|p| p.into_inner())
-                            .observe(generation, state);
+                            .observe(generation, state, background);
                         if changed { wake(Wake::Activity); }
                     },
                     ServerMessage::ChatActiveModel { chat_id, revision, model } if chat_id == id => {
@@ -2952,8 +2962,9 @@ impl ClientHandle {
             .state
     }
 
-    /// Drains one coalesced activity edge without touching presentation state.
-    pub fn take_activity(&self) -> ActivityState {
+    /// Drains one coalesced activity edge without touching presentation
+    /// state, with what goes on for an agent that does nothing itself.
+    pub fn take_activity(&self) -> (ActivityState, Option<Background>) {
         let mut activity = self
             .inner
             .activity

@@ -1179,6 +1179,7 @@ fn live_sessions(host: &SharedHost) -> Vec<board::LiveSession> {
             provider: live.provider,
             title: live.title.or(live.terminal_title),
             state: live.state,
+            background: live.background,
             directory: std::fs::canonicalize(&live.directory).unwrap_or(live.directory),
         })
         .collect()
@@ -2522,7 +2523,12 @@ impl Scanner {
                 continue;
             };
             in_use.insert(worktree.clone());
-            if session.state != ActivityState::Working && !session.state.waits_on_user() {
+            // A build an agent left running is work in its checkout too.
+            if !matches!(
+                session.state,
+                ActivityState::Working | ActivityState::Background
+            ) && !session.state.waits_on_user()
+            {
                 continue;
             }
             working = true;

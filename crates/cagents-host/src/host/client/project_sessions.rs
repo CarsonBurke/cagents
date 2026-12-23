@@ -142,7 +142,7 @@ pub(in crate::host) fn worktree_sessions(
 ) -> Result<Vec<Session>, String> {
     let working = super::super::agent_execution::live_sessions(host)
         .into_iter()
-        .filter(|live| live.state == ActivityState::Working || live.state.waits_on_user())
+        .filter(|live| live.holds_work())
         .map(|live| live.id)
         .collect::<HashSet<_>>();
     let scope = ProjectSessionScope::new(vec![path.to_owned()], Vec::new());

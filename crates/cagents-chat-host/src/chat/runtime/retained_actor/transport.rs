@@ -8,6 +8,7 @@ use super::journal::Journal;
 use super::journal::{ContinuityLoss, InputIdentity, InputReceipt, InputState, OutboxEntry};
 use super::{MAX_FRAME, deadline_io, final_snapshot, journal};
 use crate::{
+    agent::{ActivityState, background::Background},
     agent_execution::mailbox::{Recognizer, RetainedRecognition, Seal},
     chat::{
         self, Command, Snapshot,
@@ -246,6 +247,7 @@ pub(super) fn is_installed(value: &bool) -> bool {
 pub struct CloseObservation {
     pub actor_id: uuid::Uuid,
     pub turn_generation: u64,
+    /// As [`Resident::activity`].
     pub activity: crate::agent::ActivityState,
     pub ready: bool,
     pub exited: bool,
@@ -265,7 +267,18 @@ pub struct Resident {
     pub busy: bool,
     pub waiting: bool,
     pub working: bool,
+    /// Never `Background` or `Scheduled`, which a daemon from before them
+    /// cannot read, and one can adopt a newer helper: such a conversation is
+    /// idle here, or working while anything it was asked for goes on. See
+    /// [`Resident::status`].
     pub activity: crate::agent::ActivityState,
+    /// What goes on for an agent that does nothing itself, which the state is
+    /// told from. A helper that predates it reports none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    background: Option<Background>,
+    /// Whether that is only a turn scheduled to start by itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    scheduled: bool,
 
     pub usage: chat::Usage,
     pub native_continuity: chat::NativeContinuity,
@@ -382,12 +395,27 @@ pub struct Resident {
     changed: u64,
 }
 impl Resident {
+    /// What the conversation is doing, with what goes on for an agent that
+    /// does nothing itself.
+    pub(crate) fn status(&self) -> (ActivityState, Option<Background>) {
+        match (&self.background, self.activity) {
+            (Some(background), ActivityState::Idle | ActivityState::Working) => (
+                if self.scheduled {
+                    ActivityState::Scheduled
+                } else {
+                    ActivityState::Background
+                },
+                Some(background.clone()),
+            ),
+            (_, activity) => (activity, None),
+        }
+    }
+
     fn completed_without_work(&self) -> bool {
         self.completed && !self.owns_work
     }
 
     fn legacy_activity_is_settled(&self) -> bool {
-        use crate::agent::ActivityState;
         self.waiting_attention.is_none()
             && !self.waiting
             && self.requests.is_empty()
@@ -834,6 +862,8 @@ impl RemoteActor {
             waiting: false,
             working: false,
             activity: crate::agent::ActivityState::Idle,
+            background: None,
+            scheduled: false,
 
             usage: Default::default(),
             native_continuity: Default::default(),
@@ -2157,10 +2187,13 @@ impl RemoteActor {
                 updates.push(Update::Observed { generation });
                 updates.push(Update::Presentation);
             }
-            if resident.activity != state.activity {
+            let status = resident.status();
+            if status != state.status() {
+                let (activity, background) = status;
                 updates.push(Update::Activity {
-                    state: resident.activity,
+                    state: activity,
                     generation,
+                    background,
                 });
             }
             if resident.schedule != state.schedule {
@@ -2339,6 +2372,7 @@ impl RemoteActor {
         (self.0.notify)(Update::Activity {
             state: crate::agent::ActivityState::Unknown,
             generation,
+            background: None,
         });
         (self.0.notify)(Update::Observed { generation });
         (self.0.notify)(Update::Presentation);

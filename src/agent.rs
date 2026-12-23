@@ -4,6 +4,7 @@ use crate::model::LaunchRecipe;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+pub mod background;
 pub mod claude;
 pub mod coauthor;
 // The window reads a conversation's opening to name its channel; the daemon
@@ -159,6 +160,14 @@ pub enum ActivityState {
     /// Waiting for the user to review the plan it made, and approve it or
     /// keep it planning.
     Plan,
+    /// Doing nothing itself while something it started goes on: a command or
+    /// other task it left running, or a subagent's. What that is, and
+    /// whether the agent finished otherwise, is in its
+    /// [`Background`](background::Background).
+    Background,
+    /// Finished, with a turn scheduled to start by itself. When is in its
+    /// [`Background`](background::Background).
+    Scheduled,
 }
 
 impl ActivityState {
@@ -169,6 +178,30 @@ impl ActivityState {
             self,
             Self::Waiting | Self::Approval | Self::Question | Self::Plan
         )
+    }
+
+    /// Whether no model is at work for the agent and nothing is asked of the
+    /// user. Something it left running may still go on, and its turn may
+    /// still be open for that; see
+    /// [`Background::unfinished`](background::Background::unfinished).
+    pub const fn at_rest(self) -> bool {
+        matches!(self, Self::Idle | Self::Background | Self::Scheduled)
+    }
+
+    /// What the state is, to someone who sees nothing else of the agent, in
+    /// the words every view says it in. One that is idle, or of which
+    /// nothing is known, has nothing to say.
+    pub const fn words(self) -> Option<&'static str> {
+        match self {
+            Self::Unknown | Self::Idle => None,
+            Self::Working => Some("Working"),
+            Self::Waiting => Some("Waiting for your input"),
+            Self::Approval => Some("Waiting for your permission"),
+            Self::Question => Some("Waiting for your answer"),
+            Self::Plan => Some("Waiting for you to review a plan"),
+            Self::Background => Some("Background work running"),
+            Self::Scheduled => Some("Runs again by itself"),
+        }
     }
 
     /// The state of a terminal or chat as far as anyone can tell, which is
@@ -193,21 +226,25 @@ impl ActivityState {
             // One word for every wait, as listings have always read it; what
             // a wait is for is the request's to say (`cagents agent requests`).
             Self::Waiting | Self::Approval | Self::Question | Self::Plan => "waiting",
+            Self::Background => "background",
+            Self::Scheduled => "scheduled",
         }
     }
 }
 
 /// As derived, except that a client from before the kinds of wait were named
 /// is sent `Waiting`, which is what it was told before, and one from before
-/// plan waits is sent one as `Approval`, the permission it was told of.
+/// plan waits is sent one as `Approval`, the permission it was told of. One
+/// from before background work was told such an agent is idle.
 impl Serialize for ActivityState {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use crate::terminal_ipc::{PLAN_WAITS, WAIT_KINDS, encoding_before};
+        use crate::terminal_ipc::{BACKGROUND_WORK, PLAN_WAITS, WAIT_KINDS, encoding_before};
         let state = match self {
             Self::Approval | Self::Question | Self::Plan if encoding_before(WAIT_KINDS) => {
                 Self::Waiting
             }
             Self::Plan if encoding_before(PLAN_WAITS) => Self::Approval,
+            Self::Background | Self::Scheduled if encoding_before(BACKGROUND_WORK) => Self::Idle,
             state => *state,
         };
         let name = match state {
@@ -218,6 +255,8 @@ impl Serialize for ActivityState {
             Self::Approval => "Approval",
             Self::Question => "Question",
             Self::Plan => "Plan",
+            Self::Background => "Background",
+            Self::Scheduled => "Scheduled",
         };
         serializer.serialize_unit_variant("ActivityState", state as u32, name)
     }

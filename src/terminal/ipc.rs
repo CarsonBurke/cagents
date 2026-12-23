@@ -614,7 +614,12 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// Version 321 appends `chat::ItemContent::Image::steered`, which marks an
 /// image the reader sent as `chat::Phase::Steer` does their words; see
 /// `IMAGE_STEERS`.
-pub const PROTOCOL_VERSION: u16 = 321;
+/// Version 322 appends `Background` and `Scheduled` to `ActivityState`, and
+/// what goes on for such an agent to `chat::Snapshot`,
+/// `ServerMessage::ChatActivity`, `directory::Member` and `work::Session`: an
+/// agent that waits for a command it left running was told of as idle; see
+/// `BACKGROUND_WORK`.
+pub const PROTOCOL_VERSION: u16 = 322;
 const TERMINAL_COPY_ERRORS: u16 = 297;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its
@@ -667,7 +672,7 @@ pub use failure::{Admission, FailureClass, RetryAdvice};
 mod peer_encoding;
 pub use peer_encoding::{
     ACP_REASONING_OBSERVATIONS, AGENT_NAMES, ANTIGRAVITY_AND_MUSE, AUTOMATION_MERGES,
-    AUTOMATION_STEWARD, AUTOMATION_TRIGGERS, BROWSER_AGENTS, CHANNEL_CHECKOUT, CHOICES_ONLY,
+    AUTOMATION_STEWARD, AUTOMATION_TRIGGERS, BACKGROUND_WORK, BROWSER_AGENTS, CHANNEL_CHECKOUT, CHOICES_ONLY,
     COMPACTION_STATUS, CONVERSATION_ISSUES, CONVERSATION_PULL_REQUEST_FILES, CONVERSATION_TAKING,
     DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS, FILE_OPENS, HISTORY_EXTENTS, IMAGE_REFUSAL,
     IMAGE_STEERS, INTERNAL_CHANNELS, KEPT_SCHEDULES, MERGED_WORKTREE_NOTICES, NOT_RESUMED_NOTICES,
@@ -677,7 +682,8 @@ pub use peer_encoding::{
     SEND_QUEUED_NOW, SIDE_QUESTIONS, TERMINAL_HOOKS, TERMINAL_MINIMUM_CONTRAST,
     TERMINAL_SCHEDULED_RUNS, UNCONFIRMED_TERMINAL_CLEANUP, USAGE_COMPACT_LIMIT, WAIT_KINDS,
     WAITING_TOOL_STATUS, WORK_DESCRIPTIONS, WORKTREE_HEAD_COMPARISON, WithoutTrailing,
-    before_acp_reasoning_observations, before_agent_names, before_browser_agents,
+    before_acp_reasoning_observations, before_agent_names, before_background_work,
+    before_browser_agents,
     before_choices_only, before_compaction_status, before_conversation_issues,
     before_conversation_pull_request_files, before_conversation_taking, before_file_opens,
     before_history_extents, before_image_refusal, before_image_steers, before_kept_schedules,
@@ -1456,6 +1462,14 @@ pub enum ServerMessage {
         chat_id: TerminalId,
         state: crate::agent::ActivityState,
         generation: u64,
+        /// What goes on for an agent that does nothing itself, in the states
+        /// that say so.
+        #[serde(
+            default,
+            skip_serializing_if = "before_background_work",
+            deserialize_with = "crate::agent::background::since_background_work"
+        )]
+        background: Option<crate::agent::background::Background>,
     },
     /// A terminal some other client created, delivered only to a connection
     /// that subscribed with [`ClientRequest::WatchTerminals`].

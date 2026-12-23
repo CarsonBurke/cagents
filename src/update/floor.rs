@@ -457,7 +457,7 @@ impl<O: FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>> FloorSour
                 let state = match activity {
                     Some(crate::agent::ActivityState::Working) => "working",
                     Some(state) if state.waits_on_user() => "waiting",
-                    Some(crate::agent::ActivityState::Idle) => "idle",
+                    Some(state) if state.at_rest() => "idle",
                     _ if daemon.sessions.iter().any(|item| {
                         item.id == chat.id && item.disposition == impact::Disposition::WaitsForIdle
                     }) =>

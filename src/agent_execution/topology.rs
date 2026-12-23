@@ -109,6 +109,10 @@ pub struct Topology {
     pub active_sessions: usize,
     pub waiting_sessions: usize,
     pub idle_sessions: usize,
+    /// Those that do nothing themselves while something they left running
+    /// goes on, or until a turn they scheduled is due.
+    #[serde(default)]
+    pub background_sessions: usize,
     pub exited_sessions: usize,
     pub delegated_agents: usize,
     #[serde(default)]
@@ -166,6 +170,8 @@ impl ScopeRollup {
             self.waiting_sessions += 1;
         } else if member.session.state == ActivityState::Working {
             self.active_sessions += 1;
+        } else if goes_on(member) {
+            self.background_sessions += 1;
         } else {
             self.idle_sessions += 1;
         }
@@ -512,6 +518,15 @@ fn is_waiting(member: &Member) -> bool {
     member.session.state.waits_on_user() || member.request.is_some()
 }
 
+/// Whether the agent goes on by itself, or something it left running does,
+/// though it is at rest.
+fn goes_on(member: &Member) -> bool {
+    matches!(
+        member.session.state,
+        ActivityState::Background | ActivityState::Scheduled
+    )
+}
+
 fn member_rank(member: &Member) -> (u8, u8, &str, TerminalId) {
     let caller_tier = if member.session.relation == Relation::Myself {
         0
@@ -519,13 +534,15 @@ fn member_rank(member: &Member) -> (u8, u8, &str, TerminalId) {
         1
     };
     let activity_tier = if member.exited {
-        3
+        4
     } else if is_waiting(member) {
         0
     } else if member.session.state == ActivityState::Working {
         1
-    } else {
+    } else if goes_on(member) {
         2
+    } else {
+        3
     };
     let title = member.session.title.as_deref().unwrap_or("");
     (caller_tier, activity_tier, title, member.session.id)

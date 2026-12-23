@@ -52,11 +52,24 @@ pub struct Session {
     pub provider: Option<Provider>,
     pub title: Option<String>,
     pub state: ActivityState,
+    /// What goes on for an agent that does nothing itself.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_background_work",
+        deserialize_with = "crate::agent::background::since_background_work"
+    )]
+    pub background: Option<crate::agent::background::Background>,
 }
 
 impl cagents_repository::work::WorkSession for Session {
     fn is_live(&self) -> bool {
-        self.state == ActivityState::Working || self.state.waits_on_user()
+        // One whose build still runs, or that goes on by itself in an hour,
+        // is not done with the work, though nothing shows it at work now.
+        match self.state {
+            ActivityState::Working | ActivityState::Background | ActivityState::Scheduled => true,
+            ActivityState::Idle | ActivityState::Unknown => false,
+            state => state.waits_on_user(),
+        }
     }
 
     fn is_agent(&self) -> bool {
