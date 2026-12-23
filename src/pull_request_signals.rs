@@ -395,11 +395,14 @@ fn speaks_for_itself(command: &Simple) -> bool {
     let Some((program, rest)) = words.split_first() else {
         return true;
     };
+    // Written to a file, as a pull request's text often is, it prints nothing.
+    let to_file = command.hides_output && command.writes;
     let operands = || rest.iter().filter(|word| !word.starts_with('-'));
     match program_name(program) {
         "cd" | "pwd" | "true" | "false" | ":" | "test" | "[" | "sleep" | "wait" | "exit"
         | "set" | "mkdir" | "touch" | "rm" | "mv" | "cp" => true,
         "echo" | "printf" => !rest.iter().any(|word| shell::substitutes(word)),
+        "cat" if to_file => true,
         "cat" | "tail" | "head" => {
             command.stdin == Stdin::Pipe
                 && operands().all(|word| word.bytes().all(|byte| byte.is_ascii_digit()))
