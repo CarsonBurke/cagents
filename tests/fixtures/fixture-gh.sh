@@ -36,8 +36,11 @@
 #   home/.config/fixture-forge-issues.json  An array of issues, each with
 #       number, url (https://github.com/OWNER/NAME/issues/N), title, state
 #       (OPEN or CLOSED) and updatedAt, and optionally stateReason
-#       (COMPLETED, NOT_PLANNED or DUPLICATE) and author.login. A lookup by
-#       number answers a number no pull request is seeded with as its issue.
+#       (COMPLETED, NOT_PLANNED or DUPLICATE), author.login and labels, their
+#       names. A lookup by number answers a number no pull request is seeded
+#       with as its issue. The composer's Issues lists the open ones in file
+#       order; one whose fixtureTakenBy is the number of an open seeded pull
+#       request is taken by it.
 #   home/.config/fixture-forge-canonical-repository  The canonical OWNER/NAME
 #       to return for case-insensitive matches in repo view.
 #   home/.config/fixture-forge-delay  Seconds every answer waits first.
@@ -891,6 +894,29 @@ api() {
                        | if ($errors | length) > 0 then {errors: $errors} else {} end)')
                 printf '%s\n' "$answer"
                 case $answer in *'"errors":'*) exit 1 ;; esac
+                ;;
+            'query CagentsOpenIssues('*)
+                # The issues the composer's Issues offers: the seeded open ones,
+                # in file order, a hundred a page from the offset in the cursor,
+                # each with the seeded pull request that takes it. Like GitHub,
+                # it lists one that has merged too.
+                check_seed
+                found_issues=$(seeded_issues "$owner/$name")
+                ! "$include" || headers '200 OK' graphql
+                seeded "$owner/$name" | jq -c --argjson issues "$found_issues" \
+                    --argjson from "${cursor:-0}" '
+                    . as $seeds
+                    | ($issues | map(select(.state == "OPEN"))) as $open
+                    | {data: {repository: {issues: {
+                        nodes: ($open[$from:$from + 100] | map(.fixtureTakenBy as $taken
+                            | {number, title, url,
+                               labels: {nodes: ((.labels // []) | map({name: .}))},
+                               closedByPullRequestsReferences: {nodes: ($seeds
+                                   | map(select(.number == $taken and .state != "CLOSED")
+                                       | {number, url, state, author: (.author // {login: "octocat"})}))}})),
+                        pageInfo: {
+                            hasNextPage: ($from + 100 < ($open | length)),
+                            endCursor: ($from + 100 | tostring)}}}}}'
                 ;;
             *'pullRequests(first:'*)
                 # The pull request browser, and the review-request poll, which

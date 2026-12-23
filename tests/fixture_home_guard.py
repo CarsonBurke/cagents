@@ -121,6 +121,7 @@ NOT_APPLICABLE = {
     "agent-browser-scene.sh": "all writes go through native-evidence env, behind the shared guard",
     "agent-browser-pages.py": "loopback page server; writes only in the directory the guarded scene gives it",
     "agent-browser-drive.py": "CDP client an agent runs; writes only the output path the guarded scene gives it",
+    "attach-issues-scene.sh": "all writes go through native-evidence env/cli/nested",
     "chat-footer-scene.sh": "all writes go through native-evidence env/cli",
     "chat-terminal-roundtrip.sh": "all writes go through native-evidence env/cli",
     "ended-terminal-to-chat.sh": "all writes go through native-evidence env/cli",
@@ -171,6 +172,7 @@ EXTERNAL_GUARDED = {
     "device-files-large.py": "NewWriterContracts",
     "account-history.py": "tests/account_history_fixture.py",
     "work-board.py": "NewWriterContracts",
+    "attach-issues.py": "NewWriterContracts",
     "image-gallery-scene.sh": "NewWriterContracts",
     "raw-id-scene.sh": "NewWriterContracts",
     "resumed-helper-scene.sh": "NewWriterContracts",
@@ -1504,8 +1506,8 @@ class NewWriterContracts(Home):
         self.assertEqual(result.stderr.strip(), "codex-terminal fixture: needs a terminal")
 
     def test_fixture_seeders_refuse_an_unmarked_fixture(self):
-        for script in ("work-board.py", "work-board-projects.py", "offline-review-cache.py",
-                       "device-files-large.py",
+        for script in ("work-board.py", "attach-issues.py", "work-board-projects.py",
+                       "offline-review-cache.py", "device-files-large.py",
                        "stale-chat-copy.py", "pull-request-reference-scope.py",
                        "pull-request-reference-table.py"):
             with self.subTest(script=script):

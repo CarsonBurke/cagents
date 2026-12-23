@@ -354,3 +354,90 @@ fn the_fixture_forge_answers_with_a_seeded_pull_request() {
         (7, "FAILURE")
     );
 }
+
+/// The composer's Issues reads every open issue, a page at a time, and which
+/// of them an open pull request already takes.
+#[test]
+fn the_fixture_forge_lists_open_issues_page_by_page() {
+    let forge = forge();
+    let service = GitHubService::system(&forge.gh);
+    let cancellation = CancellationToken::new();
+    let key = GitHubRepoKey::new("github.com", None, "Fixture-Owner", "fixture-app").unwrap();
+    let none = service.open_issue_page(&key, None, &cancellation).unwrap();
+    assert_eq!((none.issues.len(), none.next_cursor), (0, None));
+
+    let url = |kind: &str, number: u64| {
+        format!("https://github.com/Fixture-Owner/fixture-app/{kind}/{number}")
+    };
+    let pull_request = |number: u64, state: &str| {
+        serde_json::json!({
+            "number": number, "title": "Read the locale", "state": state,
+            "url": url("pull", number), "updatedAt": "2026-11-04T00:00:00Z",
+            "headRefName": format!("fix-{number}"), "baseRefName": "main",
+            "headRepositoryOwner": {"login": "Fixture-Owner"},
+            "headRepository": {"name": "fixture-app"},
+            "author": {"login": "ada-example"},
+        })
+    };
+    std::fs::write(
+        &forge.seed,
+        serde_json::json!([pull_request(900, "OPEN"), pull_request(901, "MERGED")]).to_string(),
+    )
+    .unwrap();
+    let issue = |number: u64| {
+        let mut issue = serde_json::json!({
+            "number": number, "title": format!("Issue {number}"), "url": url("issues", number),
+            "state": "OPEN", "updatedAt": "2026-11-04T00:00:00Z",
+        });
+        match number {
+            250 => issue["labels"] = serde_json::json!(["bug", "mobile"]),
+            249 => issue["fixtureTakenBy"] = 900.into(),
+            248 => issue["fixtureTakenBy"] = 901.into(),
+            247 => issue["state"] = "CLOSED".into(),
+            _ => {}
+        }
+        issue
+    };
+    let issues: Vec<_> = (1..=250).rev().map(issue).collect();
+    std::fs::write(
+        forge.seed.with_file_name("fixture-forge-issues.json"),
+        serde_json::Value::from(issues).to_string(),
+    )
+    .unwrap();
+
+    let mut read = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let page = service
+            .open_issue_page(&key, cursor.as_deref(), &cancellation)
+            .unwrap();
+        pages += 1;
+        read.extend(page.issues);
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!((pages, read.len()), (3, 249));
+    assert_eq!(
+        read[0],
+        OpenIssue {
+            number: 250,
+            title: "Issue 250".into(),
+            url: url("issues", 250),
+            labels: vec!["bug".into(), "mobile".into()],
+            taken_by: None,
+        }
+    );
+    let taken = read[1].taken_by.as_ref().unwrap();
+    assert_eq!(
+        (taken.number, taken.author.as_deref()),
+        (900, Some("ada-example"))
+    );
+    assert_eq!(
+        read[2].taken_by, None,
+        "a merged pull request takes nothing"
+    );
+    assert_eq!(read[3].number, 246, "a closed issue isn't listed");
+}
