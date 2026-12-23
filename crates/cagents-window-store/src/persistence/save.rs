@@ -233,11 +233,15 @@ pub(super) fn save_workspace_transaction(
         &format!("workspace:{workspace_id}:navigation:kept_chat_drafts"),
         &ordered_map_json(&kept_drafts)?,
     )?;
-    set_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:unsent_text"),
-        &to_json(&state.unsent_text)?,
-    )?;
+    let unsent_text = unsent_text_key(&workspace_id);
+    // What a newer build wrote stays for it until there is other text to keep.
+    let unread = state.unsent_text.is_empty()
+        && metadata(transaction, &unsent_text)?.is_some_and(|value| {
+            from_json::<crate::model::UnsentText>("workspace unsent text", &value).is_err()
+        });
+    if !unread {
+        set_metadata(transaction, &unsent_text, &to_json(&state.unsent_text)?)?;
+    }
     set_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:stopping_chats"),

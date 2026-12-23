@@ -522,13 +522,15 @@ pub(super) fn load_workspace_manifest_connection(
         })
         .transpose()?
         .unwrap_or_default(),
-        unsent_text: metadata(
-            connection,
-            &format!("workspace:{id}:navigation:unsent_text"),
-        )?
-        .map(|value| from_json("workspace unsent text", &value))
-        .transpose()?
-        .unwrap_or_default(),
+        unsent_text: metadata(connection, &unsent_text_key(&id.to_string()))?
+            .and_then(|value| {
+                from_json("workspace unsent text", &value)
+                    .inspect_err(|error| {
+                        tracing::warn!(%error, "kept unsent text this build cannot read");
+                    })
+                    .ok()
+            })
+            .unwrap_or_default(),
         stopping_chats: metadata(
             connection,
             &format!("workspace:{id}:navigation:stopping_chats"),
@@ -1056,6 +1058,11 @@ pub(super) fn next_generation(
             format!("{kind} {id} exhausted its generation counter"),
         ))
     })
+}
+
+/// Where a workspace keeps what was typed outside its chats and not sent.
+pub(super) fn unsent_text_key(workspace_id: &str) -> String {
+    format!("workspace:{workspace_id}:navigation:unsent_text")
 }
 
 /// Where a workspace keeps what it shows of other devices.

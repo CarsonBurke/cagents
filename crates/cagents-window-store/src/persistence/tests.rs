@@ -2131,10 +2131,58 @@ fn unsent_feedback_and_command_text_survive_a_restart() {
     let restored = store.load_workspace(workspace.id, None).unwrap().unwrap();
     assert_eq!(restored.unsent_text, unsent);
 
+    // A new window starts from a copy of this one, without what only one of
+    // them may send.
+    let copy = directory.path().join("window/copy.sqlite3");
+    StateStore::copy_snapshot(&directory.path().join("unsent.sqlite3"), &copy).unwrap();
+    let copied = StateStore::open(&copy, boot_id)
+        .unwrap()
+        .load_workspace(workspace.id, None)
+        .unwrap()
+        .unwrap();
+    assert!(copied.unsent_text.is_empty());
+    assert_eq!(copied.cards.len(), workspace.cards.len());
+
     workspace.unsent_text = UnsentText::default();
     lane.save(&store, &workspace).unwrap();
     let restored = store.load_workspace(workspace.id, None).unwrap().unwrap();
     assert!(restored.unsent_text.is_empty());
+}
+
+/// Unsent text in a form this build doesn't know costs the window nothing
+/// else, and stays for the build that wrote it.
+#[test]
+fn unsent_text_this_build_cannot_read_does_not_keep_the_window_from_loading() {
+    let directory = tempdir().unwrap();
+    let boot_id = boot("unread-text-boot");
+    let path = directory.path().join("unread.sqlite3");
+    let store = StateStore::open(&path, boot_id.clone()).unwrap();
+    let workspace = workspace_with_terminal(&boot_id);
+    let mut lane = SaveLane::default();
+    lane.save(&store, &workspace).unwrap();
+    let key = unsent_text_key(&workspace.id.to_string());
+    let newer = r#"{"feedback":"written another way"}"#;
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE metadata SET value = ?2 WHERE key = ?1",
+            [key.as_str(), newer],
+        )
+        .unwrap();
+    let restored = store.load_workspace(workspace.id, None).unwrap().unwrap();
+    assert!(restored.unsent_text.is_empty());
+    assert_eq!(restored.cards.len(), workspace.cards.len());
+
+    lane.save(&store, &restored).unwrap();
+    let kept: String = Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT value FROM metadata WHERE key = ?1",
+            [key.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, newer);
 }
 
 /// A closed chat's draft is restored for reopening its conversation,
