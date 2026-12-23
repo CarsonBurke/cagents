@@ -44,8 +44,9 @@ import dev.cagents.mobile.client.ConnectionState
 internal fun ComputerSwitcher(app: AppViewModel, onChoose: (String) -> Unit, onPair: () -> Unit, onDismiss: () -> Unit) {
     val standings by app.standings.collectAsStateWithLifecycle()
     val current by app.current.collectAsStateWithLifecycle()
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-        Column(Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 8.dp)) {
+    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheet) {
+        Column(Modifier.keepSheetInView(sheet).verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 8.dp)) {
             Text(
                 "Show projects and work on",
                 style = MaterialTheme.typography.titleMedium,

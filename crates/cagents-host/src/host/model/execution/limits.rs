@@ -140,7 +140,7 @@ pub(in crate::host::model) fn downgrade_cuts(tx: &Transaction<'_>) -> Result<(),
                          '$.result', (SELECT json(l.result) FROM agent_run_limits l
                                       WHERE l.run = r.id))
                  WHERE {AWAITS_CONTINUATION}
-                   AND EXISTS(SELECT 1 FROM agent_run_limits l WHERE l.run = r.id AND l.cut = 1)"
+                   AND EXISTS(SELECT 1 FROM agent_run_limits l WHERE l.run = r.id AND l.cut > 0)"
             ),
             [now_ms],
         )
@@ -154,8 +154,8 @@ pub(in crate::host::model) fn downgrade_cuts(tx: &Transaction<'_>) -> Result<(),
     }
     tx.execute_batch(
         "DELETE FROM agent_run_update_resumptions
-             WHERE run IN (SELECT run FROM agent_run_limits WHERE cut = 1);
-         DELETE FROM agent_run_limits WHERE cut = 1;
+             WHERE run IN (SELECT run FROM agent_run_limits WHERE cut > 0);
+         DELETE FROM agent_run_limits WHERE cut > 0;
          ALTER TABLE agent_run_limits DROP COLUMN cut;
          ALTER TABLE agent_policies DROP COLUMN permission_mode;
          ALTER TABLE agent_runs DROP COLUMN stop_asked;",
@@ -172,22 +172,37 @@ pub(super) struct Stopped {
     prompt: Option<String>,
     /// Whether it was cut off with its process, rather than at a limit.
     cut: bool,
+    /// Whether `result` has what the turn it stopped in said and used. Nobody
+    /// reports that of one that was cut off; it is read from the
+    /// conversation before the run goes on.
+    counted: bool,
 }
 
+/// What `agent_run_limits.cut` says of a run that was cut off: whether the
+/// turn it was in is yet to be read, or is in the run's result.
+const CUT: u8 = 1;
+const CUT_COUNTED: u8 = 2;
+
 impl Stopped {
+    /// What the run had said and used, without the limit that stopped it: the
+    /// provider can have answered with that itself, and it is over.
+    fn work(self) -> ResultSummary {
+        let mut work = self.result;
+        if let Some(limit) = work.diagnostic.take()
+            && let Some(before) = work.text.trim_end().strip_suffix(limit.trim())
+        {
+            work.text = before.to_owned();
+        }
+        work.text.truncate(work.text.trim_end().len());
+        work
+    }
+
     /// What the whole run says once a later turn of it by `provider` ended
     /// with `later`: that turn knows only of itself, and its owner is told of
     /// no other.
     pub(super) fn followed_by(self, provider: Provider, later: ResultSummary) -> ResultSummary {
-        let earlier = self.result;
+        let earlier = self.work();
         let mut text = earlier.text;
-        // The provider can have answered with the limit itself, which is over.
-        if let Some(limit) = earlier.diagnostic.as_deref().map(str::trim)
-            && let Some(before) = text.trim_end().strip_suffix(limit)
-        {
-            text = before.to_owned();
-        }
-        text.truncate(text.trim_end().len());
         let both = !text.is_empty() && !later.text.is_empty();
         let mut result = later;
         result.usage = used_by_both(provider, &earlier.usage, result.usage);
@@ -286,7 +301,7 @@ pub(super) fn stopped(db: &Connection, run: RunId) -> Result<Option<Stopped>, Ex
                     row.get::<_, u32>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, Option<String>>(3)?,
-                    row.get::<_, bool>(4)?,
+                    row.get::<_, u8>(4)?,
                 ))
             },
         )
@@ -297,7 +312,8 @@ pub(super) fn stopped(db: &Connection, run: RunId) -> Result<Option<Stopped>, Ex
             stops,
             result: decode(&result)?,
             prompt,
-            cut,
+            cut: cut != 0,
+            counted: cut != CUT,
         })
     })
     .transpose()
@@ -417,10 +433,12 @@ pub(super) fn cut_off(
     if cuts > MOST_CUTS {
         return Ok(None);
     }
+    // One that had yet to go on from its last stop did nothing since.
+    let counted = run.state == State::Accepted && last.as_ref().is_some_and(|last| last.counted);
     let run = take_back_in(tx, run.clone(), true)?;
     tx.execute(
         "INSERT OR REPLACE INTO agent_run_limits(run, session, stopped_ms, stops, result, prompt, cut)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             run.id.to_string(),
             session.id.to_string(),
@@ -428,9 +446,10 @@ pub(super) fn cut_off(
             cuts,
             encode(&ResultSummary {
                 diagnostic: Some(format!("{CUT_OFF}.")),
-                ..last.map(|last| last.result).unwrap_or_default()
+                ..last.map(Stopped::work).unwrap_or_default()
             })?,
             crate::chat::CONTINUE_AFTER_CUT,
+            if counted { CUT_COUNTED } else { CUT },
         ],
     )?;
     Ok(Some(run))
@@ -603,6 +622,54 @@ impl Registry {
     /// Whether `run` was cut off with its process, and goes on from there.
     pub(in crate::host) fn agent_run_was_cut_off(&self, run: RunId) -> Result<bool, String> {
         Ok(stopped(&self.db, run)?.is_some_and(|stopped| stopped.cut))
+    }
+
+    /// The key of the turn `run` was cut off in, while its result has yet to
+    /// have what that turn said and used.
+    pub(in crate::host) fn uncounted_cut_turn(&self, run: RunId) -> Result<Option<String>, String> {
+        if !stopped(&self.db, run)?.is_some_and(|stopped| !stopped.counted) {
+            return Ok(None);
+        }
+        Ok(super::read_agent_run(&self.db, run)?.provider_key)
+    }
+
+    /// Adds `turn`, what the turn `key` of `run` said and used before it was
+    /// cut off, to what the run reports once it ends. Only once, and not after
+    /// the run went on. Whether it did.
+    pub(in crate::host) fn count_cut_turn(
+        &mut self,
+        run: RunId,
+        key: &str,
+        turn: ResultSummary,
+    ) -> Result<bool, String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let Some(cut) = stopped(&tx, run)?.filter(|stopped| !stopped.counted) else {
+            return Ok(false);
+        };
+        let run = super::read_agent_run(&tx, run)?;
+        if run.state != State::Accepted || run.provider_key.as_deref() != Some(key) {
+            return Ok(false);
+        }
+        let provider = read_agent(&tx, run.agent)?.spec.provider;
+        let diagnostic = cut.result.diagnostic.clone();
+        // Where nothing says what it used, what was known before it stays.
+        let used = (turn.usage == Usage::default()).then(|| cut.result.usage.clone());
+        let mut result = cut.followed_by(provider, turn);
+        result.diagnostic = diagnostic;
+        if let Some(used) = used {
+            result.usage = used;
+        }
+        result.bound();
+        tx.execute(
+            "UPDATE agent_run_limits SET result = ?2, cut = ?3 WHERE run = ?1",
+            params![run.id.to_string(), encode(&result)?, CUT_COUNTED],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(true)
     }
 
     /// Has every run under way go on with the next daemon, as this one is told

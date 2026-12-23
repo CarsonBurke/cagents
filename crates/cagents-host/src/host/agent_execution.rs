@@ -2066,6 +2066,9 @@ fn dispatch(
     });
     drop(admission);
     drop(dispatch);
+    if resumes {
+        count_cut_turn(host, &registry, accepted.run.id, session.id);
+    }
     let ready = {
         let _unwind = ClaimUnwind {
             gate: &gate,
@@ -2246,6 +2249,28 @@ fn dispatch(
         chat::runtime::Rejection::Unacknowledged(error) => (State::Interrupted, error),
     })?;
     Ok(())
+}
+
+/// Adds what the turn `run` was cut off in said and used to its result, from
+/// the conversation its provider saved: no process is left to report it. Once
+/// the run goes on, its owner hears only of what came after. Where it can't be
+/// read, the run goes on without it.
+fn count_cut_turn(host: &SharedHost, registry: &SharedRegistry, run: RunId, chat: TerminalId) {
+    let locked = || registry.lock().unwrap_or_else(|p| p.into_inner());
+    let counted = (|| {
+        let uncounted = locked().uncounted_cut_turn(run)?;
+        let Some(key) = uncounted else {
+            return Ok(());
+        };
+        // Read outside the registry: a long conversation takes a while.
+        if let Some(turn) = transcript::turn(host, chat, &key)? {
+            locked().count_cut_turn(run, &key, turn)?;
+        }
+        Ok::<_, String>(())
+    })();
+    if let Err(error) = counted {
+        tracing::warn!(%run, %error, "cannot read what a run did before it was cut off");
+    }
 }
 
 /// The prompt of a run an agent session gave an agent it started, framed

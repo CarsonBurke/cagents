@@ -10,14 +10,14 @@ use crate::terminal_ipc::named::{
     ChatAutomations, ChatChildren, ChatContinueOn, ChatFind, ChatFindReply, ChatLatest,
     ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
     ChatPendingRequestsReply, ChatRunningCommands, ChatRunningCommandsReply, ChatSent,
-    ChatSentReply, ChatSettle, ChatUnfinished, ChatUnfinishedReply, LimitWaits, MobileSession,
-    MobileSessions, MobileSessionsV2, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
-    PhoneWatchingReply, PrepareTerminalTranscript, Recorded, RecoverTerminal, RemoveAgentName,
-    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
-    SessionListing, SessionListingV2, StartAgent, StartAgentReply, TerminalHookActivity,
-    UpdateInterruptionImpact, UsageReport, UsageReportReply, WorkHolders, WorkHoldersReply,
-    WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence,
-    WorkspaceSequenceReply,
+    ChatSentReply, ChatSettle, ChatUnfinished, ChatUnfinishedReply, LimitWaits, MergePullRequest,
+    MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2, NamedEnvelope,
+    Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
+    Recorded, RecoverTerminal, RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply,
+    ResolveExistingChat, RoutingUsage, SessionListing, SessionListingV2, StartAgent,
+    StartAgentReply, TerminalHookActivity, UpdateInterruptionImpact, UsageReport, UsageReportReply,
+    WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply,
+    WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 mod accounts;
@@ -213,6 +213,7 @@ fn dispatch(
         Some(CandidateItems::CAPABILITY) => candidates::items(host, client_id, frame, proof),
         Some(WorkHolders::CAPABILITY) => work::holders(host, client_id, frame, proof),
         Some(WorkSentBack::CAPABILITY) => work::sent_back(host, client_id, frame, proof),
+        Some(MergePullRequest::CAPABILITY) => work::merge(host, client_id, frame, proof),
         Some(WorkShow::CAPABILITY) => work::show(host, client_id, frame, proof),
         Some(TerminalHookActivity::CAPABILITY) => {
             agents::hook_activity(host, client_id, frame, proof)

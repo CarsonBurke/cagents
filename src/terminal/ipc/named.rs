@@ -723,6 +723,24 @@ impl Operation for WorkSentBack {
     type Reply = WorkSentBackReply;
 }
 
+/// Asks about merging a pull request, or merges it, for the person; see
+/// [`crate::github::merging`]. No agent may, whatever its approvals. JSON, so
+/// a reason added later is refused by name rather than misread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergePullRequest(
+    #[serde(with = "automation_reply_json")] pub cagents_repository::github::merging::Request,
+);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergePullRequestReply(
+    #[serde(with = "automation_reply_json")] pub cagents_repository::github::merging::Reply,
+);
+
+impl Operation for MergePullRequest {
+    const CAPABILITY: Capability = Capability::PullRequestMerge;
+    type Reply = MergePullRequestReply;
+}
+
 /// One pull request or card, and who worked on it; see
 /// [`crate::work::show`]. JSON-encoded as [`WorkHolders`] is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2575,6 +2593,42 @@ mod tests {
                 ),
                 sent(12, SendBack::AgentClosed),
             ]),
+        );
+    }
+
+    #[test]
+    fn merge_pull_request_frames_match_the_recording() {
+        use crate::github_identity::{GitHubRepoKey, PullRequestKey};
+        use cagents_repository::github::{
+            Objection,
+            merging::{Against, Confirmed, MergeMessage, MergeMethod, Reply, Request},
+        };
+        let repository = GitHubRepoKey::new("github.com", None, "acme", "app").unwrap();
+        exchange_matches_its_recording(
+            318,
+            &MergePullRequest(Request::Merge(Box::new(Confirmed {
+                pull_request: PullRequestKey::new(repository, 7).unwrap(),
+                head: "a".repeat(40),
+                base: "main".into(),
+                method: MergeMethod::Squash,
+                message: Some(MergeMessage {
+                    title: "Fix the login page (#7)".into(),
+                    body: "It loads again.".into(),
+                }),
+                despite: vec![
+                    Against::Objection(Objection {
+                        review: "PRR_1".into(),
+                        number: Some(7),
+                        by: "ann".into(),
+                        head: Some("b".repeat(40)),
+                        commits_since: Some(2),
+                    }),
+                    Against::FailedCheck("test".into()),
+                    Against::RunningCheck("lint".into()),
+                    Against::Checks,
+                ],
+            }))),
+            &MergePullRequestReply(Reply::Failed("It conflicts with main.".into())),
         );
     }
 

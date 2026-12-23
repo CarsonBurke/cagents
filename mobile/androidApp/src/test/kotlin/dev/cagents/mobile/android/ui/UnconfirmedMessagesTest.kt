@@ -160,6 +160,21 @@ class UnconfirmedMessagesTest {
     }
 
     @Test
+    fun aMessageOnlyItsChatsNoteToldOfIsSaidElsewhereOnceNobodyCanTell() = runTest {
+        for (noteIn in listOf(S, "another", null)) {
+            said.clear()
+            val app = app()
+            val key = app.begin(Draft("hello"))
+            app.messages.goes(key, "service")
+            app.messages.lost(key, told = true, noted = true)
+            app.messages.noteIn = noteIn
+            app.messages.resolve { _, _ -> MessageOutcome.Unknown }
+            assertEquals(if (noteIn == S) 0 else 1, said.size, "with the note of $noteIn showing")
+            app.messages.dismiss(key)
+        }
+    }
+
+    @Test
     fun aMessageItsAgentHasYetToTakeIsAskedAboutUntilItHas() = runTest {
         val before = app()
         before.messages.goes(before.begin(Draft("hello")), "service")

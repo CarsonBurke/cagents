@@ -2535,6 +2535,44 @@ fn a_joining_watch_publishes_its_changed_list_to_earlier_watchers() {
 }
 
 #[test]
+fn a_pull_request_the_person_merged_says_so_before_github_is_asked_again() {
+    let work = Handle::idle(std::sync::Weak::new());
+    let snapshot = facts("/w/app").project.unwrap().snapshot.unwrap();
+    {
+        let mut shared = work.shared();
+        shared.track(Path::new("/w/app"), "app", 0, None).snapshot = Some(snapshot.clone());
+        let mut other = (*snapshot).clone();
+        other.repository = repo("someone-else");
+        shared
+            .track(Path::new("/w/other"), "other", 1, None)
+            .snapshot = Some(Arc::new(other));
+    }
+    let merged = key(&snapshot.repository.owner, 7);
+    work.conversations().observed.insert(
+        merged.clone(),
+        observed_now(&listed(7, "feature", "OPEN"), 1, None),
+    );
+
+    work.pull_request_merged(&(&merged).into(), &listed(7, "feature", "MERGED"), None);
+
+    assert_eq!(
+        work.conversations().observed[&merged]
+            .pull_request
+            .as_ref()
+            .unwrap()
+            .state,
+        PullRequestState::Merged
+    );
+    let asks = |project: &str| {
+        let shared = work.shared();
+        let tracked = &shared.projects[Path::new(project)];
+        (tracked.poll_requested, tracked.fresh_requested)
+    };
+    assert_eq!(asks("/w/app"), (true, true));
+    assert_eq!(asks("/w/other"), (false, false));
+}
+
+#[test]
 fn unchanged_forge_polls_stamp_activity_only_after_an_hour() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("work.sqlite3");

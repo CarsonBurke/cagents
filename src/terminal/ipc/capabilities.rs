@@ -73,6 +73,7 @@ pub enum Capability {
     ChatSettle,
     ChatFind,
     ChatContinueOn,
+    PullRequestMerge,
 }
 
 impl Capability {
@@ -137,6 +138,7 @@ impl Capability {
         Self::ChatSettle,
         Self::ChatFind,
         Self::ChatContinueOn,
+        Self::PullRequestMerge,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -201,6 +203,7 @@ impl Capability {
             Self::ChatSettle => "chat.settle.v1",
             Self::ChatFind => "chat.find.v1",
             Self::ChatContinueOn => "chat.continue_on.v1",
+            Self::PullRequestMerge => "pull_request.merge.v1",
         }
     }
 

@@ -13,6 +13,16 @@ pub(super) fn is_escape_press(event: &keyboard::Event) -> bool {
     )
 }
 
+pub(super) fn is_enter_press(event: &keyboard::Event) -> bool {
+    matches!(
+        event,
+        keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Enter),
+            ..
+        }
+    )
+}
+
 pub(super) fn is_save_press(event: &keyboard::Event) -> bool {
     matches!(
         event,
@@ -217,7 +227,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         ),
         Message::ChannelUi(action) => !action.answers_own_dialog(),
         Message::SidebarSelection(_) => false,
-        Message::CandidatesSelection(_) => false,
+        Message::CandidatesSelection(_) | Message::MergePullRequest(_) => false,
         Message::AccountUi(action) => action.blocked_while_modal(),
         Message::Start(action) => action.is_from_reader(),
         Message::AutomationUi(action) => !action.background() && !action.answers_draft_dialog(),
@@ -403,6 +413,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::SidebarSelection(_)
                 | Message::CandidatesSelection(_)
         )
+        || matches!(message, Message::MergePullRequest(action) if !action.is_answer())
 }
 
 pub(super) fn focused_save_in_flight(
@@ -463,7 +474,8 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
             | Message::FocusAdjacent(_)
             | Message::Viewport {
                 event: WorkspaceViewportEvent::PointerFocused { .. }
-                    | WorkspaceViewportEvent::PointerEntered(_),
+                    | WorkspaceViewportEvent::PointerEntered(_)
+                    | WorkspaceViewportEvent::KeyboardStepped { .. },
                 ..
             }
             | Message::ToggleContextInspector
