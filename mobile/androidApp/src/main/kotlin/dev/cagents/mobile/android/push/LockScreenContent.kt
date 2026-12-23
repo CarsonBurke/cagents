@@ -1,12 +1,17 @@
 package dev.cagents.mobile.android.push
 
-/** What the agents' notifications show on a secure lock screen. */
-enum class LockScreenContent {
-    /** Android's lock-screen setting decides: the full text, or only "An agent needs you". */
-    AsSystemDecides,
+import android.app.Notification
 
-    /** Only "An agent needs you", whatever that setting says, until the phone is unlocked. */
-    NeedsYouOnly;
+/** What the app's notifications show on a secure lock screen, each with the [visibility] Android knows it by. */
+enum class LockScreenContent(val visibility: Int) {
+    /** Android's lock-screen setting decides: the full text, or only "An agent needs you". */
+    AsSystemDecides(Notification.VISIBILITY_PRIVATE),
+
+    /**
+     * Nothing, whatever that setting says, until the phone is unlocked:
+     * only a [LockedNotice] shows there.
+     */
+    NeedsYouOnly(Notification.VISIBILITY_SECRET);
 
     companion object {
         /**
@@ -15,6 +20,23 @@ enum class LockScreenContent {
          * Android's setting says.
          */
         fun of(appLockOn: Boolean): LockScreenContent = if (appLockOn) NeedsYouOnly else AsSystemDecides
+    }
+}
+
+/**
+ * All a secure lock screen says of a computer's agents under the app lock:
+ * which computer, and that an agent there needs the person. Never what it
+ * asks, its chat or its project, and it offers no answers.
+ */
+data class LockedNotice(val title: String, val text: String?) {
+    companion object {
+        const val NEEDS_ANSWER = "An agent needs an answer"
+
+        /** For the computer called [computer], where an agent [asks] something, or else only failed. */
+        fun of(computer: String?, asks: Boolean): LockedNotice {
+            val says = if (asks) NEEDS_ANSWER else AgentsChrome.NEEDS_YOU
+            return if (computer == null) LockedNotice(says, null) else LockedNotice(computer, says)
+        }
     }
 }
 

@@ -43,6 +43,28 @@ pub fn unadopted_refusal(pid: i32) -> String {
     )
 }
 
+/// How Close says that a pane's agent still runs without its console. A window
+/// knows by it that ending the agent, once the person agrees, closes the pane.
+const HELD_AGENT: &str = "This pane's agent may still be working, but its console couldn't reconnect, so the pane was kept.";
+
+/// Only a person's own shell may close an agent, and only one a person started.
+pub fn held_agent_refusal(agent: &crate::agent_execution::Agent) -> String {
+    let end = match agent.origin {
+        crate::agent_execution::Origin::User => format!(
+            ", or run `cagents agent close {}` in a terminal outside Cagents to end it",
+            agent.id
+        ),
+        _ => String::new(),
+    };
+    format!("{HELD_AGENT} Use Retry on the pane to reconnect it{end}.")
+}
+
+/// Whether what kept the pane is its own agent, still running without its
+/// console.
+pub fn kept_for_held_agent(kept: &KeptPane) -> bool {
+    kept.reason.starts_with(HELD_AGENT)
+}
+
 /// Where a proof reads: the daemon's socket, holder registry, process table,
 /// and the exact provider processes it still hosts as native conversations.
 pub struct Evidence<'a, H> {
@@ -157,7 +179,7 @@ pub fn prove_not_hosted_with<T>(
         let Some(conversation) = lost_conversation_of_pane(agent, session.id, &chats) else {
             return Err(open_agent_refusal(agent, &chats, &current.boot_id).into());
         };
-        agent_conversation = Some(conversation.clone());
+        agent_conversation = Some((agent, conversation.clone()));
     }
     // Authenticate the answer: reaching a socket that reports another identity
     // is not evidence that the daemon holding the runtime's lease answered.
@@ -169,7 +191,13 @@ pub fn prove_not_hosted_with<T>(
         tracing::warn!(%error, terminal = %session.id, "could not read the holder record for Close");
         cannot_confirm()
     })? {
-        return Err(unadopted_refusal(pid).into());
+        // The agent's own helper outlived its console. The daemon can still
+        // stop it, which takes the person's consent.
+        return Err(match &agent_conversation {
+            Some((agent, _)) => held_agent_refusal(agent),
+            None => unadopted_refusal(pid),
+        }
+        .into());
     }
     // Check even when the saved boot is over. No process outlives its boot, but
     // a replacement started on this one carries the saved terminal's lineage
@@ -224,7 +252,10 @@ pub fn prove_not_hosted_with<T>(
     {
         return Err(cannot_confirm().into());
     }
-    Ok((basis, agent_conversation))
+    Ok((
+        basis,
+        agent_conversation.map(|(_, conversation)| conversation),
+    ))
 }
 
 pub const NOTHING_STARTED: &str = "so nothing was started";

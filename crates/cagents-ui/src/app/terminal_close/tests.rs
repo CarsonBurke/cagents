@@ -824,6 +824,14 @@ fn a_kept_release_is_quiet_only_while_its_terminal_runs_or_the_daemon_is_away() 
         );
         assert_eq!(
             quiet(super::kept_release_outcome(
+                kept_for_its_agent(),
+                probe_only
+            )),
+            Some(true),
+            "its agent runs on without it"
+        );
+        assert_eq!(
+            quiet(super::kept_release_outcome(
                 kept("Cagents needs an update to reach this device's daemon."),
                 probe_only
             )),
@@ -847,6 +855,53 @@ fn a_kept_release_is_quiet_only_while_its_terminal_runs_or_the_daemon_is_away() 
         quiet(super::kept_release_outcome(unreadable, true)),
         Some(false)
     );
+}
+
+/// A pane that can't be closed because its agent runs on without it.
+fn kept_for_its_agent() -> KeptPane {
+    let agent = crate::agent_execution::Agent {
+        name: None,
+        id: crate::model::AgentId::new(),
+        origin: crate::agent_execution::Origin::User,
+        spec: crate::agent_execution::Spec {
+            provider: crate::agent::Provider::Claude,
+            account: None,
+            target: crate::agent_execution::Target {
+                repository: "/execution/.git".into(),
+                directory: "/execution/cwd".into(),
+                placement: None,
+            },
+            surface: crate::agent_execution::Surface::Terminal,
+            model: None,
+            permission_mode: None,
+            reasoning_effort: None,
+        },
+        placement: crate::agent_execution::Placement::Channel(crate::model::ChannelId::new()),
+        session: None,
+        console: None,
+        created_ms: 1,
+        closed: false,
+    };
+    KeptPane::from(crate::close_proof::held_agent_refusal(&agent))
+}
+
+/// #8982: Close asks before it ends an agent that runs on without its
+/// console. Once the person agreed, a failure is told rather than asked again.
+#[test]
+fn a_pane_kept_for_its_running_agent_asks_as_a_working_agent_does() {
+    assert!(matches!(
+        super::kept_or_active(kept_for_its_agent(), false),
+        CloseOutcome::Active
+    ));
+    assert!(matches!(
+        super::kept_or_active(kept_for_its_agent(), true),
+        CloseOutcome::Kept(_)
+    ));
+    let other = KeptPane::from(crate::close_proof::unadopted_refusal(4242));
+    assert!(matches!(
+        super::kept_or_active(other, false),
+        CloseOutcome::Kept(_)
+    ));
 }
 
 /// A release that couldn't be asked for is quiet only while the daemon

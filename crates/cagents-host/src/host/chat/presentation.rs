@@ -340,19 +340,6 @@ impl SharedChatPresentation {
         self.streams.lock().contains_key(&id)
     }
 
-    /// Whether `id` is currently hosted under the given native execution
-    /// instance, checked without acquiring `HostMutex<HostState>`.
-    pub(in crate::host) fn has_execution_instance(
-        &self,
-        id: TerminalId,
-        instance: uuid::Uuid,
-    ) -> bool {
-        let Some(stream) = self.stream(id) else {
-            return false;
-        };
-        stream.lock().execution_instance == instance
-    }
-
     /// Captures the authoritative session and actor handle for a matching native
     /// execution instance without acquiring `HostMutex<HostState>`.
     pub(in crate::host) fn observation_target(

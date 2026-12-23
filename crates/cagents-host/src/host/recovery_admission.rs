@@ -627,8 +627,8 @@ fn refusal_beside_held(hold: Hold<'_>) -> ProtocolError {
                 || "An agent".to_owned(),
                 |title| format!("The agent \u{201c}{title}\u{201d}"),
             );
-            // Closing the pane is refused, so without the agent's ID only
-            // Retry is left to name.
+            // Closing the pane ends the agent it names, so without the
+            // agent's ID only Retry is left to name.
             let end = agent.map_or_else(String::new, |agent| {
                 format!(
                     ", or run `cagents agent close {agent}` in a terminal outside Cagents to end it"

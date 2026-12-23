@@ -1849,10 +1849,6 @@ impl Cagents {
                         .is_some_and(|text| delivery.matches_draft(text))
             });
 
-        // Told until the conversation shows the message, just below or later.
-        if sending_on_close.is_some() || delivery.is_some() {
-            runtime.note_may_have_arrived();
-        }
         let selection = self.chat_ui.recovered_draft_selections.remove(&card);
         if let Some(draft) = self.chat_ui.drafts.remove(&card)
             && !draft.is_empty()
@@ -1865,6 +1861,12 @@ impl Cagents {
         }
         if let Some(attachments) = self.chat_ui.draft_attachments.remove(&card) {
             runtime.replace_attachments(attachments);
+        }
+        // Told until the conversation shows the message, just below or later.
+        if sending_on_close.is_some() || delivery.is_some() {
+            runtime.note_may_have_arrived(
+                delivery.is_some() || sending_on_close != Some(SentAfter::Unseen),
+            );
         }
         let receipt = self.chat_ui.restored_queues.remove(&card);
         if receipt
@@ -2043,7 +2045,9 @@ impl Cagents {
                 runtime.replace_attachments(attachments);
             }
             if sending.is_some() || delivery.is_some() {
-                runtime.note_may_have_arrived();
+                runtime.note_may_have_arrived(
+                    delivery.is_some() || sending != Some(SentAfter::Unseen),
+                );
             }
             if let Some(delivery) = delivery.filter(|delivery| {
                 delivery.matches_session(&runtime.session)

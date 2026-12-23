@@ -31,6 +31,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
@@ -1465,5 +1466,34 @@ class RemoteControllerTest {
         busy()
         assertNotEquals<ConnectionState>(ConnectionState.Connected, controller.state.value.connection)
         bridge.acceptWelcomed()
+    }
+
+    /** A proof signs one connection's challenge, so the next connection never gets it. */
+    @Test
+    fun aPushRegistrationGoesOnlyOnTheConnectionItWasSignedFor() = runTest {
+        val controller = controller()
+        controller.start()
+        val request = Call.RegisterPush("SHA256:phone", "https://push.example/1", "p256dh", "auth", "signature")
+        suspend fun connect(challenge: String): FakeConnection = bridge.accept().apply {
+            next()
+            send("""{"type":"welcome","api":1,"server_version":"0.2.3","features":["push_wake"],"push":{"vapid":"key","challenge":"$challenge"}}""")
+            ok(expect("sessions.watch"))
+            ok(expect("notifications.watch"))
+            controller.await { it.welcome?.push?.challenge == challenge }
+        }
+
+        val first = connect("first")
+        val told = async { controller.registerPush("first", request) }
+        val sent = first.nextRequest()
+        assertEquals("notifications.register", sent.op)
+        first.ok(sent)
+        told.await()
+
+        first.hangUp()
+        val second = connect("second")
+        val late = assertFailsWith<ConnectionLost> { controller.registerPush("first", request) }
+        assertTrue(late.unsent)
+        runCurrent()
+        assertTrue(second.isQuiet())
     }
 }
