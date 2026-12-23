@@ -444,6 +444,7 @@ impl Cagents {
                 // that provider would.
                 Ok(mut session) => {
                     start_in_permission_mode(&mut session, remembered_mode.as_deref());
+                    carry_project_unchosen(&runtime.session, &mut session);
                     Some(session)
                 }
                 Err(error) => {
@@ -1793,6 +1794,7 @@ impl Cagents {
             return Task::none();
         }
         draft_choice::set(&mut session, &model);
+        carry_project_unchosen(&runtime.session, &mut session);
         let (card, task) =
             self.insert_chat_card_as(session, Some(target.card), false, None, None, None, false);
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {

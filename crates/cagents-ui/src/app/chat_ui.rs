@@ -190,6 +190,7 @@ mod history_resume;
 mod literal_content;
 mod logical_prose;
 mod new_chat_scope;
+use new_chat_scope::carry_project_unchosen;
 pub use new_chat_scope::{DeviceWindow, ScopeKind};
 mod opening_name;
 mod page_previews;
@@ -4552,10 +4553,7 @@ pub(super) struct Runtime {
     /// A new chat's open project or device choice.
     scope_picker: Option<new_chat_scope::ScopePicker>,
     /// The device whose window this new chat is on its way to.
-    placing: Option<String>,
-    /// This chat came from a device whose project isn't here, so it can't be
-    /// sent until one is chosen.
-    project_unchosen: bool,
+    placing: Option<new_chat_scope::Placing>,
     picker_focus: usize,
     picker_keyboard: bool,
     /// Where the open picker returns the keyboard on Escape, when that is
@@ -5085,6 +5083,7 @@ fn local_return_launch(
         fresh.reset_owned_codex_listener();
         let mut recipe = fresh.launch.recipe;
         recipe.environment.remove(REMEMBERED_DRAFT_PERMISSION);
+        recipe.environment.remove(new_chat_scope::PROJECT_UNCHOSEN);
         if session.launch.provider == Provider::Codex {
             // The native launch reserves a local server before one exists.
             // An interactive fresh CLI creates its own managed server.

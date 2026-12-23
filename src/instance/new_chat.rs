@@ -18,7 +18,8 @@ use std::{
     io::{self, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    time::Duration,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
 };
 
 /// How long an offer may wait. Its source has given up well before this, so
@@ -27,6 +28,13 @@ const LIFETIME: Duration = Duration::from_secs(60);
 
 const OFFERED: &str = "offered";
 const CLAIMED: &str = "claimed";
+const REFUSED: &str = "refused";
+
+/// How often a source looks for its answer.
+const LOOK: Duration = Duration::from_millis(50);
+/// How much longer a source waits for a window that has claimed its chat.
+/// That window is saving it, and only then answers.
+const CLAIMED_GRACE: Duration = Duration::from_secs(10);
 
 /// What a new chat brings to another device's window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,13 +50,24 @@ pub struct NewChat {
 }
 
 /// How far a handoff has come, as its source sees it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Progress {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Progress {
     Waiting,
-    /// The window has it, and hasn't yet opened a chat with it.
+    /// The window has it, and hasn't yet saved a chat with it.
     Claimed,
-    /// The window opened a chat with it.
     Taken,
+    Refused(String),
+}
+
+/// How a handoff ended. Only [`Self::Taken`] lets the source drop its chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    /// The window opened a chat with it, and saved it.
+    Taken,
+    /// The window opened nothing, for the reason given.
+    Refused(String),
+    /// The window never looked at it.
+    Unanswered,
 }
 
 /// A new chat waiting for its window.
@@ -69,9 +88,9 @@ pub fn offer(slot: &str, chat: &NewChat) -> io::Result<Offered> {
     offer_in(&runtime_directory()?, slot, chat)
 }
 
-/// Whether a new chat waits for window `slot`.
-pub fn waits_for(slot: &str) -> io::Result<bool> {
-    Ok(!offers_in(&runtime_directory()?, slot)?.is_empty())
+/// How long the new chat waiting for window `slot` has waited, if one is.
+pub fn waits_for(slot: &str) -> io::Result<Option<Duration>> {
+    waits_in(&runtime_directory()?, slot)
 }
 
 /// Takes the new chat waiting for window `slot`, if one is.
@@ -101,6 +120,14 @@ fn offer_in(directory: &Path, slot: &str, chat: &NewChat) -> io::Result<Offered>
         return Err(error);
     }
     Ok(Offered { path })
+}
+
+fn waits_in(directory: &Path, slot: &str) -> io::Result<Option<Duration>> {
+    Ok(offers_in(directory, slot)?
+        .iter()
+        .filter_map(|path| fs::metadata(path).and_then(|it| it.modified()).ok())
+        .map(|written| written.elapsed().unwrap_or_default())
+        .max())
 }
 
 /// The offers for `slot`, dropping those whose source has gone.
@@ -141,8 +168,7 @@ fn claim_in(directory: &Path, slot: &str) -> io::Result<Option<Claimed>> {
         return match read {
             Ok(chat) => Ok(Some(Claimed { chat, path })),
             Err(error) => {
-                // Offered again, so its source withdraws it and keeps it.
-                let _ = fs::rename(&path, &offered);
+                let _ = refuse(&path, "It couldn't be read there.");
                 Err(error)
             }
         };
@@ -151,19 +177,52 @@ fn claim_in(directory: &Path, slot: &str) -> io::Result<Option<Claimed>> {
 }
 
 impl Offered {
-    pub fn progress(&self) -> io::Result<Progress> {
+    /// Waits up to `wait` for the window to answer, or until `cancelled`. An
+    /// error means the window may have opened the chat.
+    pub fn answer(&self, wait: Duration, cancelled: &AtomicBool) -> io::Result<Answer> {
+        let started = Instant::now();
+        loop {
+            let waited = started.elapsed();
+            let given_up = waited >= wait || cancelled.load(Ordering::Relaxed);
+            match self.progress()? {
+                Progress::Taken => return Ok(Answer::Taken),
+                Progress::Refused(reason) => return Ok(Answer::Refused(reason)),
+                Progress::Waiting if given_up => {
+                    if self.withdraw()? {
+                        return Ok(Answer::Unanswered);
+                    }
+                    // Claimed as it was withdrawn.
+                }
+                Progress::Claimed if waited >= wait + CLAIMED_GRACE => {
+                    return Err(io::Error::other("the window stopped answering"));
+                }
+                Progress::Waiting | Progress::Claimed => std::thread::sleep(LOOK),
+            }
+        }
+    }
+
+    fn progress(&self) -> io::Result<Progress> {
+        // In the order a window moves it on, so that a step taken between
+        // two of these looks isn't mistaken for the file's removal.
         if self.path.try_exists()? {
             return Ok(Progress::Waiting);
         }
-        Ok(if self.path.with_extension(CLAIMED).try_exists()? {
-            Progress::Claimed
-        } else {
-            Progress::Taken
-        })
+        if self.path.with_extension(CLAIMED).try_exists()? {
+            return Ok(Progress::Claimed);
+        }
+        let refused = self.path.with_extension(REFUSED);
+        match fs::read_to_string(&refused) {
+            Ok(reason) => {
+                let _ = fs::remove_file(refused);
+                Ok(Progress::Refused(reason))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Progress::Taken),
+            Err(error) => Err(error),
+        }
     }
 
     /// Takes the offer back. False when the window already has it.
-    pub fn withdraw(&self) -> io::Result<bool> {
+    fn withdraw(&self) -> io::Result<bool> {
         match fs::remove_file(&self.path) {
             Ok(()) => Ok(true),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -173,15 +232,23 @@ impl Offered {
 }
 
 impl Claimed {
-    /// Tells the source that a chat holds this now, so it lets its own go.
+    /// Tells the source that a chat here holds this now, and is saved, so it
+    /// lets its own go.
     pub fn taken(self) -> io::Result<()> {
         fs::remove_file(self.path)
     }
 
-    /// Leaves it for its source to take back.
-    pub fn decline(self) -> io::Result<()> {
-        fs::rename(&self.path, self.path.with_extension(OFFERED))
+    /// Leaves it with its source, telling it why in a sentence.
+    pub fn refuse(self, reason: &str) -> io::Result<()> {
+        refuse(&self.path, reason)
     }
+}
+
+/// Answers the claimed chat at `path` with `reason`. Its source still has the
+/// chat, so only that goes back.
+fn refuse(path: &Path, reason: &str) -> io::Result<()> {
+    fs::write(path, reason)?;
+    fs::rename(path, path.with_extension(REFUSED))
 }
 
 #[cfg(test)]
@@ -207,6 +274,8 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
         assert!(claim_in(runtime.path(), "device").unwrap().is_none());
         assert!(claim_in(runtime.path(), "device-ab").unwrap().is_none());
+        assert!(waits_in(runtime.path(), "device").unwrap().is_none());
+        assert!(waits_in(runtime.path(), "device-a").unwrap().is_some());
         assert_eq!(offered.progress().unwrap(), Progress::Waiting);
 
         let claimed = claim_in(runtime.path(), "device-a").unwrap().unwrap();
@@ -216,22 +285,51 @@ mod tests {
         assert!(claim_in(runtime.path(), "device-a").unwrap().is_none());
 
         claimed.taken().unwrap();
-        assert_eq!(offered.progress().unwrap(), Progress::Taken);
+        assert_eq!(answer(&offered, false).unwrap(), Answer::Taken);
         assert_eq!(fs::read_dir(runtime.path()).unwrap().count(), 0);
     }
 
+    /// The answer to an offer that waits for nothing more.
+    fn answer(offered: &Offered, cancelled: bool) -> io::Result<Answer> {
+        let wait = if cancelled { LIFETIME } else { Duration::ZERO };
+        offered.answer(wait, &AtomicBool::new(cancelled))
+    }
+
     #[test]
-    fn a_withdrawn_or_declined_chat_goes_back_to_its_source() {
+    fn a_refused_chat_stays_with_its_source_which_learns_why() {
         let runtime = tempfile::tempdir().unwrap();
         let offered = offer_in(runtime.path(), "main", &chat()).unwrap();
         claim_in(runtime.path(), "main")
             .unwrap()
             .unwrap()
-            .decline()
+            .refuse("No project is open there.")
             .unwrap();
-        assert_eq!(offered.progress().unwrap(), Progress::Waiting);
-        assert!(offered.withdraw().unwrap());
         assert!(claim_in(runtime.path(), "main").unwrap().is_none());
+        assert_eq!(
+            answer(&offered, false).unwrap(),
+            Answer::Refused("No project is open there.".into())
+        );
+        assert_eq!(fs::read_dir(runtime.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_chat_nobody_takes_is_withdrawn_when_time_is_up_or_it_is_cancelled() {
+        let runtime = tempfile::tempdir().unwrap();
+        for cancelled in [false, true] {
+            let offered = offer_in(runtime.path(), "main", &chat()).unwrap();
+            assert_eq!(answer(&offered, cancelled).unwrap(), Answer::Unanswered);
+            assert!(claim_in(runtime.path(), "main").unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn a_chat_the_window_is_saving_is_waited_for_even_once_cancelled() {
+        let runtime = tempfile::tempdir().unwrap();
+        let offered = offer_in(runtime.path(), "main", &chat()).unwrap();
+        let claimed = claim_in(runtime.path(), "main").unwrap().unwrap();
+        let answered = std::thread::spawn(move || answer(&offered, true));
+        claimed.taken().unwrap();
+        assert_eq!(answered.join().unwrap().unwrap(), Answer::Taken);
     }
 
     #[test]

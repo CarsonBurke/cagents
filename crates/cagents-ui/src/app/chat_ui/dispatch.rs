@@ -797,8 +797,9 @@ impl Cagents {
                 return self.hand_chat_to_window(target, device, window);
             }
             Action::ChatHandedOver(target, device, sent, result) => {
-                return self.settle_handover(target, device, sent, result);
+                return self.settle_handover(target, device, &sent, result);
             }
+            Action::KeepChatHere(target) => return self.keep_new_chat_here(target),
             Action::ReceiveNewChat => return self.receive_new_chat(),
             Action::AccountQuery(target, query) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)

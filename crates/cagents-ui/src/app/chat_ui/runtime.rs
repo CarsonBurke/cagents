@@ -1819,7 +1819,6 @@ impl Runtime {
             account_query: None,
             scope_picker: None,
             placing: None,
-            project_unchosen: false,
             picker_focus: 0,
             picker_keyboard: false,
             picker_opener: None,

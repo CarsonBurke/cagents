@@ -25,8 +25,8 @@ impl Runtime {
         } = scope;
         let device_icon = if local { Icon::Display } else { Icon::Server };
         if let Some(opening) = &self.placing {
-            let label = crate::app::device_ui::device_label(opening);
-            return widget::container(footer_cell(
+            let label = crate::app::device_ui::device_label(&opening.device);
+            let opens = footer_cell(
                 widget::row::with_children([
                     crate::ui_controls::activity_spinner(
                         f32::from(design::COMPACT_ICON_SIZE),
@@ -36,7 +36,16 @@ impl Runtime {
                 ])
                 .spacing(step::GAP_XS)
                 .align_y(Alignment::Center),
-            ))
+            );
+            let keep = crate::ui_controls::icon_button(Icon::Close, "Keep this chat here")
+                .id(card_control_id(self.target.card, "chat-scope-keep"))
+                .on_press_maybe(
+                    (!opening.cancelled()).then(|| action(Action::KeepChatHere(self.target))),
+                );
+            return widget::container(
+                widget::row::with_children([crate::ui_controls::shrinkable(opens), keep.into()])
+                    .align_y(Alignment::Center),
+            )
             .padding([0.0, FOOTER_INSET])
             .into();
         }
@@ -79,7 +88,7 @@ impl Runtime {
         let target = self.target;
         let open = rows.is_some();
         let what = match kind {
-            ScopeKind::Project if self.project_unchosen => "Choose a project".to_owned(),
+            ScopeKind::Project if self.project_unchosen() => "Choose a project".to_owned(),
             ScopeKind::Project => format!("Choose a project, now {name}"),
             ScopeKind::Device => format!("Choose a device, now {name}"),
         };

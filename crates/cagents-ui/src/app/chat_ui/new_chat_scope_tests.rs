@@ -4,7 +4,7 @@ use super::tests::{
 };
 use super::*;
 use crate::app::sidebar::{SidebarProject, SidebarWorktree};
-use crate::instance::new_chat::NewChat;
+use crate::instance::new_chat::{Answer, NewChat};
 use crate::model::WorktreeId;
 use crate::repository::RepositoryId;
 
@@ -65,6 +65,44 @@ fn drafts(app: &Cagents) -> Vec<&Runtime> {
             _ => None,
         })
         .collect()
+}
+
+/// Marks the chat's project as still to be chosen, as a chat received for a
+/// project that isn't here is.
+fn leave_project_unchosen(app: &mut Cagents, card: CardId) {
+    let mut session = chat_runtime(app, card).session.clone();
+    session
+        .launch
+        .recipe
+        .environment
+        .insert(PROJECT_UNCHOSEN.into(), "1".into());
+    chat_runtime_mut(app, card).session = session.clone();
+    app.replace_chat_conversation(card, session);
+}
+
+/// Whether what is saved for `card`, and shown to other windows, says so.
+fn saved_project_unchosen(app: &Cagents, card: CardId) -> bool {
+    let CardKind::Chat(session) = &app.card_state(card).unwrap().kind else {
+        panic!("a chat card holds a chat")
+    };
+    session
+        .launch
+        .recipe
+        .environment
+        .contains_key(PROJECT_UNCHOSEN)
+}
+
+fn placing(device: &str) -> Placing {
+    Placing {
+        device: device.into(),
+        offered: Some(Arc::default()),
+    }
+}
+
+/// Offers the chat in `target` to another device's window as it reads now.
+fn offer(app: &mut Cagents, target: Target) -> Box<NewChat> {
+    chat_runtime_mut(app, target.card).placing = Some(placing("build"));
+    Box::new(app.portable_chat(chat_runtime(app, target.card)))
 }
 
 fn note(app: &Cagents, card: CardId) -> &str {
@@ -143,7 +181,8 @@ fn choosing_the_project_in_use_changes_nothing_and_settles_an_unchosen_one() {
         ..
     } = new_chat();
     let channels = app.durable.channels.len();
-    chat_runtime_mut(&mut app, card).project_unchosen = true;
+    leave_project_unchosen(&mut app, card);
+    assert!(saved_project_unchosen(&app, card));
     assert!(
         app.new_chat_scope(chat_runtime(&app, card))
             .unwrap()
@@ -157,6 +196,46 @@ fn choosing_the_project_in_use_changes_nothing_and_settles_an_unchosen_one() {
     assert_eq!(app.durable.channels.len(), channels);
     assert_eq!(drafts(&app).len(), 1);
     assert!(chat_runtime(&app, card).scope_refusal().is_none());
+    assert!(!saved_project_unchosen(&app, card));
+}
+
+#[test]
+fn a_restored_chat_still_waits_for_its_project() {
+    let Fixture {
+        mut app,
+        card,
+        target,
+        ..
+    } = new_chat();
+    write(&mut app, card, "Profile the importer");
+    leave_project_unchosen(&mut app, card);
+    // A restart, or another window, has only what was saved.
+    let CardKind::Chat(saved) = app.card_state(card).unwrap().kind.clone() else {
+        panic!("a chat card holds a chat")
+    };
+    let restored = Runtime::draft(
+        target,
+        saved,
+        Snapshot::default(),
+        true,
+        crate::settings::SyntaxTheme::default(),
+    );
+    assert!(restored.scope_refusal().is_some());
+
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    assert!(!app.chat_start_pending(card));
+    assert!(chat_runtime(&app, card).queued.is_none());
+    // Another agent is no project.
+    drop(app.choose_draft_model(target, Provider::Codex, None));
+    assert_eq!(
+        chat_runtime(&app, card).session.launch.provider,
+        Provider::Codex
+    );
+    assert!(saved_project_unchosen(&app, card));
+    // Nor does it become a terminal there.
+    drop(app.return_chat_locally(card));
+    assert!(app.cards.contains_key(&card));
+    assert!(note(&app, card).contains("Choose a project"));
 }
 
 #[test]
@@ -262,31 +341,46 @@ fn a_chat_going_to_another_device_closes_here_only_once_it_is_open_there() {
         target,
         ..
     } = new_chat();
-    let hand_over = |app: &mut Cagents, sent: &str, result| {
-        chat_runtime_mut(app, card).placing = Some("build".into());
-        drop(app.handle_chat_ui(Action::ChatHandedOver(
-            target,
-            "build".into(),
-            sent.into(),
-            result,
-        )));
-    };
     write(&mut app, card, "Run the build");
-    let sent = chat_runtime(&app, card).composer.text();
+    let answer = |app: &mut Cagents, sent: Box<NewChat>, result| {
+        drop(app.handle_chat_ui(Action::ChatHandedOver(target, "build".into(), sent, result)));
+    };
 
     // Never taken, or perhaps taken: it stays, and says so.
-    hand_over(&mut app, &sent, Ok(false));
-    assert!(note(&app, card).contains("couldn't open this chat"));
-    hand_over(&mut app, &sent, Err("lost".into()));
-    assert!(note(&app, card).contains("Couldn't confirm"));
-    assert_eq!(chat_runtime(&app, card).composer.text(), sent);
-    assert!(chat_runtime(&app, card).placing.is_none());
+    for (result, says) in [
+        (
+            Ok(Answer::Refused("No project is open there.".into())),
+            "No project is open there.",
+        ),
+        (Ok(Answer::Unanswered), "didn't take this chat"),
+        (Err("lost".into()), "Couldn't confirm"),
+    ] {
+        let sent = offer(&mut app, target);
+        answer(&mut app, sent, result);
+        assert!(note(&app, card).contains(says), "{}", note(&app, card));
+        assert_eq!(
+            chat_runtime(&app, card).composer.text().trim_end(),
+            "Run the build"
+        );
+        assert!(chat_runtime(&app, card).placing.is_none());
+    }
 
-    // Edited meanwhile: the edit is only here.
-    hand_over(&mut app, "Run", Ok(true));
+    // Changed meanwhile, in words or only in how it runs: that is only here.
+    let sent = offer(&mut app, target);
+    write(&mut app, card, "Run the release build");
+    answer(&mut app, sent, Ok(Answer::Taken));
+    assert!(note(&app, card).contains("stayed here"));
+    let sent = offer(&mut app, target);
+    draft_choice::set(
+        &mut chat_runtime_mut(&mut app, card).session,
+        &(Some("haiku".into()), None),
+    );
+    chat_runtime_mut(&mut app, card).drop_attempt_note();
+    answer(&mut app, sent, Ok(Answer::Taken));
     assert!(note(&app, card).contains("stayed here"));
 
-    hand_over(&mut app, &sent, Ok(true));
+    let sent = offer(&mut app, target);
+    answer(&mut app, sent, Ok(Answer::Taken));
     // Its pane gives up the keyboard, then goes.
     assert_eq!(
         app.workspace
@@ -300,6 +394,86 @@ fn a_chat_going_to_another_device_closes_here_only_once_it_is_open_there() {
 }
 
 #[test]
+fn a_chat_handed_over_from_a_channel_no_longer_on_screen_goes_quietly() {
+    let Fixture {
+        mut app,
+        shop,
+        card,
+        target,
+        ..
+    } = new_chat();
+    write(&mut app, card, "Run the build");
+    let sent = offer(&mut app, target);
+    let channel = app
+        .create_channel(shop, String::new(), Default::default(), None)
+        .unwrap();
+    drop(app.show_channel(channel, DurableChange::Navigation));
+    assert!(!app.workspace.order().any(|id| id == card));
+    app.status = None;
+
+    drop(app.handle_chat_ui(Action::ChatHandedOver(
+        target,
+        "build".into(),
+        sent,
+        Ok(Answer::Taken),
+    )));
+
+    assert!(!app.cards.contains_key(&card));
+    assert!(
+        !app.card_state(card)
+            .is_some_and(|state| state.existence.is_open())
+    );
+    assert!(!app.durable.kept_chat_drafts.contains_key(&card));
+    assert!(app.status.is_none(), "{:?}", app.status);
+}
+
+#[test]
+fn a_chat_on_its_way_to_a_device_can_be_kept_here() {
+    let Fixture {
+        mut app,
+        card,
+        target,
+        ..
+    } = new_chat();
+    write(&mut app, card, "Stay");
+
+    // Before its window is up, it is simply kept, and the window that opens
+    // after all is offered nothing.
+    chat_runtime_mut(&mut app, card).placing = Some(Placing {
+        device: "build".into(),
+        offered: None,
+    });
+    drop(app.handle_chat_ui(Action::KeepChatHere(target)));
+    assert!(chat_runtime(&app, card).placing.is_none());
+    drop(app.handle_chat_ui(Action::DeviceWindowOpened(
+        target,
+        "build".into(),
+        DeviceWindow(Ok("build".into())),
+    )));
+    assert!(chat_runtime(&app, card).placing.is_none());
+
+    // Once it is offered, the window's answer settles it.
+    let sent = offer(&mut app, target);
+    drop(app.handle_chat_ui(Action::KeepChatHere(target)));
+    assert!(
+        chat_runtime(&app, card)
+            .placing
+            .as_ref()
+            .unwrap()
+            .cancelled()
+    );
+    drop(app.handle_chat_ui(Action::ChatHandedOver(
+        target,
+        "build".into(),
+        sent,
+        Ok(Answer::Unanswered),
+    )));
+    assert!(chat_runtime(&app, card).scope_refusal().is_none());
+    assert_eq!(note(&app, card), "");
+    assert_eq!(chat_runtime(&app, card).composer.text().trim_end(), "Stay");
+}
+
+#[test]
 fn a_chat_being_placed_is_not_sent_or_moved_again() {
     let Fixture {
         mut app,
@@ -309,7 +483,7 @@ fn a_chat_being_placed_is_not_sent_or_moved_again() {
         ..
     } = new_chat();
     write(&mut app, card, "Wait");
-    chat_runtime_mut(&mut app, card).placing = Some("build".into());
+    chat_runtime_mut(&mut app, card).placing = Some(placing("build"));
     drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
     assert!(!app.chat_start_pending(card));
     assert_eq!(chat_runtime(&app, card).composer.text().trim_end(), "Wait");
@@ -351,7 +525,10 @@ fn a_received_chat_opens_in_the_project_of_the_same_name() {
         draft_choice::get(&runtime.session),
         Some((Some("haiku".into()), None))
     );
-    assert!(!runtime.project_unchosen);
+    assert_eq!(
+        app.portable_chat(runtime).permission_mode.as_deref(),
+        Some("plan")
+    );
     assert!(runtime.scope_refusal().is_none());
 }
 
@@ -364,7 +541,7 @@ fn a_received_chat_whose_project_is_not_here_asks_before_it_is_sent() {
     );
     let runtime = received_draft(&app);
     let (card, target) = (runtime.target.card, runtime.target);
-    assert!(runtime.project_unchosen);
+    assert!(saved_project_unchosen(&app, card));
     assert_eq!(
         runtime.scope_picker.as_ref().map(|picker| picker.kind),
         Some(ScopeKind::Project)
@@ -375,9 +552,30 @@ fn a_received_chat_whose_project_is_not_here_asks_before_it_is_sent() {
 
     drop(app.handle_chat_ui(Action::ChooseProject(target, shop)));
     let runtime = received_draft(&app);
-    assert!(!runtime.project_unchosen);
+    assert!(runtime.scope_refusal().is_none());
     assert_eq!(
         runtime.session.launch.recipe.working_directory,
         PathBuf::from(SHOP)
     );
+}
+
+#[test]
+fn a_received_chat_says_which_of_its_choices_this_device_lacks() {
+    let Fixture { mut app, shop, .. } = new_chat();
+    let says = |app: &mut Cagents, chat: &NewChat| {
+        drop(app.open_received_chat(chat).expect("it opens"));
+        let card = received_draft(app).target.card;
+        let said = note(app, card).to_owned();
+        write(app, card, "");
+        said
+    };
+    app.sidebar_model
+        .projects
+        .iter_mut()
+        .find(|project| project.id == shop)
+        .unwrap()
+        .unreachable = Some("gone".into());
+    assert!(says(&mut app, &received(Some("web-shop"))).contains("can't be read"));
+    add_project(&mut app, "web-shop", "/workspace/other-shop");
+    assert!(says(&mut app, &received(Some("web-shop"))).contains("More than one project"));
 }

@@ -13,7 +13,7 @@ use super::draft_permissions::{draft_permission_modes, set_draft_permission_mode
 use super::*;
 use crate::app::device_ui::{self, OpenFailure};
 use crate::app::sidebar::SidebarProject;
-use crate::instance::new_chat::{self, NewChat, Progress};
+use crate::instance::new_chat::{self, Answer, NewChat};
 use std::io;
 
 /// The controls' ids, by role.
@@ -32,6 +32,54 @@ const CHOICES_WITHOUT_SEARCH: usize = 6;
 const HANDOFF_WAIT: Duration = Duration::from_secs(20);
 /// How often a window looks again at a chat it can't open yet.
 const RECEIVE_RETRY: Duration = Duration::from_millis(400);
+/// How long a window that lists no project may still be reading them.
+const PROJECTS_GRACE: Duration = Duration::from_secs(5);
+/// How long a window has to save a chat it was handed, within the time its
+/// source waits for one that is claimed.
+const SAVE_WAIT: Duration = Duration::from_secs(8);
+
+/// Marks a draft whose project is still to be chosen, since the one it was
+/// written for isn't on this device. The recipe carries it across saved
+/// drafts and shared windows, as it does
+/// [`REMEMBERED_DRAFT_PERMISSION`], and no launch exports it.
+pub(super) const PROJECT_UNCHOSEN: &str = "CAGENTS_DRAFT_PROJECT_UNCHOSEN";
+
+/// Leaves `to`, which replaces the draft `from` in the same folder, waiting
+/// for a project if `from` does.
+pub(super) fn carry_project_unchosen(from: &chat::Session, to: &mut chat::Session) {
+    if let Some(marker) = from.launch.recipe.environment.get(PROJECT_UNCHOSEN) {
+        to.launch
+            .recipe
+            .environment
+            .insert(PROJECT_UNCHOSEN.into(), marker.clone());
+    }
+}
+
+/// A new chat on its way to another device's window.
+#[derive(Debug)]
+pub(super) struct Placing {
+    pub(super) device: String,
+    /// Set to take the chat back, once that window has been offered it.
+    /// Until then forgetting this is enough.
+    pub(super) offered: Option<Arc<AtomicBool>>,
+}
+
+impl Placing {
+    /// Whether it was taken back, and the window's answer is still to come.
+    pub(super) fn cancelled(&self) -> bool {
+        self.offered
+            .as_ref()
+            .is_some_and(|cancelled| cancelled.load(Ordering::Relaxed))
+    }
+}
+
+/// Why no project here is certainly the one a chat was written for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoProject {
+    Missing,
+    Unreadable,
+    Several,
+}
 
 /// Which of a new chat's two choices is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,7 +175,7 @@ impl Runtime {
     /// Why this draft can't be sent, or moved again, while where it starts is
     /// unsettled.
     pub(super) fn scope_refusal(&self) -> Option<(SendRefusal, String)> {
-        if let Some(device) = &self.placing {
+        if let Some(Placing { device, .. }) = &self.placing {
             return Some((
                 SendRefusal::OpeningOnDevice,
                 format!(
@@ -136,12 +184,24 @@ impl Runtime {
                 ),
             ));
         }
-        self.project_unchosen.then(|| {
+        self.project_unchosen().then(|| {
             (
                 SendRefusal::ProjectUnchosen,
-                "Choose a project for this chat, then send. Your message is kept.".into(),
+                "Choose a project for this chat first. Your message is kept.".into(),
             )
         })
+    }
+
+    /// Whether this chat came from a device whose project isn't here, so it
+    /// can't start until one is chosen.
+    pub(super) fn project_unchosen(&self) -> bool {
+        self.is_draft()
+            && self
+                .session
+                .launch
+                .recipe
+                .environment
+                .contains_key(PROJECT_UNCHOSEN)
     }
 }
 
@@ -159,7 +219,7 @@ impl Cagents {
             return None;
         }
         let directory = &runtime.session.launch.recipe.working_directory;
-        let project = (!runtime.project_unchosen).then(|| {
+        let project = (!runtime.project_unchosen()).then(|| {
             self.project_for_directory(directory).map_or_else(
                 || {
                     directory.file_name().map_or_else(
@@ -188,7 +248,7 @@ impl Cagents {
             ScopeKind::Project => {
                 let current = self
                     .project_for_directory(&runtime.session.launch.recipe.working_directory)
-                    .filter(|_| !runtime.project_unchosen)
+                    .filter(|_| !runtime.project_unchosen())
                     .map(|(id, ..)| id);
                 self.sidebar_model
                     .projects
@@ -393,11 +453,7 @@ impl Cagents {
             .project_for_directory(&directory)
             .is_some_and(|(current, ..)| current == project)
         {
-            if let Some(runtime) = self.chat_runtime_mut(target) {
-                runtime.project_unchosen = false;
-                runtime.drop_attempt_note();
-            }
-            return focus;
+            return Task::batch([focus, self.settle_chat_project(target)]);
         }
         if self.workspace_write_held() {
             self.say_in_chat(target.card, WAITING_FOR_WORKSPACE);
@@ -439,6 +495,29 @@ impl Cagents {
         ])
     }
 
+    /// The draft in `target` starts in the project it is in, now that it has
+    /// been chosen.
+    fn settle_chat_project(&mut self, target: Target) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        runtime.drop_attempt_note();
+        if runtime
+            .session
+            .launch
+            .recipe
+            .environment
+            .remove(PROJECT_UNCHOSEN)
+            .is_none()
+        {
+            return Task::none();
+        }
+        let session = runtime.session.clone();
+        self.replace_chat_conversation(target.card, session);
+        // What was read for the marked launch isn't accepted for this one.
+        self.load_draft_details(target)
+    }
+
     /// The draft in `target` as a new one in `directory`. It keeps its
     /// provider, model, permissions and an account chosen for it; one that
     /// was on its folder's default account takes the new folder's.
@@ -464,6 +543,7 @@ impl Cagents {
         let mut session = source.clone();
         session.id = TerminalId::new();
         session.launch.recipe.working_directory = directory.clone();
+        session.launch.recipe.environment.remove(PROJECT_UNCHOSEN);
         draft_choice::carry(source, &mut session);
         if follows_folder {
             let account = self.default_account_for_directory(provider, &directory);
@@ -496,11 +576,7 @@ impl Cagents {
         let title = self.chrome_ui.user_titles.get(&source).cloned();
         let opened =
             self.insert_chat_card_with_lifetime(session, None, ephemeral, Some(source), title);
-        let closed = if self.workspace.order().any(|card| card == source) {
-            self.close_card_unasked(source)
-        } else {
-            self.retire_offstrip_card(source)
-        };
+        let closed = self.let_moved_chat_go(source);
         self.persist();
         Task::batch([closed, opened])
     }
@@ -591,7 +667,10 @@ impl Cagents {
             return Task::none();
         };
         runtime.drop_attempt_note();
-        runtime.placing = Some(device.clone());
+        runtime.placing = Some(Placing {
+            device: device.clone(),
+            offered: None,
+        });
         let open = cosmic::task::future(async move {
             let name = device.clone();
             let opened = tokio::task::spawn_blocking(move || device_ui::open_counterpart(&name))
@@ -606,6 +685,22 @@ impl Cagents {
         Task::batch([focus, open])
     }
 
+    /// Keeps the new chat in `target` here instead of on the device whose
+    /// window it is on its way to. One that window already has goes there.
+    pub(super) fn keep_new_chat_here(&mut self, target: Target) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        match runtime.placing.as_ref().map(|placing| &placing.offered) {
+            Some(Some(offered)) => offered.store(true, Ordering::Relaxed),
+            Some(None) => runtime.placing = None,
+            None => return Task::none(),
+        }
+        runtime.drop_attempt_note();
+        iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))
+            .map(cosmic::Action::App)
+    }
+
     /// The device's window is up, so it gets the draft as it now reads.
     pub(super) fn hand_chat_to_window(
         &mut self,
@@ -613,6 +708,15 @@ impl Cagents {
         device: String,
         window: DeviceWindow,
     ) -> Task<Message> {
+        // Kept here since, or already offered to the window by an earlier
+        // answer.
+        if !self
+            .chat_runtime(target)
+            .and_then(|runtime| runtime.placing.as_ref())
+            .is_some_and(|placing| placing.device == device && placing.offered.is_none())
+        {
+            return Task::none();
+        }
         let slot = match window.0 {
             Ok(slot) => slot,
             Err(failure) => {
@@ -647,7 +751,6 @@ impl Cagents {
         };
         let Some(chat) = self
             .chat_runtime(target)
-            .filter(|runtime| runtime.placing.as_deref() == Some(device.as_str()))
             .map(|runtime| self.portable_chat(runtime))
         else {
             return Task::none();
@@ -663,26 +766,35 @@ impl Cagents {
             self.say_in_chat(target.card, note);
             return Task::none();
         }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        if let Some(placing) = self
+            .chat_runtime_mut(target)
+            .and_then(|runtime| runtime.placing.as_mut())
+        {
+            placing.offered = Some(cancelled.clone());
+        }
         Self::switch_activation_token(self.core.main_window_id()).then(move |token| {
             let (slot, chat, device) = (slot.clone(), chat.clone(), device.clone());
+            let cancelled = cancelled.clone();
             cosmic::task::future(async move {
-                let text = chat.text.clone();
-                let result =
-                    tokio::task::spawn_blocking(move || deliver(&slot, &chat, token.as_deref()))
-                        .await
-                        .unwrap_or_else(|error| Err(io::Error::other(error)))
-                        .map_err(|error| error.to_string());
-                Message::ChatUi(Action::ChatHandedOver(target, device, text, result))
+                let sent = Box::new(chat.clone());
+                let result = tokio::task::spawn_blocking(move || {
+                    deliver(&slot, &chat, token.as_deref(), &cancelled)
+                })
+                .await
+                .unwrap_or_else(|error| Err(io::Error::other(error)))
+                .map_err(|error| error.to_string());
+                Message::ChatUi(Action::ChatHandedOver(target, device, sent, result))
             })
         })
     }
 
-    fn portable_chat(&self, runtime: &Runtime) -> NewChat {
+    pub(super) fn portable_chat(&self, runtime: &Runtime) -> NewChat {
         let launch = &runtime.session.launch;
         NewChat {
             project: self
                 .project_for_directory(&launch.recipe.working_directory)
-                .filter(|_| !runtime.project_unchosen)
+                .filter(|_| !runtime.project_unchosen())
                 .map(|(_, name, _)| name.to_owned()),
             provider: launch.provider,
             model: draft_choice::get(&runtime.session),
@@ -699,40 +811,57 @@ impl Cagents {
         &mut self,
         target: Target,
         device: String,
-        sent: String,
-        result: Result<bool, String>,
+        sent: &NewChat,
+        result: Result<Answer, String>,
     ) -> Task<Message> {
         let label = device_ui::device_label(&device).to_owned();
+        // Anything about it may have changed meanwhile, its model as much as
+        // its text, and the other window has only what it was sent.
+        let unchanged = self.chat_runtime(target).is_some_and(|runtime| {
+            runtime.attachments.is_empty() && self.portable_chat(runtime) == *sent
+        });
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
-        if runtime.placing.take().is_none() {
+        let Some(placing) = runtime.placing.take() else {
             return Task::none();
-        }
-        match result {
-            Ok(true) if runtime.composer.text() == sent && runtime.attachments.is_empty() => {
+        };
+        let note = match result {
+            Ok(Answer::Taken) if unchanged => {
                 runtime.replace_draft(text_editor::Content::new());
-                self.close_card_unasked(target.card)
+                return self.let_moved_chat_go(target.card);
             }
-            Ok(true) => {
-                runtime.note_attempt(format!(
-                    "This chat is open on {label}. What you changed since stayed here."
-                ));
-                Task::none()
+            Ok(Answer::Taken) => {
+                format!("This chat is open on {label}. What you changed since stayed here.")
             }
-            Ok(false) => {
-                runtime.note_attempt(format!(
-                    "The window for {label} couldn't open this chat. Open a project there and close any dialog, then choose the device again. Your message is kept."
-                ));
-                Task::none()
+            // It is here, as asked.
+            Ok(Answer::Refused(_) | Answer::Unanswered) if placing.cancelled() => {
+                return Task::none();
             }
+            Ok(Answer::Refused(reason)) => {
+                format!("{label} couldn't take this chat. {reason} Your message is kept.")
+            }
+            Ok(Answer::Unanswered) => format!(
+                "The window for {label} didn't take this chat. Close any dialog open there, then choose the device again. Your message is kept."
+            ),
             Err(error) => {
                 tracing::warn!(%error, device, "could not hand a new chat to a device's window");
-                runtime.note_attempt(format!(
+                format!(
                     "Couldn't confirm that this chat opened on {label}. Check its window before sending; your message is kept here."
-                ));
-                Task::none()
+                )
             }
+        };
+        runtime.note_attempt(note);
+        Task::none()
+    }
+
+    /// Closes `card`, whose chat is now somewhere else, whether or not its
+    /// channel is still the one on screen.
+    fn let_moved_chat_go(&mut self, card: CardId) -> Task<Message> {
+        if self.workspace.order().any(|shown| shown == card) {
+            self.close_card_unasked(card)
+        } else {
+            self.retire_offstrip_card(card)
         }
     }
 
@@ -740,21 +869,26 @@ impl Cagents {
     /// can: its workspace is loaded, and no dialog covers it.
     pub(in crate::app) fn receive_new_chat(&mut self) -> Task<Message> {
         let slot = crate::instance::window_slot();
-        match new_chat::waits_for(slot) {
-            Ok(true) => {}
-            Ok(false) => return Task::none(),
+        let waited = match new_chat::waits_for(slot) {
+            Ok(Some(waited)) => waited,
+            Ok(None) => return Task::none(),
             Err(error) => {
                 tracing::warn!(%error, "could not look for a new chat from another window");
                 return Task::none();
             }
-        }
+        };
+        let empty = !self
+            .sidebar_model
+            .projects
+            .iter()
+            .any(|project| self.project_takes_chats(project));
         if self.workspace_write_held()
             || self.modal_is_open()
-            || !self
-                .sidebar_model
-                .projects
-                .iter()
-                .any(|project| self.project_takes_chats(project))
+            // It is closing, or restarting for an update, and may yet stay.
+            || self.window_exit.exit.is_some()
+            || self.window_exit.window_close_save.is_some()
+            || self.window_exit.update_prepared
+            || (empty && waited < PROJECTS_GRACE)
         {
             // Its source withdraws it when this takes too long, which ends
             // the wait here too.
@@ -771,30 +905,56 @@ impl Cagents {
                 return Task::none();
             }
         };
-        let answer = |answered: io::Result<()>| {
-            if let Err(error) = answered {
-                tracing::warn!(%error, "could not answer for a new chat from another window");
+        let opened = if empty {
+            Err("No project is open there, so open one first.")
+        } else if self.session.is_none() {
+            Err("Its window can't save chats right now.")
+        } else {
+            self.open_received_chat(&claimed.chat)
+                .ok_or("Its window couldn't open a chat.")
+        };
+        let (card, task) = match opened {
+            Ok(opened) => opened,
+            Err(reason) => {
+                if let Err(error) = claimed.refuse(reason) {
+                    tracing::warn!(%error, "could not refuse a new chat from another window");
+                }
+                return Task::none();
             }
         };
-        match self.open_received_chat(&claimed.chat) {
-            Some(task) => {
-                answer(claimed.taken());
-                task
+        // Its source lets go of it on this answer, so it is saved first.
+        // Without one, both windows keep it and the source says to look here.
+        let saved = self
+            .session
+            .as_ref()
+            .map(|writer| writer.request_pane_flush(card));
+        let answer = iced::Task::future(async move {
+            let answered = tokio::task::spawn_blocking(move || {
+                saved
+                    .ok_or("workspace storage is unavailable")?
+                    .map_err(|refusal| refusal.to_string())?
+                    .recv_timeout(SAVE_WAIT)
+                    .map_err(|error| error.to_string())?
+                    .map_err(|refusal| refusal.to_string())?;
+                claimed.taken().map_err(|error| error.to_string())
+            })
+            .await
+            .unwrap_or_else(|error| Err::<(), String>(error.to_string()));
+            if let Err(error) = answered {
+                tracing::warn!(%error, "could not confirm a new chat from another window");
             }
-            None => {
-                answer(claimed.decline());
-                Task::none()
-            }
-        }
+        });
+        Task::batch([task, answer.discard()])
     }
 
     /// Opens `chat` in its project here, or, when this device has none by
     /// that name, asks which project it is for before it can be sent.
-    pub(super) fn open_received_chat(&mut self, chat: &NewChat) -> Option<Task<Message>> {
-        let project = chat
+    pub(super) fn open_received_chat(&mut self, chat: &NewChat) -> Option<(CardId, Task<Message>)> {
+        let named = chat
             .project
             .as_deref()
-            .and_then(|name| self.project_named(name));
+            .map(|name| (name, self.project_named(name)));
+        let project = named.and_then(|(_, found)| found.ok());
         let unchosen = project.is_none();
         let project = project.or_else(|| {
             self.accounts_project()
@@ -835,6 +995,13 @@ impl Cagents {
                 set_draft_permission_mode(recipe, provider, mode);
             }
         }
+        if unchosen {
+            session
+                .launch
+                .recipe
+                .environment
+                .insert(PROJECT_UNCHOSEN.into(), "1".into());
+        }
         let channel = self.create_channel(project, String::new(), Default::default(), None)?;
         let shown = self.show_channel(channel, DurableChange::Navigation);
         if self.durable.active_channel != Some(channel) {
@@ -849,7 +1016,6 @@ impl Cagents {
             let mut composer = text_editor::Content::with_text(&chat.text);
             composer.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
             runtime.replace_draft(composer);
-            runtime.project_unchosen = unchosen;
             Some(runtime.target)
         } else {
             None
@@ -858,65 +1024,74 @@ impl Cagents {
             && unchosen
         {
             tasks.push(self.open_scope_picker(target, ScopeKind::Project, true));
-            if let Some(name) = &chat.project {
-                self.say_in_chat(
-                    card,
-                    format!(
-                        "{name} isn't open on {}. Choose a project for this chat.",
-                        match current_device() {
-                            "local" => "this device",
-                            name => name,
-                        }
-                    ),
-                );
-            }
+        }
+        let here = match current_device() {
+            "local" => "this device",
+            name => name,
+        };
+        let mut notes = Vec::new();
+        if let Some((name, Err(missing))) = named {
+            notes.push(match missing {
+                NoProject::Missing => {
+                    format!("{name} isn't open on {here}. Choose a project for this chat.")
+                }
+                NoProject::Unreadable => format!(
+                    "{name} can't be read on {here} right now. Choose a project for this chat."
+                ),
+                NoProject::Several => format!(
+                    "More than one project on {here} is called {name}. Choose one for this chat."
+                ),
+            });
+        }
+        if provider != chat.provider {
+            notes.push(format!(
+                "{} isn't available on {here}, so this chat uses {}.",
+                chat.provider.label(),
+                provider.label()
+            ));
+        }
+        if !notes.is_empty() {
+            self.say_in_chat(card, notes.join(" "));
         }
         self.persist();
-        Some(Task::batch(tasks))
+        Some((card, Task::batch(tasks)))
     }
 
     /// The one project here called `name`. Devices list their own projects,
     /// so a name is what the same project has in common between them.
-    fn project_named(&self, name: &str) -> Option<ProjectId> {
-        let mut named = self.sidebar_model.projects.iter().filter(|project| {
-            project.name.eq_ignore_ascii_case(name) && self.project_takes_chats(project)
-        });
-        let found = named.next()?.id;
-        named.next().is_none().then_some(found)
+    fn project_named(&self, name: &str) -> Result<ProjectId, NoProject> {
+        let mut named = self
+            .sidebar_model
+            .projects
+            .iter()
+            .filter(|project| project.name.eq_ignore_ascii_case(name));
+        let found = named.next().ok_or(NoProject::Missing)?;
+        if named.next().is_some() {
+            return Err(NoProject::Several);
+        }
+        if !self.project_takes_chats(found) {
+            return Err(NoProject::Unreadable);
+        }
+        Ok(found.id)
     }
 }
 
-/// Leaves `chat` for window `slot` and brings that window forward. Whether
-/// it opened the chat; an error means it may have.
-fn deliver(slot: &str, chat: &NewChat, token: Option<&str>) -> io::Result<bool> {
+/// Leaves `chat` for window `slot`, brings that window forward and waits for
+/// its answer. An error means it may have opened the chat.
+fn deliver(
+    slot: &str,
+    chat: &NewChat,
+    token: Option<&str>,
+    cancelled: &AtomicBool,
+) -> io::Result<Answer> {
     let offered = new_chat::offer(slot, chat)?;
-    let active = crate::instance::activate_window_with_token(slot, token);
-    if !matches!(active, Ok(true)) {
-        if let Err(error) = active {
-            tracing::warn!(%error, slot, "could not activate a device's window");
+    let wait = match crate::instance::activate_window_with_token(slot, token) {
+        Ok(true) => HANDOFF_WAIT,
+        // Nothing there was told to look.
+        activated => {
+            tracing::warn!(?activated, slot, "could not activate a device's window");
+            Duration::ZERO
         }
-        if offered.withdraw()? {
-            return Ok(false);
-        }
-    }
-    let deadline = Instant::now() + HANDOFF_WAIT;
-    loop {
-        match offered.progress()? {
-            Progress::Taken => return Ok(true),
-            Progress::Waiting | Progress::Claimed if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Progress::Waiting if offered.withdraw()? => return Ok(false),
-            // Claimed as the offer was withdrawn: it opens at once or not
-            // at all.
-            Progress::Waiting | Progress::Claimed => {
-                std::thread::sleep(Duration::from_secs(1));
-                return match offered.progress()? {
-                    Progress::Taken => Ok(true),
-                    Progress::Waiting => offered.withdraw().map(|withdrawn| !withdrawn),
-                    Progress::Claimed => Err(io::Error::other("the window stopped answering")),
-                };
-            }
-        }
-    }
+    };
+    offered.answer(wait, cancelled)
 }

@@ -284,6 +284,7 @@ impl Cagents {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
             return Task::none();
         };
+        carry_project_unchosen(&runtime.session, &mut session);
         tracing::info!(
             %card,
             from = runtime.session.launch.provider.label(),
@@ -3239,6 +3240,14 @@ impl Cagents {
     /// rather than the chat card converted: a conversion is only ever an
     /// exact handoff of one conversation; an unnamed chat starts a fresh CLI.
     pub(super) fn return_chat_locally(&mut self, card: CardId) -> Task<Message> {
+        // Its terminal would start in a project nobody chose, or beside the
+        // same chat opening on another device.
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card)
+            && let Some((_, note)) = runtime.scope_refusal()
+        {
+            self.say_in_chat(card, note);
+            return Task::none();
+        }
         let Some(session) = self.chat_return_session(card) else {
             return Task::none();
         };

@@ -114,8 +114,15 @@ pub enum Action {
     ConnectDevice(Target),
     /// The window a new chat is going to is up, or couldn't be opened.
     DeviceWindowOpened(Target, String, DeviceWindow),
-    /// Whether that window opened the chat, and the text it was given.
-    ChatHandedOver(Target, String, String, Result<bool, String>),
+    /// What that window answered, and the chat it was offered.
+    ChatHandedOver(
+        Target,
+        String,
+        Box<crate::instance::new_chat::NewChat>,
+        Result<crate::instance::new_chat::Answer, String>,
+    ),
+    /// Keeps a new chat here that is on its way to another device.
+    KeepChatHere(Target),
     /// Looks again at a new chat another window left for this one.
     ReceiveNewChat,
     /// Takes the next step of sending a draft's first message.
@@ -834,6 +841,7 @@ impl Action {
             Self::ConnectDevice(..) => "ConnectDevice",
             Self::DeviceWindowOpened(..) => "DeviceWindowOpened",
             Self::ChatHandedOver(..) => "ChatHandedOver",
+            Self::KeepChatHere(..) => "KeepChatHere",
             Self::ReceiveNewChat => "ReceiveNewChat",
             Self::DispatchQueued(..) => "DispatchQueued",
             Self::RestoredPromptHistory(..) => "RestoredPromptHistory",
