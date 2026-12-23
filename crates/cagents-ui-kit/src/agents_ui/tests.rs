@@ -322,7 +322,7 @@ fn every_agent_has_a_name_and_a_shell_is_not_one() {
     let state = listing(vec![shell, terminal, resumed]);
     assert_eq!(
         lines(&state),
-        ["Done 2", "Claude Code in a terminal", "Claude chat"]
+        ["Done 2", "Claude Code in a terminal", "New chat"]
     );
 }
 
@@ -366,7 +366,7 @@ fn a_helper_with_no_name_is_not_called_what_its_channel_is() {
     state.update(Action::ToggleHelpers(session(1)));
     assert_eq!(
         lines(&state),
-        ["Done 1", "Search chores +2", "> Claude chat", "> Survey"]
+        ["Done 1", "Search chores +2", "> New chat", "> Survey"]
     );
 }
 
