@@ -750,6 +750,7 @@ impl Cagents {
                 updates: self.update_summary(),
                 browser_frames,
                 testing_notification: self.notification_ui.testing,
+                device_notifications: self.notification_ui.device_explanation(),
                 dictation: self.dictation_settings(),
                 workspace_width: self.workspace.viewport_width(),
             },

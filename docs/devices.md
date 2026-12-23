@@ -249,6 +249,11 @@ cagents doesn't have; the dialog then says to update it. While a device's
 background service reopens its chats and terminals, the window says so rather
 than that panes failed to reconnect.
 
+### The device's notifications
+
+They appear on the computer you are at, starting with the device's name; see
+[Notifications from another computer](notifications.md#notifications-from-another-computer).
+
 ## Updating a device
 
 The desktop and the device's daemon speak an internal protocol that changes

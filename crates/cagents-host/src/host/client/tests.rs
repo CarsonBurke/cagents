@@ -7195,6 +7195,98 @@ fn a_phones_watch_lasts_as_long_as_the_bridge_connection_that_reported_it() {
 }
 
 #[test]
+fn only_the_person_moves_notices_between_desktops() {
+    use crate::{
+        control::{ControlClient, ControlError},
+        terminal_ipc::named::{CarriedNotice, PresentNotices, ShowDeviceNotices},
+    };
+
+    let (_, host) = panic_test_host("named-device-notices");
+    host.client_standing()
+        .lock()
+        .agent_clients
+        .insert(2, crate::agent_execution::Lineage(TerminalId::new()));
+    let connect = |client_id| {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let daemon_host = Arc::clone(&host);
+        let daemon = thread::spawn(move || serve_fixture_user(peer, client_id, daemon_host));
+        (ControlClient::from_stream(stream).unwrap(), daemon)
+    };
+    let offer = PresentNotices {
+        window: uuid::Uuid::new_v4(),
+        idle_ms: 0,
+        preferences: Some("{}".into()),
+        posted: Vec::new(),
+        declined: Vec::new(),
+    };
+    let show = ShowDeviceNotices {
+        device: "build-host".into(),
+        window: "device-0123456789abcdef".into(),
+        notices: Vec::new(),
+        posted: Vec::new(),
+    };
+    let code = |error| match error {
+        ControlError::Remote { code, .. } => code,
+        error => panic!("{error}"),
+    };
+
+    let (mut agent, daemon) = connect(2);
+    assert_eq!(
+        code(agent.present_notices(offer.clone()).unwrap_err()),
+        ProtocolErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        code(agent.show_device_notices(show.clone()).unwrap_err()),
+        ProtocolErrorCode::PermissionDenied
+    );
+    drop(agent);
+    daemon.join().unwrap();
+
+    let (mut person, daemon) = connect(1);
+    let shown = person.show_device_notices(show.clone()).unwrap().unwrap();
+    assert_eq!(
+        shown.problem.as_deref(),
+        Some("This daemon has no notification service")
+    );
+    let notice = CarriedNotice {
+        id: uuid::Uuid::new_v4(),
+        event: "{}".into(),
+    };
+    for refused in [
+        ShowDeviceNotices {
+            device: "This computer".into(),
+            ..show.clone()
+        },
+        ShowDeviceNotices {
+            window: "../main".into(),
+            ..show.clone()
+        },
+        ShowDeviceNotices {
+            notices: vec![notice; crate::terminal_ipc::named::MAX_CARRIED_NOTICES + 1],
+            ..show
+        },
+    ] {
+        assert_eq!(
+            code(person.show_device_notices(refused).unwrap_err()),
+            ProtocolErrorCode::InvalidRequest
+        );
+    }
+    assert_eq!(
+        code(
+            person
+                .present_notices(PresentNotices {
+                    preferences: Some("not json".into()),
+                    ..offer
+                })
+                .unwrap_err()
+        ),
+        ProtocolErrorCode::InvalidRequest
+    );
+    drop(person);
+    daemon.join().unwrap();
+}
+
+#[test]
 fn a_phones_watch_requires_a_negotiated_capability() {
     use crate::terminal_ipc::{
         capabilities::Capability,
