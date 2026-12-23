@@ -32,6 +32,15 @@ pub(super) fn close_sessions_retiring_agents(
     close_sessions_with(endpoint, sessions, OpenAgents::Retire)
 }
 
+/// [`close_sessions_retiring_agents`] for conversations whose own close has
+/// already confirmed they stopped: only an agent still open as one is left.
+pub(super) fn retire_agents_of_stopped(
+    endpoint: crate::device::DeviceEndpoint,
+    sessions: Vec<CardKind>,
+) -> Result<(), String> {
+    close_sessions_with(endpoint, sessions, OpenAgents::RetireStopped)
+}
+
 /// [`close_sessions`] for a failed start a card gives up on its own, which
 /// must leave an open agent that runs as the conversation alone, even where
 /// the conversation's retained owner would otherwise be closed: that close
@@ -79,6 +88,10 @@ pub(super) fn connect_for_chat_close(
     }
     Ok(client)
 }
+
+/// Why nothing closes while no daemon can say whether a provider that
+/// outlives it stopped.
+const STOP_UNCONFIRMED: &str = "Its agent may still be running, and only Cagents' background service can tell. Try again once it answers";
 
 /// Why no connection was made to stop a conversation over.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,9 +149,7 @@ fn no_daemon_captured_close_result(source: &crate::chat::Session) -> Result<(), 
         || source.owned_codex_listener.is_some()
         || source.native_continuity.retains_provider()
     {
-        return Err(
-            "Its agent may still be running, and only Cagents' background service can tell. Try again once it answers".into(),
-        );
+        return Err(STOP_UNCONFIRMED.into());
     }
     Ok(())
 }
@@ -209,7 +220,15 @@ fn captured_chat_changed() -> String {
 enum OpenAgents {
     Keep,
     Retire,
+    /// [`Self::Retire`], after a close that confirmed its provider stopped.
+    RetireStopped,
     Spare,
+}
+
+impl OpenAgents {
+    fn retires(self) -> bool {
+        matches!(self, Self::Retire | Self::RetireStopped)
+    }
 }
 
 fn close_sessions_with(
@@ -225,9 +244,148 @@ fn close_sessions_with(
     }
     let socket = endpoint.socket_path().map_err(|error| error.to_string())?;
     let Some(client) = connect(&socket)? else {
-        return no_daemon_close_result(&sessions);
+        return no_daemon_close_result(&sessions, open_agents);
     };
     close_sessions_through(client, &socket, &sessions, open_agents)
+}
+
+/// The process that the close of a conversation is about.
+pub(in crate::app) struct Closing {
+    session: crate::chat::Session,
+    /// The process it was closed as, where the daemon had moved it on from
+    /// there.
+    moved_from: Option<crate::chat::Session>,
+}
+
+impl Closing {
+    /// Whether it still runs, going by `live`. The daemon may have moved it to
+    /// a process that nobody had seen when the close was asked for.
+    pub(in crate::app) fn still_runs(&self, live: &[crate::chat::Session]) -> bool {
+        live.iter().any(|live| live.id == self.session.id)
+            || self
+                .moved_from
+                .as_ref()
+                .is_some_and(|from| crate::chat::runs_elsewhere(from, live).is_some())
+    }
+}
+
+/// Closes `session` on `client`, or the process its conversation went to where
+/// it changed accounts by itself since the caller listed it.
+pub(in crate::app) fn close_followed(
+    client: &mut crate::control::ControlClient,
+    socket: &std::path::Path,
+    session: crate::chat::Session,
+) -> (Closing, Result<(), crate::control::ControlError>) {
+    let here = |session, closed| {
+        let closing = Closing {
+            session,
+            moved_from: None,
+        };
+        (closing, closed)
+    };
+    let mut closed = client.close_chat(session.clone());
+    // A conversation about to move is refused for now, before its next
+    // process shows.
+    let may_leave = match &closed {
+        Ok(()) => return here(session, closed),
+        Err(error) => matches!(
+            error,
+            crate::control::ControlError::Remote {
+                retryable: true,
+                ..
+            }
+        ),
+    };
+    // On a fresh connection: a failed request can leave this one out of step
+    // with the daemon.
+    let Some(fresh) = connect(socket).ok().flatten() else {
+        return here(session, closed);
+    };
+    *client = fresh;
+    let Ok(live) = client.list_chats() else {
+        return here(session, closed);
+    };
+    match close_where_it_moved(client, &session, &live, may_leave) {
+        Followed::There(closing, closed) => return (*closing, closed),
+        // This close took the move back.
+        Followed::Stayed => closed = client.close_chat(session.clone()),
+        Followed::No => {}
+    }
+    here(session, closed)
+}
+
+/// What a close found where a conversation can have gone by itself.
+enum Followed {
+    /// The process it went to, and how closing that one ended.
+    There(Box<Closing>, Result<(), crate::control::ControlError>),
+    /// It was on its way, and runs where it did after all.
+    Stayed,
+    /// It went nowhere, so nothing was closed.
+    No,
+}
+
+/// Closes the process the conversation of `session` went to when it changed
+/// accounts by itself, or goes to now.
+///
+/// `live` and `may_leave` only tell whether to ask. A process of the same
+/// conversation can also be one the reader opened elsewhere, or the original
+/// of a switch that failed, which nobody closed: the daemon knows the moves it
+/// made.
+fn close_where_it_moved(
+    client: &mut crate::control::ControlClient,
+    session: &crate::chat::Session,
+    live: &[crate::chat::Session],
+    may_leave: bool,
+) -> Followed {
+    let next = crate::chat::runs_elsewhere(session, live).cloned();
+    if next.is_none() && !may_leave {
+        return Followed::No;
+    }
+    let listed = live.iter().any(|live| live.id == session.id);
+    match client.close_moved_chat(session.id) {
+        // It runs where it did, which this connection isn't attached to, or
+        // nowhere. Any other refusal is about the process it went to.
+        (
+            Err(crate::control::ControlError::Remote {
+                code, ref message, ..
+            }),
+            waited,
+        ) if code == crate::terminal::ipc::ProtocolErrorCode::PermissionDenied
+            || is_already_gone_close_error(message) =>
+        {
+            if waited && listed {
+                Followed::Stayed
+            } else {
+                Followed::No
+            }
+        }
+        (closed, _) => {
+            let next = next.or_else(|| agents_process_of(session, client));
+            let closing = Closing {
+                session: next.unwrap_or_else(|| session.clone()),
+                moved_from: Some(session.clone()),
+            };
+            Followed::There(Box::new(closing), closed)
+        }
+    }
+}
+
+/// The process of `session`'s conversation that an open agent is bound to. It
+/// tells where a conversation went whose next process came and ended unseen.
+fn agents_process_of(
+    session: &crate::chat::Session,
+    client: &mut crate::control::ControlClient,
+) -> Option<crate::chat::Session> {
+    let mut agents = None;
+    let agents = read_open_agents(&mut agents, client).ok()?;
+    let bound: Vec<_> = agents
+        .iter()
+        .filter_map(|agent| match &agent.session {
+            Some(crate::agent_execution::HostedSession::Chat(bound)) => Some(bound.clone()),
+            _ => None,
+        })
+        .collect();
+    crate::chat::runs_elsewhere(session, &bound).cloned()
 }
 
 /// [`close_sessions_with`] on a connected `client`; `socket` reconnects when a
@@ -247,7 +405,14 @@ fn close_sessions_through(
     let mut agents = None;
     for kind in sessions {
         if let CardKind::Chat(session) = kind {
-            let Some(live) = chats.iter().find(|live| live.id == session.id) else {
+            let closing = match chats.iter().find(|live| live.id == session.id) {
+                Some(live) => Some(close_followed(&mut client, socket, live.clone())),
+                None => match close_where_it_moved(&mut client, session, &chats, false) {
+                    Followed::There(closing, closed) => Some((*closing, closed)),
+                    Followed::Stayed | Followed::No => None,
+                },
+            };
+            let Some((closing, closed)) = closing else {
                 if closes_unhosted(session, open_agents, &mut agents, &mut client)?
                     && let Err(error) = client.close_retained_chat(session.clone())
                 {
@@ -265,8 +430,8 @@ fn close_sessions_through(
                 }
                 continue;
             };
-            let closed = client.close_chat(live.clone());
-            if closed.is_ok() && open_agents == OpenAgents::Retire {
+            let live = &closing.session;
+            if closed.is_ok() && open_agents.retires() {
                 // A reopened conversation that was given no work yet leaves
                 // its agent stopped when it closes, for a later reopening to
                 // take over. Closing it for good retires that agent too, read
@@ -297,16 +462,11 @@ fn close_sessions_through(
                     return if may_have_retained_owner(live) {
                         Err(error.reason())
                     } else {
-                        no_daemon_close_result(sessions)
+                        no_daemon_close_result(sessions, open_agents)
                     };
                 };
                 client = fresh;
-                if client
-                    .list_chats()
-                    .map_err(|error| error.to_string())?
-                    .iter()
-                    .any(|chat| chat.id == live.id)
-                {
+                if closing.still_runs(&client.list_chats().map_err(|error| error.to_string())?) {
                     return Err(error.reason());
                 }
                 if closes_unhosted(live, open_agents, &mut agents, &mut client)?
@@ -345,7 +505,7 @@ fn close_sessions_through(
             });
         if let Err(error) = result {
             let Some(fresh) = connect(socket)? else {
-                return no_daemon_close_result(sessions);
+                return no_daemon_close_result(sessions, open_agents);
             };
             client = fresh;
             let still_running = client
@@ -405,7 +565,7 @@ fn retained_close_already_gone(
     {
         return Ok(false);
     }
-    if open_agents == OpenAgents::Retire {
+    if open_agents.retires() {
         *agents = None;
         if bound_to_open_agent(session, read_open_agents(agents, client)?) {
             return Ok(false);
@@ -418,30 +578,37 @@ fn retained_close_already_gone(
 /// A retained owner may still hold it, and closing for good also retires an
 /// open agent that runs as it. That close always retires such an agent, so a
 /// give-up that spares agents leaves the conversation to the agent.
+///
+/// A retained Claude conversation's helper is asked about only when the
+/// conversation is closed for good. Giving up a start or an account switch
+/// says nothing of its agent, which the same request would end.
 fn closes_unhosted(
     session: &crate::chat::Session,
     open_agents: OpenAgents,
     agents: &mut Option<Vec<crate::agent_execution::Agent>>,
     client: &mut crate::control::ControlClient,
 ) -> Result<bool, String> {
-    let retained = may_have_retained_owner(session);
+    let retained = match open_agents {
+        OpenAgents::Retire => may_have_retained_owner(session),
+        OpenAgents::Keep | OpenAgents::RetireStopped | OpenAgents::Spare => {
+            may_have_retained_owner(session) && !session.native_continuity.is_retained_actor()
+        }
+    };
     Ok(match open_agents {
         OpenAgents::Keep => retained,
         OpenAgents::Spare => {
             retained && !bound_to_open_agent(session, read_open_agents(agents, client)?)
         }
-        OpenAgents::Retire => {
+        OpenAgents::Retire | OpenAgents::RetireStopped => {
             retained || bound_to_open_agent(session, read_open_agents(agents, client)?)
         }
     })
 }
 
+/// Whether a process that outlives the daemon may still run `session`, so
+/// that its absence from the daemon's inventory doesn't show it stopped.
 fn may_have_retained_owner(session: &crate::chat::Session) -> bool {
-    session.owned_codex_listener.is_some()
-        || matches!(
-            session.native_continuity,
-            crate::chat::NativeContinuity::Durable { .. }
-        )
+    session.owned_codex_listener.is_some() || session.native_continuity.retains_provider()
 }
 
 /// The registry's open agents, read on first use.
@@ -478,12 +645,17 @@ fn bound_to_open_agent(
     })
 }
 
-fn no_daemon_close_result(sessions: &[CardKind]) -> Result<(), String> {
+fn no_daemon_close_result(sessions: &[CardKind], open_agents: OpenAgents) -> Result<(), String> {
+    let unconfirmed = |session: &crate::chat::Session| {
+        may_have_retained_owner(session)
+            && !(open_agents == OpenAgents::RetireStopped
+                && session.native_continuity.is_retained_actor())
+    };
     if sessions
         .iter()
-        .any(|kind| matches!(kind, CardKind::Chat(session) if may_have_retained_owner(session)))
+        .any(|kind| matches!(kind, CardKind::Chat(session) if unconfirmed(session)))
     {
-        Err("Its agent may still be running, and only Cagents' background service can tell. Try again once it answers".into())
+        Err(STOP_UNCONFIRMED.into())
     } else {
         Ok(())
     }

@@ -4723,6 +4723,46 @@ fn restore_against(
     restore_with_lineage(session, None, answer)
 }
 
+/// The daemon hears of each message the person writes, also while the window
+/// holds an earlier one, and of nothing where the window's state is the same.
+#[test]
+fn a_message_held_behind_another_is_told_to_the_daemon() {
+    let session = omp_card(Some(CONVERSATION), Some(host_proof("before-the-update")));
+    let resolved = Session {
+        proof: Some(host_proof("live")),
+        ..session.clone()
+    };
+    let (seen, requests) = std::sync::mpsc::channel();
+    let handle = super::fixture::restore_watched(session, resolved, seen, |request| {
+        let ClientRequest::ChatAttach { session } = request else {
+            panic!("a live conversation is attached: {request:?}");
+        };
+        let snapshot = Snapshot {
+            session_id: session.launch.session_id.clone(),
+            ready: true,
+            ..Default::default()
+        };
+        ServerMessage::Response {
+            response: ServerResponse::ChatAttached { session, snapshot },
+        }
+    })
+    .unwrap();
+    let next = || loop {
+        match requests.recv_timeout(Duration::from_secs(5)).unwrap() {
+            ClientRequest::ChatHoldsFollowups { held, .. } => break held,
+            ClientRequest::ChatVisibility { .. } => {}
+            request => panic!("{request:?}"),
+        }
+    };
+    handle.set_holds_followups(true).unwrap();
+    assert!(next());
+    handle.set_holds_followups(true).unwrap();
+    handle.note_written().unwrap();
+    assert!(next(), "the second message");
+    handle.set_holds_followups(false).unwrap();
+    assert!(!next(), "nothing in between");
+}
+
 #[test]
 fn exact_existing_attachment_sends_nothing_past_a_mismatched_daemon_handshake() {
     let published = host_proof("published");
@@ -7729,7 +7769,7 @@ fn requests_parked_before_reply_admission_fail_after_the_reader_drains() {
     let (client, mut server) = UnixStream::pair().unwrap();
     let peer = thread::spawn(move || {
         let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
-        handoff_handshake(&mut server, &mut codec);
+        finding_handshake(&mut server, &mut codec, true);
         let request: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
         let ClientRequest::ChatStart { session, .. } = request.request else {
             panic!("expected chat attachment");
@@ -7850,51 +7890,56 @@ fn find_request(client: &ClientHandle) -> crate::chat::find::Request {
     }
 }
 
+/// Shakes hands as a daemon that finds text, or as one that predates it.
+fn finding_handshake(server: &mut UnixStream, codec: &mut FrameCodec, finds: bool) {
+    use ipc::capabilities::Hello;
+    use ipc::named::{ChatFind, ResolveExistingChat};
+
+    server
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let connect = codec
+        .read_decoding(server, Hello::<ClientEnvelope>::decode)
+        .unwrap()
+        .unwrap();
+    assert!(
+        connect
+            .capabilities
+            .unwrap()
+            .unwrap()
+            .contains(ChatFind::CAPABILITY)
+    );
+    let mut answered = Capabilities::only(ResolveExistingChat::CAPABILITY);
+    if finds {
+        answered = answered.with(ChatFind::CAPABILITY);
+    }
+    ipc::write_frame(
+        server,
+        &answered.with_frame(ServerEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: Some(connect.envelope.request_id),
+            proof: handoff_proof(),
+            message: ServerMessage::Response {
+                response: ServerResponse::Connected {
+                    proof: handoff_proof(),
+                    resumed: Vec::new(),
+                },
+            },
+        }),
+    )
+    .unwrap();
+}
+
 /// A chat attached to a daemon that finds text, or to one that predates it.
 /// `serve` goes on as the daemon once the chat is attached.
 fn attached_for_find(
     finds: bool,
     serve: impl FnOnce(&mut UnixStream, &mut FrameCodec) + Send + 'static,
 ) -> (ClientHandle, thread::JoinHandle<()>) {
-    use ipc::capabilities::Hello;
-    use ipc::named::{ChatFind, ResolveExistingChat};
-
     let (client, mut server) = UnixStream::pair().unwrap();
     let peer = thread::spawn(move || {
         let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
-        server
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let connect = codec
-            .read_decoding(&mut server, Hello::<ClientEnvelope>::decode)
-            .unwrap()
-            .unwrap();
-        assert!(
-            connect
-                .capabilities
-                .unwrap()
-                .unwrap()
-                .contains(ChatFind::CAPABILITY)
-        );
-        let mut answered = Capabilities::only(ResolveExistingChat::CAPABILITY);
-        if finds {
-            answered = answered.with(ChatFind::CAPABILITY);
-        }
-        ipc::write_frame(
-            &mut server,
-            &answered.with_frame(ServerEnvelope {
-                version: PROTOCOL_VERSION,
-                request_id: Some(connect.envelope.request_id),
-                proof: handoff_proof(),
-                message: ServerMessage::Response {
-                    response: ServerResponse::Connected {
-                        proof: handoff_proof(),
-                        resumed: Vec::new(),
-                    },
-                },
-            }),
-        )
-        .unwrap();
+        finding_handshake(&mut server, &mut codec, finds);
         let start: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
         let ClientRequest::ChatStart { session, .. } = start.request else {
             panic!("start expected");

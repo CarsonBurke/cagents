@@ -524,6 +524,14 @@ impl Handle {
             Owner::Remote(remote) => remote.accepts_owner_frames(),
         }
     }
+    /// Whether the conversation shows what cagents itself sends it as a
+    /// message from cagents ([`crate::agent_execution::mailbox::Party::cagents`]).
+    pub fn accepts_cagents_frames(&self) -> bool {
+        match &self.0 {
+            Owner::Local(_) => true,
+            Owner::Remote(remote) => remote.accepts_cagents_frames(),
+        }
+    }
     /// Gives a recorded mailbox prompt to `run`, as the agent takes it.
     pub fn deliver_mailbox(
         &self,

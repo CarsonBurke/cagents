@@ -6811,7 +6811,9 @@ fn footer_model_picker_bounds_reasoning_with_and_without_fast_mode() {
                 runtime.target.card,
                 "chat-model-choice-Claude-named-Plain model",
             );
-            let mut menu = runtime.model_search(Vec::new()).expect("open model picker");
+            let mut menu = runtime
+                .model_search(Vec::new(), None)
+                .expect("open model picker");
             let (mut tree, node) = laid_out(&mut menu, &renderer, iced::Size::new(width, 900.0));
             // A single-provider started conversation omits the provider rail
             // and renders at the list's own width plus the inner inset.
@@ -7170,6 +7172,7 @@ fn lay_out_with_status_bar(
         true,
         accounts,
         vec![],
+        None,
         None,
         true,
         None,
@@ -13028,7 +13031,7 @@ fn footer_cached_implicit_default_mounts_checked_model_and_effort_choices() {
     snapshot.reasoning = None;
     snapshot.active_model = None;
     let renderer = crate::app::tests::headless_renderer();
-    let mut menu = runtime.model_search(Vec::new()).unwrap();
+    let mut menu = runtime.model_search(Vec::new(), None).unwrap();
     let (tree, node) = laid_out(&mut menu, &renderer, iced::Size::new(900.0, 900.0));
     let accessible =
         menu.as_widget()
@@ -15442,7 +15445,7 @@ fn a_held_queue_row_has_its_own_glyph() {
         QueueTiming::NextStep,
         QueueTiming::NextTurn,
         QueueTiming::Held,
-        QueueTiming::Unconfirmed(false),
+        QueueTiming::Unconfirmed(commands::Standing::Unknown(false)),
     ];
     for (index, timing) in timings.iter().enumerate() {
         for other in &timings[index + 1..] {
@@ -16611,7 +16614,7 @@ fn a_started_conversations_rail_holds_only_its_provider() {
     assert!(!runtime.is_draft());
     let card = runtime.target.card;
     let mut menu = runtime
-        .model_search(picker_offers(&codex, &claude).into())
+        .model_search(picker_offers(&codex, &claude).into(), None)
         .expect("open model picker");
     let laid = PickerLayout::of(&mut menu);
     assert!(!laid.names.iter().any(|(name, _)| name == "ChatGPT"));
@@ -16764,7 +16767,7 @@ fn browsing_another_provider_hides_the_conversations_settings() {
                 catalog: None,
             },
         ];
-        let mut menu = runtime.model_search(offers).unwrap();
+        let mut menu = runtime.model_search(offers, None).unwrap();
         let laid = PickerLayout::of(&mut menu);
         assert_eq!(laid.mounts(&effort), shown, "{browsing:?} {query:?}");
         assert_eq!(laid.mounts(&fast), shown, "{browsing:?} {query:?}");

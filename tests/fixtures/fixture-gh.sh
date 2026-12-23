@@ -18,6 +18,12 @@
 #       review context, file, discussion and checkout reads, and marking its
 #       files viewed or not, which rewrites their viewerViewedState here.
 #       fixtureReviewThreads supplies the review threads, when present.
+#       fixtureReviews, each {id, url, state, author: {login}, commit: {oid},
+#       body}, are its reviews, oldest first. Those that can hold it back
+#       are COMMENTED ones, and each author's last of the others. They are by
+#       someone who can push unless authorCanPushToRepository is false.
+#       fixtureCommits lists its commits' IDs, oldest first, or else it has
+#       only its head.
 #   home/.config/fixture-forge-issues.json  An array of issues, each with
 #       number, url (https://github.com/OWNER/NAME/issues/N), title, state
 #       (OPEN or CLOSED) and updatedAt, and optionally stateReason
@@ -101,7 +107,7 @@ checks_jq='
             else . end))};'
 browser_jq="$checks_jq"'
     def browser_row:
-        del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads)
+        with_entries(select(.key | startswith("fixture") | not))
         | .headRepository.owner = .headRepositoryOwner
         | .commits = {nodes: [{commit: {statusCheckRollup:
             (if (.statusCheckRollup // [] | length) == 0 then null
@@ -536,16 +542,23 @@ review_read() {
               else null end)};
         def connection($nodes; $next):
             {nodes: $nodes, pageInfo: {hasNextPage: ($next != null), endCursor: $next}};
+        def reviews(of_kind): .fixtureReviews // []
+            | map({authorCanPushToRepository: true} + . | select(of_kind));
         def files: .fixtureReviewFiles
             | connection(.[$offset:$offset + 100];
                 if length > $offset + 100 then ($offset + 100 | tostring) else null end);
         (if $section == "context" then
-            del(.fixtureReviewFiles, .fixtureReviewThreads) + {viewerDidAuthor: (.author.login == $login),
-                reviews: connection([]; null), files: files}
+            with_entries(select(.key | startswith("fixture") | not)) + {viewerDidAuthor: (.author.login == $login),
+                reviews: connection(.fixtureReviews // []; null), files: files,
+                latestOpinionatedReviews: connection(reviews(.state != "COMMENTED"); null),
+                recorded: {nodes: reviews(.state == "COMMENTED"), pageInfo: {hasPreviousPage: false, startCursor: null}},
+                history: {nodes: (.fixtureCommits // [.headRefOid] | map({commit: {oid: .}}))}}
          elif $section == "files" then
             {files: files}
          elif $section == "reviewThreads" then
             {reviewThreads: connection(.fixtureReviewThreads // []; null)}
+         elif $section == "reviews" then
+            {reviews: connection(.fixtureReviews // []; null)}
          elif $section == "checkout" then
             checkout_head
          else
@@ -737,7 +750,7 @@ api() {
                     | {data: {rateLimit: {cost: 1}, repository: ($asked | map({key: .[0], value: {nodes:
                         (.[1] as $branch | $seeds | map(select(.headRefName == $branch))
                         | sort_by(.updatedAt) | reverse
-                        | map(del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads)
+                        | map(with_entries(select(.key | startswith("fixture") | not))
                             | .headRepository.owner = .headRepositoryOwner
                             | .headRef = {target: {oid: .headRefOid, statusCheckRollup:
                                 (if (.statusCheckRollup // [] | length) == 0 then null
@@ -766,7 +779,7 @@ api() {
                                  stateReason: (.stateReason // (if .state == "CLOSED" then "COMPLETED" else null end)),
                                  url, updatedAt, author: (.author // {login: "octocat"})} end)
                           else
-                            del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads)
+                            with_entries(select(.key | startswith("fixture") | not))
                             | .__typename = "PullRequest"
                             | .headRepository.owner = .headRepositoryOwner
                             | (.statusCheckRollup // []) as $rollup
@@ -798,7 +811,7 @@ api() {
                     | ($asked | map(.[1] as $number | [.[0], ($seeds
                         | map(select((.number | tostring) == $number)) | first
                         | if . == null then null else
-                            del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads)
+                            with_entries(select(.key | startswith("fixture") | not))
                             | .headRepository.owner = .headRepositoryOwner
                             | .headRef = {target: {oid: .headRefOid, statusCheckRollup:
                                 (if (.statusCheckRollup // [] | length) == 0 then null
@@ -911,6 +924,7 @@ api() {
                 ;;
             'query('*'pullRequest(number:$number){headRefName headRefOid maintainerCanModify '*) review_read checkout ;;
             'query('*'pullRequest(number:$number){'*'reviews(first:10,'*) review_read context ;;
+            'query('*'pullRequest(number:$number){...Reviewed}'*) review_read context ;;
             'query('*'pullRequest(number:$number){files(first:100,'*) review_read files ;;
             'query('*'pullRequest(number:$number){reviewThreads(first:50,'*) review_read reviewThreads ;;
             'query('*'pullRequest(number:$number){comments(first:50,'*) review_read comments ;;

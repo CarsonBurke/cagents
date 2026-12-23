@@ -1166,6 +1166,30 @@ fn the_daemon_reads_only_whether_to_resume_after_a_reboot() {
 }
 
 #[test]
+fn problems_are_sent_back_unless_the_saved_settings_say_otherwise() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    assert_eq!(send_problems_back(&path), Ok(true));
+    // As saved before the setting existed.
+    save(&path, &AppSettings::default()).unwrap();
+    let saved = fs::read_to_string(&path).unwrap();
+    let older = saved.replace("send_problems_back = true\n", "");
+    assert_ne!(older, saved);
+    fs::write(&path, older).unwrap();
+    assert_eq!(send_problems_back(&path), Ok(true));
+    assert!(load(&path).unwrap().send_problems_back);
+    let settings = AppSettings {
+        send_problems_back: false,
+        ..AppSettings::default()
+    };
+    save(&path, &settings).unwrap();
+    assert_eq!(send_problems_back(&path), Ok(false));
+    // Nobody is told while it is unclear whether they may be.
+    fs::write(&path, "send_problems_back = \"no\"\n").unwrap();
+    assert!(send_problems_back(&path).is_err());
+}
+
+#[test]
 fn the_daemon_reads_the_saved_commit_credit_setting() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("settings.toml");

@@ -8,12 +8,20 @@ use cagents::control::grammar::work::*;
 use cagents::work::{
     Board, CheckOutcome, Column, Forge, Item, ItemKey, Keep, PullRequestState, Removal,
     RemovalPlan, Removed, Request, Response, Review, SavedSnapshot, Scope,
+    holders::{Contributor, Holders, SendBack},
 };
 use cagents_work_client::{self as work_client, BOARD_TIMEOUT, FRESH_BOARD_TIMEOUT};
+
+mod holders;
+mod show;
+use holders::{holder_cell, holder_json};
 
 /// How long a board may wait on its first scan or a fresh rescan, on top of
 /// daemon's own minute.
 const PLAN_TIMEOUT: Duration = Duration::from_secs(90);
+/// Why a daemon that predates the answer doesn't say who holds a card.
+const HOLDERS_NEED_UPDATE: &str =
+    "the running daemon is older than this command. Restart cagents to update it";
 const FETCHED_PLAN_TIMEOUT: Duration = Duration::from_secs(150);
 /// Removal inspects twice, or inspects and snapshots, then gives Git up to
 /// ten minutes to delete the files.
@@ -142,6 +150,7 @@ pub(super) fn execute_with_context(
 ) -> Result<CommandOutput, AppError> {
     match command {
         WorkCommand::List(arguments) => list(arguments, context),
+        WorkCommand::Show { subject, project } => show::show(&subject, project, context),
         WorkCommand::Pin {
             item,
             column,
@@ -906,6 +915,18 @@ fn list(
     if let Some(column) = arguments.column {
         board.items.retain(|item| item.column == column);
     }
+    let holders_shown = !board.items.is_empty()
+        && (arguments.fields.is_empty() || arguments.fields.iter().any(|field| field == "holder"));
+    // The board is worth listing without its holders.
+    let (holders, holders_unavailable) = if holders_shown {
+        match daemon.client.work_holders(scope.clone()) {
+            Ok(Some(holders)) => (holders, None),
+            Ok(None) => (Holders::default(), Some(HOLDERS_NEED_UPDATE.to_owned())),
+            Err(error) => (Holders::default(), Some(error.to_string())),
+        }
+    } else {
+        (Holders::default(), None)
+    };
     // The card of the worktree this shell is in is always listed.
     let current =
         local_directory().and_then(|directory| current_worktree(&board.items, &directory));
@@ -917,22 +938,16 @@ fn list(
         all: arguments.all,
         placed: placed.is_some(),
         current: current.as_deref(),
+        holders: &holders,
+        holders_unavailable: holders_unavailable.as_deref(),
     };
+    let now_ms = cagents::chat::now_ms().unwrap_or_default();
     Ok(super::format::listing_output(
         "work.list",
         board,
         super::human_output(),
-        |board| {
-            board_human(
-                &board,
-                &listing,
-                cagents::chat::now_ms().unwrap_or_default(),
-            )
-        },
-        |board| {
-            let cards = listing.select(&board.items);
-            board_json(&board, &scope, &cards, &arguments.fields)
-        },
+        |board| board_human(&board, &listing, now_ms),
+        |board| board_json(&board, &scope, &listing, &arguments.fields, now_ms),
     ))
 }
 
@@ -980,7 +995,7 @@ fn pin(
 /// How a board is listed: the column it was filtered to, how many cards
 /// of each column to show, how the command that listed it named this
 /// program and its projects, so a hint can extend it, whether its project
-/// was the current directory's, and that directory.
+/// was the current directory's, that directory, and who holds the cards.
 struct Listing<'a> {
     column: Option<Column>,
     limit: usize,
@@ -991,6 +1006,9 @@ struct Listing<'a> {
     placed: bool,
     /// The worktree this shell is in, if the board has its card.
     current: Option<&'a Path>,
+    holders: &'a Holders,
+    /// Why the daemon could not say who holds the cards.
+    holders_unavailable: Option<&'a str>,
 }
 
 struct ListedCards<'a> {
@@ -999,6 +1017,17 @@ struct ListedCards<'a> {
 }
 
 impl Listing<'_> {
+    /// The session that holds the card `item`.
+    fn holder(&self, item: &Item) -> Option<&Contributor> {
+        self.holders.of(&item.project, &item.key)
+    }
+
+    /// What became of the problems of the pull request of `item`.
+    fn sent_back(&self, item: &Item) -> Option<&SendBack> {
+        let pull_request = item.pull_request.as_ref()?;
+        self.holders.sent_back(&item.project, pull_request.number)
+    }
+
     /// Keep the newest cards of each column and the current checkout's card.
     /// The visible cards stay in board order.
     fn select<'a>(&self, items: &'a [Item]) -> ListedCards<'a> {
@@ -1032,14 +1061,19 @@ impl Listing<'_> {
 /// The listed board as `--json` reports it: the scope it was asked for,
 /// each project once, with the default branch its cards compare against,
 /// and the cards the listing shows, newest activity first, as compact rows.
-/// `omitted` counts the cards of each column the limit left out. With
-/// `selected` fields, only the cards, with only those fields, and `omitted`.
+/// `omitted` counts the cards of each column the limit left out. While the
+/// daemon still reads what earlier sessions did, `reading_holders` says that
+/// a card may miss its holder, and `holders_unavailable` why none is known.
+/// With `selected` fields, only the cards, with only those fields, `omitted`,
+/// and, where `holder` or `sent_back` is one of them, what is said of holders.
 fn board_json(
     board: &Board,
     scope: &Scope,
-    listed: &ListedCards<'_>,
+    listing: &Listing<'_>,
     selected: &[String],
+    now_ms: u64,
 ) -> Value {
+    let listed = listing.select(&board.items);
     let bases: std::collections::HashMap<&Path, Option<&str>> = board
         .projects
         .iter()
@@ -1052,15 +1086,26 @@ fn board_json(
         .map(|item| {
             card_json(
                 item,
+                listing.holder(item),
+                listing.sent_back(item),
                 bases.get(item.project.as_path()).copied().flatten(),
                 detail,
+                now_ms,
             )
         })
         .collect();
     if detail == Detail::Complete {
+        let holders = selected
+            .iter()
+            .any(|field| matches!(field.as_str(), "holder" | "sent_back"));
         return Row::new(Detail::Sparse)
             .put("cards", super::fields::select(cards, selected))
             .put("omitted", &listed.omitted)
+            .put(
+                "holders_unavailable",
+                listing.holders_unavailable.filter(|_| holders),
+            )
+            .put("reading_holders", holders && listing.holders.reading)
             .into_value();
     }
     let projects: Vec<Value> = board
@@ -1088,6 +1133,8 @@ fn board_json(
         .put("projects", projects)
         .put("stale_after_days", board.stale_after_days)
         .put("linear_unavailable", &board.linear_unavailable)
+        .put("holders_unavailable", listing.holders_unavailable)
+        .put("reading_holders", listing.holders.reading)
         .put("cards", cards)
         .put("omitted", &listed.omitted)
         .into_value()
@@ -1113,9 +1160,20 @@ fn unpushed(
 /// unless open, check outcome and review, `unpushed` when the local head is
 /// not in it and, while it is open, `unpulled` when it has commits the
 /// local head lacks; neither is said while Git has not answered. Its
-/// sessions their ID and state, which a terminal
-/// with no observed agent does not have. `active_at` is in Unix seconds.
-fn card_json(item: &Item, project_base: Option<&str>, detail: Detail) -> Value {
+/// `holder` is the session that last opened the pull request, pushed to its
+/// branch or edited files there, wherever it works; `sent_back` says what became
+/// of the pull request's problems, as the text listing does, and whether they
+/// wait for the user; its `sessions` are those in its
+/// worktree, with their ID and state, which a terminal with no observed agent
+/// does not have. `active_at` is in Unix seconds.
+fn card_json(
+    item: &Item,
+    holder: Option<&Contributor>,
+    sent_back: Option<&SendBack>,
+    project_base: Option<&str>,
+    detail: Detail,
+    now_ms: u64,
+) -> Value {
     let card = match &item.key {
         ItemKey::Branch(identity) if cagents::work::branch_name(identity).to_str().is_none() => {
             item.key.storage_key()
@@ -1209,6 +1267,21 @@ fn card_json(item: &Item, project_base: Option<&str>, detail: Detail) -> Value {
         )
         .put("pull_request", pull_request)
         .put("ticket", ticket)
+        .put(
+            "holder",
+            holder.map(|holder| holder_json(holder, now_ms, detail)),
+        )
+        .put(
+            "sent_back",
+            sent_back
+                .and_then(|state| Some((state, state.label()?)))
+                .map(|(state, label)| {
+                    Row::new(detail)
+                        .put("label", label)
+                        .put("needs_you", state.needs_you())
+                        .into_value()
+                }),
+        )
         .put("sessions", sessions)
         .put(
             "active_at",
@@ -1231,7 +1304,7 @@ fn current_worktree(items: &[Item], directory: &Path) -> Option<PathBuf> {
         .cloned()
 }
 
-const HEADERS: [&str; 9] = [
+const HEADERS: [&str; 10] = [
     "CARD",
     "PROJECT",
     "ACTIVITY",
@@ -1239,6 +1312,7 @@ const HEADERS: [&str; 9] = [
     "CHANGES",
     "PULL REQUEST",
     "TICKET",
+    "HOLDER",
     "SESSIONS",
     "WORKTREE",
 ];
@@ -1264,6 +1338,13 @@ fn board_human(board: &Board, listing: &Listing<'_>, now_ms: u64) -> String {
             }),
     };
     let root = single.and_then(|project| project.root.as_deref());
+    let holders: Vec<String> = cards
+        .visible
+        .iter()
+        .filter_map(|item| listing.holder(item))
+        .map(|holder| holder.session.to_string())
+        .collect();
+    let length = super::format::abbreviation(holders.iter().map(String::as_str));
     let (columns, rows): (Vec<_>, Vec<_>) = Column::ALL
         .into_iter()
         .filter_map(|column| {
@@ -1272,7 +1353,10 @@ fn board_human(board: &Board, listing: &Listing<'_>, now_ms: u64) -> String {
                 .iter()
                 .filter(|item| item.column == column)
                 .map(|item| {
-                    let mut row = row(item, root, now_ms);
+                    let holder = listing
+                        .holder(item)
+                        .map(|holder| holder_cell(holder, length, now_ms));
+                    let mut row = row(item, holder, listing.sent_back(item), root, now_ms);
                     if single.is_some() {
                         row[1].clear();
                     }
@@ -1354,6 +1438,16 @@ fn board_human(board: &Board, listing: &Listing<'_>, now_ms: u64) -> String {
                 super::format::plain(reason)
             )
         }))
+        .chain(listing.holders_unavailable.map(|reason| {
+            format!(
+                "Who holds each card could not be looked up: {}",
+                super::format::plain(reason)
+            )
+        }))
+        .chain(listing.holders.reading.then(|| {
+            "The daemon is still reading what earlier sessions did, so a card may miss its holder."
+                .to_owned()
+        }))
         .collect::<Vec<_>>();
     let mut footer = Vec::new();
     if let Some(project) = single.filter(|_| !board.items.is_empty()) {
@@ -1393,19 +1487,26 @@ fn board_human(board: &Board, listing: &Listing<'_>, now_ms: u64) -> String {
             "lists a whole column",
         )),
     }
+    // A command looks for a card in this directory's project unless told
+    // otherwise.
+    let project = match (single, listing.project) {
+        (_, Some(project)) => format!(" --project {project}"),
+        (Some(project), None) if listing.all => {
+            format!(" --project {}", super::format::shell_word(&project.name))
+        }
+        (Some(_), None) => String::new(),
+        (None, None) => " --project PROJECT".into(),
+    };
+    if !cards.visible.is_empty() {
+        steps.push((
+            format!("{program} work show CARD{project}"),
+            "shows one and who worked on it",
+        ));
+    }
     if listing.placed {
         steps.push((format!("{program} work --all"), "lists every project"));
     }
     if columns.contains(&Column::Landed) {
-        // Removal looks in this directory's project unless told otherwise.
-        let project = match (single, listing.project) {
-            (_, Some(project)) => format!(" --project {project}"),
-            (Some(project), None) if listing.all => {
-                format!(" --project {}", super::format::shell_word(&project.name))
-            }
-            (Some(_), None) => String::new(),
-            (None, None) => " --project PROJECT".into(),
-        };
         let landed = |item: &&Item| item.column == Column::Landed && item.worktree.is_some();
         let several = board.items.iter().filter(landed).count() > 1;
         steps.push(if several && single.is_some() {
@@ -1435,10 +1536,50 @@ fn board_human(board: &Board, listing: &Listing<'_>, now_ms: u64) -> String {
     human
 }
 
-/// A card's cells. `root` is the primary checkout of the one project a
-/// listing shows, which its worktree is shown relative to; across projects
-/// the worktree is shown in full.
-fn row(item: &Item, root: Option<&Path>, now_ms: u64) -> [String; 9] {
+/// How a pull request stands: "open, checks pass, review required".
+fn pull_request_standing(
+    state: PullRequestState,
+    draft: bool,
+    checks: Option<CheckOutcome>,
+    review: Option<Review>,
+) -> String {
+    let state = match (state, draft) {
+        (PullRequestState::Open, true) => "draft",
+        (PullRequestState::Open, false) => "open",
+        (PullRequestState::Closed, true) => "closed draft",
+        (PullRequestState::Closed, false) => "closed",
+        (PullRequestState::Merged, _) => "merged",
+    };
+    let checks = checks.map(|outcome| match outcome {
+        CheckOutcome::Passing => "checks pass",
+        CheckOutcome::Pending => "checks pending",
+        CheckOutcome::Failing => "checks fail",
+        CheckOutcome::Cancelled => "checks cancelled",
+        CheckOutcome::Skipped => "checks skipped",
+    });
+    let review = review.map(|review| match review {
+        Review::Approved => "approved",
+        Review::ChangesRequested => "changes requested",
+        Review::Required => "review required",
+    });
+    std::iter::once(state)
+        .chain(checks)
+        .chain(review)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A card's cells, with its `holder`'s and, beside its pull request, what
+/// became of that one's problems. `root` is the primary checkout of the
+/// one project a listing shows, which its worktree is shown relative to;
+/// across projects the worktree is shown in full.
+fn row(
+    item: &Item,
+    holder: Option<String>,
+    sent_back: Option<&SendBack>,
+    root: Option<&Path>,
+    now_ms: u64,
+) -> [String; 10] {
     // A detached worktree's card is named by its path, which its WORKTREE
     // cell already shows.
     let mut card = match &item.key {
@@ -1467,40 +1608,17 @@ fn row(item: &Item, root: Option<&Path>, now_ms: u64) -> [String; 9] {
     let pull_request = item.pull_request.as_ref().map_or_else(
         || "-".to_owned(),
         |pull_request| {
-            let mut parts = vec![format!(
-                "#{} {}",
-                pull_request.number,
-                match (pull_request.state, pull_request.draft) {
-                    (PullRequestState::Open, true) => "draft",
-                    (PullRequestState::Open, false) => "open",
-                    (PullRequestState::Closed, true) => "closed draft",
-                    (PullRequestState::Closed, false) => "closed",
-                    (PullRequestState::Merged, _) => "merged",
-                }
-            )];
-            if let Some(outcome) = pull_request.checks.and_then(|checks| checks.outcome()) {
-                parts.push(
-                    match outcome {
-                        CheckOutcome::Passing => "checks pass",
-                        CheckOutcome::Pending => "checks pending",
-                        CheckOutcome::Failing => "checks fail",
-                        CheckOutcome::Cancelled => "checks cancelled",
-                        CheckOutcome::Skipped => "checks skipped",
-                    }
-                    .into(),
-                );
-            }
-            if let Some(review) = pull_request.review {
-                parts.push(
-                    match review {
-                        Review::Approved => "approved",
-                        Review::ChangesRequested => "changes requested",
-                        Review::Required => "review required",
-                    }
-                    .into(),
-                );
-            }
-            parts.join(", ")
+            let standing = pull_request_standing(
+                pull_request.state,
+                pull_request.draft,
+                pull_request.checks.and_then(|checks| checks.outcome()),
+                pull_request.review,
+            );
+            let problems = sent_back
+                .and_then(SendBack::label)
+                .map(|label| format!(". {}", super::format::plain(&label)))
+                .unwrap_or_default();
+            format!("#{} {standing}{problems}", pull_request.number)
         },
     );
     let ticket = item
@@ -1516,6 +1634,7 @@ fn row(item: &Item, root: Option<&Path>, now_ms: u64) -> [String; 9] {
         changes,
         pull_request,
         ticket,
+        holder.unwrap_or_else(|| "-".into()),
         sessions(&item.sessions),
         item.worktree.as_ref().map_or_else(
             || "-".to_owned(),

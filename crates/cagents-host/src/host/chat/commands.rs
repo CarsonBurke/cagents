@@ -21,6 +21,19 @@ pub(super) fn reads_chat_cache(command: &chat::Command) -> bool {
     command.queries_file_changes() || matches!(command, chat::Command::ReadTextCopy { .. })
 }
 
+/// Closes the process of `chat_id`, which `client` is attached to.
+pub(super) fn close_attached(
+    host: &SharedHost,
+    client: ClientId,
+    chat_id: crate::model::TerminalId,
+) -> Result<ServerResponse, ProtocolError> {
+    let target = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        attached(&state, client, chat_id).and_then(|record| CloseTarget::capture(&state, record))
+    }?;
+    close_captured(host, target)
+}
+
 /// Finds text in the conversation of a chat `client` has attached and shown.
 pub(in crate::host) fn find(
     host: &SharedHost,
@@ -115,6 +128,18 @@ pub(super) fn begin_chat_command(
     let (handle, provider) =
         host.chat_presentation()
             .command_target(client, chat_id, reads_cache)?;
+    if matches!(command, chat::Command::Interrupt) {
+        super::super::agent_execution::continuation::interrupted(host, chat_id);
+    }
+    if matches!(
+        command,
+        chat::Command::SetModel { .. } | chat::Command::SetPermissionMode { .. }
+    ) && super::super::agent_execution::continuation::arriving(host, chat_id)
+    {
+        return Err(unavailable(
+            super::super::agent_execution::continuation::SETTINGS_ON_THE_WAY,
+        ));
+    }
     let deliveries = delivery.and_then(|_| host.services().chat_deliveries());
     let registry = delivery.and_then(|_| host.services().execution_registry());
     let awaits_prompt_receipt = command.awaits_prompt_receipt(provider);
@@ -210,6 +235,10 @@ pub(super) fn begin_chat_command(
         chat::Command::SetModel { model, reasoning } => Some((model.clone(), reasoning.clone())),
         _ => None,
     };
+    let set_mode = match &command {
+        chat::Command::SetPermissionMode { mode } => Some(mode.clone()),
+        _ => None,
+    };
     let interrupts = matches!(command, chat::Command::Interrupt);
     let outcome = if interrupts {
         super::super::unfinished::stopping(host, Some(chat_id), &handle, || {
@@ -270,8 +299,15 @@ pub(super) fn begin_chat_command(
         // A key is tried again only once every earlier sending under it was
         // refused, so one tried and refused now has delivered nothing.
         let undelivered = parked_before_input.get() || (delivery.is_some() && tried.get());
-        command_failure(error, undelivered, awaits_prompt_receipt)
+        command_failure(
+            error,
+            undelivered,
+            awaits_prompt_receipt || delivery.is_some(),
+        )
     })?;
+    if let Some(mode) = set_mode {
+        super::super::agent_execution::continuation::mode_chosen(host, chat_id, &handle, mode);
+    }
     if let Some((model, reasoning)) = set_model {
         super::super::agent_execution::settings::sync_session_model_settings(
             host, chat_id, model, reasoning,
@@ -282,18 +318,24 @@ pub(super) fn begin_chat_command(
 
 /// How a command's failure reads to the window that gave it. `undelivered`
 /// says that a refusal is of everything sent under the command's key, which
-/// lets the window return the message to its composer.
+/// lets the window return the message to its composer. `message` says that
+/// the command gave one, whose unknown outcome is said in words the window
+/// knows: taken for a refusal, the message would be sent twice.
 pub(super) fn command_failure(
     rejection: chat::runtime::Rejection,
     undelivered: bool,
-    awaits_prompt_receipt: bool,
+    message: bool,
 ) -> ProtocolError {
     use chat::runtime::Rejection;
     match rejection {
         Rejection::Refused(reason) if undelivered => {
             error_with(ProtocolErrorCode::NotAdmitted, reason)
         }
-        Rejection::Unacknowledged(_) if awaits_prompt_receipt => {
+        Rejection::Unacknowledged(reason)
+            if message
+                && !chat::failure::DeliveryOutcome::parse(&reason)
+                    .is_some_and(|outcome| outcome.unknown) =>
+        {
             unavailable(chat::failure::delivery::LOST_DELIVERY_OUTCOME)
         }
         rejection => unavailable(String::from(rejection)),
@@ -784,12 +826,27 @@ pub(super) fn archive_completed_queue(
     archive.retain(original.clone(), current, execution, identity, &bytes)
 }
 
-pub(super) fn completed_queue_owner(
-    record: &Record,
-    source: &Session,
-    execution: Option<uuid::Uuid>,
-) -> bool {
-    record.stream().completed_queue_owner(source, execution)
+/// Saves what a provider ended holding before its exit is announced, so a
+/// daemon crash cannot lose it before a window has it. A refused write leaves
+/// it in memory, where closing the chat saves it again. A daemon shutting down
+/// ends its own providers, and hands on what they held as it always has.
+pub(super) fn save_ended_queue(
+    host: &SharedHost,
+    original: &Session,
+    current: Session,
+    execution: uuid::Uuid,
+    handle: &Handle,
+) {
+    if host.shutting_down() {
+        return;
+    }
+    if let Err(error) = archive_completed_queue(host, original, current, execution, handle) {
+        tracing::warn!(
+            error = %error.message,
+            chat = %original.id,
+            "queued messages of an ended agent are only in memory"
+        );
+    }
 }
 
 pub(super) fn completed_queue_source(
@@ -822,7 +879,7 @@ pub(super) fn commit_completed_queue(
     let identity = chat::exited_queue_fingerprint(queue_ids.iter().map(String::as_str));
     let archive = host.exited_queue_archive();
     let verified = if completed_queue_source(source, host.proof())?.is_none() {
-        host.chat_presentation().completed_queue_owner(source, None)
+        host.chat_presentation().ended_queue_owner(source, None)
     } else {
         None
     };
@@ -836,8 +893,9 @@ pub(super) fn commit_completed_queue(
     if let Some((instance, handle)) = resident {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.chats.get(&source.id).is_some_and(|record| {
-            completed_queue_owner(record, source, Some(instance))
-                && record.handle().same_attachment(&handle)
+            // Reading the handle takes the stream's lock again.
+            let owns = record.stream().ended_queue_owner(source, Some(instance));
+            owns && record.handle().same_attachment(&handle)
         }) {
             // Order the resident mark with removal. The durable receipt is
             // unlinked outside HostState and serialized with publication.
@@ -1183,11 +1241,33 @@ pub(super) fn process_inner(
             terminal_handoff::commit(host, terminal_id)
         }
         ClientRequest::ChatClose { chat_id } => {
-            let target = {
-                let state = host.lock().unwrap_or_else(|p| p.into_inner());
-                CloseTarget::capture(&state, attached(&state, client, chat_id)?)?
-            };
-            let closed = close_captured(host, target)?;
+            // Also where its process has already ended on the way to another
+            // account. The move then asks nothing of the next one, and
+            // closes it. One that has just arrived is closed there first.
+            use super::super::agent_execution::continuation::{self, Elsewhere};
+            let elsewhere = continuation::closed_wherever(host, chat_id)?;
+            // One that ended before this close left the conversation to its
+            // next process. One still there takes the whole of it along.
+            let left = host
+                .chat_presentation()
+                .handle(chat_id)
+                .is_none_or(|handle| handle.is_completed() || handle.is_read_only_history());
+            let closed = match (close_attached(host, client, chat_id), elsewhere) {
+                // It still runs, until the move ends.
+                (closed, Elsewhere::ClosesThere) if left || closed.is_err() => {
+                    Err(ProtocolError::new(
+                        ProtocolErrorCode::DaemonBusy,
+                        "This conversation is changing accounts, and closes once it has.",
+                        true,
+                    ))
+                }
+                // One that runs here again is closed only by closing it here.
+                (Err(_), Elsewhere::Closed) if left => Ok(ServerResponse::ChatClosed {
+                    chat_id,
+                    snapshot: Default::default(),
+                }),
+                (closed, _) => closed,
+            }?;
             // What the reader closes for good takes its schedule with it.
             super::super::schedules::closed(host, chat_id);
             Ok(closed)

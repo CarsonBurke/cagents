@@ -705,6 +705,12 @@ pub(super) fn publish_turn_outcome(
     }
 }
 
+/// Whether a result says its turn failed. Claude Code can name an error, such
+/// as `error_max_turns`, without marking the result as one.
+pub(super) fn reports_failure(frame: &Value) -> bool {
+    frame["is_error"] == true || string(frame, "subtype").starts_with("error_")
+}
+
 /// Whether a main-turn result says only that the turn was cut short: stopped
 /// while streaming or running tools, as Claude Code ends a turn it interrupts.
 /// Claude Code 2.1.296 words it as `error_during_execution` with nothing but

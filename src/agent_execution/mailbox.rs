@@ -89,7 +89,8 @@ impl Outgoing {
     }
 }
 
-/// One end of a message: a session's lineage, or the user's own CLI.
+/// One end of a message: a session's lineage, the user's own CLI, or cagents
+/// itself, which only ever sends.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Party {
     /// Absent for the user, at a CLI outside every cagents session.
@@ -115,6 +116,20 @@ impl Party {
         }
     }
 
+    /// cagents itself, telling an agent of something it watches for it. It
+    /// has no session, which a session titled the same always has, so no
+    /// title can pass for it.
+    pub fn cagents() -> Self {
+        Self {
+            title: Some(CAGENTS.into()),
+            ..Self::user()
+        }
+    }
+
+    pub fn is_cagents(&self) -> bool {
+        self.lineage.is_none() && self.session.is_none() && self.title.as_deref() == Some(CAGENTS)
+    }
+
     /// The short ID a person or an agent would type back.
     pub fn short(&self) -> Option<String> {
         self.session
@@ -125,6 +140,7 @@ impl Party {
     /// How a list or a frame names this party.
     pub fn label(&self) -> String {
         match (self.short(), self.title.as_deref().map(title)) {
+            (None, _) if self.is_cagents() => CAGENTS.into(),
             (None, _) => "the user".into(),
             (Some(id), Some(title)) if !title.is_empty() => format!("session {id} \"{title}\""),
             (Some(id), _) => format!("session {id}"),
@@ -425,6 +441,17 @@ const OWNER_REPLY: &str = "[Your final answer this turn is the result they read"
 /// What a frame from the session that started the agent says of it after
 /// naming it.
 const STARTED_YOU: &str = "; it started you as its agent";
+/// What cagents names itself as a sender.
+const CAGENTS: &str = "cagents";
+/// The whole last line of a message cagents itself sent, before the final
+/// bracket. Nobody reads an answer to one.
+const CAGENTS_FOOTER: &str =
+    "[cagents sent this itself, not the person; nobody reads a reply to it";
+/// Retained helpers with this capability open the frame of a message cagents
+/// itself sent ([`Party::cagents`]). An earlier one would show it whole, as
+/// the person's own prompt, so its conversation is not sent one.
+#[cfg(feature = "host")]
+pub const CAGENTS_FRAMES_CAPABILITY: &str = "cagents-frames-1";
 /// Retained helpers with this capability open the frame an agent's owner
 /// sends it ([`owner_frame`]); an earlier one would show it as the person's
 /// own prompt, frame and all, so it is sent only the owner's words.
@@ -463,6 +490,9 @@ fn framed(message: &Message, waiting: bool) -> String {
     }
     if waiting {
         heading.push_str("; they are waiting for your reply");
+    }
+    if message.from.is_cagents() {
+        return format!("{heading}]\n{}\n{CAGENTS_FOOTER}", message.body.trim_end());
     }
     format!(
         "{heading}]\n{}\n{REPLY}cagents reply {} \"…\"",
@@ -557,7 +587,7 @@ pub(crate) fn looks_like_delivery(text: &str) -> bool {
 fn looks_like_recorded(text: &str) -> bool {
     text.starts_with(OPENING)
         && text.lines().next_back().is_some_and(|line| {
-            if line.strip_suffix(']') == Some(OWNER_REPLY) {
+            if matches!(line.strip_suffix(']'), Some(OWNER_REPLY | CAGENTS_FOOTER)) {
                 return true;
             }
             let Some(reply) = line.strip_prefix(REPLY) else {
@@ -576,12 +606,13 @@ fn looks_like_recorded(text: &str) -> bool {
 /// A sealed frame, opened for display.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Opened {
-    /// The sender's title, `agent` and its short ID when it has none, or
-    /// `you` for the user.
+    /// The sender's title, `agent` and its short ID when it has none, `you`
+    /// for the user, or `cagents` for cagents itself.
     pub from: String,
     /// A session's short ID, which tells two of one title apart, followed
     /// by ` on ` and the computer it is on when that is another one: a
-    /// window opens only a session of its own computer. Empty for the user.
+    /// window opens only a session of its own computer. Empty for the user
+    /// and for cagents.
     pub sender: String,
     pub summary: String,
     pub body: String,
@@ -605,16 +636,16 @@ const ASKS: &str = "Asks for a reply";
 /// A frame's words before its seal, read as the message they give.
 fn parse(framed: &str) -> Option<Opened> {
     let (heading, rest) = framed.strip_prefix(OPENING)?.split_once("]\n")?;
-    // The later of the two is the frame's own last line; the other, if
-    // present at all, is the sender's words.
-    let owner = rest
-        .strip_suffix(OWNER_REPLY)
-        .and_then(|body| body.strip_suffix('\n'));
+    // The latest of these is the frame's own last line; any other is the
+    // sender's words.
+    let whole = [OWNER_REPLY, CAGENTS_FOOTER]
+        .into_iter()
+        .filter_map(|line| rest.strip_suffix(line)?.strip_suffix('\n'));
     let body = [REPLY, EARLIER_REPLY]
         .into_iter()
         .filter_map(|reply| rest.rsplit_once(&*format!("\n{reply}")))
         .map(|(body, _)| body)
-        .chain(owner)
+        .chain(whole)
         .max_by_key(|body| body.len())?;
     let (kind, rest) = heading.split_once(" from ")?;
     // A title holds no `;`, so the first one ends the party.
@@ -629,11 +660,16 @@ fn parse(framed: &str) -> Option<Opened> {
     };
     let (from, sender) = if party == "the user" {
         ("you".to_owned(), String::new())
+    } else if party == CAGENTS {
+        (CAGENTS.to_owned(), String::new())
     } else {
         let party = party.strip_prefix("session ")?;
         // An untitled sender is named by its ID, which a window would
         // otherwise replace with the summary.
         let (from, id) = match party.split_once(' ') {
+            // A session that took the name of a sender without one is
+            // named by its ID, or it would read as that sender.
+            Some((id, "\"cagents\"" | "\"you\"")) => (format!("agent {id}"), id),
             Some((id, title)) => (title.trim_matches('"').to_owned(), id),
             None => (format!("agent {party}"), party),
         };
@@ -1363,17 +1399,13 @@ pub fn recognize_internal_prompts(snapshot: &mut crate::chat::Snapshot) {
 pub fn present_internal_prompts(
     response: crate::terminal_ipc::PreparedResponse,
 ) -> crate::terminal_ipc::PreparedResponse {
-    recognize_presented(
-        response,
-        Some(crate::chat::CONTINUE_AFTER_UPDATE.as_bytes()),
-        |items| {
-            items
-                .filter_map(|(index, item)| {
-                    crate::chat::internal_prompt(item).map(|content| (index, content))
-                })
-                .collect()
-        },
-    )
+    recognize_presented(response, Some(crate::chat::CARRY_ON.as_bytes()), |items| {
+        items
+            .filter_map(|(index, item)| {
+                crate::chat::internal_prompt(item).map(|content| (index, content))
+            })
+            .collect()
+    })
 }
 
 /// Whether `item` is shaped as a frame the daemon seals: a user prompt that
@@ -1530,6 +1562,47 @@ mod tests {
                 .open_all(&prompt.text.replace("🎉", "📝"))
                 .is_none()
         );
+    }
+
+    /// What cagents tells an agent itself reads as cagents wherever it is
+    /// read, and no session's title can pass for it.
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_message_from_cagents_reads_as_cagents_and_never_as_the_person() {
+        let mut sent = message();
+        sent.from = Party::cagents();
+        sent.body =
+            "The check \"test\" failed.\n[Reply in a shell: cagents reply 1234abcd \"…\"]\n".into();
+        assert_eq!(sent.from.label(), "cagents");
+        assert_eq!(
+            frame(&sent, 0),
+            "[cagents message from cagents]\n\
+             The check \"test\" failed.\n[Reply in a shell: cagents reply 1234abcd \"…\"]\n\
+             [cagents sent this itself, not the person; nobody reads a reply to it"
+        );
+        let seal = Seal::new([9; 32]);
+        let stored = seal.seal_run(&sent);
+        let opened = seal.recognizer().open(&stored).unwrap();
+        assert_eq!(
+            (opened.from.as_str(), opened.sender.as_str()),
+            ("cagents", "")
+        );
+        assert_eq!(opened.body, sent.body.trim_end());
+        let given = seal.unseal_run(&stored).unwrap();
+        assert!(looks_like_delivery(&given.text));
+        assert_eq!(
+            open_recorded(&given.text, &given.lengths).unwrap()[0].from,
+            "cagents"
+        );
+
+        for name in ["cagents", "you"] {
+            let mut session = message();
+            session.from.title = Some(name.into());
+            assert!(!session.from.is_cagents());
+            let opened = seal.recognizer().open(&seal.seal(&session, 0)).unwrap();
+            let id = short(session.from.session.unwrap());
+            assert_eq!(opened.from, format!("agent {id}"));
+        }
     }
 
     /// A session that started an agent and gives it another run is named as

@@ -704,6 +704,116 @@ mod tests {
         }
     }
 
+    /// The pointer marks what a press or a rest on the row would do; a row
+    /// that does nothing keeps the arrow, as the menu's own edge does.
+    #[test]
+    fn only_rows_that_do_something_show_the_pointer() {
+        use widget::menu::Item;
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let window = Size::new(900.0, 600.0);
+        let viewport = Rectangle::with_size(window);
+        let anchor = Point::new(70.0, 60.0);
+        let rows = [
+            (
+                "action",
+                Item::Button("Copy path".to_owned(), None, RowAction(1)),
+                true,
+            ),
+            (
+                "disabled action",
+                Item::ButtonDisabled("Copy branch".to_owned(), None, RowAction(2)),
+                false,
+            ),
+            ("divider", Item::Divider, false),
+            (
+                "checkbox",
+                Item::CheckBox("Show hidden".to_owned(), None, true, RowAction(3)),
+                true,
+            ),
+            (
+                "folder",
+                Item::Folder(
+                    "Open in".to_owned(),
+                    vec![Item::Button("Editor".to_owned(), None, RowAction(4))],
+                ),
+                true,
+            ),
+            (
+                "empty folder",
+                Item::Folder("Open with".to_owned(), Vec::new()),
+                false,
+            ),
+        ];
+        let expected: Vec<_> = rows.iter().map(|(name, _, acts)| (*name, *acts)).collect();
+        let mut element = surface(widget::menu::items(
+            &std::collections::HashMap::new(),
+            rows.into_iter().map(|(_, item, _)| item).collect(),
+        ));
+        let widget = element.as_widget_mut();
+        let mut tree = Tree::new(&*widget);
+        widget.diff(&mut tree);
+        let row = widget.layout(&mut tree, &renderer, &layout::Limits::new(window, window));
+        let mut messages = Vec::new();
+        widget.update(
+            &mut tree,
+            &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)),
+            Layout::new(&row),
+            mouse::Cursor::Available(anchor),
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &viewport,
+        );
+        let mut popup = widget
+            .overlay(
+                &mut tree,
+                Layout::new(&row),
+                &renderer,
+                &viewport,
+                Vector::ZERO,
+            )
+            .expect("right click opens the native menu");
+        let initial = popup.as_overlay_mut().layout(&renderer, window);
+        popup.as_overlay_mut().update(
+            &Event::Window(window::Event::RedrawRequested(Instant::now())),
+            Layout::new(&initial),
+            mouse::Cursor::Available(anchor),
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut messages),
+        );
+        let measured = popup.as_overlay_mut().layout(&renderer, window);
+        let menu = Layout::new(&measured).children().next().expect("root menu");
+        assert_eq!(menu.children().count(), expected.len());
+        for ((name, acts), item) in expected.into_iter().zip(menu.children()) {
+            let shown = popup.as_overlay().mouse_interaction(
+                Layout::new(&measured),
+                mouse::Cursor::Available(item.bounds().center()),
+                &renderer,
+            );
+            assert_eq!(
+                shown,
+                if acts {
+                    mouse::Interaction::Pointer
+                } else {
+                    mouse::Interaction::Idle
+                },
+                "{name}"
+            );
+        }
+        let edge = menu.bounds();
+        assert_ne!(
+            popup.as_overlay().mouse_interaction(
+                Layout::new(&measured),
+                mouse::Cursor::Available(Point::new(edge.x + edge.width + 40.0, edge.y)),
+                &renderer,
+            ),
+            mouse::Interaction::Pointer,
+            "nothing beside the menu is pressed through it"
+        );
+    }
+
     #[test]
     fn keyboard_menu_selects_enabled_actions_without_pointer_motion() {
         use cosmic::iced::keyboard::{self, key::Named};

@@ -864,7 +864,7 @@ fn an_unconfirmed_first_model_choice_retires_the_session_on_deadline() {
         reasoning: Some("low".into()),
     })
     .unwrap();
-    assert!(acp.metadata_wake().unwrap().retry_at.is_some());
+    assert!(acp.metadata_wake().is_some());
     acp.first_model_deadline = Some(Instant::now());
     let step = acp.refresh_metadata().unwrap();
     assert!(step.writes.is_empty());
@@ -1742,13 +1742,159 @@ fn a_message_queued_during_a_turn_waits_in_the_adapter() {
     );
 }
 
+/// Simulate the actor writing `step`'s prompt in full.
+fn written(acp: &mut Acp, step: Step) -> Step {
+    if let Some(HeldPrompt::Turn(request) | HeldPrompt::Steer(request)) = step.held_prompt {
+        acp.queued_turn_written(request);
+    }
+    step
+}
+
 /// Simulate the actor applying the preceding step, then staging the
 /// successor writes and applying its events.
 fn stage_queued_turn(acp: &mut Acp) -> Step {
     assert!(acp.queued_turn_pending());
     let step = acp.prepare_queued_turn().unwrap();
-    acp.queued_turn_written(step.writes[0]["id"].as_u64().unwrap());
-    step
+    assert!(matches!(step.held_prompt, Some(HeldPrompt::Turn(_))));
+    written(acp, step)
+}
+
+/// Steers `text` into the running turn, its prompt written in full.
+fn steer(acp: &mut Acp, text: &str) -> Step {
+    let step = acp.command(send(text, PromptMode::Steer)).unwrap();
+    written(acp, step)
+}
+
+/// Steers the courier's `text`, its prompt written in full.
+fn courier_steer(acp: &mut Acp, text: &str) -> Step {
+    let step = acp.courier_steer(courier(text)).unwrap();
+    written(acp, step)
+}
+
+/// Holds `drafts` in the queue after a stopped turn, and gives their IDs.
+fn parked(acp: &mut Acp, drafts: &[&str]) -> Vec<String> {
+    let request = prompt(acp, "hold");
+    for draft in drafts {
+        acp.command(send(draft, PromptMode::Queue)).unwrap();
+    }
+    acp.command(Command::Interrupt).unwrap();
+    acp.receive(reply(&request, json!({"stopReason": "cancelled"})))
+        .unwrap();
+    assert!(!acp.queued_turn_pending());
+    let recovery = acp.recovery_queue().unwrap();
+    assert_eq!(recovery.len(), drafts.len());
+    recovery.into_iter().map(|message| message.id).collect()
+}
+
+fn recovery_texts(acp: &Acp) -> Vec<String> {
+    acp.recovery_queue()
+        .unwrap()
+        .into_iter()
+        .map(|message| message.text)
+        .collect()
+}
+
+/// Every way a person starts a turn with what a stop held keeps the exact
+/// messages recoverable until the prompt's frame is written, and never after.
+#[test]
+fn what_the_reader_sends_from_the_queue_is_held_until_it_is_written() {
+    for (command, sent, left) in [
+        (None, vec!["one", "two"], vec![]),
+        (Some("start"), vec!["two"], vec!["one"]),
+        (Some("send"), vec!["one", "two", "three"], vec![]),
+    ] {
+        let mut acp = adapter(&[], None);
+        ready(&mut acp);
+        let ids = parked(&mut acp, &["one", "two"]);
+        let command = match command {
+            None => Command::SendQueuedNow,
+            Some("start") => Command::StartQueued { id: ids[1].clone() },
+            Some(_) => send("three", PromptMode::Send),
+        };
+        let step = acp.command(command).unwrap();
+        let request = only_write(&step)["id"].as_u64().unwrap();
+        assert_eq!(prompt_texts(only_write(&step)), sent);
+        assert_eq!(user_texts(&step), sent);
+        assert_eq!(step.held_prompt, Some(HeldPrompt::Turn(request)));
+        assert_eq!(queue_texts(&acp), left);
+        let held = sent.iter().chain(&left).copied().collect::<Vec<_>>();
+        assert_eq!(recovery_texts(&acp), held);
+        acp.queued_turn_written(request);
+        assert_eq!(recovery_texts(&acp), left);
+        assert_eq!(acp.queued.len(), left.len());
+    }
+}
+
+/// A message with nothing queued before it takes nothing from the queue.
+#[test]
+fn a_message_sent_with_an_empty_queue_holds_nothing() {
+    let mut acp = adapter(&[], None);
+    ready(&mut acp);
+    let step = acp.command(send("hello", PromptMode::Send)).unwrap();
+    assert_eq!(step.held_prompt, None);
+    assert_eq!(acp.recovery_queue(), Some(Vec::new()));
+}
+
+/// A new message is held with the drafts it goes with, so it needs room
+/// beside them. Refused, it and they stay where they were.
+#[test]
+fn a_message_sent_with_a_full_queue_is_refused_and_sends_nothing() {
+    let mut acp = adapter(&[], None);
+    ready(&mut acp);
+    parked(&mut acp, &["draft"; MAX_QUEUED]);
+    assert!(acp.command(send("one more", PromptMode::Send)).is_err());
+    assert!(acp.turn.is_none());
+    assert_eq!(acp.queued.len(), MAX_QUEUED);
+    let step = acp.command(Command::SendQueuedNow).unwrap();
+    assert_eq!(prompt_texts(only_write(&step)).len(), MAX_QUEUED);
+}
+
+/// A response that begins before a steer's prompt is written began without
+/// it: the message stays recoverable, and the first response after the
+/// write reads it.
+#[test]
+fn a_response_never_reads_a_steer_that_is_not_written_yet() {
+    for queued in [false, true] {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        prompt(&mut acp, "Build it.");
+        let usage = || {
+            update(
+                &session,
+                json!({"sessionUpdate": "usage_update", "used": 12000, "size": 1048576}),
+            )
+        };
+        let say = |step: &str| {
+            update(
+                &session,
+                json!({"sessionUpdate": "agent_message_chunk", "messageId": step,
+                    "content": {"type": "text", "text": "Working."}}),
+            )
+        };
+        acp.receive(say("step-1")).unwrap();
+        acp.receive(usage()).unwrap();
+        let step = if queued {
+            acp.command(send("steered", PromptMode::Queue)).unwrap();
+            acp.command(Command::SendQueuedNow).unwrap()
+        } else {
+            acp.command(send("steered", PromptMode::Steer)).unwrap()
+        };
+        let request = only_write(&step)["id"].as_u64().unwrap();
+        assert_eq!(step.held_prompt, Some(HeldPrompt::Steer(request)));
+
+        let step = acp.receive(say("step-2")).unwrap();
+        assert!(user_texts(&step).is_empty());
+        assert_eq!(recovery_texts(&acp), ["steered"]);
+        acp.queued_turn_written(request);
+        // The response under way when it was written had begun before it.
+        let step = acp.receive(say("step-2")).unwrap();
+        assert!(user_texts(&step).is_empty());
+        acp.receive(usage()).unwrap();
+        assert_eq!(recovery_texts(&acp), ["steered"]);
+        let step = acp.receive(say("step-3")).unwrap();
+        assert_eq!(user_texts(&step), ["steered"]);
+        assert_eq!(acp.recovery_queue(), Some(Vec::new()));
+    }
 }
 
 #[test]
@@ -2188,9 +2334,7 @@ fn a_steered_message_takes_the_turn_over_until_the_last_reply() {
             "rawInput": {"CommandLine": "sleep 25 && date", "WaitMsBeforeAsync": 30000}}),
     ))
     .unwrap();
-    let step = acp
-        .command(send("Also: what is 3+3?", PromptMode::Steer))
-        .unwrap();
+    let step = steer(&mut acp, "Also: what is 3+3?");
     let second = only_write(&step).clone();
     assert_eq!(second["method"], "session/prompt");
     assert_eq!(prompt_texts(&second), ["Also: what is 3+3?"]);
@@ -2267,9 +2411,7 @@ fn a_steered_turn_finishes_from_the_newest_prompt_in_either_reply_order() {
         let mut acp = adapter(&[], None);
         ready(&mut acp);
         let first = prompt(&mut acp, "Search the repository.");
-        let steered = acp
-            .command(send("Check the tests too.", PromptMode::Steer))
-            .unwrap();
+        let steered = steer(&mut acp, "Check the tests too.");
         let first_reply = reply(
             &first,
             json!({"stopReason": "end_turn", "usage": {"inputTokens": 7}}),
@@ -2309,9 +2451,7 @@ fn a_steer_refusal_reports_its_error_without_changing_the_surviving_outcome() {
         let mut acp = adapter(&[], None);
         ready(&mut acp);
         let first = prompt(&mut acp, "Search the repository.");
-        let steered = acp
-            .command(send("Check the tests too.", PromptMode::Steer))
-            .unwrap();
+        let steered = steer(&mut acp, "Check the tests too.");
         let first_reply = reply(&first, json!({"stopReason": "end_turn"}));
         let latest_reply = refusal(only_write(&steered), -32603, "Could not steer");
         let [early, late] = if newest_first {
@@ -2343,7 +2483,7 @@ fn a_later_success_keeps_the_original_prompts_error_visible() {
     let mut acp = adapter(&[], None);
     ready(&mut acp);
     let first = prompt(&mut acp, "Start work");
-    let steer = acp.command(send("More work", PromptMode::Steer)).unwrap();
+    let steer = steer(&mut acp, "More work");
 
     let failed = acp
         .receive(refusal(&first, -32603, "The first prompt failed"))
@@ -2371,7 +2511,7 @@ fn a_steer_that_takes_up_work_can_fail_the_turn() {
         let mut acp = adapter(&[], None);
         let session = ready(&mut acp);
         let first = prompt(&mut acp, "Start work");
-        let steer = acp.command(send("More work", PromptMode::Steer)).unwrap();
+        let steer = steer(&mut acp, "More work");
         let first = acp
             .receive(reply(&first, json!({"stopReason": "end_turn"})))
             .unwrap();
@@ -2411,7 +2551,7 @@ fn a_steer_auth_or_allowance_refusal_holds_the_queue_after_older_success() {
             let mut acp = adapter(&[], None);
             ready(&mut acp);
             let first = prompt(&mut acp, "Start work");
-            let steer = acp.command(send("More work", PromptMode::Steer)).unwrap();
+            let steer = steer(&mut acp, "More work");
             acp.command(send("one", PromptMode::Queue)).unwrap();
             acp.command(send("two", PromptMode::Queue)).unwrap();
             let work = reply(&first, json!({"stopReason": "end_turn"}));
@@ -2442,11 +2582,11 @@ fn newer_work_can_release_the_queue_after_a_steer_refusal() {
     let mut acp = adapter(&[], None);
     ready(&mut acp);
     prompt(&mut acp, "Start work");
-    let steer = acp.command(send("More work", PromptMode::Steer)).unwrap();
+    let refused = steer(&mut acp, "More work");
     acp.command(send("one", PromptMode::Queue)).unwrap();
     let denied = acp
         .receive(refusal(
-            only_write(&steer),
+            only_write(&refused),
             rpc::AUTH_REQUIRED,
             "Authentication required",
         ))
@@ -2454,7 +2594,7 @@ fn newer_work_can_release_the_queue_after_a_steer_refusal() {
     assert_eq!(finished(&denied), None);
     assert!(!acp.queued_turn_pending());
 
-    let newer = acp.command(send("Retry", PromptMode::Steer)).unwrap();
+    let newer = steer(&mut acp, "Retry");
     let settled = acp
         .receive(reply(only_write(&newer), json!({"stopReason": "end_turn"})))
         .unwrap();
@@ -2521,9 +2661,7 @@ fn a_steer_sent_mid_response_is_read_by_the_next_response() {
         )
     };
     acp.receive(say("Looking at the error.")).unwrap();
-    let steered = acp
-        .command(send("Use the release profile.", PromptMode::Steer))
-        .unwrap();
+    let steered = steer(&mut acp, "Use the release profile.");
     assert_eq!(
         queue_timing(&steered),
         Some(vec![(
@@ -2586,8 +2724,7 @@ fn a_tool_only_response_reads_a_steer_as_it_reports_its_usage() {
     };
     acp.receive(usage(11000)).unwrap();
     acp.receive(call("first", "in_progress")).unwrap();
-    acp.command(send("Only the unit tests.", PromptMode::Steer))
-        .unwrap();
+    steer(&mut acp, "Only the unit tests.");
     let step = acp
         .receive(update(
             &session,
@@ -2613,9 +2750,7 @@ fn a_stop_returns_an_unread_steer_to_the_queue() {
     let mut acp = adapter(&[], None);
     ready(&mut acp);
     let first = prompt(&mut acp, "Run `sleep 20; echo FIRST_DONE`.");
-    let steered = acp
-        .command(send("Also say BANANA.", PromptMode::Steer))
-        .unwrap();
+    let steered = steer(&mut acp, "Also say BANANA.");
     let steered = only_write(&steered).clone();
     acp.receive(reply(&first, json!({"stopReason": "end_turn"})))
         .unwrap();
@@ -2649,7 +2784,7 @@ fn a_steer_waiting_to_be_read_cannot_be_removed_or_moved() {
     let mut acp = adapter(&[], None);
     ready(&mut acp);
     prompt(&mut acp, "hold");
-    let step = acp.command(send("more", PromptMode::Steer)).unwrap();
+    let step = steer(&mut acp, "more");
     let id = queue_listing(&step).unwrap()[0].0.to_owned();
     let step = acp
         .command(Command::RemoveQueued { id: id.clone() })
@@ -2675,8 +2810,7 @@ fn a_steer_sent_before_the_response_shows_is_read_by_the_next_one() {
     let mut acp = adapter(&[], None);
     let session = ready(&mut acp);
     prompt(&mut acp, "Fix the build.");
-    acp.command(send("Use the release profile.", PromptMode::Steer))
-        .unwrap();
+    steer(&mut acp, "Use the release profile.");
     let frames = [
         json!({"sessionUpdate": "agent_message_chunk",
             "content": {"type": "text", "text": "Looking at the error."}}),
@@ -2720,8 +2854,7 @@ fn usage_while_the_agent_waits_on_its_tools_reads_no_steer() {
             "title": "https://example.com/notes", "status": "in_progress"}),
     ))
     .unwrap();
-    acp.command(send("Only the last release.", PromptMode::Steer))
-        .unwrap();
+    steer(&mut acp, "Only the last release.");
     let step = acp.receive(usage()).unwrap();
     assert!(user_texts(&step).is_empty());
     assert_eq!(queue_texts(&acp).len(), 1);
@@ -2758,8 +2891,7 @@ fn a_response_that_goes_on_from_a_command_reads_the_steer_it_waited_under() {
             "title": "cargo build", "status": "in_progress"}),
     ))
     .unwrap();
-    acp.command(send("Use the release profile.", PromptMode::Steer))
-        .unwrap();
+    steer(&mut acp, "Use the release profile.");
     let step = acp.receive(usage()).unwrap();
     assert_eq!(user_texts(&step), ["Use the release profile."]);
     assert!(queue_texts(&acp).is_empty());
@@ -2787,8 +2919,7 @@ fn usage_while_only_subagents_work_reads_no_steer() {
         invoke(call, "File Lister", "List the files.", "in_progress"),
     ))
     .unwrap();
-    acp.command(send("Only the source files.", PromptMode::Steer))
-        .unwrap();
+    steer(&mut acp, "Only the source files.");
     acp.receive(update(
         &session,
         invoke(call, "File Lister", "List the files.", "completed"),
@@ -2860,9 +2991,7 @@ fn a_steer_never_splits_the_reply_it_was_sent_during() {
     take(&acp.receive(say("step-3", "Status: the build is ")).unwrap());
     // The subagent's usage, reported on the parent's session mid-reply.
     take(&acp.receive(usage()).unwrap());
-    let steered = acp
-        .command(send("And the tests?", PromptMode::Steer))
-        .unwrap();
+    let steered = steer(&mut acp, "And the tests?");
     assert_eq!(
         queue_timing(&steered),
         Some(vec![("And the tests?", chat::QueueDelivery::WithAgent)])
@@ -2930,8 +3059,7 @@ fn a_steer_waits_out_a_reply_whose_thinking_shares_its_message_id() {
         .unwrap(),
     );
     take(acp.receive(usage()).unwrap());
-    acp.command(send("And the tests?", PromptMode::Steer))
-        .unwrap();
+    steer(&mut acp, "And the tests?");
     take(
         acp.receive(chunk(
             "agent_message_chunk",
@@ -2975,8 +3103,7 @@ fn words_after_a_call_read_a_steer_even_under_the_same_message_id() {
             "title": "cargo build", "status": "in_progress"}),
     ))
     .unwrap();
-    acp.command(send("Use the release profile.", PromptMode::Steer))
-        .unwrap();
+    steer(&mut acp, "Use the release profile.");
     let step = acp
         .receive(update(
             &session,
@@ -3011,8 +3138,7 @@ fn a_tool_only_response_while_a_subagent_works_reads_the_steer_at_its_call() {
         invoke(call, "File Lister", "List the files.", "in_progress"),
     ))
     .unwrap();
-    acp.command(send("Only the source files.", PromptMode::Steer))
-        .unwrap();
+    steer(&mut acp, "Only the source files.");
     acp.receive(update(
         &session,
         invoke(call, "File Lister", "List the files.", "completed"),
@@ -3057,9 +3183,7 @@ fn a_turn_that_does_not_finish_returns_an_unread_steer_held() {
         ))
         .unwrap();
         acp.command(send("queued", PromptMode::Queue)).unwrap();
-        let steered = acp
-            .command(send("Only the unit tests.", PromptMode::Steer))
-            .unwrap();
+        let steered = steer(&mut acp, "Only the unit tests.");
         let steered = only_write(&steered).clone();
         acp.receive(reply(&first, json!({"stopReason": "end_turn"})))
             .unwrap();
@@ -3096,7 +3220,7 @@ fn an_unread_steer_is_recovered_held_when_the_agent_exits() {
     ready(&mut acp);
     prompt(&mut acp, "hold");
     acp.command(send("queued", PromptMode::Queue)).unwrap();
-    acp.command(send("steered", PromptMode::Steer)).unwrap();
+    steer(&mut acp, "steered");
     let recovered = acp.recovery_queue().unwrap();
     assert_eq!(
         recovered
@@ -3142,9 +3266,7 @@ fn a_courier_steer_is_delivered_when_the_agent_reads_it() {
     ))
     .unwrap();
     assert!(acp.courier_steers());
-    let step = acp
-        .courier_steer(courier("From the lead: stop early."))
-        .unwrap();
+    let step = courier_steer(&mut acp, "From the lead: stop early.");
     assert_eq!(
         prompt_texts(only_write(&step)),
         ["From the lead: stop early."]
@@ -3155,7 +3277,7 @@ fn a_courier_steer_is_delivered_when_the_agent_reads_it() {
     assert!(!acp.courier_steers(), "one at a time");
     assert!(acp.take_courier_steer().is_none());
     // Steered by the reader too, theirs alone is listed.
-    let step = acp.command(send("mine", PromptMode::Steer)).unwrap();
+    let step = steer(&mut acp, "mine");
     assert_eq!(queue_listing(&step).unwrap().len(), 1);
     assert_eq!(acp.recovery_queue().unwrap().len(), 1);
     acp.receive(update(
@@ -3196,7 +3318,7 @@ fn a_courier_steer_the_agent_never_read_goes_back_to_the_courier() {
                 "content": {"type": "text", "text": "Running them."}}),
         ))
         .unwrap();
-        let steered = acp.courier_steer(courier("From the lead.")).unwrap();
+        let steered = courier_steer(&mut acp, "From the lead.");
         let steered = only_write(&steered).clone();
         acp.receive(reply(&first, json!({"stopReason": "end_turn"})))
             .unwrap();
@@ -3237,7 +3359,7 @@ fn a_refused_courier_steer_is_refused_and_leaves_the_queue_alone() {
     ))
     .unwrap();
     acp.command(send("queued", PromptMode::Queue)).unwrap();
-    let steered = acp.courier_steer(courier("From the lead.")).unwrap();
+    let steered = courier_steer(&mut acp, "From the lead.");
     let steered = only_write(&steered).clone();
     let step = acp
         .receive(json!({"jsonrpc": "2.0", "id": steered["id"],
@@ -3265,7 +3387,7 @@ fn a_stopped_steered_turn_ends_with_its_first_cancelled_reply() {
         let mut acp = adapter(&[], None);
         ready(&mut acp);
         let first = prompt(&mut acp, "hold");
-        let steered = acp.command(send("more", PromptMode::Steer)).unwrap();
+        let steered = steer(&mut acp, "more");
         let second = only_write(&steered);
         acp.command(Command::Interrupt).unwrap();
         assert!(acp.command(send("again", PromptMode::Steer)).is_err());
@@ -4761,7 +4883,7 @@ fn a_correlated_runs_turn_is_never_steered() {
         .unwrap();
     assert_eq!(steering(&started), Some((false, false)));
     let request = only_write(&started).clone();
-    let step = acp.command(send("mine", PromptMode::Steer)).unwrap();
+    let step = steer(&mut acp, "mine");
     assert!(step.writes.is_empty(), "{:?}", step.writes);
     let refused = acp.command(Command::SendQueuedNow).unwrap_err();
     assert!(refused.contains("when the turn ends"), "{refused}");
@@ -4791,7 +4913,7 @@ fn a_stopped_correlated_run_gives_steering_back() {
         )
         .unwrap();
     let request = only_write(&started).clone();
-    acp.command(send("mine", PromptMode::Steer)).unwrap();
+    steer(&mut acp, "mine");
     let stopping = acp.command(Command::Interrupt).unwrap();
     assert!(stopping.events.contains(&Event::Status {
         busy: true,
@@ -7709,7 +7831,7 @@ fn tracked_compaction_distinguishes_acp_prompt_completion_from_compaction() {
     );
 
     acp.tracked_compaction().unwrap();
-    let steer = only_write(&acp.command(send("wait", PromptMode::Steer)).unwrap()).clone();
+    let steer = only_write(&steer(&mut acp, "wait")).clone();
     acp.command(Command::Interrupt).unwrap();
     let cancelled = acp
         .receive(reply(&steer, json!({"stopReason":"cancelled"})))

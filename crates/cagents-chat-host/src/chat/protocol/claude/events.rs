@@ -1127,6 +1127,7 @@ impl Claude {
                 }
             }
             "result" => {
+                let failed = reports_failure(&frame);
                 // A delegated result still carries scoped permission evidence,
                 // even though it must never settle the parent turn.
                 for denial in frame["permission_denials"]
@@ -1157,7 +1158,7 @@ impl Claude {
                     };
                     let status = if self.ended_agent(parent) == Some(ToolStatus::Stopped) {
                         ToolStatus::Stopped
-                    } else if frame["is_error"].as_bool() == Some(true) {
+                    } else if failed {
                         ToolStatus::Failed
                     } else if self.waiting_agents.contains(parent) {
                         // Its turn ending is what put it in this state, and
@@ -1210,7 +1211,7 @@ impl Claude {
                     if !self.agent_tool(parent) {
                         self.represented_agents.set(parent, status);
                     }
-                    if frame["is_error"].as_bool() == Some(true) && !detail.is_empty() {
+                    if failed && !detail.is_empty() {
                         step.events.push(Event::SubagentItem {
                             id: parent.into(),
                             item: child_failure_item(&frame, "result-error", detail.clone()),
@@ -1240,7 +1241,7 @@ impl Claude {
                 // could not be shown. The private content itself stays omitted.
                 if std::mem::take(&mut self.turn_unsupported_content)
                     && !std::mem::take(&mut self.turn_visible_content)
-                    && frame["is_error"] != true
+                    && !failed
                 {
                     step.events.push(Event::Item(unsupported_content_item(
                         frame["uuid"]
@@ -1270,7 +1271,7 @@ impl Claude {
                 }
                 let can_suggest = !made_way
                     && frame["parent_tool_use_id"].is_null()
-                    && frame["is_error"] != true
+                    && !failed
                     && frame["subtype"] == "success"
                     && self.interruption.is_none()
                     && !self.stop_marked
@@ -1294,17 +1295,16 @@ impl Claude {
                     format!("{result_id}:stopped"),
                     frame["command_uuid"].as_str(),
                 );
-                let mut result_error =
-                    (frame["is_error"] == true && !stopped && !made_way).then(|| {
-                        let errors = content_text(&frame["errors"]);
-                        if !errors.is_empty() {
-                            errors
-                        } else if !string(&frame, "result").is_empty() {
-                            string(&frame, "result").into()
-                        } else {
-                            format!("Claude result: {}", string(&frame, "subtype"))
-                        }
-                    });
+                let mut result_error = (failed && !stopped && !made_way).then(|| {
+                    let errors = content_text(&frame["errors"]);
+                    if !errors.is_empty() {
+                        errors
+                    } else if !string(&frame, "result").is_empty() {
+                        string(&frame, "result").into()
+                    } else {
+                        format!("Claude result: {}", string(&frame, "subtype"))
+                    }
+                });
                 result_error = self.login.closing(result_error);
                 if self.tracked_compaction.as_ref().is_some_and(|compaction| {
                     frame["command_uuid"]
@@ -1317,7 +1317,7 @@ impl Claude {
                     };
                     step.compaction = Some(if stopped || made_way {
                         Failed("Claude compaction was interrupted".into())
-                    } else if frame["is_error"] == true {
+                    } else if failed {
                         let errors = content_text(&frame["errors"]);
                         let detail = if !errors.is_empty() {
                             errors
@@ -1356,7 +1356,7 @@ impl Claude {
                     let key = Some(format!("claude:{result_id}"));
                     let outcome = if stopped {
                         Kind::Cancelled
-                    } else if frame["is_error"].as_bool() == Some(true) && !made_way {
+                    } else if failed && !made_way {
                         Kind::Failed
                     } else {
                         Kind::Succeeded
@@ -1370,7 +1370,7 @@ impl Claude {
                     let awaiting_stop = interruption == Some(StopProgress::Pending) && !stopped;
                     if awaiting_stop
                         && cut_short(&frame)
-                        && (frame["is_error"] == true || frame["terminal_reason"].is_string())
+                        && (failed || frame["terminal_reason"].is_string())
                     {
                         self.deferred_attention.insert(
                             self.attention_generation,

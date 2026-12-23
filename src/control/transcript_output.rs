@@ -67,6 +67,8 @@ pub fn read_run(output: &str) -> Option<crate::chat::coordination::Run> {
         Some(state) => (state, true),
         None => (state, false),
     };
+    // How its provider ended can follow: `Failed (exit 3)`.
+    let state = state.split_once(" (").map_or(state, |(state, _)| state);
     use crate::agent_execution::State;
     let state = [
         State::Accepted,

@@ -33,29 +33,17 @@ pub(super) fn bind_chat_account(
     recipe: &mut LaunchRecipe,
     account: &Account,
 ) -> Result<(), String> {
-    let names = account::credential_overrides(account.provider);
-    recipe
-        .environment
-        .retain(|name, _| !names.contains(&name.as_str()));
-    recipe
-        .unset_environment
-        .retain(|name| !names.contains(&name.as_str()));
-    recipe.unset_environment.extend(
-        account
-            .credential_overrides()
-            .iter()
-            .map(|name| (*name).to_owned()),
-    );
     if crate::device::is_remote()
         && matches!(account.home, account::AccountHome::System)
         && let Some(variable) = account::home_variable(account.provider)
     {
         // The owning device resolves its system home when it hasn't reported it.
+        account.bind_credentials(recipe);
         recipe.environment.remove(variable);
         recipe.unset_environment.remove(variable);
         return Ok(());
     }
-    account.bind_home(recipe)
+    account.bind_launch(recipe)
 }
 
 /// What a draft for `provider` shows before anything runs: the models the
@@ -114,39 +102,53 @@ pub(super) fn draft_permission_modes(provider: Provider) -> Vec<String> {
 /// across saved drafts and shared windows, without exporting it on launch.
 pub(super) const REMEMBERED_DRAFT_PERMISSION: &str = "CAGENTS_REMEMBERED_DRAFT_PERMISSION";
 
-/// Sets the new draft `session` to start in `mode`, if a draft of its
-/// provider offers it and the launch then reads as that mode, so the composer
-/// shows what will run. Otherwise the provider's own default stays.
+/// Sets the new draft `session` to start in `mode`, what new chats of its
+/// provider start in, so the composer shows what will run. A mode its
+/// provider doesn't offer gives way to the nearest stricter one it does.
+/// With none, the draft keeps `mode` unresolved and can't be sent until the
+/// person chooses.
 ///
 /// For Claude and Codex, managed-policy and provider-config checks run off the
 /// UI thread via [`Cagents::read_draft_permission`] and
 /// [`Cagents::check_local_draft_start`] rather than blocking draft creation.
 pub(super) fn start_in_permission_mode(session: &mut chat::Session, mode: Option<&str>) {
     let provider = session.launch.provider;
-    let Some(mode) = mode.filter(|mode| {
-        draft_permission_modes(provider)
-            .iter()
-            .any(|offered| offered == mode)
-    }) else {
+    let offered = draft_permission_modes(provider);
+    let Some(mode) = mode.filter(|_| !offered.is_empty()) else {
         return;
     };
-    if matches!(provider, Provider::Claude | Provider::Codex) {
-        session
-            .launch
-            .recipe
-            .environment
-            .insert(REMEMBERED_DRAFT_PERMISSION.into(), mode.into());
-        clear_draft_permission_override(&mut session.launch.recipe, provider);
-        return;
+    let starts_in = if offered.iter().any(|offered| offered == mode) {
+        Some(mode)
+    } else {
+        crate::agent_execution::permission::nearest_stricter(provider, mode, &offered)
+    };
+    if let Some(mode) = starts_in
+        && !matches!(provider, Provider::Claude | Provider::Codex)
+    {
+        let mut recipe = session.launch.recipe.clone();
+        set_draft_permission_mode(&mut recipe, provider, mode);
+        if matches!(
+            recipe_permission_mode(&recipe, provider),
+            PermissionPreview::Known(Some(read)) if read == mode
+        ) {
+            session.launch.recipe = recipe;
+            return;
+        }
     }
-    let mut recipe = session.launch.recipe.clone();
-    set_draft_permission_mode(&mut recipe, provider, mode);
-    if matches!(
-        recipe_permission_mode(&recipe, provider),
-        PermissionPreview::Known(Some(read)) if read == mode
-    ) {
-        session.launch.recipe = recipe;
-    }
+    session.launch.recipe.environment.insert(
+        REMEMBERED_DRAFT_PERMISSION.into(),
+        starts_in.unwrap_or(mode).into(),
+    );
+    clear_draft_permission_override(&mut session.launch.recipe, provider);
+}
+
+/// Whether the mode `remembered` for a draft of `provider` is one it doesn't
+/// offer, and nothing it does is known to be as strict, so the person has to
+/// choose (see [`start_in_permission_mode`]).
+pub(super) fn must_choose_draft_permission(provider: Provider, remembered: &str) -> bool {
+    !draft_permission_modes(provider)
+        .iter()
+        .any(|offered| offered == remembered)
 }
 
 pub(super) fn clear_draft_permission_override(recipe: &mut LaunchRecipe, provider: Provider) {
@@ -154,6 +156,29 @@ pub(super) fn clear_draft_permission_override(recipe: &mut LaunchRecipe, provide
         Provider::Claude => chat::clear_claude_permission_mode(recipe),
         Provider::Codex => clear_codex_draft_permission_mode(recipe),
         Provider::Antigravity | Provider::Muse | Provider::Omp => {}
+    }
+}
+
+impl Runtime {
+    /// Whether this draft can't start until the person chooses its
+    /// permissions: nothing it may start in is as strict as the mode new
+    /// chats were to start in. One still being checked isn't there yet.
+    pub(super) fn must_choose_permission_mode(&self) -> bool {
+        let provider = self.session.launch.provider;
+        let preview = &self.draft_permission;
+        self.is_draft()
+            && self.chosen_permission_mode().is_none()
+            && self
+                .session
+                .launch
+                .recipe
+                .environment
+                .get(REMEMBERED_DRAFT_PERMISSION)
+                .is_some_and(|mode| {
+                    must_choose_draft_permission(provider, mode)
+                        || preview.pending.is_none()
+                            && preview.device_allows_preference == Some(false)
+                })
     }
 }
 
@@ -179,27 +204,10 @@ pub(super) fn resolve_local_draft_permission(
     let started = Instant::now();
     let mut clean = recipe.clone();
     clear_draft_permission_override(&mut clean, provider);
-    let apply_remembered = !chat::draft_permission::forbids_mode(&clean, provider, requested);
-    let resolution = if apply_remembered {
-        LocalDraftPermissionResolution {
-            mode: Some(requested.to_owned()),
-            apply_remembered: true,
-            claude_configured_default: None,
-        }
-    } else {
-        let claude_configured_default = (provider == Provider::Claude)
-            .then(|| chat::claude_configured_default_mode(&clean))
-            .flatten();
-        if let Some(mode) = claude_configured_default.as_deref() {
-            chat::apply_claude_permission_mode(&mut clean, mode);
-        }
-        let mode = draft_permission_mode(&clean, provider)
-            .filter(|fallback| !chat::draft_permission::forbids_mode(&clean, provider, fallback));
-        LocalDraftPermissionResolution {
-            mode,
-            apply_remembered: false,
-            claude_configured_default,
-        }
+    let mode = chat::draft_permission::chosen_or_stricter(&clean, provider, requested);
+    let resolution = LocalDraftPermissionResolution {
+        apply_remembered: mode.is_some(),
+        mode,
     };
     #[cfg(debug_assertions)]
     {
@@ -369,6 +377,10 @@ pub(super) fn clear_codex_draft_permission_mode(recipe: &mut LaunchRecipe) {
     }
     recipe.arguments = arguments;
 }
+
+/// What a draft says when it was sent with no permission mode as strict as
+/// the one new chats start in.
+pub(super) const CHOOSE_PERMISSION_MODE: &str = "Choose this chat's permissions to start it. The ones new chats start with aren't available here, and nothing available is known to be as strict.";
 
 /// The words a chat whose first message is still waiting to be sent refuses
 /// to be left with.

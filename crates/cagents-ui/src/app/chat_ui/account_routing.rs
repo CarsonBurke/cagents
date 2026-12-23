@@ -1,19 +1,18 @@
 use super::*;
 
-/// The model and effort last chosen for `provider`, unless a launch in this
-/// window has refused that model since.
+/// The model and effort `defaults` start `provider` on, unless a launch in
+/// this window has refused that model since.
 fn remembered_model<'a>(
-    settings: &'a AppSettings,
+    defaults: &'a crate::new_agents::Defaults,
     rejected: &HashMap<Provider, String>,
     provider: Provider,
 ) -> Option<(&'a str, Option<&'a str>)> {
-    settings
-        .chat_model_preference(provider)
-        .filter(|(model, _)| {
-            rejected
-                .get(&provider)
-                .is_none_or(|refused| refused != model)
-        })
+    let choice = defaults.choice(provider)?;
+    let model = choice.model.as_deref()?;
+    rejected
+        .get(&provider)
+        .is_none_or(|refused| refused != model)
+        .then_some((model, choice.reasoning.as_deref()))
 }
 
 impl Runtime {
@@ -458,8 +457,8 @@ impl Cagents {
             .unwrap_or_default();
         let movable = self.project_leaves_account(provider, &directory);
         let remembered_mode = self
-            .settings
-            .chat_permission_mode(provider)
+            .new_chat_defaults()
+            .chosen_permission_mode(provider)
             .map(str::to_owned);
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
@@ -508,6 +507,7 @@ impl Cagents {
         runtime.snapshot = Arc::new(snapshot);
         runtime.completion.restart(true);
         if let Some(session) = &moved {
+            runtime.draft_mode_chosen = false;
             runtime.set_session(session.clone());
             runtime.error = None;
         }
@@ -522,9 +522,12 @@ impl Cagents {
             runtime.release_start_block();
         }
         let remember = self.remember_chat_model(provider, model, reasoning);
-        if moved.is_some() {
+        let remember_harness = if moved.is_some() {
             self.clear_chat_account_recovery(target.card);
-        }
+            self.remember_chat_harness(provider)
+        } else {
+            Task::none()
+        };
         self.replace_chat_conversation(target.card, session);
         let skills = if moved.is_some() {
             self.load_draft_details(target)
@@ -533,6 +536,7 @@ impl Cagents {
         };
         Task::batch([
             remember,
+            remember_harness,
             skills,
             self.save_snapshot_soon(),
             iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))
@@ -541,7 +545,8 @@ impl Cagents {
     }
 
     /// Starts the next conversation of `provider` on `model` at `reasoning`,
-    /// or on the provider's default where no model is named.
+    /// or on the provider's default where no model is named, unless new ones
+    /// start with defaults set for them.
     pub(super) fn remember_chat_model(
         &mut self,
         provider: Provider,
@@ -549,20 +554,17 @@ impl Cagents {
         reasoning: Option<String>,
     ) -> Task<Message> {
         self.chat_ui.rejected_draft_models.remove(&provider);
+        if !self.remembers_chat_choices() {
+            return Task::none();
+        }
         self.settings
             .set_chat_model_preference(provider, model, reasoning);
         self.save_chat_preference(crate::settings::ChatPreference::Model(provider))
     }
 
-    pub(in crate::app) fn observe_chat_model_preferences(&mut self, settings: &AppSettings) {
-        self.chat_ui.rejected_draft_models.retain(|provider, _| {
-            self.settings.chat_model_preference(*provider)
-                == settings.chat_model_preference(*provider)
-        });
-    }
-
     /// Starts new conversations of `provider` in `mode`, which the reader
-    /// chose for one of its conversations. Plan mode is a stance taken for
+    /// chose for one of its conversations, unless they start with defaults
+    /// set for them. Plan mode is a stance taken for
     /// one task, and leaving it returns to the mode it replaced, so a new
     /// conversation never starts in it. Nor does an approval and sandbox
     /// pair a Codex thread was already running in, which a draft doesn't
@@ -572,7 +574,8 @@ impl Cagents {
         provider: Provider,
         mode: &str,
     ) -> Task<Message> {
-        if mode == PLAN_MODE
+        if !self.remembers_chat_choices()
+            || mode == PLAN_MODE
             || provider == Provider::Codex
                 && !draft_permission_modes(provider)
                     .iter()
@@ -584,16 +587,17 @@ impl Cagents {
         self.save_chat_preference(crate::settings::ChatPreference::PermissionMode(provider))
     }
 
-    /// Puts the new, unconfigured draft `session` in the permission mode last
-    /// chosen for its provider. A mode its provider no longer offers, or its
-    /// launch cannot take, leaves the provider's own default.
+    /// Puts the new, unconfigured draft `session` in the permission mode new
+    /// conversations of its provider start in; see
+    /// [`start_in_permission_mode`].
     pub(super) fn start_in_remembered_permission_mode(&self, session: &mut chat::Session) {
-        let mode = self.settings.chat_permission_mode(session.launch.provider);
+        let defaults = self.new_chat_defaults();
+        let mode = defaults.chosen_permission_mode(session.launch.provider);
         start_in_permission_mode(session, mode);
     }
 
     /// What a new draft of `provider` launched as `recipe` shows: the models
-    /// its account can choose from, and the one last chosen among them.
+    /// its account can choose from, and the one new ones start on among them.
     pub(super) fn chat_draft_snapshot(
         &self,
         provider: Provider,
@@ -604,14 +608,14 @@ impl Cagents {
         let models = catalog
             .map(|catalog| catalog.models.clone())
             .unwrap_or_default();
-        let (model, reasoning) = remembered_model(
-            &self.settings,
-            &self.chat_ui.rejected_draft_models,
-            provider,
-        )
-        .map_or((None, None), |(model, reasoning)| {
-            supported_draft_preference(provider, catalog, model, reasoning)
-        });
+        let defaults = self.new_chat_defaults();
+        let (model, reasoning) =
+            remembered_model(&defaults, &self.chat_ui.rejected_draft_models, provider).map_or(
+                (None, None),
+                |(model, reasoning)| {
+                    supported_draft_preference(provider, catalog, model, reasoning)
+                },
+            );
         draft_snapshot(
             provider,
             models,
@@ -632,7 +636,7 @@ impl Cagents {
             return None;
         }
         remembered_model(
-            &self.settings,
+            &self.new_chat_defaults(),
             &self.chat_ui.rejected_draft_models,
             provider,
         )
@@ -643,9 +647,10 @@ impl Cagents {
     /// Suppress it here without clearing the person's shared preference.
     pub(super) fn reject_draft_model(&mut self, provider: Provider, model: &str) {
         if self
-            .settings
-            .chat_model_preference(provider)
-            .is_some_and(|(remembered, _)| remembered == model)
+            .new_chat_defaults()
+            .choice(provider)
+            .and_then(|choice| choice.model.as_deref())
+            .is_some_and(|remembered| remembered == model)
         {
             self.chat_ui
                 .rejected_draft_models
@@ -1204,6 +1209,7 @@ impl Cagents {
         let receipt = waiting.receipt.clone();
         let deadline = waiting.deadline;
         self.chat_ui.routing_sends.insert(target, waiting);
+        self.note_send_waits(target.card, true);
         Some(Task::batch([
             refresh,
             cosmic::task::future(async move {
@@ -1296,13 +1302,25 @@ impl Cagents {
             .routing_sends
             .remove(&target)
             .expect("matching send");
+        self.note_send_waits(target.card, false);
         // Only this generation of the visible chat surface can send. A
         // device switch opens another window process with its own target.
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&target.card) else {
             return Task::none();
         };
-        if runtime.target != target
-            || runtime.revision != send.revision
+        if runtime.target != target {
+            // Such as one the daemon moved to another account meanwhile.
+            let target = runtime.target;
+            if !runtime.composer_has_draft() {
+                return Task::none();
+            }
+            return self.decline_send(
+                target,
+                SendRefusal::StaleComposer,
+                "The conversation changed while checking usage. Your message is kept. Press Send again.",
+            );
+        }
+        if runtime.revision != send.revision
             || runtime.snapshot.turn_generation != send.turn_generation
         {
             return Task::none();
@@ -1865,12 +1883,7 @@ impl Cagents {
             return Task::none();
         };
         let source = source.clone();
-        let mut replacement = source.clone();
-        replacement.native_continuity = chat::NativeContinuity::ReconnectOnly;
-        replacement.reset_owned_codex_listener();
-        replacement.id = TerminalId::new();
-        replacement.proof = None;
-        replacement.terminal = None;
+        let mut replacement = source.account_successor();
         if let Err(error) = bind_chat_account(&mut replacement.launch.recipe, &account) {
             self.say_in_chat(
                 card,
@@ -2046,6 +2059,7 @@ impl Cagents {
                 ),
                 _ => chat::failure::delivery::ACCOUNT_SWITCH_UNREACHED.to_owned(),
             });
+            runtime.keep_refused_send();
         }
         // As a wake read now would have left it.
         let session = runtime.session.clone();
@@ -2124,7 +2138,22 @@ impl Cagents {
         Task::none()
     }
 
+    /// Tells the daemon whether `card`'s message waits for an account, so it
+    /// asks the conversation nothing ahead of it.
+    fn note_send_waits(&mut self, card: CardId, waits: bool) {
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card)
+            && runtime.send_waits != waits
+        {
+            runtime.send_waits = waits;
+            if waits {
+                runtime.note_written();
+            }
+            let _ = runtime.present();
+        }
+    }
+
     pub(super) fn forget_routing_send(&mut self, card: CardId) {
+        self.note_send_waits(card, false);
         self.chat_ui
             .routing_sends
             .retain(|target, _| target.card != card);
@@ -2286,7 +2315,13 @@ impl Cagents {
     /// the composer says why, where Enter or Send was pressed; an empty one
     /// has nothing to explain, so the refusal is only recorded.
     pub(super) fn refuse_send(&mut self, target: Target) -> bool {
-        let Some((reason, note)) = self.chat_send_refusal(target) else {
+        let refusal = self.chat_send_refusal(target);
+        if let Some(runtime) = self.chat_runtime_mut(target) {
+            // One with something to keep is marked below.
+            runtime.send_refused = false;
+            let _ = runtime.present();
+        }
+        let Some((reason, note)) = refusal else {
             return false;
         };
         if self
@@ -2549,7 +2584,9 @@ impl Cagents {
     }
 
     pub(super) fn load_draft_permission(&mut self, target: Target) -> Task<Message> {
-        self.read_draft_permission(target, false)
+        let read = self.read_draft_permission(target, false);
+        self.note_draft_stand_ins(Some(target.card));
+        read
     }
 
     pub(super) fn read_draft_permission(&mut self, target: Target, refresh: bool) -> Task<Message> {
@@ -2562,11 +2599,16 @@ impl Cagents {
         let provider = runtime.session.launch.provider;
         let recipe = &runtime.session.launch.recipe;
         let device = crate::device::is_remote();
-        let inherited = matches!(provider, Provider::Claude | Provider::Codex)
-            .then(|| recipe.environment.get(REMEMBERED_DRAFT_PERMISSION))
-            .flatten()
-            .cloned();
+        let inherited = recipe.environment.get(REMEMBERED_DRAFT_PERMISSION).cloned();
         let preview = &mut runtime.draft_permission;
+        if inherited
+            .as_deref()
+            .is_some_and(|mode| must_choose_draft_permission(provider, mode))
+        {
+            Arc::make_mut(&mut runtime.snapshot).permission_mode = None;
+            preview.select(provider, recipe, None);
+            return Task::none();
+        }
         let same_recipe = preview.matches(provider, recipe);
         if same_recipe && (!refresh || preview.pending.is_some()) {
             // A model choice can replace the draft snapshot without changing its recipe.
@@ -2739,8 +2781,8 @@ impl Cagents {
                 _ => None,
             })
             .collect();
+        let defaults = self.new_chat_defaults();
         let catalogs = &self.account_ui;
-        let settings = &self.settings;
         let checkpoints = &self.chat_ui.draft_checkpoints;
         let rejected = &self.chat_ui.rejected_draft_models;
         for (card, runtime) in &mut self.cards {
@@ -2771,7 +2813,7 @@ impl Cagents {
                     .as_ref()
                     .is_some_and(|(wanted_by, model, _)| {
                         *wanted_by != provider
-                            || remembered_model(settings, rejected, provider)
+                            || remembered_model(&defaults, rejected, provider)
                                 .is_none_or(|(remembered, _)| remembered != model)
                     })
             {
@@ -2813,7 +2855,7 @@ impl Cagents {
                     .clone_from(&catalog.models);
             }
         }
-        self.note_unlisted_models(None);
+        self.note_draft_stand_ins(None);
     }
 
     /// Says at each draft, or only at `card`'s, that the account it would
@@ -2821,7 +2863,7 @@ impl Cagents {
     /// was moved to puts its default in place of a model it only remembered.
     /// Either is taken back once it no longer holds. It depends on what each
     /// account lists and has left, the reader's default, and the draft.
-    pub(in crate::app) fn note_unlisted_models(&mut self, card: Option<CardId>) {
+    pub(super) fn note_unlisted_models(&mut self, card: Option<CardId>) {
         let now = crate::chat::now_ms().unwrap_or_default();
         let note = |runtime: &Runtime| {
             let launch = &runtime.session.launch;
@@ -2917,12 +2959,11 @@ impl Cagents {
         if (provider == Provider::Antigravity
             || previous.launch.provider == Provider::Antigravity
             || runtime.inherits_remembered_draft_permission()
-            || (matches!(previous.launch.provider, Provider::Claude | Provider::Codex)
-                && previous
-                    .launch
-                    .recipe
-                    .environment
-                    .contains_key(REMEMBERED_DRAFT_PERMISSION)))
+            || previous
+                .launch
+                .recipe
+                .environment
+                .contains_key(REMEMBERED_DRAFT_PERMISSION))
             && previous.launch.recipe != session.launch.recipe
         {
             runtime.cancel_deferred_send();
@@ -2937,6 +2978,7 @@ impl Cagents {
             // Pickers listed the earlier provider's choices, and this window
             // picked none of the new provider's.
             runtime.draft_model_chosen = false;
+            runtime.draft_mode_chosen = false;
             runtime.model_picker = None;
             runtime.close_account_picker();
             runtime.permission_picker = false;

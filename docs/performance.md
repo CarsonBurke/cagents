@@ -1075,6 +1075,13 @@ The remaining wakeups are that sweeper's 8 s ceiling, about one per actor every
 7.6 s: cgroup v2 has no fork notification, so the sweep is what finds a command
 started without an announcement.
 
+An idle Claude chat out of sight also looks for a new title in its transcript:
+within 30 s until it has been idle for half an hour, then within a sixtieth of
+the time idle, up to 10 minutes. Those waits leave a third of their length as
+timer slack. A file watch would need no timer, but the user has 128 or 256
+inotify instances for all their apps, and each chat is a process that would
+hold its own.
+
 ## Idle Codex app-servers
 
 On Linux, affected Codex versions watch the nearest existing parent of

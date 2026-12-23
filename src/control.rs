@@ -95,6 +95,8 @@ const CHAT_CLOSE_TIMEOUT: Duration = crate::chat::INTERRUPT_TIMEOUT
 /// then waits for them to be collected, for at most ten seconds in all.
 const LOST_PROCESSES_TIMEOUT: Duration = Duration::from_secs(20);
 const RETAINED_CHAT_CLOSE_TIMEOUT: Duration = Duration::from_secs(75);
+/// How often to ask whether a conversation has changed accounts yet.
+const MOVE_POLL: Duration = Duration::from_millis(250);
 const SNAPSHOT_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 /// A device streams the attachment replay, potentially including a full grid
 /// and event history, over SSH. Keep the whole command bounded on that link.
@@ -187,7 +189,8 @@ pub enum ControlError {
     },
     /// A busy refusal reads as the daemon's own sentence, without the
     /// rejected-with-a-code framing that makes it look like a fault: it is
-    /// a wait-and-retry (`is_daemon_busy`), and nothing was admitted.
+    /// a wait-and-retry (`is_daemon_busy`), and nothing was admitted. A
+    /// stopping daemon's refusal likewise says all there is.
     #[error("{}", remote_display(*.code, .message, *.retryable))]
     Remote {
         code: ProtocolErrorCode,
@@ -266,6 +269,8 @@ pub fn remote_display(code: ProtocolErrorCode, message: &str, retryable: bool) -
     if Refusal::from_class(crate::terminal_ipc::FailureClass::new(code, retryable)).is_some()
         || crate::agent_execution::concurrency::LimitReached::recognize(message, retryable)
             .is_some()
+        || (code.legacy_code() == ProtocolErrorCode::TerminalUnavailable
+            && message.starts_with(crate::terminal_ipc::DAEMON_DRAINING))
     {
         message.to_owned()
     } else {
@@ -2204,6 +2209,35 @@ impl ControlClient {
             self.attached_chats.remove(&chat_id);
         }
         closed.map_err(|error| ChatCloseError { error, sent })
+    }
+
+    /// Closes the conversation that ran as `chat_id` where it went when it
+    /// changed accounts by itself, waiting for a move that is under way. One
+    /// the daemon moved nowhere is refused, and stays as it is. Also returns
+    /// whether it was on its way: refused after that, it runs where it did.
+    pub fn close_moved_chat(
+        &mut self,
+        chat_id: crate::model::TerminalId,
+    ) -> (Result<(), ControlError>, bool) {
+        let mut waited = false;
+        let until = Instant::now() + RETAINED_CHAT_CLOSE_TIMEOUT;
+        loop {
+            let closed = self.request_with_deadline(
+                ClientRequest::ChatClose { chat_id },
+                Instant::now() + CHAT_CLOSE_TIMEOUT,
+            );
+            let closed = match closed {
+                Ok(ServerResponse::ChatClosed { .. }) => Ok(()),
+                Ok(response) => Err(unexpected_response("a native chat close", &response)),
+                Err(error) if error.is_daemon_busy() && Instant::now() < until => {
+                    waited = true;
+                    std::thread::sleep(MOVE_POLL);
+                    continue;
+                }
+                Err(error) => Err(error),
+            };
+            return (closed, waited);
+        }
     }
 
     pub fn begin_chat_close(

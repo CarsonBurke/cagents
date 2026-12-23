@@ -101,11 +101,19 @@ fn asked(questions: &[Question<'_>]) -> Option<String> {
         })
         .filter(|asking| !asking.is_empty())
         .unwrap_or(first);
-    let mut asked = headline(asking);
+    let mut asked = quoted(headline(asking));
     if questions.len() > 1 {
         asked.push_str(&format!(" (+{} more)", questions.len() - 1));
     }
     Some(asked)
+}
+
+/// Someone's own words after a verb: a question, or what a task or subagent
+/// was told to do. They begin with a capital and are a sentence of their own,
+/// so without quotes the row reads "Asked Which layout?". What a verb acted
+/// on, such as a path, pattern, command or name, continues it unquoted.
+fn quoted(words: String) -> String {
+    format!("“{words}”")
 }
 
 /// The members of a tool's input that a row can be titled from. Anything
@@ -578,7 +586,7 @@ impl Title {
             ),
             "TaskCreate" => named(
                 verb("Adding a task", "Added a task", "Tried to add a task"),
-                owned(&fields.subject),
+                owned(&fields.subject).map(quoted),
             ),
             "TaskUpdate" => named(
                 verb(
@@ -586,7 +594,7 @@ impl Title {
                     "Updated a task",
                     "Tried to update a task",
                 ),
-                owned(&fields.subject),
+                owned(&fields.subject).map(quoted),
             ),
             "TaskList" => named(
                 verb("Listing tasks", "Listed tasks", "Tried to list tasks"),
@@ -675,7 +683,7 @@ impl Title {
                     "Started a subagent",
                     "Tried to start a subagent",
                 ),
-                owned(&fields.description),
+                owned(&fields.description).map(quoted),
             ),
             // Claude's lifecycle row for a task it reported before its call:
             // its input is the task's own description, in plain words. A
@@ -683,7 +691,7 @@ impl Title {
             // says how it ended.
             "Subagent task" => named(
                 verb("Running a subagent", "Ran a subagent", "Ran a subagent"),
-                (!input.trim().is_empty()).then(|| headline(input)),
+                (!input.trim().is_empty()).then(|| quoted(headline(input))),
             ),
             // Any other tool is named, made readable, and its preview offers
             // the one short target its input names.
@@ -795,7 +803,7 @@ mod tests {
             (
                 "TaskCreate",
                 json!({"subject":"Fix the rows","description":"…"}),
-                "Added a task Fix the rows",
+                "Added a task “Fix the rows”",
             ),
             (
                 "NotebookEdit",
@@ -860,13 +868,13 @@ mod tests {
             (
                 "AskUserQuestion",
                 json!({"questions":[{"question":"Which layout?","options":[]}]}),
-                "Asked Which layout?",
+                "Asked “Which layout?”",
             ),
             (
                 "ask_question",
                 json!({"questions":[{"question":"Where should I get the bars from?",
                     "is_multi_select":false,"options":["Download them","Copy them"]}]}),
-                "Asked Where should I get the bars from?",
+                "Asked “Where should I get the bars from?”",
             ),
             (
                 "ask_question",
@@ -875,7 +883,7 @@ mod tests {
                         "options":[]},
                     {"question":"Which symbols first?","options":[]},
                     {"question":"How far back?","options":[]}]}),
-                "Asked Where should I get them from? (+2 more)",
+                "Asked “Where should I get them from?” (+2 more)",
             ),
             (
                 "ExitPlanMode",
@@ -970,7 +978,7 @@ mod tests {
             |status| Title::of("Subagent task", "Survey the tool rows\nand report", status).line();
         assert_eq!(
             titled(ToolStatus::Running),
-            "Running a subagent Survey the tool rows"
+            "Running a subagent “Survey the tool rows”"
         );
         // A subagent that failed or was stopped did run; the row's status
         // word says how it ended, so the verb does not claim it only tried.
@@ -979,7 +987,7 @@ mod tests {
             ToolStatus::Failed,
             ToolStatus::Stopped,
         ] {
-            assert_eq!(titled(status), "Ran a subagent Survey the tool rows");
+            assert_eq!(titled(status), "Ran a subagent “Survey the tool rows”");
         }
     }
 
@@ -1016,7 +1024,7 @@ mod tests {
             (
                 "Agent",
                 json!({"description":"Survey"}),
-                "Starting a subagent Survey",
+                "Starting a subagent “Survey”",
             ),
             (
                 "mcp__linear__get_issue",

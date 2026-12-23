@@ -1172,6 +1172,28 @@ fn the_first_review_offers_either_update_decision() {
     }
 }
 
+/// A running conversation with input still on its way is offered both
+/// updates, so its row says which one waits for the turn: "the update waits"
+/// contradicted the button beside it, which interrupts the turn.
+#[test]
+fn a_running_conversations_row_agrees_with_both_update_choices() {
+    use crate::update::impact::Disposition;
+
+    let mut working = session("Code review", Disposition::WaitsForIdle);
+    working.paired_input_pending = true;
+    let confirmation = daemon_preview(vec![working]);
+    assert!(
+        initial_interruptions(&confirmation).is_some_and(|impact| impact.terminal_input_waits),
+        "the dialog offers to interrupt once the input arrives"
+    );
+    let details = preview_details(&confirmation.preview);
+    assert!(
+        details.contains("Finishing its turn; updating when idle waits for it."),
+        "{details}"
+    );
+    assert!(!details.contains("its turn; the update waits"), "{details}");
+}
+
 #[test]
 fn paired_terminal_input_offers_no_interruption_choice() {
     use crate::update::impact::Disposition;
