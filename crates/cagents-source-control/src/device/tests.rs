@@ -198,7 +198,7 @@ fn a_device_undoes_a_discard_in_the_checkout_it_was_asked_about() {
     assert_eq!(fs::read(checkout.join("notes")).unwrap(), b"committed\n");
     let saved = discarded.saved().unwrap();
     assert_eq!(saved.paths, [path]);
-    assert_eq!(list(), [saved.clone()]);
+    assert_eq!(list(), std::slice::from_ref(&saved));
 
     let undone = ask(RepositoryRequest::RestoreDiscarded {
         worktree: checkout.clone(),

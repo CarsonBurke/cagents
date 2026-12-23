@@ -1774,16 +1774,17 @@ fn an_undo_beside_a_leftover_index_lock_says_so_and_changes_nothing() {
     );
 }
 
-/// Git converts files by the `.gitattributes` it has restored by then, not by
-/// the one the discard takes away.
+/// Git converts a file by the `.gitattributes` it has restored by then, unless
+/// it read the one being discarded for an earlier file of the same folder.
+/// Undo has to know what either leaves.
 #[test]
 fn a_discard_that_also_restores_attributes_can_be_undone() {
     let fixture = tempfile::tempdir().unwrap();
     let worktree = fixture.path().join("checkout");
     let mut request = mixed_changes(&worktree);
     fs::create_dir(worktree.join("folder")).unwrap();
-    // The first sorts before `.gitattributes`, the others after it.
-    let texts = ["-a.txt", "z.txt", "folder/-a.txt", "folder/z.txt"];
+    // Only `folder/-a.txt` sorts before the `.gitattributes` beside it.
+    let texts = ["z.txt", "folder/-a.txt", "folder/z.txt"];
     let attributes = [".gitattributes", "folder/.gitattributes"];
     let write = |names: &[&str], contents: &str| {
         for name in names {
@@ -1809,6 +1810,11 @@ fn a_discard_that_also_restores_attributes_can_be_undone() {
     let recovery = undoable(index.discard_undoably(&request, &cancel).unwrap());
     // The restored rule applied, which the one being discarded would not have.
     assert_eq!(fs::read(worktree.join("z.txt")).unwrap(), b"committed\n");
+    // Here it is the other way round.
+    assert_eq!(
+        fs::read(worktree.join("folder/z.txt")).unwrap(),
+        b"committed\r\n"
+    );
     let restored = index
         .restore_discarded(&worktree, None, &recovery, &cancel)
         .unwrap();
