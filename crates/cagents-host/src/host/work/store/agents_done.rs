@@ -74,7 +74,8 @@ impl Store {
         Ok(known)
     }
 
-    /// Its conversation read `news` itself.
+    /// Its conversation read `news` itself, which a message that tells it need
+    /// not say any more.
     pub(in crate::host::work) fn agent_news_read(
         &mut self,
         news: &[String],
@@ -83,8 +84,8 @@ impl Store {
         let tx = self.0.transaction().map_err(failed)?;
         for news in news {
             tx.execute(
-                "INSERT OR IGNORE INTO agent_news_known (news, message, at_unix_ms)
-                 VALUES (?1, NULL, ?2)",
+                "INSERT INTO agent_news_known (news, message, at_unix_ms) VALUES (?1, NULL, ?2)
+                 ON CONFLICT (news) DO UPDATE SET message = NULL",
                 params![news, stored(at_unix_ms)],
             )
             .map_err(failed)?;
@@ -162,7 +163,22 @@ impl Store {
             .map_err(failed)
     }
 
-    /// `message` was never posted: its conversation was told of nothing.
+    /// Whether `message` tells its conversation only what that has read itself.
+    pub(in crate::host::work) fn telling_is_read(
+        &mut self,
+        message: MessageId,
+    ) -> Result<bool, String> {
+        self.0
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM agent_news_told WHERE message = ?1)
+                    AND NOT EXISTS (SELECT 1 FROM agent_news_known WHERE message = ?1)",
+                [message.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(failed)
+    }
+
+    /// `message` was never said: its conversation was told of nothing.
     pub(in crate::host::work) fn withdraw_telling(
         &mut self,
         message: MessageId,
@@ -244,9 +260,12 @@ mod tests {
         assert!(store.unposted_tellings().unwrap().is_empty());
         assert_eq!(known(&mut store), ["a"]);
 
+        assert!(!store.telling_is_read(first.message).unwrap());
         store
             .agent_news_read(&["a".into(), "c".into()], 30)
             .unwrap();
+        assert!(store.telling_is_read(first.message).unwrap());
+        assert!(!store.telling_is_read(second.message).unwrap());
         assert!(!store.begin_telling(&telling(&["c"], 40)).unwrap());
         store.forget_agent_news(30).unwrap();
         assert_eq!(known(&mut store), ["c"]);

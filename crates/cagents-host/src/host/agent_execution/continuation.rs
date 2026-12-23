@@ -43,6 +43,7 @@ use crate::{
     host::{
         chat::Availability,
         model::{HeldRun, KeptSettings as Kept, LimitWait, Registry, WaitPhase, WaitsFor},
+        unfinished::{self, Who},
     },
     model::{AgentId, RunId, TerminalId},
     moment::{Calendar, timestamp_ms},
@@ -1876,7 +1877,12 @@ fn refused_before_it_began(failure: Option<&str>) -> bool {
 /// cagents itself wrote to it stays unsaid. The caller doesn't hold the
 /// registry.
 pub(in crate::host) fn interrupted(host: &SharedHost, chat: TerminalId) {
-    super::super::unfinished::interrupted(host, chat);
+    interrupted_by(host, chat, Who::Person);
+}
+
+/// [`interrupted`], by `who`.
+pub(super) fn interrupted_by(host: &SharedHost, chat: TerminalId, who: Who) {
+    unfinished::interrupted(host, chat, who);
     mailbox::interrupted(host, chat);
     if let Some(courier) = host.services().mailbox() {
         courier

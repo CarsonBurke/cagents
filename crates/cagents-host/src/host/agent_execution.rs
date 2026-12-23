@@ -751,6 +751,7 @@ fn accept_with_acknowledgment(
     // The person typing in a shell they opened acts under its authority, but
     // writes their own words, as on their own connection.
     let session = session.filter(|session| !presenter::person_in(authority, *session));
+    let by_person = session.is_none();
     request.idempotency_key =
         follow_up_key(session, login_retry.is_some(), request.idempotency_key);
     // While a confirmed update holds new turns, a prompt for an existing
@@ -835,6 +836,14 @@ fn accept_with_acknowledgment(
             accepted => break accepted?,
         }
     };
+    if let Some(session) = &accepted.agent.session {
+        // An automation's prompt is nobody writing now.
+        let who = match origin {
+            Origin::User | Origin::Child { .. } if by_person => Who::Person,
+            _ => Who::Owner,
+        };
+        super::unfinished::wrote(host, session.id(), who);
+    }
     announce(host, &registry);
     let start = start_with_interrupt(host, &accepted, interrupt && accepted.created);
     Ok((accepted, start))
@@ -4114,7 +4123,11 @@ fn control(
             including_subagents,
         } => {
             if let Some(HostedSession::Chat(session)) = &agent.session {
-                continuation::interrupted(host, session.id);
+                let who = match caller(host, authority)? {
+                    (_, Some(session)) if !presenter::person_in(authority, session) => Who::Owner,
+                    _ => Who::Person,
+                };
+                continuation::interrupted_by(host, session.id, who);
             }
             // An interrupt stops all of the owner's work, so the prompts
             // they queued behind the current run are withdrawn unsent.
@@ -4569,6 +4582,7 @@ fn console(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .claim_agent_interaction(id, Some(accepted.run.id))?;
+            super::unfinished::wrote(host, terminal.id, Who::Person);
             dispatch_accepted(host, accepted.clone())?;
             Ok(Reply::Accepted(accepted))
         }

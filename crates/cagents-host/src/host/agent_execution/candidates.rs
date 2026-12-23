@@ -316,6 +316,7 @@ pub(in crate::host) fn deliver_author(
         store.post_message(&message)?;
     }
     drop(store);
+    crate::host::unfinished::wrote(host, session, crate::host::unfinished::Who::Person);
     super::mailbox::wake(host);
     Ok(FeedbackDelivery::Sent {
         message: message.id,

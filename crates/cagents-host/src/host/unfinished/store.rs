@@ -6,7 +6,7 @@ use std::{
 
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 
-use super::{Entry, Left, State};
+use super::{Entry, Left, State, Who};
 use crate::{chat::latest::Latest, model::TerminalId};
 
 const SCHEMA_VERSION: i32 = 2;
@@ -100,12 +100,25 @@ impl Store {
             .map_err(failed)?;
         }
         // Earlier versions leave a table they don't know alone, so this one
-        // takes no version of its own. A row goes when its chat goes on, and
-        // never with time: that would set the chat to work again.
+        // takes no version of its own. A row goes when whoever stopped its
+        // chat writes to it, and never with time: that would set the chat to
+        // work again.
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS halted (session TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID;",
         )
         .map_err(failed)?;
+        // Nor does this column. Those versions leave it 0, for the person.
+        let by_owner = "SELECT 1 FROM pragma_table_info('halted') WHERE name = 'by_owner'";
+        if !tx
+            .prepare(by_owner)
+            .and_then(|mut statement| statement.exists([]))
+            .map_err(failed)?
+        {
+            tx.execute_batch(
+                "ALTER TABLE halted ADD COLUMN by_owner INTEGER NOT NULL DEFAULT 0;",
+            )
+            .map_err(failed)?;
+        }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(failed)?;
@@ -185,14 +198,21 @@ impl Store {
         Ok(entries)
     }
 
-    /// The chats the person interrupted that have not gone on since.
-    pub(super) fn load_halted(&mut self) -> Result<BTreeSet<TerminalId>, String> {
+    /// The chats that were interrupted and not written to since, by whom.
+    pub(super) fn load_halted(&mut self) -> Result<BTreeMap<TerminalId, Who>, String> {
         let mut statement = self
             .0
-            .prepare("SELECT session FROM halted")
+            .prepare("SELECT session, by_owner FROM halted")
             .map_err(failed)?;
         let rows = statement
-            .query_map([], |row| Ok(row.get::<_, String>(0)?.parse().ok()))
+            .query_map([], |row| {
+                let who = if row.get(1)? {
+                    Who::Owner
+                } else {
+                    Who::Person
+                };
+                Ok(row.get::<_, String>(0)?.parse().ok().map(|id| (id, who)))
+            })
             .map_err(failed)?;
         rows.filter_map(Result::transpose)
             .collect::<rusqlite::Result<_>>()
@@ -238,25 +258,26 @@ impl Store {
         Ok(all)
     }
 
-    /// Remembers each chat as given, or forgets it, and whether each of
-    /// `halts` was stopped.
+    /// Remembers each chat as given, or forgets it, and who stopped each of
+    /// `halts`, if anyone did.
     pub(super) fn write(
         &mut self,
         changes: &[(TerminalId, Option<Entry>)],
-        halts: &[(TerminalId, bool)],
+        halts: &[(TerminalId, Option<Who>)],
         latest: &[(TerminalId, Option<Latest>)],
         now: u64,
     ) -> Result<(), String> {
         let tx = self.0.transaction().map_err(failed)?;
         for (session, halted) in halts {
-            let write = if *halted {
-                "INSERT OR IGNORE INTO halted (session) VALUES (?1)"
-            } else {
-                "DELETE FROM halted WHERE session = ?1"
-            };
-            tx.prepare_cached(write)
-                .and_then(|mut write| write.execute([session.to_string()]))
-                .map_err(failed)?;
+            let session = session.to_string();
+            match halted {
+                Some(who) => tx.execute(
+                    "INSERT OR REPLACE INTO halted (session, by_owner) VALUES (?1, ?2)",
+                    params![session, *who == Who::Owner],
+                ),
+                None => tx.execute("DELETE FROM halted WHERE session = ?1", [session]),
+            }
+            .map_err(failed)?;
         }
         for (session, latest) in latest {
             let Some(latest) = latest else {

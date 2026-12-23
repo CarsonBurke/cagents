@@ -1,7 +1,7 @@
 //! What a conversation started and what will bring it back: the agents its
 //! lineage spawned and the automations related to it. Both are keyed by
 //! lineage, so a relaunched conversation keeps what its predecessors began.
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use rusqlite::{OptionalExtension as _, params};
 
@@ -29,8 +29,12 @@ pub(in crate::host) struct ChildRun {
 
 /// Agents another session started, as their saved origin begins.
 const STARTED_BY_SESSION: &str = "a.origin LIKE '{\"Child\":%'";
-/// Run `r` was given to its agent, rather than made of a message to it.
-const GIVEN: &str = "substr(r.idempotency_key, 1, length(:message)) <> :message";
+/// Run `r` was given to its agent `a` by the session that started it, or made of
+/// a message that one sent it, rather than of anybody else's.
+const GIVEN: &str = "(substr(r.idempotency_key, 1, length(:message)) <> :message
+    OR EXISTS (SELECT 1 FROM messages m
+               WHERE m.id = substr(r.idempotency_key, length(:message) + 1)
+                 AND m.sender_lineage = json_extract(a.origin, '$.Child.parent')))";
 
 /// A value as the JSON of a saved record spells it, for `json_extract`.
 fn json_text(value: &impl serde::Serialize) -> Result<String, String> {
@@ -88,7 +92,8 @@ impl Registry {
 
     /// The last run each open agent was given by the session that started it,
     /// of those agents that have no work left and whose run ended since
-    /// `since_ms`. A run made of a message is none: nobody waits for it.
+    /// `since_ms`. A run made of anybody else's message is none: the session
+    /// doesn't wait for it.
     pub(in crate::host) fn ended_child_runs(&self, since_ms: u64) -> Result<Vec<ChildRun>, String> {
         self.child_runs(
             &format!(
@@ -149,33 +154,66 @@ impl Registry {
         Ok(runs)
     }
 
-    /// The lineages that started an open agent which has work left.
-    pub(in crate::host) fn parents_of_agents_at_work(&self) -> Result<BTreeSet<Lineage>, String> {
+    /// The lineages that started an open agent which has work left, and how
+    /// many of those agents wait for no answer.
+    pub(in crate::host) fn agents_at_work(&self) -> Result<BTreeMap<Lineage, usize>, String> {
         let mut statement = self
             .db
             .prepare_cached(&format!(
-                "SELECT DISTINCT a.origin FROM agent_runs r JOIN live_agents a ON a.id = r.agent
-                 WHERE r.state IN ('accepted', 'running', 'waiting') AND {STARTED_BY_SESSION}"
+                "SELECT origin, sum(NOT waits) FROM (
+                     SELECT a.origin AS origin, max(r.state = 'waiting') AS waits
+                     FROM agent_runs r JOIN live_agents a ON a.id = r.agent
+                     WHERE r.state IN ('accepted', 'running', 'waiting') AND {STARTED_BY_SESSION}
+                     GROUP BY a.id)
+                 GROUP BY origin"
             ))
             .map_err(|error| error.to_string())?;
         let origins = statement
-            .query_map([], |row| row.get::<_, String>(0))
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
             .map_err(|error| error.to_string())?;
-        let mut parents = BTreeSet::new();
-        for origin in origins {
+        let mut parents = BTreeMap::new();
+        for (origin, working) in origins {
             if let Origin::Child { parent } = decode(&origin)? {
-                parents.insert(parent);
+                parents.insert(parent, working);
             }
         }
         Ok(parents)
     }
 
-    /// The last run `agent` was given, rather than took as a message.
+    /// Whether `agent` has sent the session that started it a message since
+    /// `since_ms`.
+    pub(in crate::host) fn wrote_to_owner(
+        &self,
+        agent: &Agent,
+        since_ms: u64,
+    ) -> Result<bool, String> {
+        let (Origin::Child { parent }, Some(session)) = (&agent.origin, &agent.session) else {
+            return Ok(false);
+        };
+        let sender = self.chat_lineage(session.id())?;
+        self.db
+            .prepare_cached(
+                "SELECT 1 FROM messages WHERE recipient_lineage = ?1 AND sender_lineage = ?2
+                     AND created_ms >= ?3 LIMIT 1",
+            )
+            .and_then(|mut statement| {
+                statement.exists(params![
+                    parent.to_string(),
+                    sender.to_string(),
+                    i64::try_from(since_ms).unwrap_or(i64::MAX),
+                ])
+            })
+            .map_err(|error| error.to_string())
+    }
+
+    /// The last run `agent` was given, rather than took as anybody else's
+    /// message.
     pub(in crate::host) fn last_given_run(&self, agent: AgentId) -> Result<Option<RunId>, String> {
         self.agent_run_id(
             &format!(
-                "SELECT r.id FROM agent_runs r WHERE r.agent = :agent AND {GIVEN}
+                "SELECT r.id FROM agent_runs r JOIN agents a ON a.id = r.agent
+                 WHERE r.agent = :agent AND {GIVEN}
                  ORDER BY r.rowid DESC LIMIT 1"
             ),
             rusqlite::named_params! {
