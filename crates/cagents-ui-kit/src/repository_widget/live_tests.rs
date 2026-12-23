@@ -230,7 +230,7 @@ async fn unavailable_clean_buffer_retention_contract(selected: &str) {
                 runtime
                     .save_error()
                     .unwrap()
-                    .contains("link.txt was deleted or moved")
+                    .contains(&format!("{selected} was deleted or moved"))
             );
             #[cfg(target_os = "linux")]
             assert_eq!(
@@ -687,7 +687,8 @@ async fn retained_read_failure_requires_a_current_editable_original_root_to_reat
     .unwrap();
     assert_eq!(runtime.current_identity(card, "live.txt".into()), identity);
     assert_eq!(runtime.editor_text().as_deref(), Some("disk"));
-    assert!(runtime.has_save_conflict());
+    // The file is back as it was, so there is nothing left to decide.
+    assert!(!runtime.has_save_conflict() && runtime.save_error().is_none());
     assert!(Arc::ptr_eq(
         &original,
         &runtime.retained_editor_root().unwrap()

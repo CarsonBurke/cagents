@@ -3007,7 +3007,10 @@ fn failed_or_noneditable_reload_keeps_unsaved_text_selection_and_history() {
         );
         assert_eq!(document.saved_text, saved);
         assert_eq!(document.disk_hash, hash);
-        assert_eq!(document.conflict, conflict);
+        assert!(
+            document.conflict,
+            "what is on disk is not this text, so saving waits for a decision"
+        );
         assert!(document.dirty);
         assert!(document.history.can_undo() && !document.history.can_redo());
         let detail = runtime.save_error().unwrap();
