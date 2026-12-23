@@ -13,8 +13,8 @@ use crate::terminal_ipc::named::{
     PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript, Recorded,
     RecoverTerminal, RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply,
     ResolveExistingChat, RoutingUsage, SessionListing, SessionListingV2, TerminalHookActivity,
-    UpdateInterruptionImpact, UsageReport, UsageReportReply, WorkspaceSequence,
-    WorkspaceSequenceReply,
+    UpdateInterruptionImpact, UsageReport, UsageReportReply, WorkHolders, WorkHoldersReply,
+    WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 mod accounts;
@@ -25,6 +25,7 @@ mod chats;
 mod device;
 mod terminals;
 mod usage;
+mod work;
 mod workspace;
 mod worktrees;
 
@@ -198,6 +199,8 @@ fn dispatch(
         Some(CandidateRevision::CAPABILITY) => candidates::revision(host, client_id, frame, proof),
         Some(CandidateList::CAPABILITY) => candidates::list(host, client_id, frame, proof),
         Some(CandidateItems::CAPABILITY) => candidates::items(host, client_id, frame, proof),
+        Some(WorkHolders::CAPABILITY) => work::holders(host, client_id, frame, proof),
+        Some(WorkShow::CAPABILITY) => work::show(host, client_id, frame, proof),
         Some(TerminalHookActivity::CAPABILITY) => {
             agents::hook_activity(host, client_id, frame, proof)
         }
@@ -355,6 +358,32 @@ fn automation_response(
             false,
         )),
     }
+}
+
+/// Admits a read of what the Work board of `scope` shows as the board's own
+/// read is.
+fn work_reader(
+    host: &SharedHost,
+    client: ClientId,
+    scope: &crate::work::Scope,
+) -> Result<super::super::work::Handle, ProtocolError> {
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    admit_shared_request(
+        host,
+        client,
+        &ClientRequest::Work(crate::work::Request::Board {
+            scope: scope.clone(),
+            fresh: false,
+        }),
+    )?;
+    host.services().work().ok_or_else(|| {
+        ProtocolError::new(
+            ProtocolErrorCode::InvalidRequest,
+            "The Work board is unavailable",
+            false,
+        )
+    })
 }
 
 fn candidate_reader(
