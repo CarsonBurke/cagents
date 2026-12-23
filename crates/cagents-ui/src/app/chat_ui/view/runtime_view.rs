@@ -1986,6 +1986,7 @@ impl Runtime {
             true,
             None,
             Vec::new(),
+            None,
             1.0,
         )
     }
@@ -2018,6 +2019,8 @@ impl Runtime {
         // provider's prompts, such as for scheduled work, drawn by the
         // application beside the provider's own.
         app_requests: Vec<Element<'a, Message>>,
+        // What the conversation waits for since a usage limit stopped it.
+        limit_wait: Option<Element<'a, Message>>,
         surface_scale: f32,
     ) -> Element<'a, Message> {
         let transition = transition.into();
@@ -3008,6 +3011,9 @@ impl Runtime {
                 .into()
             })
         };
+        if self.parent_transcript_selected() {
+            content.extend(limit_wait);
+        }
         if let Some(panel) = completion_panel {
             content.push(
                 widget::container(panel)

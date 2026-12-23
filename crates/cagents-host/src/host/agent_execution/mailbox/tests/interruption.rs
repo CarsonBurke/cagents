@@ -100,6 +100,7 @@ fn mail_follows_the_owners_continuation(post: fn(Outgoing) -> Operation) {
         wait: wait::Wait::new(),
         devices: Default::default(),
         limits: Mutex::default(),
+        replanned: Mutex::default(),
         yielding: Mutex::default(),
         continuations: Default::default(),
         scanned_generation: Mutex::default(),

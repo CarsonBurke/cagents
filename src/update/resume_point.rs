@@ -14,6 +14,9 @@ use std::{
 
 #[cfg(any(feature = "ui", feature = "host"))]
 const CLAUDE_HISTORY_BYTES: u64 = 8 * 1024 * 1024;
+/// How large a file is read whole to find the last turn in it.
+#[cfg(any(feature = "ui", feature = "host"))]
+const SAVED_CLAUDE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[cfg(any(feature = "ui", feature = "host"))]
 pub(super) fn open_native_history(launch: &crate::chat::Launch) -> Option<(File, u64)> {
@@ -38,7 +41,7 @@ pub struct ResumePoint {
 }
 
 impl ResumePoint {
-    pub(crate) fn capture(provider: Provider, snapshot: &Snapshot) -> Option<Self> {
+    pub fn capture(provider: Provider, snapshot: &Snapshot) -> Option<Self> {
         let session = snapshot.session_id.as_ref()?;
         let turn = Self::snapshot_turns(provider, snapshot)?.next()?;
         Some(Self {
@@ -143,10 +146,26 @@ impl ResumePoint {
         }
     }
 
-    fn claude_history_advanced(&self, mut history: impl BufRead) -> Option<bool> {
+    fn claude_history_advanced(&self, history: impl BufRead) -> Option<bool> {
+        let mut found_stopped = false;
+        Self::new_claude_turns(&self.session, history, |turn| {
+            if found_stopped {
+                return true;
+            }
+            found_stopped = turn == self.turn;
+            false
+        })
+    }
+
+    /// Shows `found` each turn of `session`, in the order they first appear,
+    /// until it returns true. Returns whether it did.
+    fn new_claude_turns(
+        session_id: &str,
+        mut history: impl BufRead,
+        mut found: impl FnMut(&str) -> bool,
+    ) -> Option<bool> {
         let mut carriers = HashSet::new();
         let mut turns = HashSet::new();
-        let mut found_stopped = false;
         let mut line = Vec::new();
         loop {
             line.clear();
@@ -162,7 +181,7 @@ impl ResumePoint {
             let row = serde_json::from_str::<serde_json::Value>(text).ok()?;
             let session = row["sessionId"].as_str();
             if row["type"] != "user"
-                || session.is_some_and(|id| id != self.session)
+                || session.is_some_and(|id| id != session_id)
                 || !crate::agent::claude::root_input(&row)
             {
                 continue;
@@ -182,21 +201,71 @@ impl ResumePoint {
             if !new_carrier || !new_turn || session.is_none() {
                 continue;
             }
-            if found_stopped {
+            if found(turn) {
                 return Some(true);
             }
-            found_stopped = turn == self.turn;
         }
     }
 
+    /// The last turn the provider's own file holds, where a snapshot doesn't
+    /// reach back to its start. None for a file too large to tell from.
+    pub fn saved(launch: &crate::chat::Launch) -> Option<Self> {
+        let session = launch.session_id.clone()?;
+        let (file, len) = open_native_history(launch)?;
+        let turn = match launch.provider {
+            Provider::Claude if len <= SAVED_CLAUDE_BYTES => {
+                let mut last = None;
+                Self::new_claude_turns(&session, BufReader::new(file.take(len)), |turn| {
+                    last = Some(turn.to_owned());
+                    false
+                })?;
+                last?
+            }
+            Provider::Codex => {
+                let mut last = None;
+                Self::latest_codex_turns(&session, &file, len, |turn| {
+                    last = Some(turn.to_owned());
+                    true
+                })?;
+                last?
+            }
+            _ => return None,
+        };
+        Some(Self {
+            provider: launch.provider,
+            session,
+            turn,
+        })
+    }
+
     fn codex_history_advanced(&self, file: &File, len: u64) -> Option<bool> {
+        let mut advanced = None;
+        let mut seen_later = false;
+        Self::latest_codex_turns(&self.session, file, len, |turn| {
+            if turn == self.turn {
+                advanced = Some(seen_later);
+            }
+            seen_later = true;
+            advanced.is_some()
+        })?;
+        advanced
+    }
+
+    /// Shows `found` the turns at the end of `session`'s rollout, the latest
+    /// first, until it returns true.
+    fn latest_codex_turns(
+        session: &str,
+        file: &File,
+        len: u64,
+        mut found: impl FnMut(&str) -> bool,
+    ) -> Option<()> {
         const TAIL_BYTES: u64 = 4 * 1024 * 1024;
         let mut header = Vec::new();
         BufReader::new(file.take(64 * 1024))
             .read_until(b'\n', &mut header)
             .ok()?;
         let header = serde_json::from_slice::<serde_json::Value>(&header).ok()?;
-        if header["type"] != "session_meta" || header["payload"]["id"] != self.session {
+        if header["type"] != "session_meta" || header["payload"]["id"] != session {
             return None;
         }
         let start = len.saturating_sub(TAIL_BYTES);
@@ -210,17 +279,12 @@ impl ResumePoint {
         } else {
             bytes[..end].iter().position(|byte| *byte == b'\n')? + 1
         };
-        let mut seen_later = false;
         for line in bytes[first..end].rsplit(|byte| *byte == b'\n') {
-            let Some(turn) = Self::saved_codex_turn(line) else {
-                continue;
-            };
-            if turn == self.turn {
-                return Some(seen_later);
+            if Self::saved_codex_turn(line).is_some_and(|turn| found(&turn)) {
+                break;
             }
-            seen_later = true;
         }
-        None
+        Some(())
     }
 
     fn saved_codex_turn(line: &[u8]) -> Option<String> {
@@ -385,11 +449,13 @@ mod tests {
             writeln!(file, "{row}").unwrap();
         }
         assert!(!point.advanced_on_disk(&launch));
+        assert_eq!(ResumePoint::saved(&launch).as_ref(), Some(&point));
         let next = claude_user(AFTER, "continued from the CLI");
         write!(file, "{next}").unwrap();
         assert!(!point.advanced_on_disk(&launch));
         writeln!(file).unwrap();
         assert!(point.advanced_on_disk(&launch));
+        assert_eq!(ResumePoint::saved(&launch).unwrap().turn, AFTER);
     }
 
     #[cfg(feature = "ui")]
@@ -486,7 +552,9 @@ mod tests {
             writeln!(file, "{row}").unwrap();
         }
         assert!(!point.advanced_on_disk(&launch));
+        assert_eq!(ResumePoint::saved(&launch).as_ref(), Some(&point));
         writeln!(file, "{}", event("task_started", AFTER)).unwrap();
         assert!(point.advanced_on_disk(&launch));
+        assert_eq!(ResumePoint::saved(&launch).unwrap().turn, AFTER);
     }
 }
