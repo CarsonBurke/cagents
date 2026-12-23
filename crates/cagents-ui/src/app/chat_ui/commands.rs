@@ -2575,6 +2575,50 @@ mod tests {
         assert!(runtime.local_prompt().is_none());
     }
 
+    /// A chip in a sent message shows the lines of its quote, one quote at a
+    /// time, and leaves the question as it is. Copied, the message is the
+    /// text the agent got.
+    #[test]
+    fn a_sent_messages_chip_opens_its_own_lines() {
+        const ONE: &str = "About src/a.rs:3, in the staged changes:\n\n```rs\nlet a = 1;\n```\n\n";
+        const TWO: &str = "About src/b.rs:5, in the staged changes:\n\n```rs\nlet b = 2;\n```\n\n";
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        let target = chat_runtime(&app, card).target;
+        let asked = format!("{ONE}{TWO}Why not three?");
+        show_chat_snapshot_for_test(
+            &mut app,
+            card,
+            Snapshot {
+                items: vec![user_text("sent", &asked)],
+                ..Snapshot::default()
+            },
+        );
+        let open = |app: &Cagents| {
+            let runtime = chat_runtime(app, card);
+            runtime.open_quote(&runtime.snapshot.items[0])
+        };
+        let press = |app: &mut Cagents, index| {
+            let part = prompt::quote_part(index);
+            drop(app.handle_chat_ui(Action::Unfold(target, "sent".into(), part)));
+            let text = visible_text(app, card);
+            for chip in ["src/a.rs", "src/b.rs"] {
+                assert!(text.iter().any(|line| line == chip), "{text:?}");
+            }
+        };
+        assert_eq!(open(&app), None);
+        press(&mut app, 0);
+        assert_eq!(open(&app), Some(0));
+        press(&mut app, 1);
+        assert_eq!(open(&app), Some(1), "the other's lines give way");
+        press(&mut app, 1);
+        assert_eq!(open(&app), None);
+        assert_eq!(
+            chat_runtime(&app, card).snapshot.items[0].logical_copy_body(),
+            Some(asked.as_str())
+        );
+    }
+
     /// A message the provider refuses goes back to the composer, ahead of
     /// whatever was written since, with the reason it was not sent.
     #[test]

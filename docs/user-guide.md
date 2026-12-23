@@ -374,7 +374,8 @@ The Source control and Files views:
 
 - **Files** browses the selected worktree and can list untracked, nonignored
   file names. Files with uncommitted changes carry their Git status, and a
-  folder has a dot when something in it changed; hover either to read it.
+  folder has a dot when something in it changed, or the U of a conflict in it;
+  hover either to read it.
 - **Source control** provides diffs, staging, commits, push/publish, fetch/pull, and
   history. Its views are **Uncommitted** (staged, unstaged, and untracked files), **Branch**
   (everything changed since the merge base with the default branch), and
@@ -1761,7 +1762,8 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   stand folded above what you write, each quote as one chip: press it to see the
   lines, and its **×** or Delete to take it off. Several can go in one message,
   and so can lines without a question. Nothing is sent until you send it, and
-  the agent gets the lines in full. The sent message shows the same chips.
+  the agent gets the lines in full. The sent message shows the same chips, which
+  open the same way.
 - Comparisons load on demand and cancelled jobs stop. Switching files or modes
   keeps bounded in-memory viewport positions without duplicating buffers or
   writing every scroll to disk.

@@ -374,17 +374,84 @@ fn quote_chip_face<'a>(
     .align_y(iced::alignment::Vertical::Center)
 }
 
-/// The quotes of a message that was written, each a chip that shows the
-/// message with all it quotes, or folds it again.
-fn sent_quotes(quotes: &[quotes::Quote], open: bool, toggle: &Action) -> Element<'static, Message> {
-    let chips = quotes.iter().map(|quote| {
+/// The most lines of an opened quote seen at once; the rest scroll.
+const QUOTE_LINES_SHOWN: f32 = 10.0;
+
+/// The lines of an opened quote, as its comparison colours them. `id` names
+/// their scroll position.
+fn quoted_lines(
+    id: iced::advanced::widget::Id,
+    quote: &quotes::Quote,
+) -> Element<'static, Message> {
+    let line_height = design::TEXT_BODY * 1.4;
+    let theme = cosmic::theme::active();
+    let spans: Vec<iced::widget::text::Span<'static, ()>> = quote
+        .code()
+        .split_inclusive('\n')
+        .map(|line| {
+            let span = iced::widget::text::Span::new(line.to_owned());
+            let tone = match line.as_bytes().first().filter(|_| quote.signs()) {
+                Some(b'+') => design::added_text(&theme).color,
+                Some(b'-') => design::removed_text(&theme).color,
+                _ => None,
+            };
+            span.color_maybe(tone)
+        })
+        .collect();
+    let code = iced::widget::rich_text(spans)
+        .font(iced::Font::MONOSPACE)
+        .size(design::TEXT_BODY)
+        .line_height(iced::Pixels(line_height))
+        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+        .width(Length::Fill);
+    let mut lines: Vec<Element<'static, Message>> = vec![code.into()];
+    if let Some(note) = quote.note() {
+        lines.push(
+            design::caption(note.to_owned())
+                .class(cosmic::theme::Text::Custom(design::muted_text))
+                .into(),
+        );
+    }
+    widget::container(
+        widget::scrollable(
+            widget::column::with_children(lines)
+                .spacing(step::GAP_S)
+                .padding(design::with_vertical_rail(iced::Padding::from([
+                    step::GAP_S,
+                    step::GAP_M,
+                ]))),
+        )
+        .id(id),
+    )
+    .max_height(QUOTE_LINES_SHOWN * line_height + 2.0 * step::GAP_S)
+    .width(Length::Fill)
+    .class(design::surface(
+        Some(design::sunken),
+        [design::RADIUS_S; 4],
+        true,
+    ))
+    .into()
+}
+
+/// The quotes of a message that was written, each a chip that shows its
+/// lines beneath, or folds them again. `message` tells this message's lines
+/// from another's.
+fn sent_quotes(
+    card: CardId,
+    message: &str,
+    quotes: &[quotes::Quote],
+    open: Option<usize>,
+    toggle: impl Fn(usize) -> Action,
+) -> Element<'static, Message> {
+    let chips = quotes.iter().enumerate().map(|(index, quote)| {
+        let open = open == Some(index);
         crate::interaction::tooltip_above(
             crate::interaction::a11y_target(
                 widget::button::custom(quote_chip_face(quote, open, step::GAP_S))
                     .name(quote.name())
                     .class(crate::ui_controls::sunken_control_style())
                     .padding(0)
-                    .on_press(action(toggle.clone())),
+                    .on_press(action(toggle(index))),
             ),
             if open {
                 "Hide these lines"
@@ -393,11 +460,23 @@ fn sent_quotes(quotes: &[quotes::Quote], open: bool, toggle: &Action) -> Element
             },
         )
     });
-    widget::row::with_children(chips.collect::<Vec<_>>())
+    let chips = widget::row::with_children(chips.collect::<Vec<_>>())
         .spacing(step::GAP_S)
         .wrap()
         .vertical_spacing(step::GAP_S)
-        .into()
+        .into();
+    let lines = open.and_then(|index| Some((index, quotes.get(index)?)));
+    let lines = lines.map(|(index, quote)| {
+        let id = card_control_id(card, &format!("chat-sent-lines-{message}-{index}"));
+        quoted_lines(id, quote)
+    });
+    widget::container(
+        widget::column::with_children(std::iter::once(chips).chain(lines).collect::<Vec<_>>())
+            .spacing(step::GAP_XS)
+            .align_x(Alignment::End),
+    )
+    .max_width(PROMPT_MEASURE)
+    .into()
 }
 
 /// Where an image came from, under its reference: the file it was attached
