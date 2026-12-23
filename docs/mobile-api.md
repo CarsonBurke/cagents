@@ -385,7 +385,7 @@ Detail requests return one page in the request's `ok` reply.
 | `history.reopen` | `session` | Opens the session a saved conversation is open in, reopening it if its provider stopped, and answers with `session`. |
 | `history.resume` | `conversation`, `prompt`, `idempotency_key` | Starts an agent that goes on with a saved conversation from `prompt`, and answers as `session.start` does. |
 | `accounts.read` | | Answers with `accounts`: each provider's accounts and what they have left. See [Accounts and usage limits](#accounts-and-usage-limits). |
-| `accounts.set_default` | `provider`, `account`, `revision` | Has the provider's new agents start on `account`, or on whichever the computer picks without one, and answers with `accounts` as they then are, where they can be read. See [Accounts and usage limits](#accounts-and-usage-limits). |
+| `accounts.set_default` | `provider`, `account`, `login`, `revision` | Has the provider's new agents start on `account`, or on whichever the computer picks without one, and answers with `accounts` as they then are, where they can be read. See [Accounts and usage limits](#accounts-and-usage-limits). |
 | `limit.read` | `session` | Answers with `limit`: how a conversation that ran out of usage goes on. Without it, the conversation doesn't wait for usage. |
 | `limit.change` | `session`, `change` | Has it go on now (`start`), stay stopped (`stop`) or go on by itself again (`again`), and answers with its `limit` as it then is. |
 
@@ -1185,8 +1185,10 @@ Show the person all of an offer before sending its op, with the offer's
 `bad_request`, when it would do other than what was shown, as when an agent
 has changed another file. So a repeated op does nothing twice. Nothing is
 ever forced, and no hook is skipped. `unavailable` means it wasn't done, with
-what Git, a hook or GitHub said; what was staged for a commit a hook refused is
-unstaged again, or the message says what stays staged. `outcome_unknown` means it may have been: read `work.next` again.
+what Git, a hook or GitHub said. What was staged for a commit a hook refused is
+unstaged again, except what an agent staged since; the message says what stays
+staged, and what was staged before and isn't any more. `outcome_unknown` means
+it may have been done: read `work.next` again.
 `done` has a `text` for the person and the `url` of a new pull request. The
 `work` event follows by itself. One step runs at a time on a connection.
 
@@ -1473,7 +1475,10 @@ the `id` an account in `accounts.read` then has; without it, the choice is
 `automatic` again. `revision` is the `revision` of the `accounts` the person
 chose from: when the computer's accounts have changed since, the change is
 refused and nothing is done, so read them again and have the person choose
-again. After `outcome_unknown` it may have been made: read `accounts` to see.
+again. Send the account's `login` too, where it has one: it stands for who is
+signed in there without naming them. A CLI's own login keeps its `id` when
+someone else signs in, and the change is then refused in the same way. After
+`outcome_unknown` it may have been made: read `accounts` to see.
 
 Say what the change does before asking for it. New chats and agents of the
 provider on this computer start on that account, and where the provider has

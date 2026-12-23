@@ -35,16 +35,18 @@ use super::{
 pub(super) fn read(control: &mut ControlClient) -> Result<api::Reply, api::Error> {
     let known = Accounts::answered(control)
         .and_then(|accounts| listed(&accounts, now_ms()?))
-        .ok_or_else(|| {
-            error(
-                api::ErrorCode::Unavailable,
-                "Couldn't read the computer's accounts; try again shortly.",
-            )
-        })?;
+        .ok_or_else(unread)?;
     Ok(api::Reply {
         accounts: Some(Box::new(known)),
         ..api::Reply::default()
     })
+}
+
+fn unread() -> api::Error {
+    error(
+        api::ErrorCode::Unavailable,
+        "Couldn't read the computer's accounts; try again shortly.",
+    )
 }
 
 /// Which account new agents of a provider start on, as the person chose it
@@ -52,6 +54,9 @@ pub(super) fn read(control: &mut ControlClient) -> Result<api::Reply, api::Error
 pub(super) struct DefaultChoice {
     provider: Provider,
     selection: DefaultSelection,
+    /// Whom the account was signed in as then ([`AccountView::login`]); `None`
+    /// from a phone that doesn't say.
+    login: Option<String>,
     revision: u64,
 }
 
@@ -59,6 +64,7 @@ impl DefaultChoice {
     pub(super) fn of(
         provider: &str,
         account: Option<&str>,
+        login: Option<String>,
         revision: u64,
     ) -> Result<Self, api::Error> {
         let provider = Account::REPORTED
@@ -72,8 +78,42 @@ impl DefaultChoice {
         Ok(Self {
             provider,
             selection,
+            login,
             revision,
         })
+    }
+
+    /// Refuses it unless `accounts`, the computer's as they are now, are
+    /// still what the person chose from, as far as can be told.
+    fn check(&self, accounts: Option<&Accounts>) -> Result<(), api::Error> {
+        let known = accounts.and_then(|accounts| Some((accounts, &accounts.registry.as_ref()?.0)));
+        let Some((accounts, registry)) = known else {
+            // The daemon checks the revision itself, but no login.
+            return match self.login {
+                Some(_) => Err(unread()),
+                None => Ok(()),
+            };
+        };
+        let same_login = match (&self.selection, &self.login) {
+            (DefaultSelection::Account(chosen), Some(login)) => {
+                let view = AccountView {
+                    registry,
+                    entries: &accounts.entries,
+                    // Only what an account has left depends on it.
+                    now: 0,
+                };
+                accounts
+                    .of_provider(self.provider)
+                    .iter()
+                    .any(|account| account.id() == *chosen && view.login(account) == *login)
+            }
+            _ => true,
+        };
+        if registry.revision() == self.revision && same_login {
+            Ok(())
+        } else {
+            Err(bad_request(CHANGED))
+        }
     }
 }
 
@@ -87,11 +127,7 @@ pub(super) fn set_default(
     control: &mut ControlClient,
     choice: DefaultChoice,
 ) -> Result<api::Reply, api::Error> {
-    let known = Accounts::answered(control)
-        .and_then(|accounts| Some(accounts.registry.as_ref()?.0.revision()));
-    if known.is_some_and(|revision| revision != choice.revision) {
-        return Err(bad_request(CHANGED));
-    }
+    choice.check(Accounts::answered(control).as_ref())?;
     // The daemon checks the revision again, with its account list held.
     control
         .device_operation(device_service::Operation::AccountDefault {
@@ -134,6 +170,7 @@ fn listed(accounts: &Accounts, now: u64) -> Option<api::Accounts> {
                 .zip(&present)
                 .map(|(name, account)| api::AccountUsage {
                     id: Some(account.id().to_string()),
+                    login: Some(view.login(account)),
                     name,
                     plan: view.plan(account),
                     default: !automatic && registry.is_default(account),
@@ -176,6 +213,7 @@ fn present(accounts: &Accounts, provider: Provider) -> Vec<Account> {
 fn usage(provider: Provider, entry: Option<&Entry>, now: u64) -> api::AccountUsage {
     let unread = api::AccountUsage {
         id: None,
+        login: None,
         name: String::new(),
         plan: None,
         default: false,

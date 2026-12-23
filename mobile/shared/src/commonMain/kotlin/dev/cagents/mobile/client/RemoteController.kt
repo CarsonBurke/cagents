@@ -802,7 +802,7 @@ class RemoteController(
 
     /** Has new agents start as [choice] says, and says how the accounts then are; null when the computer couldn't read them again. */
     suspend fun setDefaultAccount(choice: DefaultChoice): Accounts? =
-        answer(Call.SetDefaultAccount(choice.provider.id, choice.account?.id, choice.revision)).accounts
+        answer(Call.SetDefaultAccount(choice.provider.id, choice.account?.id, choice.revision, choice.account?.login)).accounts
 
     /** How [session]'s conversation goes on after a usage limit; null when none stops it. */
     suspend fun readLimitWait(session: String): LimitWait? = answer(Call.ReadLimitWait(session)).limit

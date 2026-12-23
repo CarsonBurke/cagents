@@ -1424,6 +1424,8 @@ data class AccountUsage(
     val extra: String? = null,
     /** Names it to [Call.SetDefaultAccount]; null when it can't be the default. */
     val id: String? = null,
+    /** Stands for who it is signed in as, for [Call.SetDefaultAccount]: [id] stays as it is when someone else signs in. */
+    val login: String? = null,
 )
 
 @Serializable(with = AccountState.Serializer::class)

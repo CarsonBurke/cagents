@@ -1307,10 +1307,12 @@ impl Bridge {
             api::Call::SetDefaultAccount {
                 provider,
                 account,
+                login,
                 revision,
             } => {
-                let choice = usage::DefaultChoice::of(&provider, account.as_deref(), revision)
-                    .map_err(Failure::Refused)?;
+                let choice =
+                    usage::DefaultChoice::of(&provider, account.as_deref(), login, revision)
+                        .map_err(Failure::Refused)?;
                 self.apart(id, "mobile-usage", self.usage_slot()?, move |control, _| {
                     usage::set_default(control, choice)
                 })

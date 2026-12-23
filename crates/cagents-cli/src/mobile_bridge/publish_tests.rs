@@ -27,6 +27,14 @@ struct Desk {
     base: &'static str,
     /// Whether the next change's answer is lost.
     lost: bool,
+    /// Whether reading where a branch is pushed, or what is there, fails.
+    unreadable: Option<Unreadable>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Unreadable {
+    PushRemote,
+    PushPreview,
 }
 
 impl Desk {
@@ -55,6 +63,7 @@ impl Desk {
             meanwhile: None,
             base: "origin/main",
             lost: false,
+            unreadable: None,
         }
     }
 
@@ -146,6 +155,14 @@ impl Desk {
 
 impl Repository for Desk {
     fn ask(&mut self, request: RepositoryRequest) -> Result<RepositoryReply, api::Error> {
+        let read = match &request {
+            RepositoryRequest::PushRemote { .. } => Some(Unreadable::PushRemote),
+            RepositoryRequest::PushPreview { .. } => Some(Unreadable::PushPreview),
+            _ => None,
+        };
+        if read.is_some() && read == self.unreadable {
+            return Err(unavailable("git config failed."));
+        }
         match request {
             RepositoryRequest::GitHub { .. } => Ok(RepositoryReply::GitHub(GitHubRead {
                 availability: self.github.clone(),
@@ -194,8 +211,14 @@ impl Change for Desk {
                         .into_iter()
                         .chain(paths.iter().map(|path| path.as_path().into())),
                 );
-                assert!(service.run(&stage, &never).unwrap().success);
-                RepositoryReply::Mutation(MutationOutcome::Applied { paths })
+                let output = service.run(&stage, &never).unwrap();
+                RepositoryReply::Mutation(if output.success {
+                    MutationOutcome::Applied { paths }
+                } else {
+                    MutationOutcome::NotApplied {
+                        failure: git_failure(&stage, output).into(),
+                    }
+                })
             }
             RepositoryRequest::Unstage(request) => {
                 let paths: Vec<_> = request
@@ -472,6 +495,78 @@ fn files_that_stay_staged_after_a_refused_commit_are_said_to() {
 }
 
 #[test]
+fn what_an_agent_staged_stays_so_when_the_phones_files_could_not_be() {
+    let mut desk = Desk::new();
+    desk.computer.write("count", "3\n2\n1\n");
+    let offer = desk.next().commit.unwrap();
+    desk.first = Some(|root| {
+        git(root, &["add", "count"]);
+        std::fs::write(root.join(".git/index.lock"), "").unwrap();
+    });
+    desk.meanwhile = Some(|root| std::fs::remove_file(root.join(".git/index.lock")).unwrap());
+
+    let refused = desk.commit(&offer.seen, false).unwrap_err();
+
+    assert!(
+        refused.message.contains("index.lock"),
+        "{}",
+        refused.message
+    );
+    let staged = git(desk.root(), &["diff", "--cached", "--name-only"]);
+    assert_eq!(staged, "count");
+}
+
+#[cfg(unix)]
+#[test]
+fn what_an_agent_stages_while_a_hook_runs_stays_staged() {
+    let mut desk = Desk::new();
+    before_commits(
+        desk.root(),
+        "echo Newer > count; git add count; echo Unsorted >&2; exit 1",
+    );
+    desk.computer.write("count", "3\n2\n1\n");
+    desk.computer.write("notes.md", "Digits\n");
+    let offer = desk.next().commit.unwrap();
+
+    let refused = desk.commit(&offer.seen, false).unwrap_err();
+
+    assert_eq!(
+        refused.message,
+        "Nothing was committed: Unsorted\n1 file was staged again meanwhile and stays staged."
+    );
+    let root = desk.root();
+    let staged = git(root, &["diff", "--cached", "--name-only"]);
+    assert_eq!(staged, "count", "notes.md is unstaged again");
+    assert_eq!(git(root, &["show", ":count"]), "Newer");
+}
+
+/// The index had what neither the checkout nor the last commit does.
+#[cfg(unix)]
+#[test]
+fn what_a_refused_commit_lost_from_the_index_is_said() {
+    let mut desk = Desk::new();
+    before_commits(desk.root(), "echo Unsorted >&2; exit 1");
+    let root = desk.root().to_owned();
+    desk.computer.write("count", "3\n2\n1\n");
+    git(&root, &["add", "count"]);
+    git(
+        &root,
+        &["restore", "--source=HEAD", "--worktree", "--", "count"],
+    );
+    git(&root, &["rm", "--quiet", "--cached", "new name"]);
+    desk.computer.write("notes.md", "Digits\n");
+    let offer = desk.next().commit.unwrap();
+
+    let refused = desk.commit(&offer.seen, false).unwrap_err();
+
+    assert_eq!(
+        refused.message,
+        "Nothing was committed: Unsorted\n2 files that were staged before aren't any more."
+    );
+    assert_eq!(git(&root, &["status", "--porcelain"]), "?? notes.md");
+}
+
+#[test]
 fn a_commit_whose_answer_is_lost_has_nothing_unstaged() {
     let mut desk = Desk::new();
     desk.computer.write("count", "1\n2\n3\n");
@@ -689,19 +784,35 @@ fn the_address_a_push_is_sent_to_is_shown() {
     git(elsewhere.path(), &["init", "--quiet", "--bare"]);
     let [here, there] =
         [desk.remote.path(), elsewhere.path()].map(|path| path.to_str().unwrap().to_owned());
+    // Where it is fetched from has all of it already.
+    git(desk.root(), &["push", "--quiet", "origin", "feature"]);
+    assert_eq!(desk.next().push, None);
     let rewrite = format!("url.{there}.pushInsteadOf");
     git(desk.root(), &["config", &rewrite, &here]);
 
     let offer = desk.next().push.unwrap();
     assert_eq!(offer.address, there);
+    assert!(offer.creates);
+    assert_eq!(subjects(&offer.commits), ["Name it", "Count in digits"]);
+    assert!(offer.more_commits, "main isn't there either");
     desk.push(&offer.seen).unwrap();
 
     assert_eq!(
         git(elsewhere.path(), &["rev-parse", "feature"]),
         desk.computer.oid("feature")
     );
-    let branches = git(desk.remote.path(), &["branch", "--list", "feature"]);
-    assert_eq!(branches, "");
+    assert_eq!(desk.next(), api::WorkNext::default(), "it is there now");
+
+    git(
+        desk.root(),
+        &["commit", "--quiet", "--allow-empty", "-m", "One more"],
+    );
+    let before = desk.on_remote("feature");
+    let offer = desk.next().push.unwrap();
+    assert!(!offer.creates);
+    assert_eq!(subjects(&offer.commits), ["One more"]);
+    desk.push(&offer.seen).unwrap();
+    assert_eq!(desk.on_remote("feature"), before);
 }
 
 #[test]
@@ -871,6 +982,24 @@ fn what_a_phone_cannot_finish_is_said() {
         Some("The checkout is on another branch now.")
     );
     assert_eq!(next.commit, None);
+}
+
+#[test]
+fn a_commit_is_offered_where_the_push_after_it_cannot_be_read() {
+    for unreadable in [Unreadable::PushRemote, Unreadable::PushPreview] {
+        let mut desk = Desk::new();
+        desk.computer.write("count", "1\n2\n3\n");
+        desk.unreadable = Some(unreadable);
+
+        let next = desk.next();
+
+        assert_eq!(names(&next.commit.unwrap().files), ["count"]);
+        assert_eq!(next.push, None);
+        assert_eq!(
+            next.blocked.as_deref(),
+            Some("Couldn't see whether this branch can be pushed: git config failed.")
+        );
+    }
 }
 
 #[test]

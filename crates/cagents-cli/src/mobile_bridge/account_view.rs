@@ -10,7 +10,9 @@ use cagents::account::{
     plan_display,
     registry::Registry,
 };
+use cagents::digest::hex;
 use cagents_mobile_api as api;
+use sha2::{Digest, Sha256};
 
 /// What the computer knows of its accounts.
 pub(super) struct AccountView<'a> {
@@ -98,6 +100,23 @@ impl AccountView<'_> {
     fn disputed_by(&self, account: &Account) -> Option<&str> {
         let entry = self.entries.get(&account.id())?;
         entry.identity.as_ref()?.disputed_by.as_deref()
+    }
+
+    /// What stands for who `account` is signed in as, without saying so. A
+    /// CLI's own login keeps its ID whoever signs in.
+    pub(super) fn login(&self, account: &Account) -> String {
+        let organization = self
+            .entries
+            .get(&account.id())
+            .and_then(|entry| entry.identity.as_ref()?.organization.as_deref());
+        let login = (
+            account.id().to_string(),
+            self.address(account),
+            organization,
+            self.disputed_by(account),
+        );
+        let bytes = serde_json::to_vec(&login).expect("a login is plain data");
+        hex(&Sha256::digest(bytes)[..16])
     }
 
     /// The plan `account` is on, as the desktop's badge names it.
