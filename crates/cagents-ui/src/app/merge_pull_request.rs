@@ -14,9 +14,9 @@ use request_failure::{Activity, Failure};
 #[derive(Default)]
 pub(super) struct State {
     dialog: Option<Dialog>,
-    /// Questions closed while they merge. Asked about again, one comes back
-    /// as it was, so that no second merge is sent before the first is
-    /// answered.
+    /// Questions closed while they merge, or while they look at what became
+    /// of a merge whose answer was lost. Asked about again, one comes back as
+    /// it was, so that no second merge is sent before the first is answered.
     under_way: Vec<Dialog>,
     /// Counts what was asked, so a late answer finds its question or none.
     ticket: u64,
@@ -51,6 +51,9 @@ struct Dialog {
     /// keyboard then stays on the way out, so that the same key pressed or
     /// held once more agrees to nothing it now says.
     second_look: bool,
+    /// The last merge got no clear answer, and GitHub hasn't said since
+    /// whether it merged.
+    unclear: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,7 +117,13 @@ impl Dialog {
             anyway: false,
             failure: None,
             second_look: false,
+            unclear: false,
         }
+    }
+
+    /// Whether what it waits for has to be told even once it is closed.
+    fn outlives_closing(&self) -> bool {
+        self.doing == Doing::Merging || (self.doing == Doing::Asking && self.unclear)
     }
 
     /// Takes what GitHub says now. An edited message stays, while the merge
@@ -257,13 +266,17 @@ fn request(
 }
 
 /// Whether the daemon may have acted on a request that failed with `error`,
-/// rather than never having read it or having refused it.
+/// rather than never having read it or having refused it. A fault of its own
+/// that trying again wouldn't mend can come after the merge was sent.
 fn may_have_arrived(error: &crate::control::ControlError) -> bool {
-    use crate::control::ControlError;
-    !matches!(
-        error,
-        ControlError::NotSent(_) | ControlError::Remote { .. } | ControlError::DeviceAccess(_)
-    )
+    use crate::{control::ControlError, terminal_ipc::ProtocolErrorCode};
+    match error {
+        ControlError::Remote {
+            code, retryable, ..
+        } => *code == ProtocolErrorCode::Internal && !retryable,
+        ControlError::NotSent(_) | ControlError::DeviceAccess(_) => false,
+        _ => true,
+    }
 }
 
 /// A merge whose answer was lost, for the reason `cause` gives.
@@ -335,7 +348,7 @@ impl Cagents {
                 let Some(dialog) = state.dialog.take() else {
                     return Task::none();
                 };
-                if dialog.doing == Doing::Merging {
+                if dialog.outlives_closing() {
                     state.under_way.push(dialog);
                 }
                 self.focus_after_dialog()
@@ -367,12 +380,14 @@ impl Cagents {
         ticket: u64,
         answer: Result<Reply, String>,
     ) -> Task<Message> {
-        let Some(dialog) = self
-            .merge_pull_request
-            .dialog
-            .as_mut()
-            .filter(|dialog| dialog.ticket == ticket)
-        else {
+        let state = &mut self.merge_pull_request;
+        let closed = (state.under_way.iter())
+            .position(|dialog| dialog.doing == Doing::Asking && dialog.ticket == ticket);
+        if let Some(at) = closed {
+            let dialog = state.under_way.swap_remove(at);
+            return self.closed_merge_looked_at(dialog, answer);
+        }
+        let Some(dialog) = (state.dialog.as_mut()).filter(|dialog| dialog.ticket == ticket) else {
             return Task::none();
         };
         dialog.doing = Doing::Unanswered;
@@ -390,6 +405,7 @@ impl Cagents {
         };
         let (found, read) = (question.pull_request.clone(), question.read);
         dialog.doing = Doing::Waiting;
+        dialog.unclear = false;
         dialog.take(question);
         let focus = if dialog.ready() {
             dialog_ui::Question::MergePullRequest
@@ -418,6 +434,7 @@ impl Cagents {
         dialog.ticket = ticket;
         dialog.doing = Doing::Merging;
         dialog.failure = None;
+        dialog.unclear = false;
         let key = dialog.key.clone();
         request(Request::Merge(Box::new(confirmed)), move |answer| {
             Action::Merged {
@@ -455,15 +472,17 @@ impl Cagents {
             .as_mut()
             .filter(|dialog| dialog.ticket == ticket)
         else {
-            let said = if unclear {
-                format!("#{} may have merged", key.number)
-            } else {
-                format!("Couldn't merge #{}", key.number)
-            };
-            self.status = Some(TransientNotice::warning(Raised::Asked, said).with_details(reason));
             if !unclear {
+                self.status = Some(
+                    TransientNotice::warning(
+                        Raised::Asked,
+                        format!("Couldn't merge #{}", key.number),
+                    )
+                    .with_details(reason),
+                );
                 return Task::none();
             }
+            self.say_may_have_merged(key, reason);
             let (asked, key) = (
                 Asked {
                     pull_request: key.clone(),
@@ -477,10 +496,32 @@ impl Cagents {
             });
         };
         dialog.failure = Some(reason);
+        dialog.unclear = unclear;
         dialog.second_look = true;
         // Something may stand against it that did not when this was ticked.
         dialog.anyway = false;
         Task::batch([self.ask_about_merge(), self.focus_merge_question()])
+    }
+
+    /// The question about an unclear merge was closed while it looked at what
+    /// became of it.
+    fn closed_merge_looked_at(
+        &mut self,
+        dialog: Dialog,
+        answer: Result<Reply, String>,
+    ) -> Task<Message> {
+        if !matches!(answer, Ok(Reply::Question(_))) {
+            let reason = dialog.failure.unwrap_or_default();
+            self.say_may_have_merged(&dialog.key, reason);
+        }
+        self.unclear_merge_looked_at(&dialog.key, answer)
+    }
+
+    fn say_may_have_merged(&mut self, key: &PullRequestKey, reason: String) {
+        self.status = Some(
+            TransientNotice::warning(Raised::Asked, format!("#{} may have merged", key.number))
+                .with_details(reason),
+        );
     }
 
     /// Says what became of a merge that got no clear answer, if GitHub knows

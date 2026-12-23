@@ -519,6 +519,38 @@ mod acting {
         assert!(SEND_WITHIN + MERGE_WITHIN < DEADLINE);
     }
 
+    /// The wait for a `gh` place counts too: the time can run out in it.
+    #[test]
+    fn a_merge_whose_time_ran_out_before_its_turn_is_never_sent() {
+        let forge = Forge::new(squash_only("CLEAN", None, &[]));
+        let cancellation = CancellationToken::new();
+        let mut places: Vec<_> = (0..GH_PROCESS_CONCURRENCY)
+            .map(|_| GH_PERMITS.acquire(&cancellation).unwrap())
+            .collect();
+        let send_by = Instant::now() + Duration::from_millis(100);
+        let outcome = thread::scope(|scope| {
+            let sent = scope.spawn(|| {
+                GitHubService::new("gh", forge.clone()).mutate_within(
+                    &key().repository,
+                    "mutation($id:ID!){mergePullRequest(input:{pullRequestId:$id}){pullRequest{id}}}",
+                    vec![("id", "PR_1".into())],
+                    "/mergePullRequest/pullRequest",
+                    Some((send_by, MERGE_WITHIN)),
+                    &cancellation,
+                )
+            });
+            thread::sleep(send_by.saturating_duration_since(Instant::now()));
+            places.clear();
+            sent.join().unwrap()
+        });
+        let Ok(ReviewMutationOutcome::NotApplied { failure }) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(!failure.started);
+        assert!(failure.reported_detail().contains("took too long"));
+        assert_eq!(forge.merges(), 0);
+    }
+
     /// GitHub itself is told which commit to merge, so one pushed after the
     /// last read is refused there.
     #[test]

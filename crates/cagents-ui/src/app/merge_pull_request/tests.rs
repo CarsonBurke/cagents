@@ -306,6 +306,45 @@ fn an_unclear_merge_whose_question_closed_is_looked_at_again() {
     assert_eq!(looked(None), "#1 isn't merged, as far as GitHub says now");
 }
 
+/// Closed only once it looks again, the question still says what became of
+/// the merge.
+#[test]
+fn a_look_after_a_lost_answer_outlives_its_question() {
+    let looking = || {
+        let mut app = asked(question(Vec::new(), None));
+        send(&mut app, Action::Confirm);
+        let ticket = dialog(&mut app).ticket;
+        merge_answer(&mut app, ticket, Ok(Reply::Unknown("Lost.".into())));
+        let ticket = dialog(&mut app).ticket;
+        send(&mut app, Action::Dismiss);
+        assert!(!app.merge_pull_request.is_open());
+        (app, ticket)
+    };
+    let looked = |answer| {
+        let (mut app, ticket) = looking();
+        send(&mut app, Action::Answered { ticket, answer });
+        assert!(app.merge_pull_request.under_way.is_empty());
+        app.status.as_ref().unwrap().message.clone()
+    };
+    let found = |held| Ok(Reply::Question(Box::new(question(Vec::new(), held))));
+    assert_eq!(looked(found(Some(Held::Merged))), "Merged #1 into main");
+    assert_eq!(
+        looked(found(None)),
+        "#1 isn't merged, as far as GitHub says now"
+    );
+    assert_eq!(looked(Err("Offline.".into())), "#1 may have merged");
+
+    // Asked about again meanwhile, it is the same question.
+    let (mut app, ticket) = looking();
+    drop(app.ask_merge(asking()));
+    assert_eq!(dialog(&mut app).ticket, ticket);
+    answer_with(&mut app, question(Vec::new(), None));
+    assert_eq!(dialog(&mut app).doing, Doing::Waiting);
+    // It has said how it stands, so closing it leaves nothing to tell.
+    send(&mut app, Action::Dismiss);
+    assert!(app.merge_pull_request.under_way.is_empty());
+}
+
 #[test]
 fn only_a_merge_that_may_have_reached_the_daemon_may_have_merged() {
     use crate::control::ControlError;
@@ -313,6 +352,23 @@ fn only_a_merge_that_may_have_reached_the_daemon_may_have_merged() {
     assert!(!may_have_arrived(&ControlError::NotSent(Box::new(
         ControlError::ConnectionClosed
     ))));
+    let remote = |code, retryable| ControlError::Remote {
+        code,
+        message: String::new(),
+        retryable,
+    };
+    use crate::terminal_ipc::ProtocolErrorCode;
+    assert!(may_have_arrived(&remote(
+        ProtocolErrorCode::Internal,
+        false
+    )));
+    for refused in [
+        remote(ProtocolErrorCode::Internal, true),
+        remote(ProtocolErrorCode::PermissionDenied, false),
+        remote(ProtocolErrorCode::TerminalUnavailable, true),
+    ] {
+        assert!(!may_have_arrived(&refused), "{refused:?}");
+    }
     let Reply::Unknown(said) = unknown("closed") else {
         panic!("it isn't known");
     };
