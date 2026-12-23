@@ -37,7 +37,7 @@ pub use providers::ProviderCommand;
 pub use resume::ResumeArgs;
 pub use sessions::SessionsArgs;
 pub use transcript::TranscriptArgs;
-pub use work::{WorkCommand, WorkListArgs, WorkSetupCommand};
+pub use work::{WorkCommand, WorkCommentsCommand, WorkListArgs, WorkSetupCommand};
 
 use crate::model::{ChannelId, TerminalId};
 
@@ -365,7 +365,7 @@ pub enum TopCommand {
     Reply(ReplyArgs),
     /// Read the messages left for this session.
     Inbox(InboxArgs),
-    /// See who holds a pull request; list, pin or remove this project's worktrees and branches in progress.
+    /// See who holds a pull request; list, pin, comment on or remove this project's worktrees and branches in progress.
     #[command(
         after_help = "`cagents work show 123` says how pull request 123 stands and which session holds it. Alone, `cagents work` lists this project's cards, newest activity first, and takes the list options above."
     )]

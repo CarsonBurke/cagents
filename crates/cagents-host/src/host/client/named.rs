@@ -508,6 +508,29 @@ fn dispatch(
             let response = candidates.process_steward(host, request.authority, request.request)?;
             reply::<CandidateSteward>(frame, proof, CandidateStewardReply(response), Vec::new())
         }
+        Some(CandidateItems::CAPABILITY) => {
+            use crate::candidates::items::ItemRequest;
+            let mut request = payload::<CandidateItems>(frame)?;
+            if request.authority.presenter().is_none()
+                && let Some(presenter) = host.client_standing().presenter(client_id)
+            {
+                request.authority.presented_by(presenter);
+            }
+            let candidates = match &request.request {
+                ItemRequest::Read { .. } | ItemRequest::Waiting { .. } => {
+                    candidate_reader(host, client_id)?
+                }
+                ItemRequest::Comment { .. }
+                | ItemRequest::Reword { .. }
+                | ItemRequest::Remove { .. }
+                | ItemRequest::Give { .. }
+                | ItemRequest::Seen { .. } => {
+                    candidate_writer(host, client_id, &request.authority)?
+                }
+            };
+            let records = candidates.process_items(host, request.authority, request.request)?;
+            reply::<CandidateItems>(frame, proof, CandidateItemsReply(records), Vec::new())
+        }
         Some(WorkHolders::CAPABILITY) => {
             let WorkHolders { scope } = payload::<WorkHolders>(frame)?;
             let holders = work_reader(host, client_id, &scope)?

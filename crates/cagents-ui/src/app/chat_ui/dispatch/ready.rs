@@ -366,8 +366,6 @@ impl Cagents {
                 handle.take_observed();
                 let visible =
                     self.workspace.visibility(target.card) == Some(VisibilityClass::Visible);
-                let attached_account =
-                    self.chat_account(session.launch.provider, &session.launch.recipe);
                 if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
                     // A provider that ended took its queue with it,
                     // whichever daemon starts the next one.
@@ -400,13 +398,6 @@ impl Cagents {
                     runtime.close_account_picker();
                     if runtime.session.id != session.id {
                         runtime.restored_queue = None;
-                        runtime.account_route_notice = None;
-                    } else if runtime
-                        .account_route_notice
-                        .as_ref()
-                        .is_some_and(|notice| attached_account.as_ref() != Some(&notice.account_id))
-                    {
-                        runtime.account_route_notice = None;
                     }
                     runtime.complete_exit_queue = false;
                     let previous_session = std::mem::replace(&mut runtime.session, session.clone());
@@ -446,7 +437,10 @@ impl Cagents {
                     runtime.logical_prose.release();
                     runtime.resume_source_pinned = false;
                     runtime.load_recovered_prompts(&self.durable.recovered_chat_prompts);
+                    runtime.awaits_answer = activity.state.waits_on_user().then(warm::stamp);
                     runtime.show(visible);
+                    // It may have asked since it was attached.
+                    runtime.follow_waiting(activity.state);
                     // Show the new connection's state at once, as a
                     // new runtime does, rather than the ended one's
                     // until the next publication: a resumed card must
@@ -481,7 +475,10 @@ impl Cagents {
                         runtime.hold_update_prompts(prompts);
                     }
                     runtime.tool_groups_expanded = self.settings.chat_expand_tool_groups;
+                    runtime.awaits_answer = activity.state.waits_on_user().then(warm::stamp);
                     runtime.show(visible);
+                    // It may have asked since it was attached.
+                    runtime.follow_waiting(activity.state);
                     let reconnected_requests = runtime.snapshot.requests.clone();
                     let reconnected_hydrated = runtime.is_hydrated_live();
                     if let Some(CardRuntime::Terminal(terminal)) = self

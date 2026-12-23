@@ -7,17 +7,23 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::work::{ItemKey, PullRequest, PullRequestState};
+use crate::{
+    model::TerminalId,
+    work::{ItemKey, PullRequest, PullRequestState},
+};
 
 /// How much of what a comment is about is kept with it, in bytes: what the
 /// lines said, or what describes the picture. The daemon cuts what is longer.
 pub const MAX_QUOTE_BYTES: usize = 4 * 1024;
 
+/// How many items one request can name, which is more than a list shows.
+pub const MAX_ITEMS: usize = 500;
+
 /// Names an item of the board.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemRef {
-    /// The project as the board names it. Empty for a pull request whose
-    /// repository is no project here.
+    /// The project as the board names it. Empty to name a pull request by
+    /// itself; see [`Self::of_pull_request`].
     pub project: PathBuf,
     pub key: ItemKey,
     /// The address of the pull request the item's work is in. What the person
@@ -25,20 +31,33 @@ pub struct ItemRef {
     /// branch is gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_request: Option<String>,
-    /// Where the item's branch is checked out. What the person did there
-    /// while it was on no branch is found by it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worktree: Option<PathBuf>,
 }
 
 impl ItemRef {
-    /// Names `item`. A branch whose pull request merged shows it until
+    /// Names a pull request by itself, as for a page about it: one from a
+    /// fork can have a branch with the name of another here, and one that is
+    /// finished a branch that went on to other work. What the person did with
+    /// it is also found from the board, as long as [`Self::of`] names it there.
+    pub fn of_pull_request(address: String, head_branch: &str) -> Self {
+        Self {
+            project: PathBuf::new(),
+            key: ItemKey::Branch(head_branch.to_owned()),
+            pull_request: Some(address),
+        }
+    }
+
+    /// Names `item`. A branch whose pull request is finished shows it until
     /// another is opened, though what was committed or changed there since is
-    /// other work and is named without it.
+    /// other work and is named without it. To find what was left on the pull
+    /// request it shows then, name that one by itself as well.
     pub fn of<S>(item: &cagents_repository::work::Item<S>) -> Self {
         let has_all = |pull_request: &&PullRequest| {
             (item.head.is_none() || pull_request.contains_local_head)
-                && item.dirty.as_ref().is_none_or(|dirty| dirty.paths == 0)
+                && match &item.dirty {
+                    Some(dirty) => dirty.paths == 0,
+                    // Nothing says whether a checkout that can't be read has changes.
+                    None => item.worktree.is_none(),
+                }
         };
         Self {
             project: item.project.clone(),
@@ -47,27 +66,37 @@ impl ItemRef {
                 .pull_request
                 .as_ref()
                 .filter(|pull_request| {
-                    pull_request.state != PullRequestState::Merged || has_all(pull_request)
+                    pull_request.state == PullRequestState::Open || has_all(pull_request)
                 })
                 .map(|pull_request| pull_request.url.clone()),
-            worktree: match &item.key {
-                ItemKey::Branch(_) => item.worktree.as_ref().map(|it| it.path.clone()),
-                ItemKey::Worktree(_) => None,
-            },
         }
     }
 }
 
-/// A request of `candidate.items.v1`. Each is answered with the record of
-/// every item it names, in that order, as it is afterwards. Any session can
-/// read them; only the person writes.
+/// A request of `candidate.items.v1`. Each but [`Self::Waiting`] is answered
+/// with the record of every item it names, in that order, as it is
+/// afterwards. Any session can read them; only the person writes.
+///
+/// A comment is known by its ID alone: changing or removing one works
+/// whichever item it is filed under by now, and the records of several items
+/// can have the same one, as when two projects show one pull request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemRequest {
-    /// At most [`super::MAX_LIMIT`] items. Refused when their records don't
+    /// At most [`MAX_ITEMS`] items. Refused when their records don't
     /// fit in one reply, which takes thousands of comments; a single item's
     /// always do.
     Read { items: Vec<ItemRef> },
+    /// The items that have comments that wait, on the board or not: a branch
+    /// leaves it once its pull request is finished, with whatever is left on
+    /// it. The answer has a record for each, with its [`ItemRecord::item`]
+    /// and only the comments filed under exactly that, so a pull request that
+    /// was named in several ways has several. It holds as many as fit; ask
+    /// again `after` the last of them until none are left.
+    Waiting {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<ItemRef>,
+    },
     /// Keeps a comment. A repeated `id` with the same comment changes
     /// nothing, not even once it was reworded or removed, so a request whose
     /// answer was lost can be sent again.
@@ -77,19 +106,38 @@ pub enum ItemRequest {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         place: Option<Place>,
+        /// The full ID of the commit the item was at when the person said it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head: Option<String>,
     },
-    /// Changes what a comment says from `was` to `text`. Refused when it says
-    /// neither, as it was changed elsewhere, and once an agent was given it.
+    /// Changes what a comment says. `revision` is the one the person saw;
+    /// refused when it was changed since, unless to this very `text`.
     Reword {
         item: ItemRef,
         id: Uuid,
-        was: String,
+        revision: u32,
         text: String,
     },
-    /// Takes a comment back. One that is already gone stays gone.
-    Remove { item: ItemRef, id: Uuid },
-    /// The person has seen the item. Changes nothing when they looked at it
-    /// later than this.
+    /// Takes a comment back, if `revision` is still what it says. One that is
+    /// already gone stays gone.
+    Remove {
+        item: ItemRef,
+        id: Uuid,
+        revision: u32,
+    },
+    /// An agent was given these comments, to be sent once the message with
+    /// them was accepted. One that was changed since its revision keeps
+    /// waiting, as nobody was given what it says now, and one that an agent
+    /// has already stays that one's. So it can be sent again. Answered with
+    /// no records.
+    Give {
+        comments: Vec<GivenComment>,
+        /// The chat or terminal that got them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<TerminalId>,
+    },
+    /// The person has seen the item, to be sent when they open it. Changes
+    /// nothing when they looked at it later than this.
     Seen {
         item: ItemRef,
         /// The full ID of the commit they were shown.
@@ -105,6 +153,9 @@ pub enum ItemRequest {
 /// What the person did with one item.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemRecord {
+    /// Which item this is, in an answer to [`ItemRequest::Waiting`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<ItemRef>,
     /// Their last look, if they ever had one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seen: Option<Look>,
@@ -124,23 +175,60 @@ pub struct Comment {
     pub id: Uuid,
     pub at_unix_ms: u64,
     pub text: String,
+    /// How often its text was changed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub revision: u32,
     /// Absent for a comment on the item as a whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<Place>,
-    /// Absent while it waits for a run to take it to an agent.
+    /// The full ID of the commit its item was at when it was left, if whoever
+    /// left it knew. The item can hold other work since: a worktree can be
+    /// used for something else, and a branch's name again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// The address of the pull request it is filed under. One left on a
+    /// branch gets the first from it that was still open afterwards, once a
+    /// poll finds that. It can be another than the item's: what still waits
+    /// of an earlier one is shown with the branch.
+    ///
+    /// Addresses in answers are in lower case, whatever the request said.
+    /// Compare them by [`PullRequestKey::canonical`].
+    ///
+    /// [`PullRequestKey::canonical`]: crate::github_identity::PullRequestKey::canonical
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<String>,
+    /// The last time an agent was given it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub given: Option<Given>,
-    /// The address of the pull request the item's work was in when this was
-    /// left, if it is in another or in none now.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub earlier_pull_request: Option<String>,
 }
 
-/// The run that took a comment to an agent; see [`super::runs`].
+impl Comment {
+    /// Whether no agent was given what it says now.
+    pub fn waits(&self) -> bool {
+        self.given
+            .as_ref()
+            .is_none_or(|given| given.revision != self.revision)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Given {
-    pub run: Uuid,
+    /// What it said then; see [`Comment::revision`].
+    pub revision: u32,
     pub at_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<TerminalId>,
+}
+
+/// A comment as an agent was told it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GivenComment {
+    pub id: Uuid,
+    pub revision: u32,
+}
+
+fn is_zero(revision: &u32) -> bool {
+    *revision == 0
 }
 
 /// What part of an item a comment is about.
@@ -252,7 +340,6 @@ mod tests {
             project: "/app/.git".into(),
             key,
             pull_request: None,
-            worktree: None,
         };
         let branch = || named(ItemKey::Branch("fix".into()));
         let branch_json = serde_json::json!({"project": "/app/.git", "key": {"branch": "fix"}});
@@ -262,12 +349,7 @@ mod tests {
                 ItemRequest::Read {
                     items: vec![
                         named(ItemKey::Worktree("/app/tree".into())),
-                        ItemRef {
-                            project: PathBuf::new(),
-                            key: ItemKey::Branch("fix".into()),
-                            pull_request: Some("https://github.com/me/app/pull/7".into()),
-                            worktree: Some("/app/tree".into()),
-                        },
+                        ItemRef::of_pull_request("https://github.com/me/app/pull/7".into(), "fix"),
                     ],
                 },
                 serde_json::json!({"read": {"items": [
@@ -275,8 +357,7 @@ mod tests {
                     {
                         "project": "",
                         "key": {"branch": "fix"},
-                        "pull_request": "https://github.com/me/app/pull/7",
-                        "worktree": "/app/tree"
+                        "pull_request": "https://github.com/me/app/pull/7"
                     },
                 ]}}),
             ),
@@ -295,6 +376,7 @@ mod tests {
                         }),
                         commit: None,
                     }),
+                    head: Some("abc".into()),
                 },
                 serde_json::json!({"comment": {
                     "item": branch_json,
@@ -304,7 +386,8 @@ mod tests {
                         "kind": "file",
                         "path": "a.rs",
                         "lines": {"side": "old", "first": 1, "last": 2}
-                    }
+                    },
+                    "head": "abc"
                 }}),
             ),
             (
@@ -320,6 +403,7 @@ mod tests {
                             down: 30,
                         }),
                     }),
+                    head: None,
                 },
                 serde_json::json!({"comment": {
                     "item": branch_json,
@@ -337,16 +421,42 @@ mod tests {
                 ItemRequest::Reword {
                     item: branch(),
                     id,
-                    was: "Why?".into(),
+                    revision: 1,
                     text: "Why now?".into(),
                 },
                 serde_json::json!({"reword": {
-                    "item": branch_json, "id": id_json, "was": "Why?", "text": "Why now?"
+                    "item": branch_json, "id": id_json, "revision": 1, "text": "Why now?"
                 }}),
             ),
             (
-                ItemRequest::Remove { item: branch(), id },
-                serde_json::json!({"remove": {"item": branch_json, "id": id_json}}),
+                ItemRequest::Remove {
+                    item: branch(),
+                    id,
+                    revision: 0,
+                },
+                serde_json::json!({"remove": {
+                    "item": branch_json, "id": id_json, "revision": 0
+                }}),
+            ),
+            (
+                ItemRequest::Give {
+                    comments: vec![GivenComment { id, revision: 0 }],
+                    session: Some(id.into()),
+                },
+                serde_json::json!({"give": {
+                    "comments": [{"id": id_json, "revision": 0}],
+                    "session": id_json
+                }}),
+            ),
+            (
+                ItemRequest::Waiting { after: None },
+                serde_json::json!({"waiting": {}}),
+            ),
+            (
+                ItemRequest::Waiting {
+                    after: Some(branch()),
+                },
+                serde_json::json!({"waiting": {"after": branch_json}}),
             ),
             (
                 ItemRequest::Seen {
@@ -366,12 +476,16 @@ mod tests {
             );
         }
         let later = serde_json::json!({
+            "item": branch_json,
             "comments": [{
                 "id": id_json,
                 "at_unix_ms": 5,
                 "text": "Why?",
+                "revision": 2,
                 "place": {"kind": "added_later", "any": [1]},
-                "earlier_pull_request": "https://github.com/me/app/pull/6",
+                "head": "abc",
+                "pull_request": "https://github.com/me/app/pull/6",
+                "given": {"revision": 1, "at_unix_ms": 6, "added_later": 1},
                 "added_later": 1
             }],
             "added_later": {}
@@ -379,41 +493,36 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<ItemRecord>(later).unwrap(),
             ItemRecord {
+                item: Some(branch()),
                 seen: None,
                 comments: vec![Comment {
                     id,
                     at_unix_ms: 5,
                     text: "Why?".into(),
+                    revision: 2,
                     place: Some(Place::Other),
-                    given: None,
-                    earlier_pull_request: Some("https://github.com/me/app/pull/6".into()),
+                    head: Some("abc".into()),
+                    pull_request: Some("https://github.com/me/app/pull/6".into()),
+                    given: Some(Given {
+                        revision: 1,
+                        at_unix_ms: 6,
+                        session: None,
+                    }),
                 }],
             }
         );
-        let given = serde_json::json!({
-            "id": id_json,
-            "at_unix_ms": 5,
-            "text": "Why?",
-            "given": {"run": id_json, "at_unix_ms": 6}
-        });
-        assert_eq!(
-            serde_json::from_value::<Comment>(given).unwrap().given,
-            Some(Given {
-                run: id,
-                at_unix_ms: 6
-            })
-        );
     }
 
-    /// Work that goes on after a merge is not in the pull request the board
+    /// Work that goes on after that is finished is not in the pull request the board
     /// still shows, so a comment on it must not end up with that one.
     #[test]
     fn an_item_is_named_by_the_pull_request_its_work_is_in() {
         let named = |item: &Item| ItemRef::of(item).pull_request.is_some();
         assert!(named(&item("open", false)));
-        assert!(named(&item("closed", false)));
-        assert!(named(&item("merged", true)));
-        assert!(!named(&item("merged", false)), "it has later commits");
+        for finished in ["closed", "merged"] {
+            assert!(named(&item(finished, true)));
+            assert!(!named(&item(finished, false)), "it has later commits");
+        }
         let mut changed = item("merged", true);
         changed.dirty = Some(Dirty {
             paths: 1,
@@ -425,5 +534,13 @@ mod tests {
         let mut elsewhere = item("merged", false);
         elsewhere.head = None;
         assert!(named(&elsewhere), "nothing of it is here");
+        let mut unread = item("merged", true);
+        unread.worktree = Some(crate::work::Worktree {
+            path: "/app/tree".into(),
+            primary: false,
+            locked: false,
+            created_at_unix_ms: None,
+        });
+        assert!(!named(&unread), "it may have later changes");
     }
 }

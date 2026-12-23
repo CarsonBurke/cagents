@@ -4,7 +4,7 @@ use crate::{
     agent::Provider,
     agent_execution::{Run, State as RunState},
     automation_ui::test_support::automation,
-    automations::{Firing, FiringState, Response, RunDetail},
+    automations::{Firing, FiringState, Request, Response, RunDetail},
     model::{AgentId, BootId, HostIncarnation, HostSessionId, RunId},
     notifications::{Event, Evidence, Kind, Notice, Snapshot, Target as NoticeTarget},
 };
@@ -158,7 +158,7 @@ fn a_history_open_reply_keeps_sidebar_search_focused() {
     reply(&mut app, 1, detail.clone(), &host("history"));
     let Some(Effect::Request {
         sequence,
-        request: crate::automations::Request::ShowFiring { id },
+        request: Request::ShowFiring { id },
     }) = app.automation_ui.update(Action::OpenSession)
     else {
         panic!("opening the selected run requests its current receipt");
@@ -506,4 +506,131 @@ fn an_occluded_window_pauses_automations_reads_until_visible_again() {
         main, false,
     ))));
     assert_ne!(app.automation_subscription().units(), 0);
+}
+
+/// The list is read once before the pane first opens, so opening shows it at
+/// once, usable, and reads it again behind that.
+#[test]
+fn opening_shows_the_list_read_ahead_without_waiting() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    app.workspace.resize_viewport(1_500.0);
+    app.refresh_ui.focused = true;
+    app.automation_ui.changed();
+    assert_eq!(app.automation_subscription().units(), 0, "no daemon yet");
+    drop(app.update_notifications(NotificationAction::HostBound(host("ahead"))));
+    drop(app.update_notifications(NotificationAction::AutomationsChanged));
+    assert_ne!(app.automation_subscription().units(), 0);
+    drop(app.update_automation_ui(Action::Tick));
+    assert_eq!(app.automation_subscription().units(), 0, "reading");
+    listed(
+        &mut app,
+        1,
+        Ok(Response::Listed(vec![automation().summary(None)])),
+    );
+
+    // Out of sight, a later change waits for the pane.
+    drop(app.update_notifications(NotificationAction::AutomationsChanged));
+    assert_eq!(app.automation_subscription().units(), 0);
+
+    drop(app.open_automations());
+    assert!(app.automation_ui.has_read());
+    assert!(app.automation_ui.read_owed(), "nothing in flight holds it");
+    assert_ne!(app.automation_subscription().units(), 0, "read again");
+}
+
+/// A draft offers each project's directories, each with the accounts that
+/// work started there by itself would use.
+#[test]
+fn draft_targets_name_the_accounts_of_their_directory() {
+    use crate::sidebar::RowDeletion;
+    let project = |name: &str, worktrees: &[&str]| {
+        SidebarProject::new(
+            crate::model::ProjectId::new(),
+            crate::repository::RepositoryId::new(),
+            name.into(),
+            worktrees[0].into(),
+            worktrees
+                .iter()
+                .map(|path| {
+                    SidebarWorktree::new(
+                        crate::model::WorktreeId::new(),
+                        path.into(),
+                        None,
+                        false,
+                        false,
+                        None,
+                        None,
+                        None,
+                    )
+                })
+                .collect(),
+            Vec::new(),
+        )
+    };
+    let mut app = open_automations();
+    let mut own = project("own", &["/own", "/worktrees/own", "/worktrees/leaving"]);
+    own.worktrees[2].deletion = Some(RowDeletion::Deleting);
+    let mut folder = project("folder", &["/folder"]);
+    folder.kind = crate::model::ProjectKind::Folder;
+    *app.sidebar_model.projects = vec![own, folder];
+    let home = tempfile::tempdir().unwrap();
+    let linked = app.account_ui.link_project_default_fixture(
+        Provider::Codex,
+        Path::new("/own"),
+        home.path(),
+    );
+
+    drop(app.update_automation_ui(Action::Tick));
+    assert!(
+        app.automation_ui.targets_for_test().is_empty(),
+        "only a draft needs them"
+    );
+    drop(app.update_automation_ui(Action::New));
+    let targets = app.automation_ui.targets_for_test();
+    let directories: Vec<_> = targets
+        .iter()
+        .map(|target| target.target.directory.to_str().unwrap())
+        .collect();
+    assert_eq!(directories, ["/own", "/worktrees/own", "/folder"]);
+    assert_eq!(targets[1].defaults[&Provider::Codex], linked);
+    assert_ne!(targets[2].defaults[&Provider::Codex], linked);
+    for target in targets {
+        for (provider, account) in &target.defaults {
+            let directory = &target.target.directory;
+            let alone = app.default_account_for_directory(*provider, directory);
+            assert_eq!(*account, alone.id());
+        }
+    }
+}
+
+/// The pane's own next read joins the one made ahead for it, once, and
+/// nothing else it asks for is answered by that.
+#[test]
+fn a_read_ahead_is_joined_once_and_dropped_when_overtaken() {
+    let mut app = open_automations();
+    listed(
+        &mut app,
+        1,
+        Ok(Response::Listed(vec![automation().summary(None)])),
+    );
+    let id = automation().id;
+    let history = Request::History {
+        id: Some(id),
+        before: None,
+        limit: 50,
+    };
+    drop(app.update_automation_ui(Action::Select(id)));
+    assert!(app.automation_reads_ahead.take(&history).is_some());
+    assert!(app.automation_reads_ahead.take(&history).is_none());
+
+    // A run opened from its notice overtakes the automation being read.
+    let mut app = open_automations();
+    listed(
+        &mut app,
+        1,
+        Ok(Response::Listed(vec![automation().summary(None)])),
+    );
+    drop(app.update_automation_ui(Action::Select(id)));
+    drop(app.update_automation_ui(Action::InspectRun(RunId::new())));
+    assert!(app.automation_reads_ahead.take(&history).is_none());
 }

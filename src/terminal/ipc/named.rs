@@ -1920,7 +1920,7 @@ mod tests {
         use crate::{
             agent_execution::Authority,
             candidates::items::{
-                Comment, ItemRecord, ItemRef, ItemRequest, Lines, Look, Place, Side, Spot,
+                Comment, Given, ItemRecord, ItemRef, ItemRequest, Lines, Look, Place, Side, Spot,
             },
             work::ItemKey,
         };
@@ -1945,14 +1945,15 @@ mod tests {
                     project: "/repo/.git".into(),
                     key: ItemKey::Branch("fix/quota".into()),
                     pull_request: Some("https://github.com/owner/repo/pull/7".into()),
-                    worktree: Some("/worktrees/quota".into()),
                 },
                 id,
                 text: text.into(),
                 place: Some(place.clone()),
+                head: Some(head.into()),
             },
         };
         let reply = CandidateItemsReply(vec![ItemRecord {
+            item: None,
             seen: Some(Look {
                 at_unix_ms: 1_000,
                 head: Some(head.into()),
@@ -1962,14 +1963,17 @@ mod tests {
                     id,
                     at_unix_ms: 2_000,
                     text: text.into(),
+                    revision: 0,
                     place: Some(place),
+                    head: Some(head.into()),
+                    pull_request: Some("https://github.com/owner/repo/pull/7".into()),
                     given: None,
-                    earlier_pull_request: None,
                 },
                 Comment {
                     id: uuid::Uuid::from_u128(2),
                     at_unix_ms: 3_000,
                     text: "Too close to the edge".into(),
+                    revision: 1,
                     place: Some(Place::Picture {
                         address: "https://github.com/owner/repo/after.png".into(),
                         description: Some("After".into()),
@@ -1978,8 +1982,13 @@ mod tests {
                             down: 30,
                         }),
                     }),
-                    given: None,
-                    earlier_pull_request: Some("https://github.com/owner/repo/pull/6".into()),
+                    head: None,
+                    pull_request: Some("https://github.com/owner/repo/pull/6".into()),
+                    given: Some(Given {
+                        revision: 0,
+                        at_unix_ms: 4_000,
+                        session: Some(id.into()),
+                    }),
                 },
             ],
         }]);
@@ -2006,7 +2015,6 @@ mod tests {
             project: "/repo/.git".into(),
             key: ItemKey::Branch("fix/quota".into()),
             pull_request: Some("https://github.com/owner/repo/pull/7".into()),
-            worktree: Some("/worktrees/quota".into()),
         };
         let prompt = "/steward-pr until it can merge";
         let request = CandidateRun {
@@ -2050,7 +2058,7 @@ mod tests {
                 }),
             }],
         }));
-        exchange_matches_its_recording(318, &request, &reply);
+        exchange_matches_its_recording(320, &request, &reply);
     }
 
     /// Frames an exchange under protocol `version` and compares it with the

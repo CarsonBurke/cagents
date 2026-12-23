@@ -308,15 +308,16 @@ impl Reader {
             out,
         };
         let directory = value["cwd"].as_str();
-        let content = &value["message"]["content"];
+        let steered = crate::agent::claude::queued_prompt(value);
+        let content = steered.unwrap_or(&value["message"]["content"]);
         match value["type"].as_str() {
-            Some("attachment") => {
+            Some("attachment") if steered.is_none() => {
                 // A notification that arrived while the model was at work.
                 if let Some(text) = value["attachment"]["prompt"].as_str() {
                     self.notified(text, &mut line);
                 }
             }
-            Some("user") => {
+            Some("user" | "attachment") => {
                 if let Some(text) = content.as_str() {
                     self.notified(text, &mut line);
                     line.found(self.said(text), directory);

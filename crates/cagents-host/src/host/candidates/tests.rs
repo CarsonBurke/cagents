@@ -241,7 +241,7 @@ fn list_filters_before_paging_through_closed_history() {
 const USER: ClientId = 1;
 const AGENT: ClientId = 2;
 
-pub(super) fn fixture() -> (tempfile::TempDir, SharedHost, PathBuf, PathBuf) {
+pub(in crate::host) fn fixture() -> (tempfile::TempDir, SharedHost, PathBuf, PathBuf) {
     let temp = tempfile::Builder::new()
         .prefix("cagents-candidates-")
         .tempdir_in("/var/tmp")
@@ -331,7 +331,6 @@ fn board_item() -> ItemRef {
         project: "/repo/.git".into(),
         key: crate::work::ItemKey::Branch("fix".into()),
         pull_request: None,
-        worktree: None,
     }
 }
 
@@ -1613,6 +1612,7 @@ fn candidates_changed_pushes_on_store_mutations_and_refresh_observations_not_noo
         id: Uuid::new_v4(),
         text: "Why?".into(),
         place: None,
+        head: None,
     };
     let keep = || handle.process_items(&host, Authority::default(), comment.clone());
     let kept = keep().unwrap();

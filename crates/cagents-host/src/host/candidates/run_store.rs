@@ -12,14 +12,17 @@ use uuid::Uuid;
 
 use crate::{
     candidates::{
-        items::ItemRef,
+        items::{GivenComment, ItemRef},
         runs::{ItemState, Part, PartItem, PartState, Run, Start},
     },
     chat::Attachment,
     model::{AgentId, RunId},
 };
 
-use super::store::{Store, commit_change, database, decode, encode};
+use super::{
+    item_store::give,
+    store::{Store, commit_change, database, decode, encode},
+};
 
 /// An error is a fault of the store. What a request got wrong is told by the
 /// value.
@@ -38,11 +41,17 @@ pub(super) const TAKEN_BACK: &str = "Stopped before it started";
 /// Nobody has the part, and nobody is being started for it.
 const UNSTARTED: &str =
     "agent_run IS NULL AND json_extract(state, '$.kind') IN ('waiting', 'out_of_usage')";
-pub(super) const UNFINISHED: &str =
+const UNFINISHED: &str =
     "json_extract(state, '$.kind') NOT IN ('done', 'failed', 'stopped', 'not_started')";
 /// The index on these serves only a query that says it in the same words.
 const FOLLOWED: &str = "(guarded=1
     OR json_extract(state, '$.kind') NOT IN ('done', 'failed', 'stopped', 'not_started'))";
+
+/// A comment that counts as given because the part `?1` took it. One that was
+/// changed and given again since is no longer that part's.
+const TAKEN: &str = "EXISTS (SELECT 1 FROM item_run_comments t
+    WHERE t.comment = item_comments.sequence AND t.part=?1
+      AND t.revision = item_comments.given_revision)";
 
 /// Where the conversation of a part starts, and what it is called.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,7 +77,7 @@ pub(super) struct AtStart {
 
 pub(super) struct NewPart {
     /// The items, with the comments that go with each.
-    pub(super) items: Vec<(ItemRef, Vec<Uuid>)>,
+    pub(super) items: Vec<(ItemRef, Vec<GivenComment>)>,
     /// How the conversation opens, and what follows the person's words there.
     /// Or why nobody gets the items.
     pub(super) opening: std::result::Result<(Opening, String), String>,
@@ -103,9 +112,10 @@ impl std::fmt::Display for PartId {
 
 pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
     // What can be long comes last in its row, so that the rest is read
-    // without it. A comment is in `item_run_comments`, with the position of
-    // its item in the part, for as long as an agent has it, may still get it
-    // or is done with it. Any other comment waits.
+    // without it. A comment is in `item_run_comments` with what it said when a
+    // part took it, and the position of its item there, so that it can wait
+    // again when nobody is done with that item. That it was given at all is
+    // kept with the comment.
     tx.execute_batch(&format!(
         "CREATE TABLE IF NOT EXISTS item_runs (
              sequence INTEGER PRIMARY KEY,
@@ -134,7 +144,8 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
          CREATE TABLE IF NOT EXISTS item_run_comments (
              comment INTEGER PRIMARY KEY REFERENCES item_comments(sequence),
              part INTEGER NOT NULL REFERENCES item_run_parts(sequence),
-             item INTEGER NOT NULL
+             item INTEGER NOT NULL,
+             revision INTEGER NOT NULL
          );
          CREATE INDEX IF NOT EXISTS item_run_comments_part ON item_run_comments(part, item);"
     ))
@@ -187,7 +198,7 @@ impl Store {
             )
             .map_err(database)?;
             if new.opening.is_ok() {
-                give_comments(&tx, tx.last_insert_rowid(), &new.items)?;
+                take_comments(&tx, tx.last_insert_rowid(), &new.items, at_unix_ms)?;
             }
         }
         let saved = read_run(&tx, run)?;
@@ -453,19 +464,33 @@ fn is_stopped(db: &Connection, part: PartId) -> Result<bool> {
     .map_err(database)
 }
 
-/// Keeps which comments went with which item. One that shows on two items
-/// goes with both, and counts as given with the first.
-fn give_comments(tx: &Transaction<'_>, part: i64, items: &[(ItemRef, Vec<Uuid>)]) -> Result<()> {
-    let mut give = tx
+/// Counts the comments of `items` as given, to be taken back by whichever
+/// part has them. One that shows on two items goes with both, and counts as
+/// given with the first.
+fn take_comments(
+    tx: &Transaction<'_>,
+    part: i64,
+    items: &[(ItemRef, Vec<GivenComment>)],
+    at_unix_ms: u64,
+) -> Result<()> {
+    let mut take = tx
         .prepare(
-            "INSERT OR IGNORE INTO item_run_comments(comment, part, item)
-             SELECT sequence, ?2, ?3 FROM item_comments WHERE id=?1",
+            "INSERT OR REPLACE INTO item_run_comments(comment, part, item, revision)
+             SELECT sequence, ?3, ?4, revision FROM item_comments
+             WHERE id=?1 AND revision=?2 AND text IS NOT NULL
+               AND given_revision IS NOT revision",
         )
         .map_err(database)?;
     for (position, (_, comments)) in items.iter().enumerate() {
         for comment in comments {
-            give.execute(params![comment.to_string(), part, position])
-                .map_err(database)?;
+            take.execute(params![
+                comment.id.to_string(),
+                comment.revision,
+                part,
+                position
+            ])
+            .map_err(database)?;
+            give(tx, comment, None, at_unix_ms)?;
         }
     }
     Ok(())
@@ -503,13 +528,35 @@ fn write_part(
     if changed == 0 {
         return Ok(());
     }
-    let mut let_go = tx
-        .prepare("DELETE FROM item_run_comments WHERE part=?1 AND item=?2")
+    if let Some(session) = part.conversation.as_ref().and_then(|it| it.session) {
+        tx.execute(
+            &format!(
+                "UPDATE item_comments SET given_session=?2
+                 WHERE {TAKEN} AND given_session IS NOT ?2"
+            ),
+            params![id.0, session.to_string()],
+        )
         .map_err(database)?;
+    }
     for (position, item) in part.items.iter().enumerate() {
-        if item.state == ItemState::Unfinished {
-            let_go.execute(params![id.0, position]).map_err(database)?;
+        if item.state != ItemState::Unfinished {
+            continue;
         }
+        tx.execute(
+            &format!(
+                "UPDATE item_comments
+                 SET given_revision=NULL, given_at_ms=NULL, given_session=NULL
+                 WHERE {TAKEN}
+                   AND sequence IN (SELECT comment FROM item_run_comments WHERE item=?2)"
+            ),
+            params![id.0, position],
+        )
+        .map_err(database)?;
+        tx.execute(
+            "DELETE FROM item_run_comments WHERE part=?1 AND item=?2",
+            params![id.0, position],
+        )
+        .map_err(database)?;
     }
     Ok(())
 }

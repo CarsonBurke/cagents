@@ -1,22 +1,26 @@
 //! Requests about items of the Work board; see [`crate::candidates::items`].
 
+use std::{collections::BTreeMap, path::Path};
+
 use crate::{
     agent_execution::Authority,
-    candidates::{
-        MAX_LIMIT,
-        items::{Comment, ItemRecord, ItemRef, ItemRequest, Look, MAX_QUOTE_BYTES, Place},
+    candidates::items::{
+        Comment, ItemRecord, ItemRef, ItemRequest, Look, MAX_ITEMS, MAX_QUOTE_BYTES, Place,
     },
     github_identity::PullRequestKey,
-    host::state::SharedHost,
+    host::{client, control_gate, state::SharedHost},
     repository::Oid,
     terminal_ipc::ProtocolError,
     work::ItemKey,
 };
 
 use super::{
-    Handle, admit_person, invalid, item_store::Subject, repository_file, store::encode,
+    Handle, actor, invalid, item_store::Subject, permission_denied, repository_file, store::encode,
     validate_text,
 };
+
+const NOT_THE_PERSON: &str = "Only the person can leave or change these comments. \
+     Comment on a filed candidate with `cagents candidates comment`.";
 
 /// The longest project path or key a request can name.
 const MAX_NAME_BYTES: usize = 4096;
@@ -36,13 +40,20 @@ impl Handle {
         let _notify = self.notify_guard(host);
         match request {
             ItemRequest::Read { items } => self.read_items(&items).map_err(invalid),
+            ItemRequest::Waiting { after } => {
+                let after = after.as_ref().map(subject).transpose().map_err(invalid)?;
+                self.store()
+                    .waiting_items(after.as_ref(), MAX_ITEMS, MAX_REPLY_BYTES)
+                    .map_err(invalid)
+            }
             ItemRequest::Comment {
                 item,
                 id,
                 text,
                 place,
+                head,
             } => {
-                let comment = new_comment(id, text, place).map_err(invalid)?;
+                let comment = new_comment(id, text, place, head).map_err(invalid)?;
                 self.change_item(host, &authority, &item, |store, item| {
                     store.keep_comment(item, &comment)
                 })
@@ -50,18 +61,25 @@ impl Handle {
             ItemRequest::Reword {
                 item,
                 id,
-                was,
+                revision,
                 text,
             } => {
-                validate_text(&text, true).map_err(invalid)?;
+                check_words(&text).map_err(invalid)?;
                 self.change_item(host, &authority, &item, |store, item| {
-                    store.reword_comment(item, id, &was, &text)
+                    store.reword_comment(item, id, revision, &text)
                 })
             }
-            ItemRequest::Remove { item, id } => {
+            ItemRequest::Remove { item, id, revision } => {
                 self.change_item(host, &authority, &item, |store, item| {
-                    store.remove_comment(item, id, now_ms())
+                    store.remove_comment(item, id, revision, now_ms())
                 })
+            }
+            ItemRequest::Give { comments, session } => {
+                let _admitted = admit_person(host, &authority, NOT_THE_PERSON)?;
+                self.store()
+                    .give_comments(&comments, session, now_ms())
+                    .map_err(invalid)?;
+                Ok(Vec::new())
             }
             ItemRequest::Seen {
                 item,
@@ -82,8 +100,8 @@ impl Handle {
     }
 
     fn read_items(&self, items: &[ItemRef]) -> Result<Vec<ItemRecord>, String> {
-        if items.len() > usize::from(MAX_LIMIT) {
-            return Err(format!("Read at most {MAX_LIMIT} candidates at once"));
+        if items.len() > MAX_ITEMS {
+            return Err(format!("Read at most {MAX_ITEMS} candidates at once"));
         }
         let subjects = items.iter().map(subject).collect::<Result<Vec<_>, _>>()?;
         let store = self.store();
@@ -110,10 +128,75 @@ impl Handle {
         change: impl FnOnce(&mut super::store::Store, &Subject) -> Result<ItemRecord, String>,
     ) -> Result<Vec<ItemRecord>, ProtocolError> {
         let subject = subject(item).map_err(invalid)?;
-        let _admitted = admit_person(host, authority)?;
+        let _admitted = admit_person(host, authority, NOT_THE_PERSON)?;
         let record = change(&mut self.store(), &subject).map_err(invalid)?;
         Ok(vec![record])
     }
+
+    /// Files the comments on branches in `project` that were in no pull
+    /// request under the one each branch went into, which `opened` says. Done
+    /// whenever GitHub answers, before the branch's name is used again for
+    /// other work.
+    pub(in crate::host) fn tie_items(
+        &self,
+        host: &SharedHost,
+        project: &Path,
+        opened: impl FnOnce() -> OpenedFrom,
+    ) -> Result<(), String> {
+        let Some(project) = project.to_str().filter(|project| !project.is_empty()) else {
+            return Ok(());
+        };
+        let _notify = self.notify_guard(host);
+        let loose = self.store().loose(project)?;
+        if loose.is_empty() {
+            return Ok(());
+        }
+        let opened = opened();
+        let ties: Vec<_> = loose
+            .into_iter()
+            .filter_map(|loose| {
+                let mut opened = opened.get(&loose.key)?.iter();
+                let into = opened.find(|opened| opened.until_unix_ms > loose.at_unix_ms)?;
+                Some((loose.sequence, into.canonical.clone()))
+            })
+            .collect();
+        if ties.is_empty() {
+            return Ok(());
+        }
+        self.store().tie(&ties)
+    }
+}
+
+/// The pull requests from each branch, by its storage key, the first opened
+/// first. What was left on the branch belongs to the first that was still
+/// open after that: one finished before is about other work, as is one opened
+/// later still.
+pub(in crate::host) type OpenedFrom = BTreeMap<String, Vec<Opened>>;
+
+#[derive(Debug)]
+pub(in crate::host) struct Opened {
+    /// See [`PullRequestKey::canonical`].
+    pub(in crate::host) canonical: String,
+    /// When it merged or closed, or was last known to be open.
+    pub(in crate::host) until_unix_ms: u64,
+}
+
+/// Admits a change that is only the person's to make, unless the daemon is
+/// about to exit. `refusal` is what anyone else is told.
+pub(super) fn admit_person<'a>(
+    host: &'a SharedHost,
+    authority: &Authority,
+    refusal: &str,
+) -> Result<control_gate::Shared<'a>, ProtocolError> {
+    let admitted = host
+        .control_gate()
+        .shared_or_exit()
+        .ok_or_else(ProtocolError::daemon_shutdown_committed)?;
+    client::ensure_control_open(host)?;
+    actor(host, authority)?
+        .require_user()
+        .map_err(|_| permission_denied(refusal))?;
+    Ok(admitted)
 }
 
 pub(super) fn subject(item: &ItemRef) -> Result<Subject, String> {
@@ -136,47 +219,48 @@ pub(super) fn subject(item: &ItemRef) -> Result<Subject, String> {
         .to_str()
         .filter(|project| project.len() <= MAX_NAME_BYTES && !project.contains('\0'))
         .ok_or("Name the candidate's project by its path")?;
-    let place = if !project.is_empty() {
-        if !item.project.is_absolute() {
-            return Err("Name the candidate's project by its path".into());
-        }
-        Some((project.to_owned(), key))
-    } else if pull_request.is_some() {
-        None
-    } else {
+    let project = (!project.is_empty()).then(|| project.to_owned());
+    if project.is_some() && !item.project.is_absolute() {
+        return Err("Name the candidate's project by its path".into());
+    }
+    if project.is_none() && pull_request.is_none() {
         return Err("Name the candidate's project or its pull request".into());
-    };
-    let before_its_branch = match (&item.key, &item.worktree) {
-        (ItemKey::Branch(_), Some(worktree)) => {
-            let key = ItemKey::Worktree(worktree.clone());
-            let stored = key.storage_key();
-            // Nothing can have been kept under a name that is refused above.
-            (stored.len() <= MAX_NAME_BYTES
-                && ItemKey::from_storage_key(&stored).as_ref() == Some(&key))
-            .then_some(stored)
-        }
-        _ => None,
-    };
+    }
     Ok(Subject {
-        place,
-        before_its_branch,
+        project,
+        key,
         pull_request,
     })
 }
 
-fn new_comment(id: uuid::Uuid, text: String, place: Option<Place>) -> Result<Comment, String> {
+fn new_comment(
+    id: uuid::Uuid,
+    text: String,
+    place: Option<Place>,
+    head: Option<String>,
+) -> Result<Comment, String> {
     if id.is_nil() {
         return Err("Use a nonempty comment ID".into());
     }
-    validate_text(&text, true)?;
+    check_words(&text)?;
+    check_commit(head.as_deref())?;
     Ok(Comment {
         id,
         at_unix_ms: now_ms(),
         text,
+        revision: 0,
         place: place.map(check_place).transpose()?,
+        head,
+        pull_request: None,
         given: None,
-        earlier_pull_request: None,
     })
+}
+
+fn check_words(text: &str) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Err("Write something in the comment first".into());
+    }
+    validate_text(text, true)
 }
 
 fn check_place(mut place: Place) -> Result<Place, String> {

@@ -703,13 +703,15 @@ impl Headline {
 
 /// The keyboard's stop on the row that presses `toggle`, where focus is
 /// handed to or from it: a group's line, and the line beneath a live
-/// group's newest rows that opens it. Other rows need none. A strip draws
+/// group's newest rows that opens it. Other rows are named by the row they
+/// draw, or have no stop of their own. A strip draws
 /// each at most once, and the window's state tree takes one widget per Id,
 /// so a second row pressing the same action needs an Id of its own.
 fn control_id(toggle: &Action) -> Option<widget::Id> {
     match toggle {
         Action::ToggleTurn(target, key) => Some(step::group_line_id(*target, key)),
         Action::OpenTurn(target, key) => Some(step::earlier_line_id(*target, key)),
+        Action::Toggle(target, row) => step::row_line_id(*target, row),
         _ => None,
     }
 }

@@ -6,6 +6,7 @@ use std::path::Path;
 
 use crate::{
     candidates::items::{Comment, ItemRef, Lines, Place, Side, Spot},
+    github_identity::PullRequestKey,
     work::{ItemKey, branch_display, branch_name},
     workspace_model::{channel_title, channel_title_from_prompt, shorten},
 };
@@ -37,8 +38,9 @@ pub(super) fn list(entries: &[Entry<'_>]) -> String {
     let mut lines = Vec::new();
     for entry in entries {
         lines.push(format!("- {}", name(entry)));
+        let pull_request = entry.item.pull_request.as_deref().and_then(canonical);
         for comment in entry.comments {
-            add_comment(&mut lines, comment, entry.head);
+            add_comment(&mut lines, comment, pull_request.as_deref(), entry.head);
         }
     }
     lines.join("\n")
@@ -73,7 +75,12 @@ fn name(entry: &Entry<'_>) -> String {
     }
 }
 
-fn add_comment(lines: &mut Vec<String>, comment: &Comment, head: Option<&str>) {
+fn add_comment(
+    lines: &mut Vec<String>,
+    comment: &Comment,
+    pull_request: Option<&str>,
+    head: Option<&str>,
+) {
     let place = comment.place.as_ref();
     let quote = match place {
         Some(Place::File {
@@ -84,7 +91,10 @@ fn add_comment(lines: &mut Vec<String>, comment: &Comment, head: Option<&str>) {
     };
     let mut text = comment.text.trim().lines();
     let first = text.next().unwrap_or_default();
-    let earlier = comment.earlier_pull_request.as_ref();
+    let earlier = comment
+        .pull_request
+        .as_deref()
+        .filter(|filed_under| canonical(filed_under).as_deref() != pull_request);
     let about: Vec<_> = place
         .and_then(|place| place_name(place, head))
         .into_iter()
@@ -103,6 +113,11 @@ fn add_comment(lines: &mut Vec<String>, comment: &Comment, head: Option<&str>) {
         (None, _) => lines.push(format!("  - {first}")),
     }
     lines.extend(text.map(indented));
+}
+
+/// The pull request at `address`, however that is written.
+fn canonical(address: &str) -> Option<String> {
+    Some(PullRequestKey::from_url(address).ok()?.canonical())
 }
 
 fn indented(line: &str) -> String {
@@ -162,7 +177,6 @@ mod tests {
             project: "/me/app/.git".into(),
             key,
             pull_request: pull_request.map(Into::into),
-            worktree: None,
         }
     }
 
@@ -175,9 +189,11 @@ mod tests {
             id: Uuid::nil(),
             at_unix_ms: 1,
             text: text.into(),
+            revision: 0,
             place,
+            head: None,
+            pull_request: None,
             given: None,
-            earlier_pull_request: None,
         }
     }
 
@@ -312,7 +328,7 @@ mod tests {
         }
 
         let earlier = |place| Comment {
-            earlier_pull_request: Some("https://github.com/me/app/pull/6".into()),
+            pull_request: Some("https://github.com/me/app/pull/6".into()),
             ..comment("Why?", place)
         };
         let list = list(&[Entry {

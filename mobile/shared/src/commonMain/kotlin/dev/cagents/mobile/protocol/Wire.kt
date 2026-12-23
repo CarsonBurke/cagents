@@ -10,6 +10,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -174,6 +175,18 @@ enum class SendMode(val wire: String) {
 }
 
 data class FieldAnswer(val field: String, val values: List<String>)
+
+private fun JsonObjectBuilder.putAnswers(answers: List<FieldAnswer>) {
+    if (answers.isEmpty()) return
+    put("answers", buildJsonArray {
+        answers.forEach { answer ->
+            add(buildJsonObject {
+                put("field", answer.field)
+                put("values", buildJsonArray { answer.values.forEach { add(JsonPrimitive(it)) } })
+            })
+        }
+    })
+}
 
 /** What the app asks of the bridge: an `op` and its parameters. */
 sealed class Call(val op: String) {
@@ -358,16 +371,28 @@ sealed class Call(val op: String) {
             put("session", session)
             put("request", request)
             put("action", action)
-            if (answers.isNotEmpty()) {
-                put("answers", buildJsonArray {
-                    answers.forEach { answer ->
-                        add(buildJsonObject {
-                            put("field", answer.field)
-                            put("values", buildJsonArray { answer.values.forEach { add(JsonPrimitive(it)) } })
-                        })
-                    }
-                })
-            }
+            putAnswers(answers)
+            if (note.isNotEmpty()) put("note", note)
+        }
+    }
+
+    /**
+     * Answers the request [token] names, and no other, without watching its
+     * conversation. Under [Feature.AnswerUnwatched].
+     */
+    data class AnswerRequest(
+        val session: String,
+        /** The request's [RequestSummary.token]. */
+        val token: String,
+        val action: String,
+        val answers: List<FieldAnswer> = emptyList(),
+        val note: String = "",
+    ) : Call("request.answer") {
+        override fun params() = buildJsonObject {
+            put("session", session)
+            put("token", token)
+            put("action", action)
+            putAnswers(answers)
             if (note.isNotEmpty()) put("note", note)
         }
     }

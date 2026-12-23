@@ -19,7 +19,7 @@ use crate::{
         Authority, Destination, MAX_PROMPT_BYTES, Origin, Spec, Submit, Surface, Target,
     },
     candidates::{
-        items::{Comment, ItemRef},
+        items::{Comment, GivenComment, ItemRef},
         runs::{Launch, MAX_ITEMS, Makers, Run, RunRequest, RunResponse, Start, assign},
     },
     chat::{
@@ -33,10 +33,12 @@ use crate::{
 };
 
 use super::{
-    Handle, admit_person, invalid, items, require_person,
+    Handle, invalid, items, require_person,
     run_store::{AtStart, NewPart, Opening, PartId},
     store::Store,
 };
+
+const NOT_THE_PERSON: &str = "Only the person can run a prompt on these candidates.";
 
 /// Begins the idempotency key of the agent run a part becomes.
 const RUN_KEY: &str = "cagents-candidate-run:";
@@ -58,14 +60,14 @@ impl Handle {
                 self.store().runs().map(RunResponse::Runs).map_err(fault)
             }
             RunRequest::Stop { id } => {
-                let _admitted = admit_person(host, &authority)?;
+                let _admitted = items::admit_person(host, &authority, NOT_THE_PERSON)?;
                 let stopped = self.store().stop_run(id).map_err(fault)?;
                 let run = stopped.ok_or_else(|| invalid(NO_SUCH_RUN))?;
                 runner::runs_changed(host);
                 Ok(RunResponse::Run(run))
             }
             RunRequest::PutAway { id } => {
-                let _admitted = admit_person(host, &authority)?;
+                let _admitted = items::admit_person(host, &authority, NOT_THE_PERSON)?;
                 let mut store = self.store();
                 let saved = store.saved_run(id).map_err(fault)?;
                 let (_, run) = saved.ok_or_else(|| invalid(NO_SUCH_RUN))?;
@@ -98,7 +100,7 @@ impl Handle {
             .map_err(fault)?;
         let mut found = Shown::of(&board).find_all(&start.items);
 
-        let _admitted = admit_person(host, authority)?;
+        let _admitted = items::admit_person(host, authority, NOT_THE_PERSON)?;
         keep_attachments(&start.attachments).map_err(invalid)?;
         let mut store = self.store();
         // The same request can have come over another connection meanwhile.
@@ -109,7 +111,7 @@ impl Handle {
             let subject = items::subject(&found.item).map_err(invalid)?;
             let record = store.item_record(&subject).map_err(fault)?;
             found.comments = record.comments;
-            found.comments.retain(|comment| comment.given.is_none());
+            found.comments.retain(Comment::waits);
         }
         let open = store.open_parts().map_err(fault)?;
         let makers = open.iter().map(|open| &open.part).collect();
@@ -191,7 +193,7 @@ struct Found<'a> {
     /// Absent for a pull request the board does not show.
     shown: Option<&'a Item>,
     project: &'a Project,
-    /// Those no agent was given yet.
+    /// Those that wait for an agent.
     comments: Vec<Comment>,
 }
 
@@ -383,7 +385,10 @@ fn plan(
         if let (Some(&position), Some(first)) = (positions.first(), together.first()) {
             let opening = open(start, first.project, &together)?;
             let items = together.into_iter().map(|found| {
-                let comments = found.comments.iter().map(|comment| comment.id);
+                let comments = found.comments.iter().map(|comment| GivenComment {
+                    id: comment.id,
+                    revision: comment.revision,
+                });
                 (found.item, comments.collect())
             });
             let items = items.collect();

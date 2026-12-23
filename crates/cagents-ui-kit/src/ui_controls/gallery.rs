@@ -6,7 +6,10 @@
 
 use cosmic::{
     Element,
-    iced::{self, Alignment, Length},
+    iced::{
+        self, Alignment, Length, Rectangle, Size,
+        advanced::{Layout, Widget, layout, mouse, renderer, widget::Tree},
+    },
     widget,
 };
 
@@ -16,8 +19,10 @@ use crate::{
 };
 
 use super::{
-    CountTone, Icon, Segment, ViewTab, badge, button, count_badge, field, option_row,
-    segmented_compact, segmented_full_width, segmented_tabs, view_tabs,
+    CheckState, CountTone, Icon, Segment, ViewTab, badge, button,
+    checkbox::tile::{self, Access, Look, Motion, Place, Pointer},
+    count_badge, field, option_row, segmented_compact, segmented_full_width, segmented_tabs,
+    view_tabs,
 };
 
 const SORT_OPTIONS: [&str; 3] = ["Most usage left first", "Soonest reset first", "By name"];
@@ -47,6 +52,30 @@ const MODEL_OPTIONS: [(&str, Option<&str>, Option<&str>); 6] = [
     ("Fable 5.1", None, None),
     ("Haiku 4.5", None, Some("claude-haiku-4-5-20251001")),
 ];
+/// The surfaces a checkbox is set on.
+const CHECKBOX_SURFACES: [(&str, fn(&cosmic::Theme) -> iced::Color); 7] = [
+    ("Pane", design::base),
+    ("Raised", design::raised),
+    ("Sunken", design::sunken),
+    ("Popover", design::floating_fill),
+    ("Dialog", design::dialog_base),
+    ("Accent wash", design::accent_wash),
+    ("Current row", |theme| design::current_row_fill(theme, 0.0)),
+];
+/// Every way a checkbox is drawn: what can be done with it, where the pointer
+/// is, whether the keyboard is on it, and whether it is quiet.
+const CHECKBOX_POSES: [(&str, Access, Pointer, bool, bool); 6] = [
+    ("Rest", Access::Ready, Pointer::Away, false, false),
+    ("Hovered", Access::Ready, Pointer::Over, false, false),
+    ("Pressed", Access::Ready, Pointer::Down, false, false),
+    ("Focused", Access::Ready, Pointer::Away, true, false),
+    ("Disabled", Access::Disabled, Pointer::Away, false, false),
+    ("Quiet", Access::ReadOnly, Pointer::Away, false, true),
+];
+const CHECKBOX_LABELS: [&str; 2] = [
+    "Delete worktrees",
+    "Remember this choice for every candidate in the project until it is turned off in Settings",
+];
 
 /// Interactive state for the native component gallery.
 #[derive(Debug, Clone)]
@@ -63,6 +92,7 @@ pub struct GalleryState {
     pub chart_range: usize,
     pub view_tab: usize,
     pub checkbox_on: bool,
+    pub checked: [bool; CHECKBOX_LABELS.len()],
     pub toggle_on: bool,
 }
 
@@ -87,6 +117,7 @@ impl GalleryState {
             chart_range: 1,
             view_tab: 0,
             checkbox_on: true,
+            checked: [true, false],
             toggle_on: true,
         }
     }
@@ -105,6 +136,8 @@ impl GalleryState {
             GalleryMessage::ChartRange(index) => self.chart_range = index,
             GalleryMessage::ViewTab(index) => self.view_tab = index,
             GalleryMessage::Checkbox(on) => self.checkbox_on = on,
+            GalleryMessage::Check(index, on) => self.checked[index] = on,
+            GalleryMessage::CheckAll(on) => self.checked = [on; CHECKBOX_LABELS.len()],
             GalleryMessage::Toggle(on) => self.toggle_on = on,
             GalleryMessage::Noop => {}
         }
@@ -158,9 +191,13 @@ impl GalleryState {
 
         widget::scrollable(
             widget::container(
-                widget::column::with_children(vec![header.into(), top_row.into()])
-                    .spacing(space::XL)
-                    .max_width(1360.0),
+                widget::column::with_children(vec![
+                    header.into(),
+                    top_row.into(),
+                    self.checkbox_specimen(),
+                ])
+                .spacing(space::XL)
+                .max_width(1360.0),
             )
             .padding(space::XL)
             .width(Length::Fill),
@@ -436,6 +473,162 @@ impl GalleryState {
                 .into(),
         )
     }
+
+    fn checkbox_specimen(&self) -> Element<'_, GalleryMessage> {
+        const NAME_WIDTH: f32 = 88.0;
+        const TILE_GAP: f32 = space::S;
+        const POSE_WIDTH: f32 = 3.0 * tile::SIZE + 2.0 * TILE_GAP;
+
+        let poses = widget::row::with_children(
+            std::iter::once(widget::Space::new().width(Length::Fixed(NAME_WIDTH)).into())
+                .chain(CHECKBOX_POSES.iter().map(|(name, ..)| {
+                    design::caption(*name)
+                        .class(cosmic::theme::Text::Custom(design::muted_text))
+                        .width(Length::Fixed(POSE_WIDTH))
+                        .into()
+                }))
+                .collect::<Vec<Element<'_, GalleryMessage>>>(),
+        )
+        .spacing(space::XL)
+        .padding([0.0, space::M]);
+        let surfaces = CHECKBOX_SURFACES.iter().map(|(name, fill)| {
+            let mut tiles: Vec<Element<'_, GalleryMessage>> = vec![
+                design::caption(*name)
+                    .width(Length::Fixed(NAME_WIDTH))
+                    .into(),
+            ];
+            tiles.extend(
+                CHECKBOX_POSES
+                    .iter()
+                    .map(|(_, access, pointer, focused, quiet)| {
+                        let states = [
+                            CheckState::Unchecked,
+                            CheckState::Mixed,
+                            CheckState::Checked,
+                        ];
+                        let states = states.map(|state| {
+                            Element::<'_, GalleryMessage>::new(PosedTile {
+                                look: Look {
+                                    state,
+                                    access: *access,
+                                    pointer: *pointer,
+                                    quiet: *quiet,
+                                },
+                                focused: *focused,
+                            })
+                        });
+                        Element::<'_, GalleryMessage>::from(
+                            widget::row::with_children(states).spacing(TILE_GAP),
+                        )
+                    }),
+            );
+            Element::<'_, GalleryMessage>::from(
+                widget::container(
+                    widget::row::with_children(tiles)
+                        .spacing(space::XL)
+                        .align_y(Alignment::Center),
+                )
+                .padding([space::S, space::M])
+                .class(design::surface(Some(*fill), [design::RADIUS_S; 4], false)),
+            )
+        });
+        let mut matrix: Vec<Element<'_, GalleryMessage>> = vec![poses.into()];
+        matrix.extend(surfaces);
+        let matrix = widget::column::with_children(matrix).spacing(space::XXS);
+
+        let checked = self.checked.iter().filter(|checked| **checked).count();
+        let choices = CHECKBOX_LABELS.iter().zip(self.checked).enumerate().map(
+            |(index, (label, checked))| {
+                Element::<'_, GalleryMessage>::from(
+                    field::checkbox(checked)
+                        .label(*label)
+                        .on_toggle(move |checked| GalleryMessage::Check(index, checked)),
+                )
+            },
+        );
+        let live = widget::column::with_children(vec![
+            field::checkbox(CheckState::of(checked, self.checked.len()))
+                .label("All of these")
+                .on_toggle(GalleryMessage::CheckAll)
+                .into(),
+            widget::column::with_children(choices)
+                .spacing(space::S)
+                .padding(iced::Padding::ZERO.left(tile::SIZE + space::S))
+                .into(),
+            field::checkbox(self.checkbox_on).label("Disabled").into(),
+            field::checkbox(self.checkbox_on)
+                .label("Caption")
+                .caption()
+                .on_toggle(GalleryMessage::Checkbox)
+                .into(),
+            widget::row::with_children(vec![
+                design::body("Without a label of its own").into(),
+                field::checkbox(self.checkbox_on)
+                    .name("Without a label of its own")
+                    .on_toggle(GalleryMessage::Checkbox)
+                    .into(),
+            ])
+            .spacing(space::XS)
+            .align_y(Alignment::Center)
+            .into(),
+        ])
+        .spacing(space::S)
+        .width(Length::Fixed(320.0));
+
+        specimen(
+            "6. Checkboxes",
+            widget::row::with_children(vec![matrix.into(), live.into()])
+                .spacing(space::XL * 2.0)
+                .into(),
+        )
+    }
+}
+
+/// A checkbox's tile held in one look, whatever the pointer and the keyboard
+/// are doing.
+struct PosedTile {
+    look: Look,
+    focused: bool,
+}
+
+impl<Message> Widget<Message, cosmic::Theme, cosmic::Renderer> for PosedTile {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(tile::SIZE), Length::Fixed(tile::SIZE))
+    }
+
+    fn layout(
+        &mut self,
+        _tree: &mut Tree,
+        _renderer: &cosmic::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::atomic(limits, tile::SIZE, tile::SIZE)
+    }
+
+    fn draw(
+        &self,
+        _tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        tile::draw(
+            renderer,
+            theme,
+            Place {
+                bounds: layout.bounds(),
+                offset: layout.virtual_offset(),
+                scale: style.scale_factor as f32,
+            },
+            self.look,
+            &Motion::default(),
+            self.focused,
+            viewport,
+        );
+    }
 }
 
 fn specimen<'a>(title: &'a str, body: Element<'a, GalleryMessage>) -> Element<'a, GalleryMessage> {
@@ -458,6 +651,8 @@ pub enum GalleryMessage {
     ChartRange(usize),
     ViewTab(usize),
     Checkbox(bool),
+    Check(usize, bool),
+    CheckAll(bool),
     Toggle(bool),
     Noop,
 }
@@ -484,6 +679,9 @@ mod tests {
         assert_eq!(state.selected_permission_mode, 1);
         assert_eq!(state.sort_order, 2);
         assert_eq!(state.provider_filter, 1);
+        state.update(GalleryMessage::CheckAll(true));
+        state.update(GalleryMessage::Check(0, false));
+        assert_eq!(state.checked, [false, true]);
 
         let renderer = headless_renderer();
         let mut element = state.view();

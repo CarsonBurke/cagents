@@ -1256,6 +1256,11 @@ fn a_phone_paired_without_start_work_is_refused_before_the_daemon_is_asked() {
             json!({"project": computer.project_id(), "channel": ChannelId::new().to_string()}),
         ),
         (4, "session.start", start_params(ChannelId::new(), "claude")),
+        (
+            5,
+            "run_command",
+            json!({"command_id": "c", "revision": 1, "idempotency_key": "k"}),
+        ),
     ] {
         let line = json!({"type": "request", "id": id, "op": op, "params": params}).to_string();
         assert_eq!(bridge.handle(line.as_bytes()), None);
@@ -1331,6 +1336,36 @@ fn the_remembered_model_is_offered_only_while_the_provider_lists_it() {
     );
     let offered = claude(&computer);
     assert_eq!((offered.model, offered.reasoning), (None, None));
+}
+
+/// The phone offers what the account it would start on lists, not whichever
+/// account's list the computer read last.
+#[test]
+fn options_offer_the_models_of_the_account_a_start_runs_as() {
+    let mut computer = Computer::new();
+    let home = tempfile::tempdir().unwrap();
+    let mut accounts = claude_accounts(
+        &cagents::account::registry::Registry::default(),
+        home.path(),
+        json!([{"id": "sonnet", "label": "Sonnet", "reasoning": []}]),
+    );
+    let system = cagents::account::Account::system(cagents::agent::Provider::Claude).id();
+    accounts["cache_keys"] = json!(
+        [(system, "claude:/system")]
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>()
+    );
+    accounts["account_catalogs"] = json!({"claude:/system": {
+        "models": [{"id": "opus", "label": "Opus", "reasoning": ["high"]}],
+        "observed_at": 1,
+        "probed": true,
+    }});
+    computer.accounts = accounts;
+    let (done, _) = computer.ask("work.options", json!({"project": computer.project_id()}));
+    let Done::Options(options) = done.unwrap() else {
+        panic!("options");
+    };
+    assert_eq!(options.providers[0].model.as_deref(), Some("opus"));
 }
 
 #[test]

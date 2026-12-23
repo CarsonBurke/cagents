@@ -18,8 +18,10 @@ What it does:
   its conversation; a terminal agent's tab shows its screen as it changes,
   read-only.
 - **Attention.** What waits for your answer, then runs that failed, then
-  those that finished. Tapping one opens its channel on its tab, and Back
-  returns to Attention.
+  those that finished. A request whose line says all of it is answered on its
+  card, such as Allow once or Deny for a short command. The rest open over
+  the list with Review or Answer. Tapping a card opens its channel on its
+  tab, and Back returns to Attention.
 - **Conversations.** Follow a chat as it streams. Commands, edits and tool
   calls stay one line each until you tap them. On supported computers, open
   saved output, full file patches and stored images when you need them.
@@ -40,7 +42,9 @@ What it does:
 - **Notifications.** On a computer that can wake the phone, Settings,
   Notifications tells you when an agent waits for your answer or a run
   fails, while the app is closed. Tapping one opens its channel on that
-  agent's tab.
+  agent's tab. Its buttons answer without opening the app: directly when all
+  the agent asks fits there, or else with Review, which shows the whole
+  request over what you are doing.
 - **Reconnection.** The app stops watching in the background and keeps an
   existing connection for up to 30 seconds if Android allows it. When you
   return, the app checks the connection or reconnects, then resumes watching
@@ -241,6 +245,20 @@ waits for one, asks to pair again when the computer doesn't know this phone
 or its key, and says the next connection tries again when the computer
 couldn't take it.
 
+A notification offers a request's answers when the computer marks it as
+answerable in one tap, as Attention does. One that pops up has a single line
+for the request, so its buttons are the answers only where that line and the
+buttons fit all of both (`AnswerRoom`). Otherwise its one button is Review,
+which shows where the agent works and the request in full, with every answer.
+Android asks to unlock a locked phone first. With the app lock on, either asks
+for your fingerprint, face or screen lock whenever opening the app would, over
+what you are doing; dismissing that answers nothing. `AnswerWorker` then gives
+the answer over the app's connection if it is live, or else one made for it.
+Meanwhile the notification says it is being sent, and the first answer tapped
+is the one that counts (`OnTheirWay`). It goes once the computer has taken the
+answer; if it hasn't, or can't be asked, the notification alerts and says why.
+An answer not sent within two minutes, as without a signal, isn't given.
+
 Each notification names the agent and what it asks. With the app lock on, a
 phone locked with a PIN, pattern or password shows only "An agent needs you"
 on its lock screen, whatever Android's lock-screen setting says, and the full
@@ -267,8 +285,10 @@ adb shell dumpsys notification --noredact | grep -A3 dev.cagents.mobile
 
 The unit tests cover what is posted and taken down (`AgentAlertsTest`), how
 wakes are counted and spaced and the check against a fake bridge
-(`WakeCheckTest`), and when the phone subscribes and tells the computer
-(`PushPlanTest`).
+(`WakeCheckTest`), what a notification offers and how an answer from it is
+given (`NotifiedAnswerTest`), when its buttons are the answers
+(`AnswerRoomTest`), that the first of two answers counts (`OnTheirWayTest`),
+and when the phone subscribes and tells the computer (`PushPlanTest`).
 
 ### Test pairing end to end
 

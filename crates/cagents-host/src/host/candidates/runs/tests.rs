@@ -18,7 +18,6 @@ fn item(branch: &str) -> ItemRef {
         project: "/app/.git".into(),
         key: ItemKey::Branch(branch.into()),
         pull_request: None,
-        worktree: None,
     }
 }
 
@@ -592,9 +591,11 @@ fn a_comment_waits_again_when_nobody_got_its_item() {
         id: Uuid::new_v4(),
         at_unix_ms: 1,
         text: "Rename the flag".into(),
+        revision: 0,
         place: None,
+        head: None,
+        pull_request: None,
         given: None,
-        earlier_pull_request: None,
     };
     let mut store = handle.store();
     store.keep_comment(&subject, &comment).unwrap();
@@ -606,7 +607,13 @@ fn a_comment_waits_again_when_nobody_got_its_item() {
         items: vec![AtStart::default()],
     };
     let part = NewPart {
-        items: vec![(fix, vec![comment.id])],
+        items: vec![(
+            fix,
+            vec![GivenComment {
+                id: comment.id,
+                revision: 0,
+            }],
+        )],
         opening: Ok((opening, "- Branch fix".into())),
     };
     let run = store.save_run(&start, 2, &[part]).unwrap();
@@ -618,11 +625,9 @@ fn a_comment_waits_again_when_nobody_got_its_item() {
     assert!(repeated(&store, &other).is_err());
     let given = |store: &Store| {
         let record = store.item_record(&subject).unwrap();
-        record.comments[0].given.map(|given| given.run)
+        record.comments[0].given.map(|given| given.at_unix_ms)
     };
-    assert_eq!(given(&store), Some(start.id));
-    let refused = store.remove_comment(&subject, comment.id, 3).unwrap_err();
-    assert!(refused.contains("Stop it there first"), "{refused}");
+    assert_eq!(given(&store), Some(2));
 
     // One that was stopped while it was about to be told why it waits stays
     // stopped.
@@ -636,6 +641,6 @@ fn a_comment_waits_again_when_nobody_got_its_item() {
     let (_, run) = store.saved_run(start.id).unwrap().unwrap();
     assert!(run.is_over(), "{run:?}");
     assert!(!store.claim_part(open.id).unwrap());
-    let left = store.remove_comment(&subject, comment.id, 4).unwrap();
+    let left = store.remove_comment(&subject, comment.id, 0, 4).unwrap();
     assert!(left.comments.is_empty());
 }

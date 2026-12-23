@@ -2459,6 +2459,46 @@ pub(super) fn stopped(host: &SharedHost, session: &chat::Session) -> Result<(), 
     Ok(())
 }
 
+/// Whether `chat` was given work, before its conversation was reserved, that
+/// its exact attachment has yet to take or to settle.
+pub(super) fn has_work_under_way(
+    host: &SharedHost,
+    chat: TerminalId,
+    instance: uuid::Uuid,
+) -> Result<bool, String> {
+    if host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .chat_work_instances
+        .get(&chat)
+        .is_some_and(|(attached, work)| *attached == instance && work.has_pending())
+    {
+        return Ok(true);
+    }
+    // A run that just ended counts until its outcome is stored.
+    flush_observations(host, chat, instance)?;
+    // Normal interactive sessions still work without the optional registry.
+    let Ok(registry) = registry(host) else {
+        return Ok(false);
+    };
+    let Some(agent) = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent_for_session(chat)?
+    else {
+        return Ok(false);
+    };
+    // A start that found the conversation available claims its prompt under
+    // this gate. Every later one finds it reserved and leaves its prompt
+    // waiting.
+    let starts = start_gate(host, agent.id);
+    let _starts = starts.lock().unwrap_or_else(|p| p.into_inner());
+    registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent_has_unsettled_work(agent.id)
+}
+
 #[derive(Default)]
 struct WorkState {
     pending: usize,
@@ -2540,7 +2580,15 @@ pub(super) fn admit_chat_input(
     let until = Instant::now() + Duration::from_secs(6);
     loop {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(completion) = state.retiring_providers.get(&chat).cloned() {
+        // Waiting for a conversation that changes accounts would only find it
+        // closed. Once it is, its original refuses input itself.
+        let moving = state.account_moves.contains_key(&chat);
+        if moving && !handle.is_completed() {
+            return Err(Rejection::Refused(
+                "The conversation is changing accounts. Send again once it has.".into(),
+            ));
+        }
+        if !moving && let Some(completion) = state.retiring_providers.get(&chat).cloned() {
             drop(state);
             if completion.wait(until) {
                 continue;
@@ -3155,6 +3203,20 @@ pub(super) fn close_owned(
             store.agent_process_ended(id)?,
         )
     };
+    // One changing accounts has ended here and starts under its successor,
+    // which takes the agent over under this gate. Closing it in between would
+    // leave that process to nobody.
+    if let Some(HostedSession::Chat(session)) = agent.session.as_ref()
+        && host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .account_moves
+            .contains_key(&session.id)
+    {
+        return Err(
+            "The agent's conversation is changing accounts. Close the agent once it has.".into(),
+        );
+    }
     if ended {
         super::chat::codex_reconnect::reconcile_startup(host, &registry, id)?;
         close_unpublished_startup()?;

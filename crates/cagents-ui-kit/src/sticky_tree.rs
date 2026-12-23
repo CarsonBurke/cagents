@@ -467,6 +467,16 @@ impl<Message> Widget<Message, Theme, Renderer> for StickyTree<'_, Message> {
         tree: &Tree,
         cursor: mouse::Cursor,
     ) -> iced_accessibility::A11yTree {
+        // The rows' controls take the scroll offset off their bounds and plain
+        // text doesn't. They are all laid out as if nothing were scrolled, and
+        // moved once, at the single boundary of the list.
+        let scrolled = layout.virtual_offset();
+        let viewport = matches!(self.kind, Kind::Viewport(_));
+        let layout = if viewport {
+            layout.with_virtual_offset(Vector::ZERO)
+        } else {
+            layout
+        };
         let mut accessible = iced_accessibility::A11yTree::join(
             self.children
                 .iter()
@@ -482,23 +492,8 @@ impl<Message> Widget<Message, Theme, Renderer> for StickyTree<'_, Message> {
                         .a11y_nodes(child_layout, child_tree, cursor)
                 }),
         );
-        if matches!(self.kind, Kind::Viewport(_)) {
-            // Native buttons report content coordinates. Translate at the
-            // single list boundary so pinned headers have their visual bounds.
-            let offset = layout.virtual_offset();
-            let translate = |node: &mut iced_accessibility::A11yNode| {
-                if let Some(bounds) = node.node().bounds() {
-                    node.node_mut()
-                        .set_bounds(iced_accessibility::accesskit::Rect::new(
-                            bounds.x0 - f64::from(offset.x),
-                            bounds.y0 - f64::from(offset.y),
-                            bounds.x1 - f64::from(offset.x),
-                            bounds.y1 - f64::from(offset.y),
-                        ));
-                }
-            };
-            accessible.root_mut().iter_mut().for_each(translate);
-            accessible.children_mut().iter_mut().for_each(translate);
+        if viewport {
+            crate::ui_controls::accessible_bounds::place(&mut accessible, scrolled, None);
         }
         accessible
     }
@@ -554,5 +549,44 @@ mod tests {
             below_child.y + below_child.height,
             viewport.y + viewport.height
         );
+    }
+
+    #[test]
+    fn a_scrolled_row_is_announced_once_where_it_is_drawn() {
+        let row = |depth, directory, name: &'static str| Row {
+            depth,
+            directory,
+            element: widget::row::with_children(vec![
+                widget::button::custom(widget::text(name))
+                    .on_press(())
+                    .into(),
+                widget::text(name).into(),
+            ])
+            .into(),
+        };
+        let mut list = rows(vec![row(0, true, "src"), row(1, false, "a.rs")], 28.0);
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut tree = Tree::new(list.as_widget());
+        let node = list.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(280.0, 400.0)),
+        );
+        let corners = |scrolled: f32| -> Vec<(f64, f64)> {
+            let layout = Layout::new(&node).with_virtual_offset(Vector::new(0.0, scrolled));
+            let nodes = list
+                .as_widget()
+                .a11y_nodes(layout, &tree, mouse::Cursor::Unavailable);
+            nodes
+                .root()
+                .iter()
+                .chain(nodes.children())
+                .filter_map(|node| node.node().bounds())
+                .map(|bounds| (bounds.x0, bounds.y0 + f64::from(scrolled)))
+                .collect()
+        };
+        let still = corners(0.0);
+        assert!(still.len() >= 4, "a button and a text in each row");
+        assert_eq!(corners(10.0), still);
     }
 }

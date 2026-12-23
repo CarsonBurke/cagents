@@ -346,7 +346,6 @@ mod tests {
             project: "/app/.git".into(),
             key: ItemKey::Branch(name.into()),
             pull_request: number.map(|number| format!("https://github.com/me/app/pull/{number}")),
-            worktree: None,
         }
     }
 

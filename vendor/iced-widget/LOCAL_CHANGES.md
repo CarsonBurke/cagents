@@ -90,14 +90,15 @@ Local change: selection span (src/text_editor.rs)
 word or line selection covers, which `Content::cursor` does not report. See
 vendor/iced-core/README.cagents.md.
 
-## Disabled checkboxes report it (cagents #3514)
+## A Markdown viewer draws its tasks (cagents #8824)
 
-A `Checkbox` without `on_toggle` is drawn as disabled, and its accessibility
-node now says so with `set_disabled`, as a button without `on_press` already
-does. Upstream announced such a checkbox as enabled, and the app's tooltips,
-which read a control's node to hide a name tip on a disabled control, showed
-one on a greyed-out option. The regression is in
-crates/cagents-ui-kit/src/interaction.rs (the disabled tooltip tests).
+`markdown::Viewer` gains `task(settings, done)`, the mark beside a task list's
+item, which the default viewer draws as before. The app's viewers draw its own
+checkbox there (`ui_controls::Checkbox` in crates/cagents-ui-kit), so a task in
+a pull request's description looks like every other checkbox. A numbered list
+draws its tasks' marks too, after their numbers; upstream leaves them out, so
+nothing says which are done. The regression is in
+crates/cagents-ui-kit/src/code_fence.rs.
 
 Local change: image viewer zoom (src/image/viewer.rs)
 
@@ -133,6 +134,15 @@ publishes no nodes, so it is announced no differently than before.
 Coverage: `sidebar::tests::automations_counts_automations_paused_until_the_user_acts`
 and `worktrees_ui::tests::a_projects_pull_requests_count_the_reviews_it_waits_for`
 in crates/cagents-ui-kit. Remove this when upstream's `Stack` forwards them.
+
+## A scrollable's content may draw past its edges (cagents #8824)
+
+`Scrollable::overhang` lets the content draw a little outside each side it
+isn't scrolled past. A scrollable cuts its content off at its own bounds once
+the content overflows, so a control that lies against a side, such as a
+checkbox in a dialog too tall for its window, lost that line of its focus ring.
+Without it, content is cut off as upstream does. The regression is in
+crates/cagents-ui-kit/src/dialog_ui.rs.
 
 ## Smooth mouse-wheel notch animation (cagents #3501)
 

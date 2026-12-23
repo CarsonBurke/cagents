@@ -6,7 +6,7 @@ use cagents::work::{
 
 const NOW: u64 = 1_800_000_000_000;
 
-fn item() -> Item {
+pub(super) fn item() -> Item {
     Item {
         project: "/repo/.git".into(),
         project_name: "repo".into(),
@@ -46,6 +46,9 @@ fn item() -> Item {
             review: Some(Review::Approved),
             updated_at: "2026-10-01T00:00:00Z".into(),
             read: None,
+            size: None,
+            created_at: None,
+            mergeable: None,
         }),
         linear: Some(LinearTicket {
             identifier: Some("MAIN-12".into()),
@@ -68,6 +71,10 @@ fn item() -> Item {
         derived: Column::Active,
         pinned: true,
         head_comparison: None,
+        subject: None,
+        summary: None,
+        size: None,
+        record: Default::default(),
     }
 }
 

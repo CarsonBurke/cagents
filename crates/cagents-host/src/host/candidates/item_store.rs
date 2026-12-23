@@ -1,13 +1,17 @@
 //! What the person did with items of the Work board, filed as candidates or
 //! not. Older daemons leave these tables alone.
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use uuid::Uuid;
 
-use crate::candidates::items::{Comment, Given, ItemRecord, Look, Place};
+use crate::{
+    candidates::items::{Comment, Given, GivenComment, ItemRecord, ItemRef, Look, Place},
+    model::TerminalId,
+    work::ItemKey,
+};
 
 use super::{
-    run_store::UNFINISHED,
+    items::subject,
     store::{Store, commit_change, database, encode},
 };
 
@@ -17,18 +21,24 @@ type Result<T> = std::result::Result<T, String>;
 /// hold.
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
 
-const COMMENT_ID_TAKEN: &str = "That comment ID already names another comment";
+const CHANGED: &str = "That comment was changed meanwhile. Look at what it says now first.";
 
 /// The names an item's comments and looks are kept under. It has at least one
-/// of a place and a pull request.
+/// of a project and a pull request.
 #[derive(Debug)]
 pub(super) struct Subject {
-    /// The project, and the item's key in it.
-    pub(super) place: Option<(String, String)>,
-    /// The key it had in that project while its worktree was on no branch.
-    pub(super) before_its_branch: Option<String>,
+    pub(super) project: Option<String>,
+    /// The item's key in that project.
+    pub(super) key: String,
     /// The canonical form of the pull request its work is in.
     pub(super) pull_request: Option<String>,
+}
+
+/// A comment on a branch that was in no pull request.
+pub(super) struct Loose {
+    pub(super) sequence: i64,
+    pub(super) key: String,
+    pub(super) at_unix_ms: u64,
 }
 
 pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
@@ -48,12 +58,19 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
              at_ms INTEGER NOT NULL,
              text TEXT,
              place TEXT,
-             reworded INTEGER NOT NULL DEFAULT 0
+             head TEXT,
+             revision INTEGER NOT NULL DEFAULT 0,
+             given_revision INTEGER,
+             given_at_ms INTEGER,
+             given_session TEXT
          );
          CREATE INDEX IF NOT EXISTS item_comments_item
              ON item_comments(project, key, sequence);
          CREATE INDEX IF NOT EXISTS item_comments_pull_request
              ON item_comments(pull_request, sequence) WHERE pull_request IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS item_comments_loose
+             ON item_comments(project)
+             WHERE text IS NOT NULL AND pull_request IS NULL;
          CREATE TABLE IF NOT EXISTS item_looks (
              project TEXT NOT NULL,
              key TEXT NOT NULL,
@@ -66,14 +83,6 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
 }
 
 impl Subject {
-    fn project(&self) -> Option<&str> {
-        self.place.as_ref().map(|(project, _)| project.as_str())
-    }
-
-    fn key(&self) -> Option<&str> {
-        self.place.as_ref().map(|(_, key)| key.as_str())
-    }
-
     fn look_key(&self) -> Option<String> {
         self.pull_request
             .as_ref()
@@ -86,41 +95,18 @@ struct Kept {
     /// Absent once it was removed.
     text: Option<String>,
     place: Option<String>,
-    reworded: bool,
-    /// Whether a run took it, for an agent.
-    given: bool,
-    /// Whether the agent is yet to be done with it.
-    in_hand: bool,
-    /// Whether it is among the comments of the item in question.
-    on_item: bool,
+    revision: u32,
 }
 
-fn kept(tx: &Transaction<'_>, item: &Subject, id: Uuid) -> Result<Option<Kept>> {
+fn kept(tx: &Transaction<'_>, id: Uuid) -> Result<Option<Kept>> {
     tx.query_row(
-        &format!(
-            "SELECT text, place, reworded,
-                EXISTS(SELECT 1 FROM item_run_comments WHERE comment=c.sequence),
-                EXISTS(SELECT 1 FROM item_run_comments g
-                    JOIN item_run_parts p ON p.sequence = g.part
-                    WHERE g.comment=c.sequence AND {UNFINISHED}),
-                ((project=?2 AND key IN (?3, ?4)) OR pull_request=?5) IS TRUE
-             FROM item_comments c WHERE id=?1"
-        ),
-        params![
-            id.to_string(),
-            item.project(),
-            item.key(),
-            item.before_its_branch,
-            item.pull_request
-        ],
+        "SELECT text, place, revision FROM item_comments WHERE id=?1",
+        [id.to_string()],
         |row| {
             Ok(Kept {
                 text: row.get(0)?,
                 place: row.get(1)?,
-                reworded: row.get(2)?,
-                given: row.get(3)?,
-                in_hand: row.get(4)?,
-                on_item: row.get(5)?,
+                revision: row.get(2)?,
             })
         },
     )
@@ -136,18 +122,89 @@ impl Store {
         record(self.connection(), item)
     }
 
+    /// The items that have comments that wait, each with those filed under
+    /// exactly its names: as many as fit in `max_bytes`, and at least one, that come
+    /// after `after` in the order they are kept.
+    pub(super) fn waiting_items(
+        &self,
+        after: Option<&Subject>,
+        max_items: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<ItemRecord>> {
+        let mut statement = self
+            .connection()
+            .prepare_cached(
+                "SELECT id, at_ms, text, place, revision,
+                        given_revision, given_at_ms, given_session, head, pull_request,
+                        project, key, coalesce(pull_request, '')
+                 FROM item_comments
+                 WHERE text IS NOT NULL AND given_revision IS NOT revision
+                   AND (?1 IS NULL
+                        OR (project, key, coalesce(pull_request, '')) > (?1, ?2, ?3))
+                 ORDER BY project, key, coalesce(pull_request, ''), sequence",
+            )
+            .map_err(database)?;
+        let mut rows = statement
+            .query(params![
+                after.map(|item| item.project.as_deref().unwrap_or_default()),
+                after.map(|item| &item.key),
+                after.map(|item| item.pull_request.as_deref().unwrap_or_default()),
+            ])
+            .map_err(database)?;
+        let mut records: Vec<ItemRecord> = Vec::new();
+        let mut current = None;
+        let mut size = 0;
+        while let Some(row) = rows.next().map_err(database)? {
+            let names: (String, String, String) = (
+                row.get(10).map_err(database)?,
+                row.get(11).map_err(database)?,
+                row.get(12).map_err(database)?,
+            );
+            let Some(comment) = comment(row) else {
+                continue;
+            };
+            size += encode(&comment)?.len();
+            if current.as_ref() != Some(&names) {
+                let Some(item) = named(&names) else {
+                    tracing::warn!(id = %comment.id, ?names, "a kept comment names no candidate");
+                    continue;
+                };
+                size += encode(&item)?.len();
+                if records.len() == max_items {
+                    break;
+                }
+                records.push(ItemRecord {
+                    item: Some(item),
+                    ..ItemRecord::default()
+                });
+                current = Some(names);
+            }
+            if size > max_bytes && records.len() > 1 {
+                // The item it is filed under opens the next answer.
+                records.pop();
+                break;
+            }
+            if let Some(record) = records.last_mut() {
+                record.comments.push(comment);
+            }
+        }
+        Ok(records)
+    }
+
     pub(super) fn keep_comment(&mut self, item: &Subject, comment: &Comment) -> Result<ItemRecord> {
         self.change_item(item, |tx| {
             let place = comment.place.as_ref().map(encode).transpose()?;
-            if let Some(kept) = kept(tx, item, comment.id)? {
+            if let Some(kept) = kept(tx, comment.id)? {
                 let same = match &kept.text {
                     None => true,
-                    Some(text) => kept.place == place && (kept.reworded || *text == comment.text),
+                    Some(text) => {
+                        kept.place == place && (kept.revision > 0 || *text == comment.text)
+                    }
                 };
-                return if kept.on_item && same {
+                return if same {
                     Ok(())
                 } else {
-                    Err(COMMENT_ID_TAKEN.into())
+                    Err("That comment ID already names another comment".into())
                 };
             }
             insert(
@@ -155,37 +212,38 @@ impl Store {
                 item,
                 comment.id,
                 comment.at_unix_ms,
-                Some((&comment.text, place)),
+                Some((&comment.text, place, comment.head.as_deref())),
             )?;
             check_room(tx, item)
         })
     }
 
-    /// Replaces the text `was` with `text`. Refused when the comment says
-    /// something else again, which whoever asks has not seen.
+    /// Changes what a comment says from its `revision` to `text`. Refused when
+    /// it says something else by now, which whoever asks has not seen.
     pub(super) fn reword_comment(
         &mut self,
         item: &Subject,
         id: Uuid,
-        was: &str,
+        revision: u32,
         text: &str,
     ) -> Result<ItemRecord> {
         self.change_item(item, |tx| {
-            let (kept, given) = kept(tx, item, id)?
-                .filter(|kept| kept.on_item)
-                .and_then(|kept| Some((kept.text?, kept.given)))
-                .ok_or("That comment is gone")?;
+            let Some(Kept {
+                text: Some(kept),
+                revision: current,
+                ..
+            }) = kept(tx, id)?
+            else {
+                return Err("That comment was removed".into());
+            };
             if kept == text {
                 return Ok(());
             }
-            if given {
-                return Err("A run already took this comment. Leave another one.".into());
-            }
-            if kept != was {
-                return Err("That comment was changed meanwhile".into());
+            if current != revision {
+                return Err(CHANGED.into());
             }
             tx.execute(
-                "UPDATE item_comments SET text=?2, reworded=1 WHERE id=?1",
+                "UPDATE item_comments SET text=?2, revision=revision+1 WHERE id=?1",
                 params![id.to_string(), text],
             )
             .map_err(database)?;
@@ -193,25 +251,22 @@ impl Store {
         })
     }
 
-    /// Removes a comment, or keeps one that is yet to arrive from coming.
-    /// Refused while a run is at it, as its agent does what it says all the
-    /// same.
+    /// Removes a comment that is still at `revision`, or keeps one that is yet
+    /// to arrive from coming.
     pub(super) fn remove_comment(
         &mut self,
         item: &Subject,
         id: Uuid,
+        revision: u32,
         at_unix_ms: u64,
     ) -> Result<ItemRecord> {
-        self.change_item(item, |tx| match kept(tx, item, id)? {
+        self.change_item(item, |tx| match kept(tx, id)? {
             None => insert(tx, item, id, at_unix_ms, None),
-            Some(Kept { on_item: false, .. }) => Err("That comment is on another candidate".into()),
             Some(Kept { text: None, .. }) => Ok(()),
-            Some(Kept { in_hand: true, .. }) => {
-                Err("A run is at work on this comment. Stop it there first.".into())
-            }
+            Some(kept) if kept.revision != revision => Err(CHANGED.into()),
             Some(_) => {
                 tx.execute(
-                    "UPDATE item_comments SET text=NULL, place=NULL WHERE id=?1",
+                    "UPDATE item_comments SET text=NULL, place=NULL, head=NULL WHERE id=?1",
                     [id.to_string()],
                 )
                 .map_err(database)?;
@@ -220,12 +275,33 @@ impl Store {
         })
     }
 
+    /// Counts each of `comments` as given to `session`, unless it says
+    /// something else by now or another got it first.
+    pub(super) fn give_comments(
+        &mut self,
+        comments: &[GivenComment],
+        session: Option<TerminalId>,
+        at_unix_ms: u64,
+    ) -> Result<()> {
+        let (tx, revision) = self.begin_tx()?;
+        let before = tx.total_changes();
+        for comment in comments {
+            give(&tx, comment, session, at_unix_ms)?;
+        }
+        if tx.total_changes() > before {
+            commit_change(tx, revision)?;
+        }
+        Ok(())
+    }
+
     /// Keeps a look, unless there was a later one.
     pub(super) fn keep_look(&mut self, item: &Subject, look: &Look) -> Result<ItemRecord> {
         self.change_item(item, |tx| {
             let look_key = item.look_key();
             let names = [
-                item.project().zip(item.key()),
+                item.project
+                    .as_deref()
+                    .map(|project| (project, item.key.as_str())),
                 look_key.as_deref().map(|key| ("", key)),
             ];
             for (project, key) in names.into_iter().flatten() {
@@ -242,10 +318,7 @@ impl Store {
         })
     }
 
-    /// Applies `change` and returns the item's record after it. Comments left
-    /// before the item had its branch or its pull request become those' too,
-    /// so that they stay with this work when its worktree is used for another
-    /// branch, or its branch is gone.
+    /// Applies `change` and returns the item's record after it.
     fn change_item(
         &mut self,
         item: &Subject,
@@ -253,21 +326,6 @@ impl Store {
     ) -> Result<ItemRecord> {
         let (tx, revision) = self.begin_tx()?;
         let before = tx.total_changes();
-        if let Some(earlier) = &item.before_its_branch {
-            tx.execute(
-                "UPDATE item_comments SET key=?2 WHERE project=?1 AND key=?3",
-                params![item.project(), item.key(), earlier],
-            )
-            .map_err(database)?;
-        }
-        if let Some(pull_request) = &item.pull_request {
-            tx.execute(
-                "UPDATE item_comments SET pull_request=?3
-                 WHERE project=?1 AND key=?2 AND pull_request IS NULL",
-                params![item.project(), item.key(), pull_request],
-            )
-            .map_err(database)?;
-        }
         change(&tx)?;
         let record = record(&tx, item)?;
         if tx.total_changes() > before {
@@ -275,6 +333,69 @@ impl Store {
         }
         Ok(record)
     }
+
+    /// The comments in `project` on a branch that was in no pull request.
+    pub(super) fn loose(&self, project: &str) -> Result<Vec<Loose>> {
+        self.connection()
+            .prepare_cached(
+                "SELECT sequence, key, at_ms FROM item_comments
+                 WHERE project=?1 AND text IS NOT NULL AND pull_request IS NULL",
+            )
+            .map_err(database)?
+            .query_map([project], |row| {
+                Ok(Loose {
+                    sequence: row.get(0)?,
+                    key: row.get(1)?,
+                    at_unix_ms: row.get(2)?,
+                })
+            })
+            .map_err(database)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(database)
+    }
+
+    /// Files each comment, by its sequence, under the canonical form of the
+    /// pull request its branch went into.
+    pub(super) fn tie(&mut self, ties: &[(i64, String)]) -> Result<()> {
+        let (tx, revision) = self.begin_tx()?;
+        let before = tx.total_changes();
+        for (sequence, pull_request) in ties {
+            tx.execute(
+                "UPDATE item_comments SET pull_request=?2
+                 WHERE sequence=?1 AND pull_request IS NULL",
+                params![sequence, pull_request],
+            )
+            .map_err(database)?;
+        }
+        if tx.total_changes() > before {
+            commit_change(tx, revision)?;
+        }
+        Ok(())
+    }
+}
+
+/// Counts `comment` as given to `session`, unless it says something else by
+/// now or another got it first.
+pub(super) fn give(
+    tx: &Transaction<'_>,
+    comment: &GivenComment,
+    session: Option<TerminalId>,
+    at_unix_ms: u64,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE item_comments
+         SET given_revision=revision, given_at_ms=?3, given_session=?4
+         WHERE id=?1 AND revision=?2 AND text IS NOT NULL
+           AND given_revision IS NOT revision",
+        params![
+            comment.id.to_string(),
+            comment.revision,
+            at_unix_ms,
+            session.map(|session| session.to_string())
+        ],
+    )
+    .map_err(database)?;
+    Ok(())
 }
 
 /// Files a comment, or with no words the ID of one that was removed.
@@ -283,20 +404,24 @@ fn insert(
     item: &Subject,
     id: Uuid,
     at_unix_ms: u64,
-    words: Option<(&str, Option<String>)>,
+    words: Option<(&str, Option<String>, Option<&str>)>,
 ) -> Result<()> {
-    let (text, place) = words.unzip();
+    let (text, place, head) = match words {
+        Some((text, place, head)) => (Some(text), place, head),
+        None => (None, None, None),
+    };
     tx.execute(
-        "INSERT INTO item_comments(id, project, key, pull_request, at_ms, text, place)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO item_comments(id, project, key, pull_request, at_ms, text, place, head)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             id.to_string(),
-            item.project().unwrap_or_default(),
-            item.key().unwrap_or_default(),
+            item.project.as_deref().unwrap_or_default(),
+            item.key,
             item.pull_request,
             at_unix_ms,
             text,
-            place.flatten()
+            place,
+            head
         ],
     )
     .map_err(database)?;
@@ -305,7 +430,7 @@ fn insert(
 
 fn check_room(tx: &Transaction<'_>, item: &Subject) -> Result<()> {
     if encode(&record(tx, item)?)?.len() > MAX_RECORD_BYTES {
-        return Err("This candidate has as many comments as can be kept".into());
+        return Err("This candidate has as many comments as can be kept. Remove one first.".into());
     }
     Ok(())
 }
@@ -314,76 +439,106 @@ fn record(db: &Connection, item: &Subject) -> Result<ItemRecord> {
     let seen = db
         .prepare_cached(
             "SELECT at_ms, head FROM item_looks
-             WHERE (project=?1 AND key IN (?2, ?3)) OR (project='' AND key=?4)
+             WHERE (project=?1 AND key=?2) OR (project='' AND key=?3)
              ORDER BY at_ms DESC LIMIT 1",
         )
         .map_err(database)?
-        .query_row(
-            params![
-                item.project(),
-                item.key(),
-                item.before_its_branch,
-                item.look_key()
-            ],
-            |row| {
-                Ok(Look {
-                    at_unix_ms: row.get(0)?,
-                    head: row.get(1)?,
-                })
-            },
-        )
+        .query_row(params![item.project, item.key, item.look_key()], |row| {
+            Ok(Look {
+                at_unix_ms: row.get(0)?,
+                head: row.get(1)?,
+            })
+        })
         .optional()
         .map_err(database)?;
     let mut statement = db
         .prepare_cached(
-            "SELECT c.id, c.at_ms, c.text, c.place, c.pull_request, r.id, r.at_ms
-             FROM item_comments c
-             LEFT JOIN item_run_comments g ON g.comment = c.sequence
-             LEFT JOIN item_run_parts p ON p.sequence = g.part
-             LEFT JOIN item_runs r ON r.sequence = p.run
-             WHERE ((c.project=?1 AND c.key IN (?2, ?3)) OR c.pull_request=?4)
-               AND c.text IS NOT NULL
-             ORDER BY c.sequence",
+            "SELECT id, at_ms, text, place, revision,
+                    given_revision, given_at_ms, given_session, head, pull_request
+             FROM item_comments
+             WHERE ((project=?1 AND key=?2) OR pull_request=?3) AND text IS NOT NULL
+             ORDER BY sequence",
         )
         .map_err(database)?;
     let mut rows = statement
-        .query(params![
-            item.project(),
-            item.key(),
-            item.before_its_branch,
-            item.pull_request
-        ])
+        .query(params![item.project, item.key, item.pull_request])
         .map_err(database)?;
     let mut comments = Vec::new();
     while let Some(row) = rows.next().map_err(database)? {
-        let id: String = row.get(0).map_err(database)?;
-        let place: Option<String> = row.get(3).map_err(database)?;
-        let run: Option<String> = row.get(5).map_err(database)?;
-        let left_on: Option<String> = row.get(4).map_err(database)?;
-        let left_on = left_on.filter(|left_on| item.pull_request.as_ref() != Some(left_on));
-        // Only one that waits is still to be dealt with here.
-        if run.is_some() && left_on.is_some() {
+        let Some(comment) = comment(row) else {
             continue;
+        };
+        let filed_under: Option<String> = row.get(9).map_err(database)?;
+        // Of what was said about an earlier one, only what waits still matters.
+        let earlier = filed_under.is_some() && filed_under != item.pull_request;
+        if !earlier || comment.waits() {
+            comments.push(comment);
         }
-        comments.push(Comment {
-            id: id.parse().map_err(database)?,
-            at_unix_ms: row.get(1).map_err(database)?,
-            text: row.get(2).map_err(database)?,
-            place: place
-                .map(|json| serde_json::from_str::<Place>(&json))
-                .transpose()
-                .map_err(database)?,
-            given: match run {
-                Some(run) => Some(Given {
-                    run: run.parse().map_err(database)?,
-                    at_unix_ms: row.get(6).map_err(database)?,
-                }),
-                None => None,
-            },
-            earlier_pull_request: left_on.and_then(|left_on| address(&left_on)),
-        });
     }
-    Ok(ItemRecord { seen, comments })
+    Ok(ItemRecord {
+        item: None,
+        seen,
+        comments,
+    })
+}
+
+/// The comment in the first columns of `row`: its ID, time, text, place and
+/// revision; of the last time it was given its revision, time and session;
+/// its head and its pull request. One that can't be read costs only itself.
+fn comment(row: &Row<'_>) -> Option<Comment> {
+    read_comment(row)
+        .inspect_err(|error| tracing::warn!(%error, "a kept comment can't be read"))
+        .ok()
+}
+
+fn read_comment(row: &Row<'_>) -> Result<Comment> {
+    let id: String = row.get(0).map_err(database)?;
+    let place: Option<String> = row.get(3).map_err(database)?;
+    let pull_request: Option<String> = row.get(9).map_err(database)?;
+    Ok(Comment {
+        id: id.parse().map_err(database)?,
+        at_unix_ms: row.get(1).map_err(database)?,
+        text: row.get(2).map_err(database)?,
+        revision: row.get(4).map_err(database)?,
+        // What the person said still counts when where they said it is lost.
+        place: place.map(|json| {
+            serde_json::from_str(&json).unwrap_or_else(|error| {
+                tracing::warn!(%id, %error, "the place of a kept comment can't be read");
+                Place::Other
+            })
+        }),
+        head: row.get(8).map_err(database)?,
+        pull_request: pull_request.as_deref().and_then(address),
+        given: match row.get(5).map_err(database)? {
+            Some(revision) => Some(Given {
+                revision,
+                at_unix_ms: row.get(6).map_err(database)?,
+                session: row
+                    .get::<_, Option<String>>(7)
+                    .map_err(database)?
+                    .and_then(|session| session.parse().ok()),
+            }),
+            None => None,
+        },
+    })
+}
+
+/// The item kept as a project, a key and a pull request. `None` when a request
+/// for what comes after it would not find its place again.
+fn named(names: &(String, String, String)) -> Option<ItemRef> {
+    let (project, key, pull_request) = names;
+    let item = ItemRef {
+        project: project.into(),
+        key: ItemKey::from_storage_key(key)?,
+        pull_request: address(pull_request),
+    };
+    let subject = subject(&item).ok()?;
+    let its_names = (
+        subject.project.unwrap_or_default(),
+        subject.key,
+        subject.pull_request.unwrap_or_default(),
+    );
+    (its_names == *names).then_some(item)
 }
 
 /// The address of a pull request from its canonical form.

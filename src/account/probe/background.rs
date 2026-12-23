@@ -25,6 +25,7 @@ pub(super) fn prepare(
     cache: &Cache,
     program: PathBuf,
     key: Option<String>,
+    ran: Option<String>,
     now: u64,
 ) -> Prepared {
     let Some(key) = key else {
@@ -46,6 +47,7 @@ pub(super) fn prepare(
             key: Some(key),
             lock: Some(lock),
             fingerprint: None,
+            ran,
         },
         _ => Prepared::Done(Outcome::Busy),
     }

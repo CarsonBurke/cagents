@@ -408,7 +408,6 @@ mod tests {
             project: project.into(),
             key: ItemKey::Branch(branch.into()),
             pull_request: None,
-            worktree: None,
         }
     }
 

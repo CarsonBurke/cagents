@@ -16,11 +16,22 @@ that would put back whole files or individual hunks from main's recent
 history, or delete a file main recently added, is refused unless
 --allow-restore says the revert is intended. While main's test sentinel
 reports a lane failing, a PR that changes what that lane builds is refused
-unless it links the sentinel's issue as fixed ("Fixes #N") or
---allow-red-main says it cannot make that lane worse. CI is
-read through scripts/gh-pr-status, whose shared cache allows one GitHub read
-per PR every two minutes; the sentinel, through scripts/gh-test-sentinel, the
-same way.
+unless it says it repairs the sentinel's issue ("Repairs #N") or
+--allow-red-main says it cannot make that lane worse. Only the sentinel's own
+pass closes a main sentinel's issue: "Fixes #N" for one becomes "Repairs #N" in
+the squash message and the PR's description. A PR that closes an issue with a
+list of two or more items is refused until its description has a heading naming
+the issue and says for each thing asked "done" and where to see it, or "not
+done" and why or where it went. CI is read through
+scripts/gh-pr-status, whose shared cache allows one GitHub read per PR every
+two minutes; the sentinel, through scripts/gh-test-sentinel, the same way. Once
+every check it lists has passed, the head's workflow runs are read too, since
+one that hasn't started a job lists no check. A PR is refused when merging it
+into main now would change what a Rust lane CI covers builds, and CI has not run
+that lane on its head, as when it was last pushed before CI covered it. The
+same goes for the script contract workflows, whose path filters leave no trace
+of a run they did not start: main's scripts/script-contracts says which of them
+the merge needs.
 
 Once it lands, the build host's side of this machine's native-evidence tasks
 for the PR is cleaned, as `scripts/native-evidence --remote HOST --task DIR
@@ -53,7 +64,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = str(Path(__file__).resolve().parent)
 if SCRIPTS not in sys.path:
     sys.path.insert(0, SCRIPTS)
+import landing_checks
 import script_loader
+import script_reads
 
 
 def script_module(name, file):
@@ -61,13 +74,33 @@ def script_module(name, file):
 
 
 older_clients = script_module("check_older_clients", "check-older-clients")
+sentinel = script_module("main_build_sentinel", "main-build-sentinel")
+pr_status = script_module("gh_pr_status", "gh-pr-status")
 # Each test lane's package and feature selection, as main's test sentinel runs it.
-SENTINEL_LANES = script_module("main_build_sentinel", "main-build-sentinel").TEST_LANES
+SENTINEL_LANES = sentinel.TEST_LANES
+# The issues the sentinel keeps, opening and closing each as main breaks and recovers.
+SENTINEL_TITLES = {sentinel.TITLE, sentinel.TEST_TITLE, sentinel.WATCHER_TITLE}
 TEST_LANES = set(SENTINEL_LANES)
+# The workflow with one job, `Rust LANE`, for each lane its matrix covers. A
+# job whose lane has nothing to test passes with these steps skipped.
+RUST_WORKFLOW = ".github/workflows/rust.yml"
+# A change to these changes how it runs every one of them.
+RUST_CI_FILES = {RUST_WORKFLOW, "scripts/rust-ci", "scripts/script_reads.py"}
+RUST_LANES = re.compile(r"^        lane: \[(.+)\]$", re.MULTILINE)
+RUST_STEPS = {"Build and lint", "Test"}
+# Plans the script contract suites and says which workflows run them, from
+# recorded durations. Such a run's title ends with the branch it was planned to
+# merge into. A title without one is from when the first workflow ran every job.
+SCRIPT_PLANNER = "scripts/script-contracts"
+SCRIPT_DURATIONS = "scripts/script-contracts-durations.json"
+SCRIPT_WORKFLOWS = (".github/workflows/script-contracts.yml", ".github/workflows/script-contracts-more.yml")
+RUN_BASE = re.compile(r" \(into (\S+)\)\Z")
 BASE = "main"
 REFRESH = 120  # gh-pr-status shares one read per PR in this interval.
 MINIMUM_WAIT = 15
 SYNC_ROUNDS = 3
+# GitHub drops an edited description's closing links within about a second.
+LINK_SETTLE = 5
 # How far back in main's history a PR's content counts as a restore.
 RESTORE_WINDOW = 300
 CONFLICT, HEAD_MOVED, REFUSED, CI_FAILED, TIMED_OUT = 3, 4, 5, 6, 7
@@ -551,16 +584,17 @@ def check_restorations(root, number, head):
 
 # ---- Main's test sentinel ----------------------------------------------------
 
-# Changes to these reach every package's build.
-EVERY_LANE = re.compile(r"Cargo\.toml|Cargo\.lock|rust-toolchain(\.toml)?|\.cargo/.*")
-# Top-level areas of the root package's directory that no build or test reads.
-OUTSIDE_CARGO = {"docs", "website", "mobile", ".github"}
+# Changes to these reach every package's build, or how every lane's tests run.
+EVERY_LANE = re.compile(r"Cargo\.toml|Cargo\.lock|rust-toolchain(\.toml)?|\.cargo/.*|"
+                        + "|".join(map(re.escape, sorted(script_reads.LANE_SCRIPTS))))
+# Top-level areas of the root package's directory that no build or test reads,
+# but for the scripts script_reads finds Rust reading.
+OUTSIDE_CARGO = {"docs", "website", "mobile", ".github", "scripts"}
 # Files outside a package's directory that its build or sources read, beyond
-# the root package's own: build scripts include build/ and run scripts. Only
-# lanes that do not build the root package need these; tests/land_pr.py checks
-# them against every include! and build-script `join("scripts/...")`.
-EXTRA_READS = {"build/": {"cagents-browser", "cagents-cli", "cagents-dictate", "cagents-host", "cagents-ui", "ceditor"},
-               "scripts/cef-dist": {"cef-dll-sys"}}
+# the root package's own and the scripts script_reads finds: build scripts
+# include build/. Only lanes that do not build the root package need these;
+# tests/land_pr.py checks them against every include!.
+EXTRA_READS = {"build/": {"cagents-browser", "cagents-cli", "cagents-dictate", "cagents-host", "cagents-ui", "ceditor"}}
 # A sentinel report older than this says too little about main to refuse on.
 SENTINEL_MAX_AGE = 24 * 60 * 60
 DEPENDENCY_KINDS = ("dependencies", "dev-dependencies", "build-dependencies")
@@ -769,13 +803,16 @@ def lane_reach(packages, lock, selection):
     return reached
 
 
-def affected(packages, path):
-    """The packages whose build or tests a change to PATH can alter."""
+def affected(packages, path, script_readers):
+    """The packages whose build or tests a change to PATH can alter, where
+    SCRIPT_READERS has the Rust sources that read each script."""
     owners = {package["directory"]: name for name, package in packages.items()}
     owner = max((directory for directory in owners
                  if not directory or path.startswith(directory + "/")), key=len, default=None)
     found = {name for prefix, names in EXTRA_READS.items()
              if path == prefix or prefix.endswith("/") and path.startswith(prefix) for name in names}
+    for reader in script_readers.get(path, ()):
+        found |= affected(packages, reader, {})
     if owner is None:
         return found
     if not owner:
@@ -796,7 +833,9 @@ def touched_lanes(root, base, head):
         return set()
     if any(EVERY_LANE.fullmatch(path) for path in changed):
         return set(TEST_LANES)
-    edited = set().union(*(affected(packages, path) for path in changed))
+    scripts = any(path.startswith("scripts/") for path in changed)
+    readers = script_reads.readers(root, head) if scripts else {}
+    edited = set().union(*(affected(packages, path, readers) for path in changed))
     if not edited:
         return set()
     return {lane for lane, selection in SENTINEL_LANES.items()
@@ -819,25 +858,14 @@ def read_sentinel(root, repository):
     return report
 
 
-# Code spans and blocks do not close issues on GitHub.
-CODE = re.compile(r"```.*?(```|\Z)|~~~.*?(~~~|\Z)|`[^`\n]*`", re.DOTALL)
-
-
-def links_fix(text, repository, issue):
-    """Whether TEXT closes ISSUE with one of GitHub's closing keywords."""
-    target = rf"(?:https://github\.com/{re.escape(repository)}/issues/|{re.escape(repository)}#|#){issue}(?!\d)"
-    return re.search(rf"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+{target}",
-                     CODE.sub(" ", text), re.IGNORECASE) is not None
-
-
 def landed_fixes(root, repository, issue, failing, base, lanes):
     """Of LANES, those a commit on main since the failing one, up to BASE,
-    claims to fix with a closing link and touches: awaiting the retest."""
+    says it repairs and touches: awaiting the retest."""
     log = git(root, "log", "--format=%H%x00%B%x01", f"{failing}..{base}", check=False)
     fixed = set()
     for entry in log.stdout.split("\1") if not log.returncode else []:
         commit, _, message = entry.strip("\n").partition("\0")
-        if commit and links_fix(message, repository, issue):
+        if commit and landing_checks.links_fix(message, repository, issue):
             parent = git(root, "rev-parse", "--verify", "--quiet", f"{commit}^", check=False)
             if not parent.returncode:
                 fixed |= lanes & touched_lanes(root, parent.stdout.strip(), commit)
@@ -851,7 +879,7 @@ def lane_list(lanes):
 def check_test_sentinel(root, repository, number, description, head):
     """Refuse to add to a lane main's tests already fail, unless the PR fixes it.
 
-    Returns the sentinel issue when only the description links it as fixed,
+    Returns the sentinel issue when only the description says it repairs it,
     so the squash message can carry the link for later landings to see."""
     base = git(root, "merge-base", f"refs/remotes/origin/{BASE}", head, check=False)
     if base.returncode:
@@ -875,8 +903,8 @@ def check_test_sentinel(root, repository, number, description, head):
         return None
     if report.get("error"):
         say(f"main's test sentinel as last read, {age / 60:.0f} min ago ({report['error']})")
-    # The issue's lanes, not its state: a fix's "Fixes #N" closes it on merge
-    # while other lanes may still fail. The sentinel clears them on recovery.
+    # The issue's lanes, not its state, which anyone can change. The sentinel
+    # clears them on recovery.
     red = lanes & set(snapshot.get("red_lanes", []))
     if not red:
         return None
@@ -890,17 +918,85 @@ def check_test_sentinel(root, repository, number, description, head):
     red = sorted(red)
     plural = "s" if len(red) > 1 else ""
     messages = git(root, "log", "--format=%B", f"refs/remotes/origin/{BASE}..{head}").stdout
-    if links_fix(messages, repository, issue):
-        say(f"main's tests fail in the {lane_list(red)} lane{plural} (#{issue}), which #{number} links as fixed")
+    if landing_checks.links_fix(messages, repository, issue):
+        say(f"main's tests fail in the {lane_list(red)} lane{plural} (#{issue}), which #{number} says it repairs")
         return None
-    if links_fix(description or "", repository, issue):
-        say(f"main's tests fail in the {lane_list(red)} lane{plural} (#{issue}), which #{number} links as fixed")
+    if landing_checks.links_fix(description or "", repository, issue):
+        say(f"main's tests fail in the {lane_list(red)} lane{plural} (#{issue}), which #{number} says it repairs")
         return issue
     raise Stop(REFUSED, f"main's tests fail in the {lane_list(red)} lane{plural}"
                f"{f' at {failing[:12]}' if failing else ''} (#{issue}), and #{number} changes what "
                f"{'they build' if plural else 'it builds'}. Land the fix first; if this PR is "
-               f"the fix, add \"Fixes #{issue}\" to its description; if it cannot make those "
+               f"the fix, add \"Repairs #{issue}\" to its description; if it cannot make those "
                "failures worse, pass --allow-red-main")
+
+
+# ---- Issues the PR closes ----------------------------------------------------
+
+def closing_issues(root, repository, pr, head):
+    """The issues that merging PR at HEAD would close: {number: issue}.
+
+    Reads nothing for a PR that closes none."""
+    messages = git(root, "log", "--format=%B%x00", f"refs/remotes/origin/{BASE}..{head}").stdout.split("\0")
+    found = {}
+    # Apart, so an unfinished code block in one hides nothing in the next.
+    for text in (pr["title"], pr.get("body") or "", *messages):
+        for number in landing_checks.closed_issues(text, repository):
+            if number not in found:
+                found[number] = read_issue(repository, number)
+    # GitHub numbers pull requests with issues, and a keyword closes only issues.
+    return {number: issue for number, issue in found.items() if issue and "pull_request" not in issue}
+
+
+def read_issue(repository, number):
+    try:
+        return api(f"repos/{repository}/issues/{number}")
+    except Stop as stop:
+        if re.search(r"HTTP (404|410)", str(stop)):
+            return None  # No such issue, so nothing closes.
+        raise
+
+
+def sentinel_issues(closing):
+    """The sentinel's issues among CLOSING, which landing must leave open.
+
+    Main may still fail after the fix lands, so only the sentinel's pass
+    closes them. The PR's wording changes rather than the landing stopping."""
+    kept = {number for number, issue in closing.items() if issue.get("title") in SENTINEL_TITLES}
+    for number in sorted(kept):
+        say(f"#{number} stays open until main's sentinel passes; landing with \"Repairs #{number}\" "
+            "in place of the closing keyword")
+    return kept
+
+
+def check_accounts(number, description, closing):
+    """Refuse to close an issue that asks for several things until DESCRIPTION
+    says what became of each. Whether it says so truly is the reviewer's to judge."""
+    missing = []
+    for issue, read in closing.items():
+        if read.get("state") == "closed":
+            continue
+        say(f"#{number} closes #{issue}: {read.get('title')}")
+        if problem := landing_checks.missing_account(description, issue, read.get("title"), read.get("body") or ""):
+            missing.append(problem)
+    if missing:
+        raise Stop(REFUSED, f"#{number} doesn't say what became of each thing asked for. Edit its description. To "
+                   "leave an issue open, say \"Part of #N\" there and in any title or commit that closes it.\n\n"
+                   + "\n\n".join(missing))
+
+
+def reword_description(repository, number, kept):
+    """Stop the PR's description closing the KEPT issues. Read just before
+    the merge, since authors edit descriptions while CI runs."""
+    if not kept:
+        return
+    body = api(f"repos/{repository}/pulls/{number}").get("body") or ""
+    reworded = landing_checks.reword_closing(body, repository, kept)
+    if reworded != body:
+        result = gh("api", "-X", "PATCH", f"repos/{repository}/pulls/{number}", "-f", f"body={reworded}")
+        if result.returncode:
+            raise Stop(1, f"GitHub refused the reworded description: {result.stderr.strip()}")
+        sleep(LINK_SETTLE)
 
 
 # ---- Bringing the branch up to date -----------------------------------------
@@ -916,9 +1012,12 @@ def merged_tree(root, head):
     return result.stdout.split()[0], []
 
 
+def fetch_main(root):
+    git(root, "fetch", "--quiet", "--no-tags", "origin", f"+refs/heads/{BASE}:refs/remotes/origin/{BASE}")
+
+
 def check_merged_protocol(root, number, target):
-    git(root, "fetch", "--quiet", "--no-tags", "origin",
-        f"+refs/heads/{BASE}:refs/remotes/origin/{BASE}")
+    fetch_main(root)
     tree, _ = merged_tree(root, target)
     if tree is None:
         return "conflict"
@@ -1039,24 +1138,170 @@ def read_status(root, repository, number):
     return report
 
 
-def wait_for_ci(root, repository, number, head, since, deadline, superseded):
+class Unread(Exception):
+    """GitHub did not answer a read; it may be asked again from `retry_at`."""
+
+    def __init__(self, detail, retry_at=0):
+        super().__init__(detail)
+        self.retry_at = retry_at
+
+
+def read_actions(repository, path, key):
+    """The list a read of GitHub Actions holds under KEY."""
+    path = f"repos/{repository}/actions/{path}"
+    try:
+        result = gh("api", "--include", path)
+        headers, body = pr_status.response(result.stdout.encode())
+        if result.returncode:
+            held = pr_status.cooldown(headers, body, int(time.time()))
+            raise Unread(result.stderr.strip(), max(held["secondary"], *held["primary"].values(), 0))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise Unread(f"{path}: {error}") from error
+    if not isinstance(body.get(key), list):
+        raise Unread(f"{path} answered without its {key}: {body.get('message')}")
+    return body[key]
+
+
+def workflow_file(run):
+    """The file of the workflow RUN is of. Its `name` is the run's title when
+    the workflow gives runs one."""
+    return run["path"].partition("@")[0]
+
+
+def assess_runs(root, repository, number, branch, head):
+    """`assess`'s verdict on HEAD's workflow runs, once its checks have passed.
+
+    A run waiting for an older one to end, or for its first runner, has no
+    check yet, so checks alone cannot tell it from a workflow that never ran.
+    A later run of the same workflow on this head and branch supersedes an
+    earlier one; another branch at this head has runs of its own."""
+    runs = read_actions(repository, f"runs?head_sha={head}&event=pull_request&per_page=100", "workflow_runs")
+    latest = {}
+    for run in sorted(runs, key=lambda run: run["run_number"]):
+        latest[run["workflow_id"], run["head_branch"]] = run
+    # A run has a conclusion only once it has ended.
+    waiting = [workflow_file(run) for run in latest.values() if not run["conclusion"]]
+    broken = [workflow_file(run) for run in latest.values() if run["conclusion"] not in (None, "success", "neutral", "skipped")]
+    if broken:
+        return "failed", ", ".join(broken)
+    if waiting:
+        return "wait", f"waiting for {', '.join(waiting)}"
+    fetch_main(root)  # It may have moved while CI ran.
+    tree, _ = merged_tree(root, head)
+    if tree is None:
+        return "green", "checks passed"  # In conflict with main, which landing looks at next.
+    own = [run for (_, at), run in latest.items() if at == branch]
+    lanes = lanes_needed(root, tree)
+    if lanes:
+        lanes -= lanes_run(repository, own)
+    unrun = [f"the {lane_list(sorted(lanes))} lane{'s' if len(lanes) > 1 else ''}"] if lanes else []
+    unrun += sorted(script_workflows_needed(root, tree) - script_workflows_run(own))
+    if unrun:
+        return "unrun", (f"CI has not run {lane_list(unrun)}, which this change needs. "
+                         "Closing and reopening the pull request starts what it needs at the same head; "
+                         "land again once the new runs are listed, a few seconds later: "
+                         f"gh pr close {number} -R {repository} && gh pr reopen {number} -R {repository}")
+    return "green", "checks passed"
+
+
+def lanes_needed(root, tree):
+    """The Rust lanes CI covers that TREE, a head's merge with the current main, changes.
+
+    The workflow plans by the same rule on the merge it was given, so a head it
+    last saw before main moved, was retargeted or covered another lane may need
+    one it did not run; a new run plans on the merge judged here."""
+    workflow = git(root, "show", f"{tree}:{RUST_WORKFLOW}", check=False)
+    if workflow.returncode:
+        return set()  # The merge has no such workflow to run them.
+    covered = RUST_LANES.findall(workflow.stdout)
+    if len(covered) != 1:
+        raise Stop(1, f"cannot tell from {RUST_WORKFLOW} which lanes CI covers")
+    main = f"refs/remotes/origin/{BASE}"
+    covered = {lane.strip() for lane in covered[0].split(",")}
+    if git(root, "diff", "--name-only", main, tree, "--", *sorted(RUST_CI_FILES)).stdout:
+        return covered
+    return covered & touched_lanes(root, main, tree)
+
+
+def lanes_run(repository, runs):
+    """The lanes RUNS built and tested, rather than found nothing to do for."""
+    ran = set()
+    for run in runs:
+        if workflow_file(run) != RUST_WORKFLOW:
+            continue
+        for job in read_actions(repository, f"runs/{run['id']}/jobs?per_page=100", "jobs"):
+            passed_steps = {step["name"] for step in job.get("steps") or [] if step["conclusion"] == "success"}
+            if passed_steps >= RUST_STEPS:
+                ran.add(job["name"].removeprefix("Rust "))
+    return ran
+
+
+def script_workflows_needed(root, tree):
+    """The script contract workflows that have to run for TREE, a head's merge
+    with the current main.
+
+    Main's own planner says so, whatever this checkout's age, and not the pull
+    request's: one that changes the planner needs every workflow it leaves."""
+    main = f"refs/remotes/origin/{BASE}"
+    present = set(git(root, "ls-tree", "--name-only", tree, "--", *SCRIPT_WORKFLOWS).stdout.splitlines())
+    changed = [path for path in git(root, "diff", "--no-renames", "--name-only", "-z", main, tree)
+               .stdout.split("\0") if path]
+    if not present or not changed or SCRIPT_PLANNER in changed:
+        return present if changed else set()
+    with tempfile.TemporaryDirectory(prefix="land-pr-planner-") as copy:
+        for revision, path in ((main, SCRIPT_PLANNER), (tree, SCRIPT_DURATIONS)):
+            target = Path(copy, path)
+            target.parent.mkdir(exist_ok=True)
+            target.write_text(git(root, "show", f"{revision}:{path}").stdout)
+        planner = script_loader.load_repo_script(copy, SCRIPT_PLANNER, name="main_script_contracts")
+        return planner.required_workflows(changed) & present
+
+
+def script_workflows_run(runs):
+    """The script contract workflows among RUNS, which have passed, but for one
+    planned to merge into another branch, before the pull request was retargeted."""
+    ran = set()
+    for run in runs:
+        base = RUN_BASE.search(run["display_title"])
+        if base is None and workflow_file(run) == SCRIPT_WORKFLOWS[0]:
+            ran |= set(SCRIPT_WORKFLOWS)
+        elif base is not None and base[1] == BASE:
+            ran.add(workflow_file(run))
+    return ran
+
+
+def assess_head(root, repository, number, branch, head, since, superseded=()):
+    """What to do about HEAD now, why, and when to read GitHub again: no
+    sooner where it is `held`, by GitHub's own word."""
+    report = read_status(root, repository, number)
+    data = report.get("data") or {}
+    verdict, detail = assess(report, head, since, superseded)
+    # Read again when the shared cache can refresh, never sooner.
+    due = max(data.get("retry_at") or 0, (data.get("fetched_at") or time.time()) + REFRESH)
+    if verdict == "green":
+        try:
+            verdict, detail = assess_runs(root, repository, number, branch, head)
+        except Unread as error:
+            verdict, detail = "wait", f"checks passed, but the workflow runs could not be read: {error}"
+            if error.retry_at:
+                verdict, due = "held", max(due, error.retry_at)
+    return verdict, detail, due
+
+
+def wait_for_ci(root, repository, number, branch, head, since, deadline, superseded):
     last = None
     while True:
-        report = read_status(root, repository, number)
-        verdict, detail = assess(report, head, since, superseded)
+        verdict, detail, due = assess_head(root, repository, number, branch, head, since, superseded)
         if (verdict, detail) != last:
             say(f"#{number} at {head[:12]}: {detail}")
             last = (verdict, detail)
-        if verdict != "wait":
+        if verdict not in ("wait", "held"):
             return verdict, detail
-        data = report.get("data") or {}
         now = time.time()
-        if now >= deadline:
+        # A last look at the deadline is worth having, unless GitHub said to wait longer.
+        if now >= deadline or verdict == "held" and due > deadline:
             raise Stop(TIMED_OUT, f"CI on {head[:12]} did not finish in time ({detail}); run again to keep waiting")
-        # Read again when the shared cache can refresh, never sooner.
-        refresh = (data.get("fetched_at") or now) + REFRESH
-        due = max(data.get("retry_at") or 0, refresh, now + MINIMUM_WAIT)
-        sleep(min(due, deadline) - now + 1)
+        sleep(min(max(due, now + MINIMUM_WAIT), deadline) - now + 1)
 
 
 # ---- Landing ----------------------------------------------------------------
@@ -1163,7 +1408,7 @@ def merge_after_base_moved(root, repository, number, head, title, body, error):
         raise
 
 
-DRY_RUN_STATUS = {"failed": CI_FAILED, "moved": HEAD_MOVED, "closed": REFUSED, "conflict": CONFLICT}
+DRY_RUN_STATUS = {"failed": CI_FAILED, "moved": HEAD_MOVED, "closed": REFUSED, "unrun": REFUSED, "conflict": CONFLICT}
 
 
 def land(root, repository, number, update=False, dry_run=False, timeout=60, allow_restore=False,
@@ -1186,6 +1431,11 @@ def land(root, repository, number, update=False, dry_run=False, timeout=60, allo
                 check_restorations(root, number, head)
             if attempt == 0 and not allow_red_main:
                 fixes = check_test_sentinel(root, repository, number, pr.get("body"), head)
+            if attempt == 0:
+                closing = closing_issues(root, repository, pr, head)
+                kept = sentinel_issues(closing)
+                check_accounts(number, pr.get("body") or "", {
+                    issue: read for issue, read in closing.items() if issue not in kept})
             should_update = expect_head is None and (update or pr.get("mergeable_state") == "dirty")
             target = sync(root, branch, head, should_update, dry_run)
             if target != head:
@@ -1194,22 +1444,25 @@ def land(root, repository, number, update=False, dry_run=False, timeout=60, allo
             title, body = squash_message(number, pr["title"], pr_commits(repository, number))
             if fixes is not None:
                 # Main's history then says a fix landed, for landings before the retest.
-                body += f"\n\nFixes #{fixes}"
+                body += f"\n\nRepairs #{fixes}"
+            title, body = (landing_checks.reword_closing(text, repository, kept, code=False)
+                           for text in (title, body))
             if dry_run:
                 if target != head:
                     verdict, detail = "wait", f"would push it, then wait for CI on {target[:12]}"
                 else:
                     if check_merged_protocol(root, number, target) == "conflict":
                         continue
-                    verdict, detail = assess(read_status(root, repository, number), head, since)
+                    verdict, detail, _ = assess_head(root, repository, number, branch, head, since)
                     detail = f"CI on {head[:12]}: " + (f"moved to {detail[:12]}" if verdict == "moved" else detail)
                 say(f"dry run: {detail}; would merge {target[:12]} as:")
                 print(f"\n{title}\n\n{body}\n", flush=True)
                 return DRY_RUN_STATUS.get(verdict, 0)
-            verdict, detail = wait_for_ci(root, repository, number, target, since, deadline, superseded)
+            verdict, detail = wait_for_ci(root, repository, number, branch, target, since, deadline, superseded)
             if verdict == "green":
                 if check_merged_protocol(root, number, target) == "conflict":
                     continue
+                reword_description(repository, number, kept)
                 try:
                     merged = merge(repository, number, target, title, body)
                 except BaseMoved as error:
@@ -1228,6 +1481,8 @@ def land(root, repository, number, update=False, dry_run=False, timeout=60, allo
                 raise Stop(CI_FAILED, f"CI failed on {target[:12]}: {detail}")
             if verdict == "moved":
                 raise Stop(HEAD_MOVED, f"#{number} moved to {detail[:12]} while waiting; review it and run again")
+            if verdict == "unrun":
+                raise Stop(REFUSED, f"#{number} at {target[:12]}: {detail}")
             if verdict == "closed":
                 raise Stop(REFUSED, f"#{number} is {detail}")
             # GitHub sees a conflict: main may have moved. Look again once it can have settled.

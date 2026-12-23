@@ -1253,6 +1253,7 @@ dependencies = [
  "cagents-os",
  "jiff",
  "libc",
+ "pulldown-cmark",
  "serde",
  "serde_json",
  "sha2",

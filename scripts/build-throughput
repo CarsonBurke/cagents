@@ -9,7 +9,7 @@ import math
 from pathlib import Path
 from statistics import median
 
-from cargo_lease_timing import CONDITIONAL_BLOCKERS
+from cargo_lease_timing import COMPILES, CONDITIONAL_BLOCKERS
 
 
 def records(path):
@@ -58,10 +58,14 @@ def completed_cohort(rows):
         "build": durations(phases, lambda row: row.get("build_ms"), 1000),
         "preferred_routes": sum(row.get("preferred_route") is True for row in rows),
         "exact_foreign_routes": sum(row.get("warm_route") is True for row in rows),
-        "confirmed_fresh_by_probe": sum(row.get("probe_fresh") is True for row in phases),
+        # One of a hold's builds being fresh doesn't make the hold so.
+        "confirmed_fresh_by_probe": sum(
+            row["phases"].get("probe_fresh") is True for row in rows
+            if isinstance(row.get("phases"), dict) and not str(row.get("kind")).startswith("hold")),
         "exact_foreign_routes_confirmed_fresh_by_probe": sum(
-            row.get("warm_route") is True and isinstance(row.get("phases"), dict)
-            and row["phases"].get("probe_fresh") is True for row in rows),
+            row["phases"].get("probe_fresh") is True for row in rows
+            if row.get("warm_route") is True and isinstance(row.get("phases"), dict)
+            and not str(row.get("kind")).startswith("hold")),
     }
 
 
@@ -76,6 +80,43 @@ def unit_store(rows):
     looked = total["hit"] + total["miss"]
     return {**{name: total[name] for name in ("hit", "miss", "kept", "refused", "ms")},
             "hit_share": round(total["hit"] / looked, 3) if looked else None}
+
+
+def compiles(rows, shown=12):
+    """CPU time of the recorded compiles, and how much of it did again what an
+    earlier one in the window had done: of the same command and sources, in
+    the same slot or in another. The crates below may have differed, so this
+    is the most that sharing could save."""
+    def cost():
+        return {"units": 0, "cpu_s": 0, "again_here_cpu_s": 0, "again_elsewhere_cpu_s": 0}
+    total, lanes, crates, unshared = cost(), defaultdict(cost), defaultdict(cost), Counter()
+    slots = defaultdict(set)
+    for row in sorted(rows, key=lambda row: row["time"]):
+        if not number(cpu := row.get("cpu_ms")):
+            continue
+        cpu /= 1000
+        source, slot = row.get("source"), row.get("slot")
+        done = slots[source] if isinstance(source, str) else set()
+        again = "again_here_cpu_s" if slot in done else "again_elsewhere_cpu_s" if done else None
+        name = " ".join(str(row.get(part)) for part in ("package", "crate", "mode", "tool", "emit"))
+        for group in (total, lanes[str(row.get("lane"))], crates[name]):
+            group["units"] += 1
+            group["cpu_s"] += cpu
+            if again:
+                group[again] += cpu
+        if row.get("status") == 0:
+            done.add(slot)
+        if row.get("store") != "kept":
+            # Which file an output names the slot in is the crate's.
+            reason = str(row.get("store"))
+            unshared["names the slot" if reason.endswith("names the slot") else reason] += cpu
+
+    def rounded(group):
+        return {name: round(value) for name, value in group.items()}
+    return {"total": rounded(total), "by_lane": {name: rounded(group) for name, group in sorted(lanes.items())},
+            "unshared_cpu_s": {name: round(value) for name, value in unshared.most_common()},
+            "costliest": {name: rounded(group) for name, group in
+                          sorted(crates.items(), key=lambda item: -item[1]["cpu_s"])[:shown]}}
 
 
 def summarize(slots, start, end):
@@ -102,6 +143,7 @@ def summarize(slots, start, end):
         "completed_by_kind": {kind: {name: completed_cohort(rows) for name, rows in group.items()}
                               for kind, group in sorted(groups.items())},
         "unit_store": unit_store(finished),
+        "compiles": compiles([*window(slots / f"{COMPILES}.old"), *window(slots / COMPILES)]),
     }
 
 

@@ -3,7 +3,7 @@
 
 mod git;
 mod item_store;
-mod items;
+pub(super) mod items;
 mod run_store;
 pub(super) mod runs;
 mod steward_store;
@@ -37,7 +37,7 @@ use crate::{
     workspace_model::ModelEdit,
 };
 
-use super::{agent_execution, client, control_gate, model::Registry, state::SharedHost, workspace};
+use super::{agent_execution, client, model::Registry, state::SharedHost, workspace};
 
 #[derive(Clone)]
 pub(super) struct Handle(Arc<Inner>);
@@ -1403,21 +1403,6 @@ fn require_person(host: &SharedHost, authority: &Authority) -> Result<(), Protoc
         .map_err(permission_denied)
 }
 
-/// Admits a change that is only the person's to make, unless the daemon is
-/// about to exit.
-fn admit_person<'a>(
-    host: &'a SharedHost,
-    authority: &Authority,
-) -> Result<control_gate::Shared<'a>, ProtocolError> {
-    let admitted = host
-        .control_gate()
-        .shared_or_exit()
-        .ok_or_else(ProtocolError::daemon_shutdown_committed)?;
-    client::ensure_control_open(host)?;
-    require_person(host, authority)?;
-    Ok(admitted)
-}
-
 fn permission_denied(message: impl Into<String>) -> ProtocolError {
     ProtocolError::new(ProtocolErrorCode::PermissionDenied, message, false)
 }
@@ -1881,4 +1866,4 @@ fn project_steward_status(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
