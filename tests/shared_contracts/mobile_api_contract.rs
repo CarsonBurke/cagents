@@ -1450,6 +1450,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         },
                     ],
                     default_provider: Some("claude".into()),
+                    default_provider_replaced: None,
                     can_create_worktrees: true,
                     worktrees: vec!["feature/invoices".into()],
                 })), ..Reply::default() } }),
@@ -1459,6 +1460,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
             server(ServerLine::Ok { id: 51, reply: Reply { start: Some(Box::new(StartOptions {
                     providers: Vec::new(),
                     default_provider: None,
+                    default_provider_replaced: None,
                     can_create_worktrees: false,
                     worktrees: Vec::new(),
                 })), ..Reply::default() } }),
@@ -1604,6 +1606,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         preferred_account: None,
                     }],
                     default_provider: Some("codex".into()),
+                    default_provider_replaced: None,
                     can_create_worktrees: true,
                     worktrees: Vec::new(),
                 })), ..Reply::default() } }),
@@ -1725,6 +1728,50 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                             preferred_account: Some("claude/system".into()),
                         }],
                         default_provider: Some("codex".into()),
+                        default_provider_replaced: None,
+                        can_create_worktrees: false,
+                        worktrees: Vec::new(),
+                    })),
+                    ..Reply::default()
+                },
+            }),
+        ),
+        (
+            "ok work options in place of what was chosen",
+            server(ServerLine::Ok {
+                id: 64,
+                reply: Reply {
+                    start: Some(Box::new(StartOptions {
+                        providers: vec![StartProvider {
+                            id: "codex".into(),
+                            label: "Codex".into(),
+                            surfaces: vec![Surface::Chat],
+                            offer: StartOffer {
+                                permission_modes: vec![PermissionMode {
+                                    id: "workspaceWrite".into(),
+                                    label: "Workspace write".into(),
+                                    description: "Allow changes inside the workspace".into(),
+                                }],
+                                permission_mode_replaced: Some(
+                                    "Codex can't start in Read only here, and nothing it offers is \
+                                     stricter. Choose its permissions to start."
+                                        .into(),
+                                ),
+                                must_choose_permission_mode: true,
+                                model_replaced: Some(
+                                    "Codex no longer offers gpt-5.2, so this chat uses its default."
+                                        .into(),
+                                ),
+                                ..StartOffer::default()
+                            },
+                            accounts: Vec::new(),
+                            default_account: None,
+                            preferred_account: None,
+                        }],
+                        default_provider: Some("codex".into()),
+                        default_provider_replaced: Some(
+                            "Claude Code is signed out, so this chat starts on Codex.".into(),
+                        ),
                         can_create_worktrees: false,
                         worktrees: Vec::new(),
                     })),

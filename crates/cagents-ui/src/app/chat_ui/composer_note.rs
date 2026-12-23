@@ -54,6 +54,10 @@ pub(super) enum Standing {
     /// changed under it. The message stays for the reader to send again,
     /// which ends it, as taking the draft away does.
     SendAgain,
+    /// What this new chat starts with in place of the person's choices for
+    /// new chats. Picking the agent, model or permissions for it ends what
+    /// that settles, as does the choice being offered again.
+    Replaced(Vec<crate::new_agents::Replaced>),
     /// The draft's account doesn't list `model`, which the draft keeps, or
     /// has given up for the account's default. Choosing another model or
     /// account ends it, as does a newer list that has the model.
@@ -195,6 +199,65 @@ impl Runtime {
         notes.dismissed.retain(|dismissed| dismissed != state);
     }
 
+    /// Says what stands in here for the person's choices for new chats, or
+    /// that nothing does any longer. What else holds of the pane is told
+    /// first, except that the account doesn't list its model: that can wait,
+    /// and what is said here can be what the draft can't start without. It appears only over an empty composer, so it never moves the
+    /// text someone is writing.
+    pub(super) fn note_replaced(&mut self, replaced: Vec<crate::new_agents::Replaced>) {
+        let is_replaced = |state: &Standing| matches!(state, Standing::Replaced(_));
+        let shown = self
+            .composer_notes
+            .standing
+            .as_ref()
+            .is_some_and(|(state, _)| is_replaced(state));
+        if replaced.is_empty() {
+            if shown {
+                self.composer_notes.standing = None;
+            }
+            self.composer_notes
+                .dismissed
+                .retain(|state| !is_replaced(state));
+            return;
+        }
+        let told_first = self
+            .composer_notes
+            .standing
+            .as_ref()
+            .is_some_and(|(state, _)| {
+                !is_replaced(state)
+                    && !matches!(state, Standing::Unlisted { .. })
+                    && self.still(state)
+            });
+        if told_first || !shown && self.composer_has_draft() {
+            return;
+        }
+        let note = replaced
+            .iter()
+            .map(|replaced| replaced.sentence(crate::new_agents::Subject::ThisOne))
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.composer_notes.standing = None;
+        self.note_standing(Standing::Replaced(replaced), note);
+    }
+
+    /// What the note shown says stands in for the person's choices, the
+    /// choice that has to be made before it can start first.
+    pub(super) fn noted_replacement(&self) -> Option<&crate::new_agents::Replaced> {
+        use crate::new_agents::Replaced;
+        if self.attempt_note().is_some() {
+            return None;
+        }
+        let (Standing::Replaced(replaced), _) = self.composer_notes.standing.as_ref()? else {
+            return None;
+        };
+        replaced
+            .iter()
+            .find(|replaced| matches!(replaced, Replaced::Permission { used: None, .. }))
+            .or_else(|| replaced.first())
+            .filter(|_| self.is_draft())
+    }
+
     /// The model this draft showed when it was moved to `account`, while the
     /// account's default stands in for it.
     pub(super) fn replaced_model(&self, account: &AccountId) -> Option<&String> {
@@ -281,6 +344,7 @@ impl Runtime {
             // A draft taken away, such as by a side question asked from it,
             // leaves nothing to send again.
             Standing::SendAgain => self.composer_has_draft(),
+            Standing::Replaced(_) => self.is_draft(),
             Standing::Unlisted {
                 account,
                 model,

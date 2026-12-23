@@ -96,13 +96,18 @@ impl Runtime {
     /// this window has yet to look for keeps the anchor it came with.
     ///
     /// Those a stop left to the reader don't send on their own then either:
-    /// they are saved as the draft.
+    /// they are saved as the draft. Those the daemon was given are saved as a
+    /// message not confirmed, which never sends on its own.
     pub(super) fn update_held_prompts(&self, holds: bool) -> Vec<UpdateHeldPrompt> {
         let holds = holds && !self.followups_stopped;
         let mut now = None;
         let mut held = Vec::new();
         for followup in &self.followups {
-            if !holds && followup.restored.is_none() {
+            if (!holds && followup.restored.is_none())
+                || self
+                    .commands
+                    .followup_left_unconfirmed(followup.id, commands::Leaving::Window)
+            {
                 continue;
             }
             let anchor = if followup.restored == Some(Restored::Unchecked) {
@@ -129,9 +134,11 @@ impl Runtime {
         holds: bool,
     ) -> (String, Vec<Attachment>) {
         let holds = holds && !self.followups_stopped;
-        self.unsent_with(self.queued.as_ref(), |followup| {
-            !holds && followup.restored.is_none()
-        })
+        self.unsent_with(
+            self.queued.as_ref(),
+            commands::Leaving::Window,
+            |followup| !holds && followup.restored.is_none(),
+        )
     }
 
     /// Queues prompts an earlier window saved while an update held them.

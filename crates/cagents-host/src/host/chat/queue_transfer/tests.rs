@@ -562,6 +562,55 @@ fn archive_reloads_only_published_private_receipts_for_this_boot() {
     assert!(!path.exists());
 }
 
+/// A chat is described anew as it settles after its agent exits. Its receipt,
+/// saved at the exit, then names the later description alone.
+#[test]
+fn an_executions_receipt_is_replaced_when_its_chat_is_described_anew() {
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let original = archived_source();
+    let described = |name: &str| {
+        let mut current = original.clone();
+        current.launch.session_id = Some(name.into());
+        current
+    };
+    let (exited, closed) = (described("at-exit"), described("at-close"));
+    let execution = Uuid::new_v4();
+    let archive = Archive::new(root.path(), "b".into());
+    let retain = |current: &Session, execution, identity| {
+        archive.retain(
+            original.clone(),
+            current.clone(),
+            execution,
+            identity,
+            b"held",
+        )
+    };
+    retain(&exited, execution, [1; 32]).unwrap();
+    retain(&closed, execution, [1; 32]).unwrap();
+    // Another queue, or another execution's, never displaces it.
+    assert!(retain(&closed, execution, [2; 32]).is_err());
+    assert!(retain(&closed, Uuid::new_v4(), [1; 32]).is_err());
+    {
+        let state = archive.state.lock().unwrap();
+        assert_eq!(state.entries.len(), 1);
+        assert_eq!(state.bytes, state.entries[0].disk_bytes());
+    }
+    archive.preserve_on_exit().unwrap();
+
+    for archive in [&archive, &Archive::new(root.path(), "b".into())] {
+        for source in [&original, &closed] {
+            assert_eq!(
+                archive.read(source, Some(execution)).unwrap(),
+                ReceiptLookup::Found(b"held".to_vec())
+            );
+        }
+        assert_eq!(
+            archive.read(&exited, Some(execution)).unwrap(),
+            ReceiptLookup::MissingSource
+        );
+    }
+}
+
 #[test]
 fn archive_v1_receipt_golden_bytes() {
     use crate::digest::hex;

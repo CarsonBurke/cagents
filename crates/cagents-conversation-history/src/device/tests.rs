@@ -501,9 +501,10 @@ fn a_device_checks_the_remembered_mode_in_the_bound_account_home() {
     assert_eq!(
         ask_preference(),
         wire::DraftPermissionResolution {
-            mode: Some("acceptEdits".into()),
-            apply_remembered: false,
-        }
+            mode: Some("auto".into()),
+            apply_remembered: true,
+        },
+        "the nearest stricter mode, not the account's own default"
     );
 
     let project_settings = project.join(".claude");
@@ -516,10 +517,10 @@ fn a_device_checks_the_remembered_mode_in_the_bound_account_home() {
     assert_eq!(
         ask_preference(),
         wire::DraftPermissionResolution {
-            mode: None,
-            apply_remembered: false
+            mode: Some("auto".into()),
+            apply_remembered: true,
         },
-        "a display default must not override the checkout's policy"
+        "the checkout's own default doesn't stand in either"
     );
     assert!(matches!(
         ask(&Request::DraftPermission { launch: launch.clone(), remembered: None }).unwrap(),

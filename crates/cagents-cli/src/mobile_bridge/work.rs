@@ -27,17 +27,17 @@ use cagents::{
         Accepted, Agent, Authority, Destination, Operation, Placement, Reply, Spec, Submit, Target,
         valid_reasoning_effort,
     },
-    chat::{managed_permission::forbids_mode, permission_mode},
+    chat::permission_mode,
     control::{ControlClient, ControlError},
     device_service,
     model::{ChannelId, ChannelTitleSource, LaunchRecipe, ProjectKind, TerminalId},
     names::is_bidi_control,
+    new_agents::{self, Computer, Defaults, Harness, Replaced, Subject},
     settings::AppSettings,
     workspace_model::{self, ModelEdit, ModelProject, WorkspaceModel},
 };
 
 use super::{account_view::AccountView, history, translate};
-use cagents::new_agents::{Defaults, Model, Unavailable};
 
 /// The longest channel title the phone may give, in characters.
 pub const MAX_TITLE_CHARS: usize = 200;
@@ -564,9 +564,8 @@ pub(super) fn main_checkout(project: &ModelProject) -> Option<PathBuf> {
 /// leaves it before Accounts has answered.
 #[derive(Default)]
 struct Accounts {
-    /// A provider absent here, or every one when the daemon can't say,
-    /// counts as installed.
-    installed: BTreeMap<Provider, bool>,
+    /// Who can start an agent. What the daemon can't say rules nothing out.
+    computer: Computer,
     /// With the homes its accounts live in; absent when unreadable.
     registry: Option<(Registry, Option<Homes>)>,
     /// Where the daemon's provider CLIs keep their own login.
@@ -578,8 +577,6 @@ struct Accounts {
     /// Each account's last reading: who it is signed in as and what it has
     /// left.
     entries: BTreeMap<AccountId, Entry>,
-    /// The harnesses whose every account needs signing in again.
-    signed_out: std::collections::BTreeSet<Provider>,
 }
 
 impl Accounts {
@@ -657,7 +654,7 @@ impl Accounts {
                 .collect()
         }
         Self {
-            installed: field(snapshot, "installed").unwrap_or_default(),
+            computer: Computer::read(snapshot),
             registry: field::<Registry>(snapshot, "registry")
                 // One a newer cagents wrote says more than this one reads.
                 .filter(|registry| !registry.is_newer())
@@ -668,7 +665,6 @@ impl Accounts {
             catalogs: field(snapshot, "catalogs").unwrap_or_default(),
             account_catalogs: keyed(&cache_keys, field(snapshot, "account_catalogs")),
             entries: keyed(&cache_keys, field(snapshot, "entries")),
-            signed_out: field(snapshot, "signed_out").unwrap_or_default(),
         }
     }
 
@@ -782,15 +778,15 @@ impl RunsAs {
         let mut recipes: Vec<_> = accounts
             .iter()
             .map(|account| {
-                let mut recipe = recipe(provider, directory);
+                let mut recipe = new_agents::policy_recipe(provider, directory);
                 if account.bind_home(&mut recipe).is_err() {
-                    recipe = self::recipe(provider, directory);
+                    recipe = new_agents::policy_recipe(provider, directory);
                 }
                 recipe
             })
             .collect();
         if recipes.is_empty() {
-            recipes.push(recipe(provider, directory));
+            recipes.push(new_agents::policy_recipe(provider, directory));
         }
         recipes
     }
@@ -805,7 +801,7 @@ fn offered(settings: &AppSettings, accounts: &Accounts) -> Vec<Provider> {
         .filter(|provider| {
             provider.has_native_chat()
                 && settings.uses_provider(*provider)
-                && accounts.installed.get(provider) != Some(&false)
+                && accounts.computer.installed.get(provider) != Some(&false)
         })
         .collect()
 }
@@ -813,60 +809,26 @@ fn offered(settings: &AppSettings, accounts: &Accounts) -> Vec<Provider> {
 /// The harness a new agent starts on, as the computer's settings choose it
 /// for an agent no conversation starts ([`Defaults::harness`]): one of those
 /// [`offered`].
-fn default_provider(settings: &AppSettings, accounts: &Accounts) -> Option<Provider> {
-    Defaults::of(settings)
-        .harness(None, |provider| {
-            Unavailable::of(
-                settings.uses_provider(provider),
-                accounts.installed.get(&provider).copied(),
-                accounts.signed_out.contains(&provider),
-            )
-        })
-        .provider
-}
-
-/// The launch the provider's policy is read for: the provider in
-/// `directory`, with the person's own configuration.
-fn recipe(provider: Provider, directory: &std::path::Path) -> LaunchRecipe {
-    LaunchRecipe {
-        program: provider.executable().into(),
-        arguments: Vec::new(),
-        working_directory: directory.to_path_buf(),
-        environment: Default::default(),
-        unset_environment: Default::default(),
-    }
+fn default_harness(settings: &AppSettings, accounts: &Accounts) -> Harness {
+    let computer = Computer {
+        // These settings are this computer's, read for this request.
+        turned_off: Provider::ALL
+            .into_iter()
+            .filter(|provider| !settings.uses_provider(*provider))
+            .collect(),
+        ..accounts.computer.clone()
+    };
+    Defaults::of(settings).harness(None, |provider| computer.standing(provider))
 }
 
 /// The permission modes a new conversation of `provider` in `directory` can
-/// start in: the desktop draft's that a launch spec can name, without those
-/// policy forbids for any account it may run as.
+/// start in, for any account it may run as.
 fn permission_modes(
     provider: Provider,
     directory: &std::path::Path,
     runs_as: &RunsAs,
 ) -> Vec<String> {
-    let recipes = runs_as.recipes(provider, directory);
-    permission_mode::draft_modes(provider)
-        .into_iter()
-        .filter(|mode| {
-            permission_mode::spec_takes(provider, mode)
-                && !recipes
-                    .iter()
-                    .any(|recipe| forbids_mode(recipe, provider, mode))
-        })
-        .collect()
-}
-
-/// The mode a new agent of `provider` starts in: the one the computer's
-/// settings choose, while it is still among `modes`.
-fn default_permission_mode(
-    settings: &AppSettings,
-    provider: Provider,
-    modes: &[String],
-) -> Option<String> {
-    Defaults::of(settings)
-        .permission_mode(provider, modes)
-        .map(str::to_owned)
+    new_agents::startable_modes(provider, &runs_as.recipes(provider, directory))
 }
 
 /// The model and reasoning effort a new agent of `provider` starts with:
@@ -878,7 +840,7 @@ fn remembered_model(
     provider: Provider,
 ) -> (Option<String>, Option<String>) {
     let defaults = Defaults::of(settings);
-    let Model {
+    let new_agents::Model {
         model, reasoning, ..
     } = defaults.model(provider, catalog);
     // Only what `session.start` would take back, which is checked against
@@ -896,7 +858,8 @@ fn remembered_model(
 }
 
 /// What an agent of `provider` running as `runs_as` in `directory` can start
-/// with, and what the desktop would start it with.
+/// with, and what the desktop would start it with, short of a loose permission
+/// mode it only used last ([`Defaults::permission_mode_elsewhere`]).
 fn offer(
     settings: &AppSettings,
     accounts: &Accounts,
@@ -904,13 +867,35 @@ fn offer(
     directory: &std::path::Path,
     runs_as: &RunsAs,
 ) -> api::StartOffer {
+    let defaults = Defaults::of(settings);
     let modes = permission_modes(provider, directory, runs_as);
+    let permission = defaults.permission_mode_elsewhere(provider, &modes);
     let catalog = accounts.catalog(provider, runs_as);
+    let gone = |replaced: Replaced| replaced.sentence(Subject::ThisOne);
+    let permission_mode_replaced = permission.dropped.map(|chosen| {
+        gone(Replaced::Permission {
+            provider,
+            chosen: chosen.to_owned(),
+            used: permission.mode.map(str::to_owned),
+        })
+    });
+    let model_replaced = defaults.model(provider, catalog).dropped.map(|chosen| {
+        gone(Replaced::Model {
+            provider,
+            chosen: chosen.to_owned(),
+            used: catalog
+                .and_then(new_agents::default_model_label)
+                .map(str::to_owned),
+        })
+    });
     let (model, reasoning) = remembered_model(settings, catalog, provider);
     let listed = catalog.map_or(&[][..], |catalog| &catalog.models);
     let lists = |id: &&str| listed.iter().any(|model| model.id == **id);
     api::StartOffer {
-        default_permission_mode: default_permission_mode(settings, provider, &modes),
+        default_permission_mode: permission.mode.map(str::to_owned),
+        permission_mode_replaced,
+        must_choose_permission_mode: permission.must_choose(),
+        model_replaced,
         permission_modes: modes
             .into_iter()
             .map(|mode| api::PermissionMode {
@@ -1008,6 +993,7 @@ fn options(
 ) -> api::StartOptions {
     let directory =
         directory.unwrap_or_else(|| workspace_model::primary_checkout(&project.repository));
+    let harness = default_harness(settings, accounts);
     api::StartOptions {
         providers: offered(settings, accounts)
             .into_iter()
@@ -1035,7 +1021,11 @@ fn options(
                 }
             })
             .collect(),
-        default_provider: default_provider(settings, accounts)
+        default_provider_replaced: harness
+            .stand_in()
+            .map(|replaced| replaced.sentence(Subject::ThisOne)),
+        default_provider: harness
+            .provider
             .map(|provider| translate::provider_id(provider).into()),
         can_create_worktrees: project.kind == ProjectKind::Git && has_main_checkout,
         worktrees: worktrees(project)
