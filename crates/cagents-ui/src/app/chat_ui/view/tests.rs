@@ -5117,6 +5117,71 @@ fn native_app_reader_survives_cold_source_placeholder_until_actual_preparation_c
     );
 }
 
+/// Everything the frame's accessibility tree says.
+fn reader_says(frame: &ReaderFrame<'_>) -> String {
+    let tree = frame.element.as_widget().a11y_nodes(
+        iced::advanced::Layout::new(&frame.node),
+        frame.tree,
+        iced::mouse::Cursor::Unavailable,
+    );
+    a11y_nodes(&tree)
+        .filter_map(|node| node.node().value().or(node.node().label()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn redraw_at(frame: &mut ReaderFrame<'_>, now: std::time::Instant) {
+    drop(frame.update(
+        iced::Event::Window(iced::window::Event::RedrawRequested(now)),
+        iced::mouse::Cursor::Unavailable,
+    ));
+}
+
+#[test]
+fn a_conversation_opened_for_the_first_time_shows_its_messages_together() {
+    let mut reader = NativeReader::new(&[]);
+    // The pane is on screen before any of the conversation arrives.
+    drop(reader.fresh_frame());
+    reader.publish(|snapshot| {
+        snapshot.items = vec![
+            Arc::new(said("asked", chat::Role::User, "Read it to me".into())),
+            Arc::new(cold_rich()),
+        ];
+    });
+    assert!(reader.runtime().cache["cold-rich"].placeholder);
+
+    let opened = std::time::Instant::now();
+    let mut frame = reader.frame();
+    redraw_at(&mut frame, opened);
+    let blank = reader_says(&frame);
+    assert!(!blank.contains("Loading"), "{blank}");
+    assert!(!blank.contains("Read it to me"), "{blank}");
+    redraw_at(&mut frame, opened + scroll::LOADING_LABEL_DELAY);
+    let waiting = reader_says(&frame);
+    assert_eq!(waiting.matches("Loading").count(), 1, "{waiting}");
+    assert!(waiting.contains(scroll::LOADING_LABEL), "{waiting}");
+    drop(frame);
+
+    reader.drain();
+    let mut frame = reader.frame();
+    redraw_at(&mut frame, opened + 2 * scroll::LOADING_LABEL_DELAY);
+    let shown = reader_says(&frame);
+    assert!(!shown.contains("Loading"), "{shown}");
+    assert!(shown.contains("Reading paragraph 0079"), "{shown}");
+}
+
+#[test]
+fn an_answer_that_arrives_while_read_hides_nothing() {
+    let mut reader = NativeReader::new(&[said("asked", chat::Role::User, "Read it to me".into())]);
+    reader.drain();
+    drop(reader.fresh_frame());
+    reader.publish(|snapshot| snapshot.items.push(Arc::new(cold_rich())));
+    assert!(reader.runtime().cache["cold-rich"].placeholder);
+    let frame = reader.frame();
+    let shown = reader_says(&frame);
+    assert!(shown.contains("Read it to me"), "{shown}");
+}
+
 // Task::batch wraps even zero effects in Some(empty stream). Observe the
 // real native task protocol instead of its optional stream representation.
 fn native_task_emits_nothing(task: Task<Message>) -> bool {

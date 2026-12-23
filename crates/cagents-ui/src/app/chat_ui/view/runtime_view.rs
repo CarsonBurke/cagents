@@ -1938,6 +1938,42 @@ impl Runtime {
         revision.finish()
     }
 
+    /// Whether messages a reader opening this conversation would see first,
+    /// those filling a pane from its newest up, are still being prepared.
+    ///
+    /// They are shown together rather than as a column of rows saying each is
+    /// loading, which moves under the reader as every one arrives. The newest
+    /// message of an agent at work is left out: it grows as it is read.
+    fn opening_pending(&self, selected: Option<&chat::Subagent>, content_width: f32) -> bool {
+        /// Taller than a pane, by estimates that leave out what makes prose
+        /// taller than its length: its headings, lists and code.
+        const REACH: f32 = 2_000.0;
+
+        if self.preparation.error().is_some() {
+            return false;
+        }
+        let (items, busy) = selected.map_or(
+            (self.snapshot.items.as_slice(), self.snapshot.busy),
+            |agent| (agent.items.as_slice(), agent.is_running()),
+        );
+        let cache = self.presentation_cache();
+        let mut covered = 0.0;
+        for item in items.iter().rev().skip(usize::from(busy)) {
+            if covered >= REACH {
+                break;
+            }
+            if cache
+                .get(self.cache_key(item))
+                .is_some_and(|cached| cached.placeholder)
+            {
+                return true;
+            }
+            let rhythm = Rhythm::of(item, turn::slot_of(item), false);
+            covered += row_estimate(item, rhythm, 0.0, content_width);
+        }
+        false
+    }
+
     pub(super) fn child_find_revision(&self) -> Option<(u64, u64)> {
         self.find.as_ref().map(|_| {
             (
@@ -2461,12 +2497,20 @@ impl Runtime {
                                     .is_none_or(|cached| cached.placeholder)
                             })
                         }
+                } else if !self.presentation_evicted
+                    && self.scroll_memory.unread(self.selected_subagent.as_deref())
+                {
+                    self.opening_pending(selected, content_width)
                 } else {
+                    // A message that failed to load doesn't come by itself,
+                    // and must not hide the ones beside it.
+                    let failed = self.preparation.error().is_some();
                     self.scroll_memory.restoration_pending(
                         self.selected_subagent.as_deref(),
                         self.presentation_evicted,
                         |id| {
-                            self.active_item(id).is_some()
+                            !failed
+                                && self.active_item(id).is_some()
                                 && self
                                     .presentation_cache()
                                     .get(id)

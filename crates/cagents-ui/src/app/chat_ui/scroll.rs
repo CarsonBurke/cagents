@@ -101,7 +101,21 @@ struct ReaderState {
     revealing: bool,
     needs_layout: bool,
     steady: Option<SteadyLayout>,
+    /// When a frame first drew nothing in the transcript's place, and whether
+    /// it has waited [`LOADING_LABEL_DELAY`] since and says it is loading.
+    waiting: Option<iced::time::Instant>,
+    says_loading: bool,
+    a11y_id: Id,
 }
+
+/// How long a conversation being prepared stays blank before it says so. It
+/// is usually ready well within this, and a label replaced by the
+/// conversation a few frames later reads as a flicker.
+pub(super) const LOADING_LABEL_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// What a conversation says in its place until the messages the reader will
+/// see first can be drawn together.
+pub(super) const LOADING_LABEL: &str = "Loading conversation…";
 
 impl Memory {
     /// Monotonic revision bumped whenever external model code mutates scroll
@@ -362,6 +376,17 @@ impl Memory {
             }
         }
     }
+    /// Whether no message of `context` was ever laid out for the reader, so
+    /// what they see first is still to be decided.
+    pub(super) fn unread(&self, context: Option<&str>) -> bool {
+        self.0
+            .borrow()
+            .contexts
+            .iter()
+            .find(|saved| saved.subagent.as_deref() == context)
+            .is_none_or(|saved| saved.rows.is_empty())
+    }
+
     /// Only cold sources intersecting the saved reading window can delay its
     /// restoration. An unrelated newly preparing tail must not hold it hostage.
     pub(super) fn restoration_pending(
@@ -2152,8 +2177,22 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
         tree: &Tree,
         cursor: mouse::Cursor,
     ) -> iced_accessibility::A11yTree {
-        if tree.state.downcast_ref::<ReaderState>().revealing {
-            return iced_accessibility::A11yTree::default();
+        let state = tree.state.downcast_ref::<ReaderState>();
+        if state.revealing {
+            if !state.says_loading {
+                return iced_accessibility::A11yTree::default();
+            }
+            use iced_accessibility::accesskit::{Node, Rect, Role};
+            let bounds = layout.bounds() - layout.virtual_offset();
+            let mut node = Node::new(Role::Label);
+            node.set_value(LOADING_LABEL);
+            node.set_bounds(Rect::new(
+                f64::from(bounds.x),
+                f64::from(bounds.y),
+                f64::from(bounds.x + bounds.width),
+                f64::from(bounds.y + bounds.height),
+            ));
+            return iced_accessibility::A11yTree::leaf(node, state.a11y_id.clone());
         }
         self.content
             .as_widget()
@@ -2171,6 +2210,9 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             revealing: self.target.is_some(),
             needs_layout: false,
             steady: None,
+            waiting: None,
+            says_loading: false,
+            a11y_id: Id::unique(),
         })
     }
 
@@ -2208,7 +2250,13 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
         let switching = state.memory.0.borrow().active.is_none_or(|index| {
             state.memory.0.borrow().contexts[index].subagent.as_deref() != self.subagent_str()
         });
-        state.revealing |= self.target.is_some() && switching;
+        // The messages of a conversation opened before they arrived come to a
+        // tree that already showed it empty.
+        let opening = self.target.is_some()
+            && self.restoration_pending
+            && state.memory.unread(self.subagent_str());
+        state.restore |= opening;
+        state.revealing |= opening || (self.target.is_some() && switching);
         state.needs_layout = false;
         if (state.restore || switching) && self.restoration_pending {
             state.restore = true;
@@ -2648,6 +2696,19 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
         viewport: &Rectangle,
     ) {
         let revealing = tree.state.downcast_ref::<ReaderState>().revealing;
+        if let Event::Window(iced::window::Event::RedrawRequested(now)) = event {
+            let state = tree.state.downcast_mut::<ReaderState>();
+            if revealing {
+                let due = *state.waiting.get_or_insert(*now) + LOADING_LABEL_DELAY;
+                state.says_loading = *now >= due;
+                if !state.says_loading {
+                    shell.request_redraw_at(due);
+                }
+            } else {
+                state.waiting = None;
+                state.says_loading = false;
+            }
+        }
         if let Event::Keyboard(iced::keyboard::Event::ModifiersChanged(modifiers)) = event {
             tree.state
                 .downcast_ref::<ReaderState>()
@@ -3026,7 +3087,29 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        if tree.state.downcast_ref::<ReaderState>().revealing {
+        let state = tree.state.downcast_ref::<ReaderState>();
+        if state.revealing {
+            if state.says_loading {
+                use iced::advanced::text::{self, Renderer as _};
+                let bounds = layout.bounds();
+                renderer.fill_text(
+                    text::Text {
+                        content: LOADING_LABEL.to_owned(),
+                        bounds: bounds.size(),
+                        size: design::TEXT_CAPTION.into(),
+                        line_height: text::LineHeight::Absolute(design::LINE_CAPTION.into()),
+                        font: renderer.default_font(),
+                        align_x: text::Alignment::Center,
+                        align_y: iced::alignment::Vertical::Center,
+                        shaping: text::Shaping::Advanced,
+                        wrapping: text::Wrapping::Word,
+                        ellipsize: text::Ellipsize::None,
+                    },
+                    bounds.center(),
+                    design::muted_color(theme),
+                    *viewport,
+                );
+            }
             return;
         }
         self.content.as_widget().draw(
