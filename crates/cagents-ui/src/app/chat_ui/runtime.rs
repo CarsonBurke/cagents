@@ -1652,6 +1652,8 @@ impl Runtime {
             preparation: preparation::State::default(),
             draft_permission: DraftPermissionPreview::default(),
             draft_model_chosen: false,
+            draft_mode_chosen: false,
+            replaced_default: None,
             unlisted_preference: None,
             target,
             session,

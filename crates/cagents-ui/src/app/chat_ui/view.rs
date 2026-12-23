@@ -1,8 +1,10 @@
 use super::coordination::Coordinated;
+use super::make_default::DefaultFooter;
 use super::*;
 use iced_accessibility::accesskit::Live;
 
 mod composer_view;
+mod default_footer;
 mod model_picker;
 mod request_plan;
 mod runtime_view;
@@ -3351,6 +3353,7 @@ impl Cagents {
                     !self.workspace_inputs_blocked(),
                     accounts,
                     offers,
+                    self.default_footer(runtime),
                     self.chat_reset_controls(
                         runtime.session.launch.provider,
                         &runtime.session.launch.recipe,

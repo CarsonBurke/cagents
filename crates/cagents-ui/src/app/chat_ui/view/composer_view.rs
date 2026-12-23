@@ -721,6 +721,7 @@ impl Runtime {
         transitioning: bool,
         accounts: Option<ChatAccounts<'a>>,
         offers: Vec<Offer<'a>>,
+        default_footer: Option<DefaultFooter>,
         shortcuts: &crate::settings::KeyboardShortcuts,
         fit: FooterFit,
         status_bar: crate::settings::ComposerStatusBar,
@@ -764,7 +765,7 @@ impl Runtime {
                     fit.label_limit(),
                 ));
             } else {
-                controls.push(self.model_picker(label, offers, shortcuts, fit));
+                controls.push(self.model_picker(label, offers, default_footer, shortcuts, fit));
             }
         }
         if (status_bar.permissions || self.permission_picker)
@@ -773,6 +774,7 @@ impl Runtime {
             let modes = &snapshot.capabilities.permission_modes;
             let chosen = self.chosen_permission_mode();
             let provider = self.session.launch.provider;
+            let must_choose = self.must_choose_permission_mode();
             // A Codex draft whose launch pairs a policy and sandbox that no
             // offered mode names still runs in that pair.
             let label = modes
@@ -784,9 +786,14 @@ impl Runtime {
                         provider == Provider::Codex && chat::permission_mode::is_codex_pair(mode)
                     })
                 })
-                .map_or("Permissions", |mode| {
-                    chat::permission_mode::label(provider, mode)
-                });
+                .map_or(
+                    if must_choose {
+                        "Choose permissions"
+                    } else {
+                        "Permissions"
+                    },
+                    |mode| chat::permission_mode::label(provider, mode),
+                );
             if transitioning || self.permission_change_waits_for_turn() {
                 controls.push(footer_cell(design::caption(label)));
             } else {
@@ -796,7 +803,12 @@ impl Runtime {
                     // the leading group little room; the chevron that says
                     // this is a picker keeps its place either way.
                     crate::ui_controls::trailing(
-                        crate::ui_controls::FadeText::caption(label),
+                        if must_choose {
+                            crate::ui_controls::FadeText::caption(label)
+                                .class(cosmic::theme::Text::Custom(design::warning_text))
+                        } else {
+                            crate::ui_controls::FadeText::caption(label)
+                        },
                         widget::icon(Icon::ChevronDown.handle()).size(design::COMPACT_ICON_SIZE),
                         step::GAP_XS,
                     ),
@@ -1154,6 +1166,7 @@ impl Runtime {
         &'a self,
         label: Cow<'a, str>,
         offers: Vec<Offer<'a>>,
+        default_footer: Option<DefaultFooter>,
         shortcuts: &crate::settings::KeyboardShortcuts,
         fit: FooterFit,
     ) -> Element<'a, Message> {
@@ -1228,7 +1241,7 @@ impl Runtime {
         let anchor = crate::interaction::tooltip_above(anchor, tooltip);
         crate::ui_controls::popover(
             anchor,
-            self.model_search(offers),
+            self.model_search(offers, default_footer),
             widget::popover::Position::Top,
             self.picker_close(
                 super::super::MODEL_PICKER_CONTROL,
@@ -1251,6 +1264,7 @@ impl Runtime {
     pub(super) fn model_search<'a>(
         &'a self,
         offers: Vec<Offer<'a>>,
+        default_footer: Option<DefaultFooter>,
     ) -> Option<Element<'a, Message>> {
         let picker = self.model_picker.as_ref()?;
         let query = picker.query.as_str();
@@ -1367,6 +1381,10 @@ impl Runtime {
                     ])))
                     .into(),
             );
+        }
+        if let Some(footer) = default_footer {
+            pane.push(design::horizontal_rule());
+            pane.push(footer.view(self.target));
         }
         let content: Element<'a, Message> = widget::column::with_children(pane)
             .spacing(space::S)

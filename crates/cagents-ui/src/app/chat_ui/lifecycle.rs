@@ -294,6 +294,7 @@ impl Cagents {
         );
         runtime.snapshot = Arc::new(snapshot);
         runtime.unlisted_preference = unlisted;
+        runtime.draft_mode_chosen = false;
         runtime.set_session(session.clone());
         runtime.model_picker = None;
         runtime.close_account_picker();

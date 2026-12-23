@@ -171,6 +171,29 @@ pub(super) fn clear_draft_permission_override(recipe: &mut LaunchRecipe, provide
     }
 }
 
+impl Runtime {
+    /// Whether this draft can't start until the person chooses its
+    /// permissions: nothing it may start in is as strict as the mode new
+    /// chats were to start in. One still being checked isn't there yet.
+    pub(super) fn must_choose_permission_mode(&self) -> bool {
+        let provider = self.session.launch.provider;
+        let preview = &self.draft_permission;
+        self.is_draft()
+            && self.chosen_permission_mode().is_none()
+            && self
+                .session
+                .launch
+                .recipe
+                .environment
+                .get(REMEMBERED_DRAFT_PERMISSION)
+                .is_some_and(|mode| {
+                    must_choose_draft_permission(provider, mode)
+                        || preview.pending.is_none()
+                            && preview.device_allows_preference == Some(false)
+                })
+    }
+}
+
 #[cfg(test)]
 std::thread_local! {
     pub(super) static UI_DRAFT_PERMISSION_CONFIG_READS: std::cell::Cell<usize> =

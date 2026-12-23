@@ -504,6 +504,7 @@ impl Cagents {
         runtime.snapshot = Arc::new(snapshot);
         runtime.completion.restart(true);
         if let Some(session) = &moved {
+            runtime.draft_mode_chosen = false;
             runtime.set_session(session.clone());
             runtime.error = None;
         }
@@ -2526,7 +2527,9 @@ impl Cagents {
     }
 
     pub(super) fn load_draft_permission(&mut self, target: Target) -> Task<Message> {
-        self.read_draft_permission(target, false)
+        let read = self.read_draft_permission(target, false);
+        self.note_replaced_defaults(Some(target.card));
+        read
     }
 
     pub(super) fn read_draft_permission(&mut self, target: Target, refresh: bool) -> Task<Message> {
@@ -2795,6 +2798,7 @@ impl Cagents {
                     .clone_from(&catalog.models);
             }
         }
+        self.note_replaced_defaults(None);
     }
 
     /// Shows and launches in draft `card` the launch options another window
@@ -2856,6 +2860,7 @@ impl Cagents {
             // Pickers listed the earlier provider's choices, and this window
             // picked none of the new provider's.
             runtime.draft_model_chosen = false;
+            runtime.draft_mode_chosen = false;
             runtime.model_picker = None;
             runtime.close_account_picker();
             runtime.permission_picker = false;

@@ -11970,7 +11970,7 @@ fn permission_navigation_messages(
     let task = app.chat_picker_key(event).unwrap();
     let card = app.workspace.focused().unwrap();
     let renderer = crate::app::tests::headless_renderer();
-    let mut element = chat_runtime(app, card).permissions_view(enabled, 520.0, None);
+    let mut element = chat_runtime(app, card).permissions_view(enabled, 520.0, None, None);
     let mut tree = Tree::new(element.as_widget());
     let viewport = Rectangle::with_size(Size::new(520.0, 1600.0));
     let node = element.as_widget_mut().layout(
@@ -12051,7 +12051,7 @@ fn permission_approval_popup_and_transcript_keep_distinct_named_widget_state() {
                 view::RequestSurface::Transcript,
                 None,
             ),
-            runtime.permissions_view(true, 520.0, None),
+            runtime.permissions_view(true, 520.0, None, None),
         ])
         .into()
     };
@@ -12097,7 +12097,7 @@ fn permission_settings_add_buttons_say_why_they_are_disabled() {
     Arc::make_mut(&mut runtime.snapshot).permissions = Some(chat::PermissionSettings::default());
     let described = |app: &Cagents, enabled: bool, name: &str| {
         let renderer = crate::app::tests::headless_renderer();
-        let mut element = chat_runtime(app, card).permissions_view(enabled, 520.0, None);
+        let mut element = chat_runtime(app, card).permissions_view(enabled, 520.0, None, None);
         let mut tree = Tree::new(element.as_widget());
         let node = element.as_widget_mut().layout(
             &mut tree,
@@ -12364,7 +12364,7 @@ fn permission_picker_keyboard_navigation_selects_a_mode_on_enter() {
         .clone();
     let mut messages = Vec::new();
     {
-        let mut element = runtime.permissions_view(true, 320.0, None);
+        let mut element = runtime.permissions_view(true, 320.0, None, None);
         let mut tree = Tree::new(element.as_widget());
         let viewport = Rectangle::with_size(Size::new(320.0, 600.0));
         let node = element.as_widget_mut().layout(

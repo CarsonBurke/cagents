@@ -9,9 +9,12 @@ use crate::new_agents::{Defaults, Replaced, Standing, Subject, Unavailable};
 use crate::settings::{ChatPreference, StartWith};
 use crate::ui_controls::Choice;
 
+/// What an agent that lists its default as a model of its own calls it.
+pub(super) const DEFAULT_MODEL: &str = "default";
+
 impl Cagents {
     /// Whose choices the New chats settings show in this window.
-    fn new_chats_scope(&self) -> NewChatsScope {
+    pub(super) fn new_chats_scope(&self) -> NewChatsScope {
         if !crate::device::is_remote() {
             NewChatsScope::Computer
         } else if self
@@ -164,7 +167,7 @@ impl Cagents {
     /// The permission modes `provider`'s new chats can start in, as far as
     /// this computer's policy has been read. Plan mode is a stance for one
     /// task, never a start.
-    fn startable_modes(&self, provider: Provider) -> Vec<String> {
+    pub(super) fn startable_modes(&self, provider: Provider) -> Vec<String> {
         // A device's policy is its own; its starts check it there.
         self.settings_ui
             .startable_modes
@@ -298,12 +301,11 @@ fn model_choice(
     catalog: Option<&crate::account::cache::Catalog>,
     chosen: Option<&str>,
 ) -> (NewChatsChoice, Option<String>) {
-    const DEFAULT: &str = "default";
     let named = |label: &str| format!("{label} (default)");
     let mut values = Vec::with_capacity(models.len() + 2);
     let mut default_label = None;
     // An agent that lists its default as a model of its own offers it there.
-    if !models.iter().any(|model| model.id == DEFAULT) {
+    if !models.iter().any(|model| model.id == DEFAULT_MODEL) {
         default_label = view::advertised_default(models, catalog).map(|model| model.label.clone());
         values.push((
             None,
@@ -314,7 +316,7 @@ fn model_choice(
     }
     for model in models {
         let mut label = view::model_choice_label(model).into_owned();
-        if model.id == DEFAULT
+        if model.id == DEFAULT_MODEL
             && let Some(resolved) = view::default_display_parts(&label).map(str::to_owned)
         {
             label = named(&resolved);
@@ -330,9 +332,18 @@ fn model_choice(
     }
     let selected = values.iter().position(|(id, _)| match chosen {
         Some(chosen) => id.as_deref() == Some(chosen),
-        None => id.as_deref().is_none_or(|id| id == DEFAULT),
+        None => id.as_deref().is_none_or(|id| id == DEFAULT_MODEL),
     });
     (NewChatsChoice { values, selected }, default_label)
+}
+
+/// What an agent that lists `models` calls the model it starts on unless told
+/// otherwise, where it says.
+pub(super) fn default_model_name(
+    models: &[chat::Model],
+    catalog: Option<&CatalogObservation>,
+) -> Option<String> {
+    model_choice(models, catalog.map(|catalog| &catalog.catalog), None).1
 }
 
 /// The efforts `model` offers, its default first, with `chosen` selected.

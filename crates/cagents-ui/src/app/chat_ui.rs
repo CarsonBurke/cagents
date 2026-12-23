@@ -189,6 +189,8 @@ mod held_first_send;
 mod history_resume;
 mod literal_content;
 mod logical_prose;
+mod make_default;
+pub use make_default::DefaultPart;
 mod new_chats_settings;
 mod new_defaults;
 mod opening_name;
@@ -3955,6 +3957,11 @@ pub(super) struct Runtime {
     draft_permission: DraftPermissionPreview,
     /// A chosen or restored model/effort makes even an empty draft worth keeping.
     draft_model_chosen: bool,
+    /// Whether the person picked this draft's permission mode, rather than
+    /// new chats starting in it.
+    draft_mode_chosen: bool,
+    /// What the open menu's "Make default" took the place of, for its Undo.
+    replaced_default: Option<make_default::Replaced>,
     /// The remembered model and effort this unchosen draft would start on, if
     /// its account listed the model. Kept so that a list that arrives later,
     /// or the account it came from, brings the choice back.

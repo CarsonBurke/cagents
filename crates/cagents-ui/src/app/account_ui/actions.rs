@@ -2600,6 +2600,9 @@ impl Cagents {
                 .take_account_catalog(&id, provider, catalog, now)
         {
             self.refresh_chat_drafts();
+        } else {
+            // A sign-in found or lost changes which agent new chats start on.
+            self.note_replaced_defaults(None);
         }
         if !present && self.account_ui.popover.as_ref() == Some(&id) {
             self.close_account_popover();
