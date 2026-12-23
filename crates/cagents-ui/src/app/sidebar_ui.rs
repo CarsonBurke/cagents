@@ -486,6 +486,14 @@ impl Cagents {
                     .map(|channel| channel.cards.clone()).unwrap_or_default();
                 self.mark_cards_read(cards)
             }
+            SidebarAction::MarkWorktreeRead(project, worktree) => {
+                let cards = self.sidebar_state.unread_cards_on_worktree(project, worktree);
+                self.mark_cards_read(cards)
+            }
+            SidebarAction::MarkAllRead => {
+                let cards = self.sidebar_state.unread_updates().keys().copied().collect();
+                self.mark_cards_read(cards)
+            }
             SidebarAction::MarkDone(row) => {
                 self.mark_row_done(row)
             }

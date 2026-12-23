@@ -192,6 +192,8 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::OpenPaletteResultInNewSlot(_)
         // Marking read is this window's own record of what was seen.
         | A::MarkChannelRead(_)
+        | A::MarkWorktreeRead(..)
+        | A::MarkAllRead
         // Only this computer's daemon says what a chat left unfinished.
         | A::MarkDone(_)
         // A pull request opens on GitHub; reviewing it here checks the

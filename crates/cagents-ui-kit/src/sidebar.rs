@@ -3977,6 +3977,9 @@ pub enum SidebarAction {
     SetProjectsCollapsed(bool),
     RenameChannel(ChannelId),
     MarkChannelRead(ChannelId),
+    /// Reads the news a worktree's row, or a Folder's header, shows.
+    MarkWorktreeRead(ProjectId, WorktreeId),
+    MarkAllRead,
     /// The person says the row's stopped chats left nothing to do, whatever
     /// the row says of them; see [`Unfinished`].
     MarkDone(SelectionRow),

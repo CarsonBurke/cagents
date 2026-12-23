@@ -171,7 +171,7 @@ last column.
 | Show or hide the inspector | `Alt+I` | `Cmd+Option+I` |
 | Show or hide every pane's inspector (also the inspectors button at the top right) | `Alt+Shift+I` | `Cmd+Option+Shift+I` |
 | Show projects needing attention / all projects | `Alt+A` | `Cmd+Option+A` |
-| Next decision: open the next chat or terminal waiting for you | `Alt+Shift+A` | `Cmd+Option+Shift+A` |
+| Next / previous agent to look at: waiting for you, failed, then unread | `Alt+Shift+A` / `Alt+Shift+Z` | `Cmd+Option+Shift+A` / `Cmd+Option+Shift+Z` |
 | Open worktrees | `Ctrl+Shift+E` | `Cmd+Shift+E` |
 | Open candidates (while **Show candidates** is on) | `Ctrl+Shift+K` | `Cmd+Shift+K` |
 | Open settings | `Ctrl+Comma` | `Cmd+Comma` |
@@ -2364,11 +2364,16 @@ preserving the original line wrapping and column coordinates.
   choose **Mark as done** in the row's menu.
 - **Next decision**, above the list, opens the next agent waiting for you, in a
   chat or a terminal; the red button beside it opens the next chat that failed.
-  Both are in the command palette too, and `Alt+Shift+A` is **Next decision**
-  from anywhere. Each goes down the sidebar from the pane you are in, folded
-  projects included, and around again. While the pointer is over the list they
-  hold still, so no row moves as you press it, and the bell counts what arrived
-  meanwhile.
+  Each goes down the sidebar from the pane you are in, folded projects included,
+  and around again. While the pointer is over the list they hold still, so no
+  row moves as you press it, and the bell counts what arrived meanwhile.
+- `Alt+Shift+A` goes through every agent to look at, in any project: those
+  waiting for you first, then the failed ones, then the finished ones you
+  haven't read, and around again. `Alt+Shift+Z` goes back. The command palette
+  has both, as **Next agent to look at** and **Previous agent to look at**.
+- **Mark as read** in a channel's or worktree's menu clears what is unread
+  there, and **Mark all as read** in the command palette clears all of it. A
+  failure stays until you deal with it.
 - The window's title starts with how many agents wait for you, as in **(2) Fix
   login**, so a task switcher or window list shows it too.
 - **Show projects needing attention** also lists agents at work, folded under

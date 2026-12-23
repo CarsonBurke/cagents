@@ -113,9 +113,11 @@ pub struct KeyboardShortcuts {
     /// indent, or indent again, as VS Code's Ctrl+M does. Its own default,
     /// since chat holds `Ctrl+M`.
     pub toggle_tab_focus: Vec<String>,
-    /// Opens the next chat or terminal waiting for the user, in the
-    /// sidebar's order.
+    /// Opens the next agent to look at: those waiting for the user come
+    /// first, then those that failed, then those with something unread.
     pub next_decision: Vec<String>,
+    /// [`Self::next_decision`], going back.
+    pub previous_decision: Vec<String>,
 }
 
 impl Default for KeyboardShortcuts {
@@ -209,6 +211,7 @@ impl KeyboardShortcuts {
                 toggle_tab_focus: chords(&["Ctrl+Shift+M"]),
                 // Beside `Alt+A`, which lists what needs the user.
                 next_decision: chords(&["Alt+Shift+A"]),
+                previous_decision: chords(&["Alt+Shift+Z"]),
             },
             ShortcutPlatform::MacOs => Self {
                 new_terminal: chords(&["Cmd+Shift+T"]),
@@ -280,6 +283,7 @@ impl KeyboardShortcuts {
                 // terminal.
                 toggle_tab_focus: chords(&["Cmd+Ctrl+M"]),
                 next_decision: chords(&["Cmd+Option+Shift+A"]),
+                previous_decision: chords(&["Cmd+Option+Shift+Z"]),
             },
         }
     }
@@ -433,7 +437,7 @@ impl KeyboardShortcuts {
     }
 
     /// Every action's chord list, in the order the dialog presents them.
-    pub fn actions(&self) -> [&Vec<String>; 60] {
+    pub fn actions(&self) -> [&Vec<String>; 61] {
         [
             &self.new_terminal,
             &self.new_channel,
@@ -495,6 +499,7 @@ impl KeyboardShortcuts {
             &self.new_editor,
             &self.toggle_tab_focus,
             &self.next_decision,
+            &self.previous_decision,
         ]
     }
 
@@ -561,6 +566,7 @@ impl KeyboardShortcuts {
             57 => self.new_editor = chords,
             58 => self.toggle_tab_focus = chords,
             59 => self.next_decision = chords,
+            60 => self.previous_decision = chords,
             _ => panic!("unknown shortcut action"),
         }
     }
@@ -668,7 +674,7 @@ impl KeyboardShortcuts {
 }
 
 /// The serialized name of each action, in `KeyboardShortcuts::actions` order.
-pub(super) const SHORTCUT_ACTIONS: [&str; 60] = [
+pub(super) const SHORTCUT_ACTIONS: [&str; 61] = [
     "new_terminal",
     "new_channel",
     "clone_pane",
@@ -729,6 +735,7 @@ pub(super) const SHORTCUT_ACTIONS: [&str; 60] = [
     "new_editor",
     "toggle_tab_focus",
     "next_decision",
+    "previous_decision",
 ];
 
 /// The shortcut action that opens the Candidates view, which
