@@ -31,10 +31,12 @@ pub(super) struct State {
     pub(super) input_trace: crate::input_trace::InputTrace,
 }
 
-/// A comparison and the pane whose inspector it was opened from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A file's comparison and the pane whose inspector it was opened from. It
+/// says nothing about the pane once that shows something else.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Reviewed {
     pub(super) card: CardId,
+    pub(super) path: RepoPath,
     pub(super) opener: CardId,
 }
 

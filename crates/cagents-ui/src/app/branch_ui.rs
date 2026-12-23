@@ -440,16 +440,40 @@ impl Cagents {
         Some((source.key.clone(), scope, position))
     }
 
-    /// Notes that a row of the panel in `opener` has just opened a comparison,
-    /// now in the focused pane. One opened with the pointer leaves nothing to
-    /// go back to: the keyboard was not on the row.
-    pub(super) fn note_review_opener(&mut self, opener: Option<CardId>) {
-        self.input_focus.reviewed = self
-            .workspace
-            .focused()
-            .zip(opener)
-            .filter(|_| !crate::interaction::pointer_pressed_last())
-            .map(|(card, opener)| keyboard_focus::Reviewed { card, opener });
+    /// Notes that the row of `path` in the panel in `opener` has just opened
+    /// its comparison, now in the focused pane. One opened with the pointer
+    /// leaves nothing to go back to: the keyboard was not on the row.
+    pub(super) fn note_review_opener(&mut self, opener: Option<CardId>, path: &RepoPath) {
+        let opener = opener.filter(|_| !crate::interaction::pointer_pressed_last());
+        self.set_review_opener(opener, path);
+    }
+
+    fn set_review_opener(&mut self, opener: Option<CardId>, path: &RepoPath) {
+        self.input_focus.reviewed =
+            self.workspace
+                .focused()
+                .zip(opener)
+                .map(|(card, opener)| keyboard_focus::Reviewed {
+                    card,
+                    path: path.clone(),
+                    opener,
+                });
+    }
+
+    /// The pane whose panel the comparison `card` shows was opened from with
+    /// the keyboard. A file opened there since, or the same one to edit, was
+    /// not, so Escape in it stays there.
+    pub(super) fn review_opener(&self, card: CardId) -> Option<CardId> {
+        let reviewed = self
+            .input_focus
+            .reviewed
+            .as_ref()
+            .filter(|reviewed| reviewed.card == card)?;
+        let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
+            return None;
+        };
+        (runtime.shows_diff() && runtime.selected_path() == Some(reviewed.path.as_path()))
+            .then_some(reviewed.opener)
     }
 
     /// Gives the keyboard back to the row the focused comparison was opened
@@ -458,11 +482,7 @@ impl Cagents {
     /// left the list, as staging it does. `None` where there is no such row.
     pub(super) fn return_to_review_row(&mut self) -> Option<Task<Message>> {
         let card = self.workspace.focused()?;
-        let opener = self
-            .input_focus
-            .reviewed
-            .filter(|reviewed| reviewed.card == card)?
-            .opener;
+        let opener = self.review_opener(card)?;
         // The list may have stepped aside for the comparison; see
         // `reveal_repository_pane`. One the person closed stays closed.
         let aside =
@@ -475,14 +495,17 @@ impl Cagents {
         let (key, scope, position) = self.review_position(card)?;
         let file = position.current()?;
         let update = self.workspace.focus(opener).ok()?;
-        // The row takes the keyboard rather than the pane's own control.
+        // The row takes the keyboard rather than the pane's own control, which
+        // has it only while the list draws no such row.
         self.workspace.discard_widget_focus_request(opener);
         self.input_focus.reviewed = None;
-        let focus = self.apply_viewport(update, true, DurableChange::None);
+        let viewport = self.apply_viewport(update, true, DurableChange::None);
         let uncover = aside
             .then(|| self.uncover_inspector(opener))
             .flatten()
             .unwrap_or_else(Task::none);
+        let pane = iced::widget::operation::focus(self.card_keyboard_focus(opener))
+            .map(cosmic::Action::App);
         let row = sidebar::focus_review_row(
             pane_inspector::card_sections_id(opener),
             &key,
@@ -490,11 +513,12 @@ impl Cagents {
             &file.path,
         )
         .map(cosmic::Action::App);
-        Some(Task::batch([focus, uncover, row]))
+        Some(Task::batch([viewport, uncover, pane, row]))
     }
 
     /// Opens the file before or after `card`'s in its review list, in the
-    /// same pane, and marks it in the panel as a click on its row would.
+    /// same pane, and marks it in the panel as a click on its row would. It
+    /// stays part of the review the pane was opened for.
     pub(super) fn step_review_file(&mut self, card: CardId, forward: bool) -> Task<Message> {
         let Some((key, scope, position)) = self.review_position(card) else {
             return Task::none();
@@ -502,7 +526,10 @@ impl Cagents {
         let Some(file) = position.neighbor(forward).cloned() else {
             return Task::none();
         };
-        self.open_review_file(key, scope, file, card)
+        let (opener, path) = (self.review_opener(card), file.path.clone());
+        let open = self.open_review_file(key, scope, file, card);
+        self.set_review_opener(opener, &path);
+        open
     }
 
     fn open_review_file(
@@ -604,6 +631,7 @@ impl Cagents {
         // A historical path may be deleted, renamed, or never exist in the
         // working file list. Do not park behind or emit OpenFile/RefreshFiles.
         self.pending_panel_open = None;
+        self.input_focus.reviewed = None;
         if let Some(card) = self.repository_editing(&key.canonical_path, path.as_path()) {
             let focus = self.focus_pane(card);
             let refusal = match self.cards.get(&card) {
