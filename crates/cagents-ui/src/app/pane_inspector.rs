@@ -1281,19 +1281,27 @@ impl Cagents {
     /// changing whether the pane keeps it open, and gives the inspector the
     /// keyboard, as one opened over the content takes it.
     fn expand_pane_inspector(&mut self, card: CardId) -> Task<Message> {
+        let Some(binding) = self.uncover_inspector(card) else {
+            return Task::none();
+        };
+        let focus = iced::widget::operation::focus(self.pane_inspector_toggle_id(card))
+            .map(cosmic::Action::App);
+        Task::batch([binding, focus])
+    }
+
+    /// Shows a deferred inspector over the pane's content, for a caller that
+    /// gives the keyboard to something in it. `None` if it is not deferred.
+    pub(super) fn uncover_inspector(&mut self, card: CardId) -> Option<Task<Message>> {
         if !self.pane_has_inspector(card)
             || !self
                 .pane_inspectors
                 .expand(card, self.frame_clock.frame(), Instant::now())
         {
-            return Task::none();
+            return None;
         }
         self.frame_clock.reset();
         self.sync_pane_inspectors();
-        let binding = self.rebind_source_control();
-        let focus = iced::widget::operation::focus(self.pane_inspector_toggle_id(card))
-            .map(cosmic::Action::App);
-        Task::batch([binding, focus])
+        Some(self.rebind_source_control())
     }
 
     /// Returns the inspector covering a narrow pane's content to what it
