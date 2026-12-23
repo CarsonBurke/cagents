@@ -323,6 +323,31 @@ fn what_is_staged_can_be_committed_alone() {
 }
 
 #[test]
+fn more_staged_than_can_be_listed_is_committed_alone_too() {
+    let mut desk = Desk::new();
+    for file in 0..MAX_FILES + 2 {
+        desk.computer.write(&format!("many {file:04}"), "Digits\n");
+    }
+    git(desk.root(), &["add", "."]);
+    desk.computer.write("notes.md", "Digits\n");
+
+    let offer = desk.next().commit.unwrap();
+    // A phone that doesn't know there are more must not take these for all.
+    assert!(offer.staged.is_empty());
+    let first = offer.first_staged.unwrap();
+    assert_eq!((first.files.len(), first.more_files), (MAX_FILES, 2));
+    assert_eq!(first.files[0].path, "many 0000");
+    assert_eq!(offer.more_files, 3);
+
+    let done = desk.commit(&offer.seen, true).unwrap();
+
+    assert_eq!(done, "Committed 1002 files to feature.");
+    let left = desk.next().commit.unwrap();
+    assert_eq!(names(&left.files), ["notes.md"]);
+    assert_eq!(left.first_staged, None);
+}
+
+#[test]
 fn a_commit_of_other_than_what_was_shown_is_refused() {
     let mut desk = Desk::new();
     desk.computer.write("count", "1\n2\n3\n");

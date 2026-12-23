@@ -11,6 +11,7 @@ import dev.cagents.mobile.protocol.Check
 import dev.cagents.mobile.protocol.CheckCounts
 import dev.cagents.mobile.protocol.CheckState
 import dev.cagents.mobile.protocol.CommandAction
+import dev.cagents.mobile.protocol.CommitOffer
 import dev.cagents.mobile.protocol.DeliveryKind
 import dev.cagents.mobile.protocol.DetailKind
 import dev.cagents.mobile.protocol.ErrorCode
@@ -18,6 +19,7 @@ import dev.cagents.mobile.protocol.Event
 import dev.cagents.mobile.protocol.FastModeState
 import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.FieldAnswer
+import dev.cagents.mobile.protocol.FirstStaged
 import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.ItemBody
 import dev.cagents.mobile.protocol.LimitWait
@@ -715,6 +717,11 @@ class RecordedMessagesTest {
         assertEquals("src/totals.rs", commit.files.single().path)
         assertEquals(2, commit.moreFiles)
         assertEquals("src/totals.rs", commit.staged.single().path)
+        assertEquals(FirstStaged(commit.staged), commit.stagedAlone)
+        val many = assertNotNull(assertIs<ServerLine.Ok>(server("ok work next with many staged")).next?.commit)
+        assertEquals(1500, many.moreFiles)
+        assertEquals(FirstStaged(commit.staged, moreFiles = 1200), many.stagedAlone)
+        assertNull(CommitOffer("9d2a", files = commit.files).stagedAlone, "nothing is staged apart from the rest")
         val push = assertNotNull(next.push)
         assertEquals("Total invoices by currency", push.commits.single().subject)
         assertTrue(push.moreCommits && push.creates)

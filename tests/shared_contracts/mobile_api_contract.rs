@@ -2693,6 +2693,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                                 removed_lines: 3,
                                 preview: Vec::new(),
                             }],
+                            first_staged: None,
                         }),
                         push: Some(PushOffer {
                             seen: "1f0c6b7e5a109d2a".into(),
@@ -2719,6 +2720,43 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                             body: "Adding them as one was wrong.".into(),
                         }),
                         blocked: Some("The project has no remote to push to.".into()),
+                    })),
+                    ..Default::default()
+                },
+            }),
+        ),
+        (
+            "ok work next with many staged",
+            server(ServerLine::Ok {
+                id: 80,
+                reply: Reply {
+                    next: Some(Box::new(WorkNext {
+                        commit: Some(CommitOffer {
+                            seen: "9d2a1f0c6b7e5a10".into(),
+                            branch: "invoice-totals".into(),
+                            files: vec![FileChange {
+                                path: "src/totals.rs".into(),
+                                change: ChangeKind::Updated,
+                                from: None,
+                                added_lines: 14,
+                                removed_lines: 3,
+                                preview: Vec::new(),
+                            }],
+                            more_files: 1500,
+                            first_staged: Some(FirstStaged {
+                                files: vec![FileChange {
+                                    path: "src/totals.rs".into(),
+                                    change: ChangeKind::Updated,
+                                    from: None,
+                                    added_lines: 14,
+                                    removed_lines: 3,
+                                    preview: Vec::new(),
+                                }],
+                                more_files: 1200,
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
                     })),
                     ..Default::default()
                 },

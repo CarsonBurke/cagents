@@ -1159,7 +1159,9 @@ when there is nothing to do or it can't be done yet:
 
 - `commit` has every changed `files` entry, with `more_files` saying how many
   are left out, and `staged` when only part of them is staged, which
-  `staged_only` commits alone. Files Git ignores are never among them.
+  `staged_only` commits alone. When more than 1,000 are staged, `staged` is
+  absent and `first_staged` has the first of them as its `files`, with
+  `more_files` saying how many it leaves out. Files Git ignores are never among them.
 - `push` has the `commits` the remote lacks, and where they go: the `remote`'s
   name, the `address` Git sends them to, without credentials, and the
   `remote_branch`, which `creates` says isn't there yet. A branch that Git is

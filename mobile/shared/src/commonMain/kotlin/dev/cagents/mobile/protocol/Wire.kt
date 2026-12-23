@@ -275,7 +275,7 @@ sealed class Call(val op: String) {
         override fun params() = buildJsonObject { put("item", item) }
     }
 
-    /** Commits what the [CommitOffer] named [seen] listed: everything, or with [stagedOnly] its [CommitOffer.staged]. */
+    /** Commits what the [CommitOffer] named [seen] listed: everything, or with [stagedOnly] its [CommitOffer.stagedAlone]. */
     data class CommitWork(val item: String, val seen: String, val message: String, val stagedOnly: Boolean = false) : Call("work.commit") {
         override fun params() = buildJsonObject {
             put("item", item)

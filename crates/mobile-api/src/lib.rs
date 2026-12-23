@@ -40,9 +40,9 @@ pub use accounts::{
     LimitWaitState, SessionLimit, UsageWindow,
 };
 pub use work::{
-    Check, CheckCounts, CheckState, CommitOffer, NextStep, NextStepGroup, PullRequestOffer,
-    PullRequestPage, PullRequestState, PushOffer, ReviewState, SentBack, Work, WorkChanges,
-    WorkCommit, WorkDone, WorkItem, WorkNext, WorkProject, WorkPullRequest, WorkSize,
+    Check, CheckCounts, CheckState, CommitOffer, FirstStaged, NextStep, NextStepGroup,
+    PullRequestOffer, PullRequestPage, PullRequestState, PushOffer, ReviewState, SentBack, Work,
+    WorkChanges, WorkCommit, WorkDone, WorkItem, WorkNext, WorkProject, WorkPullRequest, WorkSize,
 };
 
 /// The newest API version this build speaks.
@@ -551,7 +551,8 @@ pub enum Call {
     #[serde(rename = "work.next")]
     ReadWorkNext { item: String },
     /// Commit what a [`CommitOffer`] listed, with `message`: everything, or
-    /// with `staged_only` its [`CommitOffer::staged`]. `seen` is the offer's
+    /// with `staged_only` its [`CommitOffer::staged`], or all that
+    /// [`CommitOffer::first_staged`] stands for. `seen` is the offer's
     /// own, and the computer refuses once that is no longer what it would
     /// commit. Answered with the reply's `done`.
     #[serde(rename = "work.commit")]

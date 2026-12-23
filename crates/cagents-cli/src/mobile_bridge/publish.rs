@@ -706,7 +706,7 @@ impl<R: Repository + Change> Steps<'_, R> {
         };
         let status = &standing.snapshot.status;
         if staged_only {
-            if offer.staged.is_empty() {
+            if offer.staged.is_empty() && offer.first_staged.is_none() {
                 return Err(bad_request("Nothing is staged apart from the rest."));
             }
             let shown: Vec<_> = status.area(ChangeArea::Staged).cloned().collect();
@@ -1083,20 +1083,30 @@ fn commit_offer(standing: &Standing) -> Option<api::CommitOffer> {
     } else {
         Vec::new()
     };
-    let more = files.len().saturating_sub(MAX_FILES);
-    files.truncate(MAX_FILES);
-    // Never offered alone when it can't be shown whole.
-    if staged.len() > MAX_FILES {
-        staged.clear();
-    }
+    let more_files = hold(&mut files);
+    let first_staged = match hold(&mut staged) {
+        0 => None,
+        more_files => Some(api::FirstStaged {
+            files: std::mem::take(&mut staged),
+            more_files,
+        }),
+    };
     let head = standing.head.as_ref().map(Oid::as_str);
     Some(api::CommitOffer {
         seen: digest(&("commit", standing.branch.as_str(), head, entries)),
         branch: standing.branch.as_str().to_owned(),
         files,
-        more_files: u32::try_from(more).unwrap_or(u32::MAX),
+        more_files,
         staged,
+        first_staged,
     })
+}
+
+/// Holds `files` to [`MAX_FILES`], and says how many that leaves out.
+fn hold(files: &mut Vec<api::FileChange>) -> u32 {
+    let more = files.len().saturating_sub(MAX_FILES);
+    files.truncate(MAX_FILES);
+    u32::try_from(more).unwrap_or(u32::MAX)
 }
 
 /// Every path `entries` change, both of a rename's.

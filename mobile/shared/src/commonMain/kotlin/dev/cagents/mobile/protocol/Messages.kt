@@ -684,6 +684,18 @@ data class CommitOffer(
     @SerialName("more_files") val moreFiles: Int = 0,
     /** Those staged, when they are only part of the changes: they can be committed alone. */
     val staged: List<FileChange> = emptyList(),
+    /** In place of [staged] when they are too many to list. */
+    @SerialName("first_staged") val firstStaged: FirstStaged? = null,
+) {
+    /** What a commit of only what is staged has; null when that isn't a choice. */
+    val stagedAlone: FirstStaged? get() = firstStaged ?: FirstStaged(staged).takeIf { staged.isNotEmpty() }
+}
+
+@Serializable
+data class FirstStaged(
+    val files: List<FileChange> = emptyList(),
+    /** How many files [files] leaves out. */
+    @SerialName("more_files") val moreFiles: Int = 0,
 )
 
 @Serializable

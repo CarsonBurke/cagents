@@ -301,9 +301,23 @@ pub struct CommitOffer {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub more_files: u32,
     /// Those the person or an agent has staged, when that is only part of
-    /// the changes, so that they can be committed alone.
+    /// the changes, so that they can be committed alone. Empty when they are
+    /// too many to list, for [`Self::first_staged`] to say.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub staged: Vec<FileChange>,
+    /// In place of `staged` when that leaves some out, which a phone from
+    /// before this would take for all of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_staged: Option<FirstStaged>,
+}
+
+/// The files a commit of what is staged has, when they are too many to list.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirstStaged {
+    /// The first of them, by path.
+    pub files: Vec<FileChange>,
+    /// How many files `files` leaves out.
+    pub more_files: u32,
 }
 
 /// The push that would be made.
