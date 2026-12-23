@@ -275,7 +275,7 @@ sealed class Call(val op: String) {
         override fun params() = buildJsonObject { put("item", item) }
     }
 
-    /** Commits what the [CommitOffer] named [seen] listed: everything, or with [stagedOnly] its [CommitOffer.staged]. */
+    /** Commits what the [CommitOffer] named [seen] listed: everything, or with [stagedOnly] its [CommitOffer.stagedAlone]. */
     data class CommitWork(val item: String, val seen: String, val message: String, val stagedOnly: Boolean = false) : Call("work.commit") {
         override fun params() = buildJsonObject {
             put("item", item)
@@ -634,6 +634,26 @@ sealed class Call(val op: String) {
     /** Reads the computer's accounts and what each had left when it last read them. */
     data object ReadAccounts : Call("accounts.read") {
         override fun params() = JsonObject(emptyMap())
+    }
+
+    /**
+     * Has [provider]'s new agents start on [account], or, without one, on
+     * whichever the computer picks. The person chose from the accounts of
+     * [revision]; the computer refuses it when they have changed since, or
+     * [account] is no longer signed in as [login], where that is known.
+     */
+    data class SetDefaultAccount(
+        val provider: String,
+        val account: String?,
+        val revision: Long,
+        val login: String? = null,
+    ) : Call("accounts.set_default") {
+        override fun params() = buildJsonObject {
+            put("provider", provider)
+            account?.let { put("account", it) }
+            login?.let { put("login", it) }
+            put("revision", revision)
+        }
     }
 
     /** Reads how the conversation [session] has goes on after a usage limit; answered without one when none stops it. */

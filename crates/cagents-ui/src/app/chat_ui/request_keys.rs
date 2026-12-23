@@ -70,15 +70,37 @@ impl Runtime {
     }
 
     /// Has the composer ignore Enter and Escape for as long as a second press
-    /// may take. What is typed there still arrives.
-    pub(super) fn rest_composer_keys(&self) {
-        self.composer_rests.set(Some(Instant::now() + SECOND_PRESS));
+    /// may take, after a key that brought the keyboard to it. After a press of
+    /// the mouse the next key is one of its own. What is typed there still
+    /// arrives.
+    pub(in crate::app) fn rest_composer_keys(&self) {
+        if !crate::interaction::pointer_pressed_last() {
+            self.composer_rests.set(Some(Instant::now() + SECOND_PRESS));
+        }
     }
 
+    /// Whether they are ignored still. That ends with a message rather than
+    /// at a time: keys pressed while the window hangs are heard before it.
     pub(super) fn composer_keys_rest(&self) -> bool {
+        self.composer_rests.get().is_some()
+    }
+
+    /// Notes that the composer takes every key again, once it is time.
+    pub(super) fn composer_rested(&self) {
+        if self
+            .composer_rests
+            .get()
+            .is_some_and(|until| until <= Instant::now())
+        {
+            self.composer_rests.set(None);
+        }
+    }
+
+    /// Says when the composer takes every key again.
+    pub(super) fn composer_rest_subscription(&self) -> Option<Subscription<Message>> {
         self.composer_rests
             .get()
-            .is_some_and(|until| Instant::now() < until)
+            .map(|until| request_card::settles(self.target, until))
     }
 
     /// Has a second press of the key that just closed something do nothing,
@@ -103,7 +125,7 @@ impl Cagents {
             card_control_id(target.card, "chat-composer"),
         )
         .map(cosmic::Action::App)
-        .chain(crate::interaction::reveal_focused())
+        .chain(self.show_keyboard())
     }
 
     /// Shows the answer with the keyboard, for a key that would have given it
@@ -113,7 +135,7 @@ impl Cagents {
             return Task::none();
         };
         runtime.request_cards.moved();
-        crate::interaction::reveal_focused()
+        self.show_keyboard()
     }
 
     /// Closes the box of a refusal's note. What was written stays for when it
@@ -845,6 +867,36 @@ mod tests {
             let (asked, _) = chat.plays(Task::none(), [keys([key])]);
             assert_eq!(asked, [then]);
         }
+    }
+
+    #[test]
+    fn an_enter_pressed_twice_on_a_card_breaks_no_line_in_the_composer() {
+        let mut chat = Chat::asked(&[approval("one")]);
+        chat.app.settings.chat_enter_sends = false;
+        chat.types("My next message");
+        let first = chat.app.focus_request(chat.target);
+        let twice = [keys([enter(false)]), keys([enter(false)])];
+        let (asked, _) = chat.plays(first, twice);
+        assert_eq!(asked, ["Answer", "RequestKeyIgnored"]);
+        assert_eq!(chat.runtime().composer.line_count(), 1);
+    }
+
+    /// Keys pressed while the window hangs are heard before the message that
+    /// says it is time, however late that comes.
+    #[test]
+    fn the_composer_rests_until_it_hears_that_it_is_time() {
+        let chat = Chat::asked(&[approval("one")]);
+        let runtime = chat.runtime();
+        assert!(runtime.composer_rest_subscription().is_none());
+        runtime.rest_composer_keys();
+        runtime.composer_rested();
+        assert!(runtime.composer_keys_rest(), "for an earlier press");
+        assert!(runtime.composer_rest_subscription().is_some());
+
+        runtime.composer_rests.set(Some(Instant::now()));
+        assert!(runtime.composer_keys_rest());
+        runtime.composer_rested();
+        assert!(!runtime.composer_keys_rest());
     }
 
     #[test]

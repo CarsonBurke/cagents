@@ -3048,7 +3048,16 @@ pub const CONTINUE_ELSEWHERE: &str = "cagents moved this conversation to another
 
 /// What the daemon asks an agent whose turn a usage limit stopped, once that
 /// limit has lifted where the agent is.
-pub const CONTINUE_PAST_LIMIT: &str = "Your account ran out of usage, and that stopped your turn before it finished. There is usage again. Check what you had already done, then carry on with the task from where you left off. If a subagent was working for you, it may have stopped at the same limit: have it continue, or start it again.";
+///
+/// A provider that queues messages itself starts each once the turn before it
+/// has ended, so those lined up before the stop were refused after it. They are
+/// in the conversation without an answer, and sending them again would have
+/// them twice.
+pub const CONTINUE_PAST_LIMIT: &str = "Your account ran out of usage, and that stopped your turn before it finished. There is usage again. Check what you had already done, then carry on with the task from where you left off. If a subagent was working for you, it may have stopped at the same limit: have it continue, or start it again. If a message above has no answer yet, answer it.";
+
+/// How [`CONTINUE_PAST_LIMIT`] ends, which conversations asked before that
+/// was added don't have.
+const ANSWER_THOSE_ABOVE: &str = " If a message above has no answer yet, answer it.";
 
 /// The summary of the notice that stands for [`CONTINUE_PAST_LIMIT`].
 pub const CONTINUED_PAST_LIMIT_NOTICE: &str = "Carried on now that there is usage again";
@@ -3108,6 +3117,9 @@ fn internal_notice(text: &str) -> Option<(&str, &str)> {
         if text == prompt {
             return Some((notice, text));
         }
+    }
+    if CONTINUE_PAST_LIMIT.strip_suffix(ANSWER_THOSE_ABOVE) == Some(text) {
+        return Some((CONTINUED_PAST_LIMIT_NOTICE, text));
     }
     let (notice, words) = text.split_once("\n\n")?;
     let moved = [CONTINUE_ON_ACCOUNT, CONTINUE_ELSEWHERE]

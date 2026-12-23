@@ -11,32 +11,35 @@ import android.util.Log
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
+import dev.cagents.mobile.android.data.ConnectionSettings
 import dev.cagents.mobile.android.data.DraftStore
 import dev.cagents.mobile.android.data.Drafts
 import dev.cagents.mobile.android.data.PreferencesSetStore
 import dev.cagents.mobile.android.data.PreferencesStartStore
 import dev.cagents.mobile.android.data.SendsUnderWay
 import dev.cagents.mobile.android.data.SettingsStore
+import dev.cagents.mobile.android.data.StartsUnderWay
 import dev.cagents.mobile.android.lock.AppLock
 import dev.cagents.mobile.android.lock.StoredLockPreferences
 import dev.cagents.mobile.android.lock.hasScreenLock
 import dev.cagents.mobile.android.push.AgentNotifications
 import dev.cagents.mobile.android.push.LockScreenContent
-import dev.cagents.mobile.android.push.PushRegistrar
 import dev.cagents.mobile.android.push.PushStore
 import dev.cagents.mobile.android.push.UploadWorker
 import dev.cagents.mobile.android.ssh.HostKeyStore
 import dev.cagents.mobile.android.ssh.Pairing
 import dev.cagents.mobile.android.ssh.PhoneKey
-import dev.cagents.mobile.android.ssh.SshBridgeTransport
-import dev.cagents.mobile.client.ControllerConfig
-import dev.cagents.mobile.client.RemoteController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import org.bouncycastle.jce.provider.BouncyCastleProvider
@@ -71,27 +74,80 @@ val Context.graph: AppGraph get() = (applicationContext as CagentsApplication).g
 class AppGraph(private val app: Application) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     val hostKeys = HostKeyStore(app)
+    /** The saved computers; [computers] changes them. */
     val settings = SettingsStore(app, hostKeys::typedKey)
-    val drafts = Drafts(DraftStore(File(app.filesDir, "drafts")), scope, current = { settings.settings.value.computer }) {
-        Log.w("cagents", "Couldn't keep a draft", it)
-    }
+    val drafts = Drafts(
+        DraftStore(File(app.filesDir, "drafts")),
+        scope,
+        known = { computer -> settings.computers.value.all.any { it.computer == computer } },
+    ) { Log.w("cagents", "Couldn't keep a draft", it) }
+    /** The messages on their way, to any computer. */
     val sends = SendsUnderWay(PreferencesStartStore(app.getSharedPreferences("sends", Context.MODE_PRIVATE)), scope)
-    val controller = RemoteController(
-        scope = scope,
-        transport = SshBridgeTransport(
-            phoneKey = { PhoneKey.get(app) },
-            settings = { settings.settings.value },
-            hostKeys = hostKeys,
-        ),
-        config = ControllerConfig(clientVersion = BuildConfig.VERSION_NAME),
-    )
-    /** Conversations the app's own notifications ask to open, on the paired computer. */
-    val conversationLinks = ConversationLinks { settings.settings.value.computerId }
+
+    /** What the New chat sheets' starts hold, on any computer. */
+    val starts = StartsUnderWay(PreferencesStartStore(app.getSharedPreferences("starts", Context.MODE_PRIVATE)))
+
+    /** Conversations the app's own notifications ask to open. */
+    val conversationLinks = ConversationLinks { computers.byId(it) != null }
+
+    /** What other apps shared, until it is in a chat's message. */
+    val sharedIn = SharedIn()
     val attentionPrefs = PreferencesSetStore(app.getSharedPreferences("attention", Context.MODE_PRIVATE))
-    val pushStore = PushStore(app)
-    val agentNotifications = AgentNotifications(app, pushStore) { LockScreenContent.of(lock.enabled.value) }
-    /** Notifications' registration with the push distributor and the computer. */
-    val push = PushRegistrar(app, scope, pushStore, agentNotifications, settings.settings, controller)
+    val agentNotifications: AgentNotifications = AgentNotifications(
+        app,
+        storeOf = { computers.byId(it)?.pushStore },
+        nameOf = { id -> settings.computers.value.names[id] ?: computers.byId(id)?.name },
+        several = { settings.computers.value.all.size > 1 },
+    ) { LockScreenContent.of(lock.enabled.value) }
+
+    /** The app's connection to each saved computer. */
+    val computers: FollowedComputers<ComputerLink> = FollowedComputers(settings, make = ::follow, end = ::letGo)
+
+    /** How many files are on their way, to any computer. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val uploads: Flow<Int> = computers.all.flatMapLatest { links ->
+        if (links.isEmpty()) flowOf(0) else combine(links.map { it.controller.uploads }) { it.sum() }
+    }
+
+    private fun follow(settings: ConnectionSettings): ComputerLink {
+        val store = PushStore(app.getSharedPreferences(settings.pushFile, Context.MODE_PRIVATE))
+        return ComputerLink(app, scope, settings, hostKeys, store, agentNotifications) { name ->
+            computers.update { it.naming(settings.key, name) }
+        }
+    }
+
+    /** Starts what a computer added while the app runs needs. */
+    private fun started(link: ComputerLink) {
+        link.start()
+        if (!inForeground) return
+        link.controller.setForeground(true)
+        // Left meanwhile, the app told only the links there were.
+        if (!inForeground) link.controller.setForeground(false)
+    }
+
+    /** Forgets everything the phone keeps for a computer that is no longer saved. */
+    private fun letGo(link: ComputerLink) {
+        val gone = link.settings.value
+        drafts.forgetAll(gone.computer)
+        sends.forgetAll(gone.computer)
+        hostKeys.forget(gone.hostKeyIds)
+        scope.launch {
+            link.end()
+            // Paired again meanwhile, it has its own of these.
+            if (computers.byId(gone.computerId) != null) return@launch
+            // By now nothing that ran for it can write any of it again.
+            starts.forgetAll(gone.computerId)
+            for (file in listOf("attention", "agents", "settled", "started-in", "moves")) {
+                val prefs = app.getSharedPreferences(file, Context.MODE_PRIVATE)
+                val edit = prefs.edit()
+                prefs.all.keys.filter { it.substringAfterLast('/') == gone.computerId }.forEach(edit::remove)
+                edit.apply()
+            }
+        }
+    }
+
+    /** Whether the phone is set up with any computer. */
+    val setUp: Boolean get() = settings.computers.value.all.isNotEmpty()
 
     /** Whether the person may be looking at the app: then it shows the computer live, and a wake needs no check. */
     @Volatile
@@ -100,14 +156,14 @@ class AppGraph(private val app: Application) {
     /** Asks for the person before the app shows anything; see [AppLock]. */
     val lock = AppLock(
         preferences = StoredLockPreferences(app),
-        guarding = { settings.settings.value.isComplete },
+        guarding = { setUp },
         deviceSecure = { app.hasScreenLock() },
         now = SystemClock::elapsedRealtime,
     )
     val pairing = Pairing(
         phoneKey = { PhoneKey.get(app) },
         deviceName = ::deviceName,
-        settings = settings,
+        update = { computers.update(it) },
         hostKeys = hostKeys,
     )
 
@@ -124,7 +180,7 @@ class AppGraph(private val app: Application) {
             override fun onStart(owner: LifecycleOwner) {
                 inForeground = true
                 // Notifications may have been blocked or allowed meanwhile.
-                push.recheck()
+                computers.all.value.forEach { it.push.recheck() }
                 // Or some opened or dismissed from the shade, which leaves
                 // a summary or the app lock's notice to take down, or some
                 // left under the other lock-screen rule by a switch cut short.
@@ -136,13 +192,13 @@ class AppGraph(private val app: Application) {
                     }
                 }
                 lock.onForeground()
-                controller.setForeground(true, connect = settings.settings.value.isComplete)
+                computers.all.value.forEach { it.controller.setForeground(true) }
             }
 
             override fun onStop(owner: LifecycleOwner) {
                 inForeground = false
                 lock.onBackground()
-                controller.setForeground(false)
+                computers.all.value.forEach { it.controller.setForeground(false) }
             }
         })
 
@@ -153,13 +209,15 @@ class AppGraph(private val app: Application) {
             object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
                     if (visible()) {
-                        controller.checkConnection()
-                        controller.retryNow()
+                        computers.all.value.forEach {
+                            it.controller.checkConnection()
+                            it.controller.retryNow()
+                        }
                     }
                 }
 
                 override fun onLost(network: Network) {
-                    if (visible()) controller.checkConnection()
+                    if (visible()) computers.all.value.forEach { it.controller.checkConnection() }
                 }
 
                 private fun visible() = ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(
@@ -169,10 +227,31 @@ class AppGraph(private val app: Application) {
         )
 
         agentNotifications.createChannels()
-        push.start()
+        scope.launch {
+            var running: Set<ComputerLink>? = null
+            computers.all.collect { links ->
+                val before = running
+                links.filter { before == null || it !in before }.forEach { link ->
+                    // Another computer notifies as those before it do.
+                    if (before.orEmpty().any { it.pushStore.enabled.value }) link.pushStore.setEnabled(true)
+                    started(link)
+                }
+                running = links.toSet()
+            }
+        }
+        // Which computer each notification is about shows once there are two, by the name it has now.
+        scope.launch {
+            settings.computers.map { it.names }.distinctUntilChanged().drop(1).collect {
+                try {
+                    agentNotifications.applyNames()
+                } catch (e: RuntimeException) {
+                    Log.w("cagents-push", "Couldn't say which computer notifications are about", e)
+                }
+            }
+        }
         // A long upload outlives a while in the background.
         scope.launch {
-            controller.uploads.map { it > 0 }.distinctUntilChanged().filter { it }.collect { UploadWorker.enqueue(app) }
+            uploads.map { it > 0 }.distinctUntilChanged().filter { it }.collect { UploadWorker.enqueue(app) }
         }
         // What shows on the lock screen follows the app lock, for what is already posted too.
         scope.launch {
@@ -184,22 +263,6 @@ class AppGraph(private val app: Application) {
                 }
             }
         }
-        // While the app shows the computer live, what no longer needs the person comes down.
-        scope.launch {
-            controller.state
-                .map { state -> state.sessions?.takeIf { state.live }?.let { it to state.notices } }
-                .distinctUntilChanged()
-                .collect { seen ->
-                    val (sessions, notices) = seen ?: return@collect
-                    // A failure here must not end the watch, or crash the app.
-                    try {
-                        agentNotifications.withdraw(settings.settings.value.computerId, sessions, notices)
-                    } catch (e: RuntimeException) {
-                        Log.w("cagents-push", "Couldn't take down notifications", e)
-                    }
-                }
-        }
-
         exportPublicKeyForDevelopment()
     }
 

@@ -102,7 +102,7 @@ pane JSON, in `pending_chat_admissions`, and in `.final` receipts.
 | Pane membership, order, width, titles, worktree filing, descriptor | daemon | yes | `workspace-model.sqlite3` |
 | Closed-pane history (resume, reopen, identity fences) | daemon | yes | `workspace-model.sqlite3` |
 | Chat drafts and draft attachments | daemon | yes | `workspace-model.sqlite3` |
-| Feedback on candidates and what was typed for saved commands, until sent (`unsent_text`) | window | no | window store |
+| Feedback on candidates, what was typed for saved commands and commit messages, until sent (`unsent_text`) | window | no | window store |
 | Filed candidates, and what the person did with the Work board's items: comments, last look | daemon | yes | `candidates.sqlite3` |
 | What every conversation used: counts by quarter of an hour, model, directory and account | daemon | yes | `usage.sqlite3` |
 | Which chats are at work, what stopped ones left unfinished, whose last turn failed, and which of those the person marked as done | daemon | yes | `chats.sqlite3` |

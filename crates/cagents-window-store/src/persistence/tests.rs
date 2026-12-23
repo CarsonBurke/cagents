@@ -2076,7 +2076,7 @@ fn unsent_feedback_and_command_text_survive_a_restart() {
             Feedback, FeedbackDestination, InlineComment, UnconfirmedFeedback, UnsentFeedback,
         },
         commands::{RunRequest, SubjectKind, UnsentRun},
-        model::UnsentText,
+        model::{UnsentCommit, UnsentText},
     };
     let directory = tempdir().unwrap();
     let boot_id = boot("unsent-text-boot");
@@ -2125,6 +2125,20 @@ fn unsent_feedback_and_command_text_survive_a_restart() {
                 }),
             },
         )]),
+        commits: BTreeMap::from([(
+            "/work/app".into(),
+            UnsentCommit {
+                message: "Fix startup\n\nThe daemon answers first.".into(),
+                amend: true,
+                amends: Some("a".repeat(40)),
+                prepared: None,
+            },
+        )]),
+        device_commits: vec![crate::model::UnsentDeviceCommit {
+            device: Some("workstation".into()),
+            directory: "/remote/kernel".into(),
+            message: "Tune the kernel".into(),
+        }],
     };
     workspace.unsent_text = unsent.clone();
     let mut lane = SaveLane::default();

@@ -1274,6 +1274,7 @@ impl Cagents {
         runtime.set_syntax_theme(self.settings.syntax_theme());
         drop(runtime.set_diff_hide_unchanged(self.settings.diff_hide_unchanged));
         let mut review = pull_request_review::State::with_git(api, git)
+            .with_merging()
             .with_descriptions(self.settings.expand_description_sections)
             .with_cache(self.session.as_ref().map(|session| {
                 session.operation_store() as Arc<dyn pull_request_review::cache::Store>

@@ -38,6 +38,7 @@ internal class PickerOption(
     val detail: String?,
     val selected: Boolean,
     val mark: (@Composable () -> Unit)? = null,
+    val enabled: Boolean = true,
     val onPick: () -> Unit,
 )
 
@@ -81,7 +82,7 @@ internal fun PickerPage(title: String, options: List<PickerOption>, search: Pick
         val list = rememberLazyListState(initialFirstVisibleItemIndex = (options.indexOfFirst { it.selected } - 1).coerceAtLeast(0))
         LazyColumn(Modifier.weight(1f, fill = false).selectableGroup(), state = list) {
             items(shown, key = { it.key }) { option ->
-                SheetChoice(option.title, option.detail, option.selected, enabled = true, option.mark) {
+                SheetChoice(option.title, option.detail, option.selected, option.enabled, option.mark) {
                     option.onPick()
                     onBack()
                 }

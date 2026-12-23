@@ -44,6 +44,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
@@ -60,7 +61,11 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -69,7 +74,6 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import dev.cagents.mobile.android.data.ConnectionSettings
 import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.Conversation
 import dev.cagents.mobile.client.Decision
@@ -79,7 +83,6 @@ import dev.cagents.mobile.client.TimelineRow
 import dev.cagents.mobile.client.conversationTimeline
 import dev.cagents.mobile.client.transcriptRows
 import dev.cagents.mobile.client.RemoteState
-import dev.cagents.mobile.client.computerName
 import dev.cagents.mobile.client.sendNowCaption
 import dev.cagents.mobile.client.sendQueueNowLabel
 import dev.cagents.mobile.protocol.ConversationState
@@ -111,15 +114,16 @@ fun ConversationScreen(
 ) {
     // Watched for as long as this screen is on the back stack: across
     // configuration changes, not just while composed.
-    val watch = viewModel(key = "watch/$session") { ConversationWatch(vm, session) }
+    val watch = viewModel(key = "watch/${vm.id}/$session") { ConversationWatch(vm, session) }
     // Kept before Android may end the app in the background.
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { watch.keep() }
     // Only what this screen shows, so the session list and other
     // conversations changing don't recompose it.
-    val view by remember(session) {
-        combine(vm.remote, vm.settings) { remote, settings -> ConversationView.of(remote, settings, session) }
+    val view by remember(vm, session) {
+        combine(vm.remote, vm.name) { remote, computer -> ConversationView.of(remote, computer, session) }
             .distinctUntilChanged()
-    }.collectAsStateWithLifecycle(remember(session) { ConversationView.of(vm.remote.value, vm.settings.value, session) })
+    }.collectAsStateWithLifecycle(remember(vm, session) { ConversationView.of(vm.remote.value, vm.name.value, session) })
+    val among by vm.among.collectAsStateWithLifecycle()
     val conversation = view.conversation
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsStateWithLifecycle()
     // A tab beside the one showing, as while swiping between them, isn't read.
@@ -144,7 +148,7 @@ fun ConversationScreen(
     }
 
     val state = conversation?.state ?: ConversationState()
-    val title = state.title ?: view.listedName?.text ?: "Conversation"
+    val title = state.title ?: view.listedName?.text ?: "Chat"
     // Whether the transcript keeps to the newest item as items arrive. Only
     // the person scrolling changes it, and sending a message turns it back on.
     var follow by rememberSaveable(session) { mutableStateOf(true) }
@@ -171,6 +175,7 @@ fun ConversationScreen(
                         live = live,
                         plan = if (conversation?.loaded == true) state.plan else emptyList(),
                         onSettings = { watch.sheet = SheetFrom.Settings }.takeIf { view.settingsOpen },
+                        place = among?.let { "on $it" },
                     )
                 }
                 ConnectionBanner(
@@ -195,7 +200,7 @@ fun ConversationScreen(
                     // Measured from the screen's top: in a channel, its bar and tabs are above this one.
                     val above = { topBar + (inChannel?.above?.invoke() ?: 0.dp) }
                     BottomPanel(
-                        vm, session, conversation, view.directory, view.leadingRequest, live, caps, watch, snackbar, above,
+                        vm, session, conversation, view.directory, view.leadingRequest, live, visible, caps, watch, snackbar, above,
                         limited = { LimitNoticeBar(vm, watch.limitWaits, view, title, live, onUsage) },
                     ) {
                         follow = true
@@ -209,6 +214,12 @@ fun ConversationScreen(
         val changeable = conversation?.loaded == true && conversation.ended == null && !state.exited && state.readOnly == null
         LaunchedEffect(changeable) { if (!changeable) watch.sheet = null }
         val photoLimit = photoLimit(view.capabilities)
+        // Put here by the person from another app's share sheet. Until the
+        // computer has said it takes only one photo, it isn't held to that.
+        val given by vm.sharedGiven.collectAsStateWithLifecycle()
+        val context = LocalContext.current
+        val room = if (view.capabilities.updateFor(Feature.MultipleImages) == null) MAX_UPLOAD_IMAGES else photoLimit
+        LaunchedEffect(watch, given) { watch.addShared(context, room) }
         val photos = rememberPhotoSources(watch, photoLimit, vm::tell)
         val chooseFiles = rememberFilePicker(watch, photoLimit, vm::tell)
         // The channel's bar asks for this tab's settings.
@@ -292,11 +303,11 @@ internal data class ConversationView(
         if (ownTitle == null && listedName != null) listedName.besideIt(providerLabel) else providerLabel
 
     companion object {
-        fun of(remote: RemoteState, settings: ConnectionSettings, session: String): ConversationView {
+        fun of(remote: RemoteState, computer: String, session: String): ConversationView {
             val listed = remote.sessions?.firstOrNull { it.id == session }
             return ConversationView(
                 remote.conversations[session], listed?.let(::sessionName), listed?.providerLabel, listed?.directory,
-                remote.connection, Capabilities.of(remote, settings), remote.live, remote.lastHeard,
+                remote.connection, Capabilities.of(remote, computer), remote.live, remote.lastHeard,
                 leadingRequest = listed?.request?.id,
                 provider = listed?.provider,
                 limit = listed?.limit,
@@ -334,10 +345,10 @@ internal data class Capabilities(
     fun withoutHints(): Capabilities = copy(missing = emptySet())
 
     companion object {
-        fun of(remote: RemoteState, settings: ConnectionSettings): Capabilities = Capabilities(
+        fun of(remote: RemoteState, computer: String): Capabilities = Capabilities(
             served = Feature.entries.filterTo(mutableSetOf(), remote::supports),
             missing = Feature.entries.filterTo(mutableSetOf(), remote::lacks),
-            computer = computerName(settings.name, remote.welcome?.host, settings.host),
+            computer = computer,
         )
     }
 }
@@ -478,6 +489,8 @@ private fun BottomPanel(
     /** The request the Projects and Attention lists name for it. */
     leadingRequest: String?,
     connected: Boolean,
+    /** Whether the person sees it, rather than a tab beside it. */
+    visible: Boolean,
     caps: Capabilities,
     watch: ConversationWatch,
     snackbar: SnackbarHostState,
@@ -497,9 +510,18 @@ private fun BottomPanel(
     }
     // Answered or withdrawn: the next decision opens as a sheet again.
     LaunchedEffect(requests.isEmpty()) { if (requests.isEmpty()) decisions.replying = false }
+    val waiting by watch.limitWaits.state.collectAsStateWithLifecycle()
+    LaunchedEffect(watch.showDraft) {
+        if (watch.showDraft) {
+            decisions.replying = requests.isNotEmpty()
+            watch.showDraft = false
+        }
+    }
     val blocked = state.readOnly ?: when {
-        conversation.ended != null -> "This conversation can't be followed right now."
-        state.exited -> "This conversation has ended."
+        conversation.ended != null -> "This chat can't be followed right now."
+        // A chat waits for usage without its agent, which the computer starts again.
+        state.exited && waiting.wait != null -> "Its agent has stopped."
+        state.exited -> "This chat has ended."
         else -> null
     }
     val deciding = requests.isNotEmpty() && blocked == null && !decisions.replying
@@ -529,9 +551,10 @@ private fun BottomPanel(
             Column(Modifier.clearOfSides()) {
                 if (requests.isNotEmpty() && blocked == null) DecisionReminder(requests, decisions)
 
-                if (blocked == null) limited()
+                // Also for one that has ended: it may be why, and may go on by itself.
+                if (state.readOnly == null) limited()
 
-                if (blocked == null) UnconfirmedNotice(vm, session, watch, connected)
+                if (blocked == null) UnconfirmedNotice(vm, session, watch, connected, visible)
                 SendAgainDialog(vm, watch, connected && blocked == null, onSent)
 
                 if (state.queued.isNotEmpty()) QueuedMessages(vm, session, state, caps, connected)
@@ -631,20 +654,27 @@ private fun QueuedMessages(vm: MainViewModel, session: String, state: Conversati
 
 /** Says of the draft below that it wasn't sent, or may have been, until it is sent again or the person knows. */
 @Composable
-private fun UnconfirmedNotice(vm: MainViewModel, session: String, watch: ConversationWatch, connected: Boolean) {
+private fun UnconfirmedNotice(vm: MainViewModel, session: String, watch: ConversationWatch, connected: Boolean, visible: Boolean) {
+    DisposableEffect(vm, session, visible) {
+        if (visible) vm.unconfirmed.noteIn = session
+        onDispose { if (vm.unconfirmed.noteIn == session) vm.unconfirmed.noteIn = null }
+    }
     val left by vm.unconfirmed.left.collectAsStateWithLifecycle()
     val unconfirmed = left.firstOrNull { it.message.session == session } ?: return
     val holds by produceState(false, unconfirmed.message, watch.text, watch.images, watch.files) { value = watch.holds(unconfirmed.message) }
     if (!holds) return
     val asking = unconfirmed.askable && connected && vm.remote.value.supports(Feature.MessageKeys)
-    Notice(
-        when {
-            asking -> "Checking whether this message was sent…"
-            unconfirmed.maybeSent -> "This message may have been sent. Check the chat before sending it again."
-            else -> "This message wasn’t sent. It is ready to send again."
-        },
-        action = "OK".takeUnless { asking },
-    ) { vm.unconfirmed.dismiss(unconfirmed.message.key) }
+    // Read out by itself, as it alone says so.
+    Box(Modifier.semantics { liveRegion = LiveRegionMode.Polite }) {
+        Notice(
+            when {
+                asking -> "Checking whether this message was sent…"
+                unconfirmed.maybeSent -> "This message may have been sent. Check the chat before sending it again."
+                else -> "This message wasn’t sent. It is ready to send again."
+            },
+            action = "OK".takeUnless { asking },
+        ) { vm.unconfirmed.dismiss(unconfirmed.message.key) }
+    }
 }
 
 /**

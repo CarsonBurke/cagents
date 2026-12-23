@@ -29,7 +29,7 @@ internal fun ReviewRequest(asked: AgentNotifications.Asked, onAnswer: (NotifiedA
         },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
-                asked.where?.let {
+                listOfNotNull(asked.computer?.let { "On $it" }, asked.where).joinToString(" · ").ifEmpty { null }?.let {
                     Text(it, Modifier.padding(bottom = 8.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Text(asked.request, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
@@ -42,6 +42,6 @@ internal fun ReviewRequest(asked: AgentNotifications.Asked, onAnswer: (NotifiedA
                 ) { answer -> asked.answers.firstOrNull { it.answer == answer }?.let(onAnswer) }
             }
         },
-        confirmButton = { TextButton(onClick = onOpen) { Text("Open conversation") } },
+        confirmButton = { TextButton(onClick = onOpen) { Text("Open chat") } },
     )
 }

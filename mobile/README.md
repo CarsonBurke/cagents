@@ -53,6 +53,9 @@ What it does:
 - **Messages.** Send a message. While a turn runs, steer it now or queue the
   message for after it, or stop the turn. Use the attachment button to send
   a photo to a conversation that accepts images.
+- **Sharing.** Share text or files from another app to cagents and choose the
+  computer and chat they go to. They join the message you are writing there;
+  nothing is sent until you send it. Text can start a new chat instead.
 - **App lock.** Opening the app, or coming back to it after a minute away,
   asks for your fingerprint, face or screen lock. A link that opened the
   app, such as a pairing code, waits behind the lock. Turn it off under
@@ -241,7 +244,12 @@ later), then:
    `notifications.register` the next time it is connected, naming the phone by
    its SSH key's fingerprint and signing the connection's challenge. It sends
    them again on every connection, since the computer forgets a phone that
-   pairs again.
+   pairs again. When the distributor replaces the endpoint, `RegisterWorker`
+   tells that computer on a short SSH connection of its own, without the app:
+   once there is a network, and again with growing pauses for about half a
+   day if the computer can't be reached. Each computer has its own work. Once
+   the computer has taken it, the phone checks it as after a wake, for what
+   went to the old endpoint.
 3. For each event, the computer sends an encrypted Web Push whose plaintext
    is only `n:`, `d:` or `c:` and random bytes: someone is needed, something
    finished, something was dealt with. The app ignores a wake of any other kind.
@@ -272,7 +280,9 @@ it comes to the foreground. Settings says On once the computer has taken the
 registration, says it finishes on the next connection while the endpoint
 waits for one, asks to pair again when the computer doesn't know this phone
 or its key, and says the next connection tries again when the computer
-couldn't take it.
+couldn't take it. When the computer won't send to the push service's address
+it says so, and when the computer gives no challenge to sign it asks to
+update cagents there.
 
 A notification offers a request's answers when the computer marks it as
 answerable in one tap, as Attention does. One that pops up has a single line
@@ -289,12 +299,14 @@ answer; if it hasn't, or can't be asked, the notification alerts and says why.
 An answer not sent within two minutes, as without a signal, isn't given.
 
 Each notification names the agent and what it asks. With the app lock on, a
-phone locked with a PIN, pattern or password shows only "An agent needs you"
-on its lock screen, whatever Android's lock-screen setting says, and the full
-notifications once it is unlocked. The agents' notifications are secret
-there, and a separate one says "An agent needs you" and that the app lock
-keeps details off the lock screen; it stays in the shade after unlocking,
-doesn't alert, and goes away with the agents' notifications. With the app lock off, Android's setting decides: where it
+phone locked with a PIN, pattern or password shows only which computer, and
+that an agent needs an answer, on its lock screen, whatever Android's
+lock-screen setting says, and the full notifications once it is unlocked.
+Everything else the app posts is secret there, answers and failures to send
+one included, and a separate notice (`LockedNotice`) names the computer. It
+says "An agent needs an answer", or "An agent needs you" when runs only
+failed, and offers no answers. It stays in the shade after unlocking, doesn't
+alert, and goes away with the agents' notifications. With the app lock off, Android's setting decides: where it
 hides sensitive content, the lock screen shows "An agent needs you"; its
 default shows the full notification. Turning the app lock on or off shows the
 notifications already posted under the new rule, without alerting again. Opening
@@ -317,7 +329,9 @@ wakes are counted and spaced and the check against a fake bridge
 (`WakeCheckTest`), what a notification offers and how an answer from it is
 given (`NotifiedAnswerTest`), when its buttons are the answers
 (`AnswerRoomTest`), that the first of two answers counts (`OnTheirWayTest`),
-and when the phone subscribes and tells the computer (`PushPlanTest`).
+when the phone subscribes and tells the computer (`PushPlanTest`,
+`PushRegistrarTest`), and what the lock screen says under the app lock
+(`LockScreenContentTest`).
 
 ### Test pairing end to end
 

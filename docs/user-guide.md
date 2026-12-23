@@ -208,7 +208,8 @@ Workspace, native chat, and review shortcuts are configurable; see
 
 ### Shortcuts by where you are
 
-The chat selection shortcuts apply to the focused native chat. Use Up/Down or
+The chat selection shortcuts apply to the focused native chat. Opened with one,
+or with Enter on its control, a picker takes the keyboard: use Up/Down or
 Tab/Shift+Tab to choose an account or permissions, Enter to select, and Escape
 to close. The model picker, and an account picker listing more than three
 accounts, open on a search field: type to filter and press Enter to select the
@@ -240,7 +241,10 @@ determine which models and permissions are available.
 ### Switch between panes
 
 - Hold the pane shortcuts to move repeatedly. Navigation scrolls only far
-  enough to reveal the target pane.
+  enough to reveal the target pane, and so does **Tab** or **Shift+Tab** into a
+  pane that is out of view.
+- A menu or dialog opened from the keyboard takes it, and gives it back to
+  where it was opened from when it closes.
 - **Ctrl+Tab** previews recently used panes. Release **Ctrl** to focus the
   highlighted pane, or press **Escape** to cancel.
 
@@ -374,7 +378,8 @@ The Source control and Files views:
 
 - **Files** browses the selected worktree and can list untracked, nonignored
   file names. Files with uncommitted changes carry their Git status, and a
-  folder has a dot when something in it changed; hover either to read it.
+  folder has a dot when something in it changed, or the U of a conflict in it;
+  hover either to read it.
 - **Source control** provides diffs, staging, commits, push/publish, fetch/pull, and
   history. Its views are **Uncommitted** (staged, unstaged, and untracked files), **Branch**
   (everything changed since the merge base with the default branch), and
@@ -559,6 +564,37 @@ account, commit, and pending comment contents before sending. If a request's
 answer is lost, the pane asks you to check GitHub rather than silently posting
 it again. The same controls are available in ceditor's Pull requests panel.
 
+### Merge a pull request
+
+Press **Merge** on an open pull request's page, or on its Work row in the
+inspector. The page shows what stands against merging: a reviewer who asked for
+changes, and whether commits came since, and checks that failed or are still
+running. When GitHub hasn't said whether it can be merged, the page says that.
+
+Merging asks first. The question names the branch, the commit and everything
+that stands against it, and shows the commit message, which you can edit. Lines
+crediting an AI are left out; **Put back** adds them again. When something
+stands against it, choose **Merge anyway** as well. Commits that came after the
+page or row was read count as that too. The merge uses the way your repository
+offers first: a squash, a merge commit or a rebase.
+
+The question reads the checks and reviews from GitHub as it opens, and again
+right before it merges. If they can't be read, it says so and merges nothing.
+When nothing stands against the merge, `Enter` merges and `Escape` cancels.
+Otherwise the keyboard starts on the way out.
+
+What you confirmed is what merges. If commits, a different base branch, a new
+failure or a new request for changes came in the meantime, nothing is merged and
+the question shows how it stands now, with the message you typed. If GitHub's
+answer to the merge is lost, cagents says it may have merged and looks again
+before you can send another. A draft, a conflict, a branch rule that
+isn't met, or a repository your account can't merge in holds it back, and the
+question says what to do. Rules an administrator could pass over are left to
+GitHub.
+
+Only you can merge this way. cagents never merges by itself, and it refuses
+agents, whatever their permissions, on this computer and on linked ones.
+
 ### Work on a pull request's code
 
 Use **Create worktree from reviewed commit** in the PR header to work on that
@@ -725,10 +761,10 @@ none, its source control comes into view. A row stays marked while a pane shows
 its work.
 
 Point at a pull request's row for its buttons: review its changes, from the first
-file you haven't viewed, open it on GitHub, or list its checks beneath the row,
-the ones most in need of attention first; choose a check to open its page. A
-row's menu copies a pull request's number, link, title or branch, and opens a
-worktree's folder.
+file you haven't viewed, [merge it](#merge-a-pull-request), open it on GitHub, or
+list its checks beneath the row, the ones most in need of attention first; choose
+a check to open its page. A row's menu copies a pull request's number, link,
+title or branch, and opens a worktree's folder.
 
 **Source control** shows the changes and files of one worktree and names its
 branch: the one the conversation runs in, when it made changes there, else the
@@ -1794,7 +1830,8 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   stand folded above what you write, each quote as one chip: press it to see the
   lines, and its **×** or Delete to take it off. Several can go in one message,
   and so can lines without a question. Nothing is sent until you send it, and
-  the agent gets the lines in full. The sent message shows the same chips.
+  the agent gets the lines in full. The sent message shows the same chips, which
+  open the same way.
 - Comparisons load on demand and cancelled jobs stop. Switching files or modes
   keeps bounded in-memory viewport positions without duplicating buffers or
   writing every scroll to disk.

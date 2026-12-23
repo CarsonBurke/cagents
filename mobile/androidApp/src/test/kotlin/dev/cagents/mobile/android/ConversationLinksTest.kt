@@ -11,15 +11,16 @@ import kotlin.test.assertTrue
 import org.w3c.dom.Element
 
 class ConversationLinksTest {
-    private var paired = "workstation"
-    private fun links() = ConversationLinks { paired }
+    private var known = setOf("workstation")
+    private fun links() = ConversationLinks { it in known }
+    private fun asked(session: String, computer: String = "workstation") = ConversationLinks.Requested(computer, session)
 
     @Test
     fun aRequestWaitsUntilItsConversationShows() {
         val links = links()
         links.request("workstation", "a")
-        assertEquals("a", links.requested.value)
-        links.opened("a")
+        assertEquals(asked("a"), links.requested.value)
+        links.opened(asked("a"))
         assertNull(links.requested.value)
     }
 
@@ -28,8 +29,8 @@ class ConversationLinksTest {
         val links = links()
         links.request("workstation", "a")
         links.request("workstation", "b")
-        links.opened("a")
-        assertEquals("b", links.requested.value)
+        links.opened(asked("a"))
+        assertEquals(asked("b"), links.requested.value)
     }
 
     @Test
@@ -39,15 +40,18 @@ class ConversationLinksTest {
         assertNull(links.requested.value)
     }
 
-    /** A notification left from the computer the phone was paired with before opens nothing: its sessions aren't this one's. */
+    /** A notification left from a computer since removed opens nothing: its sessions aren't any other's. */
     @Test
-    fun aLinkToAnotherComputerOpensNothing() {
+    fun aLinkOpensOnlyOnItsOwnComputer() {
         val links = links()
         links.request("laptop", "a")
         assertNull(links.requested.value)
-        paired = "laptop"
+        known = setOf("workstation", "laptop")
         links.request("laptop", "a")
-        assertEquals("a", links.requested.value)
+        assertEquals(asked("a", "laptop"), links.requested.value)
+        // The same session ID on the other computer is another conversation.
+        links.opened(asked("a"))
+        assertEquals(asked("a", "laptop"), links.requested.value)
     }
 
     @Test
@@ -85,19 +89,19 @@ class ConversationLinksTest {
     private fun filters(component: Element): Set<List<String>> = component.children("intent-filter").mapTo(HashSet()) { filter ->
         filter.children("action").map { "action " + it.attr("name") }.sorted() +
             filter.children("category").map { "category " + it.attr("name") }.sorted() +
-            filter.children("data").map { "data ${it.attr("scheme")}://${it.attr("host")}" }.sorted()
+            filter.children("data").map { "data ${it.attr("scheme")}://${it.attr("host")}${it.attr("mimeType")}" }.sorted()
     }
 
     /**
      * Another app can start only what is exported, which a component with an
-     * intent filter is unless it says otherwise. Only the launcher is, and
-     * only to launch the app or offer a pairing code: nothing another app
-     * can send it names a conversation.
+     * intent filter is unless it says otherwise. The launcher is, only to
+     * launch the app or offer a pairing code, and where other apps share, only
+     * to offer what they do: nothing another app can send names a conversation.
      */
     @Test
-    fun anotherAppCanOnlyLaunchTheAppOrOfferAPairingCode() {
+    fun anotherAppCanOnlyLaunchTheAppOrOfferAPairingCodeOrShare() {
         val exported = components.filter { it.attr("exported").ifEmpty { if (filters(it).isEmpty()) "false" else "true" } == "true" }
-        assertEquals(listOf(".MainActivity"), exported.map { it.attr("name") })
+        assertEquals(listOf(".MainActivity", ".${ShareActivity::class.simpleName}"), exported.map { it.attr("name") })
         assertEquals(
             setOf(
                 listOf("action android.intent.action.MAIN", "category android.intent.category.LAUNCHER"),
@@ -108,7 +112,18 @@ class ConversationLinksTest {
                     "data cagents-mobile://pair",
                 ),
             ),
-            filters(exported.single()),
+            filters(exported.first()),
+        )
+        assertEquals(
+            setOf(
+                listOf(
+                    "action android.intent.action.SEND",
+                    "action android.intent.action.SEND_MULTIPLE",
+                    "category android.intent.category.DEFAULT",
+                    "data ://*/*",
+                ),
+            ),
+            filters(exported.last()),
         )
     }
 

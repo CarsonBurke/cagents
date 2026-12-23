@@ -21,9 +21,9 @@ class ConnectionFormTest {
         assertEquals("192.168.1.20, workstation.local", shown.host)
         assertEquals("me", shown.user)
         assertEquals("22", shown.port)
-        // Saving now would keep the paired computer, name and all, rather than restore the old one.
+        // Saving now would keep the paired computer rather than restore the old one.
         assertFalse(shown.changed)
-        assertEquals(paired, shown.draft)
+        assertEquals(paired.copy(name = ""), shown.draft)
     }
 
     @Test
@@ -35,11 +35,11 @@ class ConnectionFormTest {
     }
 
     @Test
-    fun aPairedComputerKeepsItsNameOnlyAtItsOwnAddresses() {
+    fun aPairedComputersKeyIsVouchedForOnlyAtItsOwnAddresses() {
         val form = ConnectionForm.of(paired)
 
-        assertEquals("workstation", form.copy(port = "2200").draft.name)
-        assertEquals("", form.copy(host = "10.0.0.9").draft.name)
+        assertTrue(form.copy(port = "2200").draft.paired)
+        assertFalse(form.copy(host = "10.0.0.9").draft.paired)
     }
 
     @Test

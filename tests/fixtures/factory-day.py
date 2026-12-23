@@ -5,9 +5,14 @@ Runs cagents' whole path from "do these ten" to ten merged pull requests
 against private stand-ins, and counts what it cost the person:
 
     tests/fixtures/factory-day.py run --binaries DIR \\
-        [--restart update|crash|killed|reboot] \\
+        [--restart update|crash|killed|reboot] [--surface chat|terminal] \\
         [--limits CALLER,TOTAL] [--night SECONDS] [--patience SECONDS] \\
         [--root DIR] [--keep]
+
+--surface terminal hands every thing to an agent in a terminal, whose console has to
+come back where its work goes on. `consoles` then counts those running for each thing,
+before the restart, once work went on after it, and in the morning: one for each at
+work, and never two.
 
 DIR holds a matched `cagents` and `cagentsd`. No window opens: closing the app
 leaves the daemon doing exactly what this one does. It needs Linux, bwrap and a
@@ -260,7 +265,10 @@ def work(history, turn, step):
         return
 
     if not checkout.exists():
-        git(project, "worktree", "add", "-q", "-b", thing, str(checkout), "origin/main")
+        # Each writes its branch to the repository's own config, whose lock Git doesn't wait for.
+        with open(root / "worktrees.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            git(project, "worktree", "add", "-q", "-b", thing, str(checkout), "origin/main")
         note(root, event="worktree", thing=thing, session=session)
         tool(step, f"git worktree add -b {thing} .worktrees/{thing} origin/main", "")
         return
@@ -367,6 +375,7 @@ class Day:
         self.steps, self.theirs, self.stuck = [], [], []
         self.words = set()
         self.daemon, self.refusal = None, None
+        self.consoles = {}
 
     def environment(self):
         paths = {"HOME": self.home, "XDG_RUNTIME_DIR": self.root / "run",
@@ -481,6 +490,23 @@ class Day:
             except OSError:
                 continue
 
+    def count_consoles(self, when):
+        """How many consoles run for each thing's agent, by their own command lines."""
+        if self.options.surface != "terminal":
+            return
+        running = []
+        for process in self.everything():
+            try:
+                command = Path(f"/proc/{process}/cmdline").read_bytes().decode().split("\0")
+            except OSError:
+                continue
+            if command[1:3] == ["agent", "console"]:
+                running.append(command[3])
+        self.consoles[when] = {
+            thing: running.count(((self.read("agent", "status", thing, check=False)
+                                   .get("data") or {}).get("agent") or {}).get("id"))
+            for thing in THINGS}
+
     def fetch(self):
         git(self.project, "fetch", "-q", f"file://{self.root}/forge.git",
             "+refs/heads/*:refs/remotes/origin/*")
@@ -545,6 +571,7 @@ class Day:
         account = ("--account", "second") if thing == RESTARTED else ()
         # Its own name, so handing it over again can't start a second one.
         return self.cagents("--json", "agent", "spawn", "--provider", "claude", "--model", "haiku",
+                            "--surface", self.options.surface,
                             "--project", str(self.project), "--name", thing,
                             "--idempotency-key", f"factory-{thing}", *account,
                             f"{title}. [thing: {thing}]", check=False)
@@ -630,6 +657,7 @@ class Day:
 
     def restart(self):
         self.before = self.told(self.look())
+        self.count_consoles("before")
         if self.options.restart == "update":
             self.cagents("daemon", "prepare-upgrade", "--yes")
         elif self.options.restart == "crash":
@@ -648,6 +676,7 @@ class Day:
         time.sleep(15)
         (self.root / "gates" / RESTARTED).unlink()
         self.wait(f"{RESTARTED} goes on by itself", lambda: self.happened("done", RESTARTED), 45)
+        self.count_consoles("restarted")
 
     def mended(self, thing):
         """Whether its agent put right what was wrong, and pushed that."""
@@ -729,6 +758,7 @@ class Day:
         return True
 
     def morning(self):
+        self.count_consoles("morning")
         # Overnight the first account's window reset.
         self.usage(".claude", 5)
         (self.home / ".claude/used-up").unlink()
@@ -813,7 +843,7 @@ class Day:
             "patience": self.options.patience, "refused_at_first": self.refused,
             "never_started": never, "twice": twice, "lost": lost, "unmerged": self.unmerged,
             "stepped_in_for": self.steps, "theirs": self.theirs, "told": told,
-            "before": self.before, "refusal": self.refusal, "ledger": events}
+            "before": self.before, "consoles": self.consoles, "refusal": self.refusal, "ledger": events}
 
     def asked_once(self):
         """The question outlived the restart, or was answered without being asked again."""
@@ -835,6 +865,7 @@ def main():
     parser.add_argument("command", choices=["run"])
     parser.add_argument("--binaries", required=True)
     parser.add_argument("--restart", choices=["update", "crash", "killed", "reboot"], default="update")
+    parser.add_argument("--surface", choices=["chat", "terminal"], default="chat")
     parser.add_argument("--limits", metavar="CALLER,TOTAL")
     parser.add_argument("--night", type=float, default=0, metavar="SECONDS",
                         help="how long cagents has, at most, before the person looks")

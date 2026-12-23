@@ -11,7 +11,9 @@
 //! conversation a successor in its lineage, as is a successor prepared earlier
 //! that never started; any other reopens in place. What the stopped provider
 //! held is never resent.
-use super::{EXECUTION_CLIENT, SharedHost, caller, directory, mailbox, registry, start_gate};
+use super::{
+    EXECUTION_CLIENT, SharedHost, caller, consoles, directory, mailbox, registry, start_gate,
+};
 use crate::{
     agent_execution::{
         Accepted, Agent, Authority, Destination, HostedSession, Lineage, Origin, Placement, State,
@@ -931,6 +933,31 @@ fn reopen_at(
                     || floor_resume_source(host, floor.as_ref(), pane) == Ok(original))
         })
         .unwrap_or(source);
+    // A prompt reopens an agent whose provider ended, by itself, with the
+    // daemon or with the computer. Its console ran no provider, so the agent
+    // gets another as its prompt is sent.
+    let dropped = match basis {
+        Basis::Prompt => consoles::drop_ended(host, &registry, saved)?,
+        _ => None,
+    };
+    let without_console = |session: &Session| {
+        if let Some(alone) = dropped
+            .as_ref()
+            .filter(|alone| crate::agent_execution::same_chat_process(alone, session))
+        {
+            return Some(alone.clone());
+        }
+        (basis == Basis::Prompt
+            && has_managed_console(session)
+            && (dropped.is_some() || super::super::chat::from_earlier_boot(host, session)))
+        .then(|| Session {
+            terminal: None,
+            ..session.clone()
+        })
+    };
+    let (source_alone, saved_alone) = (without_console(source), without_console(saved));
+    let source = source_alone.as_ref().unwrap_or(source);
+    let saved = saved_alone.as_ref().unwrap_or(saved);
     let earlier_boot = super::super::chat::from_earlier_boot(host, source);
     // A chat descriptor can omit the terminal while the registry still
     // binds the original console to its agent. A chat-only start would
@@ -951,14 +978,18 @@ fn reopen_at(
         };
         (bound, stopped_without_pane)
     };
-    if bound
-        .as_ref()
-        .is_some_and(|agent| needs_saved_console(host, saved, agent))
+    if let Some(agent) = &bound
+        && needs_saved_console(host, saved, agent)
     {
-        return Err(
-            "This managed agent console must reopen with its saved terminal; the provider was not started"
-                .into(),
-        );
+        let own = agent.console.as_ref().is_some_and(|console| {
+            crate::agent_execution::console_agent(&console.launch).is_some()
+        });
+        return Err(if own {
+            "This agent's console ended when the computer last restarted. Send the agent a prompt to reopen it with a new console; the provider was not started"
+        } else {
+            "This agent's terminal must reopen with it, from its pane in the app; the provider was not started"
+        }
+        .into());
     }
     if basis == Basis::Boot && !earlier_boot {
         return Err(
@@ -1042,6 +1073,9 @@ fn reopen_at(
             starting: Some(false),
             boot: None,
         });
+    }
+    if basis == Basis::Prompt && has_managed_console(saved) {
+        return Err("cagents can't tell whether this agent's provider still runs, so nothing was started in its place. Once it has ended, send the agent a prompt again".into());
     }
     let codex_pair = will_reopen_codex_terminal(saved)?;
     if codex_pair && basis == Basis::Prompt {
@@ -1190,7 +1224,8 @@ fn will_reopen_codex_terminal(source: &Session) -> Result<bool, String> {
     };
     if has_managed_console(source) {
         return Err(
-            "This terminal is a managed agent console. Reopen it through its agent's pane".into(),
+            "Only a prompt reopens an agent that runs in a terminal, with a new console. Send it one; the provider was not started"
+                .into(),
         );
     }
     if source.launch.provider != crate::agent::Provider::Codex {

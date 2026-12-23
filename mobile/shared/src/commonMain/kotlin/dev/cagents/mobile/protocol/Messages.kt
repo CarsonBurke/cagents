@@ -30,6 +30,8 @@ data class Welcome(
     val withheld: Set<String> = emptySet(),
     /** Names what this connection's messages go to, for [Call.MessageOutcome], under [Feature.MessageKeys]. */
     val service: String? = null,
+    /** The computer's clock as it answered, which every moment it sends is on; null from one that doesn't say. */
+    val now: Long? = null,
 ) {
     /** Whether the computer serves [feature]; a computer from before `features` names none but details. */
     fun supports(feature: Feature): Boolean =
@@ -109,6 +111,9 @@ enum class Feature(override val wire: String) : WireEnum {
 
     /** Reading the computer's accounts and what each has left, with [Call.ReadAccounts]. */
     Usage("usage"),
+
+    /** Choosing the account a provider's new agents start on, with [Call.SetDefaultAccount]. */
+    AccountDefault("account_default"),
 
     /** Reading how a conversation a usage limit stopped goes on, and changing it, with [Call.ReadLimitWait]. */
     LimitWaits("limit_waits"),
@@ -679,6 +684,18 @@ data class CommitOffer(
     @SerialName("more_files") val moreFiles: Int = 0,
     /** Those staged, when they are only part of the changes: they can be committed alone. */
     val staged: List<FileChange> = emptyList(),
+    /** In place of [staged] when they are too many to list. */
+    @SerialName("first_staged") val firstStaged: FirstStaged? = null,
+) {
+    /** What a commit of only what is staged has; null when that isn't a choice. */
+    val stagedAlone: FirstStaged? get() = firstStaged ?: FirstStaged(staged).takeIf { staged.isNotEmpty() }
+}
+
+@Serializable
+data class FirstStaged(
+    val files: List<FileChange> = emptyList(),
+    /** How many files [files] leaves out. */
+    @SerialName("more_files") val moreFiles: Int = 0,
 )
 
 @Serializable
@@ -1366,6 +1383,8 @@ data class SavedConversation(
 @Serializable
 data class Accounts(
     @SerialName("read_at") val readAt: Long,
+    /** Which version of the account list this is, for [Call.SetDefaultAccount]; null where a default can't be chosen from here. */
+    val revision: Long? = null,
     /** The providers with an account, in the desktop's order. */
     val providers: List<AccountProvider> = emptyList(),
 )
@@ -1379,6 +1398,8 @@ data class AccountProvider(
     val automatic: Boolean = false,
     /** The provider doesn't say what its accounts have left. */
     val unreported: Boolean = false,
+    /** New shell terminals run as the default account too, not only new agents. */
+    val shells: Boolean = false,
     val accounts: List<AccountUsage> = emptyList(),
 )
 
@@ -1401,6 +1422,10 @@ data class AccountUsage(
     val windows: List<UsageWindow> = emptyList(),
     /** Paid use beyond the plan's limits, such as `$4.20 of $50 used`. */
     val extra: String? = null,
+    /** Names it to [Call.SetDefaultAccount]; null when it can't be the default. */
+    val id: String? = null,
+    /** Stands for who it is signed in as, for [Call.SetDefaultAccount]: [id] stays as it is when someone else signs in. */
+    val login: String? = null,
 )
 
 @Serializable(with = AccountState.Serializer::class)
@@ -1451,6 +1476,8 @@ data class LimitWait(
     val own: Boolean = false,
     /** The account it waits for, where the person named it and this phone may start work. */
     val account: String? = null,
+    /** Every account of its provider was read as out of usage; otherwise one may not have been read. */
+    @SerialName("all_out") val allOut: Boolean = false,
 )
 
 @Serializable(with = LimitWaitState.Serializer::class)

@@ -97,6 +97,11 @@ pub(super) fn device_label(name: &str) -> &str {
     }
 }
 
+/// The name of the device this window is on, or `None` for this computer.
+fn selected_device() -> Option<String> {
+    crate::device::selected().map(|device| device.name.clone())
+}
+
 pub(super) fn file_editor_id() -> widget::Id {
     widget::Id::new("device-file-editor")
 }
@@ -139,6 +144,10 @@ pub(super) struct State {
     recreating: Option<Recreating>,
     commit_message: String,
     commit_message_edited: bool,
+    /// The folder `commit_message` was typed for.
+    commit_directory: PathBuf,
+    /// Commit messages this window saved for folders not opened since.
+    saved_commits: Vec<crate::model::UnsentDeviceCommit>,
     busy: bool,
     /// The device this window is switching to, until the switch settles.
     switching: Option<String>,
@@ -184,6 +193,41 @@ pub(super) struct State {
 }
 
 impl State {
+    /// The commit messages typed in this window and not committed.
+    pub(super) fn unsent_commits(&self) -> Vec<crate::model::UnsentDeviceCommit> {
+        let typed = (!self.commit_message.is_empty()).then(|| crate::model::UnsentDeviceCommit {
+            device: selected_device(),
+            directory: self.commit_directory.clone(),
+            message: self.commit_message.clone(),
+        });
+        self.saved_commits.iter().cloned().chain(typed).collect()
+    }
+
+    /// Takes the commit messages this window saved, as it starts. Each is put
+    /// back once its folder is open; see [`Self::restore_commit_here`].
+    pub(super) fn restore_unsent_commits(&mut self, saved: Vec<crate::model::UnsentDeviceCommit>) {
+        self.saved_commits = saved;
+    }
+
+    /// Puts back the commit message saved for the open folder, unless another
+    /// is being written.
+    fn restore_commit_here(&mut self) {
+        if !self.commit_message.is_empty() {
+            return;
+        }
+        let device = selected_device();
+        if let Some(index) = self
+            .saved_commits
+            .iter()
+            .rposition(|saved| saved.device == device && saved.directory == self.directory)
+        {
+            let saved = self.saved_commits.remove(index);
+            self.commit_directory = saved.directory;
+            self.commit_message = saved.message;
+            self.commit_message_edited = true;
+        }
+    }
+
     /// What the Connect dialog still needs before it can connect.
     fn connection_missing(&self) -> Option<&'static str> {
         let host = self.config_host.trim();
@@ -571,6 +615,8 @@ impl Default for State {
             recreating: None,
             commit_message: String::new(),
             commit_message_edited: false,
+            commit_directory: PathBuf::new(),
+            saved_commits: Vec::new(),
             busy: false,
             switching: None,
             ready_switch: None,
@@ -2424,6 +2470,11 @@ impl Cagents {
                 return Task::none();
             }
             Action::CommitMessage(value) => {
+                // One typed while a folder is on its way is for that folder.
+                self.device_ui.commit_directory = match &self.device_ui.pending {
+                    Some(Operation::List { path }) => path.clone(),
+                    _ => self.device_ui.directory.clone(),
+                };
                 self.device_ui.commit_message = value;
                 self.device_ui.commit_message_edited = true;
                 return Task::none();
@@ -2754,7 +2805,14 @@ impl Cagents {
                             self.device_ui.pathspec.clear();
                             self.device_ui.pathspec_auto = true;
                         }
+                        // The device may name the folder asked for otherwise.
+                        if matches!(&pending, Some(Operation::List { path: asked })
+                            if *asked == self.device_ui.commit_directory)
+                        {
+                            self.device_ui.commit_directory = path.clone();
+                        }
                         self.device_ui.replace_file_entries(path, entries);
+                        self.device_ui.restore_commit_here();
                         self.device_ui.unconfirmed_save = None;
                         self.device_ui.file = None;
                         self.device_ui.refused = None;

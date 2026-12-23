@@ -384,6 +384,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 host: Some("desktop".into()),
                 conversation_details: true,
                 service: None,
+                now: None,
                 features: vec![Feature::ConversationDetails, Feature::MultipleImages],
                 push: None,
                 withheld: Vec::new(),
@@ -432,6 +433,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 push: None,
                 withheld: Vec::new(),
                 service: Some("service".into()),
+                now: None,
             })),
         ),
         (
@@ -489,6 +491,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 host: Some("desktop".into()),
                 conversation_details: true,
                 service: None,
+                now: None,
                 features: vec![
                     Feature::ConversationDetails,
                     Feature::AttachFiles,
@@ -523,6 +526,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 host: Some("desktop".into()),
                 conversation_details: true,
                 service: None,
+                now: None,
                 features: vec![Feature::ConversationDetails, Feature::AttachFiles],
                 push: None,
                 withheld: Vec::new(),
@@ -715,6 +719,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 host: Some("desktop".into()),
                 conversation_details: false,
                 service: None,
+                now: None,
                 features: Vec::new(),
                 push: None,
                 withheld: Vec::new(),
@@ -728,6 +733,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 host: Some("desktop".into()),
                 conversation_details: true,
                 service: None,
+                now: None,
                 features: Vec::new(),
                 push: None,
                 withheld: Vec::new(),
@@ -741,6 +747,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 host: Some("desktop".into()),
                 conversation_details: true,
                 service: None,
+                now: None,
                 features: vec![Feature::ConversationDetails],
                 push: None,
                 withheld: Vec::new(),
@@ -754,6 +761,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 host: Some("desktop".into()),
                 conversation_details: true,
                 service: None,
+                now: None,
                 features: vec![Feature::ConversationDetails, Feature::Sidebar],
                 push: None,
                 withheld: Vec::new(),
@@ -767,6 +775,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 host: Some("desktop".into()),
                 conversation_details: true,
                 service: None,
+                now: None,
                 features: vec![
                     Feature::ConversationDetails,
                     Feature::Sidebar,
@@ -784,6 +793,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 host: Some("desktop".into()),
                 conversation_details: true,
                 service: None,
+                now: None,
                 features: vec![
                     Feature::ConversationDetails,
                     Feature::TypedAnswers,
@@ -862,6 +872,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 host: Some("desktop".into()),
                 conversation_details: true,
                 service: None,
+                now: None,
                 features: vec![
                     Feature::ConversationDetails,
                     Feature::QueueControl,
@@ -1510,6 +1521,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 host: Some("desktop".into()),
                 conversation_details: true,
                 service: None,
+                now: None,
                 features: vec![
                     Feature::ConversationDetails,
                     Feature::RequestSummaries,
@@ -1619,6 +1631,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 host: Some("desktop".into()),
                 conversation_details: true,
                 service: None,
+                now: None,
                 features: vec![Feature::ConversationDetails, Feature::PushWake],
                 push: Some(PushKey {
                     vapid: "BDd3_hVL9fZi9Ybo2UUzA284WG5FZR30_95YeZJsiApwXKpNcF1rRPF3foIiBHXRdJI2Qhumhf6_LFTeZaNndIo".into(),
@@ -1635,6 +1648,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 host: Some("desktop".into()),
                 conversation_details: true,
                 service: None,
+                now: None,
                 features: vec![Feature::ConversationDetails, Feature::StartWork],
                 push: None,
                 withheld: Vec::new(),
@@ -1838,6 +1852,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 host: Some("desktop".into()),
                 conversation_details: true,
                 service: None,
+                now: None,
                 features: vec![Feature::ConversationDetails],
                 push: None,
                 withheld: vec![Feature::StartWork],
@@ -1907,6 +1922,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 host: Some("desktop".into()),
                 conversation_details: true,
                 service: None,
+                now: None,
                 features: vec![
                     Feature::ConversationDetails,
                     Feature::StartWork,
@@ -2076,6 +2092,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 host: Some("desktop".into()),
                 conversation_details: true,
                 service: None,
+                now: None,
                 features: vec![Feature::ConversationDetails, Feature::StepTitles],
                 push: None,
                 withheld: Vec::new(),
@@ -2200,6 +2217,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 host: Some("desktop".into()),
                 conversation_details: true,
                 service: None,
+                now: None,
                 features: vec![Feature::ConversationDetails, Feature::TerminalHistory],
                 push: None,
                 withheld: Vec::new(),
@@ -2260,6 +2278,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 host: Some("desktop".into()),
                 conversation_details: true,
                 service: None,
+                now: None,
                 features: vec![Feature::ConversationDetails, Feature::Work],
                 push: None,
                 withheld: Vec::new(),
@@ -2586,6 +2605,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 host: Some("desktop".into()),
                 conversation_details: true,
                 service: None,
+                now: None,
                 features: vec![Feature::ConversationDetails, Feature::Work],
                 push: None,
                 withheld: vec![Feature::StartWork, Feature::Publish],
@@ -2673,6 +2693,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                                 removed_lines: 3,
                                 preview: Vec::new(),
                             }],
+                            first_staged: None,
                         }),
                         push: Some(PushOffer {
                             seen: "1f0c6b7e5a109d2a".into(),
@@ -2699,6 +2720,43 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                             body: "Adding them as one was wrong.".into(),
                         }),
                         blocked: Some("The project has no remote to push to.".into()),
+                    })),
+                    ..Default::default()
+                },
+            }),
+        ),
+        (
+            "ok work next with many staged",
+            server(ServerLine::Ok {
+                id: 80,
+                reply: Reply {
+                    next: Some(Box::new(WorkNext {
+                        commit: Some(CommitOffer {
+                            seen: "9d2a1f0c6b7e5a10".into(),
+                            branch: "invoice-totals".into(),
+                            files: vec![FileChange {
+                                path: "src/totals.rs".into(),
+                                change: ChangeKind::Updated,
+                                from: None,
+                                added_lines: 14,
+                                removed_lines: 3,
+                                preview: Vec::new(),
+                            }],
+                            more_files: 1500,
+                            first_staged: Some(FirstStaged {
+                                files: vec![FileChange {
+                                    path: "src/totals.rs".into(),
+                                    change: ChangeKind::Updated,
+                                    from: None,
+                                    added_lines: 14,
+                                    removed_lines: 3,
+                                    preview: Vec::new(),
+                                }],
+                                more_files: 1200,
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
                     })),
                     ..Default::default()
                 },
@@ -2735,6 +2793,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 host: Some("desktop".into()),
                 conversation_details: true,
                 service: None,
+                now: None,
                 features: vec![Feature::ConversationDetails, Feature::History],
                 push: None,
                 withheld: Vec::new(),
@@ -2849,6 +2908,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 host: Some("desktop".into()),
                 conversation_details: true,
                 service: None,
+                now: None,
                 features: vec![
                     Feature::ConversationDetails,
                     Feature::Usage,
@@ -2880,14 +2940,18 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 reply: Reply {
                     accounts: Some(Box::new(Accounts {
                         read_at: 1_700_000_000_000,
+                        revision: None,
                         providers: vec![
                             AccountProvider {
                                 id: "claude".into(),
                                 label: "Claude Code".into(),
                                 automatic: false,
                                 unreported: false,
+                                shells: false,
                                 accounts: vec![
                                     AccountUsage {
+                                        id: None,
+                                        login: None,
                                         name: "Work".into(),
                                         plan: Some("Max 20x".into()),
                                         default: true,
@@ -2913,6 +2977,8 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                                         extra: Some("$4.20 of $50 used".into()),
                                     },
                                     AccountUsage {
+                                        id: None,
+                                        login: None,
                                         name: "person@example.com".into(),
                                         plan: None,
                                         default: false,
@@ -2931,7 +2997,10 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                                 label: "Muse".into(),
                                 automatic: true,
                                 unreported: true,
+                                shells: false,
                                 accounts: vec![AccountUsage {
+                                    id: None,
+                                    login: None,
                                     name: "Muse's own login".into(),
                                     plan: None,
                                     default: false,
@@ -2951,6 +3020,142 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
             }),
         ),
         (
+            "welcome account default",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.4.0".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                service: None,
+                now: None,
+                features: vec![
+                    Feature::ConversationDetails,
+                    Feature::Usage,
+                    Feature::AccountDefault,
+                ],
+                push: None,
+                withheld: Vec::new(),
+            })),
+        ),
+        (
+            "welcome with its clock",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.4.0".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                service: None,
+                now: Some(1_700_000_000_000),
+                features: vec![Feature::ConversationDetails],
+                push: None,
+                withheld: Vec::new(),
+            })),
+        ),
+        (
+            "accounts.set_default",
+            request(
+                96,
+                Call::SetDefaultAccount {
+                    provider: "codex".into(),
+                    account: Some("codex/6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a46".into()),
+                    login: None,
+                    revision: 12,
+                },
+            ),
+        ),
+        (
+            "accounts.set_default to automatic",
+            request(
+                96,
+                Call::SetDefaultAccount {
+                    provider: "codex".into(),
+                    account: None,
+                    login: None,
+                    revision: 12,
+                },
+            ),
+        ),
+        (
+            "accounts.set_default of a login",
+            request(
+                96,
+                Call::SetDefaultAccount {
+                    provider: "claude".into(),
+                    account: Some("claude/system".into()),
+                    login: Some("3f9a1c0be27d45688c1d0e5f7a2b9364".into()),
+                    revision: 12,
+                },
+            ),
+        ),
+        (
+            "ok accounts with a login",
+            server(ServerLine::Ok {
+                id: 96,
+                reply: Reply {
+                    accounts: Some(Box::new(Accounts {
+                        read_at: 1_700_000_000_000,
+                        revision: Some(12),
+                        providers: vec![AccountProvider {
+                            id: "claude".into(),
+                            label: "Claude Code".into(),
+                            automatic: true,
+                            unreported: false,
+                            shells: true,
+                            accounts: vec![AccountUsage {
+                                id: Some("claude/system".into()),
+                                login: Some("3f9a1c0be27d45688c1d0e5f7a2b9364".into()),
+                                name: "person@example.com".into(),
+                                plan: None,
+                                default: false,
+                                state: AccountState::Unread,
+                                detail: None,
+                                back_at: None,
+                                observed_at: None,
+                                stale: false,
+                                windows: Vec::new(),
+                                extra: None,
+                            }],
+                        }],
+                    })),
+                    ..Reply::default()
+                },
+            }),
+        ),
+        (
+            "ok accounts with a default chosen",
+            server(ServerLine::Ok {
+                id: 96,
+                reply: Reply {
+                    accounts: Some(Box::new(Accounts {
+                        read_at: 1_700_000_000_000,
+                        revision: Some(13),
+                        providers: vec![AccountProvider {
+                            id: "codex".into(),
+                            label: "Codex".into(),
+                            automatic: false,
+                            unreported: false,
+                            shells: true,
+                            accounts: vec![AccountUsage {
+                                id: Some("codex/6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a46".into()),
+                                login: None,
+                                name: "Work".into(),
+                                plan: None,
+                                default: true,
+                                state: AccountState::Unread,
+                                detail: None,
+                                back_at: None,
+                                observed_at: None,
+                                stale: false,
+                                windows: Vec::new(),
+                                extra: None,
+                            }],
+                        }],
+                    })),
+                    ..Reply::default()
+                },
+            }),
+        ),
+        (
             "ok limit",
             server(ServerLine::Ok {
                 id: 77,
@@ -2961,6 +3166,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         back: false,
                         own: false,
                         account: Some("Work".into()),
+                        all_out: false,
                     })),
                     ..Reply::default()
                 },
@@ -2977,6 +3183,24 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         back: true,
                         own: true,
                         account: None,
+                        all_out: false,
+                    })),
+                    ..Reply::default()
+                },
+            }),
+        ),
+        (
+            "ok limit of every account",
+            server(ServerLine::Ok {
+                id: 77,
+                reply: Reply {
+                    limit: Some(Box::new(LimitWait {
+                        state: LimitWaitState::Waiting,
+                        until: None,
+                        back: false,
+                        own: false,
+                        account: None,
+                        all_out: true,
                     })),
                     ..Reply::default()
                 },

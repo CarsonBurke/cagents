@@ -33,7 +33,12 @@ import dev.cagents.mobile.protocol.Session
  */
 class AgentNotifications(
     private val context: Context,
-    private val store: PushStore,
+    /** What the phone keeps of a computer's notifications, by computer ID; null for one it no longer has. */
+    private val storeOf: (computer: String) -> PushStore?,
+    /** What to call a computer, by its ID. */
+    private val nameOf: (computer: String) -> String?,
+    /** Whether the phone has several, so each notification says which. */
+    private val several: () -> Boolean,
     /** How they show on a secure lock screen; see [LockScreenContent]. */
     private val lockScreen: () -> LockScreenContent = { LockScreenContent.AsSystemDecides },
 ) {
@@ -70,10 +75,11 @@ class AgentNotifications(
 
     /**
      * Brings the notifications for [computer], a computer ID, in line with
-     * its [sessions] and [notices], and takes down any other computer's.
+     * its [sessions] and [notices].
      */
     @Synchronized
     fun show(computer: String, sessions: List<Session>, notices: List<Notice>, seenInApp: Set<String>) {
+        val store = storeOf(computer) ?: return
         val posted = posted(computer)
         val plan = AgentAlerts.plan(AgentAlerts.of(sessions, notices), posted, store.shown, seenInApp)
         var content = lockScreen()
@@ -100,6 +106,7 @@ class AgentNotifications(
      */
     @Synchronized
     fun withdraw(computer: String, sessions: List<Session>, notices: List<Notice>) {
+        val store = storeOf(computer) ?: return
         val posted = posted(computer)
         val shown = store.shown
         val cancelled = if (posted.isEmpty() && shown.isEmpty()) {
@@ -165,14 +172,26 @@ class AgentNotifications(
      */
     @Synchronized
     fun showUnknown(computer: String, inApp: Boolean, offline: () -> Boolean) {
-        if (!offline()) return
+        if (!offline() || storeOf(computer) == null) return
+        val name = nameOf(computer)
+        val locked = if (lockScreen() == LockScreenContent.NeedsYouOnly) LockedNotice.of(name, asks = true) else null
         manager.notify(
             computer,
             UNKNOWN,
             builder(AGENTS)
-                .setContentTitle(NEEDS_YOU)
+                .setContentTitle(
+                    when {
+                        locked != null -> locked.title
+                        name != null && several() -> "An agent on $name needs you"
+                        else -> NEEDS_YOU
+                    },
+                )
                 .setContentText(
-                    if (inApp) "cagents shows which once it reaches your computer." else "Open cagents to see which.",
+                    when {
+                        locked != null -> locked.text
+                        inApp -> "cagents shows which once it reaches your computer."
+                        else -> "Open cagents to see which."
+                    },
                 )
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .setContentIntent(openApp())
@@ -182,17 +201,48 @@ class AgentNotifications(
         )
     }
 
-    /** Takes down every agent's notification, for any computer. */
+    /** Takes down every notification about [computer]'s agents. */
     @Synchronized
-    fun clear() {
+    fun clear(computer: String) {
+        val prefix = tag(computer, "")
         manager.activeNotifications
-            .filter { it.id in AGENTS_IDS || it.id in CHROME || it.id == UNKNOWN }
-            .forEach { manager.cancel(it.tag, it.id) }
-        settling.current().keys.forEach { tag -> AGENTS_IDS.forEach { manager.cancel(tag, it) } }
-        settling.clear()
-        onTheirWay.clear()
-        store.shown = emptySet()
+            .filter { it.id in AGENTS_IDS && it.tag.orEmpty().startsWith(prefix) }
+            .mapTo(HashSet()) { it.tag }
+            .plus(settling.current().keys.filter { it.startsWith(prefix) })
+            .forEach { cancelAgent(computer, it.removePrefix(prefix)) }
+        (CHROME + UNKNOWN).forEach { manager.cancel(computer, it) }
+        storeOf(computer)?.shown = emptySet()
     }
+
+    /**
+     * Has every notification showing say which computer it is about, or not,
+     * as after the phone was paired with a second one or a computer was
+     * renamed. Nothing alerts again.
+     */
+    @Synchronized
+    fun applyNames() {
+        val content = lockScreen()
+        val active = manager.activeNotifications
+        for (posted in active) {
+            val tag = posted.tag ?: continue
+            if (posted.id !in AGENTS_IDS && posted.id !in CHROME) continue
+            val computer = tag.substringBefore('/')
+            if (posted.id == LOCKED_NOTICE) {
+                showLockedNotice(computer, agentsShowing(active)[computer].orEmpty(), active)
+                continue
+            }
+            if (posted.notification.extras.getString(Notification.EXTRA_SUB_TEXT) == labelOf(computer)) continue
+            val rebuilt = Notification.Builder.recoverBuilder(context, posted.notification)
+                .setSubText(labelOf(computer))
+                .onLockScreen(content, labelOf(computer))
+                .setOnlyAlertOnce(true)
+                .build()
+            manager.notify(tag, posted.id, rebuilt)
+        }
+    }
+
+    /** [computer]'s name where notifications say it; null with only one. */
+    private fun labelOf(computer: String): String? = if (several()) nameOf(computer) else null
 
     /** What came of tapping an answer. */
     enum class Tapped {
@@ -318,7 +368,7 @@ class AgentNotifications(
             .setContentText(says)
             .setStyle(Notification.BigTextStyle().bigText("$says\n$asked"))
             .setActions()
-            .onLockScreen(content)
+            .onLockScreen(content, labelOf(shown.tag.substringBefore('/')))
             .apply(change)
             .build()
         manager.notify(shown.tag, agentId(content), rebuilt)
@@ -351,7 +401,7 @@ class AgentNotifications(
     }
 
     /** What an agent's notification asks, in full, [where] it works and the [answers] it takes. */
-    class Asked(val agent: String, val where: String?, val request: String, val answers: List<NotifiedAnswer>)
+    class Asked(val agent: String, val computer: String?, val where: String?, val request: String, val answers: List<NotifiedAnswer>)
 
     /** What the notification about [session] on [computer] asks, while it still asks for the request [token]. */
     @Synchronized
@@ -360,15 +410,17 @@ class AgentNotifications(
         val extras = notification.extras
         return Asked(
             extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty(),
+            labelOf(computer),
             extras.getString(WHERE),
             extras.getString(ASKED).orEmpty(),
             offers(notification),
         )
     }
 
-    /** What shows while [doing] something as a foreground service. */
+    /** What shows while [doing] something as a foreground service. Under the app lock, not on the lock screen. */
     fun working(doing: String): Notification = builder(CHECKING)
         .setContentTitle(doing)
+        .setVisibility(lockScreen().visibility)
         .setOngoing(true)
         .build()
 
@@ -399,7 +451,7 @@ class AgentNotifications(
             val rebuilt = Notification.Builder.recoverBuilder(context, notification)
                 .setOnlyAlertOnce(true)
                 .setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY)
-                .onLockScreen(content)
+                .onLockScreen(content, labelOf(tag.substringBefore('/')))
                 // What an answer does follows the app lock too.
                 .apply { if (!notification.actions.isNullOrEmpty()) offer(notification) }
                 .build()
@@ -414,7 +466,8 @@ class AgentNotifications(
 
     /**
      * [computer]'s agents' notifications showing now, including those just
-     * posted that Android doesn't list yet; another computer's are taken down.
+     * posted that Android doesn't list yet. Those of a computer the phone no
+     * longer has are taken down.
      */
     private fun posted(computer: String): List<PostedAlert> {
         val prefix = "$computer/"
@@ -422,23 +475,20 @@ class AgentNotifications(
         val listed = active.filter { it.id in AGENTS_IDS }.mapNotNull { posted ->
             val tag = posted.tag.orEmpty()
             val key = posted.notification.extras.getString(KEY)
-            if (!tag.startsWith(prefix) || key == null) {
+            if (storeOf(tag.substringBefore('/')) == null || key == null) {
                 manager.cancel(posted.tag, posted.id)
                 settling.gone(tag)
                 return@mapNotNull null
             }
+            if (!tag.startsWith(prefix)) return@mapNotNull null
             PostedAlert(tag.removePrefix(prefix), key)
         }
         active
-            .filter { (it.id in CHROME || it.id == UNKNOWN) && it.tag != computer }
+            .filter { (it.id in CHROME || it.id == UNKNOWN) && storeOf(it.tag.orEmpty()) == null }
             .forEach { manager.cancel(it.tag, it.id) }
         val sessions = listed.mapTo(HashSet()) { it.session }
         val unlisted = settling.current().mapNotNull { (tag, recent) ->
-            if (!tag.startsWith(prefix)) {
-                manager.cancel(tag, recent.id)
-                settling.gone(tag)
-                return@mapNotNull null
-            }
+            if (!tag.startsWith(prefix)) return@mapNotNull null
             tag.removePrefix(prefix).takeIf { it !in sessions }?.let { PostedAlert(it, recent.key) }
         }
         return listed + unlisted
@@ -482,8 +532,9 @@ class AgentNotifications(
         val notification = builder(AGENTS)
             .setContentTitle(sessionTitle(session))
             .setContentText(text)
+            .setSubText(labelOf(computer))
             .setStyle(Notification.BigTextStyle().bigText(expanded))
-            .onLockScreen(content)
+            .onLockScreen(content, labelOf(computer))
             // A notification posted again under the other rule's ID is new
             // to Android, which would alert for it whatever setOnlyAlertOnce
             // says; as a group's child that defers to its summary, it doesn't.
@@ -492,7 +543,7 @@ class AgentNotifications(
             .setGroup(group(computer))
             // Agents waiting on the person before failed runs, and each
             // dated by its agent rather than by the wake that re-posted it.
-            .setSortKey(if (alert.kind == AlertKind.NeedsYou) "0" else "1")
+            .setSortKey(if (alert.kind == AlertKind.NeedsYou) ASKS else FAILED)
             .apply { session.activeAt?.let { setWhen(minOf(it, System.currentTimeMillis())).setShowWhen(true) } }
             .setAutoCancel(true)
             .setContentIntent(ConversationLinks.pendingIntent(context, computer, session.id))
@@ -521,20 +572,23 @@ class AgentNotifications(
      */
     private fun reconcile(computer: String, showing: Set<String>, content: LockScreenContent) {
         val chrome = AgentsChrome.of(showing.size, content)
-        val active = manager.activeNotifications.filter { it.tag == computer }
+        val active = manager.activeNotifications
         val title = chrome.summary
+        val label = labelOf(computer)
         if (title == null) {
             manager.cancel(computer, SUMMARY)
-        } else if (active.none { it.id == SUMMARY && it.notification.extras.getString(Notification.EXTRA_TITLE) == title }) {
+        } else if (active.none { it.tag == computer && it.id == SUMMARY && it.notification.shows(title, label, content) }) {
             // One ID under either rule: taking a summary down takes its
             // group with it, the agents' notifications just posted again
-            // under the other rule too. It says no more than how many.
+            // under the other rule too. It says no more than how many, and
+            // under the app lock not even that until the phone is unlocked.
             manager.notify(
                 computer,
                 SUMMARY,
                 builder(AGENTS)
                     .setContentTitle(title)
-                    .onLockScreen(LockScreenContent.AsSystemDecides)
+                    .setSubText(label)
+                    .onLockScreen(content, label)
                     .setGroup(group(computer))
                     .setGroupSummary(true)
                     .setGroupAlertBehavior(Notification.GROUP_ALERT_CHILDREN)
@@ -547,8 +601,24 @@ class AgentNotifications(
         }
         if (!chrome.notice) {
             manager.cancel(computer, LOCKED_NOTICE)
-        } else if (active.none { it.id == LOCKED_NOTICE }) {
-            showLockedNotice(computer)
+        } else {
+            showLockedNotice(computer, showing, active)
+        }
+    }
+
+    private fun Notification.shows(title: String?, label: String?, content: LockScreenContent): Boolean =
+        extras.getString(Notification.EXTRA_TITLE) == title &&
+            extras.getString(Notification.EXTRA_SUB_TEXT) == label &&
+            visibility == content.visibility
+
+    /** Whether any of [computer]'s agents [showing] waits for an answer, rather than having failed. */
+    private fun anyAsks(computer: String, showing: Set<String>, active: Array<StatusBarNotification>): Boolean {
+        val listed = active.filter { it.id in AGENTS_IDS }.associate { it.tag to it.notification }
+        // Android may still list what one posted moments ago replaced.
+        val posted = settling.current()
+        return showing.any { session ->
+            val tag = tag(computer, session)
+            (posted[tag]?.notification ?: listed[tag])?.sortKey == ASKS
         }
     }
 
@@ -557,30 +627,36 @@ class AgentNotifications(
      * private, so Android's lock-screen setting decides whether a secure
      * lock screen shows it or only that an agent needs the person. With
      * [LockScreenContent.NeedsYouOnly] it is secret there, and [reconcile]
-     * adds a public notice that says only that.
+     * adds a public [LockedNotice].
      */
-    private fun Notification.Builder.onLockScreen(content: LockScreenContent) = when (content) {
-        LockScreenContent.AsSystemDecides -> setVisibility(Notification.VISIBILITY_PRIVATE)
-            .setPublicVersion(builder(AGENTS).setContentTitle(NEEDS_YOU).build())
-        LockScreenContent.NeedsYouOnly -> setVisibility(Notification.VISIBILITY_SECRET).setPublicVersion(null)
+    private fun Notification.Builder.onLockScreen(content: LockScreenContent, label: String?) = when (content) {
+        LockScreenContent.AsSystemDecides -> setVisibility(content.visibility)
+            .setPublicVersion(builder(AGENTS).setContentTitle(NEEDS_YOU).setSubText(label).build())
+        LockScreenContent.NeedsYouOnly -> setVisibility(content.visibility).setPublicVersion(null)
     }
 
     /**
-     * What a secure lock screen shows of [computer]'s agents under the app
-     * lock. Android hides a group there when its notifications are secret,
-     * summary and all, even with a public one among them, so this stands
-     * apart in a group of its own, where a child doesn't alert: the agents'
+     * Shows the [LockedNotice] of [computer]'s agents [showing], unless it
+     * is among the [active] notifications already. Android hides a group
+     * on a secure lock screen when its notifications are secret, summary
+     * and all, even with a public one among them, so this stands apart in a
+     * group of its own, where a child doesn't alert: the agents'
      * notifications do.
      */
-    private fun showLockedNotice(computer: String) {
+    private fun showLockedNotice(computer: String, showing: Set<String>, active: Array<StatusBarNotification>) {
+        val notice = LockedNotice.of(nameOf(computer), anyAsks(computer, showing, active))
+        val shown = active.any {
+            it.tag == computer && it.id == LOCKED_NOTICE &&
+                it.notification.extras.getString(Notification.EXTRA_TITLE) == notice.title &&
+                it.notification.extras.getString(Notification.EXTRA_TEXT) == notice.text
+        }
+        if (shown) return
         manager.notify(
             computer,
             LOCKED_NOTICE,
             builder(AGENTS)
-                .setContentTitle(NEEDS_YOU)
-                // Unlocked, it sits beside the agents' own notifications;
-                // this says why.
-                .setContentText("Details are hidden on the lock screen.")
+                .setContentTitle(notice.title)
+                .setContentText(notice.text)
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .setGroup("locked/$computer")
                 .setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY)
@@ -639,6 +715,9 @@ class AgentNotifications(
         /** [UploadWorker]'s, while a message's files are on their way. */
         const val UPLOADING_ID = 8
 
+        /** The foreground service's while a computer is told the phone's new endpoint. */
+        const val REGISTERING_ID = 9
+
         private val AGENTS_IDS = setOf(AGENT, AGENT_SECRET)
         private val CHROME = setOf(SUMMARY, LOCKED_NOTICE)
 
@@ -661,6 +740,10 @@ class AgentNotifications(
         /** Longer than Android holds a new notification back for its notification assistant. */
         private const val SETTLE_MILLIS = 2_000L
         private const val NEEDS_YOU = AgentsChrome.NEEDS_YOU
+
+        /** How agents' notifications sort: those waiting for an answer first. */
+        private const val ASKS = "0"
+        private const val FAILED = "1"
 
         fun tag(computer: String, session: String) = "$computer/$session"
 

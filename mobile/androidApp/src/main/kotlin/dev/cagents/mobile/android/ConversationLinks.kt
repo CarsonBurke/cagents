@@ -20,21 +20,24 @@ import kotlinx.coroutines.flow.asStateFlow
  * launcher activity's intent, which any app can start with any extras.
  *
  * A link names the computer too, by [ConnectionSettings.computerId]: one
- * from a notification about the computer the phone was paired with before
- * opens nothing, since a session ID means nothing on another computer.
+ * from a notification about a computer since removed from the phone opens
+ * nothing, since a session ID means nothing on another computer.
  */
-class ConversationLinks(private val paired: () -> String) {
-    private val _requested = MutableStateFlow<String?>(null)
-    val requested: StateFlow<String?> = _requested.asStateFlow()
+class ConversationLinks(private val known: (computer: String) -> Boolean) {
+    /** [session] on [computer], a computer ID. */
+    data class Requested(val computer: String, val session: String)
 
-    /** Asks to show [session] on [computer], a computer ID, if that is the paired computer. */
+    private val _requested = MutableStateFlow<Requested?>(null)
+    val requested: StateFlow<Requested?> = _requested.asStateFlow()
+
+    /** Asks to show [session] on [computer], a computer ID, if the phone still has that computer. */
     fun request(computer: String, session: String) {
-        if (session.isNotBlank() && computer == paired()) _requested.value = session
+        if (session.isNotBlank() && known(computer)) _requested.value = Requested(computer, session)
     }
 
     /** The requested conversation is showing; a later one may be asked for. */
-    fun opened(session: String) {
-        _requested.compareAndSet(session, null)
+    fun opened(shown: Requested) {
+        _requested.compareAndSet(shown, null)
     }
 
     companion object {

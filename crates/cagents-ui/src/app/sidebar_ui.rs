@@ -816,11 +816,8 @@ impl Cagents {
             | SidebarAction::SetWorktreePanel { .. }
             | SidebarAction::ToggleDirectory { .. }
             | SidebarAction::ToggleChangeDirectory { .. }
-            | SidebarAction::CommitMessageChanged { .. }
             | SidebarAction::CommitSubjectEditorCursor { .. }
             | SidebarAction::CommitEditorCursor { .. }
-            | SidebarAction::CommitSubjectEditorAction { .. }
-            | SidebarAction::CommitEditorAction { .. }
             | SidebarAction::AmendedMessageRead { .. }
             | SidebarAction::PublishRemoteChanged { .. }
             | SidebarAction::PublishBranchChanged { .. }
@@ -1061,7 +1058,13 @@ impl Cagents {
                     _ => sidebar::pull_focus_id(scope, &key),
                 })
             }
-            SidebarAction::AmendChanged { key, .. } => self.load_amended_message(&key),
+            SidebarAction::CommitMessageChanged { .. }
+            | SidebarAction::CommitSubjectEditorAction { .. }
+            | SidebarAction::CommitEditorAction { .. } => self.save_unsent_text_soon(),
+            SidebarAction::AmendChanged { key, .. } => {
+                let read = self.load_amended_message(&key);
+                Task::batch([read, self.save_unsent_text_soon()])
+            }
             SidebarAction::CancelMutation { key } => {
                 self.cancel_mutation(&key);
                 Task::none()

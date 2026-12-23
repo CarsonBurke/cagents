@@ -111,8 +111,9 @@ internal fun ComposerSheet(
     val composing = from == SheetFrom.Composer
     val close = { watch.sheet = null }
 
-    ModalBottomSheet(onDismissRequest = close, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-        Column(Modifier.verticalScroll(rememberScrollState()).windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)).clearOfSidesCentred(BottomSheetDefaults.SheetMaxWidth).padding(bottom = 16.dp)) {
+    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(onDismissRequest = close, sheetState = sheet) {
+        Column(Modifier.keepSheetInView(sheet).verticalScroll(rememberScrollState()).windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)).clearOfSidesCentred(BottomSheetDefaults.SheetMaxWidth).padding(bottom = 16.dp)) {
             if (composing && offer.photo) {
                 // Where one photo fits, a new one takes its place.
                 val full = photoLimit > 1 && watch.images.size + watch.preparing >= photoLimit
@@ -166,7 +167,7 @@ internal fun ComposerSheet(
             if (offer.compact) {
                 // As on the desktop, compaction waits for the turn to end.
                 Action(
-                    Icons.Outlined.Compress, "Compact conversation",
+                    Icons.Outlined.Compress, "Compact chat",
                     if (state.busy) "Available when this turn ends" else "Summarise the history to free context",
                     enabled = connected && !state.busy,
                 ) {

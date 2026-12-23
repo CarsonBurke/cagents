@@ -24,6 +24,39 @@ class SessionMovesTest {
     }
 
     @Test
+    fun oneThatMovedWhileTheAppWasGoneIsFollowed() {
+        moves.follow(listOf(Session("a1", lineage = "a"), Session("b1", lineage = "b")))
+        moves.follow(listOf(Session("a2", lineage = "a"), Session("b1", lineage = "b")))
+        val restarted = SessionMoves(moves.kept)
+        assertEquals(mapOf("a1" to "a2"), restarted.kept.moved)
+        assertEquals(mapOf("b1" to "b2"), restarted.follow(listOf(Session("a2", lineage = "a"), Session("b2", lineage = "b"))))
+        assertEquals(mapOf("a1" to "a2", "b1" to "b2"), restarted.kept.moved)
+    }
+
+    @Test
+    fun oneThatIsBackUnderAnEarlierIdLeadsNowhereElse() {
+        moves.follow(listOf(Session("a1", lineage = "a")))
+        moves.follow(listOf(Session("a2", lineage = "a")))
+        moves.follow(listOf(Session("a1", lineage = "a")))
+        assertEquals(mapOf("a2" to "a1"), moves.kept.moved)
+    }
+
+    @Test
+    fun onlySoManyThatAreNoLongerListedAreKept() {
+        moves.follow((0..999).map { Session("s$it", lineage = "l$it") })
+        moves.follow(listOf(Session("new", lineage = "n")))
+        assertEquals(201, moves.kept.lineages.size)
+        assertEquals("n", moves.kept.lineages["new"])
+    }
+
+    @Test
+    fun oneListedBesideItsSuccessorIsFollowedOnceItGoes() {
+        moves.follow(listOf(Session("a1", lineage = "a")))
+        moves.follow(listOf(Session("a1", lineage = "a"), Session("a2", lineage = "a")))
+        assertEquals(mapOf("a1" to "a2"), moves.follow(listOf(Session("a2", lineage = "a"))))
+    }
+
+    @Test
     fun aClosedSessionIsntTakenForAnother() {
         moves.follow(listOf(Session("a1", lineage = "a"), Session("old")))
         assertEquals(emptyMap(), moves.follow(listOf(Session("b1", lineage = "b"), Session("new"))))

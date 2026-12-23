@@ -193,7 +193,7 @@ internal fun LazyListScope.savedConversations(
     val other = results.answers == null || results.answersAnother(HistoryQuery(words))
     if (!live && other) {
         // What was found for other words would pass for what these find.
-        item(key = "saved-note", contentType = "note") { FindNote("Saved conversations are searched once $computer is connected again.") }
+        item(key = "saved-note", contentType = "note") { FindNote("Saved chats are searched once $computer is connected again.") }
         return
     }
     results.failure?.takeUnless { results.failedMore }?.let { failure ->
@@ -206,8 +206,8 @@ internal fun LazyListScope.savedConversations(
         item(key = "saved-note", contentType = "note") {
             FindNote(
                 when {
-                    other || results.searching || results.reading -> "Looking through saved conversations…"
-                    results.conversations.isEmpty() -> "No saved conversations match."
+                    other || results.searching || results.reading -> "Looking through saved chats…"
+                    results.conversations.isEmpty() -> "No saved chats match."
                     else -> "No others match."
                 },
             )

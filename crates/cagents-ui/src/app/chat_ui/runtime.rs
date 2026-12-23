@@ -1029,6 +1029,37 @@ impl Runtime {
         self.followups_stopped && !self.followups.is_empty() && !self.snapshot.busy
     }
 
+    /// Whether what this window holds waits for its account to have usage
+    /// again, or for the conversation to move to one that has. The turn these
+    /// messages follow would only fail them there.
+    ///
+    /// The turn's own report counts until the daemon has judged it, which
+    /// takes a moment: the conversation goes idle first.
+    pub(super) fn followups_wait_for_usage(&self, snapshot: &Snapshot) -> bool {
+        /// How long the daemon is given to judge a turn that just ended.
+        const JUDGING_MS: u64 = 5_000;
+        if self.followups.is_empty() || snapshot.busy {
+            return false;
+        }
+        if self.usage_limit.is_some() {
+            return self.reported_account_limit();
+        }
+        let now = self.source_now_ms().unwrap_or_default();
+        snapshot
+            .finished_at
+            .is_some_and(|at| now.saturating_sub(at) < JUDGING_MS)
+            && snapshot
+                .error
+                .as_deref()
+                .and_then(|error| {
+                    crate::chat::failure::Failure::parse(self.session.launch.provider, error)
+                })
+                .is_some_and(|failure| {
+                    failure.kind == crate::chat::failure::FailureKind::AccountLimit
+                        && crate::chat::failure::account_wide_limit(&failure.summary)
+                })
+    }
+
     /// Holds `text` for the turn after the running one, as a message written
     /// in the composer and queued would be.
     #[cfg(test)]
@@ -1832,6 +1863,7 @@ impl Runtime {
             followups: Vec::new(),
             send_refused: false,
             send_waits: false,
+            usage_rechecking: false,
             update_holds: false,
             followups_stopped: false,
             followups_go: None,
@@ -1921,7 +1953,7 @@ impl Runtime {
             edits_unfolded: Revised::default(),
             tool_groups_expanded: false,
             composer: quotes::Composer::new(),
-            open_local_prompt: None,
+            open_local_quote: None,
             revision: 0,
             attachments: Vec::new(),
             detached_attachments: Vec::new(),
@@ -3404,6 +3436,12 @@ impl Runtime {
         self.row_unfolded_parts(item).any(|open| open == part)
             || (!requires_row_identity(&self.colliding_row_ids, &item.id)
                 && self.part_unfolded(&self.fold_key(item, part)))
+    }
+
+    /// Which of the quotes in the reader's own message `item` shows its lines.
+    pub(super) fn open_quote(&self, item: &chat::Item) -> Option<usize> {
+        let quotes = &self.prepared_prompt(item)?.quotes;
+        (0..quotes.len()).find(|index| self.row_part_unfolded(item, &prompt::quote_part(*index)))
     }
 
     pub(in crate::app) fn row_unfolded_parts<'a>(

@@ -85,7 +85,6 @@ import dev.cagents.mobile.client.WorkFile
 import dev.cagents.mobile.client.WorkReading
 import dev.cagents.mobile.client.WorkStep
 import dev.cagents.mobile.client.WorkSteps
-import dev.cagents.mobile.client.computerName
 import dev.cagents.mobile.client.RequestFailed
 import dev.cagents.mobile.client.everyFile
 import dev.cagents.mobile.client.pairAgainToPublish
@@ -204,7 +203,7 @@ internal class WorkItemModel(private val vm: MainViewModel) : ViewModel() {
             if (done != null) {
                 open = null
                 if (step == WorkStep.Commit) commitDraft = CommitDraft() else if (step == WorkStep.OpenPullRequest) pullRequestDraft = null
-                vm.tell(done.text)
+                vm.tell(done.text, done.url)
                 // The list may say the same of it as before.
                 changesAs = null
                 this@WorkItemModel.item?.let(::follow)
@@ -238,7 +237,6 @@ fun WorkItemScreen(
 ) {
     FollowWork(vm)
     val link by vm.link.collectAsStateWithLifecycle()
-    val settings by vm.settings.collectAsStateWithLifecycle()
     val work by vm.work.collectAsStateWithLifecycle()
     val agents by vm.agents.collectAsStateWithLifecycle()
     val model = viewModel(key = "work/$id") { WorkItemModel(vm) }
@@ -256,7 +254,8 @@ fun WorkItemScreen(
     val uris = LocalUriHandler.current
     val project = remember(work, item) { work.work?.projects?.firstOrNull { it.id == item?.project }?.name }
     val scroll = TopAppBarDefaults.pinnedScrollBehavior()
-    val computer = computerName(settings.name, link.host, settings.host)
+    val computer by vm.name.collectAsStateWithLifecycle()
+    val among by vm.among.collectAsStateWithLifecycle()
     val sessions = remember(agents, item?.sessions) { agents?.tree?.sessions.orEmpty().filter { it.id in item?.sessions.orEmpty() } }
     if (publishes) {
         StepSheet(
@@ -265,7 +264,7 @@ fun WorkItemScreen(
             live = link.live,
         )
     }
-    CompositionLocalProvider(LocalLive provides link.live) {
+    CompositionLocalProvider(LocalLive provides link.live, LocalClockAhead provides link.clockAhead) {
         Scaffold(
             modifier = Modifier.nestedScroll(scroll.nestedScrollConnection),
             snackbarHost = { SnackbarHost(snackbar) },
@@ -280,12 +279,15 @@ fun WorkItemScreen(
                             onBack?.let { IconButton(onClick = it) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back") } }
                         },
                         title = {
-                            Text(
-                                listOfNotNull(project, item?.pullRequest?.let { "#${it.number}" }).joinToString(" "),
-                                style = MaterialTheme.typography.titleMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            Column {
+                                Text(
+                                    listOfNotNull(project, item?.pullRequest?.let { "#${it.number}" }).joinToString(" "),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                among?.let { OnComputer(it, onChoose = null) }
+                            }
                         },
                         actions = {
                             val url = reading.pullRequest?.url ?: item?.pullRequest?.url
@@ -300,7 +302,7 @@ fun WorkItemScreen(
                         hasData = item != null,
                         live = link.live,
                         lastHeard = link.lastHeard,
-                        computer = computerName(settings.name, link.host, settings.host).ifBlank { "your computer" },
+                        computer = computer,
                         onRetry = vm::retryNow,
                         onSettings = onSettings,
                         onReviewHostKey = vm::reviewHostKey,
@@ -349,13 +351,18 @@ fun WorkItemScreen(
 
 /** Opens [address] in the browser, saying so when the phone has none. */
 private fun UriHandler.open(address: String, vm: MainViewModel) {
-    if (!isWebAddress(address)) return
-    try {
-        openUri(address)
-    } catch (_: IllegalArgumentException) {
-        vm.tell("No app on this phone opens web pages.")
-    }
+    if (isWebAddress(address) && !opened(address)) vm.tell(NO_BROWSER)
 }
+
+/** Opens a web [address] in the browser; false when the phone has none. */
+internal fun UriHandler.opened(address: String): Boolean = try {
+    openUri(address)
+    true
+} catch (_: IllegalArgumentException) {
+    false
+}
+
+internal const val NO_BROWSER = "No app on this phone opens web pages."
 
 @Composable
 private fun Page(

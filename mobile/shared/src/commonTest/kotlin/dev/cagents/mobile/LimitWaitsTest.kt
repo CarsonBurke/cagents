@@ -142,6 +142,41 @@ class LimitWaitsTest {
     }
 
     @Test
+    fun aRefusalIsSaidUntilItNoLongerHolds() = runTest {
+        fun refuse(waits: LimitWaits, found: LimitWait) {
+            decided.clear()
+            now = LimitWait(LimitWaitState.Ended)
+            waits.read()
+            runCurrent()
+            waits.change(LimitWaitChange.Again)
+            runCurrent()
+            // How it goes on had changed before it was asked, which is why it was refused.
+            now = found
+            decided.single().second.completeExceptionally(RequestFailed(RemoteError(ErrorCode.Unavailable, "Not now.")))
+            runCurrent()
+            assertEquals(found, waits.state.value.wait)
+            assertIs<RequestFailed>(waits.state.value.refused)
+        }
+
+        val changed = waits()
+        refuse(changed, LimitWait(LimitWaitState.Overdue))
+        changed.read()
+        runCurrent()
+        assertIs<RequestFailed>(changed.state.value.refused, "nothing changed yet")
+        now = LimitWait(LimitWaitState.Waiting)
+        changed.read()
+        runCurrent()
+        assertNull(changed.state.value.refused)
+
+        val old = waits()
+        refuse(old, LimitWait(LimitWaitState.Ended))
+        advanceTimeBy(1.minutes)
+        old.read()
+        runCurrent()
+        assertNull(old.state.value.refused)
+    }
+
+    @Test
     fun aRefusalOrAnUnsentStartWasNotCarriedOut() = runTest {
         for (failure in listOf(ConnectionLost("offline", unsent = true), RequestFailed(RemoteError(ErrorCode.Unavailable, "Not now.")))) {
             decided.clear()

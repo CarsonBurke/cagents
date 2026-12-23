@@ -412,15 +412,23 @@ impl Continuations {
                 return Ok(Look::At(None));
             }
         }
-        if let Some((chat, _, Availability::Running, handle)) = &live
-            && let Err(at) = self.ready(courier, host, *chat, handle, wait.stopped_ms, now)
-        {
-            return Ok(Look::At(at));
-        }
         let limit = live
             .as_ref()
             .and_then(|(chat, ..)| limits.get(chat))
             .cloned();
+        if let Some((chat, _, Availability::Running, handle)) = &live
+            && let Err(at) = self.ready(
+                courier,
+                host,
+                *chat,
+                handle,
+                wait.stopped_ms,
+                limit.as_ref(),
+                now,
+            )
+        {
+            return Ok(Look::At(at));
+        }
         let reread = match self.due(host, &wait, followed, original, limit.is_some(), now)? {
             Ok(reread) => reread,
             Err(at) => return Ok(Look::At(Some(at))),

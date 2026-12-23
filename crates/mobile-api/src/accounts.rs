@@ -12,6 +12,12 @@ pub struct Accounts {
     /// Unix milliseconds on the computer's clock when it answered, which the
     /// other moments here are on too.
     pub read_at: u64,
+    /// Which version of the account list this is, for
+    /// [`Call::SetDefaultAccount`](crate::Call::SetDefaultAccount) to say what
+    /// the person chose from. Under
+    /// [`Feature::AccountDefault`](crate::Feature::AccountDefault).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
     /// The providers with an account, in the desktop's order.
     pub providers: Vec<AccountProvider>,
 }
@@ -28,12 +34,26 @@ pub struct AccountProvider {
     /// The provider doesn't say what its accounts have left.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unreported: bool,
+    /// New shell terminals run as the provider's default account too, not
+    /// only new agents.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shells: bool,
     /// In the desktop's order.
     pub accounts: Vec<AccountUsage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountUsage {
+    /// Names it to [`Call::SetDefaultAccount`](crate::Call::SetDefaultAccount),
+    /// as [`StartAccount::id`](crate::StartAccount::id) does. Absent when it
+    /// can't be the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Stands for who it is signed in as, without saying so, for
+    /// [`Call::SetDefaultAccount`](crate::Call::SetDefaultAccount): `id` stays
+    /// as it is when someone else signs in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<String>,
     /// What the desktop calls it: the person's name for it, else the address
     /// it is signed in as.
     pub name: String,
@@ -127,6 +147,11 @@ pub struct LimitWait {
     /// Only for a phone allowed to start work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// Every account of its provider was read as out of usage. Without it,
+    /// none is known to have any left, which isn't the same while one hasn't
+    /// been read. Only for a phone allowed to start work.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_out: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -9,7 +9,10 @@
 //!
 //! Nothing here forces, resets, merges or pushes to the branch work lands on.
 
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 use cagents_mobile_api as api;
 use serde::Serialize;
@@ -25,9 +28,10 @@ use cagents::{
     },
     repository::{
         ChangeArea, ChangeKind, ChangedPath, CommitOutcome, CommitRequest, MutationFailure,
-        MutationOutcome, Oid, PathSelection, PushOutcome, PushRequest, PushTarget, RemoteRecord,
-        RepoPath, RepositoryReply, RepositoryRequest, RepositorySnapshot, StageRequest,
-        ValidatedBranchName, ValidatedRefName, WorkRange,
+        MutationOutcome, Oid, PathSelection, PushOutcome, PushRequest, PushTarget, RemoteBranch,
+        RemoteRecord, RepoPath, RepositoryReply, RepositoryRequest, RepositorySnapshot,
+        StageRequest, UNREADABLE_REQUEST, UnstageRequest, ValidatedBranchName, ValidatedRefName,
+        WorkRange,
     },
     work::{Forge, PullRequestState},
 };
@@ -50,6 +54,10 @@ const MAX_REASON: usize = 1_000;
 
 /// How much of it is read for that.
 const MAX_READ_REASON: usize = 64 * 1024;
+
+/// Said after why nothing was committed, when what was staged for it couldn't
+/// be unstaged.
+const STILL_STAGED: &str = "\nIts files may still be staged.";
 
 /// A step of a listed item, or what its steps are.
 #[derive(Debug, PartialEq, Eq)]
@@ -140,6 +148,7 @@ impl Request {
     ) -> Result<api::Reply, api::Error> {
         let mut steps = Steps {
             reader: Reader::of(board, self.item(), repository)?,
+            destination: None,
         };
         let done = match self {
             Self::Next { .. } => {
@@ -241,17 +250,44 @@ struct Push {
     head: Oid,
 }
 
-/// Where a branch is pushed.
+/// The branch of a remote that a branch is pushed to.
+struct Place {
+    target: PushTarget,
+    remote: String,
+    branch: String,
+}
+
+/// A [`Place`], and what a push there would meet.
+#[derive(Clone)]
 struct Destination {
     target: PushTarget,
     remote: String,
     branch: String,
     /// The commit the remote's branch was last seen at.
     at: Option<Oid>,
+    /// The one address Git sends it to, if there is one. It may hold what
+    /// signs in there.
+    address: Option<String>,
+    /// That isn't where the remote is fetched from, so what the remote is
+    /// known to have says nothing of it.
+    elsewhere: bool,
+    /// The submodules the push would be refused for.
+    unpushed_submodules: Vec<String>,
+}
+
+/// What [`Steps::stage`] put in the index.
+enum Staged {
+    Nothing,
+    /// These paths, each as the object it was right after; `None` is a
+    /// deletion.
+    These(BTreeMap<RepoPath, Option<String>>),
+    Unknown,
 }
 
 struct Steps<'a, R> {
     reader: Reader<'a, R>,
+    /// [`Self::destination`], once it was read.
+    destination: Option<Result<Destination, String>>,
 }
 
 impl<R: Repository + Change> Steps<'_, R> {
@@ -265,7 +301,15 @@ impl<R: Repository + Change> Steps<'_, R> {
             }
         };
         next.commit = commit_offer(&standing);
-        let pushed = match self.push_offer(&standing)? {
+        // What the later steps would meet not being known hides no earlier
+        // one.
+        let push = self.push_offer(&standing).unwrap_or_else(|error| {
+            Err(format!(
+                "Couldn't see whether this branch can be pushed: {}",
+                error.message
+            ))
+        });
+        let pushed = match push {
             Ok(Some(push)) => {
                 next.push = Some(push.offer);
                 false
@@ -277,7 +321,13 @@ impl<R: Repository + Change> Steps<'_, R> {
             }
         };
         if pushed {
-            match self.pull_request_offer(&standing)? {
+            let offer = self.pull_request_offer(&standing).unwrap_or_else(|error| {
+                Err(format!(
+                    "Couldn't see whether a pull request can be opened: {}",
+                    error.message
+                ))
+            });
+            match offer {
                 Ok(offer) => next.pull_request = offer.map(|(offer, _)| offer),
                 Err(blocked) => next.blocked = Some(blocked),
             }
@@ -350,7 +400,7 @@ impl<R: Repository + Change> Steps<'_, R> {
         {
             return Ok(Err(LANDS_HERE.into()));
         }
-        let destination = match self.destination(standing) {
+        let destination = match self.destination(standing, &head)? {
             Ok(destination) => destination,
             Err(blocked) => return Ok(Err(blocked)),
         };
@@ -389,25 +439,28 @@ impl<R: Repository + Change> Steps<'_, R> {
                 }
                 // Only what that remote is known to have stays behind: beside
                 // the branch's own commits, those of a base it lacks go too.
-                match self.unpublished(standing, &destination.remote, &head)? {
+                match self.unpublished(standing, &destination, &head)? {
                     Some(range) if range.merge_base == head => return Ok(Ok(None)),
                     Some(range) => (range.commits, range.more_commits),
                     None => (own.map(|range| range.commits).unwrap_or_default(), true),
                 }
             }
         };
+        let Some(address) = &destination.address else {
+            return Ok(Err(several_addresses(&destination.remote)));
+        };
+        if !destination.unpushed_submodules.is_empty() {
+            return Ok(Err(format!(
+                "No remote has the commits these submodules are at: {}. Push them there first.",
+                destination.unpushed_submodules.join(", ")
+            )));
+        }
         let mut offer = api::PushOffer {
             seen: String::new(),
             branch: standing.branch.as_str().to_owned(),
             commits: commits.into_iter().map(work_commit).collect(),
             more_commits,
-            address: standing
-                .snapshot
-                .remotes
-                .iter()
-                .find(|remote| remote.name == destination.remote)
-                .and_then(push_address)
-                .unwrap_or_default(),
+            address: shown_address(address),
             remote: destination.remote,
             remote_branch: destination.branch,
             creates: destination.at.is_none(),
@@ -424,68 +477,103 @@ impl<R: Repository + Change> Steps<'_, R> {
         })))
     }
 
-    /// Where the branch goes: to its upstream, else to its own name on the
-    /// remote there is or `origin`. A branch started from `origin/develop`, or
-    /// from someone else's, follows that without being meant for it, so an
-    /// upstream of another name isn't pushed to, as Git's own default has it.
-    fn destination(&self, standing: &Standing) -> Result<Destination, String> {
-        let snapshot = &standing.snapshot;
-        let reference = standing.branch.full_ref();
-        let upstream = snapshot
-            .local_refs
-            .iter()
-            .find(|local| local.name.as_str() == reference)
-            .and_then(|local| local.upstream.clone())
-            .and_then(|upstream| {
-                let (remote, branch) = remote_branch(&snapshot.remotes, &upstream)?;
-                Some((upstream, remote, branch))
-            })
-            .filter(|(_, _, branch)| branch == standing.branch.as_str());
-        let at = |remote: &str, branch: &str| {
-            snapshot
+    /// Where a push of `head`, the branch's commit, goes; `Err` says for the
+    /// person why nowhere. Read once for the request.
+    fn destination(
+        &mut self,
+        standing: &Standing,
+        head: &Oid,
+    ) -> Result<Result<Destination, String>, api::Error> {
+        if let Some(known) = &self.destination {
+            return Ok(known.clone());
+        }
+        let read = match self.read_destination(standing, head) {
+            // The daemon still running is from before it was asked this.
+            Err(error) if error.message.contains(UNREADABLE_REQUEST) => {
+                Err("Update cagents on this computer to push from the phone.".into())
+            }
+            read => read?,
+        };
+        Ok(self.destination.insert(read).clone())
+    }
+
+    fn read_destination(
+        &mut self,
+        standing: &Standing,
+        head: &Oid,
+    ) -> Result<Result<Destination, String>, api::Error> {
+        let configured = self
+            .reader
+            .repository
+            .ask(RepositoryRequest::PushRemote {
+                worktree: standing.worktree.clone(),
+                branch: standing.branch.clone(),
+            })?
+            .into_push_remote()
+            .map_err(unexpected)?;
+        let place = match place(standing, configured.as_deref()) {
+            Ok(place) => place,
+            Err(blocked) => return Ok(Err(blocked)),
+        };
+        let Place {
+            target,
+            remote,
+            branch,
+        } = place;
+        let preview = self
+            .reader
+            .repository
+            .ask(RepositoryRequest::PushPreview {
+                request: PushRequest {
+                    worktree: standing.worktree.clone(),
+                    branch: standing.branch.clone(),
+                    target: target.clone(),
+                },
+                commit: head.clone(),
+            })?
+            .into_push_preview()
+            .map_err(unexpected)?;
+        let at = match preview.branch {
+            RemoteBranch::Tracked => standing
+                .snapshot
                 .remote_refs
                 .iter()
                 .find(|record| record.remote == remote && record.branch == branch)
-                .map(|record| record.oid.clone())
+                .map(|record| record.oid.clone()),
+            RemoteBranch::At(oid) => Some(oid),
+            RemoteBranch::Absent => None,
+            RemoteBranch::Unanswered if preview.address.is_none() => {
+                return Ok(Err(several_addresses(&remote)));
+            }
+            RemoteBranch::Unanswered => {
+                return Ok(Err(format!(
+                    "{remote} didn't say whether it has this branch, so it can't be pushed now. \
+                     Look again shortly."
+                )));
+            }
         };
-        if let Some((upstream, remote, branch)) = upstream {
-            return Ok(Destination {
-                at: at(&remote, &branch),
-                target: PushTarget::Upstream {
-                    remote: remote.clone(),
-                    remote_ref: upstream,
-                },
-                remote,
-                branch,
-            });
-        }
-        let remote = match snapshot.remotes.as_slice() {
-            [] => return Err("The project has no remote to push to.".into()),
-            [only] => only,
-            several => several
-                .iter()
-                .find(|remote| remote.name == "origin")
-                .ok_or("The project has several remotes. Push this branch once from the computer to choose one.")?,
-        };
-        Ok(Destination {
-            at: at(&remote.name, standing.branch.as_str()),
-            target: PushTarget::SetUpstream {
-                remote: remote.name.clone(),
-                remote_branch: standing.branch.clone(),
-            },
-            remote: remote.name.clone(),
-            branch: standing.branch.as_str().to_owned(),
-        })
+        Ok(Ok(Destination {
+            target,
+            remote,
+            branch,
+            at,
+            address: preview.address,
+            elsewhere: preview.elsewhere,
+            unpushed_submodules: preview.unpushed_submodules,
+        }))
     }
 
-    /// What `head` adds to the project's base as `remote` was last seen to
-    /// have it; `None` where that isn't known.
+    /// What `head` adds to the project's base as `destination` was last seen
+    /// to have it; `None` where that isn't known.
     fn unpublished(
         &mut self,
         standing: &Standing,
-        remote: &str,
+        destination: &Destination,
         head: &Oid,
     ) -> Result<Option<WorkRange>, api::Error> {
+        if destination.elsewhere {
+            return Ok(None);
+        }
         let remotes = &standing.snapshot.remotes;
         let Some(base) = self
             .reader
@@ -498,7 +586,7 @@ impl<R: Repository + Change> Steps<'_, R> {
         let refs = &standing.snapshot.remote_refs;
         let Some(base) = refs
             .iter()
-            .find(|record| record.remote == remote && record.branch == base)
+            .find(|record| record.remote == destination.remote && record.branch == base)
             .map(|record| record.oid.clone())
         else {
             return Ok(None);
@@ -527,7 +615,7 @@ impl<R: Repository + Change> Steps<'_, R> {
         {
             return Ok(Ok(None));
         }
-        let destination = match self.destination(standing) {
+        let destination = match self.destination(standing, &head)? {
             Ok(destination) if destination.at.is_some() => destination,
             _ => return Ok(Ok(None)),
         };
@@ -557,14 +645,14 @@ impl<R: Repository + Change> Steps<'_, R> {
                 }
             },
         };
-        let Some(from) = standing
-            .snapshot
-            .remotes
-            .iter()
-            .find(|remote| remote.name == destination.remote)
-            .and_then(|remote| remote.push_url.as_deref().or(remote.fetch_url.as_deref()))
-            .and_then(remote_repository_key)
-        else {
+        let address = destination.address.or_else(|| {
+            let remotes = &standing.snapshot.remotes;
+            let remote = remotes
+                .iter()
+                .find(|remote| remote.name == destination.remote)?;
+            remote.push_url.clone().or_else(|| remote.fetch_url.clone())
+        });
+        let Some(from) = address.as_deref().and_then(remote_repository_key) else {
             return Ok(Err(format!(
                 "The branch is on {}, which isn't GitHub, so no pull request can be opened for it.",
                 destination.remote
@@ -649,17 +737,31 @@ impl<R: Repository + Change> Steps<'_, R> {
         let Some(offer) = commit_offer(&standing).filter(|offer| offer.seen == seen) else {
             return Err(changed_since("committed"));
         };
-        let entries = &standing.snapshot.status.entries;
-        let shown: Vec<_> = if staged_only {
-            if offer.staged.is_empty() {
+        let status = &standing.snapshot.status;
+        if staged_only {
+            if offer.staged.is_empty() && offer.first_staged.is_none() {
                 return Err(bad_request("Nothing is staged apart from the rest."));
             }
-            let status = &standing.snapshot.status;
-            status.area(ChangeArea::Staged).cloned().collect()
-        } else {
-            self.stage(&standing, entries)?;
-            entries.clone()
-        };
+            let shown: Vec<_> = status.area(ChangeArea::Staged).cloned().collect();
+            return self.commit_staged(&standing, message, &shown);
+        }
+        let mut staged = Staged::Nothing;
+        self.stage(&standing, &status.entries, &mut staged)
+            .and_then(|()| self.commit_staged(&standing, message, &status.entries))
+            .map_err(|error| match error.code {
+                // It may be under way still, with what is staged.
+                api::ErrorCode::OutcomeUnknown => error,
+                _ => self.put_back(&standing, staged, error),
+            })
+    }
+
+    /// Commits what is staged, which the person was `shown`.
+    fn commit_staged(
+        &mut self,
+        standing: &Standing,
+        message: String,
+        shown: &[ChangedPath],
+    ) -> Result<api::WorkDone, api::Error> {
         let commit = RepositoryRequest::Commit {
             request: CommitRequest {
                 worktree: standing.worktree.clone(),
@@ -676,7 +778,7 @@ impl<R: Repository + Change> Steps<'_, R> {
             .map_err(|error| unsure("committed it", &error))?;
         match outcome {
             CommitOutcome::Created { oid, warnings } => {
-                let mut text = self.committed(&standing, oid, &shown);
+                let mut text = self.committed(standing, oid, shown);
                 for warning in &warnings {
                     text.push_str(" Afterwards: ");
                     text.push_str(&reason(warning));
@@ -691,6 +793,96 @@ impl<R: Repository + Change> Steps<'_, R> {
                 Err(unsure("committed it", &reason(&failure)))
             }
         }
+    }
+
+    /// Takes back out of the index what [`Self::stage`] put there for a
+    /// commit that wasn't made, for the reason `error` gives, which also says
+    /// what is staged otherwise than before. What an agent staged since stays,
+    /// and so do the files themselves.
+    fn put_back(
+        &mut self,
+        standing: &Standing,
+        staged: Staged,
+        mut error: api::Error,
+    ) -> api::Error {
+        let ours = match staged {
+            Staged::Nothing => return error,
+            Staged::These(ours) => ours,
+            Staged::Unknown => {
+                error.message.push_str(STILL_STAGED);
+                return error;
+            }
+        };
+        let Ok(now) = self.reader.snapshot().map(|snapshot| snapshot.status) else {
+            error.message.push_str(STILL_STAGED);
+            return error;
+        };
+        let before = &standing.snapshot.status.entries;
+        let had = staged_objects(before);
+        let has = staged_objects(&now.entries);
+        let (same, anew): (Vec<_>, Vec<_>) = ours
+            .iter()
+            .filter(|(path, _)| !had.contains_key(path))
+            .filter_map(|(path, object)| Some((path, *has.get(path)? == object.as_deref())))
+            .partition(|(_, same)| *same);
+        if !same.is_empty() {
+            let unstage = RepositoryRequest::Unstage(UnstageRequest {
+                worktree: standing.worktree.clone(),
+                selection: same
+                    .into_iter()
+                    .map(|(path, _)| PathSelection::new(path.clone()))
+                    .collect(),
+            });
+            let unstaged = self
+                .reader
+                .repository
+                .change(unstage, "unstaged the files")
+                .is_ok_and(|reply| {
+                    matches!(reply.into_mutation(), Ok(MutationOutcome::Applied { .. }))
+                });
+            if !unstaged {
+                error.message.push_str(STILL_STAGED);
+            }
+        }
+        let mut say = |n: usize, one: &str, more: &str| {
+            if n > 0 {
+                let files = count(n, "file");
+                let rest = if n == 1 { one } else { more };
+                error.message.push_str(&format!("\n{files} {rest}"));
+            }
+        };
+        say(
+            anew.len(),
+            "was staged again meanwhile and stays staged.",
+            "were staged again meanwhile and stay staged.",
+        );
+        // What was staged of a file that had changed since is gone from the
+        // index: the whole of it is there instead, or nothing where it is
+        // as in the last commit.
+        let rest: BTreeSet<_> = now
+            .entries
+            .iter()
+            .filter(|entry| entry.area != ChangeArea::Staged)
+            .map(|entry| &entry.path)
+            .collect();
+        let whole = before
+            .iter()
+            .filter(|entry| entry.area != ChangeArea::Staged)
+            .map(|entry| &entry.path)
+            .filter(|path| had.contains_key(path) && has.contains_key(path) && !rest.contains(path))
+            .count();
+        say(
+            whole,
+            "staged in part before is staged whole now.",
+            "staged in part before are staged whole now.",
+        );
+        let lost = had.keys().filter(|path| !has.contains_key(*path)).count();
+        say(
+            lost,
+            "that was staged before isn't any more.",
+            "that were staged before aren't any more.",
+        );
+        error
     }
 
     /// What the commit `oid` has, from the commit itself: Git commits what is
@@ -726,8 +918,14 @@ impl<R: Repository + Change> Steps<'_, R> {
     }
 
     /// Stages every change of `entries`, and makes sure nothing else is
-    /// staged besides: an agent may be at work in the checkout.
-    fn stage(&mut self, standing: &Standing, entries: &[ChangedPath]) -> Result<(), api::Error> {
+    /// staged besides: an agent may be at work in the checkout. `ours` is told
+    /// what that put in the index, whether or not this succeeds.
+    fn stage(
+        &mut self,
+        standing: &Standing,
+        entries: &[ChangedPath],
+        ours: &mut Staged,
+    ) -> Result<(), api::Error> {
         let selection: Vec<_> = entries
             .iter()
             .filter(|entry| entry.area != ChangeArea::Staged)
@@ -746,11 +944,36 @@ impl<R: Repository + Change> Steps<'_, R> {
             .change(stage, "staged the files")?
             .into_mutation()
             .map_err(|error| unsure("staged the files", &error))?;
-        let failure = match outcome {
-            MutationOutcome::Applied { .. } => None,
-            MutationOutcome::PartiallyApplied { failures, .. } => failures.into_iter().next(),
-            MutationOutcome::NotApplied { failure }
-            | MutationOutcome::OutcomeUnknown { failure } => Some(failure),
+        let (applied, failure) = match outcome {
+            MutationOutcome::Applied { paths } => (paths, None),
+            MutationOutcome::PartiallyApplied { paths, failures } => {
+                (paths, failures.into_iter().next())
+            }
+            MutationOutcome::NotApplied { failure } => (Vec::new(), Some(failure)),
+            MutationOutcome::OutcomeUnknown { failure } => {
+                *ours = Staged::Unknown;
+                (Vec::new(), Some(failure))
+            }
+        };
+        let now = if applied.is_empty() {
+            None
+        } else {
+            // Until the index is read, what is in it now isn't known.
+            *ours = Staged::Unknown;
+            let now = self.reader.snapshot().map(|snapshot| snapshot.status);
+            if let Ok(now) = &now {
+                let objects = staged_objects(&now.entries);
+                *ours = Staged::These(
+                    applied
+                        .into_iter()
+                        .filter_map(|path| {
+                            let object = objects.get(&path)?.map(str::to_owned);
+                            Some((path, object))
+                        })
+                        .collect(),
+                );
+            }
+            Some(now)
         };
         if let Some(failure) = failure {
             return Err(unavailable(&format!(
@@ -759,7 +982,10 @@ impl<R: Repository + Change> Steps<'_, R> {
             )));
         }
         let shown = paths(entries);
-        let now = self.reader.snapshot()?.status;
+        let now = match now {
+            Some(now) => now?,
+            None => self.reader.snapshot()?.status,
+        };
         let staged: Vec<_> = now.area(ChangeArea::Staged).cloned().collect();
         if now.branch() != Some(standing.branch.as_str()) || !paths(&staged).is_subset(&shown) {
             return Err(changed_since("committed"));
@@ -866,6 +1092,82 @@ impl<R: Repository + Change> Steps<'_, R> {
     }
 }
 
+fn several_addresses(remote: &str) -> String {
+    format!("{remote} doesn't push to one address. Push this branch from the computer.")
+}
+
+/// Where the branch goes: to the remote the configuration has it pushed to
+/// (`configured`), as in a fork, else to its upstream, else to its own name on
+/// the remote there is or `origin`. A branch started from `origin/develop`, or
+/// from someone else's, follows that without being meant for it, so an
+/// upstream of another name isn't pushed to, as Git's own default has it.
+fn place(standing: &Standing, configured: Option<&str>) -> Result<Place, String> {
+    let snapshot = &standing.snapshot;
+    let own = standing.branch.as_str();
+    let reference = standing.branch.full_ref();
+    let upstream = snapshot
+        .local_refs
+        .iter()
+        .find(|local| local.name.as_str() == reference)
+        .and_then(|local| local.upstream.clone())
+        .and_then(|upstream| {
+            let (remote, branch) = remote_branch(&snapshot.remotes, &upstream)?;
+            Some((upstream, remote, branch))
+        })
+        .filter(|(_, _, branch)| branch == own)
+        .filter(|(_, remote, _)| configured.is_none_or(|configured| configured == remote));
+    if let Some((upstream, remote, branch)) = upstream {
+        return Ok(Place {
+            target: PushTarget::Upstream {
+                remote: remote.clone(),
+                remote_ref: upstream,
+            },
+            remote,
+            branch,
+        });
+    }
+    if let Some(configured) = configured {
+        // It may be an address, which isn't said, as it may hold a password.
+        let remote = snapshot
+            .remotes
+            .iter()
+            .find(|remote| remote.name == configured)
+            .ok_or(
+                "This branch is set to be pushed to something that isn't one of the project's \
+                 remotes. Push it from the computer.",
+            )?;
+        // The branch goes on following what it does, as with Git's own push.
+        let remote_ref = ValidatedRefName::parse(format!("refs/remotes/{configured}/{own}"))
+            .map_err(
+                |_| "The branch's name can't be used from the phone. Go on at the computer.",
+            )?;
+        return Ok(Place {
+            target: PushTarget::Upstream {
+                remote: remote.name.clone(),
+                remote_ref,
+            },
+            remote: remote.name.clone(),
+            branch: own.to_owned(),
+        });
+    }
+    let remote = match snapshot.remotes.as_slice() {
+        [] => return Err("The project has no remote to push to.".into()),
+        [only] => only,
+        several => several
+            .iter()
+            .find(|remote| remote.name == "origin")
+            .ok_or("The project has several remotes. Push this branch once from the computer to choose one.")?,
+    };
+    Ok(Place {
+        target: PushTarget::SetUpstream {
+            remote: remote.name.clone(),
+            remote_branch: standing.branch.clone(),
+        },
+        remote: remote.name.clone(),
+        branch: own.to_owned(),
+    })
+}
+
 /// The commit of everything changed in the checkout.
 fn commit_offer(standing: &Standing) -> Option<api::CommitOffer> {
     let entries = &standing.snapshot.status.entries;
@@ -884,20 +1186,30 @@ fn commit_offer(standing: &Standing) -> Option<api::CommitOffer> {
     } else {
         Vec::new()
     };
-    let more = files.len().saturating_sub(MAX_FILES);
-    files.truncate(MAX_FILES);
-    // Never offered alone when it can't be shown whole.
-    if staged.len() > MAX_FILES {
-        staged.clear();
-    }
+    let more_files = hold(&mut files);
+    let first_staged = match hold(&mut staged) {
+        0 => None,
+        more_files => Some(api::FirstStaged {
+            files: std::mem::take(&mut staged),
+            more_files,
+        }),
+    };
     let head = standing.head.as_ref().map(Oid::as_str);
     Some(api::CommitOffer {
         seen: digest(&("commit", standing.branch.as_str(), head, entries)),
         branch: standing.branch.as_str().to_owned(),
         files,
-        more_files: u32::try_from(more).unwrap_or(u32::MAX),
+        more_files,
         staged,
+        first_staged,
     })
+}
+
+/// Holds `files` to [`MAX_FILES`], and says how many that leaves out.
+fn hold(files: &mut Vec<api::FileChange>) -> u32 {
+    let more = files.len().saturating_sub(MAX_FILES);
+    files.truncate(MAX_FILES);
+    u32::try_from(more).unwrap_or(u32::MAX)
 }
 
 /// Every path `entries` change, both of a rename's.
@@ -912,6 +1224,24 @@ fn paths(entries: &[ChangedPath]) -> BTreeSet<&RepoPath> {
             [Some(&entry.path), from]
         })
         .flatten()
+        .collect()
+}
+
+/// The object each path `entries` have staged is staged as, `None` for one
+/// that is deleted.
+fn staged_objects(entries: &[ChangedPath]) -> BTreeMap<&RepoPath, Option<&str>> {
+    entries
+        .iter()
+        .filter(|entry| entry.area == ChangeArea::Staged)
+        .flat_map(|entry| {
+            let from = entry
+                .old_path
+                .as_ref()
+                .filter(|_| entry.kind == ChangeKind::Renamed)
+                .map(|path| (path, None));
+            from.into_iter()
+                .chain([(&entry.path, entry.index_oid.as_deref())])
+        })
         .collect()
 }
 
@@ -944,33 +1274,28 @@ fn base_branch(remotes: &[RemoteRecord], base: &str) -> String {
     split_remote(remotes, base).map_or_else(|| base.to_owned(), |(_, branch)| branch)
 }
 
-/// Where a push to `remote` goes, without what signs it in.
-fn push_address(remote: &RemoteRecord) -> Option<String> {
-    let address = remote.push_url.as_deref().or(remote.fetch_url.as_deref())?;
+/// `address`, which a push goes to, without what signs it in.
+fn shown_address(address: &str) -> String {
     if let Some(key) = remote_repository_key(address) {
-        return Some(key.gh_selector());
+        return key.gh_selector();
     }
     if address.contains("://") {
         let Ok(url) = Url::parse(address) else {
-            return Some("an address that can't be read".into());
+            return "an address that can't be read".into();
         };
         let port = url
             .port()
             .map(|port| format!(":{port}"))
             .unwrap_or_default();
-        return Some(format!(
-            "{}{port}{}",
-            url.host_str().unwrap_or_default(),
-            url.path()
-        ));
+        return format!("{}{port}{}", url.host_str().unwrap_or_default(), url.path());
     }
     // `user@host:path`, or a path on this computer.
     match address.split_once(':') {
         Some((host, path)) if !host.contains('/') => {
             let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
-            Some(format!("{host}:{path}"))
+            format!("{host}:{path}")
         }
-        _ => Some(address.to_owned()),
+        _ => address.to_owned(),
     }
 }
 

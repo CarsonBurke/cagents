@@ -4615,6 +4615,67 @@ fn row_selection_is_explicit_and_delete_targets_the_focused_row_unless_selected(
     );
 }
 
+/// Resting on one of a row's actions opens that action's tooltip alone.
+/// Beside it, the row's own opens.
+#[test]
+fn a_row_and_its_actions_show_one_tooltip_at_a_time() {
+    use cosmic::iced::{
+        Event, Point, Rectangle,
+        advanced::{Shell, clipboard},
+        mouse, window,
+    };
+    use std::time::{Duration, Instant};
+    let control = |name: &'static str, width: f32| {
+        crate::interaction::tooltip(
+            button::custom(design::body(name))
+                .name(name)
+                .width(width)
+                .height(32)
+                .on_press(SidebarAction::OpenRepositoryPicker),
+            name,
+        )
+    };
+    let renderer = headless_renderer();
+    let mut element = RowInteraction::actions(
+        control("Collapse", 200.0),
+        widget::container(control("Discard", 32.0))
+            .align_right(Length::Fill)
+            .into(),
+        0.0,
+    );
+    let mut tree = Tree::new(&element);
+    let viewport = Rectangle::with_size(Size::new(200.0, 32.0));
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, viewport.size()),
+    );
+    let mut now = Instant::now();
+    let mut rest = |at: Point| {
+        now += Duration::from_secs(2);
+        for event in [
+            Event::Mouse(mouse::Event::CursorMoved { position: at }),
+            Event::Window(window::Event::RedrawRequested(now)),
+        ] {
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Available(at),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut Vec::new()),
+                &viewport,
+            );
+        }
+        let open = |child: usize| crate::interaction::open_tooltips(&tree.children[child]);
+        (open(0), open(1))
+    };
+    assert_eq!(rest(Point::new(20.0, 16.0)), (1, 0), "on the row");
+    assert_eq!(rest(Point::new(184.0, 16.0)), (0, 1), "on its action");
+    assert_eq!(rest(Point::new(20.0, 16.0)), (1, 0), "back on the row");
+}
+
 #[test]
 fn a_row_without_focus_pointer_or_menu_leaves_keys_alone() {
     use cosmic::iced::{
@@ -7073,6 +7134,178 @@ fn staging_goes_on_from_the_changed_files_to_the_new_ones() {
     assert_eq!(panel.space(&source(&[])), Some(("stage", "new.rs".into())));
 }
 
+/// The control with the keyboard, by its ID.
+#[derive(Default)]
+struct FocusedId(Option<Id>);
+
+impl cosmic::iced::advanced::widget::Operation for FocusedId {
+    fn traverse(
+        &mut self,
+        operate: &mut dyn FnMut(&mut dyn cosmic::iced::advanced::widget::Operation),
+    ) {
+        operate(self);
+    }
+    fn focusable(
+        &mut self,
+        id: Option<&Id>,
+        _bounds: cosmic::iced::Rectangle,
+        state: &mut dyn cosmic::iced::advanced::widget::operation::Focusable,
+    ) {
+        if state.is_focused() {
+            self.0 = id.cloned();
+        }
+    }
+}
+
+impl PanelKeys {
+    /// Puts the keyboard on the control named `id`.
+    fn focus_control(&mut self, source: &SourceControlModel, id: &Id) {
+        use cosmic::iced::advanced::widget::operation::focusable;
+        self.show(source, Some(&mut focusable::focus::<()>(id.clone())), &[]);
+        assert_eq!(self.focused_id(source).as_ref(), Some(id));
+    }
+
+    fn focused_id(&mut self, source: &SourceControlModel) -> Option<Id> {
+        let mut found = FocusedId::default();
+        self.show(source, Some(&mut found), &[]);
+        found.0
+    }
+
+    /// Offers to undo the discard of `path`.
+    fn offer_undo(&mut self, path: &str) {
+        self.state.offer_discard_undo(
+            &main_key(),
+            SavedDiscard {
+                recovery: path.into(),
+                paths: vec![repo_path(path)],
+            },
+        );
+    }
+
+    fn withdraw_undo(&mut self, path: &str) {
+        self.state.apply(&SidebarAction::DismissDiscardUndo {
+            key: main_key(),
+            recovery: path.into(),
+        });
+    }
+
+    /// The file in `area` whose row has the keyboard is `path`.
+    fn assert_on(&mut self, source: &SourceControlModel, area: ChangeArea, path: &str) {
+        let expected = change_row_mark(
+            &source.key,
+            PanelSection::for_area(area),
+            crate::interaction::RowKind::Item,
+            repo_path(path),
+        );
+        let focused = self.focused(source).map(|row| row.mark);
+        assert_eq!(focused, Some(expected), "{path}");
+    }
+}
+
+fn undo_control() -> Id {
+    worktree_panel::discard_undo_id(PanelScope::Standalone, &main_key())
+}
+
+/// Undo keeps the keyboard while the file is put back, and the file's row has
+/// it once the list shows it, which is after the offer has gone.
+#[test]
+fn undoing_a_discard_puts_the_keyboard_on_the_restored_file() {
+    use cosmic::iced::keyboard::{Key, key::Named};
+    #[derive(Clone, Copy)]
+    enum Then {
+        Waits,
+        PressesAKey,
+        LeavesThePanel,
+    }
+    for then in [Then::Waits, Then::PressesAKey, Then::LeavesThePanel] {
+        let mut source = changed_files(&[], &["a.rs", "c.rs"]);
+        let mut panel = PanelKeys::new();
+        panel.offer_undo("b.rs");
+        panel.focus_control(&source, &undo_control());
+        let asked = panel.press(&source, Key::Named(Named::Enter));
+        assert!(
+            matches!(&*asked, [SidebarAction::UndoDiscard { .. }]),
+            "{asked:?}"
+        );
+        source.set_mutation(Some(MutationKind::RestoreDiscarded));
+        assert_eq!(panel.focused_id(&source), Some(undo_control()));
+
+        panel.withdraw_undo("b.rs");
+        source.set_mutation(None);
+        panel.assert_on(&source, ChangeArea::Unstaged, "a.rs");
+        match then {
+            Then::Waits => {}
+            Then::PressesAKey => drop(panel.press(&source, Key::Character("x".into()))),
+            Then::LeavesThePanel => {
+                use cosmic::iced::advanced::widget::operation::focusable;
+                let elsewhere = &mut focusable::focus::<()>(Id::new("elsewhere"));
+                panel.show(&source, Some(elsewhere), &[]);
+            }
+        }
+        let source = changed_files(&[], &["a.rs", "b.rs", "c.rs"]);
+        match then {
+            Then::Waits => panel.assert_on(&source, ChangeArea::Unstaged, "b.rs"),
+            Then::PressesAKey => panel.assert_on(&source, ChangeArea::Unstaged, "a.rs"),
+            Then::LeavesThePanel => assert_eq!(panel.focused_id(&source), None),
+        }
+    }
+}
+
+#[test]
+fn dismissing_an_offer_puts_the_keyboard_on_the_row_that_had_it() {
+    use cosmic::iced::keyboard::{Key, key::Named};
+    let dismiss = Id::new(format!(
+        "panel.discard-undo.dismiss.{}",
+        main_key().worktree_id
+    ));
+    let source = changed_files(&["s.rs"], &["a.rs", "c.rs"]);
+    let mut panel = PanelKeys::new();
+    panel.offer_undo("older.rs");
+    panel.offer_undo("b.rs");
+    panel.focus(&source, ChangeArea::Unstaged, "c.rs", 0);
+    panel.focus_control(&source, &dismiss);
+    for action in panel.press(&source, Key::Named(Named::Enter)) {
+        panel.state.apply(&action);
+    }
+    // The offer behind it is another one, which the same key pressed twice
+    // must not dismiss.
+    assert!(panel.state.discard_undo(&main_key()).is_some());
+    panel.assert_on(&source, ChangeArea::Unstaged, "c.rs");
+
+    // With no file listed, the open view's tab stands in.
+    let clean = changed_files(&[], &[]);
+    let mut panel = PanelKeys::new();
+    panel.offer_undo("b.rs");
+    panel.focus_control(&clean, &dismiss);
+    panel.withdraw_undo("b.rs");
+    assert_eq!(
+        panel.focused_id(&clean).as_ref(),
+        Some(clean.chrome.changes_tab_id(ChangesTab::Changes))
+    );
+}
+
+#[test]
+fn a_cancelled_command_hands_the_keyboard_back_to_the_rows_as_it_ends() {
+    let cancel = PanelScope::Standalone.entity("panel.mutation.cancel", main_key().worktree_id);
+    let idle = changed_files(&["s.rs"], &["a.rs", "c.rs"]);
+    for moves in [false, true] {
+        let mut source = idle.clone();
+        source.set_mutation(Some(MutationKind::Fetch));
+        source.set_mutation_wait(MutationWait::Long { cancellable: true });
+        let mut panel = PanelKeys::new();
+        panel.focus(&source, ChangeArea::Unstaged, "a.rs", 0);
+        panel.focus_control(&source, &cancel);
+        source.set_mutation_wait(MutationWait::Cancelling);
+        assert_eq!(panel.focused_id(&source).as_ref(), Some(&cancel));
+        if moves {
+            panel.focus(&source, ChangeArea::Staged, "s.rs", 0);
+            panel.assert_on(&idle, ChangeArea::Staged, "s.rs");
+        } else {
+            panel.assert_on(&idle, ChangeArea::Unstaged, "a.rs");
+        }
+    }
+}
+
 #[test]
 fn space_unstages_one_file_after_another() {
     let source = changed_files(&["a.rs", "b.rs"], &["c.rs"]);
@@ -7518,6 +7751,64 @@ fn amending_offers_the_last_message_and_never_replaces_a_typed_one() {
     assert_eq!(state.commit_message(), "mine");
 }
 
+/// A window saves each checkout's message as it was written, and the one that
+/// comes back has it there. What Git wrote is read again instead.
+#[test]
+fn commit_messages_come_back_for_the_checkout_they_were_written_for() {
+    let model = panel_model();
+    let mut state = panel_state(&model);
+    assert!(state.unsent_commits().is_empty());
+    let mut merging = SourceControlModel::ready(main_key(), &snapshot());
+    merging.operation = Some(merge_in_progress(Some("Merge branch 'side'")));
+    state.adopt_operation_message(&merging);
+    assert_eq!(state.commit_message(), "Merge branch 'side'");
+    assert!(state.unsent_commits().is_empty(), "still Git's own");
+    state.apply(&SidebarAction::CommitMessageChanged {
+        key: main_key(),
+        message: "Merge side\n\nKeeps both.".into(),
+    });
+    state.sync_active_worktree(&model, &focus_on(&fix_key()));
+    let mut last = SourceControlModel::ready(fix_key(), &snapshot());
+    last.head_oid = Some("1".repeat(40).into());
+    state.apply(&SidebarAction::AmendChanged {
+        key: fix_key(),
+        amend: true,
+    });
+    assert!(state.wants_amended_message(&last).is_some());
+    state.apply(&SidebarAction::CommitMessageChanged {
+        key: fix_key(),
+        message: "Reworded".into(),
+    });
+    let saved = state.unsent_commits();
+    assert_eq!(saved.len(), 2);
+
+    let mut back = SidebarState::default();
+    back.restore_unsent_commits(saved.clone());
+    back.sync_active_worktree(&model, &focus_on(&main_key()));
+    assert_eq!(back.commit_message(), "Merge side\n\nKeeps both.");
+    assert_eq!(back.commit_draft_for(&main_key()).subject, "Merge side");
+    back.adopt_operation_message(&merging);
+    assert_eq!(back.commit_message(), "Merge side\n\nKeeps both.");
+    assert_eq!(back.unsent_commits(), saved);
+
+    back.sync_active_worktree(&model, &focus_on(&fix_key()));
+    assert_eq!(back.commit_message(), "Reworded");
+    assert_eq!(
+        back.amended_commit(&fix_key()),
+        last.head_oid.as_deref(),
+        "it still amends the commit it was written for"
+    );
+    assert_eq!(back.wants_amended_message(&last), None);
+    let revision = back
+        .submitted_commit_revision(&fix_key(), "Reworded", true)
+        .unwrap();
+    back.clear_submitted_commit(&fix_key(), revision);
+    assert_eq!(
+        back.unsent_commits().into_keys().collect::<Vec<_>>(),
+        [main_key().canonical_path]
+    );
+}
+
 #[test]
 fn a_message_read_to_amend_never_reaches_another_commit() {
     let key = main_key();
@@ -7625,6 +7916,60 @@ fn a_group_command_leaves_out_the_rows_already_clicked() {
     );
     source.set_index_clicks(clicked(&["a.rs", "b.rs"]));
     assert_eq!(stage_all(&source), []);
+}
+
+/// A discard of the whole group leaves alone the files the person has just
+/// asked to stage, which it would throw away. Their rows say so until Git is
+/// read again, after the staging itself has ended.
+#[test]
+fn a_discard_leaves_out_what_is_being_staged_or_unstaged() {
+    let mut source = changed_files(&[], &["a.rs", "b.rs"]);
+    let discard = SidebarAction::ChangeGroup {
+        key: source.key.clone(),
+        area: ChangeArea::Unstaged,
+        command: ChangeGroupCommand::Discard,
+    };
+    let discarded = |source: &SourceControlModel| match resolve_group_command(source, &discard) {
+        Some(SidebarAction::RequestDiscard { request, .. }) => {
+            assert!(!request.confirmed && request.untracked.is_empty());
+            request
+                .tracked
+                .into_iter()
+                .map(|selection| selection.path)
+                .collect()
+        }
+        other => {
+            assert!(other.is_none(), "{other:?}");
+            Vec::new()
+        }
+    };
+    assert_eq!(discarded(&source), [repo_path("a.rs"), repo_path("b.rs")]);
+
+    let click = |source: &mut SourceControlModel, unstage, path: &str| {
+        let mut clicks = IndexClicks::default();
+        clicks.extend(unstage, [repo_path(path)]);
+        source.set_index_clicks(Some(Arc::new(clicks)));
+        source.settle_index_clicks();
+    };
+    click(&mut source, false, "a.rs");
+    assert!(!source.busy(), "the staging has ended");
+    assert_eq!(discarded(&source), [repo_path("b.rs")]);
+    click(&mut source, false, "b.rs");
+    assert_eq!(discarded(&source), []);
+
+    // Partly staged: what was unstaged is back in the file, but this row
+    // doesn't show it yet.
+    let mut source = changed_files(&["a.rs"], &["a.rs", "b.rs"]);
+    let offers_discard = |source: &SourceControlModel| {
+        let row = &source.group(ChangeArea::Unstaged).unwrap().rows()[0];
+        worktree_panel::row_commands(source, ChangeArea::Unstaged, row, false)
+            .iter()
+            .any(|command| matches!(command.action, Some(SidebarAction::RequestDiscard { .. })))
+    };
+    assert!(offers_discard(&source));
+    click(&mut source, true, "a.rs");
+    assert_eq!(discarded(&source), [repo_path("b.rs")]);
+    assert!(!offers_discard(&source));
 }
 
 #[test]
@@ -12830,6 +13175,8 @@ fn rows_out_of_view_let_frame_broadcasts_pass() {
     );
 
     let over_scrolled = mouse::Cursor::Available(Point::new(10.0, 1010.0));
+    // The row the pointer moved over asked whether it was on an action.
+    drop(Logs::take(&logs.queries));
     let _ = list.as_widget().mouse_interaction(
         tree,
         Layout::new(&node),
@@ -16012,6 +16359,21 @@ fn folder_git_status_counts_removed_paths_and_preserves_path_bytes() {
     );
 }
 
+/// A folder says what it holds with a dot, but a conflict in it with the
+/// letter a conflicted file has, which needs no color to be told apart.
+#[test]
+fn a_folder_with_a_conflict_has_its_letter() {
+    let texts = |status| {
+        drawn_texts(tree_git_mark(status, true), 100.0)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(texts(TreeGitStatus::Conflicted), ["U"]);
+    assert!(texts(TreeGitStatus::Modified).is_empty());
+    assert!(texts(TreeGitStatus::Untracked).is_empty());
+}
+
 #[test]
 fn a_file_changed_in_several_ways_shows_the_most_telling_one() {
     use ChangeArea::{Conflict, Staged, Unstaged, Untracked};
@@ -17191,7 +17553,15 @@ fn a_discard_offers_undo_until_its_files_are_back() {
     );
     assert!(said(&state, &source).contains(&"Discarded a.rs.".to_owned()));
 
-    state.apply(&SidebarAction::DismissDiscardUndo { key: key.clone() });
+    // One already gone, as a second press of the same key asks, takes no other
+    // with it.
+    let dismiss = |recovery: &str| SidebarAction::DismissDiscardUndo {
+        key: key.clone(),
+        recovery: recovery.into(),
+    };
+    state.apply(&dismiss("second"));
+    assert!(state.discard_undo(&key).is_some());
+    state.apply(&dismiss("first"));
     assert!(state.discard_undo(&key).is_none());
 }
 

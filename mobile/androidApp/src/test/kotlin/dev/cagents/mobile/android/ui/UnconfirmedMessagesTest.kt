@@ -66,7 +66,7 @@ class UnconfirmedMessagesTest {
     /** The app as it starts, with what an earlier one left on the phone. */
     private fun TestScope.app(computer: String = DESK): App {
         val writer = StandardTestDispatcher(testScheduler)
-        val drafts = Drafts(DraftStore(dir), this, current = { computer }, writer = writer)
+        val drafts = Drafts(DraftStore(dir), this, known = { it == computer }, writer = writer)
         val messages = UnconfirmedMessages(SendsUnderWay(store, this, { now }, writer), drafts, { "key ${++keys}" }, { now }, writer, said::add)
         messages.load(computer)
         return App(messages, drafts)
@@ -157,6 +157,21 @@ class UnconfirmedMessagesTest {
         assertTrue(app.only.maybeSent)
         assertFalse(app.only.askable)
         assertEquals(Draft("hello"), kept())
+    }
+
+    @Test
+    fun aMessageOnlyItsChatsNoteToldOfIsSaidElsewhereOnceNobodyCanTell() = runTest {
+        for (noteIn in listOf(S, "another", null)) {
+            said.clear()
+            val app = app()
+            val key = app.begin(Draft("hello"))
+            app.messages.goes(key, "service")
+            app.messages.lost(key, told = true, noted = true)
+            app.messages.noteIn = noteIn
+            app.messages.resolve { _, _ -> MessageOutcome.Unknown }
+            assertEquals(if (noteIn == S) 0 else 1, said.size, "with the note of $noteIn showing")
+            app.messages.dismiss(key)
+        }
     }
 
     @Test
@@ -404,6 +419,7 @@ class UnconfirmedMessagesTest {
     @Test
     fun oldMessagesAreForgottenAndAnotherComputersAreItsOwn() = runTest {
         app().begin(Draft("hello"))
+        // Another computer's is neither shown there nor lost.
         assertEquals(emptyList(), app("laptop").left)
         advanceUntilIdle()
         assertEquals(1, app().left.size, "another computer's stays for when it shows")
