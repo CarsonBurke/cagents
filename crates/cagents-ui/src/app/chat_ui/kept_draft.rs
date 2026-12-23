@@ -117,7 +117,7 @@ impl Cagents {
             ),
         };
         if runtime.is_none()
-            && sending.is_none()
+            && sending != Some(SentAfter::Different)
             && attachments.is_empty()
             && let Some(delivery) = self.chat_ui.draft_deliveries.get(&card)
             && delivery.matches_draft(&text)
@@ -131,7 +131,7 @@ impl Cagents {
             text = if text.is_empty() {
                 held.text.clone()
             } else {
-                sending = None;
+                sending = sending.map(|_| SentAfter::Unseen);
                 format!("{}\n{text}", held.text)
             };
         }
@@ -143,7 +143,7 @@ impl Cagents {
                 .chain((!text.is_empty()).then_some(text.as_str()))
                 .collect::<Vec<_>>()
                 .join("\n");
-            sending = None;
+            sending = sending.map(|_| SentAfter::Unseen);
             let mut kept: Vec<_> = held
                 .iter()
                 .flat_map(|prompt| prompt.attachments.iter().cloned())
@@ -739,11 +739,11 @@ impl Cagents {
             checkpoint.confirmed_waiting = final_queue.take();
             draft.restored_queue = None;
         }
-        if !draft.text.is_empty() {
+        if !draft.text.is_empty() || !draft.attachments.is_empty() {
             self.chat_ui.draft_deliveries.remove(&closed);
             self.chat_ui.sending_on_close.remove(&closed);
             if draft.sending {
-                match draft.sent_after {
+                let unplaced = match draft.sent_after {
                     SentAfter::Same(anchor) => {
                         let delivery = match self.card_state(closed).map(|state| &state.kind) {
                             Some(CardKind::Chat(session)) if draft.attachments.is_empty() => {
@@ -751,15 +751,22 @@ impl Cagents {
                             }
                             _ => None,
                         };
-                        if let Some(delivery) = delivery {
-                            self.chat_ui.draft_deliveries.insert(closed, delivery);
+                        match delivery {
+                            Some(delivery) => {
+                                self.chat_ui.draft_deliveries.insert(closed, delivery);
+                                None
+                            }
+                            None => Some(SentAfter::Unseen),
                         }
                     }
-                    after => {
-                        self.chat_ui.sending_on_close.insert(closed, after);
-                    }
+                    after => Some(after),
+                };
+                if let Some(after) = unplaced {
+                    self.chat_ui.sending_on_close.insert(closed, after);
                 }
             }
+        }
+        if !draft.text.is_empty() {
             self.chat_ui.drafts.insert(closed, draft.text);
         }
         if !draft.attachments.is_empty() {
@@ -951,6 +958,18 @@ impl Runtime {
             .or_else(|| {
                 self.pending_draft_delivery(&text, &attachments)
                     .map(|delivery| SentAfter::Same(delivery.anchor.clone()))
+            })
+            // Nothing can find the message in the conversation, but it may
+            // be there all the same.
+            .or_else(|| {
+                self.commands
+                    .draft_may_have_gone(first.is_some())
+                    .then_some(SentAfter::Unseen)
+            })
+            .or_else(|| {
+                self.may_have_arrived()
+                    .then(|| self.draft_in_doubt())
+                    .flatten()
             });
         (text, attachments, sending)
     }
@@ -1366,6 +1385,11 @@ mod tests {
                 if arrived { "" } else { "run the migration" },
                 "arrived {arrived}"
             );
+            assert_eq!(
+                chat_runtime(&app, reopened).composer_note(),
+                (!arrived).then_some(composer_note::MAY_HAVE_ARRIVED),
+                "back in the composer, it says that it may have arrived"
+            );
         }
     }
 
@@ -1400,7 +1424,74 @@ mod tests {
                 },
                 "arrived {arrived}"
             );
+            assert_eq!(
+                chat_runtime(&app, reopened).may_have_arrived(),
+                !arrived,
+                "what was written later was never sent"
+            );
         }
+    }
+
+    /// A message with a file can't be found in the conversation by its words,
+    /// so it comes back saying it may have arrived. That holds through
+    /// another restart, and ends with the draft.
+    #[test]
+    fn a_message_with_a_file_still_being_sent_says_it_may_have_arrived() {
+        let project = tempfile::tempdir().unwrap();
+        let notes = project.path().join("notes.txt");
+        std::fs::write(&notes, "notes").unwrap();
+        let file = Attachment::file(&notes);
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_in(&mut app, Provider::Claude, project.path(), Some("kept"));
+        write(&mut app, card, "read this");
+        let target = chat_runtime(&app, card).target;
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .replace_attachments(vec![file.clone()]);
+        submit(&mut app, card);
+        assert!(chat_runtime(&app, card).commands.in_flight().is_some());
+        close(&mut app, card);
+        let kept = &app.durable.kept_chat_drafts[&card];
+        assert!(kept.sending);
+        assert_eq!(kept.sent_after, SentAfter::Unseen);
+
+        let reopened = reopen_with(&mut app, card, vec![user_said("u-1", "read this")]);
+        let runtime = chat_runtime(&app, reopened);
+        assert_eq!(runtime.composer.text().trim_end(), "read this");
+        assert_eq!(runtime.attachments, [file]);
+        assert!(runtime.may_have_arrived());
+        let saved = app.persistent_workspace();
+        assert_eq!(saved.chat_drafts_sending[&reopened], SentAfter::Unseen);
+        let mut restored = restart_with_saved_draft(&saved, project.path());
+        assert_eq!(
+            restored.persistent_workspace().chat_drafts_sending,
+            saved.chat_drafts_sending
+        );
+
+        let target = chat_runtime(&app, reopened).target;
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.replace_draft(text_editor::Content::new());
+        runtime.replace_attachments(Vec::new());
+        write(&mut app, reopened, "something else");
+        assert!(!chat_runtime(&app, reopened).may_have_arrived());
+        assert!(app.persistent_workspace().chat_drafts_sending.is_empty());
+    }
+
+    /// A window that stops while a new chat's first message is on its way
+    /// saved it as the draft. The next window says it may have arrived.
+    #[test]
+    fn a_first_message_on_its_way_is_saved_as_one_that_may_have_arrived() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = chat_sending_its_first_message(&mut app);
+        assert!(
+            app.persistent_workspace().chat_drafts_sending.is_empty(),
+            "nothing has it before its conversation is there"
+        );
+        super::super::tests::attach_start(&mut app, card, Some("first"));
+        assert!(chat_runtime(&app, card).commands.first_prompt_going());
+        let saved = app.persistent_workspace();
+        assert_eq!(saved.chat_drafts[&card].trim(), "hello");
+        assert_eq!(saved.chat_drafts_sending[&card], SentAfter::Different);
     }
 
     /// A message that may have arrived says so after a restart, and after

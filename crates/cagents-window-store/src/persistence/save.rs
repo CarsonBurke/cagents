@@ -157,6 +157,11 @@ pub(super) fn save_workspace_transaction(
         &format!("workspace:{workspace_id}:navigation:chat_draft_deliveries"),
         &ordered_map_json(&state.chat_draft_deliveries)?,
     )?;
+    set_metadata(
+        transaction,
+        &format!("workspace:{workspace_id}:navigation:chat_drafts_sending"),
+        &ordered_map_json(&state.chat_drafts_sending)?,
+    )?;
     // Only an open chat can come back to show what its provider held.
     let open_chats = open_chat_sessions(&state.cards);
     let models = state

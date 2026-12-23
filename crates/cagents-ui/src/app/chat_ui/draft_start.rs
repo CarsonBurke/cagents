@@ -3248,6 +3248,20 @@ impl Cagents {
         let saved = (carries_held && handle.is_some())
             .then(|| self.save_held_as_going(target.card))
             .flatten();
+        // A save made while it was written has the message as a draft. The
+        // next window only offers that, so nothing waits for it to be put
+        // right, but it should say that the message may have arrived.
+        if saved.is_none()
+            && dispatch.delivery.is_some()
+            && handle.is_some()
+            && (self.durable.chat_drafts.contains_key(&target.card)
+                || self
+                    .durable
+                    .chat_draft_attachments
+                    .contains_key(&target.card))
+        {
+            self.save_snapshot();
+        }
         run_chat_command(target, dispatch, handle, saved)
     }
 

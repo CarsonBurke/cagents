@@ -291,6 +291,7 @@ pub struct WorkspaceManifest {
     pub chat_drafts: HashMap<CardId, String>,
     pub chat_draft_attachments: HashMap<CardId, Vec<crate::chat::Attachment>>,
     pub chat_draft_deliveries: HashMap<CardId, crate::model::ChatDraftDelivery>,
+    pub chat_drafts_sending: HashMap<CardId, crate::model::SentAfter>,
     pub chat_draft_models: HashMap<CardId, crate::model::ChatDraftModel>,
     pub chat_waiting_messages: HashMap<CardId, crate::model::SavedQueue>,
     pub chat_update_held: HashMap<CardId, Vec<crate::model::UpdateHeldPrompt>>,
@@ -2621,6 +2622,7 @@ impl StateStore {
             chat_drafts: manifest.chat_drafts,
             chat_draft_attachments: manifest.chat_draft_attachments,
             chat_draft_deliveries: manifest.chat_draft_deliveries,
+            chat_drafts_sending: manifest.chat_drafts_sending,
             chat_draft_models: manifest.chat_draft_models,
             chat_waiting_messages: manifest.chat_waiting_messages,
             chat_update_held: manifest.chat_update_held,
@@ -2658,6 +2660,11 @@ impl StateStore {
                     .chat_draft_attachments
                     .get(id)
                     .is_none_or(Vec::is_empty)
+        });
+        state.chat_drafts_sending.retain(|id, _| {
+            open_chats.contains_key(id)
+                && (state.chat_drafts.contains_key(id)
+                    || state.chat_draft_attachments.contains_key(id))
         });
 
         state

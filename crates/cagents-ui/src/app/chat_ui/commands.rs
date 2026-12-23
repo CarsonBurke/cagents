@@ -1551,6 +1551,28 @@ impl Commands {
         }
     }
 
+    /// Whether a draft's first message is on its way.
+    pub(super) fn first_prompt_going(&self) -> bool {
+        self.in_flight
+            .as_ref()
+            .is_some_and(|pending| pending.queued == Some(QueuedStep::Prompt))
+    }
+
+    /// Whether a message on its way goes back to the draft as the chat is
+    /// left, a draft's first one only to `include_first`. Unlike
+    /// [`Self::sending_draft`], it may have no words, or be held follow-ups.
+    pub(super) fn draft_may_have_gone(&self, include_first: bool) -> bool {
+        (include_first && self.first_prompt_going())
+            || self.in_flight.as_ref().is_some_and(|pending| {
+                (!pending.followups.is_empty()
+                    || pending
+                        .outgoing
+                        .as_ref()
+                        .is_some_and(|outgoing| !outgoing.arrived))
+                    && pending.left_unconfirmed(Leaving::Chat).is_none()
+            })
+    }
+
     /// The anchor for a send `abandon` puts back in the composer. A retry
     /// instead goes back to the unconfirmed messages.
     pub(super) fn reconnecting_draft_position(&self) -> Option<SentAfter> {

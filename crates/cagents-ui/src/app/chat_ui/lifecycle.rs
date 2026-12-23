@@ -655,6 +655,13 @@ impl Cagents {
             .filter(|(card, _)| open_cards.contains(card))
             .map(|(card, delivery)| (*card, delivery.clone()))
             .collect::<HashMap<_, _>>();
+        let mut chat_drafts_sending = self
+            .chat_ui
+            .sending_on_close
+            .iter()
+            .filter(|(card, _)| open_cards.contains(card))
+            .map(|(card, after)| (*card, after.clone()))
+            .collect::<HashMap<_, _>>();
         // What an earlier window saved and no chat has taken yet stays saved.
         let mut chat_update_held = self
             .chat_ui
@@ -705,6 +712,14 @@ impl Cagents {
                 chat_draft_deliveries.insert(*card, delivery.clone());
             } else {
                 chat_draft_deliveries.remove(card);
+            }
+            match runtime.draft_in_doubt() {
+                Some(after) if !draft.is_empty() || !attachments.is_empty() => {
+                    chat_drafts_sending.insert(*card, after);
+                }
+                _ => {
+                    chat_drafts_sending.remove(card);
+                }
             }
             if attachments.is_empty() {
                 chat_draft_attachments.remove(card);
@@ -787,6 +802,9 @@ impl Cagents {
         }
         if chat_draft_deliveries != self.durable.chat_draft_deliveries {
             Arc::make_mut(&mut self.durable).chat_draft_deliveries = chat_draft_deliveries;
+        }
+        if chat_drafts_sending != self.durable.chat_drafts_sending {
+            Arc::make_mut(&mut self.durable).chat_drafts_sending = chat_drafts_sending;
         }
         if chat_waiting_messages != self.durable.chat_waiting_messages {
             Arc::make_mut(&mut self.durable).chat_waiting_messages = chat_waiting_messages;
@@ -1821,6 +1839,10 @@ impl Cagents {
                         .is_some_and(|text| delivery.matches_draft(text))
             });
 
+        // Told until the conversation shows the message, just below or later.
+        if sending_on_close.is_some() || delivery.is_some() {
+            runtime.note_may_have_arrived();
+        }
         let selection = self.chat_ui.recovered_draft_selections.remove(&card);
         if let Some(draft) = self.chat_ui.drafts.remove(&card)
             && !draft.is_empty()
@@ -2000,6 +2022,7 @@ impl Cagents {
             }
         }
         let delivery = self.chat_ui.draft_deliveries.remove(&from);
+        let sending = self.chat_ui.sending_on_close.remove(&from);
         let text = self.chat_ui.drafts.remove(&from);
         let attachments = self.chat_ui.draft_attachments.remove(&from);
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&to) {
@@ -2008,6 +2031,9 @@ impl Cagents {
             }
             if let Some(attachments) = attachments {
                 runtime.replace_attachments(attachments);
+            }
+            if sending.is_some() || delivery.is_some() {
+                runtime.note_may_have_arrived();
             }
             if let Some(delivery) = delivery.filter(|delivery| {
                 delivery.matches_session(&runtime.session)
@@ -2027,6 +2053,9 @@ impl Cagents {
         }
         if let Some(attachments) = attachments {
             self.chat_ui.draft_attachments.insert(to, attachments);
+        }
+        if let Some(sending) = sending {
+            self.chat_ui.sending_on_close.insert(to, sending);
         }
     }
 
@@ -2155,6 +2184,20 @@ impl Cagents {
                 self.chat_ui.draft_deliveries.insert(card, delivery.clone());
             } else {
                 self.chat_ui.draft_deliveries.remove(&card);
+            }
+            let doubt = runtime.draft_in_doubt().or_else(|| {
+                runtime
+                    .commands
+                    .draft_may_have_gone(true)
+                    .then_some(SentAfter::Unseen)
+            });
+            match doubt {
+                Some(after) => {
+                    self.chat_ui.sending_on_close.insert(card, after);
+                }
+                None => {
+                    self.chat_ui.sending_on_close.remove(&card);
+                }
             }
 
             if attachments.is_empty() {

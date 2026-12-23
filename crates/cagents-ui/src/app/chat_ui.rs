@@ -1355,6 +1355,9 @@ impl State {
         state
             .draft_deliveries
             .clone_from(&workspace.chat_draft_deliveries);
+        state
+            .sending_on_close
+            .clone_from(&workspace.chat_drafts_sending);
         if !workspace.pending_chat_pane_removals.is_empty() {
             state
                 .hidden_returns
