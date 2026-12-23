@@ -226,7 +226,7 @@ For an automatic Claude or Codex chat, the next unsent message can switch
 accounts between turns. An agent's chat is automatic unless its launch or its
 project named an account; one started before cagents recorded this stays put.
 The daemon fences the exact idle actor, transfers only that conversation's
-history to the alternate home, and requires the provider to confirm the same
+transcript to the alternate home, and requires the provider to confirm the same
 conversation before saving the change and sending the untouched message. Busy
 conversations, queued work, approvals and other live owners prevent switching.
 A background subagent that is still running, or waiting on its own background
@@ -237,9 +237,9 @@ Missing, divergent or unsupported history pauses the switch and preserves the
 unsent message and original saved conversation. Omp handles its own account
 rotation. Shell terminals retain their launch homes for their lifetime.
 
-The history of a Claude conversation is its transcript and the directory
-Claude keeps beside it, which holds its subagents, so you can still open them
-on the new account. If both accounts went on with the same subagent, the newer
+A Claude conversation takes along the directory Claude keeps beside its
+transcript too, which holds its subagents, so you can still open them on the
+new account. If both accounts went on with the same subagent, the newer
 transcript is used, and the older one is kept beside it with `.replaced-` and
 the time it was written after its name. Codex saves each subagent as a thread of
 its own, and those stay in the original home.
