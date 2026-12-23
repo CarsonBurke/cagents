@@ -125,6 +125,7 @@ pub mod pull_request_signals;
 pub use cagents_os::recovery_authority;
 #[cfg(any(feature = "ui", feature = "host", not(test)))]
 pub mod repository;
+pub mod requests;
 #[cfg(feature = "ui")]
 pub mod review_cache;
 pub mod revision;
