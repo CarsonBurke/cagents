@@ -1,5 +1,5 @@
 # Steps for native-evidence pair at 1500x900: an agent exits in its terminal,
-# and the terminal is then switched to chat.
+# its details panel is closed, and the terminal is then switched to chat.
 set -Eeuo pipefail
 trap 'evidence drive observe; evidence shot ended-terminal-to-chat-failed' ERR
 
@@ -34,6 +34,12 @@ evidence drive wait --gone 'Resumed conversation' --timeout 5 >/dev/null 2>&1 ||
 sleep 3
 evidence drive hover 700,600 >/dev/null
 evidence shot ended-terminal
+
+# The chat starts with the panel as it was left here.
+evidence drive click 1471,72 >/dev/null
+sleep 1
+evidence drive hover 700,600 >/dev/null
+evidence shot ended-terminal-panel-closed
 
 evidence drive click --button right 320,22 >/dev/null
 evidence shot ended-terminal-menu
