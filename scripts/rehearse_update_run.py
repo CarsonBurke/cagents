@@ -383,7 +383,8 @@ HEADER_PROBLEMS = (*SHOWN_UPDATE_FAILURES, 'reopen windows to use it', *NOTICES_
 
 # What a warning in the notices popover says when the update went wrong:
 # the retained-sessions hold, or a failure or refusal.
-UPDATE_WARNINGS = re.compile(r"Update (failed|not installed)|couldn.?t reopen every saved session|"
+UPDATE_WARNINGS = re.compile(r"Update (failed|not installed)|Update to \S+ (needs|couldn.?t) |"
+                             r"couldn.?t reopen every saved session|"
                              r"has not been verified|reopen windows to use it", re.I)
 
 

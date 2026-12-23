@@ -24,7 +24,6 @@ enum CheckOrigin {
 pub(super) struct State {
     result: Option<UpdateState>,
     job: Option<UpdateJob>,
-    error: Option<String>,
     checking: bool,
     applying: bool,
     polling: bool,
@@ -69,6 +68,11 @@ pub(super) struct State {
     /// What started the check in flight, which decides where its failure
     /// goes.
     check_origin: CheckOrigin,
+    /// The failed job, and its words, that this window has reported.
+    told_failure: Option<(String, String)>,
+    /// The failed job whose report someone put away. It is not brought up
+    /// again, here or in another window; the next attempt is another job.
+    put_aside: Option<String>,
     /// On-demand diagnostic records for update notices, keyed by update job ID.
     notice_records: BTreeMap<String, notice::UpdateNoticeRecord>,
 }
@@ -289,6 +293,8 @@ pub enum Action {
     DiscoveryWatchFailed(usize),
     Poll,
     Polled(Option<String>, Result<Option<Box<UpdateJob>>, String>),
+    /// A poll that read a failure someone has already put away.
+    PolledPutAside(Option<String>, Box<UpdateJob>),
     InspectInstallation,
     InstallationInspected(Option<PathBuf>),
     Restart,
@@ -822,9 +828,6 @@ impl IdleWait<'_> {
     }
 }
 
-const START_UPDATE_ERROR: &str = "Couldn't start the update";
-const UPDATE_STATUS_UNAVAILABLE: &str = "Update status is unavailable";
-
 impl State {
     /// A window's update state, watching the installation it runs from if
     /// it runs from one.
@@ -837,63 +840,11 @@ impl State {
         }
     }
 
-    /// What held the last update back, while the warning shown is that
-    /// refusal rather than a later failure.
-    fn refusal(&self) -> Option<&crate::update::impact::Refusal> {
+    /// The last update, if it failed or was refused.
+    fn failed(&self) -> Option<&UpdateJob> {
         self.job
             .as_ref()
             .filter(|job| job.phase == UpdatePhase::Failed)
-            .and_then(|job| job.refusal.as_ref())
-            .filter(|refusal| self.error.as_ref() == Some(&refusal.summary()))
-    }
-
-    /// Each conversation or other work that held the last update back, one
-    /// per line, for the header control's tooltip: the summary only counts
-    /// them, and a window that never watched the review has no notice that
-    /// names them. They are what the review found, so they are introduced
-    /// as such: a conversation closed since then no longer holds anything
-    /// back.
-    fn held_back(&self) -> Option<String> {
-        self.refusal().map(|refusal| {
-            format!(
-                "Held back at that attempt by:\n{}",
-                refusal.details().join("\n")
-            )
-        })
-    }
-
-    /// What the header adds when a newer installed build outranks the
-    /// refusal's own warning: which update was stopped, why, and that
-    /// reopening windows, which retries it, asks again.
-    fn superseded_refusal(&self) -> Option<String> {
-        let refusal = self.refusal()?;
-        let job = self.job.as_ref()?;
-        Some(format!(
-            "Switching to {} was stopped: {}. Reopening windows asks again.\n{}",
-            job.version,
-            refusal.summary(),
-            self.held_back()?
-        ))
-    }
-
-    /// The header's account of what went wrong with the last update, and
-    /// the way on from it.
-    fn problem(&self) -> Option<(String, Action)> {
-        let error = self.error.as_ref()?;
-        let lead = if self.refusal().is_some() {
-            format!("Update not installed: {error}")
-        } else if error == START_UPDATE_ERROR || error == UPDATE_STATUS_UNAVAILABLE {
-            error.clone()
-        } else {
-            format!("Update failed: {error}")
-        };
-        Some(match &self.result {
-            Some(UpdateState::Available { release }) => (
-                format!("{lead}. Retry update to {}", release.version),
-                Action::Apply,
-            ),
-            _ => (format!("{lead}. Check again"), Action::CheckNow),
-        })
     }
 
     fn updating(&self) -> bool {
@@ -953,6 +904,24 @@ impl Cagents {
             return Task::none();
         };
         self.submit_update_choice(confirmation.nonce, choice)
+    }
+
+    /// Submits a decision to give the update up. The person knows how that
+    /// ends, so nothing says so to them, though what held the update back
+    /// leaves the job failed rather than cancelled.
+    fn submit_update_cancellation(
+        &mut self,
+        nonce: String,
+        decide: impl FnOnce(&str, &str) -> Result<(), crate::update::UpdateError> + Send + 'static,
+    ) -> Task<Message> {
+        self.update_ui.put_aside = self.update_ui.job.as_ref().map(|job| job.id.clone());
+        self.submit_update_decision(nonce, |id, nonce| {
+            decide(id, nonce)?;
+            if let Err(error) = crate::update::put_failure_aside(id) {
+                tracing::warn!(%error, "could not record that the update was given up");
+            }
+            Ok(())
+        })
     }
 
     fn submit_update_choice(
@@ -1318,7 +1287,6 @@ impl Cagents {
 
     pub(super) fn has_update_control(&self) -> bool {
         self.update_ui.updating()
-            || self.update_ui.error.is_some()
             || self.update_ui.superseded.is_some()
             || matches!(self.update_ui.result, Some(UpdateState::Available { .. }))
     }
@@ -1705,7 +1673,6 @@ impl Cagents {
             return Some(self.waiting_control(&wait, self.update_popup_is_open()));
         }
         let state = &self.update_ui;
-        let mut held_back = None;
         let (icon, label, action) = if state.updating() {
             (
                 Icon::Update,
@@ -1732,22 +1699,11 @@ impl Cagents {
                 None,
             )
         } else if state.superseded.is_some() {
-            // Reopening retries the installed update. When a review refused
-            // it, this outranks the warning that names why, so carry that,
-            // and keep the warning icon so it shows without a hover.
-            held_back = state.superseded_refusal();
             (
-                if held_back.is_some() {
-                    Icon::Warning
-                } else {
-                    Icon::Update
-                },
+                Icon::Update,
                 "A newer build is installed; reopen windows to use it".to_owned(),
                 Some(Message::UpdateUi(Action::Restart)),
             )
-        } else if let Some((label, action)) = state.problem() {
-            held_back = state.held_back();
-            (Icon::Warning, label, Some(Message::UpdateUi(action)))
         } else if let Some(UpdateState::Available { release }) = &state.result {
             (
                 Icon::Update,
@@ -1772,11 +1728,6 @@ impl Cagents {
         .flatten();
         let label = match blocker {
             Some(reason) => format!("{label} — {reason}"),
-            None => label,
-        };
-        // The label is also the control's tooltip.
-        let label = match held_back {
-            Some(held_back) => format!("{label}\n{held_back}"),
             None => label,
         };
         let enabled = !self.modal_is_open() && action.is_some() && blocker.is_none();
@@ -1814,8 +1765,6 @@ impl Cagents {
         if origin == CheckOrigin::Person {
             self.update_ui.check_origin = origin;
             self.update_ui.check_error = None;
-            // The header's "Check again" after a failed update lands here.
-            self.update_ui.error = None;
         }
         if std::mem::replace(&mut self.update_ui.checking, true) {
             return Task::none();
@@ -2057,9 +2006,8 @@ impl Cagents {
                         }
                     }
                     Err(error) if origin == CheckOrigin::Person => {
-                        // The header's "Check again" has already cleared the
-                        // failure it showed, and `check_error` is only shown
-                        // on the About page, so say so where the user is.
+                        // `check_error` is only shown on the About page, so
+                        // say so where the person is.
                         self.status = Some(TransientNotice::failure(
                             Raised::Asked,
                             "Couldn't check for updates. Try again.",
@@ -2198,7 +2146,14 @@ impl Cagents {
                 }
                 self.decide_update(crate::update::UpdateChoice::StopListed { items_digest })
             }
-            Action::CancelApply => self.decide_update(crate::update::UpdateChoice::Cancel),
+            Action::CancelApply => {
+                let Some(confirmation) = self.update_ui.confirmation.take() else {
+                    return Task::none();
+                };
+                self.submit_update_cancellation(confirmation.nonce, |id, nonce| {
+                    crate::update::decide(id, nonce, crate::update::UpdateChoice::Cancel)
+                })
+            }
             Action::InterruptWaiting(nonce) => {
                 if !self.idle_wait().is_some_and(|wait| {
                     wait.confirmation.nonce == nonce
@@ -2223,7 +2178,7 @@ impl Cagents {
                     return Task::none();
                 }
                 self.chrome_ui.close();
-                self.submit_update_decision(nonce, |id, _| {
+                self.submit_update_cancellation(nonce, |id, _| {
                     crate::update::cancel(id)?
                         .then_some(())
                         .ok_or(crate::update::UpdateError::DecisionExpired)
@@ -2241,6 +2196,8 @@ impl Cagents {
                 }
                 if let Err(failure) = result {
                     self.update_ui.submitted_confirmation = None;
+                    // One that didn't cancel it leaves its outcome to be said.
+                    self.update_ui.put_aside = None;
                     self.status = Some(failure.notice());
                 }
                 self.apply_update_action(Action::Poll)
@@ -2261,7 +2218,6 @@ impl Cagents {
                 };
                 let cached = release.clone();
                 self.update_ui.applying = true;
-                self.update_ui.error = None;
                 if !crate::update::discovers_releases() {
                     return Self::spawn_apply_release(*cached);
                 }
@@ -2331,14 +2287,17 @@ impl Cagents {
                 self.update_ui.applying = false;
                 self.update_ui.restarting = false;
                 match result {
-                    Ok(job) => self.update_ui.job = Some(*job),
+                    Ok(job) => {
+                        // What the last attempt said gives way to this one.
+                        self.withdraw_update_failure();
+                        self.update_ui.job = Some(*job);
+                    }
                     Err(error) => {
                         self.status = Some(TransientNotice::failure(
                             Raised::Asked,
                             "Couldn't start the update.",
                             &error,
                         ));
-                        self.update_ui.error = Some(START_UPDATE_ERROR.into());
                     }
                 }
                 Task::none()
@@ -2365,16 +2324,30 @@ impl Cagents {
                 let expected_job = self.update_ui.job.as_ref().map(|job| job.id.clone());
                 cosmic::task::future(async move {
                     let result = tokio::task::spawn_blocking(|| {
-                        crate::update::status_for_ui().map_err(|error| error.to_string())
+                        let job = crate::update::status_for_ui()?;
+                        let put_aside = job.as_ref().is_some_and(crate::update::is_put_aside);
+                        Ok((job.map(Box::new), put_aside))
                     })
                     .await
                     .map_err(|error| error.to_string())
-                    .and_then(|result| result);
-                    Message::UpdateUi(Action::Polled(
-                        expected_job,
-                        result.map(|job| job.map(Box::new)),
-                    ))
+                    .and_then(
+                        |result: Result<_, crate::update::UpdateError>| {
+                            result.map_err(|error| error.to_string())
+                        },
+                    );
+                    Message::UpdateUi(match result {
+                        Ok((Some(job), true)) => Action::PolledPutAside(expected_job, job),
+                        result => Action::Polled(expected_job, result.map(|(job, _)| job)),
+                    })
                 })
+            }
+            Action::PolledPutAside(expected_job, job) => {
+                // Put away in another window, or before this one opened.
+                if self.update_ui.put_aside.as_ref() != Some(&job.id) {
+                    self.resolve_notice(NoticeKey::UpdateVerification(job.id.clone()));
+                    self.update_ui.put_aside = Some(job.id.clone());
+                }
+                self.apply_update_action(Action::Polled(expected_job, Ok(Some(job))))
             }
             Action::Polled(expected_job, result) => {
                 let result = result.map(|job| job.map(|job| *job));
@@ -2395,48 +2368,15 @@ impl Cagents {
                 match result {
                     Ok(Some(job)) => {
                         self.update_ui.poll_retry = false;
-                        self.update_ui.error = None;
-                        if let Some(refusal) = job
-                            .refusal
-                            .as_ref()
-                            .filter(|_| job.phase == UpdatePhase::Failed)
+                        if self
+                            .update_ui
+                            .failed()
+                            .is_some_and(|failed| failed.id != job.id)
                         {
-                            let summary = refusal.summary();
-                            // Said as this window watches the review end; the
-                            // header keeps the reasons for every later look,
-                            // including a window opened after it ended.
-                            if self.update_ui.job.as_ref().is_some_and(|shown| {
-                                shown.id == job.id && !shown.phase.is_terminal()
-                            }) {
-                                self.status = Some(
-                                    TransientNotice::warning(
-                                        Raised::Background,
-                                        format!("Update not installed: {summary}."),
-                                    )
-                                    .with_details(refusal.details().join("\n")),
-                                );
-                            }
-                            self.update_ui.error = Some(summary);
-                        } else if matches!(job.phase, UpdatePhase::Failed) {
-                            let failure = notice::present_update_failure(&job);
-                            self.update_ui.error = Some(failure.summary);
-                            self.remember_update_notice_record(&job.id, failure.record);
-                            let key = NoticeKey::UpdateVerification(job.id.clone());
-                            let already_logged = self.notices.recent().any(|entry| {
-                                entry.notice.key.as_ref() == Some(&key)
-                                    && entry.notice.message == failure.notice.message
-                            });
-                            let reported = self.startup_gate.reported_notice();
-                            let already_reported = reported
-                                == Some(failure.notice.message.as_str())
-                                || failure
-                                    .raw_startup_notice
-                                    .as_deref()
-                                    .is_some_and(|raw| reported == Some(raw));
-                            // This window has already said the same thing.
-                            if !already_logged && !already_reported {
-                                self.status = Some(failure.notice.with_key(key));
-                            }
+                            self.withdraw_update_failure();
+                        }
+                        if job.phase == UpdatePhase::Failed {
+                            self.report_update_failure(&job);
                         } else if job.phase == UpdatePhase::Complete {
                             let key = NoticeKey::UpdateVerification(job.id.clone());
                             let rechecked = self.resolve_startup_recheck(&job.id);
@@ -2497,16 +2437,12 @@ impl Cagents {
                         self.update_ui.review_deferred = false;
                         self.update_ui.poll_retry = self.update_ui.updating();
                         if !self.update_ui.poll_retry {
-                            if self.update_ui.job.take().is_some() {
-                                self.update_ui.error = None;
-                            }
+                            self.withdraw_update_failure();
+                            self.update_ui.job = None;
                         } else if let Some(job) = &mut self.update_ui.job {
                             job.confirmation = None;
                         }
                         self.update_ui.confirmation = None;
-                        if self.update_ui.poll_retry && expected_job.is_some() {
-                            self.update_ui.error = Some(UPDATE_STATUS_UNAVAILABLE.into());
-                        }
                     }
                     Err(error) => {
                         self.update_ui.review_deferred = false;
@@ -2515,8 +2451,9 @@ impl Cagents {
                             job.confirmation = None;
                         }
                         self.update_ui.confirmation = None;
+                        // Asked again until it answers; an update under way
+                        // keeps its place in the header meanwhile.
                         tracing::warn!(%error, "update status poll failed");
-                        self.update_ui.error = Some(UPDATE_STATUS_UNAVAILABLE.into());
                     }
                 }
                 followup
@@ -2561,7 +2498,6 @@ impl Cagents {
                     return Task::none();
                 }
                 self.update_ui.restarting = true;
-                self.update_ui.error = None;
                 cosmic::task::future(async move {
                     let result = tokio::task::spawn_blocking(move || {
                         crate::update::apply_installed(&installed)

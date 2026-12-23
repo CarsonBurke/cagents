@@ -2116,15 +2116,14 @@ pub(super) fn update_failure(message: &str) -> UpdateFailure {
     if grouped.to_lowercase().contains(RETAINED_LEAD) {
         return UpdateFailure {
             summary: "saved sessions could not be fully restored".to_owned(),
-            notice: TransientNotice::warning(Raised::Background, RETAINED_NOTICE)
-                .with_details(grouped),
+            notice: TransientNotice::warning(Raised::Asked, RETAINED_NOTICE).with_details(grouped),
             #[cfg(test)]
             retained: true,
         };
     }
     let (text, details) = split_details(&grouped);
     let details = details.map(|details| details.trim_end_matches('.'));
-    let notice = TransientNotice::error(Raised::Background, text);
+    let notice = TransientNotice::error(Raised::Asked, text);
     let notice = match details {
         Some(details) => notice.with_details(details),
         None => notice,

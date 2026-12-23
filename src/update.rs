@@ -135,6 +135,9 @@ use thiserror::Error;
 const REPOSITORY: &str = "CarsonBurke/cagents";
 const METADATA_LIMIT: u64 = 4 * 1024 * 1024;
 const SMALL_ASSET_LIMIT: u64 = 1024 * 1024;
+/// Names the failed job whose report someone has put away.
+#[cfg(any(feature = "ui", target_os = "linux"))]
+const PUT_ASIDE: &str = "put-aside.json";
 const JOB_STATE_LIMIT: u64 = crate::terminal_ipc::MAX_FRAME_BYTES as u64;
 const ARCHIVE_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
 const WORKER_LOCK_FD: i32 = 198;
@@ -1341,6 +1344,28 @@ pub fn status_for_ui() -> Result<Option<UpdateJob>, UpdateError> {
         return Ok(None);
     };
     Ok(present_for_ui(job, reconcile_failure))
+}
+
+/// Remembers that someone put away what the failed `job` said, so that no
+/// window brings it up again. Another attempt is another job.
+#[cfg(feature = "ui")]
+pub fn put_failure_aside(job: &str) -> Result<(), UpdateError> {
+    write_state_file(&running_installation()?.state_dir()?, PUT_ASIDE, &job)
+}
+
+/// Whether `job` failed and someone has put away what it said.
+#[cfg(feature = "ui")]
+pub fn is_put_aside(job: &UpdateJob) -> bool {
+    job.phase == UpdatePhase::Failed
+        && running_installation().is_ok_and(|installation| {
+            failure_put_aside(&installation.prefix.join(".update")).as_ref() == Some(&job.id)
+        })
+}
+
+#[cfg(feature = "ui")]
+fn failure_put_aside(state: &Path) -> Option<String> {
+    let bytes = read_private(&state.join(PUT_ASIDE), JOB_STATE_LIMIT).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// `job` as a window shows it, settling a failure through `reconcile`.

@@ -210,7 +210,7 @@ struct Answer<'a> {
 /// What `count` things that failed together, `first` among them, come to.
 pub(super) fn joined_message(first: &LoggedNotice, count: usize) -> String {
     if first.unanswered {
-        format!("Cagents stopped responding, so {count} things didn't happen.")
+        format!("Cagents' background service stopped responding, so {count} things didn't happen.")
     } else {
         format!("{count} things didn't happen, for the same reason.")
     }
@@ -256,8 +256,12 @@ impl Cagents {
         match action {
             Action::Attended(attended) => self.notice_row.attended = attended,
             Action::PutAway(source) => {
+                let mut recorded = Task::none();
                 match source {
-                    Source::Logged(id) => self.notices.put_away(id),
+                    Source::Logged(id) => {
+                        recorded = self.put_update_failure_aside(Some(id));
+                        self.notices.put_away(id);
+                    }
                     Source::Stop(id) => self
                         .notice_row
                         .stops
@@ -272,8 +276,12 @@ impl Cagents {
                     && self.card_holds_keyboard(card)
                 {
                     let target = self.card_keyboard_focus(card);
-                    return self.focus_unless_held_outside(target, None, None);
+                    return Task::batch([
+                        recorded,
+                        self.focus_unless_held_outside(target, None, None),
+                    ]);
                 }
+                return recorded;
             }
             Action::DismissAlike(id) => {
                 let Some(shown) = self.notices.get(id).cloned() else {
@@ -410,6 +418,9 @@ impl Cagents {
                 })
                 .collect(),
             Some(NoticeKey::PaneMoved) => self.moved_pane_action().into_iter().collect(),
+            Some(NoticeKey::UpdateVerification(_)) => {
+                self.update_way_on(entry).into_iter().collect()
+            }
             _ => Vec::new(),
         }
     }
@@ -730,7 +741,8 @@ mod tests {
         assert_eq!(
             says(&app),
             Some((
-                "Cagents stopped responding, so 30 things didn't happen.".into(),
+                "Cagents' background service stopped responding, so 30 things didn't happen."
+                    .into(),
                 1
             ))
         );
