@@ -355,6 +355,89 @@ fn a_note_to_the_agent_rides_on_deny_rather_than_reaching_the_phone_as_a_field()
     );
 }
 
+/// The phone lays an approval out from its parts, and offers a main answer
+/// only for one it can show whole.
+#[test]
+fn an_approval_reaches_the_phone_in_parts() {
+    let choice = |id: &str| chat::Choice {
+        id: id.into(),
+        label: id.into(),
+        description: String::new(),
+    };
+    let change = |path: &str, patch_too_large| chat::FileChange {
+        lines: chat::LineOrigin::File,
+        path: path.into(),
+        kind: chat::ChangeKind::Updated,
+        diff: if patch_too_large {
+            String::new()
+        } else {
+            "@@ -1 +1 @@\n-old\n+new\n".into()
+        },
+        patch_too_large,
+    };
+    let approval = |changes: Vec<chat::FileChange>, unshown: &str| chat::Request {
+        kind: chat::RequestKind::Approval,
+        id: "a1".into(),
+        title: "File change approval".into(),
+        description: "Fix\u{202e} it".into(),
+        fields: Vec::new(),
+        actions: vec![choice("decision-0"), choice("decision-1")],
+        subject: Some(Box::new(chat::Subject {
+            heading: "Codex wants to edit a file".into(),
+            reason: "Fix\u{202e} it".into(),
+            changes,
+            notes: vec!["This replaces the whole file.".into()],
+            details: vec![chat::subject::Detail {
+                label: "Folder".into(),
+                value: "/srv/app".into(),
+            }],
+            unshown: unshown.into(),
+            allows: Some("decision-0".into()),
+            refuses: Some("decision-1".into()),
+            ..chat::Subject::default()
+        })),
+    };
+    let mut held = snapshot(Vec::new());
+    held.requests = vec![
+        approval(vec![change("src/__init__.py", false)], ""),
+        approval(vec![change("src/lock.json", true)], ""),
+        approval(
+            Vec::new(),
+            "Codex didn\u{2019}t say what it wants to change.",
+        ),
+        chat::Request {
+            subject: None,
+            ..approval(Vec::new(), "")
+        },
+    ];
+    let requests = conversation_state(&held).requests;
+    let parts = |index: usize| requests[index].parts.clone().expect("parts");
+    assert_eq!(
+        parts(0),
+        api::RequestParts {
+            reason: "Fix\\u{202e} it".into(),
+            files: vec!["src/__init__.py".into()],
+            notes: vec!["This replaces the whole file.".into()],
+            details: vec![api::RequestDetail {
+                label: "Folder".into(),
+                value: "/srv/app".into(),
+            }],
+            unshown: String::new(),
+            main: Some("decision-0".into()),
+            refuses: Some("decision-1".into()),
+        }
+    );
+    assert_eq!(requests[0].description, "Fix\\u{202e} it");
+    assert!(!parts(1).unshown.is_empty(), "a patch too large to carry");
+    assert_eq!(parts(1).main, None);
+    assert_eq!(
+        parts(2).unshown,
+        "Codex didn\u{2019}t say what it wants to change."
+    );
+    assert_eq!(parts(2).main, None);
+    assert_eq!(requests[3].parts, None, "its source doesn't say");
+}
+
 #[test]
 fn delegated_sessions_show_their_owners_and_own_task_titles() {
     let id = TerminalId::new();

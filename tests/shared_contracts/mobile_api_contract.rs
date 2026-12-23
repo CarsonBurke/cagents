@@ -105,6 +105,7 @@ fn state() -> ConversationState {
                 choices_only: false,
             }],
             actions: vec![choice("allow"), choice("deny")],
+            parts: None,
         }],
         queued: vec![QueuedMessage {
             id: "q1".into(),
@@ -966,6 +967,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                             },
                         ],
                         actions: vec![choice("allow"), choice("deny")],
+                        parts: None,
                     }],
                     ..state()
                 },
@@ -1002,6 +1004,60 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                                 ..choice("deny")
                             },
                         ],
+                        parts: None,
+                    }],
+                    ..state()
+                },
+                order: None,
+                items: Vec::new(),
+                appends: Vec::new(),
+            }))),
+        ),
+        (
+            "event conversation approval parts",
+            event(Event::Conversation(Box::new(ConversationUpdate {
+                catalog: None,
+                session: session(),
+                reset: false,
+                read_checkpoint: None,
+                state: ConversationState {
+                    requests: vec![PendingRequest {
+                        id: "r3".into(),
+                        kind: RequestKind::Approval,
+                        title: "File change approval".into(),
+                        description: "Name the package\nsrc/__init__.py\n\n```diff\n@@ -1 +1 @@\n-old\n+new\n```"
+                            .into(),
+                        fields: Vec::new(),
+                        actions: vec![
+                            Choice {
+                                label: "Allow once".into(),
+                                ..choice("accept")
+                            },
+                            Choice {
+                                id: "acceptForSession".into(),
+                                label: "Allow this file in this chat".into(),
+                                description:
+                                    "Allows any further change to this file until this chat closes."
+                                        .into(),
+                                note: false,
+                            },
+                            Choice {
+                                label: "Deny".into(),
+                                ..choice("decline")
+                            },
+                        ],
+                        parts: Some(RequestParts {
+                            reason: "Name the package".into(),
+                            files: vec!["src/__init__.py".into()],
+                            notes: vec!["This replaces the whole file.".into()],
+                            details: vec![RequestDetail {
+                                label: "Asks to write in".into(),
+                                value: "/srv/app".into(),
+                            }],
+                            unshown: "Part of the change can't be shown.".into(),
+                            main: Some("accept".into()),
+                            refuses: Some("decline".into()),
+                        }),
                     }],
                     ..state()
                 },
