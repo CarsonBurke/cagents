@@ -21,8 +21,8 @@ pub(super) fn migrate_history(tx: &Transaction<'_>) -> Result<(), String> {
 }
 use crate::automations::LifecycleCause;
 use crate::automations::{
-    Automation, Definition, Firing, FiringState, HistoryCursor, HistoryPage, MAX_HISTORY_PAGE,
-    Occurrence, SessionMode, Summary, Visibility,
+    AccountReason, Automation, Definition, Firing, FiringState, HistoryCursor, HistoryPage,
+    MAX_HISTORY_PAGE, Occurrence, RunAccount, SessionMode, Summary, Visibility,
 };
 use crate::host::automations::target::Identity as TargetIdentity;
 
@@ -316,6 +316,41 @@ pub(super) fn firing_waits(
     firing.diagnostic = Some(wait.why.clone());
     write_firing(tx, &firing)?;
     Ok(true)
+}
+
+impl Registry {
+    /// Has the firing of `run` say that the run went on under another
+    /// account.
+    pub(in crate::host) fn automation_run_went_on(
+        &mut self,
+        run: crate::model::RunId,
+        on: RunAccount,
+    ) -> Result<(), String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let record = tx
+            .query_row(
+                "SELECT record FROM automation_firings WHERE run_id=?1",
+                [run.to_string()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let Some(record) = record else {
+            return Ok(());
+        };
+        let mut firing: Firing = decode(&record)?;
+        firing.account = Some(on);
+        write_firing(&tx, &firing)?;
+        tx.execute(
+            "UPDATE metadata SET sequence = sequence + 1 WHERE key = 0",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())
+    }
 }
 
 fn automation_chat_detached(db: &Connection, agent: crate::model::AgentId) -> Result<bool, String> {
@@ -1586,6 +1621,7 @@ impl Registry {
                     .map_or("", |schedule| schedule.timezone.as_str())
             )),
             skipped_occurrences: None,
+            account: None,
         };
         insert_firing(
             &tx,
@@ -2680,6 +2716,7 @@ impl Registry {
             skip: None,
             diagnostic: None,
             skipped_occurrences: None,
+            account: None,
         };
         let definition = automation.definition.clone();
         if !project_open {
@@ -3026,10 +3063,10 @@ pub(crate) enum SlotRetry {
 /// The account an automation's new agent starts on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AccountRoute {
-    /// The one saved with the automation.
+    /// As the automation is saved: which accounts there are can't be read.
     Saved,
-    /// Another with room, since the saved one has none and nobody chose it.
-    Other(crate::account::AccountId),
+    /// One that can take the work, and why this one.
+    On(RunAccount),
     /// None can take the work now. The firing waits.
     Wait(AccountWait),
     /// Its directory or its account is not what it was saved with. The firing
@@ -3117,8 +3154,8 @@ fn accept_firing(
         {
             spec.target.placement = Some(crate::agent_execution::Placement::Channel(channel));
         }
-        if let AccountRoute::Other(account) = route {
-            spec.account = Some(account.clone());
+        if let AccountRoute::On(on) = route {
+            spec.account = Some(on.account.clone());
         }
         Destination::New(spec)
     };
@@ -3223,6 +3260,20 @@ fn accept_firing(
                 .map_err(|error| error.to_string())?;
             firing.agent = Some(accepted.agent.id);
             firing.run = Some(accepted.run.id);
+            firing.account = match route {
+                AccountRoute::On(on) if creates_agent => Some(on.clone()),
+                _ if creates_agent => None,
+                _ => accepted
+                    .agent
+                    .spec
+                    .account
+                    .clone()
+                    .map(|account| RunAccount {
+                        account,
+                        reason: AccountReason::SameAgent,
+                        instead_of: None,
+                    }),
+            };
             firing.state = FiringState::Accepted;
             firing.diagnostic = waited.then(|| SLOT_WAITED.into());
             if creates_agent || rehomed {

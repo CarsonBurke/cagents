@@ -27,6 +27,7 @@ fn counted_wire_firing() -> Firing {
             first_occurrence_ms: 60_000,
             last_occurrence_ms: 6_000_000,
         }),
+        account: None,
     }
 }
 #[test]
@@ -52,4 +53,35 @@ fn published_legacy_firing_json_defaults_to_no_count_not_a_fabricated_interval()
         .unwrap()
         .remove("skipped_occurrences");
     assert_eq!(serde_json::from_value::<Firing>(legacy).unwrap(), firing);
+}
+
+#[test]
+fn the_account_a_run_went_to_is_saved_but_leaves_the_positional_layout_alone() {
+    use crate::{account::routing::UsageGap, commands::RoutingReason};
+    let without = counted_wire_firing();
+    for (reason, says) in [
+        (AccountReason::Chosen, "Spare — chosen for this automation"),
+        (
+            AccountReason::Routed(RoutingReason::MissingUsage {
+                gap: UsageGap::Missing,
+            }),
+            "Spare — no usage reported yet to compare",
+        ),
+    ] {
+        let used = RunAccount {
+            account: "claude/system".parse().unwrap(),
+            reason,
+            instead_of: None,
+        };
+        assert_eq!(used.describe(|_| "Spare".into()), says);
+        let firing = Firing {
+            account: Some(used),
+            ..without.clone()
+        };
+        let saved = serde_json::to_string(&firing).unwrap();
+        assert_eq!(serde_json::from_str::<Firing>(&saved).unwrap(), firing);
+        let sent = postcard::to_allocvec(&firing).unwrap();
+        assert_eq!(sent, postcard::to_allocvec(&without).unwrap());
+        assert_eq!(postcard::from_bytes::<Firing>(&sent).unwrap(), without);
+    }
 }

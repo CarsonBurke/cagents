@@ -112,9 +112,6 @@ const WEEKDAYS: [&str; 7] = [
 pub struct TargetChoice {
     pub label: String,
     pub target: Target,
-    /// The account each provider's new work in this directory uses: the
-    /// project's own choice, or else the application default.
-    pub defaults: BTreeMap<Provider, AccountId>,
 }
 
 impl AsRef<str> for TargetChoice {
@@ -122,6 +119,9 @@ impl AsRef<str> for TargetChoice {
         &self.label
     }
 }
+/// The account option that leaves each run's account to cagents.
+pub const AUTO: &str = "Auto";
+
 #[derive(Debug, Clone)]
 pub struct AccountChoice {
     pub label: String,
@@ -513,6 +513,17 @@ struct Confirmation {
     question: Question,
 }
 
+/// The account a draft's runs use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DraftAccount {
+    /// Each run is routed as it starts, as new chats are.
+    Auto,
+    /// One of the draft's accounts, by its index there.
+    Listed(usize),
+    /// The saved one, which is no longer listed. Nothing replaces it unasked.
+    Gone,
+}
+
 #[derive(PartialEq, Eq)]
 struct DraftValues {
     name: String,
@@ -525,7 +536,7 @@ struct DraftValues {
     cron: String,
     timeout: String,
     provider: usize,
-    account: Option<usize>,
+    account: DraftAccount,
     target: Option<usize>,
     trigger: usize,
     scope: PromptScope,
@@ -559,10 +570,7 @@ pub struct Draft {
     cron: String,
     timeout: String,
     provider: usize,
-    account: Option<usize>,
-    /// Whether the account was picked, or saved, rather than preselected as
-    /// the target's default; a preselection follows the provider and target.
-    account_chosen: bool,
+    account: DraftAccount,
     target: Option<usize>,
     /// What starts its runs: an index into [`TRIGGERS`].
     trigger: usize,
@@ -611,8 +619,7 @@ impl Draft {
             cron: "0 9 * * 1-5".into(),
             timeout: "30".into(),
             provider: 0,
-            account: None,
-            account_chosen: false,
+            account: DraftAccount::Auto,
             target: (!targets.is_empty()).then_some(0),
             trigger: 0,
             scope: PromptScope::default(),
@@ -634,7 +641,6 @@ impl Draft {
             value.base = Some((automation.id, automation.revision));
             value.fill(&automation.definition);
         }
-        value.preselect_account();
         value.refresh_timezone_matches();
         value.baseline = Some(value.values());
         value
@@ -652,13 +658,14 @@ impl Draft {
         self.advanced = (!self.permission.is_empty() && !definition.when.answers_prompts())
             || definition.precheck.is_some();
         self.provider = provider_index(definition.agent.provider).unwrap_or_default();
-        self.account = self
-            .accounts
-            .iter()
-            .position(|entry| Some(&entry.id) == definition.agent.account.as_ref());
-        // A saved account is never replaced by a default, even when absent;
-        // a built-in's default names none, so the target's is chosen.
-        self.account_chosen = definition.agent.account.is_some();
+        self.account = match &definition.agent.account {
+            None => DraftAccount::Auto,
+            Some(saved) => self
+                .accounts
+                .iter()
+                .position(|entry| entry.id == *saved)
+                .map_or(DraftAccount::Gone, DraftAccount::Listed),
+        };
         self.target = self
             .targets
             .iter()
@@ -673,7 +680,6 @@ impl Draft {
                     crate::ui_controls::display_path(&definition.agent.target.directory)
                 ),
                 target: definition.agent.target.clone(),
-                defaults: BTreeMap::new(),
             });
         }
         self.visibility = definition.visibility.unwrap_or_default();
@@ -735,7 +741,6 @@ impl Draft {
     /// as though it had opened there: nothing is yet changed.
     fn start_on(&mut self, index: usize, models: &Models) {
         self.provider = index;
-        self.preselect_account();
         self.choose_model(ModelChoice::Default, models);
         self.baseline = Some(self.values());
     }
@@ -827,7 +832,6 @@ impl Draft {
         let mut draft = Self::new(targets, accounts, None);
         let target = targets.first()?.target.clone();
         draft.fill(&builtin::default(key, target)?);
-        draft.preselect_account();
         draft.baseline = Some(draft.values());
         Some(draft)
     }
@@ -852,17 +856,15 @@ impl Draft {
         let reuse_minutes =
             builtin::chose_reuse_time(&reference, target, self.reuse, self.reuse_minutes)
                 .then_some(self.reuse_minutes);
-        let (account, chosen, visibility) = (self.account, self.account_chosen, self.visibility);
+        let (account, visibility) = (self.account, self.visibility);
         self.fill(&default);
         self.account = account;
-        self.account_chosen = chosen;
         self.visibility = visibility;
         if let Some(minutes) = reuse_minutes
             && self.reuse
         {
             self.reuse_minutes = minutes;
         }
-        self.preselect_account();
         true
     }
 
@@ -899,29 +901,15 @@ impl Draft {
             .then(|| timezone_matches(query, 6));
     }
 
-    /// Unless the reader picked one, the account is the target's default for
-    /// the provider, as a new conversation there would use, or the provider's
-    /// only account.
-    fn preselect_account(&mut self) {
-        if self.account_chosen {
-            return;
-        }
-        let provider = provider(self.provider);
-        let default = self
-            .target
-            .and_then(|index| self.targets.get(index))
-            .and_then(|target| target.defaults.get(&provider));
-        let mut candidates = self
+    /// The accounts offered for the chosen provider, after Auto.
+    fn account_choices(&self) -> Vec<DraftAccount> {
+        let listed = self
             .accounts
             .iter()
             .enumerate()
-            .filter(|(_, account)| account.provider == provider);
-        let only = candidates.clone().nth(1).is_none();
-        self.account = candidates
-            .clone()
-            .find(|(_, account)| Some(&account.id) == default)
-            .or_else(|| candidates.next().filter(|_| only))
-            .map(|(index, _)| index);
+            .filter(|(_, account)| account.provider == provider(self.provider))
+            .map(|(index, _)| DraftAccount::Listed(index));
+        std::iter::once(DraftAccount::Auto).chain(listed).collect()
     }
 
     #[cfg(test)]
@@ -996,11 +984,16 @@ impl Draft {
             PULL_REQUEST_MERGED => When::PullRequestMerged { scope: self.scope },
             _ => When::Schedule(self.schedule()?),
         };
-        let account = self
-            .account
-            .and_then(|index| self.accounts.get(index))
-            .filter(|account| account.provider == provider(self.provider))
-            .ok_or_else(|| format!("Choose an account for {}", provider(self.provider).label()))?;
+        let account = match self.account {
+            DraftAccount::Auto => None,
+            DraftAccount::Listed(index) => self.accounts.get(index).map(|account| &account.id),
+            DraftAccount::Gone => {
+                return Err(
+                    "The account it was saved with is no longer listed. Choose Auto or another account"
+                        .into(),
+                );
+            }
+        };
         let target = self
             .target
             .and_then(|index| self.targets.get(index))
@@ -1013,7 +1006,7 @@ impl Draft {
             prompt: self.prompt.text(),
             agent: Spec {
                 provider: provider(self.provider),
-                account: Some(account.id.clone()),
+                account: account.cloned(),
                 target: target.target.clone(),
                 surface: self.surface,
                 model: self.launch.model(),
@@ -2979,9 +2972,9 @@ impl State {
                         .iter_mut()
                         .find(|current| current.id == firing.id)
                     {
-                        *current = firing;
+                        *current = *firing;
                     } else {
-                        self.history.insert(0, firing);
+                        self.history.insert(0, *firing);
                     }
                 }
                 Ok(Response::Removed) => {
@@ -3264,8 +3257,7 @@ impl State {
                         })
                     {
                         draft.provider = index;
-                        draft.account_chosen = false;
-                        draft.preselect_account();
+                        draft.account = DraftAccount::Auto;
                         draft.choose_model(ModelChoice::Default, &self.models);
                     }
                 }
@@ -3357,10 +3349,8 @@ impl State {
                     && draft.provider != index
                 {
                     draft.provider = index;
-                    // An account belongs to one provider; the new one's default
-                    // replaces it, even one picked for the previous provider.
-                    draft.account_chosen = false;
-                    draft.preselect_account();
+                    // An account belongs to one provider.
+                    draft.account = DraftAccount::Auto;
                     // Model IDs and effort names belong to one provider.
                     draft.choose_model(ModelChoice::Default, &self.models);
                 }
@@ -3376,15 +3366,10 @@ impl State {
                 }
             }
             Action::Account(index) => {
-                if let Some(draft) = &mut self.draft {
-                    draft.account = draft
-                        .accounts
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, account)| account.provider == provider(draft.provider))
-                        .nth(index)
-                        .map(|(index, _)| index);
-                    draft.account_chosen = true;
+                if let Some(draft) = &mut self.draft
+                    && let Some(choice) = draft.account_choices().get(index)
+                {
+                    draft.account = *choice;
                 }
             }
             Action::Target(index) => {
@@ -3392,7 +3377,6 @@ impl State {
                     && index < draft.targets.len()
                 {
                     draft.target = Some(index);
-                    draft.preselect_account();
                 }
             }
             Action::Schedule(index) if index < SCHEDULES.len() => {
@@ -4529,6 +4513,13 @@ impl State {
                     content = content.push(crate::design::body(
                         "Session release pending. New runs cannot start until cleanup finishes.",
                     ));
+                }
+                if let Some(on) = &run.firing.account {
+                    let accounts = || self.accounts.iter().chain(&self.archived_accounts);
+                    content = content.push(crate::design::body(format!(
+                        "Account: {}",
+                        on.describe(|id| crate::command_ui::account_label(accounts(), id))
+                    )));
                 }
                 if let Some(diagnostic) = &run.firing.diagnostic {
                     content = content.push(crate::design::body(diagnostic));

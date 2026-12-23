@@ -50,12 +50,7 @@ impl Draft {
         width: f32,
     ) -> Element<'a, Action> {
         let offered = self.offered_providers(turned_off);
-        let provider_accounts = self
-            .accounts
-            .iter()
-            .enumerate()
-            .filter(|(_, account)| account.provider == provider(self.provider))
-            .collect::<Vec<_>>();
+        let accounts = self.account_choices();
         let mut work = widget::column::with_children(vec![
             crate::ui_controls::field::editor("What the agent should do", &self.prompt)
                 .id(draft_editor_focus_id())
@@ -90,16 +85,27 @@ impl Draft {
             .into(),
             crate::design::caption("Account").into(),
             crate::ui_controls::field::select(
-                provider_accounts
+                accounts
                     .iter()
-                    .map(|(_, account)| account.label.clone())
+                    .map(|account| match account {
+                        DraftAccount::Listed(index) => self.accounts[*index].label.clone(),
+                        DraftAccount::Auto | DraftAccount::Gone => AUTO.to_owned(),
+                    })
                     .collect::<Vec<_>>(),
-                provider_accounts
-                    .iter()
-                    .position(|(index, _)| Some(*index) == self.account),
+                accounts.iter().position(|account| *account == self.account),
                 Action::Account,
             )
             .name("Account")
+            .into(),
+            crate::design::caption(match self.account {
+                DraftAccount::Auto => {
+                    "Each run starts on the account a new chat here would, and can move to another when that one runs out."
+                }
+                DraftAccount::Listed(_) => {
+                    "Every run stays on this account, and waits while it is out or signed out."
+                }
+                DraftAccount::Gone => "The account it was saved with is no longer listed.",
+            })
             .into(),
             self.model_picker(models),
             self.effort_picker(models),

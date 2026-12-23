@@ -292,7 +292,7 @@ impl Fixture {
             request,
             confirmed: true,
         })? {
-            Response::Firing(value) => Ok(value),
+            Response::Firing(value) => Ok(*value),
             _ => Err("run-now omitted its accepted firing".into()),
         }
     }

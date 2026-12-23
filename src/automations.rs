@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
+    account::AccountId,
     agent_execution,
     model::{AgentId, ChannelId, RunId},
 };
@@ -151,7 +152,7 @@ impl Request {
 pub enum Response {
     Listed(Vec<Summary>),
     Automation(Box<Automation>),
-    Firing(Firing),
+    Firing(Box<Firing>),
     History(HistoryPage),
     Detail(Box<RunDetail>),
     Removed,
@@ -979,6 +980,7 @@ pub const HISTORY_RETAINED_ROWS: usize = 500;
 pub const REMOVED_HISTORY_RETENTION_DAYS: u64 = 30;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Firing {
     pub id: Uuid,
     pub automation: Uuid,
@@ -1006,6 +1008,57 @@ pub struct Firing {
     /// most recent exact occurrence. Legacy and unenumerated downtime rows use None.
     #[serde(default)]
     pub skipped_occurrences: Option<SkippedOccurrences>,
+    /// The account its run went to last, and why. None before it has a run,
+    /// and for one from before this was recorded.
+    ///
+    /// Carried only as JSON: the positional layout older peers read has no
+    /// place for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<RunAccount>,
+}
+
+/// The account a run went to, and why it was that one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunAccount {
+    pub account: AccountId,
+    pub reason: AccountReason,
+    /// The account it would have used, or was using, which could take no more
+    /// work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instead_of: Option<AccountId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountReason {
+    /// The automation names it.
+    Chosen,
+    /// New work in its project starts on it.
+    Default,
+    /// The run went on in the automation's agent, which was on it.
+    SameAgent,
+    /// It was compared with the provider's other accounts.
+    Routed(crate::commands::RoutingReason),
+}
+
+impl RunAccount {
+    /// The account as `name` has it, with why the run went there.
+    pub fn describe(&self, name: impl Fn(&AccountId) -> String) -> String {
+        let reason = match &self.reason {
+            AccountReason::Chosen => "chosen for this automation".into(),
+            AccountReason::Default => crate::commands::RoutingReason::SelectedAccount.describe(),
+            AccountReason::SameAgent => "the account this automation's agent is on".into(),
+            AccountReason::Routed(reason) => reason.describe(),
+        };
+        let account = name(&self.account);
+        match &self.instead_of {
+            Some(left) => format!(
+                "{account} — {reason}; {} could take no more work",
+                name(left)
+            ),
+            None => format!("{account} — {reason}"),
+        }
+    }
 }
 
 /// What a firing reads as while it waits for an agent slot.

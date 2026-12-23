@@ -382,6 +382,12 @@ fn detail_human(
     now_ms: u64,
 ) -> String {
     let mut lines = vec![format!("{}\t{}", firing.id, firing.state_label())];
+    lines.extend(
+        firing
+            .account
+            .as_ref()
+            .map(|on| format!("Account: {}", on.describe(ToString::to_string))),
+    );
     lines.extend(firing.diagnostic.clone());
     if let Some(result) = result {
         if !result.text.is_empty() {
@@ -685,6 +691,7 @@ mod tests {
             skip: None,
             diagnostic: Some(diagnostic.into()),
             skipped_occurrences: None,
+            account: None,
         };
         let id = "00000000-0000-0000-0000-000000000001";
         assert_eq!(
@@ -722,6 +729,7 @@ mod tests {
             skip: None,
             diagnostic: Some(diagnostic.into()),
             skipped_occurrences: None,
+            account: None,
         };
         let id = "00000000-0000-0000-0000-000000000001\tFailed";
         let failed = ResultSummary {
@@ -758,6 +766,18 @@ mod tests {
             detail_human(&succeeded, Some(&result), 120_000),
             "00000000-0000-0000-0000-000000000001\tSucceeded\nAll checks passed"
         );
+        let routed = Firing {
+            account: Some(cagents::automations::RunAccount {
+                account: "claude/system".parse().unwrap(),
+                reason: cagents::automations::AccountReason::Default,
+                instead_of: None,
+            }),
+            ..succeeded
+        };
+        assert_eq!(
+            detail_human(&routed, Some(&result), 120_000),
+            "00000000-0000-0000-0000-000000000001\tSucceeded\nAccount: claude/system — the default account for this project\nAll checks passed"
+        );
     }
 
     #[test]
@@ -793,6 +813,7 @@ mod tests {
             skip: Some(SkipReason::Capacity),
             diagnostic: Some("Try later".into()),
             skipped_occurrences: None,
+            account: None,
         };
         let page = HistoryPage {
             firings: vec![firing],

@@ -222,15 +222,6 @@ impl Cagents {
     fn refresh_automation_choices(&mut self) {
         let mut targets = Vec::new();
         for project in self.automation_projects() {
-            // A project's worktrees all start work on its own accounts.
-            let defaults: std::collections::BTreeMap<_, _> = crate::agent::Provider::ALL
-                .into_iter()
-                .map(|provider| {
-                    let account =
-                        self.lasting_account_for_repository(provider, &project.repository);
-                    (provider, account.id())
-                })
-                .collect();
             targets.extend(
                 automation_directories(project).map(|directory| TargetChoice {
                     label: format!("{} · {}", project.name, display_path(directory)),
@@ -239,7 +230,6 @@ impl Cagents {
                         directory: directory.to_path_buf(),
                         placement: None,
                     },
-                    defaults: defaults.clone(),
                 }),
             );
         }

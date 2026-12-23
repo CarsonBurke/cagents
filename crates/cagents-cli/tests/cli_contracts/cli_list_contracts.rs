@@ -367,6 +367,7 @@ impl Listing {
                         skip: Some(automations::SkipReason::Capacity),
                         diagnostic: None,
                         skipped_occurrences: None,
+                        account: None,
                     }]
                 } else {
                     vec![]

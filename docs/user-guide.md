@@ -1222,9 +1222,10 @@ and, if that differs, in yours. Left empty, the name is made from how the
 instructions begin.
 
 Under **Where**, choose the project or worktree, the agent, its account, model
-and effort. The account starts as the one a new chat there would use, and
-follows the agent and project until you pick another. **Show more settings** has
-the permissions and a command to run first. New automations are paused. **Enable…** and **Run now…** show the
+and effort. The account starts as **Auto**: each run starts on the account a new
+chat there would use, or on another with room while that one is out or signed
+out. Choose an account to keep every run on it. **Show more
+settings** has the permissions and a command to run first. New automations are paused. **Enable…** and **Run now…** show the
 exact saved launch settings before confirmation; changing those settings or the
 schedule pauses future runs until you confirm again. Renaming preserves the
 existing execution settings.
@@ -1297,13 +1298,13 @@ The automation's directory and account are checked before anything is created
 for a run. If the directory or the account is gone, the run fails without a new
 agent or channel, and the automation is paused until you fix it.
 
-A run moves to another account only where the automation is saved with your
-default one. An account chosen for the automation or its project is kept, and so
-is every account when you have no default. The next run starts on the saved
-account again. A run that was stopped continues in the same chat with a short
-prompt saying what happened; its own prompt is never sent twice. A stopped
-run holds no agent slot while it waits, so it may wait for one before it
-continues. All of this holds when the background service restarts in
+A run moves to another account only where the automation's account is **Auto**
+and its project has no account of its own. One that names an account waits for
+that one, and says so when choosing Auto would let it start now. A run's page
+says which account it went to and why. A run that was stopped continues in the
+same chat with a short prompt saying what happened; its own prompt is never sent
+twice. A stopped run holds no agent slot while it waits, so it may wait for one
+before it continues. All of this holds when the background service restarts in
 between.
 
 ### Keep one conversation across runs
@@ -1434,9 +1435,9 @@ default, or name a level the model offers, such as `"low"`. In the editor, the
 **Reasoning effort** picker lists the levels the chosen model advertises, as the
 chat composer does.
 
-An omitted account selection resolves once when the definition is saved and is
-then pinned in the saved definition. Review that account before enabling. Agent
-child capabilities cannot create or modify unattended schedules. A hosted
+An omitted or `null` `account` is **Auto**: each run's account is chosen as it
+starts. `cagents automation run` says which account a run went to and why. Name
+an account to keep every run on it. Agent child capabilities cannot create or modify unattended schedules. A hosted
 conversation can inspect automations in its project and prepare an approval
 request:
 
@@ -1455,7 +1456,7 @@ shell precheck. **Approve and enable** atomically creates the schedule and its
 approval receipt; **Decline** creates no schedule. The waiting conversation
 receives that decision without asking you to copy a terminal command.
 Defaults are resolved when preparing the request, and approval verifies the
-saved account, directory identity, and channel membership again. Reusing the
+account, where one is named, directory identity, and channel membership again. Reusing the
 same request ID returns the same definition and receipt; use a new ID for
 changed settings. After a wait ends, `cagents automation proposal UUID --wait`
 can resume reading that conversation's request. Neither approval nor inspection

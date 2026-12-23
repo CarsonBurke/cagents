@@ -33,7 +33,7 @@ use super::{
 use crate::{
     account::{
         Account, AccountId,
-        routing::{Hold, Selected},
+        routing::{CapacityScore, Hold, Selected},
     },
     agent::Provider,
     agent_execution::{
@@ -56,7 +56,7 @@ use std::{
 
 mod automation;
 mod waits;
-pub(in crate::host) use automation::route;
+pub(in crate::host) use automation::{Routed, route};
 use waits::{After, Begin, Followed};
 pub(in crate::host) use waits::{choosing_mode, plan, settings_chosen};
 
@@ -981,6 +981,8 @@ struct Choice {
     back: Option<u64>,
     /// What to tell the reader.
     notice: String,
+    /// The capacity it was chosen by.
+    score: Option<CapacityScore>,
     reservation: account_selection::ReservationGuard,
 }
 
@@ -1233,7 +1235,9 @@ impl<'a> Attempt<'a> {
                     .for_conversation()
                     .with_load(self.host, &mut routing);
                 if let Some(Selected {
-                    account, decision, ..
+                    account,
+                    score,
+                    decision,
                 }) = accounts.select_elsewhere(provider, &left, model, effort)
                 {
                     let notice = notice(
@@ -1254,6 +1258,7 @@ impl<'a> Attempt<'a> {
                         left: current.id(),
                         back: own_back,
                         notice,
+                        score,
                         reservation,
                     }));
                 }
@@ -1418,6 +1423,7 @@ impl<'a> Attempt<'a> {
         let prompt = chat::continue_on_account(&choice.notice, why, ended_commands);
         self.wait.session = started.clone();
         self.wait.on = Some(choice.account.id());
+        self.went_on(&choice.account, choice.left, choice.score);
         let after = match self.ask(&started, kept, prompt, false) {
             Ok(after) => {
                 tracing::info!(%chat, successor = %started.id, ?after, "a limited conversation went on under another account");

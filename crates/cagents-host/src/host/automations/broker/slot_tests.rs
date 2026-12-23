@@ -111,7 +111,7 @@ impl SlotFixture {
     }
 
     fn claim(&self, automation: &crate::automations::Automation, now: u64) -> Claimed {
-        let route = self.handle.route(&self.host, automation.id);
+        let routed = self.handle.route(&self.host, automation.id);
         self.handle
             .claim_manual(
                 automation.id,
@@ -119,7 +119,7 @@ impl SlotFixture {
                 Uuid::new_v4(),
                 automation.next.clone(),
                 true,
-                &route,
+                &routed.route,
                 now,
             )
             .unwrap()

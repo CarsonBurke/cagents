@@ -10,23 +10,30 @@
 
 use super::{
     After, Attempt, Continuations, HeldRun, Kept, LimitWait, Outcome, RETRY, SharedHost, Turn,
-    account_selection::{self, AccountSelection},
+    account_selection::{self, AccountSelection, ReservationGuard},
     after, change, give_up, lineage_of, now,
     waits::Followed,
     with_registry,
 };
 use crate::{
-    account::{Account, AccountId},
+    account::{
+        Account, AccountId,
+        routing::{CapacityScore, Selected},
+    },
     agent::Provider,
-    agent_execution::{HostedSession, Spec},
-    automations::{AWAITING_AGENT_SLOT, AWAITING_CAPACITY, AWAITING_SIGN_IN, AWAITING_USAGE},
+    agent_execution::{Accepted, HostedSession, Spec},
+    automations::{
+        AWAITING_AGENT_SLOT, AWAITING_CAPACITY, AWAITING_SIGN_IN, AWAITING_USAGE, AccountReason,
+        RunAccount,
+    },
     chat,
+    commands::RoutingReason,
     host::model::{AccountRoute, AccountWait, AutomationWait, Cause, WaitsFor},
     model::TerminalId,
     moment::{Calendar, timestamp_ms},
     update::in_flight::ResumePoint,
 };
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 /// How soon the accounts a firing waits for may be read again.
 const READ_AGAIN: Duration = Duration::from_secs(60);
@@ -119,52 +126,118 @@ fn read_aside(
     }
 }
 
-/// The account an automation's new agent starts on, from what is known of
-/// `spec`'s now. An account known to be out or signed out gets no work: one
-/// nobody chose is left for another with room, and otherwise the firing
-/// waits. It stays so while nothing newer is known, since no agent may be
-/// running whose usage would tell.
-pub(in crate::host) fn route(host: &SharedHost, spec: &Spec) -> Result<AccountRoute, String> {
-    let accounts = AccountSelection::current(host)?;
-    let saved = accounts.select(spec)?;
-    let (model, effort) = (spec.model.as_deref(), spec.reasoning_effort.as_deref());
-    let Some(cause) = accounts
-        .stops(&saved, model, effort)
-        .or_else(|| accounts.stopped_when_read(&saved, model, effort))
-    else {
-        return Ok(AccountRoute::Saved);
-    };
-    let login = (cause == Cause::SignIn)
-        .then(|| accounts.prepare_login_refresh(host, &saved, 0))
-        .flatten();
-    let usage = accounts.prepare_refresh(host, &saved, model, effort);
-    let refreshes: Vec<_> = login.into_iter().chain(usage).collect();
-    if !refreshes.is_empty() {
-        read_aside(host, &saved.id(), refreshes);
-    }
-    let reach = accounts.reach(&spec.target.repository, &saved);
-    let (others, barred) = accounts.others(spec.provider, &saved.id(), &reach);
-    if !others.is_empty() {
-        let reservations = Arc::clone(host.account_reservations());
-        let mut routing = account_selection::Routing::lock(&reservations);
-        let accounts = AccountSelection::current(host)?.with_load(host, &mut routing);
-        let left = barred.iter().chain([&saved]).map(Account::id).collect();
-        if let Some(selected) = accounts.select_elsewhere(spec.provider, &left, model, effort) {
-            return Ok(AccountRoute::Other(selected.account.id()));
+/// The account a new run of an automation starts on, reserved for it until
+/// it does.
+pub(in crate::host) struct Routed {
+    pub route: AccountRoute,
+    reservation: Option<ReservationGuard>,
+}
+
+impl Routed {
+    /// Without a reservation: nothing starts, or none can be made.
+    pub(in crate::host) fn to(route: AccountRoute) -> Self {
+        Self {
+            route,
+            reservation: None,
         }
     }
-    Ok(AccountRoute::Wait(AccountWait {
-        why: waiting(
-            cause,
-            Run::New,
-            spec.provider,
-            accounts.label(&saved),
-            !others.is_empty() && barred.is_empty(),
-            first_back(&accounts, others.iter().chain([&saved]), model, effort),
-            &Calendar::now(),
-        ),
-        sign_in: (cause == Cause::SignIn).then(|| saved.id()),
-    }))
+
+    /// Hands the reservation to the run that was `accepted` for it. A run in
+    /// an agent the automation keeps goes where that is instead.
+    pub(in crate::host) fn accepted(self, accepted: Option<&Accepted>) {
+        if let (AccountRoute::On(on), Some(reservation), Some(accepted)) =
+            (&self.route, self.reservation, accepted)
+            && accepted.agent.spec.account.as_ref() == Some(&on.account)
+        {
+            reservation.bind(accepted.run.id);
+        }
+    }
+}
+
+/// The account an automation's new agent starts on, from what is known of
+/// `spec`'s now, as a command is routed. An account known to be out or signed
+/// out gets no work: one nobody chose is left for another with room, and
+/// otherwise the firing waits. It stays so while nothing newer is known, since
+/// no agent may be running whose usage would tell.
+pub(in crate::host) fn route(host: &SharedHost, spec: &Spec) -> Result<Routed, String> {
+    let reservations = Arc::clone(host.account_reservations());
+    let mut routing = account_selection::Routing::lock(&reservations);
+    let accounts = AccountSelection::current(host)?.with_load(host, &mut routing);
+    let (model, effort) = (spec.model.as_deref(), spec.reasoning_effort.as_deref());
+    let first = accounts.select_scored(spec)?;
+    let account = first.account.clone();
+    let on = |selected: Selected, instead_of: Option<AccountId>| {
+        let route = AccountRoute::On(RunAccount {
+            account: selected.account.id(),
+            reason: match selected.score {
+                Some(score) => AccountReason::Routed(RoutingReason::capacity(&score)),
+                None if spec.account.is_some() => AccountReason::Chosen,
+                None => AccountReason::Default,
+            },
+            instead_of,
+        });
+        let reservation = routing.reserve(
+            &selected.account,
+            accounts.proposal().autonomous,
+            accounts.now(),
+            selected.decision,
+        );
+        Routed {
+            route,
+            reservation: Some(reservation),
+        }
+    };
+    let Some(cause) = accounts
+        .stops(&account, model, effort)
+        .or_else(|| accounts.stopped_when_read(&account, model, effort))
+    else {
+        let left = accounts
+            .preferred(spec)
+            .map(|preferred| preferred.id())
+            .filter(|preferred| *preferred != account.id());
+        return Ok(on(first, left));
+    };
+    let reach = accounts.reach(spec, &account);
+    let (others, barred) = accounts.others(spec.provider, &account.id(), &reach);
+    let elsewhere =
+        |left: &BTreeSet<AccountId>| accounts.select_elsewhere(spec.provider, left, model, effort);
+    let left = barred.iter().chain([&account]).map(Account::id).collect();
+    let routed = match elsewhere(&left) {
+        Some(selected) => Some(on(selected, Some(account.id()))),
+        None => {
+            // Frees the routing lock.
+            drop(on);
+            None
+        }
+    };
+    let login = (cause == Cause::SignIn)
+        .then(|| accounts.prepare_login_refresh(host, &account, 0))
+        .flatten();
+    let usage = accounts.prepare_refresh(host, &account, model, effort);
+    let refreshes: Vec<_> = login.into_iter().chain(usage).collect();
+    if !refreshes.is_empty() {
+        read_aside(host, &account.id(), refreshes);
+    }
+    if let Some(routed) = routed {
+        return Ok(routed);
+    }
+    let mut why = waiting(
+        cause,
+        Run::New,
+        spec.provider,
+        accounts.label(&account),
+        !others.is_empty() && barred.is_empty(),
+        first_back(&accounts, others.iter().chain([&account]), model, effort),
+        &Calendar::now(),
+    );
+    let room_elsewhere = !barred.is_empty() && elsewhere(&BTreeSet::from([account.id()])).is_some();
+    if room_elsewhere && accounts.may_route(Some(&spec.target.repository), spec.provider) {
+        why.push_str(" To let it use an account with room now, choose Auto as its account.");
+    }
+    Ok(Routed::to(AccountRoute::Wait(AccountWait {
+        why,
+        sign_in: (cause == Cause::SignIn).then(|| account.id()),
+    })))
 }
 
 /// When the first of the accounts that `may` take the work is back.
@@ -384,6 +457,26 @@ impl Attempt<'_> {
             }
         });
         self.say_that(said);
+    }
+
+    /// Has the firing of an automation's run say that the run went on under
+    /// `account` once it `left` another.
+    pub(super) fn went_on(&self, account: &Account, left: AccountId, score: Option<CapacityScore>) {
+        let Some(run) = self.wait.run.filter(|_| self.wait.automation.is_some()) else {
+            return;
+        };
+        let on = RunAccount {
+            account: account.id(),
+            reason: score.map_or(AccountReason::Default, |score| {
+                AccountReason::Routed(RoutingReason::capacity(&score))
+            }),
+            instead_of: Some(left),
+        };
+        if let Err(error) = with_registry(self.host, |registry| {
+            registry.automation_run_went_on(run, on)
+        }) {
+            tracing::warn!(%run, %error, "cannot record which account an automation's run went on under");
+        }
     }
 
     /// What is left of the attempt where an automation's run is to go on and

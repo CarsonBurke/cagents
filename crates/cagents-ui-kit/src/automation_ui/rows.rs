@@ -425,6 +425,7 @@ mod tests {
             skip: None,
             diagnostic: None,
             skipped_occurrences: None,
+            account: None,
         }
     }
 

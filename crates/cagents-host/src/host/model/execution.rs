@@ -2669,8 +2669,7 @@ impl Registry {
     }
 
     /// How firmly `agent` holds to its account, by whether the request that
-    /// created it named one. `None` for an automation, whose account is
-    /// settled when it is saved, whoever chose it.
+    /// created it, or its automation, named one. `None` where neither says.
     pub(crate) fn agent_hold(&self, agent: &Agent) -> Result<Option<Hold>, String> {
         agent_hold(&self.db, agent)
     }
@@ -4475,12 +4474,11 @@ fn state_key(state: State) -> &'static str {
 /// [`Registry::agent_hold`], inside the caller's transaction.
 fn agent_hold(db: &Connection, agent: &Agent) -> Result<Option<Hold>, String> {
     if let Origin::Automation { id } = agent.origin {
-        // It names the account it was saved with. An agent started on another
-        // was sent there because that one had no room.
-        let Some(saved) = super::automations::saved_account(db, id)? else {
-            return Ok(None);
-        };
-        return Ok((agent.spec.account != saved).then_some(Hold::Preferred));
+        let saved = super::automations::saved_account(db, id)?;
+        return Ok(saved.map(|account| match account {
+            Some(_) => Hold::Pinned,
+            None => Hold::Preferred,
+        }));
     }
     let first: Option<String> = db
         .query_row(

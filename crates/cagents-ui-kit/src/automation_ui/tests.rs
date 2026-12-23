@@ -349,7 +349,6 @@ fn refreshing_choices_preserves_the_open_drafts_launch_selection() {
         let target = TargetChoice {
             label: "Original target".into(),
             target: existing.definition.agent.target.clone(),
-            defaults: BTreeMap::new(),
         };
         let mut state = State {
             selected: Some(existing.clone()),
@@ -417,6 +416,7 @@ fn history_firing(created_ms: u64, state: crate::automations::FiringState) -> Fi
         skip: None,
         diagnostic: None,
         skipped_occurrences: None,
+        account: None,
     }
 }
 
@@ -452,7 +452,7 @@ fn a_run_waiting_for_an_agent_slot_reads_as_waiting() {
     };
     state.update(Action::Received {
         sequence,
-        result: std::sync::Arc::new(Ok(Response::Firing(waiting.clone()))),
+        result: std::sync::Arc::new(Ok(Response::Firing(waiting.clone().into()))),
     });
     assert_eq!(
         state.notice.as_deref(),
@@ -2776,7 +2776,6 @@ fn editing(model: Option<&str>, effort: Option<&str>) -> (State, Automation) {
         vec![TargetChoice {
             label: "Fixture".into(),
             target: agent.target.clone(),
-            defaults: BTreeMap::new(),
         }],
         vec![AccountChoice {
             label: "Codex".into(),
@@ -3147,50 +3146,51 @@ fn account(label: &str, provider: Provider) -> AccountChoice {
     }
 }
 
-fn selected_account(state: &State) -> Option<&str> {
+fn selected_account(state: &State) -> &str {
     let draft = state.draft.as_ref().unwrap();
-    draft
-        .account
-        .map(|index| draft.accounts[index].label.as_str())
+    match draft.account {
+        DraftAccount::Auto => AUTO,
+        DraftAccount::Listed(index) => &draft.accounts[index].label,
+        DraftAccount::Gone => "Gone",
+    }
 }
 
+/// Auto is saved as no account at all. It is first among the choices, and what
+/// a draft goes back to with a provider the chosen account isn't of.
 #[test]
-fn a_new_automation_starts_on_the_targets_default_account() {
+fn a_new_automation_leaves_its_account_to_each_run() {
     let work = account("Work", Provider::Claude);
     let personal = account("Personal", Provider::Claude);
     let codex = account("Codex", Provider::Codex);
-    let target = |label: &str, claude: &AccountChoice| TargetChoice {
-        label: label.into(),
+    let target = TargetChoice {
+        label: "Work project".into(),
         target: automation().definition.agent.target,
-        defaults: BTreeMap::from([(Provider::Claude, claude.id.clone())]),
     };
     let mut state = State::default();
     state.set_choices(
-        vec![
-            target("Work project", &work),
-            target("Side project", &personal),
-        ],
-        vec![work.clone(), personal.clone(), codex],
+        vec![target],
+        vec![codex, work, personal.clone()],
         Models::new(),
     );
     state.update(Action::New);
-    assert_eq!(selected_account(&state), Some("Work"));
-    // The preselection follows the target until the reader picks one.
-    state.update(Action::Target(1));
-    assert_eq!(selected_account(&state), Some("Personal"));
-    state.update(Action::Account(0));
-    state.update(Action::Target(0));
-    state.update(Action::Target(1));
-    assert_eq!(selected_account(&state), Some("Work"));
-    // With no default of its own, a provider's only account is chosen.
+    state.update(Action::Prompt(text_editor::Action::Edit(
+        text_editor::Edit::Paste(std::sync::Arc::new("Review it".into())),
+    )));
+    let saved = |state: &State| {
+        let draft = state.draft.as_ref().unwrap();
+        draft.definition(&state.models).unwrap().agent.account
+    };
+    assert_eq!(selected_account(&state), AUTO);
+    assert_eq!(saved(&state), None);
+    state.update(Action::Account(2));
+    assert_eq!(selected_account(&state), "Personal");
+    assert_eq!(saved(&state), Some(personal.id));
     state.update(Action::Provider(provider_index(Provider::Codex).unwrap()));
-    assert_eq!(selected_account(&state), Some("Codex"));
-    // A provider with no account leaves the choice to the reader.
-    state.update(Action::Provider(provider_index(Provider::Omp).unwrap()));
-    assert_eq!(selected_account(&state), None);
-    // Changing provider replaced the picked account with a default.
-    state.update(Action::Provider(provider_index(Provider::Claude).unwrap()));
-    assert_eq!(selected_account(&state), Some("Personal"));
+    assert_eq!(selected_account(&state), AUTO);
+    state.update(Action::Account(1));
+    assert_eq!(selected_account(&state), "Codex");
+    state.update(Action::Account(0));
+    assert_eq!(selected_account(&state), AUTO);
 }
 
 #[test]
@@ -3286,7 +3286,7 @@ fn the_editor_offers_providers_in_use_and_the_one_an_automation_is_saved_on() {
 }
 
 #[test]
-fn absent_saved_account_cannot_silently_switch_to_a_default() {
+fn absent_saved_account_cannot_silently_switch_to_auto() {
     let selected = automation();
     let claude = account("Only Claude account", Provider::Claude);
     let draft = Draft::new(&[], &[claude], Some(&selected));
@@ -3294,7 +3294,7 @@ fn absent_saved_account_cannot_silently_switch_to_a_default() {
         draft
             .definition(&Models::new())
             .unwrap_err()
-            .contains("Choose an account")
+            .contains("Choose Auto or another account")
     );
 }
 
@@ -3310,7 +3310,7 @@ fn archived_accounts_remain_editable_only_for_their_existing_automation() {
     };
     state.set_archived_accounts(vec![archived.clone()]);
     state.update(Action::Edit);
-    assert_eq!(selected_account(&state), Some("Archived login"));
+    assert_eq!(selected_account(&state), "Archived login");
     assert_eq!(
         state
             .draft
@@ -5795,7 +5795,7 @@ fn uncertain_manual_retry_does_not_duplicate_polled_history() {
     assert_eq!(retried, request);
     state.update(Action::Received {
         sequence,
-        result: std::sync::Arc::new(Ok(Response::Firing(firing.clone()))),
+        result: std::sync::Arc::new(Ok(Response::Firing(firing.clone().into()))),
     });
     assert_eq!(
         state
@@ -5868,7 +5868,7 @@ fn manual_firing_receipts_update_in_place_and_prepend_only_new_runs() {
         expected[receipt_index] = receipt.clone();
         state.update(Action::Received {
             sequence,
-            result: std::sync::Arc::new(Ok(Response::Firing(receipt))),
+            result: std::sync::Arc::new(Ok(Response::Firing(receipt.into()))),
         });
         assert_eq!(*state.history, expected);
         assert_eq!(state.history_next, Some(next.clone()));
@@ -5925,7 +5925,7 @@ fn completed_run_notice_stays_with_its_automation_and_not_a_new_selection() {
     firing.run = Some(crate::model::RunId::new());
     state.update(Action::Received {
         sequence,
-        result: std::sync::Arc::new(Ok(Response::Firing(firing))),
+        result: std::sync::Arc::new(Ok(Response::Firing(firing.into()))),
     });
     let message = "Run requested: Queued";
     assert_eq!(state.notice.as_deref(), Some(message));
