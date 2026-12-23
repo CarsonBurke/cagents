@@ -1613,16 +1613,11 @@ impl Cagents {
                     ));
                     return Task::none();
                 }
-                let now = now_ms();
-                if let Some(state) = self.account_ui.account_mut(&id) {
-                    state.begin_sign_in(now);
-                }
-                let (task, terminal) = self.open_login_terminal(recipe, "Sign in on device".into());
-                if let Some(state) = self.account_ui.account_mut(&id) {
-                    state.sign_in_terminal = Some(terminal);
-                }
-                task
+                self.open_account_sign_in(&id, recipe)
             }
+            Action::SignInWorked(card) => self.sign_in_worked(card),
+            Action::LeaveSignIn(card) => self.leave_sign_in(card),
+            Action::SendAgainShown(card) => self.send_again_shown(card),
             Action::Tick => {
                 let probe = self.probe_accounts(Trigger::Tick);
                 Task::batch([probe, self.refresh_forecasts()])
@@ -2576,6 +2571,10 @@ impl Cagents {
         if effects.clear_login_terminal {
             state.end_sign_in();
         }
+        // One begun before the sign-in worked has the next one behind it.
+        if state.queued.is_none() {
+            state.reading_sign_in = None;
+        }
         if state.login_confirmed() {
             let signed_in = std::mem::take(&mut state.sign_in_unread) || !was_confirmed;
             state.confirmed.readings += 1;
@@ -2699,6 +2698,7 @@ impl Cagents {
 
     /// Finds the CLI to sign in with off the interface thread, as probes do.
     pub(super) fn sign_in(&mut self, id: AccountId, device: bool) -> Task<Message> {
+        self.sign_ins.asked_in = None;
         let Some(account) = self
             .account_ui
             .account(&id)
@@ -2831,16 +2831,7 @@ impl Cagents {
             )));
             return Task::none();
         };
-        let title = format!("Sign in to {}", state.name());
-        let now = now_ms();
-        if let Some(state) = self.account_ui.account_mut(id) {
-            state.begin_sign_in(now);
-        }
-        let (task, terminal) = self.open_login_terminal(launch, title);
-        if let Some(state) = self.account_ui.account_mut(id) {
-            state.sign_in_terminal = Some(terminal);
-        }
-        task
+        self.open_account_sign_in(id, launch)
     }
 
     pub(super) fn login_watch(&self, id: &AccountId) -> LoginWatch {
@@ -2912,6 +2903,17 @@ impl Cagents {
             .unwrap_or_default()
     }
 
+    /// Whether a sign-in to `account` has just worked in this window, which
+    /// is still reading what it signed in as.
+    pub(in crate::app) fn account_reading_sign_in(&self, account: &Account) -> bool {
+        /// A reading that takes longer has no answer to wait for.
+        const WAIT_MS: Millis = 30_000;
+        self.account_ui
+            .account(&account.id())
+            .and_then(|state| state.reading_sign_in)
+            .is_some_and(|since| now_ms().saturating_sub(since) < WAIT_MS)
+    }
+
     pub(in crate::app) fn account_sign_in_running(&self, account: &Account) -> bool {
         let listed = self
             .account_ui
@@ -2972,10 +2974,14 @@ impl Cagents {
     /// how a sign-in terminal opens, ends or closes. The accounts each signs
     /// in to are matched again when the accounts may have changed, which
     /// costs nothing while no sign-in runs.
-    pub(in crate::app) fn sync_sign_ins(&mut self) {
+    ///
+    /// Answers the sign-ins that have worked since it last ran, each to be
+    /// taken up by an update of its own (see [`Self::sign_in_worked`]).
+    pub(in crate::app) fn sync_sign_ins(&mut self) -> Task<Message> {
         if self.sign_ins_current() {
-            return;
+            return Task::none();
         }
+        let mut worked = Vec::new();
         if self.sign_ins.source.as_ptr() != Arc::as_ptr(&self.durable) {
             let running = self
                 .running_sign_ins()
@@ -2985,7 +2991,17 @@ impl Cagents {
                     accounts: Vec::new(),
                 })
                 .collect();
-            self.sign_ins.running = running;
+            worked = std::mem::replace(&mut self.sign_ins.running, running)
+                .into_iter()
+                .map(|ended| ended.card)
+                .filter(|card| self.sign_in_finished(*card))
+                .collect();
+            let mut returns = std::mem::take(&mut self.sign_ins.returns);
+            returns.retain(|card, _| {
+                self.card_state(*card)
+                    .is_some_and(|state| state.existence.is_open())
+            });
+            self.sign_ins.returns = returns;
             self.sign_ins.source = Arc::downgrade(&self.durable);
         }
         for sign_in in &mut self.sign_ins.running {
@@ -2998,6 +3014,11 @@ impl Cagents {
                 .collect();
         }
         self.sign_ins.accounts = self.account_ui.revision;
+        Task::batch(
+            worked
+                .into_iter()
+                .map(|card| cosmic::task::message(Message::AccountUi(Action::SignInWorked(card)))),
+        )
     }
 
     /// Opens a terminal running a provider's login, which keeps no
@@ -3013,20 +3034,7 @@ impl Cagents {
         // scope rebuild keeps it in the strip it was opened in.
         let session = fresh_terminal_session(launch);
         let terminal = session.id;
-        let task = self.insert_terminal_card(session, None);
-        let card = self
-            .durable
-            .cards
-            .iter()
-            .find(
-                |card| matches!(&card.kind, CardKind::Terminal(session) if session.id == terminal),
-            )
-            .map(|card| card.id);
-        if let Some(card) = card
-            && let Some(state) = self.card_state_mut(card)
-        {
-            state.title = title;
-        }
+        let task = self.insert_filed_terminal_card(session, None, None, Some(title));
         (task, terminal)
     }
 

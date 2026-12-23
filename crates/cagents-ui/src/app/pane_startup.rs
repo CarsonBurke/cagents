@@ -910,16 +910,18 @@ impl Cagents {
         session: TerminalSession,
         slot: Option<(usize, usize)>,
     ) -> Task<Message> {
-        self.insert_filed_terminal_card(session, slot, None)
+        self.insert_filed_terminal_card(session, slot, None, None)
     }
 
     /// Opens a terminal pane, filed where `home` says when it replaces a
-    /// pane of the window's workspace, and as any new pane is otherwise.
+    /// pane of the window's workspace, and as any new pane is otherwise. It
+    /// is titled `title`, or for its directory until its program reports one.
     pub(super) fn insert_filed_terminal_card(
         &mut self,
         session: TerminalSession,
         slot: Option<(usize, usize)>,
         home: Option<slots::Home>,
+        title: Option<String>,
     ) -> Task<Message> {
         if (session.continuity.live_proof().is_none() && self.refuse_workspace_write())
             || self.refuse_in_deleting_worktree(&session.launch.working_directory)
@@ -935,9 +937,11 @@ impl Cagents {
             // A directory name is chosen outside the application, so it needs
             // the same normalisation a reported title gets: it reaches the card
             // header, the accessibility strings and the window title.
-            title: working_directory
-                .file_name()
-                .and_then(|name| normalize_card_name(&name.to_string_lossy()))
+            title: title
+                .or_else(|| {
+                    let name = working_directory.file_name()?;
+                    normalize_card_name(&name.to_string_lossy())
+                })
                 .unwrap_or_else(|| "Terminal".into()),
             width_fraction: self.new_pane_fraction(self.settings.default_column_fraction),
             existence: Existence::Open,

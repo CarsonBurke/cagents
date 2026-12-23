@@ -67,6 +67,8 @@ mod actions;
 mod address_display;
 mod forecast;
 pub(super) mod resets;
+mod sign_in_return;
+pub(super) use sign_in_return::{SignInEnd, sign_in_name};
 mod status_bar;
 mod table;
 mod views;
@@ -263,7 +265,7 @@ impl State {
     }
 
     #[cfg(test)]
-    pub(super) fn probe_owner(&self, id: &AccountId) -> Option<u64> {
+    pub(in crate::app) fn probe_owner(&self, id: &AccountId) -> Option<u64> {
         self.account(id).map(|state| state.owner)
     }
 
@@ -319,6 +321,13 @@ impl State {
             },
             false,
         ))
+    }
+
+    /// Whether a reading of account `id` is under way.
+    #[cfg(test)]
+    pub(in crate::app) fn is_reading_for_test(&self, id: &AccountId) -> bool {
+        self.account(id)
+            .is_some_and(|state| state.schedule().in_flight(now_ms()))
     }
 
     #[cfg(test)]
@@ -1381,6 +1390,8 @@ struct AccountState {
     /// Whether that sign-in ended without a reading since that found the
     /// account signed in.
     sign_in_unread: bool,
+    /// When a sign-in worked whose reading of the account is on its way.
+    reading_sign_in: Option<Millis>,
     confirmed: LoginConfirmed,
     reset: resets::State,
 }
@@ -1414,6 +1425,7 @@ impl AccountState {
         self.limit_refresh_identity = None;
         self.limit_wake = None;
         self.queued = None;
+        self.reading_sign_in = None;
         self.probe.begin_sign_in(now);
     }
 
@@ -1429,6 +1441,7 @@ impl AccountState {
             next_limit_wake: 0,
             sign_in_terminal: None,
             sign_in_unread: false,
+            reading_sign_in: None,
             confirmed: LoginConfirmed::default(),
             reset: resets::State::default(),
         }
@@ -1770,6 +1783,13 @@ pub enum Action {
         Result<Box<crate::device_service::AccountSnapshot>, String>,
     ),
     RemoteLogin(AccountId, u64, Result<LaunchRecipe, String>),
+    /// A sign-in's terminal ended with its login finished.
+    SignInWorked(CardId),
+    /// Closes a finished sign-in's terminal for where it was started from.
+    LeaveSignIn(CardId),
+    /// The conversation a sign-in led back to shows what sends its message
+    /// again, or `None` where something else holds the keyboard.
+    SendAgainShown(Option<CardId>),
     Install(Provider),
     Tick,
     /// Forecasts were computed from the usage history.
@@ -3147,6 +3167,12 @@ pub(super) struct SignIns {
     /// The [`Accounts`] revision each sign-in's accounts were matched at.
     accounts: u64,
     running: Vec<RunningSignIn>,
+    /// The pane each open sign-in was started from, which it leads back to.
+    returns: HashMap<CardId, CardId>,
+    /// The account a conversation just asked to sign in, and that
+    /// conversation, until the sign-in's terminal opens.
+    asked_in: Option<(AccountId, CardId)>,
+    returned: Option<sign_in_return::Returned>,
 }
 
 /// An open terminal whose sign-in process has not ended.

@@ -3507,7 +3507,8 @@ impl Cagents {
         let signed_in = projection_stage!("chat_sign_ins", self.check_signed_in_chats());
         // After everything above that may open, end or close a terminal or
         // change the accounts, so the frame looks the sign-ins up.
-        projection_stage!("sign_ins", self.sync_sign_ins());
+        let sign_ins = projection_stage!("sign_ins", self.sync_sign_ins());
+        let sign_in_return = self.settle_sign_in_return();
         // Last, after everything above that may change the accounts, so the
         // frame this update ends in reads its conversations' account choices.
         projection_stage!(
@@ -3524,6 +3525,8 @@ impl Cagents {
             preview,
             limit_usage,
             signed_in,
+            sign_ins,
+            sign_in_return,
         ])
     }
 }

@@ -3395,7 +3395,7 @@ impl Cagents {
         // The provider's CLI succeeds the chat it replaces.
         session.recovery_origin = succession.map(|(root, _)| root);
         session.predecessor = succession.map(|(_, chat)| chat);
-        self.insert_filed_terminal_card(session, Some(slot), home)
+        self.insert_filed_terminal_card(session, Some(slot), home, None)
     }
 
     /// The workspace's reservation to remove `card`, taken now unless it is
