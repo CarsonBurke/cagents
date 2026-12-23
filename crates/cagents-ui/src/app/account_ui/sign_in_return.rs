@@ -200,7 +200,7 @@ impl Cagents {
             let target = runtime.target;
             self.sign_ins.returned = Some(Returned {
                 card: origin,
-                turn: runtime.snapshot.turn_generation,
+                turn: runtime.turn(),
             });
             // The message to send again is the last thing there.
             tasks.push(self.handle_chat_ui(chat_ui::Action::Latest(target)));
@@ -218,7 +218,7 @@ impl Cagents {
         let after = match self.cards.get(&returned.card) {
             Some(CardRuntime::Chat(runtime))
                 if self.remembered_focus() == Some(returned.card)
-                    && runtime.snapshot.turn_generation == returned.turn =>
+                    && runtime.turn() == returned.turn =>
             {
                 runtime.after_sign_in()
             }

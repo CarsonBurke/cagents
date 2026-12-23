@@ -161,6 +161,11 @@ impl Runtime {
         )
     }
 
+    /// The turn the conversation is at.
+    pub(in crate::app) fn turn(&self) -> u64 {
+        self.snapshot.turn_generation
+    }
+
     /// What there is to wait for in a chat whose sign-in was just mended, so
     /// that the reader's keyboard can start on the way on.
     pub(in crate::app) fn after_sign_in(&self) -> AfterSignIn {
