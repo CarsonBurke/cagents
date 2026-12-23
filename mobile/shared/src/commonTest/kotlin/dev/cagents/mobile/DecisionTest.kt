@@ -189,6 +189,12 @@ class DecisionTest {
 
     @Test
     fun aFenceInsideASentenceIsTalkedAboutAndAnUnfencedDescriptionIsProse() {
+        // Words after a fence's backticks are no language, and must be seen before they are agreed to.
+        for (said in listOf("Allow?\n```sh rm *\nls\n```", "```rm\t*\nls\n```", "```/etc/passwd\nls\n```")) {
+            val asked = Decision(claudeBash.copy(title = "Claude: WebFetch", description = said))
+            assertEquals(null, asked.material)
+            assertEquals(said, asked.prose.lines().joinToString("\n") { it.trimEnd() })
+        }
         val decision = Decision(claudeBash.copy(title = "Claude: WebFetch", description = "Fetch the page that says ```hi```"))
         assertNull(decision.material)
         assertEquals("Fetch the page that says ```hi```", decision.prose)
@@ -443,7 +449,10 @@ class DecisionTest {
         assertFalse(decision.recommendsPrimary)
         assertEquals(listOf("deny", "approve:bypassPermissions", "approve:acceptEdits"), decision.others.map { it.id })
         assertTrue(decision.proseIsMarkdown)
-        assertFalse(Decision(plan.copy(parts = null)).recommendsPrimary, "an older computer lists it first")
+        val older = Decision(plan.copy(parts = null))
+        assertNull(older.primary, "an older computer lists it first")
+        assertFalse(older.recommendsPrimary)
+        assertEquals(listOf("approve:acceptEdits", "deny", "approve:bypassPermissions"), older.others.map { it.id })
         assertTrue(Decision(plan.copy(parts = RequestParts(allows = "approve:acceptEdits", main = "approve:acceptEdits", refuses = "deny"))).recommendsPrimary)
     }
 }
