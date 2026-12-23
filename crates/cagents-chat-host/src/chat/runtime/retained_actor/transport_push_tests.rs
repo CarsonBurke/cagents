@@ -277,6 +277,70 @@ fn publications_local_visibility_and_proxy_drop_wake_a_parked_observer() {
     });
 }
 
+/// A killed process closes its sockets before it counts as gone, and until its
+/// parent reaps it, it still has the identity its record names.
+#[test]
+fn a_killed_helper_is_lost_though_its_process_is_not_reaped_yet() {
+    use std::os::fd::{AsFd, OwnedFd};
+    use std::process::Stdio;
+
+    const PROOF: &str = "CAGENTS_RETAINED_KILLED_HELPER_PROOF";
+    isolated("CAGENTS_RETAINED_KILLED_HELPER_TEST", || {
+        if let Ok(proof) = std::env::var(PROOF) {
+            // This process is the helper, serving its parent until killed.
+            let startup = std::io::stdin().as_fd().try_clone_to_owned().unwrap();
+            let (mut server, _root) = tests::resident_server(None);
+            server.proof = serde_json::from_str(&proof).unwrap();
+            server.installed = false;
+            server.serve(UnixStream::from(startup), None).unwrap();
+            return;
+        }
+        let mut proof = RemoteActor::fixture().0.proof.clone();
+        let _lease = leased_proof(&mut proof);
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let (control, startup) = UnixStream::pair().unwrap();
+        let mut helper = ChildCommand::new(std::env::current_exe().unwrap())
+            .args(["--exact", thread::current().name().unwrap(), "--nocapture"])
+            .env(PROOF, serde_json::to_string(&proof).unwrap())
+            .env("TMPDIR", root.path())
+            .stdin(Stdio::from(OwnedFd::from(control)))
+            .spawn()
+            .unwrap();
+        let attached = receive::<Result<Attached, String>>(&startup, TIMEOUT)
+            .unwrap()
+            .unwrap();
+        let process = attached.identity.record.holder.clone();
+        assert_eq!(u32::try_from(process.pid), Ok(helper.id()));
+        let socket = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path().join("fixture.sock"))
+            .find(|socket| socket.exists())
+            .unwrap();
+        let actor =
+            RemoteActor::from_attached_at(attached, proof.clone(), None, socket, |_| {}).unwrap();
+        assert!(!actor.state().helper_lost);
+
+        helper.kill().unwrap();
+        let deadline = Instant::now() + TIMEOUT;
+        while actor.state().failure.is_none() {
+            assert!(Instant::now() < deadline, "its end went unnoticed");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(process.is_current(), "nothing has reaped it");
+        assert!(actor.state().helper_lost);
+        helper.wait().unwrap();
+    });
+}
+
+/// It gave this attachment up for a newer one.
+#[test]
+fn a_helper_that_hangs_up_and_runs_on_is_not_lost() {
+    let actor = RemoteActor::fixture();
+    actor.publish_hung_up("Retained actor readiness connection closed");
+    assert!(actor.state().failure.is_some());
+    assert!(!actor.state().helper_lost);
+}
+
 #[test]
 fn readiness_registration_coalesces_and_replacing_it_hangs_up_the_old_reader() {
     let watcher = push::Watcher::default();

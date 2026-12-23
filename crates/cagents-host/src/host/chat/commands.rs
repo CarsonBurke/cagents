@@ -183,7 +183,10 @@ pub(super) fn begin_chat_command(
         chat::Command::SetModel { model, reasoning } => Some((model.clone(), reasoning.clone())),
         _ => None,
     };
-    let outcome = if let Some(key) = delivery {
+    let interrupts = matches!(command, chat::Command::Interrupt);
+    let outcome = if interrupts {
+        super::super::unfinished::stopping(host, Some(chat_id), || handle.try_command(command))
+    } else if let Some(key) = delivery {
         use chat::failure::delivery::DELIVERY_NOT_SENT;
         let deliveries = deliveries.ok_or_else(|| unavailable(DELIVERY_NOT_SENT))?;
         // Explicit resume can allocate a new chat ID for the same lineage.

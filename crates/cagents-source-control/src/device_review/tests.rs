@@ -57,6 +57,77 @@ fn an_older_device_says_to_update_it_to_review() {
     );
 }
 
+/// The base a review names is a field older versions don't know. A device
+/// without it answers with the base branch's tip, which is the comparison
+/// asked for only until the branch moves on; a window without it sends what it
+/// always has.
+#[test]
+fn a_device_or_window_older_than_a_reviews_recorded_base_still_reviews() {
+    let oid = |seed: &str| Oid::parse(seed.repeat(40)).unwrap();
+    let fetch = PullRequestFetch {
+        remote: "origin".into(),
+        number: 7,
+        base_branch: cagents::repository::ValidatedBranchName::parse("main").unwrap(),
+        base: Some(oid("b")),
+        head: oid("a"),
+    };
+    let answering = |tip: Oid| {
+        device(Arc::new(move |request| {
+            let RepositoryRequest::Review {
+                operation: ReviewOperation::FetchRange(fetch),
+                ..
+            } = request
+            else {
+                panic!("{request:?}");
+            };
+            let (head_mirror, base_mirror) =
+                cagents::repository::pull_request_refs(fetch.number).unwrap();
+            Ok(RepositoryReply::Review(Ok(ReviewAnswer::Range(
+                PullRequestRange {
+                    number: fetch.number,
+                    base_branch: fetch.base_branch,
+                    head_mirror,
+                    base_mirror,
+                    head: fetch.head,
+                    base_tip: tip.clone(),
+                    merge_base: tip.clone(),
+                },
+            ))))
+        }))
+    };
+    let range = |tip: Oid| {
+        answering(tip).fetch_pull_request_range(
+            Path::new("/srv/demo"),
+            &fetch,
+            &CancellationToken::new(),
+        )
+    };
+    assert_eq!(range(oid("b")).unwrap().base_tip, oid("b"));
+    assert_eq!(
+        range(oid("c")).unwrap_err().to_string(),
+        "studio has an older cagents. Update studio to review pull requests here."
+    );
+
+    let older = format!(
+        r#"{{"FetchRange":{{"remote":"origin","number":7,"base_branch":"main","head":"{}"}}}}"#,
+        oid("a")
+    );
+    let ReviewOperation::FetchRange(read) = serde_json::from_str(&older).unwrap() else {
+        panic!("an older window's fetch is read");
+    };
+    assert_eq!(
+        read,
+        PullRequestFetch {
+            base: None,
+            ..fetch
+        }
+    );
+    assert_eq!(
+        serde_json::to_string(&ReviewOperation::FetchRange(read)).unwrap(),
+        older
+    );
+}
+
 /// A change whose answer was lost may have reached GitHub, so it is
 /// reported as unknown, which the pane reconciles before anything is sent
 /// again; one an older device refused never ran.

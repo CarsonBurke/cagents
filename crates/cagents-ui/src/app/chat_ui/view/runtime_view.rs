@@ -2858,6 +2858,7 @@ impl Runtime {
                                         &answer_context,
                                         request,
                                         &self.answers,
+                                        self.denial_notes.contains(&request.id),
                                         self.plans.get(&request.id).map(|plan| PlanView {
                                             items: &plan.items,
                                             fences: &plan.fences,

@@ -570,5 +570,6 @@ pub(in crate::host) fn cancel_agent_run_under_control(
             .map(|record| record.handle())
             .ok_or("The exact provider ownership is unavailable for cancellation")?
     };
-    handle.interrupt_run(expected.id)
+    crate::host::unfinished::stopping(host, Some(source.id), || handle.interrupt_run(expected.id))
+        .map_err(String::from)
 }

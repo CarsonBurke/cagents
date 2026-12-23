@@ -1578,6 +1578,11 @@ struct Claude {
     /// The live background task count last published; see
     /// [`Self::background_tasks`].
     published_background_tasks: usize,
+    /// The commands in the background level that are not watchers, by what
+    /// each does, oldest first.
+    background_commands: Vec<String>,
+    /// Those last published.
+    published_background_commands: Vec<String>,
     /// What Claude Code will run in this conversation by itself.
     schedule: schedule::Tracker,
     restore_durable_schedule: bool,

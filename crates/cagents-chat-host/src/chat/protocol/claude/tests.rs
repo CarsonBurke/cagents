@@ -15963,16 +15963,27 @@ fn a_background_shell_that_outlives_its_turn_counts_as_a_live_task() {
     lead.receive(json!({"type":"result","subtype":"success","is_error":false,"uuid":"turn"}));
     assert!(!lead.snapshot.holds_work());
     assert_eq!(lead.snapshot.background_tasks, 1);
+    assert_eq!(lead.snapshot.background_commands, ["Serve"]);
 
-    // A watcher counts too: stopping the provider would end it as well.
+    // A watcher counts too: stopping the provider would end it as well. It
+    // is no command whose work would be lost, though.
     lead.receive(level(json!([
         {"task_id":"bcmd","task_type":"local_bash","description":"Serve"},
         {"task_id":"watch","task_type":"monitor","description":"Watch","ambient":true}
     ])));
     assert_eq!(lead.snapshot.background_tasks, 2);
+    assert_eq!(lead.snapshot.background_commands, ["Serve"]);
+
+    // Claude Code can also mark a command itself as one that only watches.
+    lead.receive(level(json!([
+        {"task_id":"tail","task_type":"local_bash","description":"Follow the log","ambient":true},
+        {"task_id":"bbuild","task_type":"local_bash","description":"Build"}
+    ])));
+    assert_eq!(lead.snapshot.background_commands, ["Build"]);
 
     lead.receive(level(json!([])));
     assert_eq!(lead.snapshot.background_tasks, 0);
+    assert!(lead.snapshot.background_commands.is_empty());
 }
 
 /// Until Claude Code reports its level, the commands seen to start in the

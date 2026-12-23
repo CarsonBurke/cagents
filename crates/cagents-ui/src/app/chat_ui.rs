@@ -3,7 +3,7 @@ use super::*;
 use crate::account::cache::CatalogObservation;
 use crate::account::{Account, AccountId};
 use crate::agent::{Activity, Provider};
-use crate::app::account_ui::ChatAccounts;
+use crate::app::account_ui::{ChatAccounts, HeldBy};
 use crate::app::device_keys::CloseEndpoint;
 use crate::chat::client::{Cancelled, ClientHandle, SwitchCancel, Wake};
 use crate::chat::draft_permission::{PermissionPreview, recipe_permission_mode};
@@ -4269,6 +4269,8 @@ pub(super) struct Runtime {
     /// Coordination card parts shown in full, as `{item id}#{part}`.
     unfolded: Revised<HashSet<String>>,
     answers: view::Answers,
+    /// The pending requests whose refusal the reader is writing a note for.
+    denial_notes: HashSet<String>,
     /// Each pending plan, by its request.
     plans: HashMap<String, PendingPlan>,
     commands: commands::Commands,

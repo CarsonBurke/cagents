@@ -870,16 +870,17 @@ impl RemoteActor {
         run: Option<crate::model::RunId>,
         including_subagents: bool,
         by_owner: bool,
-    ) -> Result<(), String> {
-        let receiver = self.enqueue_payload(InputPayload::Interrupt {
-            run,
-            including_subagents,
-            by_owner,
-        })?;
+    ) -> Result<(), Rejection> {
+        let receiver = self
+            .enqueue_payload(InputPayload::Interrupt {
+                run,
+                including_subagents,
+                by_owner,
+            })
+            .map_err(Rejection::Refused)?;
         receiver
             .recv_timeout(ACKNOWLEDGEMENT_WAIT)
-            .map_err(|_| UNACKNOWLEDGED_STOP.to_owned())?
-            .map_err(String::from)
+            .map_err(|_| Rejection::Unacknowledged(UNACKNOWLEDGED_STOP.into()))?
     }
 
     /// See [`super::super::super::Handle::show_settled_schedule`]: the exited

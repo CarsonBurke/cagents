@@ -940,6 +940,12 @@ impl Adapter for Claude {
             self.published_background_tasks = live;
             step.events.push(Event::BackgroundTasks(live));
         }
+        if self.background_commands != self.published_background_commands {
+            self.published_background_commands
+                .clone_from(&self.background_commands);
+            step.events
+                .push(Event::BackgroundCommands(self.background_commands.clone()));
+        }
         // A conversation whose schedule cagents keeps shows that one.
         if let Some(schedule) = self.schedule.take_change()
             && !self.owned_schedule

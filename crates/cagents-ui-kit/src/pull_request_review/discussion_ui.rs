@@ -300,7 +300,7 @@ impl State {
 
     pub(super) fn block_discussion_navigation(&mut self) -> bool {
         if self.existing_checkout.busy() {
-            self.notice = Some("Wait for checkout reconciliation to settle before leaving this review. You can request cancellation below.".into());
+            self.notice = Some("Wait for the checkout to finish before leaving this review, or press Cancel reconciliation above its files.".into());
             return true;
         }
         let message = if self.cache.is_some() && !self.discussion.drafts_saved {

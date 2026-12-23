@@ -33,6 +33,7 @@ person.
 | Many agents at once: eight Claude chats streaming for ten minutes, three side by side | [`tests/fixtures/streaming-chats-scene.sh`](performance.md#many-streaming-chats); its header lists its commands |
 | Answered Claude exchanges folding under their Worked for line, with a background helper that is still working, Find inside a fold, or a long conversation going on below a reader who has scrolled back: the helper finishing, and messages arriving after a turn they steered, with what moved on screen printed | [`tests/fixtures/worked-fold-scene.sh`](../tests/fixtures/worked-fold-scene.sh)` [reading]`; in a remote `pair`, a steps file containing `CAGENTS_EVIDENCE_TASK=$task "$tool/tests/fixtures/worked-fold-scene.sh" reading`. Its header lists its shots |
 | A Codex chat that answers offline, with tool rows, subagent errors or terminal escapes | A [Codex peer](#an-offline-codex), installed by `native-evidence start SIDE --codex PEER` |
+| New Codex chats choosing between two accounts, or leaving a default whose allowance is spent (`SPENT_DEFAULT=1`) | [`tests/fixtures/account-route-scene.sh`](../tests/fixtures/account-route-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows`; its header says what it sets up and shoots |
 | Real Codex app-server ownership, saved-history loading or socket behaviour | [An isolated real executable](#a-real-codex-in-the-fixture), selected by `native-evidence start SIDE --codex-executable /absolute/path/to/codex` |
 | The status bar's phone popover: paired phones, a connected phone, Tailscale up or down, no SSH server | [The phone host marker](#phone-connection-states), `home/.cagents-fixture-mobile-host`, and the fixture HOME's own `.ssh/authorized_keys` |
 | A daemon still restoring after an update, or holding its restore for recovery | [The startup recovery marker](#an-update-restore-in-progress-or-held), `home/.cagents-fixture-startup-recovery` |
@@ -172,19 +173,29 @@ Claude Code records them:
 | #41 Key the response cache by locale, **Created**, worktree `fix/cache-key` | edited it, committed, pushed and ran `gh pr create`, then left a test uncommitted | open; checks build passed, lint failed, test running |
 | #38 Bound the retry budget, **Pushed**, worktree `feat/retry-budget` | edited it, committed and pushed its branch | open, approved, every check passed |
 | #44 Count cache misses per locale, **Pushed**, worktree `feat/cache-metrics` | edited it, committed and pushed its branch | merged after `main` was merged into it on GitHub, so its head there is not the worktree's commit; the worktree is shown on its row |
-| #35 Drop the legacy cache flag, **Updated** | `gh pr merge 35` | merged |
+| #35 Drop the legacy cache flag, **Updated** | `gh pr merge 35` | merged; the project never fetched it |
 | `docs/locale-notes`, a worktree with no pull request | edited `docs/locales.md`, uncommitted | |
 | #47 Page the archive by number, **Edited**, worktree `pr-47-rework` | read it with `gh pr view 47`, added a worktree on a new local branch `pr-47-rework` from its head, edited and committed there without pushing | open, octocat's; its head is the worktree's parent, so the row marks commits not pushed to it |
 | #12 and #29, **Mentioned** | named by URL and by `#29` in prose | merged; closed |
+
+All but the mentioned ones can be reviewed: pressing one's row opens it in a
+pull request pane, with its files from the forge and its commits fetched by
+Git. The project's remote is still github.com, but its Git transfers go to
+`fixture-app.git`, a repository beside the project, through a `url.*.insteadOf`
+in the project's own configuration. `main` there has #35 and #44, which the
+project hasn't fetched. As on GitHub, each pull request records the commit
+`main` was at when it was last pushed to or merged: `main` is still there for
+#41, and has moved on for the others.
 
 Every Claude turn in the fixture replays the same frames until
 `home/.claude/fixture-frames.jsonl` is removed. Running the script again
 rewrites the seeds and frames and keeps the worktrees. Run it again with
 `--author-pushed` to have octocat push to #47 from elsewhere: its head becomes
 a commit the project has not fetched, so the #47 row also marks commits not
-pulled here, and keeps its worktree. Commit IDs differ
-between sessions, since the fixture project's first commit does, so the
-pushed range in the retry-budget output differs between Before and After.
+pulled here, and keeps its worktree. That commit is nowhere, so #47 can't be
+reviewed then. Commit IDs differ between sessions, since the fixture project's
+first commit does, so the pushed range in the retry-budget output differs
+between Before and After.
 Add `--merged N` (up to 60) for a long list: the turn also merges N more pull
 requests, #100 onwards, which the forge lists as merged, so the Work section
 folds them.
@@ -213,7 +224,7 @@ To see the list arrive late, set a [forge delay](#an-offline-github) of
 3 seconds right after preparing the fixture, before the project is opened, so
 the app knows none of its pull requests yet; the turn's replay asks GitHub
 nothing. The inspector then shows only Source control for several seconds
-before the Work list replaces it, and since every `gh` call waits, the settled
+before Work appears above it, and since every `gh` call waits, the settled
 list takes a minute or two. The steps below capture that loading frame
 (`work-loading`), the settled list (`work-populated`) and the list with
 Mentioned expanded (`work-mentioned`), then remove the delay. The inspector may

@@ -138,7 +138,7 @@ class Requests(unittest.TestCase):
 
     def run(self, result=None):
         with tempfile.TemporaryDirectory(prefix="rust-ci-") as self.cache, \
-                mock.patch.object(ci.subprocess, "run", self.gh), mock.patch.object(ci.time, "sleep", self.sleep), \
+                mock.patch.object(ci, "LISTING", 0), mock.patch.object(ci.subprocess, "run", self.gh), mock.patch.object(ci.time, "sleep", self.sleep), \
                 mock.patch.object(ci.time, "time", lambda: self.now), \
                 mock.patch.dict(os.environ, {"XDG_CACHE_HOME": self.cache}):
             return super().run(result)
@@ -292,6 +292,29 @@ class Requests(unittest.TestCase):
         self.assertEqual((started, self.status), ("ui,host", 0))
         self.assertIn("could not cancel https://runs/1", shown)
 
+    def test_a_request_ends_once_its_run_is_listed_so_that_the_next_one_finds_it(self):
+        answer, listed = self.gh, []
+
+        def gh(command, **options):
+            if command[1] == "workflow":
+                # GitHub lists a run some seconds after it starts.
+                listed.append((self.now + 5, [part.removeprefix("lanes=") for part in command if "lanes=" in part][0].split(",")))
+            for at, lanes in list(listed):
+                if self.now >= at:
+                    listed.remove((at, lanes))
+                    self.add(lanes, sha=self.head, age=5)["html_url"] = "https://new"
+            return answer(command, **options)
+        with mock.patch.object(ci, "LISTING", 30), mock.patch.object(ci.subprocess, "run", gh):
+            self.assertEqual([self.request("7")[0] for _ in range(2)], ["ui,host", None])
+            self.head = "c" * 40
+            self.assertEqual((self.request("7")[0], self.cancelled()), ("ui,host", [1]))
+            # One that is never listed ends all the same.
+            listed.clear()
+            self.head, begun = "d" * 40, self.now
+            with mock.patch.object(ci.subprocess, "run", answer):
+                self.assertEqual((self.request("7")[0], self.status), ("ui,host", 0))
+            self.assertEqual(self.now - begun, 30)
+
     def test_a_branch_that_moves_during_a_hold_has_its_new_head_tested(self):
         train = self.add(["ui"], branch="merge-train/9", sha=self.OLD)
         self.add(["ui"])  # at the head this request started from
@@ -362,8 +385,8 @@ class Requests(unittest.TestCase):
                 self.assertEqual((started, self.now - begun, self.status), ("ui,host", ci.HOLD, 0))
                 self.assertIn("GitHub did not say", shown)
                 self.assertIn("starting without another look at GitHub: gh: refused", shown)
-                # The first look, those of the hold, and one before the start.
-                self.assertEqual(len(held), looks + 2)
+                # The first look, those of the hold, one before the start and one for the run it made.
+                self.assertEqual(len(held), looks + 3)
 
     def test_the_steps_a_request_judges_a_job_by_are_the_workflows(self):
         for step in (ci.PLAN_STEP, *ci.landing().RUST_STEPS):

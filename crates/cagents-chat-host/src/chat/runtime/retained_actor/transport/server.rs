@@ -398,6 +398,8 @@ impl Server {
         let sampled_activity = state.activity();
         let work_hold = state.work_hold();
         let background_tasks = state.background_tasks;
+        let background_commands = state.background_commands.clone();
+        let worked_at_exit = state.worked_at_exit;
         let schedule_pending_until = state.schedule.pending_until();
         let schedule = state.schedule.outline();
         let stops_schedule = state.capabilities.stops_schedule;
@@ -486,6 +488,8 @@ impl Server {
             stop_subagent,
             interrupt_stops_background,
             background_tasks: Some(background_tasks),
+            background_commands,
+            worked_at_exit,
             schedule_pending_until,
             schedule,
             stops_schedule,
@@ -506,6 +510,7 @@ impl Server {
             outbox_latest: journal.latest()?,
             waiting_attention: journal.waiting_attention,
             legacy_waiting_settled: false,
+            helper_lost: false,
             changed,
         })
     }

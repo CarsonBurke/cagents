@@ -570,6 +570,11 @@ pub enum Update {
         generation: u64,
         schedule: super::Schedule,
     },
+    /// The commands the provider runs in the background changed; see
+    /// [`super::Snapshot::background_commands`]. For the daemon alone, which
+    /// reads a retained helper's from its resident metadata.
+    #[serde(skip)]
+    BackgroundCommands(Vec<String>),
     #[cfg(test)]
     #[serde(skip)]
     LoginVerificationFinished {
@@ -1127,6 +1132,8 @@ struct Actor {
     /// The schedule last published with [`Update::Schedule`], in full, so a
     /// frame that leaves it alone costs one comparison.
     published_schedule: super::Schedule,
+    /// The commands last published with [`Update::BackgroundCommands`].
+    published_commands: Vec<String>,
     published_error: Option<String>,
     last_present: Instant,
     first_frame: bool,

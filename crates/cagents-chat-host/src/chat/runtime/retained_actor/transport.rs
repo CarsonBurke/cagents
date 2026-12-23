@@ -94,6 +94,9 @@ const STARTUP_EXIT_CAPABILITY: &str = "retained-actor-startup-exit";
 const SCOPED_CLOSE: &str = "retained-close-scope-1";
 const PROVIDER_RETIREMENT: &str = "retained-provider-retirement-1";
 const TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a helper that hung up has to turn out dead. One killed closes its
+/// sockets moments before it exits; one still running gave this attachment up.
+const HELPER_EXIT: Duration = Duration::from_secs(2);
 /// Explicit close waits for the provider to acknowledge interruption and exit,
 /// then allows time for the helper to reap orphans and publish the final state.
 const CLOSE_TIMEOUT: Duration = chat::INTERRUPT_TIMEOUT
@@ -327,6 +330,14 @@ pub struct Resident {
     /// reports none.
     #[serde(default)]
     pub background_tasks: Option<usize>,
+    /// See [`chat::Snapshot::background_commands`]. A helper that predates
+    /// it reports none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background_commands: Vec<String>,
+    /// See [`chat::Snapshot::worked_at_exit`]. A helper that predates it
+    /// reports none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worked_at_exit: Option<bool>,
     /// Until when what the provider scheduled may still start a turn; see
     /// [`chat::Schedule::pending_until`]. A helper that predates it reports
     /// none, as does one with nothing scheduled.
@@ -383,6 +394,9 @@ pub struct Resident {
     /// publications. A helper never sets this bit.
     #[serde(skip)]
     legacy_waiting_settled: bool,
+    /// The proxy found the helper's process gone. A helper never sets it.
+    #[serde(skip)]
+    pub helper_lost: bool,
     changed: u64,
 }
 impl Resident {
@@ -802,9 +816,11 @@ impl RemoteActor {
         socket: PathBuf,
         source: chat::Session,
         scope: Result<crate::account::scope::LaunchAccountScope, String>,
+        notify: Arc<dyn Fn(Update) + Send + Sync>,
     ) -> Self {
         let mut actor = Self::fixture_at(socket);
         let remote = Arc::get_mut(&mut actor.0).expect("a new fixture proxy is unshared");
+        remote.notify = notify;
         let proof = source
             .proof
             .clone()
@@ -872,6 +888,8 @@ impl RemoteActor {
             stop_subagent: true,
             interrupt_stops_background: true,
             background_tasks: Some(0),
+            background_commands: Vec::new(),
+            worked_at_exit: None,
             schedule_pending_until: None,
             schedule: Default::default(),
             stops_schedule: false,
@@ -894,6 +912,7 @@ impl RemoteActor {
             // the start; `None` is only what a helper predating it reports.
             waiting_attention: Some(super::journal::WaitingAttention::Unknown),
             legacy_waiting_settled: false,
+            helper_lost: false,
             changed: 1,
         };
         Self(Arc::new(Remote {
@@ -1988,7 +2007,7 @@ impl RemoteActor {
                     drop(actor);
                     if let Err(error) = wake.wait(watch.as_ref(), retry) {
                         if let Some(inner) = weak.upgrade() {
-                            Self(inner).publish_unavailable(&error);
+                            Self(inner).publish_hung_up(&error);
                         }
                         break;
                     }
@@ -2173,6 +2192,11 @@ impl RemoteActor {
                     schedule: resident.schedule.clone(),
                 });
             }
+            if resident.background_commands != state.background_commands {
+                updates.push(Update::BackgroundCommands(
+                    resident.background_commands.clone(),
+                ));
+            }
             if resident.failure != state.failure {
                 updates.push(Update::FailureChanged);
             }
@@ -2306,8 +2330,18 @@ impl RemoteActor {
         terminal_endpoint_error(error, self.0.identity.record.holder.is_current())
     }
     fn publish_unavailable(&self, error: &str) {
+        self.publish_lost(error, !self.0.identity.record.holder.is_current());
+    }
+    /// The helper closed its end, which says nothing yet of its process.
+    fn publish_hung_up(&self, error: &str) {
+        if !self.0.stop.load(Ordering::Acquire) {
+            let dead = self.0.identity.record.holder.exits_within(HELPER_EXIT);
+            self.publish_lost(error, dead);
+        }
+    }
+    /// The attachment is lost, and its helper's process with it when `dead`.
+    pub(in crate::chat::runtime) fn publish_lost(&self, error: &str, dead: bool) {
         let _publication = self.0.publication.lock().unwrap_or_else(|p| p.into_inner());
-        let dead = !self.0.identity.record.holder.is_current();
         let reason = if dead {
             "The retained Claude actor exited; exact provider cleanup and unfinished input outcomes are unconfirmed".to_owned()
         } else {
@@ -2328,6 +2362,7 @@ impl RemoteActor {
             state.working = false;
             state.activity = crate::agent::ActivityState::Unknown;
             state.owns_work = true;
+            state.helper_lost = dead;
             generation = state.generation;
         }
         for pending in &mut *self.0.pending.lock().unwrap_or_else(|p| p.into_inner()) {
