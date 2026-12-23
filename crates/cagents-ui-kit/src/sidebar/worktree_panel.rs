@@ -1526,7 +1526,6 @@ fn panel_section<'a>(
         crate::interaction::keyboard_list_row(crate::interaction::tooltip(row, parts.action_name)),
         change_row_mark(key, section, RowKind::Heading, ()),
         None,
-        None,
     );
     let header: Element<'a, SidebarAction> = if let Some(actions) = actions {
         RowInteraction::actions(
@@ -2616,7 +2615,6 @@ fn change_group_view<'a>(
                         &file.path,
                     ),
                     None,
-                    None,
                 ),
             });
         } else if let Some(row) = group.visible_path(&file.path) {
@@ -2763,7 +2761,21 @@ fn change_row_view<'a>(
         RowKind::Item,
         &row.entry.path,
     );
-    let identity = RowInteraction::listed(identity, mark, toggle.clone(), discard.clone());
+    let identity = RowInteraction::listed(
+        identity,
+        mark,
+        Some(RowKeys {
+            space: toggle.clone(),
+            delete: discard.clone(),
+            described: match (area, &toggle, &discard) {
+                (_, None, _) => None,
+                (ChangeArea::Staged, ..) => Some("Space unstages it"),
+                (ChangeArea::Conflict, ..) => Some("Space marks it resolved"),
+                (_, _, None) => Some("Space stages it"),
+                (_, _, Some(_)) => Some("Space stages it, Delete discards its changes"),
+            },
+        }),
+    );
     if commands.is_empty() {
         return identity;
     }
@@ -2778,8 +2790,11 @@ fn change_row_view<'a>(
         RowInteraction::listed(
             command.into_element(),
             mark.control(control),
-            space,
-            discard.clone(),
+            Some(RowKeys {
+                space,
+                delete: discard.clone(),
+                described: None,
+            }),
         )
     });
     let commands = widget::row::with_children(commands).align_y(Alignment::Center);
@@ -2822,6 +2837,11 @@ pub(super) fn change_row_mark(
     RowMark {
         scope: hasher.hash_one(key),
         list: section as u8,
+        // Space stages from either of these.
+        group: match section {
+            PanelSection::Untracked => PanelSection::Unstaged,
+            section => section,
+        } as u8,
         kind,
         key: hasher.hash_one(path),
         control: 0,

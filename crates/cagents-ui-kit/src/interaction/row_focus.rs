@@ -32,6 +32,9 @@ pub(crate) struct RowMark {
     /// What the lists are about. The keyboard is not handed to another scope.
     pub(crate) scope: u64,
     pub(crate) list: u8,
+    /// Lists whose items a key does the same to, so that the keyboard can go
+    /// on from one to the next.
+    pub(crate) group: u8,
     pub(crate) kind: RowKind,
     pub(crate) key: u64,
     /// The row's own button is 0; its commands follow.
@@ -82,7 +85,7 @@ struct State {
     /// The keyboard has been used since the pointer last pressed or scrolled.
     /// The list never scrolls by itself under a pointer at work in it.
     keyed: bool,
-    /// The row may have left the view, to be seen to once events are handled.
+    /// The row may be out of view, which the next event sees to.
     reveal: bool,
 }
 
@@ -242,8 +245,8 @@ impl Operation for ScrollTo {
 
 /// Which of the rows in `now` takes the keyboard from `held`, a row of
 /// `before`: the row itself, the next item of its list, the one before it, or
-/// failing those a folder or a heading. Never an item of another list, where
-/// the same key means something else.
+/// failing those a folder, an item of a list in its group, or a heading. Never
+/// an item outside the group, where the same key means something else.
 fn successor(before: &[RowMark], held: RowMark, now: &[RowMark]) -> Option<RowMark> {
     let held = held.control(0);
     let stays = |mark: &RowMark| now.contains(mark);
@@ -272,6 +275,7 @@ fn successor(before: &[RowMark], held: RowMark, now: &[RowMark]) -> Option<RowMa
                 .copied()
         })
         .or_else(|| nearest(&|mark| mark.list == held.list && mark.kind == RowKind::Folder))
+        .or_else(|| nearest(&|mark| mark.group == held.group && mark.kind == RowKind::Item))
         .or_else(|| nearest(&|mark| mark.list == held.list && heading(mark)))
         .or_else(|| nearest(&heading))
         .or_else(|| now.iter().find(|mark| own(mark) && heading(mark)).copied())
@@ -344,7 +348,7 @@ impl<Message> RetainRowFocus<'_, Message> {
         moved
     }
 
-    /// Scrolls to the row with the keyboard if the change took it out of view.
+    /// Scrolls to the row with the keyboard if it isn't all in view.
     fn reveal(
         &mut self,
         tree: &mut Tree,
@@ -416,10 +420,19 @@ impl<Message> Widget<Message, Theme, Renderer> for RetainRowFocus<'_, Message> {
         // First, or an operation that moves the keyboard elsewhere would be
         // undone by the next event.
         self.settle(tree, layout, renderer);
+        let held = |tree: &Tree| tree.state.downcast_ref::<State>().held.map(|held| held.at);
+        let before = held(tree);
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, operation);
         self.note(tree, layout, renderer);
+        // Tab and the arrow keys move the keyboard this way, a press never.
+        let now = held(tree);
+        if self.enabled && now.is_some() && now != before {
+            let state = tree.state.downcast_mut::<State>();
+            state.keyed = true;
+            state.reveal = true;
+        }
     }
     fn update(
         &mut self,
@@ -438,6 +451,7 @@ impl<Message> Widget<Message, Theme, Renderer> for RetainRowFocus<'_, Message> {
             shell.request_redraw();
         }
         self.reveal(tree, layout, renderer, shell);
+        let captured = shell.is_event_captured();
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -452,7 +466,11 @@ impl<Message> Widget<Message, Theme, Renderer> for RetainRowFocus<'_, Message> {
         let note = match event {
             Event::Keyboard(keyboard::Event::KeyPressed { .. }) => {
                 state.keyed = true;
-                true
+                // The row took the key, so what that does has to be seen,
+                // even if the list had been scrolled away from it.
+                state.reveal |=
+                    self.enabled && state.held.is_some() && !captured && shell.is_event_captured();
+                state.held.is_some()
             }
             Event::Mouse(mouse::Event::ButtonPressed(_))
             | Event::Touch(touch::Event::FingerPressed { .. }) => {
@@ -470,6 +488,7 @@ impl<Message> Widget<Message, Theme, Renderer> for RetainRowFocus<'_, Message> {
         if note {
             self.note(tree, layout, renderer);
         }
+        self.reveal(tree, layout, renderer, shell);
     }
     fn mouse_interaction(
         &self,
@@ -557,6 +576,8 @@ mod tests {
         RowMark {
             scope: 1,
             list,
+            // The second and third are staged from alike.
+            group: if list == 3 { 2 } else { list },
             kind,
             key,
             control: 0,
@@ -623,6 +644,26 @@ mod tests {
             "the heading is new"
         );
         assert_eq!(successor(&before, unstaged(2), &[]), None);
+    }
+
+    #[test]
+    fn an_emptied_list_hands_to_the_next_one_its_keys_treat_alike() {
+        const UNTRACKED: RowMark = row(3, RowKind::Heading, 0);
+        let new = row(3, RowKind::Item, 5);
+        let before = [STAGED, staged(1), UNSTAGED, unstaged(2), UNTRACKED, new];
+        assert_eq!(
+            successor(
+                &before,
+                unstaged(2),
+                &[STAGED, staged(1), staged(2), UNTRACKED, new]
+            ),
+            Some(new)
+        );
+        assert_eq!(
+            successor(&before, new, &[STAGED, staged(1), UNSTAGED, unstaged(2)]),
+            Some(unstaged(2)),
+            "and back"
+        );
     }
 
     #[test]

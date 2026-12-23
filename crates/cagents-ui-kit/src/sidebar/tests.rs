@@ -6402,6 +6402,33 @@ impl cosmic::iced::advanced::widget::Operation for MarkedControls {
     }
 }
 
+/// Scrolls to the start without the keyboard, as the pointer does.
+struct ToTop;
+
+impl cosmic::iced::advanced::widget::Operation for ToTop {
+    fn traverse(
+        &mut self,
+        operate: &mut dyn FnMut(&mut dyn cosmic::iced::advanced::widget::Operation),
+    ) {
+        operate(self);
+    }
+    fn scrollable(
+        &mut self,
+        _id: Option<&Id>,
+        _bounds: cosmic::iced::Rectangle,
+        _content: cosmic::iced::Rectangle,
+        _translation: cosmic::iced::Vector,
+        state: &mut dyn cosmic::iced::advanced::widget::operation::Scrollable,
+    ) {
+        state.scroll_to(
+            cosmic::iced::advanced::widget::operation::scrollable::AbsoluteOffset {
+                x: None,
+                y: Some(0.0),
+            },
+        );
+    }
+}
+
 fn changed_files(staged: &[&str], unstaged: &[&str]) -> SourceControlModel {
     let mut snapshot = snapshot();
     let entries = |paths: &[&str], area| {
@@ -6470,6 +6497,30 @@ fn space_stages_one_file_after_another_and_delete_asks_about_the_focused_one() {
     // From there the arrow keys go on into the staged files.
     panel.press(&source, Key::Named(Named::ArrowDown));
     assert_eq!(panel.space(&source), Some(("unstage", "a.rs".to_owned())));
+}
+
+#[test]
+fn staging_goes_on_from_the_changed_files_to_the_new_ones() {
+    let source = |unstaged: &[&str]| {
+        let mut snapshot = snapshot();
+        let entry = |path: &str, area, kind| changed(repo_path(path), area, kind, None);
+        snapshot.status.entries = unstaged
+            .iter()
+            .map(|path| entry(path, ChangeArea::Unstaged, ChangeKind::Modified))
+            .chain([
+                entry("s.rs", ChangeArea::Staged, ChangeKind::Modified),
+                entry("new.rs", ChangeArea::Untracked, ChangeKind::Untracked),
+            ])
+            .collect();
+        SourceControlModel::ready(main_key(), &snapshot)
+    };
+    let mut panel = PanelKeys::new();
+    panel.focus(&source(&["a.rs"]), ChangeArea::Unstaged, "a.rs", 0);
+    assert_eq!(
+        panel.space(&source(&["a.rs"])),
+        Some(("stage", "a.rs".into()))
+    );
+    assert_eq!(panel.space(&source(&[])), Some(("stage", "new.rs".into())));
 }
 
 #[test]
@@ -6606,15 +6657,36 @@ fn the_focused_file_stays_in_view_as_the_staged_list_grows() {
         );
     }
 
-    // Out of view to begin with, it is not what the reader is looking at, so
-    // the list stays where it is.
+    // Up through the list again, no row stops under the pinned folder.
+    let source = at(0);
     let mut panel = PanelKeys::tree();
     panel.height = 420.0;
-    panel.focus(&at(0), ChangeArea::Unstaged, names[39], 0);
-    panel.space(&at(0));
-    panel.show(&at(1), None, &[]);
-    let row = panel.focused(&at(1)).unwrap();
-    assert!(row.top > row.view, "{row:?}");
+    panel.focus(&source, ChangeArea::Unstaged, names[39], 0);
+    let in_view = |panel: &mut PanelKeys, source: &SourceControlModel| {
+        panel.show(source, None, &[]);
+        let row = panel.focused(source).unwrap();
+        row.top >= row.bottom - row.top - 0.5 && row.bottom <= row.view + 0.5
+    };
+    assert!(
+        in_view(&mut panel, &source),
+        "it was reached from the keyboard"
+    );
+    for _ in 0..39 {
+        panel.press(
+            &source,
+            cosmic::iced::keyboard::Key::Named(cosmic::iced::keyboard::key::Named::ArrowUp),
+        );
+        assert!(in_view(&mut panel, &source), "{:?}", panel.focused(&source));
+    }
+
+    // Scrolled away from, the row is left where it is as the list changes,
+    // but not once a key acts on it.
+    panel.focus(&source, ChangeArea::Unstaged, names[39], 0);
+    assert!(in_view(&mut panel, &source));
+    panel.show(&source, Some(&mut ToTop), &[]);
+    assert!(!in_view(&mut panel, &at(1)));
+    assert_eq!(panel.space(&at(1)), Some(("stage", names[39].to_owned())));
+    assert!(in_view(&mut panel, &at(1)));
 }
 
 #[test]

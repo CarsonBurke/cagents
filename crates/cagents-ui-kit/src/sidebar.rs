@@ -40,7 +40,7 @@ use crate::{
     splitter::{Edge as SplitterEdge, Splitter},
     ui_controls::Icon,
 };
-use row_interaction::RowInteraction;
+use row_interaction::{RowInteraction, RowKeys};
 
 mod attention;
 mod digest;
