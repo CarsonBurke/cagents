@@ -1546,6 +1546,12 @@ impl State {
         state
     }
 
+    /// Whether `card` is still connecting to its conversation, for the UI
+    /// trace.
+    pub(super) fn connecting(&self, card: CardId) -> bool {
+        matches!(self.phases.get(&card), Some(Phase::Starting(_)))
+    }
+
     /// Clears every per-card side table owned directly by `State` when `card`
     /// is tombstoned via [`Cagents::chat_discard`].
     ///

@@ -678,6 +678,22 @@ impl Cagents {
         self.terminal_ui.reconcile_context(self.workspace.focused());
     }
 
+    /// Whether a pane in view is still to show what it was opened for, for
+    /// the UI trace.
+    fn visible_panes_opening(&self) -> bool {
+        self.workspace.order().any(|id| {
+            self.workspace.visibility(id) == Some(VisibilityClass::Visible)
+                && match self.cards.get(&id) {
+                    Some(CardRuntime::Loading) => true,
+                    Some(CardRuntime::Chat(runtime)) => {
+                        self.chat_ui.connecting(id) || runtime.content_opening()
+                    }
+                    Some(CardRuntime::Repository(runtime)) => runtime.comparison_opening(),
+                    _ => false,
+                }
+        })
+    }
+
     fn focus_workspace_card(&mut self, id: CardId) -> Task<Message> {
         // A pane hidden while it closes is gone as far as the reader knows;
         // asking for it does nothing, as asking for any closed pane does.
@@ -1393,6 +1409,8 @@ impl Application for Cagents {
                 "Left out installed fonts that declare no advances"
             );
         }
+        crate::ui_trace::startup("application begins");
+        crate::ui_trace::opening("first conversations shown");
         core.window.show_headerbar = false;
         core.window.border_padding = Some(0);
         // AppKit draws these as the traffic lights.
@@ -2095,6 +2113,9 @@ impl Application for Cagents {
 
     fn view(&self) -> Element<'_, Message> {
         let _trace = crate::ui_trace::scope(crate::ui_trace::Phase::View);
+        if crate::ui_trace::is_opening() && !self.visible_panes_opening() {
+            crate::ui_trace::opened();
+        }
         // Formulas are rasterized a texel to a device pixel of this window.
         cagents_ui_transcript::chat_ui::math::set_pixel_scale(effective_surface_scale(
             self.window_geometry.scale_factor,

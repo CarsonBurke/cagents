@@ -138,6 +138,9 @@ impl Cagents {
                 .and_then(|runtime| runtime.file_completion_word());
             (target, word)
         });
+        if matches!(action, Action::Ready(..)) {
+            crate::ui_trace::startup("conversation connected");
+        }
         let failed_start_cleanup = match &action {
             Action::Ready(target, ready)
                 if self.chat_ui.completed_queues.contains_key(&target.card)

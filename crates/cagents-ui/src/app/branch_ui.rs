@@ -551,6 +551,7 @@ impl Cagents {
         // A historical path may be deleted, renamed, or never exist in the
         // working file list. Do not park behind or emit OpenFile/RefreshFiles.
         self.pending_panel_open = None;
+        crate::ui_trace::opening("comparison shown");
         if let Some(card) = self.repository_editing(&key.canonical_path, path.as_path()) {
             let focus = self.focus_pane(card);
             let refusal = match self.cards.get(&card) {

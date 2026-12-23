@@ -1891,6 +1891,59 @@ impl Runtime {
         revision.finish()
     }
 
+    /// Whether messages a reader opening this conversation would see first,
+    /// those filling a pane from its newest up, are still being prepared.
+    ///
+    /// They are shown together rather than as a column of rows saying each is
+    /// loading, which moves under the reader as every one arrives. The newest
+    /// message of an agent at work is left out: it grows as it is read.
+    fn opening_pending(&self, selected: Option<&chat::Subagent>, content_width: f32) -> bool {
+        /// Taller than a pane, by estimates that leave out what makes prose
+        /// taller than its length: its headings, lists and code.
+        const REACH: f32 = 2_000.0;
+
+        if self.preparation.error().is_some() {
+            return false;
+        }
+        let (items, busy) = selected.map_or(
+            (self.snapshot.items.as_slice(), self.snapshot.busy),
+            |agent| (agent.items.as_slice(), agent.is_running()),
+        );
+        let cache = self.presentation_cache();
+        let mut covered = 0.0;
+        for item in items.iter().rev().skip(usize::from(busy)) {
+            if covered >= REACH {
+                break;
+            }
+            // A prompt is drawn from its own text, ready or not.
+            let prompt = item.role == chat::Role::User
+                && !matches!(item.content, ItemContent::Delivery { .. });
+            if !prompt
+                && cache
+                    .get(self.cache_key(item))
+                    .is_some_and(|cached| cached.placeholder)
+            {
+                return true;
+            }
+            // Finished steps fold into one line, so they may fill nothing.
+            let rhythm = Rhythm::of(item, turn::slot_of(item), false);
+            if rhythm != Rhythm::Line {
+                covered += row_estimate(item, rhythm, 0.0, content_width);
+            }
+        }
+        false
+    }
+
+    /// Whether a reader who opened this conversation still waits to see it,
+    /// for the UI trace.
+    pub(in crate::app) fn content_opening(&self) -> bool {
+        // About a third of a wide window; only estimates depend on it.
+        const CONTENT_WIDTH: f32 = 500.0;
+        self.presentation_evicted
+            || self.snapshot.history_loading
+            || self.opening_pending(None, CONTENT_WIDTH)
+    }
+
     pub(super) fn child_find_revision(&self) -> Option<(u64, u64)> {
         self.find.as_ref().map(|_| {
             (
