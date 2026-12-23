@@ -372,9 +372,9 @@ pub enum TopCommand {
     Reply(ReplyArgs),
     /// Read the messages left for this session.
     Inbox(InboxArgs),
-    /// List, pin, comment on or remove this project's worktrees and branches in progress.
+    /// See who holds a pull request; list, pin, comment on or remove this project's worktrees and branches in progress.
     #[command(
-        after_help = "Alone, `cagents work` lists them, newest activity first, and takes the list options above."
+        after_help = "`cagents work show 123` says how pull request 123 stands and which session holds it. Alone, `cagents work` lists this project's cards, newest activity first, and takes the list options above."
     )]
     Work {
         #[command(subcommand)]

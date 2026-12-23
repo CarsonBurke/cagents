@@ -272,7 +272,8 @@ fn an_existing_pull_request_reported_by_create_is_the_branch_s_not_a_new_one() {
         "a pull request for branch \"feat\" into branch \"main\" already exists:\nhttps://github.com/o/r/pull/9",
         Some(false),
     );
-    assert_eq!(of(&signals), vec![(key("o", "r", 9), Relation::Pushed)]);
+    assert_eq!(of(&signals), vec![(key("o", "r", 9), Relation::CheckedOut)]);
+    assert!(!Relation::CheckedOut.holds());
 }
 
 /// What `gh pr create` 2.106.0 prints to stderr beside the address of `url`.
@@ -430,7 +431,7 @@ fn the_created_pull_request_is_found_around_the_hint_gh_prints() {
     ] {
         assert_eq!(
             signals_of(script, &output, Some(false)),
-            vec![(key("o", "r", 42), Relation::Pushed)],
+            vec![(key("o", "r", 42), Relation::CheckedOut)],
             "{script}"
         );
     }
@@ -522,7 +523,111 @@ fn a_quiet_push_falls_back_to_its_arguments_only_when_it_worked() {
         )
         .is_empty()
     );
-    assert!(command("git push --delete origin feat", "", Some(true)).is_empty());
+}
+
+#[test]
+fn deleting_a_branch_is_not_a_push_of_it() {
+    let deleted = "To github.com:o/r.git\n - [deleted]         feat\n";
+    for script in [
+        "git push --delete origin feat",
+        "git push -d origin feat",
+        "git push -fd origin feat",
+        "git push origin :feat",
+        "git push origin +:feat",
+        "git push origin :refs/heads/feat",
+    ] {
+        for output in ["", deleted] {
+            assert_eq!(work(script, output, Some(true)), [], "{script}: {output}");
+        }
+    }
+    // What the same push sends is still sent.
+    assert_eq!(
+        of(&work("git push -q origin :old feat", "", Some(true))),
+        [(branch(None, "feat"), Relation::Pushed)]
+    );
+}
+
+#[test]
+fn a_command_whose_output_nobody_saw_did_what_its_exit_status_covers() {
+    let pushed = [(branch(None, "feat"), Relation::Pushed)];
+    for script in [
+        "git push origin feat",
+        "cargo test && git push origin feat",
+        "cargo test; git push origin feat",
+        "git push origin feat && echo done",
+        "bash -lc 'git push origin feat'",
+    ] {
+        assert_eq!(of(&unseen_work(script, Some(true))), pushed, "{script}");
+        for succeeded in [Some(false), None] {
+            assert_eq!(unseen_work(script, succeeded), [], "{script}");
+        }
+    }
+    for script in [
+        "git push origin feat; echo done",
+        "git push origin feat || true",
+        "git push origin feat 2>&1 | tail -1",
+        "git push origin feat &",
+        "bash -lc 'git push origin feat; echo done'",
+        "bash -lc 'git push origin feat' | cat",
+    ] {
+        assert_eq!(unseen_work(script, Some(true)), [], "{script}");
+    }
+}
+
+#[test]
+fn a_push_that_did_not_happen_is_not_inferred() {
+    let update = "To github.com:o/r.git\n   1a2b3c4..5d6e7f8  feat -> feat\n";
+    let refused = "error: failed to push some refs to 'github.com:o/r.git'\n";
+    let remote = " ! [remote rejected] feat -> feat (protected branch hook declined)\n";
+    for (script, output) in [
+        ("git push --dry-run origin feat", update),
+        ("git push -n origin feat", update),
+        ("git push -fn origin feat", update),
+        // The last command's success says nothing of the push's.
+        (
+            "git push origin feat; echo done",
+            "fatal: unable to access\ndone\n",
+        ),
+        ("git push -q origin feat || true", refused),
+        ("git push origin feat 2>&1 | tail -1", refused),
+        ("git push origin feat 2>&1 | grep '!'", remote),
+        // Nor does a filter's, which may have dropped what says so.
+        ("git push origin feat 2>&1 | grep -v error", ""),
+        (
+            "git push origin feat 2>&1 | tail -2",
+            "hint: See the 'Note' for details.\n",
+        ),
+        ("bash -lc 'git push origin feat' | wc -l", "3\n"),
+        ("git commit -qm Fix | sort", ""),
+    ] {
+        assert_eq!(work(script, output, Some(true)), [], "{script}: {output}");
+    }
+    let pushed = [(branch(None, "feat"), Relation::Pushed)];
+    for (script, output) in [
+        // Whatever it printed would be here.
+        ("git push -q origin feat 2>&1 | tail -3", ""),
+        ("git push -q origin feat 2>&1 | tail -3", "Exit code: 0\n"),
+        // The report's last line, which only a push that worked prints.
+        (
+            "git push -u origin feat 2>&1 | tail -1",
+            "branch 'feat' set up to track 'origin/feat'.\n",
+        ),
+        ("git push -qo ci.skip origin feat", ""),
+    ] {
+        assert_eq!(
+            of(&work(script, output, Some(true))),
+            pushed,
+            "{script}: {output}"
+        );
+    }
+    assert_eq!(
+        of(&work(
+            "git push origin feat 2>&1 | tail -2",
+            update,
+            Some(true)
+        )),
+        vec![(branch(Some(("o", "r")), "feat"), Relation::Pushed)]
+    );
 }
 
 #[test]
@@ -874,22 +979,93 @@ fn forge_tools_create_update_and_name_pull_requests() {
             "mcp__github__create_pull_request",
             r#"{"owner":"o","repo":"r","title":"x","head":"feat","base":"main"}"#,
             r#"{"number":11,"html_url":"https://github.com/o/r/pull/11"}"#,
+            Some(true),
         )),
         vec![(key("o", "r", 11), Relation::Created)]
     );
+    // The description it repeats links to others.
+    let input = r#"{"owner":"o","repo":"r","body":"After https://github.com/o/r/pull/9"}"#;
+    for output in [
+        r#"{"body":"After https://github.com/o/r/pull/9 and https://github.com/o/r/pull/10",
+            "url":"https://api.github.com/repos/o/r/pulls/11",
+            "html_url":"https://github.com/o/r/pull/11"}"#,
+        r#"{"id":"1","url":"https://github.com/o/r/pull/11"}"#,
+        r#"{"pull_request":{"html_url":"https://github.com/o/r/pull/11"},
+            "body":"After https://github.com/o/r/pull/9"}"#,
+        "Created https://github.com/o/r/pull/11\n\nAfter https://github.com/o/r/pull/9",
+    ] {
+        assert_eq!(
+            of(&tool(
+                "mcp__github__create_pull_request",
+                input,
+                output,
+                Some(true)
+            )),
+            vec![
+                (key("o", "r", 9), Relation::Mentioned),
+                (key("o", "r", 11), Relation::Created),
+            ],
+            "{output}"
+        );
+    }
+    // Which of these is new can't be told, and here none is.
+    for output in [
+        "https://github.com/o/r/pull/10 https://github.com/o/r/pull/11",
+        "After https://github.com/o/r/pull/9",
+    ] {
+        assert_eq!(
+            of(&tool(
+                "mcp__github__create_pull_request",
+                input,
+                output,
+                Some(true)
+            )),
+            vec![(key("o", "r", 9), Relation::Mentioned)],
+            "{output}"
+        );
+    }
     assert_eq!(
         of(&tool(
             "mcp__github__merge_pull_request",
             r#"{"owner":"o","repo":"r","pullNumber":12}"#,
             "merged",
+            Some(true),
         )),
         vec![(key("o", "r", 12), Relation::Updated)]
     );
+    // It did nothing, but named the pull request.
+    assert_eq!(
+        of(&tool(
+            "mcp__github__merge_pull_request",
+            r#"{"owner":"o","repo":"r","pullNumber":12}"#,
+            "not mergeable",
+            Some(false),
+        )),
+        vec![(key("o", "r", 12), Relation::Mentioned)]
+    );
+    // A review is not a pull request it created.
+    for name in [
+        "mcp__github__create_pull_request_review",
+        "mcp__github__create_pending_pull_request_review",
+        "mcp__github__add_comment_to_pull_request",
+    ] {
+        assert_eq!(
+            of(&tool(
+                name,
+                r#"{"owner":"o","repo":"r","pullNumber":12}"#,
+                r#"{"html_url":"https://github.com/o/r/pull/12#pullrequestreview-1"}"#,
+                None,
+            )),
+            vec![(key("o", "r", 12), Relation::Reviewed)],
+            "{name}"
+        );
+    }
     assert_eq!(
         of(&tool(
             "mcp__github__get_pull_request",
             r#"{"owner":"o","repo":"r","pull_number":"13"}"#,
             r#"{"body":"links https://github.com/o/r/pull/99"}"#,
+            None,
         )),
         // Output of a read names the pull requests it found, not ones the
         // conversation pointed at.
@@ -899,7 +1075,8 @@ fn forge_tools_create_update_and_name_pull_requests() {
         tool(
             "Read",
             r#"{"file_path":"/x"}"#,
-            "#12 https://github.com/o/r/pull/1"
+            "#12 https://github.com/o/r/pull/1",
+            Some(true),
         )
         .is_empty()
     );
@@ -930,4 +1107,114 @@ fn a_shell_wrapped_command_is_read_inside_its_wrapper() {
         )),
         vec![(Reference::Number(21), Relation::CheckedOut)]
     );
+}
+
+/// A commit is work on its branch; what a conversation points at doesn't
+/// include it.
+#[test]
+fn a_commit_is_work_on_the_branch_it_was_made_on() {
+    let here = |name: &str| (branch(None, name), Relation::Edited);
+    let current = |directory: Option<&str>| {
+        let directory = directory.map(str::to_owned);
+        (Reference::CurrentBranch { directory }, Relation::Edited)
+    };
+    for (script, output, succeeded, expected) in [
+        (
+            "git commit -m Fix",
+            "[fix/login 1a2b3c4] Fix\n 1 file changed\n",
+            Some(true),
+            vec![here("fix/login")],
+        ),
+        (
+            "git commit -m Start",
+            "[main (root-commit) 1a2b3c4] Start\n",
+            None,
+            vec![here("main")],
+        ),
+        // On no branch.
+        (
+            "git commit -m Fix",
+            "[detached HEAD 1a2b3c4] Fix\n",
+            None,
+            vec![],
+        ),
+        ("git commit -qm Fix", "", Some(true), vec![current(None)]),
+        (
+            "cd /work/app && cd login && git commit -qam Fix",
+            "",
+            Some(true),
+            vec![current(Some("/work/app/login"))],
+        ),
+        // Whether these committed anything isn't known, or it is that they
+        // didn't.
+        ("git commit -qm Fix", "", None, vec![]),
+        ("git commit -qm Fix", "", Some(false), vec![]),
+        ("git commit --dry-run", "", Some(true), vec![]),
+        (
+            "git commit -m Fix || true",
+            "On branch fix/login\nnothing to commit, working tree clean\n",
+            Some(true),
+            vec![],
+        ),
+    ] {
+        assert_eq!(
+            of(&work(script, output, succeeded)),
+            expected,
+            "{script}: {output}"
+        );
+        assert_eq!(command(script, output, succeeded), [], "{script}: {output}");
+    }
+    // The commit doesn't hide that the branch was checked out.
+    let script = "git checkout fix/login && git commit -m Fix";
+    let output = "[fix/login 1a2b3c4] Fix\n";
+    assert_eq!(
+        of(&command(script, output, Some(true))),
+        [(branch(None, "fix/login"), Relation::CheckedOut)]
+    );
+    assert_eq!(of(&work(script, output, Some(true))), [here("fix/login")]);
+}
+
+/// A branch or number that names no repository is in the one its command
+/// went to.
+#[test]
+fn a_command_says_where_it_went() {
+    let to = "To github.com:o/r.git\n * [new branch]      x -> x\n";
+    for (script, output, expected) in [
+        ("git push origin x", "", vec![None]),
+        ("cd /a && git push origin x", "", vec![Some("/a")]),
+        ("cd /a && cd b && git push origin x", "", vec![Some("/a/b")]),
+        (
+            "cd /a && cd ~/b && git push origin x",
+            "",
+            vec![Some("~/b")],
+        ),
+        ("git -C ../b push origin x", "", vec![Some("../b")]),
+        ("cd /a && git -C b push origin x", "", vec![Some("/a/b")]),
+        (
+            "cd /a && bash -c 'cd b && git push origin x'",
+            "",
+            vec![Some("/a/b")],
+        ),
+        // Going elsewhere in a script of its own moves nothing after it.
+        (
+            "cd /a && bash -c 'cd b' && git push origin x",
+            "",
+            vec![Some("/a")],
+        ),
+        ("cd /a && gh pr merge 7", "", vec![Some("/a")]),
+        // Git names the repository itself.
+        ("cd /a && git push origin x", to, vec![None]),
+        (
+            "git -C /a push origin x && git -C /b push origin x",
+            "",
+            vec![Some("/a"), Some("/b")],
+        ),
+    ] {
+        let signals = command(script, output, Some(true));
+        let directories = signals
+            .iter()
+            .map(|signal| signal.directory.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(directories, expected, "{script}");
+    }
 }
