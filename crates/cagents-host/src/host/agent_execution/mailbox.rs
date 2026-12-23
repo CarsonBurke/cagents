@@ -2444,6 +2444,13 @@ impl Handle {
             // held one; that turn is theirs to start, after which the
             // messages go.
             .filter(|(chat, entry)| !(chat.held && *entry == chat::runtime::CourierEntry::Steer))
+            // What cagents itself says waits for the turn to end, and for a
+            // conversation that shows it as cagents' and not the person's.
+            .filter(|(chat, entry)| {
+                !message.from.is_cagents()
+                    || (*entry != chat::runtime::CourierEntry::Steer
+                        && chat.handle.accepts_cagents_frames())
+            })
             .min_by_key(|(_, entry)| *entry == chat::runtime::CourierEntry::Steer)
         else {
             return Ok(Delivered::Elsewhere);
@@ -2464,6 +2471,7 @@ impl Handle {
                 recipient,
                 now,
                 chat.handle.accepts_mailbox_evidence(),
+                entry != chat::runtime::CourierEntry::Steer && chat.handle.accepts_cagents_frames(),
             )?;
             &together
         };
@@ -2515,12 +2523,14 @@ impl Handle {
     /// carries: every one deliverable to its recipient, oldest first, up to
     /// the size of one prompt. An agent cagents hosts takes messages as runs,
     /// one each, so one that takes this one as a message takes it alone.
+    /// Those cagents itself sent wait unless `takes_cagents`.
     fn together(
         &self,
         message: &Message,
         recipient: crate::agent_execution::Lineage,
         now: u64,
         accepts_evidence: bool,
+        takes_cagents: bool,
     ) -> Result<Vec<Message>, String> {
         let registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
         let takes_runs = match registry.lineage_agent(recipient)? {
@@ -2532,6 +2542,7 @@ impl Handle {
         }
         let mut waiting = registry.deliverable_to(recipient, now)?;
         drop(registry);
+        waiting.retain(|waiting| takes_cagents || !waiting.from.is_cagents());
         if !waiting.iter().any(|waiting| waiting.id == message.id) {
             waiting.insert(0, message.clone());
         }

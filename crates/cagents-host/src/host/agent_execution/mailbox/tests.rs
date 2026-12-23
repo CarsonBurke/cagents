@@ -1433,6 +1433,59 @@ fn a_running_turn_its_agent_takes_messages_into_has_them_steered_in() {
     fixture.actor.close();
 }
 
+/// What cagents itself says is never put into a running turn, alone or with
+/// a message that is.
+#[test]
+fn a_message_from_cagents_waits_for_the_turn_to_end() {
+    let mut fixture = Delivering::new(&["First"]);
+    let told = Message {
+        id: MessageId::new(),
+        from: Party::cagents(),
+        body: "Pull request #7 conflicts with main".into(),
+        created_ms: fixture.messages[0].created_ms + 1,
+        ..fixture.messages[0].clone()
+    };
+    let registry = fixture.registry.clone();
+    // Kept once, however often it is posted again after a restart.
+    for _ in 0..2 {
+        registry
+            .lock()
+            .unwrap()
+            .keep_relayed_message(&told)
+            .unwrap();
+    }
+    let state = || {
+        registry
+            .lock()
+            .unwrap()
+            .message(told.id)
+            .unwrap()
+            .unwrap()
+            .state
+    };
+    fixture.actor.set_state("busy");
+    fixture.actor.set_state("steerable");
+    fixture.pass();
+    await_answers(&fixture);
+    assert_eq!(
+        fixture.actor.steered_texts(),
+        [FramedPrompt::batch(&fixture.messages, 0).text]
+    );
+    assert_eq!(state(), State::Pending);
+    fixture.pass();
+    await_answers(&fixture);
+    assert_eq!(fixture.actor.steered_texts().len(), 1);
+
+    fixture.actor.settle();
+    fixture.pass();
+    assert_eq!(
+        fixture.actor.prompt_texts(),
+        [FramedPrompt::batch([&told], 0).text]
+    );
+    assert_eq!(state(), State::Delivered);
+    fixture.actor.close();
+}
+
 /// Counts a thread that waits for a steer's answer while it lives.
 pub(super) struct Answering(Arc<std::sync::atomic::AtomicUsize>);
 
