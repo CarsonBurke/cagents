@@ -1439,6 +1439,14 @@ impl<'a> Attempt<'a> {
                     if withdrawn() {
                         return Err(Outcome::after(After::Over).into());
                     }
+                    if self.reopened.is_some()
+                        && original
+                            .snapshot(None)
+                            .is_some_and(|shown| shown.generation != generation)
+                    {
+                        // A provider just opened still reports on itself.
+                        return Err(Outcome::after(After::Look).into());
+                    }
                     if ours {
                         tracing::info!(%chat, error = %failure.message, "a limited conversation could not move to another account yet");
                     }
