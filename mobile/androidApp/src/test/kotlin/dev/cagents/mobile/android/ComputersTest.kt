@@ -140,6 +140,28 @@ class ComputersTest {
     }
 
     @Test
+    fun computersWithTheSameNameAreToldApart() {
+        val one = Computers().saving(studio).saving(workstation)
+        assertEquals(listOf("studio", "workstation"), one.names.values.toList())
+        val placed = one.saving(studio.copy(hosts = listOf("10.0.0.7"), hostKeys = mapOf(ED to "SHA256:twin")))
+        assertEquals(listOf("studio (studio.example)", "workstation", "studio (10.0.0.7)"), placed.names.values.toList())
+        // Even at the same address, on two networks.
+        val alike = Computers().saving(studio).saving(studio.copy(hostKeys = mapOf(ED to "SHA256:twin")))
+        assertEquals(2, alike.names.values.toSet().size)
+    }
+
+    @Test
+    fun aComputerSetUpTwiceByHandIsOne() {
+        val one = Computers().saving(studio)
+        val again = one.saving(studio.copy(hosts = listOf("10.0.0.7"), name = "", hostKeys = emptyMap()))
+        assertEquals(2, again.all.size)
+        val known = again.trusting(again.all[1].key, ED, "SHA256:studio")
+        assertEquals(listOf(one.all[0].computerId), known.all.map { it.computerId })
+        assertTrue("10.0.0.7" in known.all[0].hosts)
+        assertEquals("studio", known.all[0].name)
+    }
+
+    @Test
     fun whatWasSavedComesBack() {
         val saved = Computers.before(workstation, trusted).saving(studio).let { it.choosing(it.all[0].key) }
         assertEquals(saved, Computers.of(saved.stored()))

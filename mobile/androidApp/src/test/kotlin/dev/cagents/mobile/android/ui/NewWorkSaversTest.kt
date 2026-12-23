@@ -17,7 +17,7 @@ class NewWorkSaversTest {
 
     @Test
     fun anOpenSheetComesBackAsItWas() {
-        val tab = NewWorkTarget("sheet-1", "/home/person/shop/.git", "c1", Surface.Terminal)
+        val tab = NewWorkTarget("sheet-1", "/home/person/shop/.git", "c1", Surface.Terminal, computer = "desk")
         assertEquals(tab, NewWorkTarget.Saver.roundTrip(tab))
         val channel = NewWorkTarget("sheet-2", "/home/person/shop/.git")
         assertEquals(channel, NewWorkTarget.Saver.roundTrip(channel))

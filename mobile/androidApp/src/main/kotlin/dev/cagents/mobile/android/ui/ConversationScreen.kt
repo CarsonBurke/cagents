@@ -107,15 +107,16 @@ fun ConversationScreen(
 ) {
     // Watched for as long as this screen is on the back stack: across
     // configuration changes, not just while composed.
-    val watch = viewModel(key = "watch/$session") { ConversationWatch(vm, session) }
+    val watch = viewModel(key = "watch/${vm.id}/$session") { ConversationWatch(vm, session) }
     // Kept before Android may end the app in the background.
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { watch.keep() }
     // Only what this screen shows, so the session list and other
     // conversations changing don't recompose it.
-    val view by remember(session) {
+    val view by remember(vm, session) {
         combine(vm.remote, vm.name) { remote, computer -> ConversationView.of(remote, computer, session) }
             .distinctUntilChanged()
-    }.collectAsStateWithLifecycle(remember(session) { ConversationView.of(vm.remote.value, vm.name.value, session) })
+    }.collectAsStateWithLifecycle(remember(vm, session) { ConversationView.of(vm.remote.value, vm.name.value, session) })
+    val among by vm.among.collectAsStateWithLifecycle()
     val conversation = view.conversation
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsStateWithLifecycle()
     // A tab beside the one showing, as while swiping between them, isn't read.
@@ -167,6 +168,7 @@ fun ConversationScreen(
                         live = live,
                         plan = if (conversation?.loaded == true) state.plan else emptyList(),
                         onSettings = { watch.sheet = SheetFrom.Settings }.takeIf { view.settingsOpen },
+                        place = among?.let { "on $it" },
                     )
                 }
                 ConnectionBanner(

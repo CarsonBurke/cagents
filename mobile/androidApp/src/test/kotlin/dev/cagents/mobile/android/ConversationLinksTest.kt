@@ -11,15 +11,16 @@ import kotlin.test.assertTrue
 import org.w3c.dom.Element
 
 class ConversationLinksTest {
-    private var paired = "workstation"
-    private fun links() = ConversationLinks { paired }
+    private var known = setOf("workstation")
+    private fun links() = ConversationLinks { it in known }
+    private fun asked(session: String, computer: String = "workstation") = ConversationLinks.Requested(computer, session)
 
     @Test
     fun aRequestWaitsUntilItsConversationShows() {
         val links = links()
         links.request("workstation", "a")
-        assertEquals("a", links.requested.value)
-        links.opened("a")
+        assertEquals(asked("a"), links.requested.value)
+        links.opened(asked("a"))
         assertNull(links.requested.value)
     }
 
@@ -28,8 +29,8 @@ class ConversationLinksTest {
         val links = links()
         links.request("workstation", "a")
         links.request("workstation", "b")
-        links.opened("a")
-        assertEquals("b", links.requested.value)
+        links.opened(asked("a"))
+        assertEquals(asked("b"), links.requested.value)
     }
 
     @Test
@@ -39,15 +40,18 @@ class ConversationLinksTest {
         assertNull(links.requested.value)
     }
 
-    /** A notification left from the computer the phone was paired with before opens nothing: its sessions aren't this one's. */
+    /** A notification left from a computer since removed opens nothing: its sessions aren't any other's. */
     @Test
-    fun aLinkToAnotherComputerOpensNothing() {
+    fun aLinkOpensOnlyOnItsOwnComputer() {
         val links = links()
         links.request("laptop", "a")
         assertNull(links.requested.value)
-        paired = "laptop"
+        known = setOf("workstation", "laptop")
         links.request("laptop", "a")
-        assertEquals("a", links.requested.value)
+        assertEquals(asked("a", "laptop"), links.requested.value)
+        // The same session ID on the other computer is another conversation.
+        links.opened(asked("a"))
+        assertEquals(asked("a", "laptop"), links.requested.value)
     }
 
     @Test

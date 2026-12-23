@@ -82,7 +82,7 @@ class NewWorkRunTest {
     /** One life of the app, which ending it cancels. */
     private inner class App(private val test: TestScope) {
         private val scope = CoroutineScope(test.coroutineContext + Job()) + StandardTestDispatcher(test.testScheduler)
-        private val drafts = Drafts(DraftStore(dir), test, current = { DESK }, writer = StandardTestDispatcher(test.testScheduler))
+        private val drafts = Drafts(DraftStore(dir), test, known = { it == DESK }, writer = StandardTestDispatcher(test.testScheduler))
         val runs = NewWorkRuns(StartsUnderWay(disk) { 1 }) { target, kept, finished, keep ->
             NewWorkRun(
                 target.sheet, DraftKeeper(drafts, DESK, target.draft, scope), scope,

@@ -177,7 +177,7 @@ internal fun SessionBar(
     tabs: TabsBadge? = null,
     onTabs: (() -> Unit)? = null,
     short: Boolean = false,
-    /** The channel it is in, named at the end of the status line, where it gives way first. */
+    /** The computer, when there are several, and the channel it is in, named at the end of the status line, where it gives way first. */
     place: String? = null,
 ) {
     val oneLine = short || WindowInsets.isImeVisible

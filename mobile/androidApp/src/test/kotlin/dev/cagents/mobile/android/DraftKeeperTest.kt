@@ -38,7 +38,7 @@ class DraftKeeperTest {
     }
 
     private fun TestScope.drafts() =
-        Drafts(DraftStore(dir), this, current = { computer }, writer = StandardTestDispatcher(testScheduler))
+        Drafts(DraftStore(dir), this, known = { it == computer }, writer = StandardTestDispatcher(testScheduler))
 
     private fun TestScope.screen(drafts: Drafts, on: String = DESK) = DraftKeeper(drafts, on, S, this, listening = backgroundScope)
 
