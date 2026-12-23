@@ -1053,6 +1053,27 @@ impl RepositoryRuntime {
                 }
                 Task::none()
             }
+            RepositoryAction::DiffColored {
+                identity: _,
+                basis,
+                request,
+                content,
+            } => {
+                if let Some((_, DiffState::Ready(RenderedDiff::Text { model, .. }, _))) = self
+                    .diffs
+                    .iter_mut()
+                    .find(|(candidate, _)| *candidate == basis)
+                    && model.awaits_colors_of(request)
+                {
+                    // The same rows: what is folded, selected or scrolled to
+                    // stays as the reader has it meanwhile.
+                    match content.map(|content| *content) {
+                        Some(RenderedDiff::Text { model: colored, .. }) => *model = colored,
+                        _ => Arc::make_mut(model).stop_awaiting_colors(),
+                    }
+                }
+                Task::none()
+            }
             RepositoryAction::EditorAction { card, action } => {
                 // While a Reload reads the file, the buffer it keeps on screen
                 // still scrolls and takes the caret and selection, which the

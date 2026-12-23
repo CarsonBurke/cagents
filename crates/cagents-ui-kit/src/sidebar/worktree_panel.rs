@@ -4460,7 +4460,7 @@ pub fn discard_confirmation_dialog(
             design::body(detail.join(". "))
                 .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                 .into(),
-            design::caption("You can undo this from the Changes panel.").into(),
+            design::caption("You can undo this afterwards.").into(),
         ])
         .spacing(space::M),
         crate::dialog_ui::confirmation_actions(

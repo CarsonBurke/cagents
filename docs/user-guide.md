@@ -198,7 +198,7 @@ These act only while the experiment they name is on:
 
 | Action | Linux | macOS |
 | --- | --- | --- |
-| Show or hide checkouts in the sidebar (`sidebar_checkouts`) | Unbound | Unbound |
+| Show or hide worktrees in the sidebar (`sidebar_checkouts`) | Unbound | Unbound |
 | Enter or leave the workspace (`workspace_view`; also the workspace button at the top right) | `Alt+Shift+S` | `Cmd+Option+Shift+S` |
 | Put the focused channel or pane row, or else the focused pane, in workspace slot 1–9 (`workspace_view`) | `Alt+Shift+1` through `Alt+Shift+9` | `Cmd+Option+1` through `Cmd+Option+9` |
 | Open a channel or pane row in a new workspace slot (`workspace_view`) | Middle-click, `Ctrl+Enter` on the focused row, or **Open in new slot** in its menu | Middle-click, or **Open in new slot** in its menu |

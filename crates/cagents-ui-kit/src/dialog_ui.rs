@@ -10,10 +10,13 @@ use crate::design::{self, space};
 
 /// A single flat surface for a dialog. Opaque content consumes
 /// clicks in its padding before they can reach the dismissible backdrop.
+///
+/// Like every surface here it is solid in a frosted theme too: the window
+/// behind a dialog isn't blurred, so it would read through the dialog's text.
 pub fn surface<'a, M: 'a>(content: impl Into<Element<'a, M>>, max_width: f32) -> Element<'a, M> {
     crate::interaction::opaque(
         widget::container(content)
-            .class(cosmic::theme::Container::Dialog(false))
+            .class(cosmic::theme::Container::Dialog(true))
             .padding(space::L)
             .width(Length::Fill)
             .max_width(max_width),
@@ -93,7 +96,7 @@ pub fn scrolling_surface<'a, M: 'a>(
             .height(height),
             design::dialog_base,
         ))
-        .class(cosmic::theme::Container::Dialog(false))
+        .class(cosmic::theme::Container::Dialog(true))
         .padding(Padding {
             top: design::BORDER_WIDTH,
             bottom: design::BORDER_WIDTH,
@@ -142,7 +145,7 @@ fn surface_with_actions<'a, M: 'a>(
         },
         design::dialog_base,
     ))
-    .class(cosmic::theme::Container::Dialog(false))
+    .class(cosmic::theme::Container::Dialog(true))
     .padding(Padding {
         top: design::BORDER_WIDTH,
         bottom: space::L,
