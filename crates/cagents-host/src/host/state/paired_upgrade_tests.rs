@@ -214,7 +214,7 @@ impl Peer {
                         }
                         // The adapter reads Codex's effective configuration for where it compacts.
                         "config/read" => serde_json::json!({"config":{}}),
-                        "model/list" | "skills/list" | "thread/list" | "thread/queue/list" => serde_json::json!({"data":[],"nextCursor":null}),
+                        "model/list" | "skills/list" | "thread/list" | "thread/queue/list" | "thread/backgroundTerminals/list" => serde_json::json!({"data":[],"nextCursor":null}),
                         _ => panic!("unrequested provider work: {method}"),
                     };
                     client.send(tungstenite::Message::Text(serde_json::json!({"id":frame["id"],"result":result}).to_string().into())).is_ok()

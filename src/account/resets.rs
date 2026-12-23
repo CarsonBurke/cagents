@@ -305,12 +305,17 @@ impl UsageReset {
         scope_label(&self.scopes)
     }
 
+    /// [`Self::label`] short enough for a row or a button.
+    pub fn short_label(&self) -> String {
+        short_scope_label(&self.scopes)
+    }
+
     /// The reset grant being spent, distinct from its affected limit windows.
     pub fn reset_phrase(&self) -> String {
         match ordered_scopes(&self.scopes).as_slice() {
             [ResetScope::Account] => "an account reset".into(),
             [] => "a reset".into(),
-            _ => format!("a {} reset", scope_label(&self.scopes)),
+            _ => format!("a {} reset", self.short_label()),
         }
     }
 
@@ -319,7 +324,7 @@ impl UsageReset {
         match ordered_scopes(&self.scopes).as_slice() {
             [ResetScope::Account] => "Use account reset".into(),
             [] => "Use a reset".into(),
-            _ => format!("Use {} reset", scope_label(&self.scopes)),
+            _ => format!("Use {} reset", self.short_label()),
         }
     }
 
@@ -341,10 +346,12 @@ impl UsageReset {
                     ResetScope::Account => "the account usage limits".into(),
                 })
                 .collect::<Vec<String>>();
-            if windows.is_empty() {
-                "This uses the selected reset now.".into()
-            } else {
-                format!("This clears {} now.", windows.join(" and "))
+            match windows.as_slice() {
+                [] => "This uses the selected reset now.".into(),
+                [rest @ .., last] if rest.len() > 1 => {
+                    format!("This clears {} and {last} now.", rest.join(", "))
+                }
+                _ => format!("This clears {} now.", windows.join(" and ")),
             }
         };
         format!("{effect} {available_count} available; this can’t be undone.")
@@ -379,6 +386,25 @@ fn scope_label(scopes: &[ResetScope]) -> String {
         .join(" + ")
 }
 
+/// [`scope_label`] with the scopes past the ones a reader plans by counted
+/// rather than named, such as `Weekly + Fable + 2 more`. The question that
+/// spends a reset still names every limit it clears.
+fn short_scope_label(scopes: &[ResetScope]) -> String {
+    const NAMED_MODELS: [&str; 3] = ["Fable", "Opus", "Sonnet"];
+    let scopes = ordered_scopes(scopes);
+    let (named, rest): (Vec<_>, Vec<_>) = scopes.iter().partition(|scope| match scope {
+        ResetScope::Model(model) => NAMED_MODELS.contains(&model.as_str()),
+        _ => true,
+    });
+    // Counting a single scope would hide its name to save nothing.
+    if named.is_empty() || rest.len() < 2 {
+        return scope_label(&scopes);
+    }
+    let mut parts: Vec<_> = named.into_iter().map(ResetScope::label).collect();
+    parts.push(format!("{} more", rest.len()));
+    parts.join(" + ")
+}
+
 /// Whether a reset can be spent now and, when it can't, the reason the
 /// snapshot can name. Ordered as inventory lists groups of one scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -390,26 +416,41 @@ pub enum ResetAvailability {
     /// cagents can't tell which limits it clears, so it never spends it.
     UnknownScope,
     Restricted(ResetRestriction),
-    /// The snapshot has no current explanation for the unavailable reset.
-    NotUsable,
+    /// The start time the provider gave has passed since the last check.
+    StartPassed,
+    /// The last check could not read it, so only an earlier one is known.
+    Unread,
+    /// The provider lists it but did not offer it when last checked.
+    NotOffered,
+    /// It can't be spent, in a reading that does not carry the reason.
+    Unexplained,
 }
 
 impl ResetAvailability {
-    fn of(reset: &UsageReset, now_secs: i64) -> Self {
+    /// `unread` is whether the check that `reset` comes from failed to read
+    /// every reset.
+    fn of(reset: &UsageReset, unread: bool, now_secs: i64) -> Self {
         if reset.scopes.is_empty() {
             Self::UnknownScope
         } else if reset.is_available(now_secs) {
             Self::Usable
         } else if let Some(restriction) = reset.restriction {
             match restriction {
-                ResetRestriction::StartsAt(start) if start <= now_secs => Self::NotUsable,
+                ResetRestriction::StartsAt(start) if start <= now_secs => Self::StartPassed,
                 _ => Self::Restricted(restriction),
             }
         } else if reset.unused_limit_hold == Some(UnusedLimitHold::Held) {
             Self::NothingToRefill
+        } else if unread {
+            Self::Unread
         } else {
-            Self::NotUsable
+            Self::NotOffered
         }
+    }
+
+    /// Whether another check could make the reset usable.
+    pub fn worth_checking(self) -> bool {
+        matches!(self, Self::Unread | Self::StartPassed)
     }
 
     /// The words inventory copy appends to a reset that can't be spent.
@@ -421,12 +462,15 @@ impl ResetAvailability {
             Self::Restricted(ResetRestriction::Paused) => "paused by Claude",
             Self::Restricted(ResetRestriction::StartsAt(at)) => {
                 return Some(Cow::Owned(format!(
-                    "starts {}",
+                    "usable from {}",
                     super::format_local_moment(at, now_secs)
                 )));
             }
             Self::Restricted(ResetRestriction::RequiresLimit) => "requires reaching a limit",
-            Self::NotUsable => "not usable now",
+            Self::StartPassed => "was due to start, check again",
+            Self::Unread => "couldn't be checked",
+            Self::NotOffered => "not offered by the provider now",
+            Self::Unexplained => "can't be used now, the app's Accounts page says why",
         }))
     }
 }
@@ -451,22 +495,25 @@ impl InventoryGroup {
 
 /// Keep held, paused and unrecognized grants apart from grants usable now
 /// and from each other, without merging their counts into a misleading
-/// spendable total.
-pub fn inventory_groups(resets: &[UsageReset], now_secs: i64) -> Vec<InventoryGroup> {
-    inventory_groups_by(resets, now_secs, ResetAvailability::of)
+/// spendable total. `unread` is whether the check they come from failed to
+/// read every reset.
+pub fn inventory_groups(resets: &[UsageReset], unread: bool, now_secs: i64) -> Vec<InventoryGroup> {
+    inventory_groups_by(resets, now_secs, |reset| {
+        ResetAvailability::of(reset, unread, now_secs)
+    })
 }
 
 fn inventory_groups_by(
     resets: &[UsageReset],
     now_secs: i64,
-    classify: impl Fn(&UsageReset, i64) -> ResetAvailability,
+    classify: impl Fn(&UsageReset) -> ResetAvailability,
 ) -> Vec<InventoryGroup> {
     let mut groups: Vec<InventoryGroup> = Vec::new();
     for reset in resets.iter().filter(|reset| {
         reset.available_count > 0 && reset.expires_at.is_none_or(|at| at > now_secs)
     }) {
         let scopes = ordered_scopes(&reset.scopes);
-        let availability = classify(reset, now_secs);
+        let availability = classify(reset);
         if let Some(group) = groups
             .iter_mut()
             .find(|group| group.scopes == scopes && group.availability == availability)
@@ -479,7 +526,7 @@ fn inventory_groups_by(
                 label: if scopes.is_empty() {
                     "Unknown scope".into()
                 } else {
-                    scope_label(&scopes)
+                    short_scope_label(&scopes)
                 },
                 scopes,
                 count: reset.available_count,
@@ -498,12 +545,13 @@ fn inventory_groups_by(
 }
 
 /// What a group of resets clears, as inventory copy names it: `account`,
-/// `Unknown scope`, or the scopes, such as `Session + Weekly`.
+/// `Unknown scope`, or the scopes, such as `Session + Weekly`, shortened
+/// where there are many.
 pub fn inventory_scope(scopes: &[ResetScope]) -> String {
     match ordered_scopes(scopes).as_slice() {
         [ResetScope::Account] => "account".into(),
         [] => "Unknown scope".into(),
-        _ => scope_label(scopes),
+        _ => short_scope_label(scopes),
     }
 }
 
@@ -542,27 +590,53 @@ fn inventory_caption(
     format!("{count} {scope} reset{plural}{qualifier}")
 }
 
-/// Full grant lines for the native account and chat views.
-pub fn inventory_lines(resets: &[UsageReset], now_secs: i64) -> Vec<String> {
-    inventory_groups(resets, now_secs)
+/// Full grant lines for the native account and chat views, and for a reset
+/// reply, whose snapshot carries every reason.
+pub fn inventory_lines(resets: &[UsageReset], unread: bool, now_secs: i64) -> Vec<String> {
+    inventory_groups(resets, unread, now_secs)
         .into_iter()
         .map(|group| inventory_line(group, now_secs))
         .collect()
 }
 
-/// Preserve CLI wording and grouping across account-info and reset replies,
-/// which carry different snapshot metadata.
-pub fn cli_inventory_lines(resets: &[UsageReset], now_secs: i64) -> Vec<String> {
-    inventory_groups_by(resets, now_secs, |reset, now| {
-        if reset.is_available(now) {
-            ResetAvailability::Usable
-        } else {
-            ResetAvailability::NotUsable
+/// Grant lines for account info, whose fixed wire fields carry neither a
+/// hold nor a restriction. A reset that would refill nothing shows in the
+/// `windows` beside it; any other reason stays with the app.
+pub(super) fn wire_inventory_lines(
+    resets: &[UsageReset],
+    windows: &[UsageWindow],
+    unread: bool,
+    now_secs: i64,
+) -> Vec<String> {
+    inventory_groups_by(resets, now_secs, |reset| {
+        match ResetAvailability::of(reset, unread, now_secs) {
+            ResetAvailability::NotOffered => {
+                let mut cleared = windows
+                    .iter()
+                    .filter(|window| reset.clears(window))
+                    .peekable();
+                if cleared.peek().is_some() && cleared.all(|window| window.used == 0.0) {
+                    ResetAvailability::NothingToRefill
+                } else {
+                    ResetAvailability::Unexplained
+                }
+            }
+            known => known,
         }
     })
     .into_iter()
     .map(|group| inventory_line(group, now_secs))
     .collect()
+}
+
+/// Leads the detail of a reading whose resets could not all be read. The
+/// detail is all that account info's fixed wire fields carry of it.
+const UNREAD_DETAIL: &str = "Reset availability could not be refreshed";
+
+/// Why a reading with this `detail` could not read every reset, if so.
+pub(super) fn unread_reason(detail: Option<&str>) -> Option<&str> {
+    let rest = detail?.strip_prefix(UNREAD_DETAIL)?;
+    Some(rest.trim_start_matches(':').trim_start())
 }
 
 fn inventory_line(group: InventoryGroup, now_secs: i64) -> String {
@@ -575,6 +649,22 @@ fn inventory_line(group: InventoryGroup, now_secs: i64) -> String {
 }
 
 impl UsageSnapshot {
+    /// Record that this check could not read every reset, and why. `reason`
+    /// is shown and logged, so it names no credential or login.
+    #[cfg(any(test, feature = "ui", feature = "host"))]
+    pub(super) fn set_resets_unread(&mut self, reason: String) {
+        self.detail = Some(format!("{UNREAD_DETAIL}: {reason}"));
+        self.resets_unread = Some(reason);
+    }
+
+    /// Why this reading could not read every reset, if so. Empty where an
+    /// older cagents took the reading, which kept no reason.
+    pub fn unread_resets(&self) -> Option<&str> {
+        self.resets_unread
+            .as_deref()
+            .or_else(|| unread_reason(self.detail.as_deref()))
+    }
+
     /// Integrate a complete inventory into newer usage figures.
     pub fn merge_reset_inventory(
         &mut self,
@@ -591,6 +681,7 @@ impl UsageSnapshot {
             retain_window,
         );
         self.resets = resets;
+        self.resets_unread.clone_from(&full.resets_unread);
     }
 
     /// A scoped frame does not move the account-wide clock. Keep the scoped
@@ -1076,10 +1167,10 @@ mod tests {
             inventory_caption(
                 &[ResetScope::Model("Fable".into())],
                 9,
-                ResetAvailability::NotUsable,
+                ResetAvailability::NotOffered,
                 0,
             ),
-            "9 Fable resets · not usable now"
+            "9 Fable resets · not offered by the provider now"
         );
         assert_eq!(
             inventory_caption(&[], 1, ResetAvailability::UnknownScope, 0),
@@ -1132,12 +1223,12 @@ mod tests {
         for (reset, availability) in [
             (&usable, ResetAvailability::Usable),
             (&held, ResetAvailability::NothingToRefill),
-            (&withheld, ResetAvailability::NotUsable),
+            (&withheld, ResetAvailability::NotOffered),
             (&unknown, ResetAvailability::UnknownScope),
             (&released, ResetAvailability::Usable),
         ] {
             assert_eq!(
-                ResetAvailability::of(reset, 0),
+                ResetAvailability::of(reset, false, 0),
                 availability,
                 "{}",
                 reset.id
@@ -1145,21 +1236,118 @@ mod tests {
         }
         let grants = [withheld, unknown, held, usable, released];
         assert_eq!(
-            inventory_lines(&grants, 0),
+            inventory_lines(&grants, false, 0),
             [
                 "5 Fable resets",
                 "2 Fable resets · nothing to refill yet",
-                "3 Fable resets · not usable now",
+                "3 Fable resets · not offered by the provider now",
                 "1 Unknown scope reset · can't be used from cagents",
             ]
         );
+        // A failed check is why a reset is not known to be usable, whatever
+        // it is known to have been before.
         assert_eq!(
-            cli_inventory_lines(&grants, 0),
+            inventory_lines(&grants, true, 0),
             [
                 "5 Fable resets",
-                "5 Fable resets · not usable now",
-                "1 Unknown scope reset · not usable now",
+                "2 Fable resets · nothing to refill yet",
+                "3 Fable resets · couldn't be checked",
+                "1 Unknown scope reset · can't be used from cagents",
             ]
         );
+        // Account info carries neither holds nor restrictions.
+        let wire: Vec<UsageReset> =
+            postcard::from_bytes(&postcard::to_stdvec(grants.as_slice()).unwrap()).unwrap();
+        let mut fable = window("weekly_scoped:Fable", WindowKind::Scoped);
+        assert_eq!(
+            wire_inventory_lines(&wire, std::slice::from_ref(&fable), false, 0),
+            [
+                "5 Fable resets",
+                "5 Fable resets · can't be used now, the app's Accounts page says why",
+                "1 Unknown scope reset · can't be used from cagents",
+            ]
+        );
+        fable.used = 0.0;
+        assert_eq!(
+            wire_inventory_lines(&wire, &[fable], false, 0)[1],
+            "5 Fable resets · nothing to refill yet"
+        );
+        assert_eq!(
+            wire_inventory_lines(&wire, &[], true, 0)[1],
+            "5 Fable resets · couldn't be checked"
+        );
+    }
+
+    #[test]
+    fn a_reset_clearing_many_limits_has_a_short_name_and_a_full_question() {
+        let model = |name: &str| ResetScope::Model(name.into());
+        for (scopes, short) in [
+            (
+                vec![ResetScope::AccountWeekly, model("Fable")],
+                "Weekly + Fable",
+            ),
+            (
+                vec![ResetScope::AccountWeekly, model("Cowork"), model("Fable")],
+                "Weekly + Cowork + Fable",
+            ),
+            (
+                vec![
+                    model("Cowork"),
+                    model("OAuth apps"),
+                    ResetScope::AccountWeekly,
+                    model("Fable"),
+                ],
+                "Weekly + Fable + 2 more",
+            ),
+            (
+                vec![model("Cowork"), model("OAuth apps")],
+                "Cowork + OAuth apps",
+            ),
+        ] {
+            let reset = UsageReset {
+                id: "fixture".into(),
+                kind: ResetKind::Granted,
+                scopes,
+                available_count: 1,
+                expires_at: None,
+                usable: true,
+                unused_limit_hold: None,
+                restriction: None,
+                claude_usage: None,
+            };
+            assert_eq!(reset.short_label(), short);
+            assert_eq!(
+                inventory_lines(std::slice::from_ref(&reset), false, 0),
+                [format!("1 {short} reset")]
+            );
+            if short.ends_with("more") {
+                assert_eq!(reset.label(), "Weekly + Cowork + Fable + OAuth apps");
+                assert_eq!(
+                    reset.confirmation_effect(1),
+                    "This clears the Weekly limit, the Cowork weekly limit, the Fable weekly \
+                     limit and the OAuth apps weekly limit now. 1 available; this can’t be undone."
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_unread_snapshot_keeps_its_reason_in_the_cache_and_in_account_info() {
+        let mut snapshot = UsageSnapshot::state(super::super::UsageStatus::Limited, "", 0);
+        assert_eq!(unread_reason(snapshot.detail.as_deref()), None);
+        let plain = serde_json::to_value(&snapshot).unwrap();
+        assert!(plain.get("resets_unread").is_none());
+        snapshot.set_resets_unread("Claude answered with HTTP 500".into());
+        let stored: UsageSnapshot =
+            serde_json::from_value(serde_json::to_value(&snapshot).unwrap()).unwrap();
+        assert_eq!(stored, snapshot);
+        assert_eq!(
+            unread_reason(snapshot.detail.as_deref()),
+            Some("Claude answered with HTTP 500")
+        );
+        // A later complete inventory settles it.
+        let full = UsageSnapshot::state(super::super::UsageStatus::Ok, "", 1);
+        snapshot.merge_reset_inventory(&full, 1, |_| true);
+        assert_eq!(snapshot.resets_unread, None);
     }
 }

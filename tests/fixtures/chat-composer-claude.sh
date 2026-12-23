@@ -15,6 +15,29 @@ if [ "${1:-}" = --version ]; then
     exit 0
 fi
 config=$fixture_home_resolved
+# While this file has a line, the account's sign-in is refused, in that line's
+# words: every prompt, usage request and account check says so, until
+# `auth login` signs in again.
+refused_login=$config/fixture-login-refused
+# A terminal's launch carries cagents' message hooks ahead of its own
+# arguments, and Claude Code takes such an option before a subcommand.
+if [ "${2:-}" = auth ]; then
+    case $1 in
+        --plugin-dir=*) shift ;;
+    esac
+fi
+if [ "${1:-}" = auth ] && [ "${2:-}" = login ]; then
+    printf '%s\n' 'Opening the browser to sign in…'
+    sleep "$(cat "$config/fixture-login-seconds" 2>/dev/null || echo 2)"
+    # While this file is there, signing in fails and changes nothing.
+    if [ -e "$config/fixture-login-fails" ]; then
+        printf '%s\n' 'Login failed: the sign-in was not completed.' >&2
+        exit 1
+    fi
+    rm -f "$refused_login"
+    printf '%s\n' 'Login successful.'
+    exit 0
+fi
 if [ "${1:-}" = auth ]; then
     if [ -f "$config/fixture-auth-status.json" ]; then
         cat "$config/fixture-auth-status.json"
@@ -828,6 +851,13 @@ seconds_microseconds() {
 }
 stream_delay_us=$(seconds_microseconds "$stream_delay")
 
+# The Claude Code release this reports. Optional: fixture-claude-version holds
+# another, such as 2.1.323, from which a Stop spares background agents.
+claude_version=2.1.286
+if [ -s "$config/fixture-claude-version" ]; then
+    claude_version=$(head -n 1 "$config/fixture-claude-version")
+fi
+
 # Optional Send now: while fixture-send-now exists, each turn's init
 # advertises interrupt_send_now_v1, as Claude Code 2.1.296 does, and an
 # interrupt asking to send the queue now hands the messages queued during the
@@ -1092,9 +1122,9 @@ handle_control() {
             fi
         fi
     elif [ "$subtype" = initialize ]; then
-        metadata=$(jq -cn --arg mode "$launch_mode" '{claude_code_version:"2.1.286",current_permission_mode:$mode,models:[{value:"haiku",displayName:"Fixture Claude"}]}')
+        metadata=$(jq -cn --arg version "$claude_version" --arg mode "$launch_mode" '{claude_code_version:$version,current_permission_mode:$mode,models:[{value:"haiku",displayName:"Fixture Claude"}]}')
         if [ "$fast_fixture" = 1 ]; then
-            metadata=$(jq -cn --arg fast "$fast" --arg mode "$launch_mode" '{claude_code_version:"2.1.286",current_permission_mode:$mode,model:"opus",fast_mode_state:$fast,models:[{value:"opus",displayName:"Fixture Claude",supportedEffortLevels:["high"]}]}')
+            metadata=$(jq -cn --arg version "$claude_version" --arg fast "$fast" --arg mode "$launch_mode" '{claude_code_version:$version,current_permission_mode:$mode,model:"opus",fast_mode_state:$fast,models:[{value:"opus",displayName:"Fixture Claude",supportedEffortLevels:["high"]}]}')
         fi
         if [ -f "$models_file" ]; then
             metadata=$(jq -cn --argjson metadata "$metadata" --slurpfile listed "$models_file" '$metadata + {models: $listed[0].models}')
@@ -1155,6 +1185,10 @@ handle_control() {
     fi
     response=$(jq -cn --arg id "$id" --argjson metadata "$metadata" \
         '{type:"control_response",response:{subtype:"success",request_id:$id,response:$metadata}}')
+    if [ "$subtype" = get_usage ] && [ -s "$refused_login" ]; then
+        response=$(jq -cn --arg id "$id" --rawfile error "$refused_login" \
+            '{type:"control_response",response:{subtype:"error",request_id:$id,error:($error | sub("\\s+$"; ""))}}')
+    fi
     [ -n "$late" ] || printf '%s\n' "$response"
     case $subtype in
         cancel_async_message)
@@ -1189,7 +1223,10 @@ handle_control() {
                 done
             fi
             queued_frames=()
-            for tool in $background_agents; do stop_agent "$tool"; done
+            # Claude Code 2.1.323 and later leave them at work when asked to.
+            if [ "$(printf '%s' "$frame" | jq -r '.request.spare_background_tasks // false')" != true ]; then
+                for tool in $background_agents; do stop_agent "$tool"; done
+            fi
             if [ "$busy" = true ]; then
                 end_turn
                 log_turn interrupted
@@ -1525,11 +1562,23 @@ while next_frame; do
                     '{type:"command_lifecycle",command_uuid:$uuid,state:"started"}'
                 model_report=true
                 if [ -f "$config/fixture-unconfirmed-model" ]; then model_report=false; fi
-                jq -cn --arg session "$session" --arg model "$(resolved_model)" --argjson reported "$model_report" --argjson send_now "$send_now" \
-                    '{type:"system",subtype:"init",session_id:$session,claude_code_version:"2.1.286"} + (if $reported then {model:$model} else {} end)
+                jq -cn --arg version "$claude_version" --arg session "$session" --arg model "$(resolved_model)" --argjson reported "$model_report" --argjson send_now "$send_now" \
+                    '{type:"system",subtype:"init",session_id:$session,claude_code_version:$version} + (if $reported then {model:$model} else {} end)
                     + (if $send_now == 1 then {capabilities:["interrupt_send_now_v1"]} else {} end)'
                 if [ -n "$task_scene" ]; then
                     task_receipt_turn
+                    end_turn
+                    continue
+                fi
+                # A refused sign-in, as Claude Code reports one: a message
+                # marked with the error's code, which the transcript keeps,
+                # and the result that repeats its text.
+                if [ -s "$refused_login" ]; then
+                    refusal=$(jq -Rs 'sub("\\s+$"; "")' "$refused_login")
+                    emit_record "$(jq -cn --arg uuid "$uuid" --argjson text "$refusal" \
+                        '{type:"assistant",uuid:("fixture-refused-"+$uuid),error:"authentication_failed",isApiErrorMessage:true,message:{id:("fixture-refused-"+$uuid),model:"<synthetic>",role:"assistant",content:[{type:"text",text:$text}]}}')"
+                    jq -cn --arg session "$session" --arg uuid "$uuid" --argjson text "$refusal" \
+                        '{type:"result",uuid:("fixture-result-"+$uuid),subtype:"success",is_error:true,result:$text,session_id:$session}'
                     end_turn
                     continue
                 fi

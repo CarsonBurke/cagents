@@ -7,6 +7,7 @@
 //! decides how a phone sees it.
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
@@ -15,17 +16,17 @@ use std::{
 use cagents_mobile_api as api;
 
 use cagents::{
-    agent::{ActivityState, Provider},
+    agent::{ActivityState, Provider, background::Background},
     agent_execution::{State, directory},
     chat::{
         self,
+        claude_login::ClaudeLogin,
         command_reading::{self, Reading},
         edit_preview,
         step_title::{self, Tally},
         tool_title::Title,
         turn_outcome::{self, TurnOutcome},
     },
-    model::AgentId,
     notifications,
     workspace_model::{self, WorkspaceModel},
 };
@@ -91,11 +92,7 @@ pub fn projects(model: &WorkspaceModel, name: &mut NameWorktree<'_>) -> Vec<api:
         .collect()
 }
 
-pub fn session(
-    member: &directory::Member,
-    agent_labels: &HashMap<AgentId, String>,
-    name: &mut NameWorktree<'_>,
-) -> api::Session {
+pub fn session(member: &directory::Member, name: &mut NameWorktree<'_>) -> api::Session {
     let entry = &member.session;
     api::Session {
         id: entry.id.to_string(),
@@ -106,12 +103,7 @@ pub fn session(
         },
         provider: entry.provider.map(|provider| provider_id(provider).into()),
         provider_label: entry.provider.map(|provider| provider.label().into()),
-        title: entry
-            .delegation
-            .as_ref()
-            .and_then(|delegation| agent_labels.get(&delegation.agent))
-            .or(entry.title.as_ref())
-            .cloned(),
+        title: entry.title.clone(),
         project: entry.project_name.clone(),
         project_id: entry.project.as_deref().map(path_text),
         channel: entry.channel.map(|channel| channel.to_string()),
@@ -123,10 +115,11 @@ pub fn session(
         directory: entry.directory.as_ref().map(|path| path_text(path)),
         activity: activity(entry.state),
         waiting_for: waiting_for(entry.state),
+        background: background(entry.state, member.background.as_ref()),
         request: member
             .request
             .as_ref()
-            .filter(|_| activity(entry.state) == api::Activity::Waiting && !member.exited)
+            .filter(|_| entry.state.waits_on_user() && !member.exited)
             .map(request_summary),
         exited: member.exited,
         failure: member.failure.clone(),
@@ -174,17 +167,30 @@ pub(super) fn path_text(path: &std::path::Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
+/// What an agent does, in the few states a phone knows. One whose own work
+/// waits for what it left running still works; one that finished, and only
+/// left something running or a turn scheduled, is idle. [`background`] says
+/// what goes on.
 pub fn activity(state: ActivityState) -> api::Activity {
     match state {
         ActivityState::Unknown => api::Activity::Unknown,
-        ActivityState::Idle => api::Activity::Idle,
-        ActivityState::Working => api::Activity::Working,
+        ActivityState::Idle | ActivityState::LeftRunning | ActivityState::Scheduled => {
+            api::Activity::Idle
+        }
+        ActivityState::Working | ActivityState::Background => api::Activity::Working,
         // The mobile API names no kind of wait; the request itself says.
         ActivityState::Waiting
         | ActivityState::Approval
         | ActivityState::Question
         | ActivityState::Plan => api::Activity::Waiting,
     }
+}
+
+/// What an agent that does nothing itself left running, as the desktop says
+/// it.
+fn background(state: ActivityState, left: Option<&Background>) -> Option<String> {
+    left.filter(|_| state.runs_in_background())
+        .map(|left| left.sentence(state, chat::now_ms().unwrap_or_default()))
 }
 
 fn waiting_for(state: ActivityState) -> Option<api::WaitingFor> {
@@ -195,6 +201,9 @@ fn waiting_for(state: ActivityState) -> Option<api::WaitingFor> {
         ActivityState::Unknown
         | ActivityState::Idle
         | ActivityState::Working
+        | ActivityState::Background
+        | ActivityState::LeftRunning
+        | ActivityState::Scheduled
         | ActivityState::Waiting => None,
     }
 }
@@ -212,9 +221,13 @@ fn run_state(state: State) -> api::RunState {
 }
 
 pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
+    let (state, left) = (snapshot.activity(), snapshot.background());
     api::ConversationState {
-        title: snapshot.title.clone(),
-        activity: activity(snapshot.activity()),
+        // The list the phone holds says what the session is called. What its
+        // provider alone calls it could only be a second name.
+        title: None,
+        activity: activity(state),
+        background: background(state, left.as_ref()),
         busy: snapshot.busy,
         ready: snapshot.ready,
         can_attach_image: snapshot.capabilities.attachments,
@@ -270,6 +283,34 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
             .then(|| fast_mode(snapshot.fast_mode.as_ref())),
         finished: finished(snapshot, TurnOutcome::of(snapshot)),
     }
+}
+
+/// A conversation's failure as the phone says it. A phone can't sign in to an
+/// account, so a rejected Claude login names where to, in place of the
+/// provider's terminal commands.
+fn failure_text(provider: Provider, message: &str) -> Cow<'_, str> {
+    let login = (provider == Provider::Claude)
+        .then(|| ClaudeLogin::parse(message))
+        .flatten();
+    let Some(login) = login else {
+        return Cow::Borrowed(message);
+    };
+    let action = match login {
+        ClaudeLogin::Expired | ClaudeLogin::SignedOut | ClaudeLogin::Refused => {
+            "Sign in to the account on your computer to continue."
+        }
+        ClaudeLogin::External => login.action(),
+        ClaudeLogin::Unrenewed => "Try again, or open this chat on your computer.",
+    };
+    Cow::Owned(format!("{}. {action}", login.summary()))
+}
+
+/// The login `item` is Claude's own report of having refused.
+fn refused_login(provider: Provider, item: &chat::Item) -> Option<ClaudeLogin> {
+    (provider == Provider::Claude)
+        .then(|| chat::failure::provider_error_text(provider, item))
+        .flatten()
+        .and_then(ClaudeLogin::parse)
 }
 
 /// How a settled conversation's last turn ended, `outcome` as kept since
@@ -842,6 +883,9 @@ impl Mirror {
         reset: bool,
     ) -> Option<api::ConversationUpdate> {
         let mut state = conversation_state(snapshot);
+        if let Some(message) = snapshot.error.as_deref() {
+            state.error = Some(failure_text(self.provider, message).into_owned());
+        }
         self.ended = snapshot.finished_at.map(|at| match self.ended {
             Some((held, outcome)) if held == at => (at, outcome.since(snapshot)),
             _ => (at, TurnOutcome::of(snapshot)),
@@ -869,7 +913,12 @@ impl Mirror {
                 next.insert(source.id.clone(), (source.clone(), held.clone()));
                 continue;
             }
-            let current = item(source, &self.place);
+            let mut current = item(source, &self.place);
+            if let (Some(login), api::ItemBody::Delivery { body, .. }) =
+                (refused_login(self.provider, source), &mut current.body)
+            {
+                *body = format!("{}.", login.summary());
+            }
             match held {
                 Some((_, held)) if !reset => {
                     if held != current {

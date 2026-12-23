@@ -26,7 +26,7 @@ fn session(id: u128) -> TerminalId {
     TerminalId::from_uuid(uuid::Uuid::from_u128(id))
 }
 
-fn candidate(id: u128, title: &str, created_ms: u64) -> Candidate {
+pub(super) fn candidate(id: u128, title: &str, created_ms: u64) -> Candidate {
     Candidate {
         id: uuid::Uuid::from_u128(id),
         title: title.into(),
@@ -663,6 +663,7 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
         provider: Some(Provider::Claude),
         title: None,
         state: ActivityState::Question,
+        background: None,
     }];
     let asking = name(&item);
     assert!(
@@ -977,7 +978,7 @@ fn an_answer_for_a_page_since_left_never_lands_on_another() {
         page::Action::Sent(uuid::Uuid::from_u128(9), Err("the author stopped".into())),
     ));
     assert!(
-        matches!(effects.as_slice(), [Effect::Notice { text, details: Some(details), warning: true }] if text == "Your feedback couldn’t be sent." && details == "the author stopped"),
+        matches!(effects.as_slice(), [Effect::Notice { text, details: Some(details), warning: true }] if text.starts_with("Your feedback couldn’t be sent.") && details == "the author stopped"),
         "{effects:?}"
     );
 }
@@ -1133,15 +1134,148 @@ fn feedback_written_and_not_sent_survives_leaving_the_page() {
         "Split this function"
     );
 
-    // What is on its way is not kept, so it is never sent twice.
+    // What is on its way is still on its way there, so it is never sent
+    // twice, and its answer settles it.
     let outgoing = sent(&state.update(Action::Page(page::Action::Send)));
     assert_eq!(
         outgoing.feedback,
         Feedback::Comment("Split this function".into())
     );
+    let left = state.page_visit().expect("a page is open");
     state.update(Action::Back);
     state.open_page(first.id);
+    assert_eq!(state.page().unwrap().sending(), Some(&outgoing));
+    assert!(
+        state.update(Action::Page(page::Action::Send)).is_empty(),
+        "one send at a time"
+    );
+    state.update(Action::Answer(
+        left,
+        page::Action::Sent(outgoing.id, Ok(receipt(&outgoing))),
+    ));
+    let page = state.page().unwrap();
+    assert_eq!(page.sending(), None);
+    assert_eq!(page.composer_text().trim(), "");
+}
+
+#[test]
+fn unsent_feedback_holds_the_window_until_it_is_sent_or_discarded() {
+    let first = candidate(1, "First", 100);
+    let mut state = page_on(first.clone(), Vec::new());
+    assert_eq!(state.draft_close_blocker(), None);
+    write(&mut state, "Split this function");
+    assert!(state.draft_close_blocker().is_some());
+
+    // On its way it can't be taken back, on the page or away from it.
+    let outgoing = sent(&state.update(Action::Page(page::Action::Send)));
+    assert!(!state.discard_draft_before_close());
+    let left = state.page_visit().expect("a page is open");
+    state.update(Action::Back);
+    assert!(state.draft_close_blocker().is_some());
+    assert!(!state.discard_draft_before_close());
+
+    state.update(Action::Answer(
+        left,
+        page::Action::Sent(outgoing.id, Err("the author stopped".into())),
+    ));
+    assert_eq!(state.unsent_candidates().collect::<Vec<_>>(), [first.id]);
+    let one = state.draft_close_blocker();
+
+    // Discarding takes what is on every candidate, and the question says so.
+    let second = candidate(2, "Second", 100);
+    state.open_page(second.id);
+    write(&mut state, "Rename this");
+    assert_eq!(
+        state.unsent_candidates().collect::<Vec<_>>(),
+        [second.id, first.id]
+    );
+    assert_ne!(state.draft_close_blocker(), one);
+    assert!(state.discard_draft_before_close());
+    assert_eq!(state.draft_close_blocker(), None);
+    state.open_page(first.id);
     assert_eq!(state.page().unwrap().composer_text().trim(), "");
+}
+
+/// A failed send whose words were then cleared holds nothing up once it is
+/// dismissed; words still there stay.
+#[test]
+fn a_failed_send_can_be_dismissed_on_its_page() {
+    let mut state = page_on(candidate(1, "First", 100), Vec::new());
+    write(&mut state, "Split this function");
+    let outgoing = sent(&state.update(Action::Page(page::Action::Send)));
+    let visit = state.page_visit().expect("a page is open");
+    state.update(Action::Answer(
+        visit,
+        page::Action::Sent(outgoing.id, Err("the author stopped".into())),
+    ));
+    state.update(Action::Page(page::Action::DismissFailure));
+    assert_eq!(
+        state.page().unwrap().composer_text().trim(),
+        "Split this function"
+    );
+    assert!(state.draft_close_blocker().is_some());
+    for edit in [
+        text_editor::Action::SelectAll,
+        text_editor::Action::Edit(text_editor::Edit::Delete),
+    ] {
+        state.update(Action::Page(page::Action::Compose(edit)));
+    }
+    assert_eq!(state.draft_close_blocker(), None);
+}
+
+/// The daemon's word that it took `outgoing` and is delivering it.
+fn receipt(outgoing: &page::Outgoing) -> FeedbackReceipt {
+    FeedbackReceipt {
+        event: Event {
+            sequence: 5,
+            at_ms: 200,
+            kind: EventKind::Feedback {
+                id: outgoing.id,
+                feedback: outgoing.feedback.clone(),
+                destination: outgoing.destination.clone(),
+                delivery: FeedbackDelivery::Pending,
+            },
+        },
+        delivery: FeedbackDelivery::Pending,
+    }
+}
+
+#[test]
+fn feedback_that_fails_after_its_page_was_left_is_kept_to_send_again() {
+    let first = candidate(1, "First", 100);
+    let mut state = page_on(first.clone(), Vec::new());
+    write(&mut state, "Split this function");
+    let outgoing = sent(&state.update(Action::Page(page::Action::Send)));
+    let left = state.page_visit().expect("a page is open");
+    state.update(Action::Back);
+    let effects = state.update(Action::Answer(
+        left,
+        page::Action::Sent(outgoing.id, Err("the author stopped".into())),
+    ));
+    assert!(
+        matches!(effects.as_slice(), [Effect::Notice { details: Some(details), warning: true, .. }] if details == "the author stopped"),
+        "{effects:?}"
+    );
+    state.open_page(first.id);
+    assert_eq!(
+        state.page().unwrap().composer_text().trim(),
+        "Split this function"
+    );
+    let retried = sent(&state.update(Action::Page(page::Action::Retry)));
+    assert_eq!(
+        retried, outgoing,
+        "the same request, so it is recorded once"
+    );
+
+    // Once it does arrive, nothing is left to send.
+    let left = state.page_visit().expect("a page is open");
+    state.update(Action::Back);
+    let effects = state.update(Action::Answer(
+        left,
+        page::Action::Sent(outgoing.id, Ok(receipt(&outgoing))),
+    ));
+    assert!(effects.is_empty(), "{effects:?}");
+    assert!(state.unsent.is_empty());
 }
 
 #[test]
@@ -1541,6 +1675,7 @@ fn every_control_stays_whole_inside_a_narrow_pane() {
         provider: Some(Provider::Claude),
         title: None,
         state: ActivityState::Working,
+        background: None,
     }];
     let mut board = two_projects();
     board.items.push(opened);

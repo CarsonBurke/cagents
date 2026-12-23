@@ -683,12 +683,14 @@ impl Cagents {
         let subject = title.map_or_else(|| "This pane".to_owned(), |title| format!("“{title}”"));
         self.shared_views.worktree_close_retries.insert(card, close);
         self.notices.record(
-            TransientNotice::warning(format!(
-                "{subject} closed here, but the workspace couldn't close it in other windows."
-            ))
+            TransientNotice::warning(
+                Raised::Asked,
+                format!(
+                    "{subject} closed here, but the workspace couldn't close it in other windows."
+                ),
+            )
             .with_key(NoticeKey::SharedWorktreeClose(card))
-            .with_details(error)
-            .answering_request(),
+            .with_details(error),
         );
     }
 
@@ -726,6 +728,7 @@ impl Cagents {
         ));
         self.shared_views.worktree_close_retries.insert(card, close);
         self.notices.record(TransientNotice::progress(
+            Raised::Asked,
             NoticeKey::SharedWorktreeClose(card),
             "Closing the pane in other windows…",
         ));
@@ -768,7 +771,7 @@ impl Cagents {
 
     pub(in crate::app) fn shared_removal_refused(&mut self, card: CardId) {
         let message = pane_kept(self.notice_pane_name(card).as_deref());
-        self.report_close_kept(card, TransientNotice::warning(message));
+        self.report_close_kept(card, TransientNotice::warning(Raised::Asked, message));
     }
 
     pub(in crate::app) fn prepare_shared_removal(&mut self, card: CardId) -> bool {

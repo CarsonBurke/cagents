@@ -8,16 +8,10 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        # Every job tests the event's own commit: a pull request's merge
-        # result, whose workflow and sources come from the same tree.
+        # Every job tests the pushed commit, whose workflow and sources come
+        # from the same tree.
         test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-        if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-          head=$(jq -r .pull_request.head.sha "$GITHUB_EVENT_PATH")
-          test "$(git rev-parse HEAD^2)" = "$head"
-          printf 'Testing merge %s of head %s into base %s\n' "$GITHUB_SHA" "$head" "$(git rev-parse HEAD^1)"
-        else
-          printf 'Testing %s\n' "$GITHUB_SHA"
-        fi
+        printf 'Testing %s\n' "$GITHUB_SHA"
         git rev-parse 'HEAD^{tree}'
 
     # Downloading the toolchain's components takes most of this setup in every

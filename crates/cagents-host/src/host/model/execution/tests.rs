@@ -6745,3 +6745,212 @@ fn an_agent_is_recorded_on_the_account_its_conversation_moved_to() {
         previous = successor;
     }
 }
+
+/// What the usage counts are named and dated by reads two layouts of saved
+/// chats by their column and field names.
+#[test]
+fn conversations_ran_names_open_panes_and_dates_agents() {
+    use crate::host::model::usage::Ran;
+    use crate::workspace_model::views::Scope;
+    let (mut registry, _directory, mut request) = fixture();
+    request.name = Some("reviewer".into());
+    let accepted = registry.submit_agent(&Origin::User, &request, 7).unwrap();
+    let agent = source();
+    registry
+        .bind_agent(accepted.agent.id, None, agent.clone())
+        .unwrap();
+    registry
+        .db
+        .execute("UPDATE agents SET closed = 1", [])
+        .unwrap();
+    let (HostedSession::Chat(agent), HostedSession::Chat(open)) = (agent, source()) else {
+        unreachable!()
+    };
+    let mut fresh = open.clone();
+    fresh.launch.session_id = None;
+    let mut named = chat_pane(crate::model::CardId::new(), &open);
+    named.user_title = Some("Checkout".into());
+    named.agent_title = Some("Payments".into());
+    registry
+        .apply(&ModelEdit::SeedView {
+            scope: Scope::Channel(accepted.agent.channel().unwrap()),
+            panes: vec![named, chat_pane(crate::model::CardId::new(), &fresh)],
+            closed: vec![],
+        })
+        .unwrap();
+    assert_eq!(
+        registry.conversations_ran().unwrap(),
+        [
+            Ran {
+                provider: Provider::Claude,
+                session: open.launch.session_id.unwrap(),
+                title: Some("Checkout".into()),
+                created_ms: None,
+            },
+            Ran {
+                provider: Provider::Claude,
+                session: agent.launch.session_id.unwrap(),
+                title: Some("reviewer".into()),
+                created_ms: Some(7),
+            },
+        ]
+    );
+}
+
+/// `request` as one that goes on with `conversation` from the provider's
+/// history, under `key`.
+fn going_on(request: &Submit, conversation: &str, key: &str) -> Submit {
+    let Destination::New(spec) = &request.destination else {
+        unreachable!()
+    };
+    Submit {
+        destination: Destination::Saved(
+            crate::agent_execution::Spec {
+                account: Some(crate::account::Account::system(Provider::Claude).id()),
+                ..spec.clone()
+            },
+            crate::agent_execution::Saved {
+                conversation: conversation.into(),
+                transcript: "/fixture/conversation.jsonl".into(),
+                title: None,
+            },
+        ),
+        idempotency_key: key.into(),
+        ..request.clone()
+    }
+}
+
+/// Shows `conversation` in a terminal pane of the channel `agent` works in,
+/// whose provider has stopped.
+fn show_in_a_stopped_terminal(registry: &mut Registry, agent: &Agent, conversation: &str) {
+    use crate::{
+        model::{CardId, CardKind, LaunchRecipe, TerminalContinuity, TerminalSession},
+        workspace_model::views::{Pane, Scope},
+    };
+    let recipe = LaunchRecipe {
+        program: "claude".into(),
+        arguments: vec!["--resume".into(), conversation.into()],
+        working_directory: "/fixture".into(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    };
+    registry
+        .apply(&ModelEdit::SeedView {
+            scope: Scope::Channel(agent.channel().unwrap()),
+            panes: vec![Pane {
+                id: CardId::new(),
+                title: "claude".into(),
+                user_title: None,
+                agent_title: None,
+                pending_terminal_start: false,
+                width_fraction: 0.5,
+                kind: CardKind::Terminal(TerminalSession {
+                    id: crate::model::TerminalId::new(),
+                    owned_codex_listener: None,
+                    recovery_origin: None,
+                    predecessor: None,
+                    launch: recipe.clone(),
+                    transcript_path: None,
+                    resume_hint: None,
+                    continuity: TerminalContinuity::RelaunchAvailable {
+                        recipe,
+                        last_exit: None,
+                    },
+                }),
+                scope: None,
+            }],
+            closed: vec![],
+        })
+        .unwrap();
+}
+
+#[test]
+fn two_devices_cannot_both_go_on_with_a_saved_conversation() {
+    let (mut registry, _directory, request) = fixture();
+    let conversation = uuid::Uuid::new_v4().to_string();
+    let first = going_on(&request, &conversation, "the phone");
+    let accepted = registry.submit_agent(&Origin::User, &first, 1).unwrap();
+    // The first has no session yet; the second is refused all the same.
+    let second = going_on(&request, &conversation, "the tablet");
+    let refused = registry
+        .submit_agent(&Origin::User, &second, 2)
+        .unwrap_err();
+    assert!(refused.to_string().contains("already open"), "{refused}");
+    let other = going_on(&request, &uuid::Uuid::new_v4().to_string(), "another");
+    registry.submit_agent(&Origin::User, &other, 3).unwrap();
+
+    // What became of each request can be read by its key alone.
+    let found = registry
+        .submitted(&Origin::User, "the phone")
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.request, first);
+    assert_eq!(found.accepted.agent.id, accepted.agent.id);
+    assert_eq!(
+        registry.submitted(&Origin::User, "the tablet").unwrap(),
+        None
+    );
+}
+
+#[test]
+fn a_saved_conversation_open_in_a_terminal_is_not_gone_on_with_elsewhere() {
+    let (mut registry, _directory, request) = fixture();
+    let conversation = uuid::Uuid::new_v4().to_string();
+    let accepted = registry
+        .submit_agent(
+            &Origin::User,
+            &going_on(&request, &conversation, "accepted"),
+            1,
+        )
+        .unwrap();
+    // A window opened it between the acceptance and the launch.
+    show_in_a_stopped_terminal(&mut registry, &accepted.agent, &conversation);
+    let refused = registry
+        .reserve_agent_launch(accepted.agent.id, &source())
+        .unwrap_err();
+    assert!(refused.contains("already open"), "{refused}");
+
+    let (mut registry, _directory, request) = fixture();
+    let beside = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+    show_in_a_stopped_terminal(&mut registry, &beside.agent, &conversation);
+    let refused = registry
+        .submit_agent(&Origin::User, &going_on(&request, &conversation, "late"), 2)
+        .unwrap_err();
+    assert!(refused.to_string().contains("already open"), "{refused}");
+}
+
+#[test]
+fn an_agent_whose_first_launch_failed_still_goes_on_with_its_conversation() {
+    let (mut registry, _directory, request) = fixture();
+    let conversation = uuid::Uuid::new_v4().to_string();
+    let accepted = registry
+        .submit_agent(&Origin::User, &going_on(&request, &conversation, "one"), 1)
+        .unwrap();
+    registry
+        .update_agent_run(
+            accepted.run.id,
+            accepted.run.revision,
+            Update::Finished {
+                state: State::Failed,
+                result: ResultSummary::default(),
+            },
+            2,
+        )
+        .unwrap();
+    let follow_up = Submit {
+        name: None,
+        destination: Destination::Existing(accepted.agent.id),
+        prompt: "Try again".into(),
+        idempotency_key: "two".into(),
+    };
+    registry.submit_agent(&Origin::User, &follow_up, 3).unwrap();
+    let saved = registry
+        .agent_saved_conversation(accepted.agent.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.conversation, conversation);
+    // Its own launch isn't in the way of itself.
+    registry
+        .reserve_agent_launch(accepted.agent.id, &source())
+        .unwrap();
+}

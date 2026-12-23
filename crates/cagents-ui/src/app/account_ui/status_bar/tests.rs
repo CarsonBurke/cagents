@@ -1,0 +1,363 @@
+use super::*;
+use crate::app::tests::context_inspector_test_app;
+
+const NOW: Millis = 1_790_000_000_000;
+
+/// An app whose agents have no accounts yet, at [`NOW`].
+fn app() -> Cagents {
+    let mut app = context_inspector_test_app(false);
+    app.account_ui.now_ms = NOW;
+    assert_eq!(app.popup_accounts().count(), 0);
+    app
+}
+
+/// Gives `provider` an account with `used` of its session gone.
+fn account(app: &mut Cagents, provider: Provider, key: u128, used: f32) -> AccountId {
+    let id = app.account_ui.add_managed_fixture(provider, key);
+    app.account_ui.set_session_usage_fixture(&id, Some(used));
+    id
+}
+
+/// Opens a chat on `id`'s account, in front.
+fn chat_on(app: &mut Cagents, id: &AccountId) -> CardId {
+    let account = app.account_ui.account(id).unwrap().account.clone();
+    let session = crate::chat::fresh_session(
+        account.provider,
+        crate::model::TerminalId::new(),
+        "/w".into(),
+        &account,
+    )
+    .unwrap();
+    let known: Vec<CardId> = app.workspace.order().collect();
+    drop(app.insert_chat_card(session, None, None));
+    let card = app
+        .workspace
+        .order()
+        .find(|card| !known.contains(card))
+        .expect("the chat's pane");
+    let _ = app.workspace.focus(card);
+    app.note_agent_in_front();
+    card
+}
+
+fn named(app: &Cagents) -> (Option<AccountId>, Vec<AccountId>) {
+    let BarAccounts { current, low } = app.bar_accounts();
+    (
+        current.map(|account| account.id.clone()),
+        low.into_iter().map(|account| account.id.clone()).collect(),
+    )
+}
+
+/// The bar's control as a screen reader hears it, at `width`.
+fn spoken(app: &Cagents, width: f32) -> Option<String> {
+    controls(app.status_bar_accounts(), width)
+        .into_iter()
+        .find(|label| label.starts_with("Accounts"))
+}
+
+fn controls(element: Element<'_, Message>, width: f32) -> Vec<String> {
+    places(element, width)
+        .into_iter()
+        .map(|(label, ..)| label)
+        .collect()
+}
+
+/// Each control's label, and where it starts and ends across `width`.
+fn places(element: Element<'_, Message>, width: f32) -> Vec<(String, f64, f64)> {
+    use iced::advanced::mouse;
+    use iced::runtime::{UserInterface, user_interface::Cache};
+    let mut renderer = crate::app::tests::headless_renderer();
+    let ui = UserInterface::build(
+        element,
+        iced::Size::new(width, 900.0),
+        Cache::new(),
+        &mut renderer,
+    );
+    let tree = ui.a11y_nodes(mouse::Cursor::Unavailable);
+    tree.root()
+        .iter()
+        .chain(tree.children())
+        .filter_map(|node| {
+            let node = node.node();
+            let (from, to) = node.bounds().map_or((0.0, 0.0), |at| (at.x0, at.x1));
+            Some((node.label()?.to_owned(), from, to))
+        })
+        .collect()
+}
+
+#[test]
+fn the_bar_names_the_account_of_the_chat_in_front_and_when_it_resets() {
+    let mut app = app();
+    let id = account(&mut app, Provider::Claude, 1, 0.41);
+    chat_on(&mut app, &id);
+    assert_eq!(named(&app), (Some(id.clone()), Vec::new()));
+    let segment = app.segment(app.account_ui.account(&id).unwrap(), true, NOW);
+    assert_eq!(segment.agent, Some(Provider::Claude.label()));
+    assert_eq!(segment.figures.len(), 1);
+    assert_eq!(segment.figures[0].words(), "59% left · resets in 1h 00m");
+    let heard = spoken(&app, 900.0).unwrap();
+    assert!(heard.contains("59% left · resets in 1h 00m"), "{heard}");
+}
+
+/// The bar shows the limit that will stop the agent first, with that same
+/// limit's reset, never the percentage of one with the reset of the other.
+#[test]
+fn the_figure_and_the_reset_are_of_the_same_limit() {
+    let mut app = app();
+    let id = account(&mut app, Provider::Claude, 1, 0.1);
+    chat_on(&mut app, &id);
+    let account = app.account_ui.account_mut(&id).unwrap();
+    let snapshot = account.usage_for_test().snapshot.as_mut().unwrap();
+    snapshot.windows.push(UsageWindow {
+        key: "weekly".into(),
+        kind: account::WindowKind::Weekly,
+        label: "Weekly".into(),
+        used: 0.6,
+        resets_at: Some(unix_seconds(NOW) + 2 * 86_400),
+        span_secs: Some(7 * 86_400),
+        binding: false,
+    });
+    let account = app.account_ui.account(&id).unwrap();
+    let segment = app.segment(account, true, NOW);
+    assert_eq!(segment.figures[0].text, "40% left");
+    let when = segment.figures[0].when.clone().unwrap();
+    assert!(when.starts_with("resets in 2d"), "{when}");
+    // Both are in what the pointer shows.
+    let tip = app.account_tip(account, NOW).plain();
+    assert!(tip.contains("Weekly: 40% left"), "{tip}");
+    assert!(tip.contains("Session: 90% left"), "{tip}");
+}
+
+#[test]
+fn another_account_is_named_only_while_it_is_in_use_and_nearly_out() {
+    let mut app = app();
+    let front = account(&mut app, Provider::Claude, 1, 0.41);
+    let other = account(&mut app, Provider::Claude, 2, 0.85);
+    let idle = account(&mut app, Provider::Claude, 3, 0.97);
+    let front_card = chat_on(&mut app, &front);
+    // Nothing runs on the other two, and new chats start elsewhere.
+    let default = app.account_ui.account(&front).unwrap().account.clone();
+    app.choose_accounts_for_test(|registry| registry.set_default(&default));
+    assert_eq!(named(&app), (Some(front.clone()), Vec::new()));
+    chat_on(&mut app, &other);
+    assert_eq!(named(&app), (Some(other.clone()), Vec::new()));
+    let _ = app.workspace.focus(front_card);
+    app.note_agent_in_front();
+    assert_eq!(named(&app), (Some(front.clone()), vec![other.clone()]));
+    // The one with the least left comes first, and one that is out before
+    // any that is low.
+    chat_on(&mut app, &idle);
+    let _ = app.workspace.focus(front_card);
+    app.note_agent_in_front();
+    assert_eq!(named(&app).1, [idle.clone(), other.clone()]);
+    app.account_ui.set_session_usage_fixture(&other, Some(1.0));
+    assert_eq!(named(&app).1, [other, idle]);
+    let heard = spoken(&app, 1_500.0).unwrap();
+    assert!(heard.contains("Out of usage until "), "{heard}");
+    assert!(heard.ends_with("1 more running low"), "{heard}");
+}
+
+/// Two homes signed in as one person draw on one allowance, so the bar
+/// doesn't warn of it twice.
+#[test]
+fn one_login_in_two_homes_is_named_once() {
+    let mut app = app();
+    let one = account(&mut app, Provider::Claude, 1, 0.9);
+    let two = account(&mut app, Provider::Claude, 2, 0.9);
+    for id in [&one, &two] {
+        app.account_ui
+            .account_mut(id)
+            .unwrap()
+            .usage_for_test()
+            .identity = Some(Identity {
+            email: Some("one@example.test".into()),
+            organization: None,
+            plan: None,
+            disputed_by: None,
+        });
+    }
+    chat_on(&mut app, &one);
+    chat_on(&mut app, &two);
+    assert_eq!(named(&app), (Some(two), Vec::new()));
+}
+
+#[test]
+fn the_bar_keeps_the_last_agents_account_while_another_kind_of_pane_is_in_front() {
+    let mut app = app();
+    let first = account(&mut app, Provider::Claude, 1, 0.41);
+    let second = account(&mut app, Provider::Codex, 2, 0.2);
+    chat_on(&mut app, &first);
+    let last = chat_on(&mut app, &second);
+    drop(app.update(Message::AccountUi(Action::OpenPane)));
+    let pane = app.utility_card(&CardKind::Accounts).unwrap();
+    let _ = app.workspace.focus(pane);
+    app.note_agent_in_front();
+    assert_eq!(named(&app).0, Some(second));
+    assert_eq!(app.input_focus.recent_agents.first(), Some(&last));
+}
+
+/// A value nobody reported takes no room: the account's name stands alone.
+#[test]
+fn an_account_with_no_figures_is_named_without_one() {
+    let mut app = app();
+    let id = account(&mut app, Provider::Claude, 1, 0.41);
+    app.account_ui.set_session_usage_fixture(&id, None);
+    chat_on(&mut app, &id);
+    let segment = app.segment(app.account_ui.account(&id).unwrap(), true, NOW);
+    assert!(segment.figures.is_empty());
+    let heard = spoken(&app, 900.0).unwrap();
+    assert!(!heard.contains("Checking"), "{heard}");
+}
+
+#[test]
+fn with_no_agent_in_front_the_bar_says_only_whether_an_account_is_low() {
+    let mut app = app();
+    assert_eq!(spoken(&app, 900.0), None, "no account, no control");
+    let id = account(&mut app, Provider::Codex, 1, 0.2);
+    assert_eq!(
+        spoken(&app, 900.0).as_deref(),
+        Some("Accounts: No account is running low")
+    );
+    // One that nothing runs on is no warning, but the claim would be false.
+    let idle = account(&mut app, Provider::Claude, 2, 0.97);
+    assert_eq!(named(&app), (None, Vec::new()));
+    assert_eq!(spoken(&app, 900.0).as_deref(), Some("Accounts"));
+    // Nor is it made while one account's figures aren't known.
+    app.account_ui.set_session_usage_fixture(&idle, None);
+    assert_eq!(spoken(&app, 900.0).as_deref(), Some("Accounts"));
+    app.account_ui.set_session_usage_fixture(&id, None);
+    assert_eq!(spoken(&app, 900.0).as_deref(), Some("Accounts"),);
+    // New chats start on it, so it matters though none is open.
+    let default = app.account_ui.account(&id).unwrap().account.clone();
+    app.choose_accounts_for_test(|registry| registry.set_default(&default));
+    app.account_ui.set_session_usage_fixture(&id, Some(0.9));
+    assert_eq!(named(&app), (None, vec![id]));
+}
+
+/// An account that is nearly out shows even where the reader chose to see
+/// something else in the bar.
+#[test]
+fn a_choice_of_rows_never_hides_that_the_account_is_nearly_out() {
+    let mut app = app();
+    let id = account(&mut app, Provider::Claude, 1, 0.41);
+    app.settings
+        .usage_preview_rows
+        .insert(Provider::Claude.executable().to_owned(), Vec::new());
+    let figures = |app: &Cagents| {
+        app.segment(app.account_ui.account(&id).unwrap(), true, NOW)
+            .figures
+            .iter()
+            .map(|figure| figure.words().into_owned())
+            .collect::<Vec<_>>()
+    };
+    assert!(figures(&app).is_empty(), "they chose none");
+    app.account_ui.set_session_usage_fixture(&id, Some(0.9));
+    assert_eq!(figures(&app), ["Session: 10% left · resets in 1h 00m"]);
+    app.account_ui.set_session_usage_fixture(&id, Some(1.0));
+    let out = figures(&app);
+    assert_eq!(out.len(), 1);
+    assert!(out[0].starts_with("Out of usage until "), "{out:?}");
+}
+
+/// The popup lists the accounts that are nearly out first, wherever their
+/// agents come, and every other one once under its agent.
+#[test]
+fn the_popup_lists_the_low_accounts_first() {
+    let mut app = app();
+    let fine = account(&mut app, Provider::Claude, 1, 0.41);
+    let low = account(&mut app, Provider::Codex, 2, 0.9);
+    chat_on(&mut app, &low);
+    chat_on(&mut app, &fine);
+    let name = |id: &AccountId| {
+        app.account_ui
+            .display_name(app.account_ui.account(id).unwrap())
+    };
+    let labels = controls(app.account_popover_content(), 360.0);
+    let at = |id: &AccountId| {
+        let name = name(id);
+        let rows: Vec<_> = labels
+            .iter()
+            .enumerate()
+            .filter(|(_, label)| label.contains(&format!("{name}, ")))
+            .collect();
+        assert_eq!(rows.len(), 1, "{labels:?}");
+        rows[0]
+    };
+    let (low_at, low_row) = at(&low);
+    let (fine_at, fine_row) = at(&fine);
+    assert!(low_at < fine_at, "{labels:?}");
+    assert!(low_row.contains("10% left"), "{low_row}");
+    assert!(fine_row.contains("this chat"), "{fine_row}");
+}
+
+/// CPU, memory and disk stay in the bar from 1200 pixels of window up,
+/// however long the accounts' names are: the accounts say less instead. In a
+/// narrower window only a high figure stays. The device control is whole at
+/// every width a window can have.
+#[test]
+fn the_devices_figures_stay_in_the_bar_from_1200_pixels_up() {
+    use crate::app::device_load_ui::DeviceLoad;
+    use crate::device_stats::{Cpu, DeviceStats, Disk, Memory};
+
+    let mut app = app();
+    let front = account(&mut app, Provider::Claude, 1, 0.41);
+    let low = account(&mut app, Provider::Codex, 2, 0.9);
+    for id in [&front, &low] {
+        let account = app.account_ui.account(id).unwrap().account.clone();
+        let name = "a-very-long-login-name-for-one-person@a-long-domain.example.test";
+        app.choose_accounts_for_test(|registry| registry.set_label(&account, Some(name.into())));
+    }
+    chat_on(&mut app, &low);
+    chat_on(&mut app, &front);
+    let reading = |disk| {
+        DeviceLoad::Live(DeviceStats {
+            cpu: Some(Cpu {
+                percent: 9,
+                cores: 16,
+                load_centi: 190,
+            }),
+            memory: Some(Memory {
+                used: 40,
+                total: 100,
+                swap_used: 0,
+                swap_total: 0,
+            }),
+            disk: Some(Disk {
+                used: disk,
+                total: 100,
+            }),
+        })
+    };
+    // Where a control starts and ends in the bar of a window this wide.
+    let place = |app: &mut Cagents, width: f32, starts: &str| {
+        app.window_geometry.width = width;
+        places(app.status_bar().unwrap(), width)
+            .into_iter()
+            .find(|(label, ..)| label.contains(starts))
+            .map(|(_, from, to)| (from, to))
+    };
+    for (disk, narrow) in [(25, false), (92, true)] {
+        app.device_ui.load.set(reading(disk));
+        for width in [900.0, 1_199.0, 1_200.0, 1_440.0, 2_560.0] {
+            let accounts = place(&mut app, width, "Accounts: ").expect("the accounts");
+            let load = place(&mut app, width, "CPU: 9%");
+            let device = place(&mut app, width, "Device: ").expect("the device control");
+            assert!(accounts.0 >= 0.0, "{width}: {accounts:?}");
+            assert!(device.1 <= f64::from(width), "{width}: {device:?}");
+            assert_eq!(load.is_some(), narrow || width >= 1_200.0, "{width}");
+            if let Some(load) = load {
+                assert!(accounts.1 <= load.0, "{width}: {accounts:?} {load:?}");
+                assert!(load.1 <= device.0, "{width}: {load:?} {device:?}");
+            } else {
+                assert!(accounts.1 <= device.0, "{width}: {accounts:?} {device:?}");
+            }
+        }
+        // All three from 1200 pixels, and below it the high one alone.
+        let mut wide = |width| {
+            let (from, to) = place(&mut app, width, "CPU: 9%").unwrap_or_default();
+            to - from
+        };
+        assert!((wide(1_200.0) - wide(2_560.0)).abs() < 1.0);
+        assert!(wide(1_199.0) < wide(1_200.0) / 2.0);
+    }
+}

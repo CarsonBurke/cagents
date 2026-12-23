@@ -838,14 +838,7 @@ fn relayed_original(
     let (Some(device), Some(lineage)) = (registry.carried_from(original.id)?, lineage) else {
         return Ok(None);
     };
-    let title = session.and_then(|session| {
-        let entry = live.iter().find(|entry| entry.id == session)?;
-        entry
-            .title
-            .clone()
-            .or_else(|| entry.terminal_title.clone())
-            .filter(|title| !title.is_empty())
-    });
+    let title = session.and_then(|session| session_title(&live, &registry, session));
     Ok(Some((
         device,
         devices::Replier {
@@ -857,31 +850,17 @@ fn relayed_original(
     )))
 }
 
-/// What a message names a session by. As in a directory listing, a
-/// delegated agent without a title of its own is named by the channel its
-/// prompt titled, and a terminal agent that neither names by its terminal's
-/// title.
+/// What a message names a session by: the name its tab and every listing
+/// have. A chat with no name yet has none here either, as its ID says more
+/// than that it is new.
 fn session_title(
     live: &[directory::Live],
-    model: &crate::workspace_model::WorkspaceModel,
+    registry: &crate::host::model::Registry,
     id: TerminalId,
 ) -> Option<String> {
-    let entry = live.iter().find(|entry| entry.id == id);
-    entry
-        .and_then(|entry| entry.title.clone())
-        .or_else(|| {
-            let agent = model.agents.iter().find(|agent| {
-                agent
-                    .session
-                    .as_ref()
-                    .is_some_and(|session| session.id() == id)
-            })?;
-            agent
-                .channel()
-                .and_then(|channel| model.channel(channel))
-                .map(|channel| channel.title.clone())
-        })
-        .or_else(|| entry.and_then(|entry| entry.terminal_title.clone()))
+    live.iter()
+        .find(|entry| entry.id == id)
+        .and_then(|entry| entry.shown_name(registry))
         .filter(|title| !title.is_empty())
 }
 
@@ -901,12 +880,8 @@ pub(super) fn owner_run_prompt(
     let seal = host.services().mailbox_seal()?;
     let live = directory::live_sessions(host);
     let title = registry(host).ok().and_then(|registry| {
-        let model = registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .model()
-            .ok()?;
-        session_title(&live, &model, session)
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        session_title(&live, &registry, session)
     });
     let from = Party {
         lineage,
@@ -961,7 +936,7 @@ fn leave_as(
         let model = registry.model()?;
         let lineages = routing_lineages(&registry, &live, session)?;
         let lineage_of = |id: TerminalId| lineages.get(&id).copied().unwrap_or(Lineage(id));
-        let title_of = |id: TerminalId| session_title(&live, &model, id);
+        let title_of = |id: TerminalId| session_title(&live, &registry, id);
         let from = Party {
             lineage: session.map(lineage_of).or(linked(&origin, session)),
             session,
@@ -1614,7 +1589,10 @@ impl Courier {
         Self::start_in(host, Some(runtime))
     }
 
-    fn start_in(host: &SharedHost, update_runtime: Option<PathBuf>) -> Result<Self, String> {
+    pub(in crate::host) fn start_in(
+        host: &SharedHost,
+        update_runtime: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let registry = registry(host)?;
         let seal = host
             .services()

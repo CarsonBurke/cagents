@@ -1,6 +1,7 @@
 #!/bin/bash
 # A populated sidebar for native evidence of the navigation rail and the
-# expanded sidebar: ten projects of mixed name lengths, channels and worktrees
+# expanded sidebar: eleven projects of mixed name lengths, two of which read
+# the same until their last word, channels and worktrees
 # in each, and live agents in every attention state the rail draws, both in
 # channels and as panes of a checkout with no channel, which the Attention
 # list draws as rows of their own.
@@ -25,6 +26,7 @@
 #   working   no frames: the fixture holds its first turn busy
 #   unread    a successful result ends the turn while its place is not open
 #   failed    an error result ends the turn
+#   crashed   the provider's process ends in the middle of the turn
 #   waiting   a tool permission request, held open
 #   question  an AskUserQuestion request, held open
 #   limited   a usage-limit error result ends the turn
@@ -90,6 +92,7 @@ scene=(
     "glacier-ml:Eval harness,Tokenizer drift:ablation-lr"
     "harbor:Docs site:"
     "infra-terraform-modules-shared:Cost report:"
+    "infra-terraform-modules-staging:Drift check:"
     "journal:Sync conflicts,Markdown export:offline-mode"
 )
 
@@ -190,6 +193,7 @@ frames_for() {
                 '{"type":"result","uuid":"scene-result-@TURN@","subtype":"error_during_execution","is_error":true,"errors":["The test runner crashed."]}' \
                 '{"_end":true}' >"$frames"
             ;;
+        crashed) printf '%s\n' '{"_exit":1}' >"$frames" ;;
         waiting)
             printf '%s\n' \
                 '{"type":"control_request","request_id":"permission-@TURN@","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-@TURN@","input":{"command":"rm -rf target","description":"Clear the build cache"}}}' \
@@ -250,6 +254,9 @@ cmd_live() {
     spawn unread journal "Markdown export"
     spawn failed glacier-ml "Eval harness"
     spawn failed glacier-ml "Eval harness"
+    spawn crashed ferry "Onboarding copy"
+    # One waits beside one that failed: neither hides the other.
+    spawn failed cagents "Sidebar rail"
     spawn waiting cagents "Sidebar rail"
     spawn question ferry "Crash on resume"
     spawn limited infra-terraform-modules-shared "Cost report"

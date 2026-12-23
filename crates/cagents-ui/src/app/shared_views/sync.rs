@@ -327,12 +327,14 @@ impl Cagents {
                     .pending_close()
                     .is_none_or(|close| close.unmounting != pane.id));
         if !already_applied && shown {
-            self.notices
-                .record(TransientNotice::warning(if retried_layout {
+            self.notices.record(TransientNotice::warning(
+                Raised::Background,
+                if retried_layout {
                     PANE_CHANGED_ELSEWHERE_KEPT_LAYOUT
                 } else {
                     PANE_CHANGED_ELSEWHERE
-                }));
+                },
+            ));
         }
     }
 
@@ -399,7 +401,8 @@ impl Cagents {
                 self.report_worktree_close_retry(card, close, title.as_deref(), error);
             } else {
                 let notice = pane_closed_here_kept_elsewhere(title.as_deref());
-                self.notices.record(TransientNotice::warning(notice));
+                self.notices
+                    .record(TransientNotice::warning(Raised::Asked, notice));
             }
         } else {
             tracing::warn!(?scope, %operation, %error, %card, "the registry refused a close and kept its pane");
@@ -411,16 +414,16 @@ impl Cagents {
             });
             if shown {
                 self.notices.record(
-                    TransientNotice::warning(pane_kept(pane.as_deref()))
+                    TransientNotice::warning(Raised::Asked, pane_kept(pane.as_deref()))
                         .with_key(NoticeKey::CloseKept(card)),
                 );
             } else {
                 // Not shown locally (so `card` may not be open in `durable.cards`);
                 // leave unkeyed so `resolve_card_notices` does not immediately drop it.
-                self.notices
-                    .record(TransientNotice::warning(pane_kept_elsewhere(
-                        pane.as_deref(),
-                    )));
+                self.notices.record(TransientNotice::warning(
+                    Raised::Asked,
+                    pane_kept_elsewhere(pane.as_deref()),
+                ));
             }
         }
     }
@@ -2711,24 +2714,28 @@ impl Cagents {
         // device, which another device's channel doesn't hold.
         if !self.pane_moves_within_its_device(card, channel) {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 super::super::device_refusals::pane_move_notice(self.card_device(card)),
             ));
             return Task::none();
         }
         if self.pane_move_lifecycle_pending(card) {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "Wait for this pane to finish opening, closing or changing views before moving it.",
             ));
             return Task::none();
         }
         if self.shared_views.quarantined.contains(&card) {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "This pane can't move to another channel because cagents can't confirm its saved session. Close it instead.",
             ));
             return Task::none();
         }
         let Some((scope, expected_revision)) = self.pane_channel_transfer(card, channel) else {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "That channel can't take this pane right now; choose another",
             ));
             return Task::none();
@@ -2817,9 +2824,8 @@ impl Cagents {
 
     pub(super) fn report_move_refusal(&mut self, error: String) {
         self.report_notice(
-            TransientNotice::warning("Could not move pane")
-                .with_workspace_error(error)
-                .answering_request(),
+            TransientNotice::warning(Raised::Asked, "Could not move pane")
+                .with_workspace_error(error),
         );
     }
 
@@ -3960,6 +3966,7 @@ impl Cagents {
         }
         if stale_actor {
             self.notices.record(TransientNotice::warning(
+                Raised::Background,
                 "Kept the current pane session because an incoming session update could not be verified"
             ));
         }

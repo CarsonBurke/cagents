@@ -22,6 +22,8 @@ agents has:
 - pull requests that pass, fail, wait for review, are approved, need changes
   or are drafts, some whose branch is only on GitHub;
 - branches nobody has touched for weeks, `--leftovers` in each project (40);
+- more filed branches, `--more` in each project (none), for a list at the
+  scale of someone who files all their agents' work;
 - what is no candidate: a merged and a closed pull request's worktrees,
   uncommitted changes in atlas's main checkout, and a detached checkout with
   a commit of its own.
@@ -245,11 +247,13 @@ UNFILED = {
 # Pull requests, by project: the number, the title, the branch, or None for
 # the promoted candidate's own, how long ago it was updated, and what sets it
 # apart from an open one whose checks passed. `here` is False for a branch
-# only GitHub has. `body` is its description, by default what the promoted
-# candidate says, and `opened` how long before its update it was opened.
+# only GitHub has. `lines` are those it adds and removes, and `files` how many
+# it changes; a promoted candidate's are its branch's own. `body` is its
+# description, by default what the promoted candidate says, and `opened` how
+# long before its update it was opened.
 PULL_REQUESTS = {
     "atlas": [
-        (52, "Drop the unused projection shim", None, 5 * HOUR, {"review": "APPROVED", "files": 2}),
+        (52, "Drop the unused projection shim", None, 5 * HOUR, {"review": "APPROVED"}),
         (48, "Serve vector tiles beside raster ones", "feat/vector-tiles", 2 * HOUR,
          {"checks": "running", "lines": (612, 88), "files": 14, "opened": 2 * DAY,
           "body": "## What changes\n\n"
@@ -308,6 +312,20 @@ OLD_SUBJECTS = {
 }
 
 
+# More filed work, for `--more`: a verb and a subject to a branch.
+MORE_VERBS = {
+    "Cache": "Keeps {} in memory between requests, so the second one doesn't wait.",
+    "Trace": "Says in every trace how long {} took.",
+    "Harden": "A damaged input no longer takes {} down.",
+}
+
+
+def more_filed(name):
+    """More titles to file in this project, with what each does."""
+    return {f"{verb} {subject}": does.format(subject)
+            for verb, does in MORE_VERBS.items() for subject in OLD_SUBJECTS[name]}
+
+
 def fail(message):
     print(message, file=sys.stderr)
     sys.exit(1)
@@ -328,11 +346,17 @@ def lines(seed, count):
     return "".join(f"pub const STEP_{seed}_{index}: u32 = {index};\n" for index in range(count))
 
 
-def commit(directory, name, content, message, at):
-    path = directory / name
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content)
-    git(directory, "add", "--", name)
+# What every project's main branch has for a pull request to remove lines from.
+TABLE = lines("TABLE", 1000)
+
+
+def commit(directory, files, message, at):
+    """Commits these files, each a name and what it then holds."""
+    for name, content in files.items():
+        path = directory / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    git(directory, "add", "--", *files)
     git(directory, "commit", "--quiet", "--message", message, at=at)
 
 
@@ -344,17 +368,35 @@ def change(directory, names, at):
         os.utime(path, (at, at))
 
 
+def worktree_on(project, name, folder):
+    worktree = project / ".worktrees" / folder
+    git(project, "worktree", "add", "--quiet", "-b", name, str(worktree), "main")
+    return worktree
+
+
 def branch(project, name, commits, at, size=12, uncommitted=(), folder=None):
     """A worktree on a branch of its own, its last commit made `at` and the
     ones before it an hour apart. Returns where it is."""
     folder = folder or slug(name)
-    worktree = project / ".worktrees" / folder
-    git(project, "worktree", "add", "--quiet", "-b", name, str(worktree), "main")
+    worktree = worktree_on(project, name, folder)
     for index, message in enumerate(commits):
-        commit(worktree, f"src/{folder.replace('-', '_')}_{index}.rs", lines(index, size + 5 * index),
+        commit(worktree, {f"src/{folder.replace('-', '_')}_{index}.rs": lines(index, size + 5 * index)},
                message, at - HOUR * (len(commits) - 1 - index))
     change(worktree, uncommitted, at)
     return worktree
+
+
+def pull_request_branch(project, name, title, at, added, removed, files):
+    """A worktree on a pull request's branch: one commit that adds and removes
+    this many lines in this many files. The removed ones are the main branch's
+    own, from `src/table.rs`."""
+    folder = slug(name)
+    new = files - 1
+    changed = {"src/table.rs": "".join(TABLE.splitlines(keepends=True)[removed:])}
+    for index in range(new):
+        changed[f"src/{folder.replace('-', '_')}_{index}.rs"] = lines(
+            index, added // new + (index < added % new))
+    commit(worktree_on(project, name, folder), changed, title, at)
 
 
 def prepare(project, titles, leftovers):
@@ -369,6 +411,7 @@ def prepare(project, titles, leftovers):
     (project / "src").mkdir()
     (project / "src" / "lib.rs").write_text("pub mod core;\n")
     (project / "src" / "core.rs").write_text(lines("CORE", 12))
+    (project / "src" / "table.rs").write_text(TABLE)
     git(project, "add", ".")
     git(project, "commit", "--quiet", "--message", f"Start {name}", at=NOW - 200 * DAY)
     git(project, "remote", "add", "origin", f"https://github.com/{OWNER}/{name}")
@@ -386,7 +429,7 @@ def prepare(project, titles, leftovers):
                uncommitted=[f"src/{slug(unfiled).replace('-', '_')}_{index}.rs" for index in range(uncommitted)])
     for _, title, head, age, how in PULL_REQUESTS[name]:
         if head and how.get("here", True):
-            branch(project, head, [title], NOW - age, size=30)
+            pull_request_branch(project, head, title, NOW - age, *size_of(how))
     old = [f"{verb} {subject}" for verb in OLD_VERBS for subject in OLD_SUBJECTS[name]]
     for index, title in enumerate(old[:leftovers]):
         branch(project, f"old/{slug(title)}", [title], NOW - (14 + index * 105 // leftovers) * DAY)
@@ -396,8 +439,20 @@ def prepare(project, titles, leftovers):
         change(project, ["src/core.rs"], NOW - HOUR)
         detached = project / ".worktrees" / "bisect-labels"
         git(project, "worktree", "add", "--quiet", "--detach", str(detached), "main")
-        commit(detached, "src/bisect.rs", lines("BISECT", 4), "Try halving the label pass", NOW - 5 * HOUR)
+        commit(detached, {"src/bisect.rs": lines("BISECT", 4)}, "Try halving the label pass", NOW - 5 * HOUR)
     return filed
+
+
+def size_of(how):
+    """The lines a pull request adds and removes, and its files."""
+    return *how.get("lines", (36, 9)), how.get("files", 3)
+
+
+def measured(project, head):
+    """The same of a branch the project has, as GitHub counts it."""
+    changes = [line.split("\t")[:2] for line in
+               git(project, "diff", "--numstat", f"main...{head}").splitlines()]
+    return sum(int(added) for added, _ in changes), sum(int(removed) for _, removed in changes), len(changes)
 
 
 def when(age):
@@ -410,7 +465,10 @@ def seed(project, number, title, head, age, how):
     remote = f"https://github.com/{OWNER}/{project.name}"
     head = head or f"feat/{slug(title)}"
     updated = when(age)
-    additions, deletions = how.get("lines", (36, 9))
+    here = how.get("here", True)
+    # From the branch itself, so that a pull request's size is that of the
+    # changes it opens with.
+    additions, deletions, files = measured(project, head) if here else size_of(how)
     mergeable = how.get("mergeable", "MERGEABLE")
     checks = []
     outcome = how.get("checks", "passed")
@@ -428,7 +486,7 @@ def seed(project, number, title, head, age, how):
         "id": f"PR_{project.name}{number}", "number": number, "title": title,
         "body": how.get("body") or PROJECTS[project.name][title],
         "state": how.get("state", "OPEN"), "isDraft": how.get("draft", False), "headRefName": head,
-        "headRefOid": git(project, "rev-parse", head) if how.get("here", True) else
+        "headRefOid": git(project, "rev-parse", head) if here else
                       hashlib.sha1(head.encode()).hexdigest(),
         "baseRefName": "main", "headRepositoryOwner": {"login": OWNER},
         "headRepository": {"name": project.name}, "author": {"login": "fixture"},
@@ -436,7 +494,7 @@ def seed(project, number, title, head, age, how):
         "url": f"{remote}/pull/{number}", "labels": [], "mergeable": mergeable,
         "mergeStateStatus": "CLEAN" if mergeable == "MERGEABLE" else "DIRTY",
         "reviewDecision": how.get("review"), "statusCheckRollup": checks,
-        "additions": additions, "deletions": deletions, "changedFiles": how.get("files", 3),
+        "additions": additions, "deletions": deletions, "changedFiles": files,
     }
 
 
@@ -451,6 +509,8 @@ def main():
     require_fixture_home("HOME")
     parser = argparse.ArgumentParser(description="Give a native-evidence fixture a Candidates list to triage.")
     parser.add_argument("--cagents", default="cagents", metavar="PATH")
+    parser.add_argument("--more", type=int, default=0, metavar="N", choices=range(19),
+                        help="more branches filed as candidates, in each project")
     parser.add_argument("--leftovers", type=int, default=40, metavar="N", choices=range(61),
                         help="branches nobody touched for weeks, in each project")
     arguments = parser.parse_args()
@@ -466,8 +526,10 @@ def main():
         fail(f"{arguments.cagents} is not an executable; name the session's with --cagents")
     root = fixture / "triage"
     root.mkdir(exist_ok=True)
-    made = [(root / name, prepare(root / name, titles, arguments.leftovers))
-            for name, titles in PROJECTS.items() if not (root / name).exists()]
+    titles = {name: {**known, **dict(list(more_filed(name).items())[:arguments.more])}
+              for name, known in PROJECTS.items()}
+    made = [(root / name, prepare(root / name, titles[name], arguments.leftovers))
+            for name in PROJECTS if not (root / name).exists()]
     # The switch goes on before the projects are opened, or a candidate is
     # filed from one: a failed read while a remote is there makes the app wait
     # before asking again.
@@ -485,7 +547,7 @@ def main():
             subprocess.run(
                 [arguments.cagents, "candidates", "create", title, "--id", candidate,
                  "--directory", str(worktree), "--base-branch", "main", "--description",
-                 f"{PROJECTS[project.name][title]}\n\nFiled from `{worktree.name}` for review."],
+                 f"{titles[project.name][title]}\n\nFiled from `{worktree.name}` for review."],
                 check=True, capture_output=True)
             if title in PROMOTED:
                 subprocess.run([arguments.cagents, "candidates", "close", candidate, "--pr",

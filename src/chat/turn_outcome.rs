@@ -74,11 +74,9 @@ impl TurnOutcome {
 
 /// Whether the conversation in `snapshot` has come to rest, so its last
 /// turn's outcome closes the transcript: nothing later is still to load,
-/// the agent is idle, and no message waits to be sent.
+/// the agent has finished, and no message waits to be sent.
 pub fn settled(snapshot: &Snapshot) -> bool {
-    !snapshot.has_later
-        && snapshot.activity() == crate::agent::ActivityState::Idle
-        && snapshot.queued_messages.is_empty()
+    !snapshot.has_later && snapshot.has_finished() && snapshot.queued_messages.is_empty()
 }
 
 /// Whether `snapshot` reports an error that still stands as its own: one

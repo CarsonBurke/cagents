@@ -115,14 +115,14 @@ fn a_failed_update_does_not_repeat_what_this_window_reported() {
             Ok(Some(Box::new(job))),
         )));
         assert_eq!(app.status.is_some(), shown, "{:?}", app.status);
-        assert!(app.update_ui.error.is_some());
+        assert!(app.update_ui.failed().is_some());
     }
 }
 
 #[test]
 fn a_completed_update_shows_success_and_keeps_the_pane_notice() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
-    let pane = TransientNotice::warning("Gemini could not reconnect.");
+    let pane = TransientNotice::warning(Raised::Background, "Gemini could not reconnect.");
     app.status = Some(pane.clone());
     let mut job = UpdateJob {
         id: "updated".into(),
@@ -151,7 +151,7 @@ fn a_completed_update_shows_success_and_keeps_the_pane_notice() {
     assert_eq!(entry.notice.message, "Updated to cagents 0.2.3");
     assert_eq!(entry.notice.details.as_deref(), Some(job.message.as_str()));
     assert_eq!(entry.repeats, 1);
-    assert!(app.update_ui.error.is_none());
+    assert!(app.update_ui.failed().is_none());
 }
 
 #[test]
@@ -170,8 +170,6 @@ fn about_keeps_the_rollback_failure_until_a_later_release_is_available() {
         recorded_by: None,
     };
     drop(app.update_update_ui(Action::Polled(None, Ok(Some(Box::new(job))))));
-    // A manual check clears the transient header error before it runs.
-    app.update_ui.error = None;
     drop(
         app.update_update_ui(Action::Checked(Ok(UpdateState::Current {
             version: "9.1.0".into(),
@@ -234,7 +232,7 @@ fn a_reopened_window_waits_out_an_older_workers_verification() {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         drop(app.update_update_ui(Action::Polled(None, Ok(Some(Box::new(finishing.clone()))))));
         assert!(app.update_ui.updating(), "the window keeps polling");
-        assert!(app.update_ui.error.is_none());
+        assert!(app.update_ui.failed().is_none());
         assert!(app.status.is_none(), "no failure is said while it finishes");
         for _ in 0..3 {
             drop(app.update_update_ui(Action::Polled(
@@ -256,7 +254,7 @@ fn a_reopened_window_waits_out_an_older_workers_verification() {
         Ok(Some(Box::new(completed))),
     )));
     assert!(!app.update_ui.updating());
-    assert!(app.update_ui.error.is_none());
+    assert!(app.update_ui.failed().is_none());
     let [entry] = app.notices.entries.make_contiguous() else {
         panic!("expected one completion notice");
     };
@@ -272,13 +270,13 @@ fn a_reopened_window_waits_out_an_older_workers_verification() {
         Ok(Some(Box::new(failed))),
     )));
     assert!(!app.update_ui.updating());
-    assert!(app.update_ui.error.is_some());
+    assert!(app.update_ui.failed().is_some());
     assert!(app.status.is_some());
     assert!(app.notices.entries.is_empty());
 }
 
-/// A refusal names what held the update back, once, and the header keeps
-/// reading as a refusal rather than a failure or a cancelled download.
+/// A refusal names what held the update back, once, as a refusal rather than
+/// a failure or a cancelled download, with the way on from it.
 #[test]
 fn a_refused_update_shows_its_reasons_not_a_cancellation() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -303,30 +301,34 @@ fn a_refused_update_shows_its_reasons_not_a_cancellation() {
     };
     let reason = "Claude: Its provider stopped but may still hold unfinished work. \
                       Close this conversation to release it.";
-    // A window opened after the refusal finds it in the header, without
-    // the reasons raised again at every launch.
-    drop(app.update_update_ui(Action::Polled(None, Ok(Some(Box::new(job.clone()))))));
-    assert!(app.status.is_none());
+    // A window that watches the review end, or opens after it, says why.
+    let mut reviewing = job.clone();
+    reviewing.phase = UpdatePhase::AwaitingConfirmation;
+    reviewing.refusal = None;
+    app.update_ui.job = Some(reviewing);
+    let poll = |app: &mut Cagents| {
+        drop(app.update(Message::UpdateUi(Action::Polled(
+            Some(job.id.clone()),
+            Ok(Some(Box::new(job.clone()))),
+        ))));
+    };
+    poll(&mut app);
+    let entry = |app: &Cagents| app.notices.recent().next().cloned();
+    let told = entry(&app).expect("the refusal is reported");
+    assert_eq!(told.notice.severity, NoticeSeverity::Warning);
+    assert_eq!(told.notice.raised, Raised::Asked);
     assert_eq!(
-        app.update_ui.problem().unwrap().0,
-        "Update not installed: 1 session needs attention. Check again"
+        told.notice.message,
+        "Update not installed: 1 session needed attention."
     );
-    // Hovering the header names each conversation and why.
-    assert_eq!(
-        app.update_ui.held_back(),
-        Some(format!("Held back at that attempt by:\n{reason}"))
-    );
-    // Where a newer installed build outranks that warning, the header
-    // still says which update was stopped and why.
-    assert_eq!(
-        app.update_ui.superseded_refusal(),
-        Some(format!(
-            "Switching to 9.8.7 was stopped: 1 session needs attention. \
-                 Reopening windows asks again.\n\
-                 Held back at that attempt by:\n{reason}"
-        ))
-    );
-    // With a release on offer, the way on is to retry it.
+    assert_eq!(told.notice.details.as_deref(), Some(reason));
+    // The next check finds the same record and has nothing to add.
+    poll(&mut app);
+    assert_eq!(entry(&app).unwrap().repeats, 1);
+    // The header is for what there is to do, not for what went wrong.
+    assert!(!app.has_update_control());
+    // Nothing is on offer to try again.
+    assert!(app.logged_actions(&told).is_empty());
     let digest = [0u8; 32];
     let asset = |name| serde_json::json!({"name": name, "size": 1, "sha256": digest});
     let release = serde_json::from_value(serde_json::json!({
@@ -339,38 +341,25 @@ fn a_refused_update_shows_its_reasons_not_a_cancellation() {
     }))
     .unwrap();
     app.update_ui.result = Some(UpdateState::Available { release });
-    let (label, action) = app.update_ui.problem().unwrap();
-    assert_eq!(
-        label,
-        "Update not installed: 1 session needs attention. Retry update to 9.8.7"
-    );
-    assert!(matches!(action, Action::Apply));
-    app.update_ui.result = None;
-    // A window watching the review end says why, once.
-    let mut reviewing = job.clone();
-    reviewing.phase = UpdatePhase::AwaitingConfirmation;
-    reviewing.refusal = None;
-    app.update_ui.job = Some(reviewing);
-    app.update_ui.error = None;
-    drop(app.update_update_ui(Action::Polled(
-        Some(job.id.clone()),
-        Ok(Some(Box::new(job.clone()))),
-    )));
-    let notice = app.status.take().expect("the refusal is reported");
-    assert_eq!(notice.severity, NoticeSeverity::Warning);
-    assert_eq!(
-        notice.message,
-        "Update not installed: 1 session needs attention."
-    );
-    assert_eq!(notice.details.as_deref(), Some(reason));
-    // The next check finds the same record: the header keeps it, but the
-    // reasons are not raised again.
-    drop(app.update_update_ui(Action::Polled(
-        Some(job.id.clone()),
-        Ok(Some(Box::new(job.clone()))),
-    )));
-    assert!(app.status.is_none());
-    assert!(app.has_update_control());
+    let [again] = &app.logged_actions(&told)[..] else {
+        panic!("one way on");
+    };
+    assert_eq!(again.label, "Try again");
+    assert!(matches!(again.message, Message::UpdateUi(Action::Apply)));
+    // An installed build needs only the windows reopened.
+    app.update_ui.superseded = Some(PathBuf::from("/nonexistent/current/bin/cagents-ui"));
+    let [reopen] = &app.logged_actions(&told)[..] else {
+        panic!("one way on");
+    };
+    assert_eq!(reopen.label, "Reopen windows");
+    assert!(matches!(reopen.message, Message::UpdateUi(Action::Restart)));
+    // Another attempt takes over from what this one said.
+    let mut next = job.clone();
+    next.id = uuid::Uuid::new_v4().to_string();
+    next.phase = UpdatePhase::Starting;
+    next.refusal = None;
+    drop(app.update(Message::UpdateUi(Action::Applied(Ok(Box::new(next))))));
+    assert!(app.notices.recent().next().is_none());
     // A window that predates the refusal field reads the same record as
     // a failure, still with every reason.
     let earlier = startup_gate::update_failure(&job.message);
@@ -382,12 +371,120 @@ fn a_refused_update_shows_its_reasons_not_a_cancellation() {
         earlier.notice.details.as_deref(),
         Some(reason.trim_end_matches('.'))
     );
-    // A failure that follows is still worded as one.
-    app.update_ui.error = Some("Could not start update".into());
-    assert_eq!(
-        app.update_ui.problem().unwrap().0,
-        "Update failed: Could not start update. Check again"
-    );
+}
+
+fn failed_job(message: &str) -> UpdateJob {
+    UpdateJob {
+        id: uuid::Uuid::new_v4().to_string(),
+        version: "9.8.7".into(),
+        phase: UpdatePhase::Failed,
+        message: message.into(),
+        log_path: "/nonexistent/update.log".into(),
+        confirmation: None,
+        refusal: None,
+        in_flight: Vec::new(),
+        recorded_by: None,
+    }
+}
+
+/// Dismissing or hiding what a failed update said settles it: no later look
+/// at the same attempt, from this window or another, brings it back, and the
+/// next attempt that fails is heard.
+#[test]
+fn a_failed_update_put_away_comes_back_only_for_another_attempt() {
+    let poll = |app: &mut Cagents, job: &UpdateJob| {
+        let expected = app.update_ui.job.as_ref().map(|job| job.id.clone());
+        drop(app.update(Message::UpdateUi(Action::Polled(
+            expected,
+            Ok(Some(Box::new(job.clone()))),
+        ))));
+    };
+    let ways: [fn(u64) -> Message; 4] = [
+        Message::DismissNotice,
+        |_| Message::DismissAllNotices,
+        |_| Message::DismissStatus,
+        |id| {
+            Message::NoticeRow(crate::app::notice_row::Action::PutAway(
+                crate::app::notice_row::Source::Logged(id),
+            ))
+        },
+    ];
+    for put_away in ways {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let job = failed_job("The download was incomplete.");
+        poll(&mut app, &job);
+        let told = app.notices.answers().next().expect("told once").clone();
+        assert_eq!(
+            told.notice.message,
+            "Update failed: The download was incomplete."
+        );
+        drop(app.update(put_away(told.id)));
+        assert_eq!(app.update_ui.put_aside.as_ref(), Some(&job.id));
+        for _ in 0..2 {
+            poll(&mut app, &job);
+        }
+        assert!(app.notices.answers().next().is_none());
+
+        poll(&mut app, &failed_job("The download was incomplete."));
+        assert!(app.notices.answers().next().is_some(), "a new attempt");
+    }
+
+    // Another window put it away: it leaves this one too, and a window that
+    // opens later never raises it.
+    let job = failed_job("The download was incomplete.");
+    let put_aside = |app: &mut Cagents| {
+        let expected = app.update_ui.job.as_ref().map(|job| job.id.clone());
+        drop(app.update(Message::UpdateUi(Action::PolledPutAside(
+            expected,
+            Box::new(job.clone()),
+        ))));
+        assert!(app.notices.recent().next().is_none());
+    };
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    poll(&mut app, &job);
+    assert!(app.notices.answers().next().is_some());
+    put_aside(&mut app);
+    put_aside(&mut crate::app::tests::context_inspector_test_app(false));
+}
+
+/// Someone who gave the update up isn't told that it failed.
+#[test]
+fn an_update_given_up_says_nothing_when_its_job_ends() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let job = awaiting_confirmation();
+    app.update_ui.job = Some(job.clone());
+    app.update_ui.confirmation = job.confirmation.clone();
+    drop(app.update(Message::UpdateUi(Action::CancelApply)));
+    let mut ended = failed_job("Update cancelled");
+    ended.id = job.id.clone();
+    drop(app.update(Message::UpdateUi(Action::Polled(
+        Some(job.id.clone()),
+        Ok(Some(Box::new(ended))),
+    ))));
+    assert!(app.notices.recent().next().is_none());
+}
+
+/// A failure the worker told in the machinery's words is said in plain ones,
+/// with its own under the notice's details.
+#[test]
+fn a_failure_told_in_the_machinerys_words_is_said_plainly() {
+    for raw in [
+        "installed daemon startup failed",
+        "could not write /home/someone/.local/bin/cagents: Permission denied",
+        "the running cagents service uses protocol 203",
+    ] {
+        let failure = notice::present_update_failure(&failed_job(raw));
+        assert_eq!(
+            failure.notice.message,
+            "Update failed: something went wrong while updating to 9.8.7."
+        );
+        assert_eq!(failure.record.technical_details, raw);
+        assert!(failure.record.has_disclosure_details());
+    }
+    // Words that already say what they are about aren't given another lead.
+    let rolled_back = "cagents 9.8.7 could not start, so cagents 9.8.6 was put back and your windows reopened with it.";
+    let failure = notice::present_update_failure(&failed_job(rolled_back));
+    assert_eq!(failure.notice.message, rolled_back);
 }
 
 #[test]
@@ -404,44 +501,30 @@ fn a_reconciled_historical_failure_clears_the_live_warning() {
         in_flight: Vec::new(),
         recorded_by: None,
     });
-    app.update_ui.error = Some("installed daemon startup failed".into());
     drop(app.update_update_ui(Action::Polled(Some("historical-failure".into()), Ok(None))));
     assert!(app.update_ui.job.is_none());
-    assert!(app.update_ui.error.is_none());
     assert!(!app.update_ui.poll_retry);
     assert!(!app.has_update_control());
 }
 
 #[test]
-fn an_update_that_failed_before_creating_a_job_keeps_its_warning() {
+fn an_update_that_could_not_start_says_so_in_plain_words() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let raw = "spawn failed: /home/user/.local/bin/cagents (os error 13)";
     drop(app.update_update_ui(Action::Applied(Err(raw.into()))));
     drop(app.update_update_ui(Action::Polled(None, Ok(None))));
-    assert_eq!(
-        app.update_ui.error.as_deref(),
-        Some("Couldn't start the update")
-    );
-    assert!(!app.update_ui.error.as_deref().unwrap().contains("os error"));
-    assert_eq!(
-        app.update_ui.problem().map(|(label, _)| label).as_deref(),
-        Some("Couldn't start the update. Check again")
-    );
+    let notice = app.status.take().expect("the refused start is said");
+    assert_eq!(notice.message, "Couldn't start the update.");
+    assert_eq!(notice.details.as_deref(), Some(raw));
 
-    // Poll errors also avoid leaking raw error strings and do not falsely claim
-    // "Update failed" in the header problem bar.
+    // A status that can't be read is asked for again. It says nothing about
+    // the update, so nothing is said.
     drop(app.update_update_ui(Action::Polled(
         None,
         Err("permission denied (os error 13)".into()),
     )));
-    assert_eq!(
-        app.update_ui.error.as_deref(),
-        Some("Update status is unavailable")
-    );
-    assert_eq!(
-        app.update_ui.problem().map(|(label, _)| label).as_deref(),
-        Some("Update status is unavailable. Check again")
-    );
+    assert!(app.status.is_none());
+    assert!(!app.has_update_control());
 
     // Passive About check failure stays quiet on global app.status and omits
     // raw transport errors from the About summary status line.
@@ -462,8 +545,8 @@ fn a_background_check_that_cannot_connect_stays_quiet_and_backs_off() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     app.update_ui.checking = true;
     drop(app.update_update_ui(Action::Checked(Err("network is unreachable".into()))));
-    // Nothing was being updated, so nothing "failed" in the header.
-    assert!(app.update_ui.error.is_none());
+    // Nothing was being updated, so nothing failed.
+    assert!(app.status.is_none());
     assert!(app.update_ui.check_error.is_none());
     assert!(!app.has_update_control());
     assert_eq!(app.update_ui.check_failures, 1);
@@ -783,7 +866,7 @@ fn transient_status_failure_keeps_observing_and_revokes_stale_confirmation() {
         Ok(Some(Box::new(job))),
     )));
     assert!(!app.update_ui.poll_retry);
-    assert!(app.update_ui.error.is_none());
+    assert!(app.status.is_none());
     assert!(app.update_ui.confirmation.is_some());
 }
 
@@ -816,10 +899,12 @@ fn the_update_icon_sits_immediately_right_of_the_alerts() {
     let update_only = custom_widget_ids(&mut app.view());
     assert!(
         !update_only.iter().any(|id| id == "chrome.notices"),
-        "available updates must not duplicate their toolbar icon in application notices"
+        "available updates must not duplicate their toolbar icon in Notices"
     );
-    app.notices
-        .record(TransientNotice::warning("A saved notice"));
+    app.notices.record(TransientNotice::warning(
+        Raised::Background,
+        "A saved notice",
+    ));
     app.window_geometry.width = 1600.0;
     let card = app.workspace.focused().expect("a focused pane");
 
@@ -916,7 +1001,10 @@ fn live_session_confirmation_is_modal_and_cancel_never_starts_an_update() {
     )));
     assert!(app.update_ui.confirmation.is_none());
     assert!(!app.modal_is_open());
-    assert_eq!(app.update_ui.error.as_deref(), Some("Helper exited"));
+    assert_eq!(
+        app.status.as_ref().unwrap().message,
+        "Update failed: Helper exited"
+    );
 }
 
 #[test]
@@ -1326,7 +1414,6 @@ fn a_confirmed_idle_wait_stays_visible_and_offers_a_way_out() {
         result: Err(ChoiceFailure::Superseded(notice.clone())),
     }));
     assert_eq!(app.status.as_ref().unwrap().message, notice);
-    assert!(app.update_ui.error.is_none());
 
     // The interruption review that follows updates now: its button
     // doesn't promise a wait, even for a delivery still on its way.

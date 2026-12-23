@@ -1776,6 +1776,12 @@ impl Codex {
                 };
                 for mut item in parsed {
                     placing.place_item(&mut item, false);
+                    // Its turn ended, which is all history knows of it.
+                    if self.terminals.holds(&item.id)
+                        && let Some(running) = self.active_items.get(&item.id)
+                    {
+                        item.content.clone_from(&running.content);
+                    }
                     if active && self.activity.is_busy() {
                         // Completed history releases an unseen completion;
                         // live history cannot replace a more recent stream.
@@ -2158,7 +2164,7 @@ impl Codex {
                 let details = command_approval_details(params);
                 if !details.is_empty() {
                     description.push('\n');
-                    description.push_str(&crate::chat::readable::value(&Value::Object(details)));
+                    description.push_str(&terms::approval_details(details));
                 }
                 if let Some(decisions) = params["availableDecisions"].as_array() {
                     for (index, decision) in decisions.iter().enumerate() {
@@ -2184,7 +2190,7 @@ impl Codex {
             "item/permissions/requestApproval" => {
                 description.push_str(&format!(
                     "\nRequested permissions:\n{}",
-                    crate::chat::readable::value(&params["permissions"])
+                    terms::permissions_in_words(&params["permissions"])
                 ));
                 actions.insert(
                     "grant-turn".into(),
@@ -2269,24 +2275,7 @@ impl Codex {
                 return Ok(());
             }
         };
-        let choices = actions
-            .iter()
-            .map(|(id, value)| Choice {
-                id: id.clone(),
-                label: decision_label(id, value),
-                // A decision with terms, such as a rule it would add, says
-                // what they are; its own name is the label.
-                description: match value.as_object() {
-                    Some(decision) if decision.len() == 1 => decision
-                        .values()
-                        .next()
-                        .map(crate::chat::readable::value)
-                        .unwrap_or_default(),
-                    Some(_) => crate::chat::readable::value(value),
-                    None => String::new(),
-                },
-            })
-            .collect();
+        let choices = terms::choices(&actions);
         step.events.push(Event::Request(Request {
             kind: match &kind {
                 RequestKind::Decision | RequestKind::Permissions => chat::RequestKind::Approval,
