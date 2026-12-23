@@ -618,6 +618,10 @@ impl Cagents {
         candidate.id = id;
         let provider = candidate.launch.provider;
         let recipe = &mut candidate.launch.recipe;
+        // A draft with this isn't sent; no launch has it either way.
+        recipe
+            .environment
+            .remove(super::new_chat_scope::PROJECT_UNCHOSEN);
         let mut verify_route = None;
         let mut verify_local = None;
         let mut expected_permission = None;
