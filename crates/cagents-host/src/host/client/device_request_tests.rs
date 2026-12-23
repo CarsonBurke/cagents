@@ -810,6 +810,44 @@ fn worktree_sessions_close_in_one_user_request_without_attaching() {
     worker.shutdown().unwrap();
 }
 
+/// Closing a worktree's sessions handles one request inside another. An
+/// unoptimized build reserves stack for every local of every match arm in a
+/// function, so while the arms were part of the dispatcher, this took more
+/// than half of a thread's 2 MB before doing any work.
+#[test]
+fn a_request_inside_another_fits_a_small_stack() {
+    use crate::device_service::SessionCloseScope;
+
+    let root = tempfile::tempdir().unwrap();
+    let host = fixture();
+    host.lock().unwrap().install_model(
+        crate::host::model::Registry::at(&root.path().join("model.sqlite3")).unwrap(),
+    );
+    let session = spawn(&host, root.path()).id;
+    let request = ClientRequest::DeviceOperation {
+        operation: Operation::CloseSessions(SessionCloseScope::Worktree {
+            path: root.path().into(),
+        }),
+    };
+    std::thread::scope(|scope| {
+        let (response, _, _) = std::thread::Builder::new()
+            .name("a dispatcher's frame grew; move its arms' locals out".into())
+            .stack_size(768 * 1024)
+            .spawn_scoped(scope, || process_request(&host, USER, request))
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            response,
+            ServerResponse::DeviceOperation {
+                reply: Reply::SessionsClosed(None),
+            }
+        ));
+    });
+    assert!(!host.lock().unwrap().terminals.contains_key(&session));
+}
+
 fn spawn(host: &SharedHost, cwd: &Path) -> crate::model::TerminalSession {
     spawn_with_recipe(host, USER, cat_in(cwd)).unwrap()
 }

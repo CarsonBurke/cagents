@@ -2,6 +2,7 @@
 """Check main's newest commit through the fw16 gate whenever it moves. Run
 every test lane on the newest compiling commit and record its release verdict.
 Keep native evidence executables and bisect lanes that fail after passing.
+Keep an issue on each GitHub workflow whose newest run on main failed.
 
 With --require-tests SHA it records that commit's verdict, testing it first
 if it has none, and exits 0 only when its tests pass."""
@@ -24,6 +25,7 @@ import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cargo_warnings
+import github_runs
 import lane_manifest
 
 TITLE = "Main Rust build sentinel: compilation failure"
@@ -576,6 +578,7 @@ def check_commit(repository, directory, sha, lanes, completed=None, *, yielding=
         statuses[lane], warnings[lane] = check_lane(command, checkout, environment, log, warnings_log, packages)
         if statuses[lane] == DEFERRED:
             break
+        between_lanes(repository, directory)
     return statuses, warnings
 
 
@@ -1102,6 +1105,7 @@ def test_commit(repository, directory, state, sha, background=False):
                     # must not cost it the lanes that finished. A lane the
                     # restart itself stopped is not one of them.
                     keep_progress(lambda status: status in (0, CODE_FAILURE), deferrals)
+                    between_lanes(repository, directory)
                 # Give the next tick a chance to check main once another fetch
                 # is due, unless the pass has already waited long enough.
                 if (background and index + 1 < len(remaining) and main_fetch_due(state)
@@ -1571,10 +1575,11 @@ def dispatch_release_qualification(repository, directory, state):
     print(f"main-build-sentinel: dispatched release qualification for {sha[:12]}", flush=True)
 
 
-def report_incident(directory, github_repository, name, title, opening, recovery, detail):
+def report_incident(directory, github_repository, name, title, opening, recovery, detail, *, locked=False):
     """Keeps the issue `title` on what stopped something other than main's
     code, apart from the lane verdicts and even if state.json is unreadable:
-    open with `detail` while there is one, closed with `recovery` after."""
+    open with `detail` while there is one, closed with `recovery` after. The
+    caller may have the state `locked` already."""
     path = directory / name
     try:
         if detail is None and not path.exists():
@@ -1582,7 +1587,8 @@ def report_incident(directory, github_repository, name, title, opening, recovery
         directory.mkdir(parents=True, exist_ok=True)
         with (directory / "lock").open("a") as lock:
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if not locked:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return
             incident = json.loads(path.read_text()) if path.exists() else {"github_repository": github_repository}
@@ -1705,6 +1711,31 @@ def report_prebuild(repository, directory, github_repository):
                     "fw16's release bundles need no attention any more.", problem)
 
 
+def report_github_runs(repository, directory, github_repository, *, locked=False):
+    """Keeps an issue on each GitHub workflow whose newest run on main failed."""
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        # What limited another request of the sentinel's limits these too.
+        retry_after = github_runs.load(directory / "state.json").get("retry_after")
+        said = github_runs.read(repository, directory, github_repository,
+                                retry_after if isinstance(retry_after, (int, float)) else 0)
+    except Exception as error:
+        print(f"main-build-sentinel: GitHub's runs on main could not be read: {error!r}", file=sys.stderr, flush=True)
+        return
+    for path, title in github_runs.TITLES.items():
+        if entry := said.get(path):
+            report_incident(directory, github_repository, f"github-run-{Path(path).stem}.json", title,
+                            entry.get("opening", ""), entry.get("recovery", ""), entry["detail"], locked=locked)
+
+
+def between_lanes(repository, directory):
+    """What a tick that checks or tests for hours still does after each lane,
+    holding the state lock."""
+    github_repository = github_runs.load(directory / "state.json").get("github_repository")
+    if github_repository:
+        report_github_runs(repository, directory, github_repository, locked=True)
+
+
 def tick(repository, directory, github_repository):
     # The checkout is shared even when callers select different state directories.
     worktrees = repository / ".worktrees"
@@ -1716,6 +1747,7 @@ def tick(repository, directory, github_repository):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return
+            report_github_runs(repository, directory, github_repository)
             completed = tick_locked(repository, directory, github_repository)
             # No sentinel build can start and take the locks of what we trim.
             trim_build(repository, directory)

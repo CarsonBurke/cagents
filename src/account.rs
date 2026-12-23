@@ -1316,6 +1316,11 @@ pub struct UsageSnapshot {
     pub rate_limit_tier: Option<String>,
     /// Why a snapshot has no figures, in the provider's or cagents' words.
     pub detail: Option<String>,
+    /// Why the last check could not read every limit reset. Resets it left
+    /// unread are kept from an earlier check and can't be spent. The reason
+    /// names no credential or login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_unread: Option<String>,
 }
 
 /// How far apart, in seconds, two reports of one weekly allowance may place
@@ -1339,6 +1344,7 @@ impl UsageSnapshot {
             plan_display_name: None,
             rate_limit_tier: None,
             detail: Some(detail.into()),
+            resets_unread: None,
         }
     }
 
@@ -1865,6 +1871,7 @@ mod tests {
             plan_display_name: None,
             rate_limit_tier: None,
             detail: None,
+            resets_unread: None,
         }
     }
 
@@ -2589,6 +2596,7 @@ mod tests {
             plan_display_name: None,
             rate_limit_tier: None,
             detail: None,
+            resets_unread: None,
         };
 
         let mut newer = reading(NOW);

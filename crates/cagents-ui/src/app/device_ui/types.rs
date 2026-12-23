@@ -102,6 +102,7 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         // cancelling a confirmation changes nothing outside this window.
         | SidebarAction::DismissWorktreeOperation(_)
         | SidebarAction::CancelDiscard
+        | SidebarAction::DismissDiscardUndo { .. }
         | SidebarAction::CancelGitConfirmation
         | SidebarAction::CancelPublish
         // Source control asks the device's Git through the device's daemon,
@@ -131,6 +132,7 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::CommitSubjectEditorAction { .. }
         | SidebarAction::CommitEditorAction { .. }
         | SidebarAction::AmendChanged { .. }
+        | SidebarAction::AmendedMessageRead { .. }
         | SidebarAction::Commit { .. }
         | SidebarAction::Push { .. }
         | SidebarAction::CancelMutation { .. }
@@ -146,6 +148,7 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::ConfirmAbortOperation { .. }
         | SidebarAction::ContinueOperation { .. }
         | SidebarAction::SkipOperation { .. }
+        | SidebarAction::UndoDiscard { .. }
         | SidebarAction::OpenBranchFile { .. } => {
             return None;
         }

@@ -160,6 +160,70 @@ fn device_discard_keeps_the_checkout_selected_for_the_mutation_lock() {
     assert_eq!(fs::read(replacement.join("draft.txt")).unwrap(), b"draft\n");
 }
 
+/// The undo goes to the checkout a window discarded in, as one request after
+/// another through the device's own answers.
+#[test]
+fn a_device_undoes_a_discard_in_the_checkout_it_was_asked_about() {
+    use cagents::repository::{DiscardRequest, PathSelection, RepoPath, RepositoryRequest};
+    use std::fs;
+
+    let directory = tempfile::tempdir().unwrap();
+    let checkout = directory.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    git_output(&checkout, &["init", "-q"]);
+    fs::write(checkout.join("notes"), b"committed\n").unwrap();
+    git_output(&checkout, &["add", "notes"]);
+    fs::write(checkout.join("notes"), b"work\n").unwrap();
+    let path = RepoPath::parse("notes").unwrap();
+    let ask = |request| {
+        let reply = repository(request, usize::MAX, None).unwrap();
+        serde_json::from_str::<RepositoryReply>(&reply).unwrap()
+    };
+    let list = || {
+        ask(RepositoryRequest::SavedDiscards {
+            worktree: checkout.clone(),
+        })
+        .into_saved_discards()
+        .unwrap()
+    };
+
+    let discarded = ask(RepositoryRequest::DiscardUndoably(DiscardRequest {
+        worktree: checkout.clone(),
+        tracked: vec![PathSelection::new(path.clone())],
+        untracked: Vec::new(),
+        confirmed: true,
+    }))
+    .into_discarded()
+    .unwrap();
+    assert_eq!(fs::read(checkout.join("notes")).unwrap(), b"committed\n");
+    let saved = discarded.saved().unwrap();
+    assert_eq!(saved.paths, [path]);
+    assert_eq!(list(), std::slice::from_ref(&saved));
+
+    let undone = ask(RepositoryRequest::RestoreDiscarded {
+        worktree: checkout.clone(),
+        recovery: saved.recovery,
+    })
+    .into_discarded()
+    .unwrap();
+    assert_eq!(undone.recovery, None, "{undone:?}");
+    assert_eq!(fs::read(checkout.join("notes")).unwrap(), b"work\n");
+    assert!(list().is_empty());
+
+    // Each names all its paths, so one answer lists only the latest.
+    for number in 0..=crate::OFFERED_DISCARDS {
+        let name = format!("draft-{number}");
+        fs::write(checkout.join(&name), &name).unwrap();
+        ask(RepositoryRequest::DiscardUndoably(DiscardRequest {
+            worktree: checkout.clone(),
+            tracked: Vec::new(),
+            untracked: vec![RepoPath::parse(&name).unwrap()],
+            confirmed: true,
+        }));
+    }
+    assert_eq!(list().len(), crate::OFFERED_DISCARDS);
+}
+
 #[test]
 fn device_stage_keeps_the_checkout_selected_for_the_mutation_lock() {
     use cagents::repository::{PathSelection, RepoPath, RepositoryRequest, StageRequest};
@@ -291,6 +355,7 @@ fn source_control_requests_are_answered_by_the_devices_git() {
             message: "#42 Keep the full subject".into(),
         },
         amend: false,
+        amends: None,
     });
     let RepositoryReply::Commit(CommitOutcome::Created { oid, warnings }) = commit else {
         panic!("expected a created commit, got {commit:?}");
@@ -469,6 +534,7 @@ fn a_device_github_request_runs_under_a_deadline() {
             message: "subject".into(),
         },
         amend: false,
+        amends: None,
     };
     let commit = DeadlineExecutor::for_request(&commit).unwrap();
     let budget = commit

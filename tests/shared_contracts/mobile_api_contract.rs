@@ -67,6 +67,10 @@ fn event(event: Event) -> (Direction, Value) {
     server(ServerLine::Event(event))
 }
 
+fn work_range() -> String {
+    format!("{}..{}", "a".repeat(40), "b".repeat(40))
+}
+
 fn choice(id: &str) -> Choice {
     Choice {
         id: id.into(),
@@ -1890,6 +1894,277 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     ..Reply::default()
                 },
             }),
+        ),
+        (
+            "welcome work",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.2.20".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                features: vec![Feature::ConversationDetails, Feature::Work],
+                push: None,
+                withheld: Vec::new(),
+            })),
+        ),
+        ("work.watch", request(70, Call::WatchWork {})),
+        ("work.unwatch", request(71, Call::UnwatchWork {})),
+        (
+            "work.pull_request",
+            request(
+                72,
+                Call::ReadPullRequest {
+                    item: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                },
+            ),
+        ),
+        (
+            "work.changes",
+            request(
+                73,
+                Call::ReadWorkChanges {
+                    item: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                    range: None,
+                },
+            ),
+        ),
+        (
+            "work.changes of a range",
+            request(
+                74,
+                Call::ReadWorkChanges {
+                    item: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                    range: Some(work_range()),
+                },
+            ),
+        ),
+        (
+            "work.file",
+            request(
+                75,
+                Call::ReadWorkFile {
+                    item: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                    path: "src/totals.rs".into(),
+                    from: Some("src/sum.rs".into()),
+                    range: Some(work_range()),
+                    cursor: Some("9d2a1f0c6b7e5a10:65536".into()),
+                },
+            ),
+        ),
+        (
+            "work.file uncommitted",
+            request(
+                76,
+                Call::ReadWorkFile {
+                    item: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                    path: "src/totals.rs".into(),
+                    from: None,
+                    range: None,
+                    cursor: None,
+                },
+            ),
+        ),
+        (
+            "ok pull request",
+            server(ServerLine::Ok {
+                id: 72,
+                reply: Reply {
+                    pull_request: Some(Box::new(PullRequestPage {
+                        number: 12,
+                        url: "https://github.com/acme/shop/pull/12".into(),
+                        title: "Total invoices by currency".into(),
+                        body: "Invoices in two currencies no longer add up as one.".into(),
+                        state: PullRequestState::Open,
+                        draft: true,
+                        conflicts: true,
+                        review: Some(ReviewState::ChangesRequested),
+                        author: Some("ada".into()),
+                        head: "invoice-totals".into(),
+                        base: "main".into(),
+                        range: Some(work_range()),
+                        checks: vec![
+                            Check {
+                                name: "test".into(),
+                                workflow: Some("CI".into()),
+                                state: CheckState::Failed,
+                                url: Some("https://github.com/acme/shop/actions/runs/1".into()),
+                            },
+                            Check {
+                                name: "deploy".into(),
+                                workflow: None,
+                                state: CheckState::Pending,
+                                url: None,
+                            },
+                        ],
+                    })),
+                    ..Default::default()
+                },
+            }),
+        ),
+        (
+            "ok pull request with nothing to say",
+            server(ServerLine::Ok {
+                id: 72,
+                reply: Reply {
+                    pull_request: Some(Box::new(PullRequestPage {
+                        number: 13,
+                        url: "https://github.com/acme/shop/pull/13".into(),
+                        title: "Name the totals".into(),
+                        body: String::new(),
+                        state: PullRequestState::Merged,
+                        draft: false,
+                        conflicts: false,
+                        review: None,
+                        author: None,
+                        head: "names".into(),
+                        base: "main".into(),
+                        range: None,
+                        checks: Vec::new(),
+                    })),
+                    ..Default::default()
+                },
+            }),
+        ),
+        (
+            "ok changes",
+            server(ServerLine::Ok {
+                id: 73,
+                reply: Reply {
+                    changes: Some(Box::new(WorkChanges {
+                        range: Some(work_range()),
+                        commits: vec![WorkCommit {
+                            id: "b".repeat(40),
+                            subject: "Total invoices by currency".into(),
+                            body: "Adding them as one was wrong.".into(),
+                            author: "Ada".into(),
+                            at: 1700000000000,
+                        }],
+                        more_commits: true,
+                        files: vec![FileChange {
+                            path: "src/totals.rs".into(),
+                            change: ChangeKind::Renamed,
+                            from: Some("src/sum.rs".into()),
+                            added_lines: 14,
+                            removed_lines: 3,
+                            preview: Vec::new(),
+                        }],
+                        uncommitted: vec![FileChange {
+                            path: "notes.md".into(),
+                            change: ChangeKind::Added,
+                            from: None,
+                            added_lines: 2,
+                            removed_lines: 0,
+                            preview: Vec::new(),
+                        }],
+                        more_files: 40,
+                    })),
+                    ..Default::default()
+                },
+            }),
+        ),
+        (
+            "ok changes with none",
+            server(ServerLine::Ok {
+                id: 73,
+                reply: Reply {
+                    changes: Some(Box::default()),
+                    ..Default::default()
+                },
+            }),
+        ),
+        (
+            "ok page note",
+            server(ServerLine::Ok {
+                id: 75,
+                reply: Reply {
+                    page: Some(Box::new(DetailPage {
+                        body: DetailBody::Note {
+                            text: "This file isn't text.".into(),
+                        },
+                        next: None,
+                    })),
+                    ..Default::default()
+                },
+            }),
+        ),
+        (
+            "event work",
+            event(Event::Work(Work {
+                projects: vec![
+                    WorkProject {
+                        id: "/home/person/shop/.git".into(),
+                        name: "shop".into(),
+                        reading: true,
+                        problem: None,
+                    },
+                    WorkProject {
+                        id: "/home/person/site/.git".into(),
+                        name: "site".into(),
+                        reading: false,
+                        problem: Some("Couldn't read its pull requests: no network".into()),
+                    },
+                ],
+                items: vec![
+                    WorkItem {
+                        id: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                        project: "/home/person/shop/.git".into(),
+                        title: "Total invoices by currency".into(),
+                        summary: Some(
+                            "Invoices in two currencies no longer add up as one.".into(),
+                        ),
+                        branch: Some("invoice-totals".into()),
+                        pull_request: Some(WorkPullRequest {
+                            number: 12,
+                            url: "https://github.com/acme/shop/pull/12".into(),
+                            state: PullRequestState::Open,
+                            draft: true,
+                            review: Some(ReviewState::Required),
+                            checks: Some(CheckCounts {
+                                passed: 3,
+                                failed: 1,
+                                pending: 2,
+                                cancelled: 1,
+                                skipped: 4,
+                            }),
+                            conflicts: true,
+                            updated_at: Some(1700000041000),
+                        }),
+                        size: Some(WorkSize {
+                            added_lines: 14,
+                            removed_lines: 3,
+                            files: 1,
+                        }),
+                        uncommitted: 1,
+                        unpushed: true,
+                        touched_at: Some(1700000040000),
+                        stale: true,
+                        sessions: vec![session()],
+                    },
+                    WorkItem {
+                        id: "0c6b7e5a108d4f2a8e3c554b8e9d2a5f".into(),
+                        project: "/home/person/shop/.git".into(),
+                        title: "names".into(),
+                        summary: None,
+                        branch: None,
+                        pull_request: Some(WorkPullRequest {
+                            number: 13,
+                            url: "https://github.com/acme/shop/pull/13".into(),
+                            state: PullRequestState::Open,
+                            draft: false,
+                            review: Some(ReviewState::Approved),
+                            checks: None,
+                            conflicts: false,
+                            updated_at: None,
+                        }),
+                        size: None,
+                        uncommitted: 0,
+                        unpushed: false,
+                        touched_at: None,
+                        stale: false,
+                        sessions: Vec::new(),
+                    },
+                ],
+            })),
         ),
         (
             "event closing",

@@ -32,6 +32,12 @@ const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 use serde::{Deserialize, Serialize};
 
 pub mod pairing;
+mod work;
+
+pub use work::{
+    Check, CheckCounts, CheckState, PullRequestPage, PullRequestState, ReviewState, Work,
+    WorkChanges, WorkCommit, WorkItem, WorkProject, WorkPullRequest, WorkSize,
+};
 
 /// The newest API version this build speaks.
 pub const API_VERSION: u32 = 1;
@@ -425,6 +431,42 @@ pub enum Call {
         prompt: String,
         idempotency_key: String,
     },
+    /// Send a [`Event::Work`] now and whenever the work in progress changes.
+    /// Under [`Feature::Work`], like the ops below.
+    #[serde(rename = "work.watch")]
+    WatchWork {},
+    #[serde(rename = "work.unwatch")]
+    UnwatchWork {},
+    /// Read a listed item's pull request from GitHub: answered with the
+    /// reply's `pull_request`.
+    #[serde(rename = "work.pull_request")]
+    ReadPullRequest { item: String },
+    /// Read what a listed item changes: answered with the reply's `changes`.
+    /// `range` is what its [`PullRequestPage::range`] says, and the answer
+    /// goes on to the commits the computer has beyond the pull request's.
+    /// Without it, the branch on the computer is compared with the project's
+    /// default branch.
+    #[serde(rename = "work.changes")]
+    ReadWorkChanges {
+        item: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        range: Option<String>,
+    },
+    /// Read one changed file's patch, a page at a time, in the reply's
+    /// `page`: what the commits of `range`, a [`WorkChanges::range`], change
+    /// in it, or without one what is uncommitted. `path` and `from` are as the
+    /// item's changes list the file.
+    #[serde(rename = "work.file")]
+    ReadWorkFile {
+        item: String,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        range: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+    },
 }
 
 impl Call {
@@ -468,6 +510,11 @@ impl Call {
         "worktree.create",
         "channel.create",
         "session.start",
+        "work.watch",
+        "work.unwatch",
+        "work.pull_request",
+        "work.changes",
+        "work.file",
     ];
 
     /// What this call may do on the computer. Classified without a fallback
@@ -490,7 +537,12 @@ impl Call {
             | Self::ReadDiff { .. }
             | Self::ReadImage { .. }
             | Self::ReadTerminalHistory { .. }
-            | Self::ListCommands {} => Access::Read,
+            | Self::ListCommands {}
+            | Self::WatchWork {}
+            | Self::UnwatchWork {}
+            | Self::ReadPullRequest { .. }
+            | Self::ReadWorkChanges { .. }
+            | Self::ReadWorkFile { .. } => Access::Read,
             Self::AcknowledgeNotification { .. }
             | Self::RegisterPush { .. }
             | Self::UnregisterPush { .. }
@@ -624,6 +676,12 @@ pub struct Reply {
     /// The `terminal.history` result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<Box<TerminalHistory>>,
+    /// The `work.pull_request` result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<Box<PullRequestPage>>,
+    /// The `work.changes` result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes: Option<Box<WorkChanges>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -741,6 +799,10 @@ pub enum Feature {
     /// [`StartOffer::models`] and [`StartProvider::accounts`] in
     /// `work.options`, and the `account` of `session.start`.
     StartChoices,
+    /// The `work` event and the `work.watch`, `work.unwatch`,
+    /// `work.pull_request`, `work.changes` and `work.file` ops: the branches
+    /// and pull requests in progress on the computer, and what each changes.
+    Work,
     /// A feature from a newer server.
     #[serde(other)]
     Unknown,
@@ -760,9 +822,20 @@ pub struct DetailPage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DetailBody {
-    Output { text: String },
-    Diff { patches: Vec<DiffPart> },
-    Image { base64: String },
+    Output {
+        text: String,
+    },
+    Diff {
+        patches: Vec<DiffPart>,
+    },
+    Image {
+        base64: String,
+    },
+    /// Why a changed file has no patch to show, such as one that isn't text,
+    /// in words for the person. Only `work.file` answers with it.
+    Note {
+        text: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -831,6 +904,7 @@ pub enum Event {
         message: String,
     },
     Notifications(Notifications),
+    Work(Work),
     TerminalScreen(TerminalScreen),
     TerminalEnded(TerminalEnded),
     /// The bridge is about to exit, such as when the daemon stops or is

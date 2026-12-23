@@ -298,6 +298,25 @@ impl State {
         self.account(id)?.probe.pending_for_test()
     }
 
+    /// What a reading of `id` that found `status` delivers.
+    #[cfg(test)]
+    pub(in crate::app) fn reading_for_test(
+        &mut self,
+        id: &AccountId,
+        status: UsageStatus,
+    ) -> Action {
+        let now = now_ms();
+        let read = self.begin_probe_for_test(id, Trigger::Manual, now);
+        Action::ProbeFinished(read.answered(
+            Outcome::Answered {
+                catalog: None,
+                identity: None,
+                snapshot: Box::new(account::UsageSnapshot::state(status, "fixture", now)),
+            },
+            false,
+        ))
+    }
+
     #[cfg(test)]
     pub(super) fn pending_probe_is_forced_for_test(&self, id: &AccountId) -> bool {
         self.pending_probe_for_test(id)
@@ -1471,7 +1490,21 @@ struct AccountState {
     /// This window's explicit re-login intent lasts through its terminal,
     /// including browser handoffs that outlive the usual polling grace.
     sign_in_terminal: Option<TerminalId>,
+    /// Whether that sign-in ended without a reading since that found the
+    /// account signed in.
+    sign_in_unread: bool,
+    confirmed: LoginConfirmed,
     reset: resets::State,
+}
+
+/// How often this window has read an account as signed in, for conversations
+/// to tell a reading made since their sign-in failed from an older one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::app) struct LoginConfirmed {
+    /// Readings that found it signed in.
+    pub(in crate::app) readings: u64,
+    /// Those that followed a sign-in, or a reading that found it signed out.
+    pub(in crate::app) sign_ins: u64,
 }
 
 enum QueuedProbes {
@@ -1507,6 +1540,8 @@ impl AccountState {
             limit_wake: None,
             next_limit_wake: 0,
             sign_in_terminal: None,
+            sign_in_unread: false,
+            confirmed: LoginConfirmed::default(),
             reset: resets::State::default(),
         }
     }
@@ -1518,6 +1553,19 @@ impl AccountState {
 
     fn usage(&self) -> &Usage {
         self.probe.usage()
+    }
+
+    /// Lets go of the sign-in this window started, whose end the next reading
+    /// answers for.
+    fn end_sign_in(&mut self) {
+        self.sign_in_unread |= self.sign_in_terminal.take().is_some();
+    }
+
+    fn login_confirmed(&self) -> bool {
+        let usage = self.usage();
+        usage.snapshot.as_ref().is_some_and(|snapshot| {
+            crate::account::probe::confirms_login(usage.identity.as_ref(), snapshot.status)
+        })
     }
 
     fn schedule(&self) -> &Schedule {
@@ -2952,33 +3000,37 @@ fn account_gauge(
     // Each kind of reset is a row of its own: what it clears, how many, and
     // when the first expires and whether it can be spent.
     rows.extend(
-        account::resets::inventory_groups(&snapshot.resets, now_seconds)
-            .into_iter()
-            .map(|group| {
-                let scope = account::resets::inventory_scope(&group.scopes);
-                let mut letters = scope.chars();
-                let label = format!(
-                    "{}{} reset{}",
-                    letters
-                        .next()
-                        .map(|first| first.to_uppercase().to_string())
-                        .unwrap_or_default(),
-                    letters.as_str(),
-                    if group.count == 1 { "" } else { "s" }
-                );
-                let row = TipRow::new(label, group.count.to_string());
-                let expiry = account::resets::inventory_expiry(&group, now_seconds);
-                match group.availability.qualifier(now_seconds) {
-                    None => row.detail_maybe(expiry),
-                    Some(qualifier) => {
-                        let detail = match expiry {
-                            Some(expiry) => format!("{qualifier} · {expiry}"),
-                            None => qualifier.into_owned(),
-                        };
-                        row.detail(detail).secondary()
-                    }
+        account::resets::inventory_groups(
+            &snapshot.resets,
+            snapshot.unread_resets().is_some(),
+            now_seconds,
+        )
+        .into_iter()
+        .map(|group| {
+            let scope = account::resets::inventory_scope(&group.scopes);
+            let mut letters = scope.chars();
+            let label = format!(
+                "{}{} reset{}",
+                letters
+                    .next()
+                    .map(|first| first.to_uppercase().to_string())
+                    .unwrap_or_default(),
+                letters.as_str(),
+                if group.count == 1 { "" } else { "s" }
+            );
+            let row = TipRow::new(label, group.count.to_string());
+            let expiry = account::resets::inventory_expiry(&group, now_seconds);
+            match group.availability.qualifier(now_seconds) {
+                None => row.detail_maybe(expiry),
+                Some(qualifier) => {
+                    let detail = match expiry {
+                        Some(expiry) => format!("{qualifier} · {expiry}"),
+                        None => qualifier.into_owned(),
+                    };
+                    row.detail(detail).secondary()
                 }
-            }),
+            }
+        }),
     );
     let mut notes = Vec::new();
     if limited {
