@@ -294,8 +294,8 @@ use crate::{
     },
     repository_widget::{self, HunkStaging, LspIntent, RepositoryAction, RepositoryRuntime},
     session::{
-        QUARANTINE_GUIDANCE, QuarantinedWrite, ReplacedIdentity, SessionRuntime, SessionSaveHealth,
-        SessionSaveHealthEvent, WriteSubject,
+        QuarantinedWrite, ReplacedIdentity, SessionRuntime, SessionSaveHealth,
+        SessionSaveHealthEvent, WriteSubject, quarantine_guidance,
     },
     settings::{
         self, AppSettings, KeyboardShortcuts, LinkOpenDestination, LinkOpenGesture,

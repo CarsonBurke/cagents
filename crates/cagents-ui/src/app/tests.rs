@@ -913,7 +913,10 @@ fn a_refused_card_is_named_with_its_remedy() {
         line.starts_with("Window layout and panes (pane “build” was refused)"),
         "{line}"
     );
-    assert!(line.contains("closing the pane clears it"), "{line}");
+    assert!(
+        line.contains("closing the pane clears this, without saving"),
+        "{line}"
+    );
     let line = quarantined_write_line(&snapshot, &untitled);
     assert!(line.contains("(one pane was refused)"), "{line}");
 
@@ -923,10 +926,16 @@ fn a_refused_card_is_named_with_its_remedy() {
         line.starts_with("Latest changes to pane “build” (storage keeps its last saved state) —"),
         "{line}"
     );
-    assert!(line.contains("closing the pane clears it"), "{line}");
+    assert!(
+        line.contains("closing the pane clears this, without saving"),
+        "{line}"
+    );
     let line = quarantined_write_line(&pane, &untitled);
     assert!(line.starts_with("Latest changes to a pane ("), "{line}");
-    assert!(line.contains("— saved state is invalid · since"), "{line}");
+    assert!(
+        line.contains("— storage refused the change · since"),
+        "{line}"
+    );
     assert!(
         line.ends_with("\nRule: chat card … changed conversation identity (identity)"),
         "the rule storage refused it for is named on its own line: {line}"
@@ -938,7 +947,10 @@ fn a_refused_card_is_named_with_its_remedy() {
     });
     let line = quarantined_write_line(&relaunch, &titled);
     assert!(line.starts_with("Relaunched terminal “build”"), "{line}");
-    assert!(line.contains("closing the pane clears it"), "{line}");
+    assert!(
+        line.contains("closing the pane clears this, without saving"),
+        "{line}"
+    );
 
     let line = quarantined_write_line(&write(WriteSubject::Workspace { card: None }), &titled);
     assert!(line.starts_with("Window layout and panes —"), "{line}");
