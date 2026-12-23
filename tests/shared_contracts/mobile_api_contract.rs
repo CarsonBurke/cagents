@@ -2332,6 +2332,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         touched_at: Some(1700000040000),
                         stale: true,
                         sessions: vec![session()],
+                        sent_back: None,
                     },
                     WorkItem {
                         id: "0c6b7e5a108d4f2a8e3c554b8e9d2a5f".into(),
@@ -2355,9 +2356,182 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         touched_at: None,
                         stale: false,
                         sessions: Vec::new(),
+                        sent_back: None,
                     },
                 ],
             })),
+        ),
+        (
+            "event work sent back",
+            event(Event::Work(Work {
+                projects: Vec::new(),
+                items: vec![WorkItem {
+                    id: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                    project: "/home/person/shop/.git".into(),
+                    title: "Total invoices by currency".into(),
+                    summary: None,
+                    branch: None,
+                    pull_request: None,
+                    size: None,
+                    uncommitted: 0,
+                    unpushed: false,
+                    touched_at: None,
+                    stale: false,
+                    sessions: Vec::new(),
+                    sent_back: Some(SentBack {
+                        text: "Needs you: its agent is closed".into(),
+                        needs_you: true,
+                    }),
+                }],
+            })),
+        ),
+        (
+            "welcome publish withheld",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.3.4".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                features: vec![Feature::ConversationDetails, Feature::Work],
+                push: None,
+                withheld: vec![Feature::StartWork, Feature::Publish],
+            })),
+        ),
+        (
+            "work.next",
+            request(
+                80,
+                Call::ReadWorkNext {
+                    item: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                },
+            ),
+        ),
+        (
+            "work.commit",
+            request(
+                81,
+                Call::CommitWork {
+                    item: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                    seen: "9d2a1f0c6b7e5a10".into(),
+                    message: "Total invoices by currency".into(),
+                    staged_only: false,
+                },
+            ),
+        ),
+        (
+            "work.commit of what is staged",
+            request(
+                82,
+                Call::CommitWork {
+                    item: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                    seen: "9d2a1f0c6b7e5a10".into(),
+                    message: "Total invoices by currency".into(),
+                    staged_only: true,
+                },
+            ),
+        ),
+        (
+            "work.push",
+            request(
+                83,
+                Call::PushWork {
+                    item: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                    seen: "9d2a1f0c6b7e5a10".into(),
+                },
+            ),
+        ),
+        (
+            "work.open_pull_request",
+            request(
+                84,
+                Call::OpenPullRequest {
+                    item: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                    seen: "9d2a1f0c6b7e5a10".into(),
+                    title: "Total invoices by currency".into(),
+                    body: "Adding them as one was wrong.".into(),
+                    draft: true,
+                },
+            ),
+        ),
+        (
+            "ok work next",
+            server(ServerLine::Ok {
+                id: 80,
+                reply: Reply {
+                    next: Some(Box::new(WorkNext {
+                        commit: Some(CommitOffer {
+                            seen: "9d2a1f0c6b7e5a10".into(),
+                            branch: "invoice-totals".into(),
+                            files: vec![FileChange {
+                                path: "src/totals.rs".into(),
+                                change: ChangeKind::Updated,
+                                from: None,
+                                added_lines: 14,
+                                removed_lines: 3,
+                                preview: Vec::new(),
+                            }],
+                            more_files: 2,
+                            staged: vec![FileChange {
+                                path: "src/totals.rs".into(),
+                                change: ChangeKind::Updated,
+                                from: None,
+                                added_lines: 14,
+                                removed_lines: 3,
+                                preview: Vec::new(),
+                            }],
+                        }),
+                        push: Some(PushOffer {
+                            seen: "1f0c6b7e5a109d2a".into(),
+                            branch: "invoice-totals".into(),
+                            commits: vec![WorkCommit {
+                                id: "b".repeat(40),
+                                subject: "Total invoices by currency".into(),
+                                body: String::new(),
+                                author: "Ada".into(),
+                                at: 1700000000000,
+                            }],
+                            more_commits: true,
+                            remote: "origin".into(),
+                            address: "github.com/acme/shop".into(),
+                            remote_branch: "invoice-totals".into(),
+                            creates: true,
+                        }),
+                        pull_request: Some(PullRequestOffer {
+                            seen: "6b7e5a109d2a1f0c".into(),
+                            repository: "github.com/acme/shop".into(),
+                            base: "main".into(),
+                            head: "invoice-totals".into(),
+                            title: "Total invoices by currency".into(),
+                            body: "Adding them as one was wrong.".into(),
+                        }),
+                        blocked: Some("The project has no remote to push to.".into()),
+                    })),
+                    ..Default::default()
+                },
+            }),
+        ),
+        (
+            "ok work next with nothing",
+            server(ServerLine::Ok {
+                id: 80,
+                reply: Reply {
+                    next: Some(Box::default()),
+                    ..Default::default()
+                },
+            }),
+        ),
+        (
+            "ok work done",
+            server(ServerLine::Ok {
+                id: 84,
+                reply: Reply {
+                    done: Some(Box::new(WorkDone {
+                        text: "Opened pull request #12.".into(),
+                        url: Some("https://github.com/acme/shop/pull/12".into()),
+                    })),
+                    ..Default::default()
+                },
+            }),
         ),
         (
             "welcome history",

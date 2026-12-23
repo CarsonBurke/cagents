@@ -115,9 +115,12 @@ fn every_advertised_feature_is_named_and_the_legacy_flag_agrees() {
 fn a_phone_paired_without_start_work_is_told_it_is_withheld() {
     let welcome = welcome(api::API_VERSION, Scope { start_work: false }, None, CURRENT);
     assert!(!welcome.features.contains(&api::Feature::StartWork));
-    assert_eq!(welcome.withheld, [api::Feature::StartWork]);
+    assert_eq!(
+        welcome.withheld,
+        [api::Feature::StartWork, api::Feature::Publish]
+    );
     let line = serde_json::to_value(api::ServerLine::Welcome(welcome)).unwrap();
-    assert_eq!(line["withheld"], serde_json::json!(["start_work"]));
+    assert_eq!(line["withheld"], serde_json::json!(["start_work", "publish"]));
     let allowed = super::welcome(api::API_VERSION, ALL, None, CURRENT);
     assert!(allowed.features.contains(&api::Feature::StartWork));
     let line = serde_json::to_value(api::ServerLine::Welcome(allowed)).unwrap();

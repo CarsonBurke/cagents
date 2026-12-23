@@ -48,6 +48,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.listSaver
@@ -78,11 +79,20 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import dev.cagents.mobile.client.RowMark
+import dev.cagents.mobile.client.RowState
 import dev.cagents.mobile.client.WorkFile
 import dev.cagents.mobile.client.WorkReading
+import dev.cagents.mobile.client.WorkStep
+import dev.cagents.mobile.client.WorkSteps
 import dev.cagents.mobile.client.computerName
+import dev.cagents.mobile.client.RequestFailed
 import dev.cagents.mobile.client.everyFile
+import dev.cagents.mobile.client.pairAgainToPublish
 import dev.cagents.mobile.client.readWork
+import dev.cagents.mobile.client.steps
+import dev.cagents.mobile.client.takeStep
+import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.ChangeKind
 import dev.cagents.mobile.protocol.Check
 import dev.cagents.mobile.protocol.CheckState
@@ -94,8 +104,10 @@ import dev.cagents.mobile.protocol.Session
 import dev.cagents.mobile.protocol.WorkChanges
 import dev.cagents.mobile.protocol.WorkCommit
 import dev.cagents.mobile.protocol.WorkItem
+import dev.cagents.mobile.protocol.WorkNext
 import dev.cagents.mobile.protocol.WorkPullRequest
 import dev.cagents.mobile.protocol.WorkSize
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -104,7 +116,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 /** What has been read of one item, kept while its page is on a back stack. */
-internal class WorkItemModel(vm: MainViewModel) : ViewModel() {
+internal class WorkItemModel(private val vm: MainViewModel) : ViewModel() {
     private data class Ask(val item: WorkItem, val number: Int)
 
     private val asks = MutableStateFlow<Ask?>(null)
@@ -122,7 +134,36 @@ internal class WorkItemModel(vm: MainViewModel) : ViewModel() {
     private var pullRequestAs: WorkPullRequest? = null
     private var changesAs: WorkItem? = null
 
+    private val _steps = MutableStateFlow(WorkSteps())
+    val steps: StateFlow<WorkSteps> = _steps.asStateFlow()
+
+    /** The step whose sheet is open. */
+    var open: WorkStep? by mutableStateOf(null)
+
+    /** How many steps were tried: after each, its sheet shows the work as it is by then. */
+    var tries by mutableIntStateOf(0)
+        private set
+
+    /** What to read the next steps of, counted so that each ask is another. */
+    private val nextAsks = MutableStateFlow<Pair<String, Int>?>(null)
+
     init {
+        viewModelScope.launch {
+            nextAsks.filterNotNull().collect { (item) ->
+                val next = try {
+                    vm.workNext(item)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: RequestFailed) {
+                    WorkNext(blocked = e.message)
+                } catch (_: Exception) {
+                    // Read again once the computer is back.
+                    return@collect
+                }
+                // A step under way reads them itself once it is done.
+                _steps.update { if (it.taking == null) it.copy(next = next) else it }
+            }
+        }
         // One at a time: an item its agent keeps changing is read again once
         // the read before has answered, rather than several beside each other.
         viewModelScope.launch {
@@ -143,6 +184,25 @@ internal class WorkItemModel(vm: MainViewModel) : ViewModel() {
     fun follow(item: WorkItem) {
         this.item = item
         asks.update { Ask(item, (it?.number ?: 0) + 1) }
+    }
+
+    /** Reads what can be done next with [item]. */
+    fun readNext(item: String) = nextAsks.update { item to (it?.second ?: 0) + 1 }
+
+    fun take(step: WorkStep, call: Call) {
+        val item = item ?: return
+        if (_steps.value.taking != null) return
+        viewModelScope.launch {
+            val done = takeStep(step, call, _steps.value, vm::takeStep, { vm.workNext(item.id) }, vm::stepFailure) { _steps.value = it }
+            tries++
+            if (done != null) {
+                open = null
+                vm.tell(done.text)
+                // The list may say the same of it as before.
+                changesAs = null
+                this@WorkItemModel.item?.let(::follow)
+            }
+        }
     }
 
     fun refresh() {
@@ -179,16 +239,33 @@ fun WorkItemScreen(
     val listed = remember(work, id) { work.work?.items?.firstOrNull { it.id == id } }
     val item = listed ?: model.item
     LaunchedEffect(listed, link.live) { if (link.live && listed != null) model.follow(listed) }
+    val steps by model.steps.collectAsStateWithLifecycle()
+    // A pull request whose branch isn't on the computer has nothing to commit or push there.
+    val publishes = link.publish && item?.branch != null
+    LaunchedEffect(listed, link.live, publishes) { if (link.live && publishes) model.readNext(id) }
     var refreshing by remember { mutableStateOf(false) }
     LaunchedEffect(reading.reading) { if (!reading.reading) refreshing = false }
 
     val uris = LocalUriHandler.current
     val project = remember(work, item) { work.work?.projects?.firstOrNull { it.id == item?.project }?.name }
     val scroll = TopAppBarDefaults.pinnedScrollBehavior()
+    val computer = computerName(settings.name, link.host, settings.host)
+    val sessions = remember(agents, item?.sessions) { agents?.tree?.sessions.orEmpty().filter { it.id in item?.sessions.orEmpty() } }
+    if (publishes) {
+        StepSheet(
+            id, model, steps,
+            working = remember(sessions) { sessions.any { RowMark.stateOf(it, agents?.dismissed.orEmpty()) == RowState.Working } },
+            live = link.live,
+        )
+    }
     CompositionLocalProvider(LocalLive provides link.live) {
         Scaffold(
             modifier = Modifier.nestedScroll(scroll.nestedScrollConnection),
             snackbarHost = { SnackbarHost(snackbar) },
+            bottomBar = {
+                val next = steps.next.takeIf { publishes && listed != null }
+                if (next != null && next.steps.isNotEmpty()) StepBar(next, enabled = link.live && steps.taking == null) { model.open = it }
+            },
             topBar = {
                 Column {
                     TopAppBar(
@@ -229,14 +306,23 @@ fun WorkItemScreen(
                     isRefreshing = refreshing,
                     onRefresh = {
                         refreshing = link.live
-                        if (link.live) model.refresh()
+                        if (link.live) {
+                            model.refresh()
+                            if (publishes) model.readNext(id)
+                        }
                     },
                     modifier = Modifier.fillMaxSize().padding(top = padding.calculateTopPadding()),
                 ) {
                     Page(
                         vm, item, reading,
                         gone = listed == null && work.work?.projects?.any { it.id == item.project && !it.reading && it.problem == null } == true,
-                        sessions = remember(agents, item.sessions) { agents?.tree?.sessions.orEmpty().filter { it.id in item.sessions } },
+                        sessions = sessions,
+                        note = when {
+                            listed == null -> null
+                            publishes -> steps.next?.blocked
+                            link.publishWithheld && (item.uncommitted > 0 || item.unpushed) -> pairAgainToPublish(computer)
+                            else -> null
+                        },
                         bottom = padding.calculateBottomPadding(),
                         onOpenSession = onOpenSession,
                         onRetry = model::refresh.takeIf { link.live },
@@ -272,6 +358,8 @@ private fun Page(
     /** It has left the computer's list since, and not because its project was closed or couldn't be read. */
     gone: Boolean,
     sessions: List<Session>,
+    /** What stands in the way of committing, pushing or opening its pull request. */
+    note: String?,
     bottom: Dp,
     onOpenSession: (String) -> Unit,
     onRetry: (() -> Unit)?,
@@ -311,6 +399,7 @@ private fun Page(
         item(key = "heading", contentType = "heading") { PageHeading(item, page, changes, gone, now) }
 
         problems(item, page, onOpen = { uris.open(it, vm) })
+        note?.let { item(key = "note") { Quiet(it) } }
         reading.pullRequestFailure?.let { failure -> item(key = "pull request failure") { Failure(failure, onRetry) } }
 
         if (sessions.isNotEmpty()) {
@@ -474,6 +563,17 @@ private fun LazyListScope.problems(item: WorkItem, page: PullRequestPage?, onOpe
     }
     if (open && (page?.review ?: item.pullRequest?.review) == ReviewState.ChangesRequested) {
         item(key = "review", contentType = "problem") { ProblemRow("A reviewer asked for changes", onOpen = page?.url?.let { { onOpen(it) } }) }
+    }
+    val sentBack = item.sentBackText()
+    if (open && sentBack != null) {
+        item(key = "sent back", contentType = "sent back") {
+            Text(
+                sentBack,
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (item.sentBack?.needsYou == true) LocalStatusColors.current.attention else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.clearOfSides().padding(horizontal = 16.dp, vertical = 8.dp),
+            )
+        }
     }
     val failed = page?.checks?.filter { it.state == CheckState.Failed }.orEmpty()
     if (open) {
@@ -693,14 +793,14 @@ private fun LazyListScope.files(changes: WorkChanges, onOpen: (WorkFile) -> Unit
 }
 
 @Composable
-private fun FileRow(change: FileChange, onOpen: () -> Unit) {
+internal fun FileRow(change: FileChange, onOpen: (() -> Unit)?) {
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     val note = editNote(change.change, change.from)
     val folder = change.path.substringBeforeLast('/', "")
     Row(
         Modifier
             .fillMaxWidth()
-            .clickable(onClickLabel = "Read its changes", onClick = onOpen)
+            .then(if (onOpen != null) Modifier.clickable(onClickLabel = "Read its changes", onClick = onOpen) else Modifier)
             .semantics(mergeDescendants = true) {}
             .heightIn(min = 48.dp)
             .clearOfSides()

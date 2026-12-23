@@ -35,8 +35,9 @@ pub mod pairing;
 mod work;
 
 pub use work::{
-    Check, CheckCounts, CheckState, PullRequestPage, PullRequestState, ReviewState, Work,
-    WorkChanges, WorkCommit, WorkItem, WorkProject, WorkPullRequest, WorkSize,
+    Check, CheckCounts, CheckState, CommitOffer, PullRequestOffer, PullRequestPage,
+    PullRequestState, PushOffer, ReviewState, SentBack, Work, WorkChanges, WorkCommit, WorkDone,
+    WorkItem, WorkNext, WorkProject, WorkPullRequest, WorkSize,
 };
 
 /// The newest API version this build speaks.
@@ -467,6 +468,40 @@ pub enum Call {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cursor: Option<String>,
     },
+    /// Read what can be done next with a listed branch, each step as it would
+    /// be carried out: answered with the reply's `next`. Under
+    /// [`Feature::Publish`], like the three ops below.
+    #[serde(rename = "work.next")]
+    ReadWorkNext { item: String },
+    /// Commit what a [`CommitOffer`] listed, with `message`: everything, or
+    /// with `staged_only` its [`CommitOffer::staged`]. `seen` is the offer's
+    /// own, and the computer refuses once that is no longer what it would
+    /// commit. Answered with the reply's `done`.
+    #[serde(rename = "work.commit")]
+    CommitWork {
+        item: String,
+        seen: String,
+        message: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        staged_only: bool,
+    },
+    /// Push the commits a [`PushOffer`] listed where it said, never by force.
+    /// `seen` is as for `work.commit`. Answered with the reply's `done`.
+    #[serde(rename = "work.push")]
+    PushWork { item: String, seen: String },
+    /// Open the pull request a [`PullRequestOffer`] described, with the
+    /// person's `title` and `body`. `seen` is as for `work.commit`. Answered
+    /// with the reply's `done`.
+    #[serde(rename = "work.open_pull_request")]
+    OpenPullRequest {
+        item: String,
+        seen: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        body: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        draft: bool,
+    },
     /// Find conversations the computer's providers keep, among those that ran
     /// in its open projects or in `project`, by [`Project::id`]. Every word
     /// of `query` must be in the title, the place or what was said; without
@@ -550,6 +585,10 @@ impl Call {
         "work.pull_request",
         "work.changes",
         "work.file",
+        "work.next",
+        "work.commit",
+        "work.push",
+        "work.open_pull_request",
         "history.search",
         "history.reopen",
         "history.resume",
@@ -604,6 +643,10 @@ impl Call {
             | Self::CreateWorktree { .. }
             | Self::CreateChannel { .. }
             | Self::StartSession { .. }
+            | Self::ReadWorkNext { .. }
+            | Self::CommitWork { .. }
+            | Self::PushWork { .. }
+            | Self::OpenPullRequest { .. }
             | Self::ReopenConversation { .. }
             | Self::ResumeConversation { .. } => Access::StartWork,
         }
@@ -624,7 +667,8 @@ pub enum Access {
     /// commands on the computer.
     Direct,
     /// Starts new work: a worktree, a channel or an agent, and what there is
-    /// to start. Under [`Feature::StartWork`].
+    /// to start. Commits, pushes and opens pull requests, as an agent the
+    /// phone starts could. Under [`Feature::StartWork`].
     StartWork,
 }
 
@@ -723,6 +767,12 @@ pub struct Reply {
     /// The `work.changes` result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changes: Option<Box<WorkChanges>>,
+    /// The `work.next` result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<Box<WorkNext>>,
+    /// What `work.commit`, `work.push` or `work.open_pull_request` did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done: Option<Box<WorkDone>>,
     /// The `history.search` result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved: Option<Box<SavedConversations>>,
@@ -847,6 +897,12 @@ pub enum Feature {
     /// `work.pull_request`, `work.changes` and `work.file` ops: the branches
     /// and pull requests in progress on the computer, and what each changes.
     Work,
+    /// The `work.next`, `work.commit`, `work.push` and
+    /// `work.open_pull_request` ops: committing a branch's changes, pushing
+    /// them and opening its pull request, each shown before it is done. Only
+    /// for a phone paired to allow [`Feature::StartWork`], and withheld with
+    /// it.
+    Publish,
     /// The `history.search`, `history.reopen` and `history.resume` ops:
     /// finding a conversation the computer's providers keep and going on with
     /// it. The last two are for a phone paired to allow
@@ -932,7 +988,8 @@ pub enum ErrorCode {
     CommandChanged,
     /// The computer may or may not have done it, as when the session took an
     /// answer without confirming it in time. Read the state again rather
-    /// than repeating the request. `request.answer` reports it, and so do
+    /// than repeating the request. `request.answer` reports it, as do
+    /// `work.commit`, `work.push` and `work.open_pull_request`, and so do
     /// `worktree.create`, `channel.create` and `session.start`, which can be
     /// repeated as they were: the same branch, channel ID or
     /// `idempotency_key` makes nothing twice.

@@ -23,6 +23,8 @@ import dev.cagents.mobile.protocol.Welcome
 import dev.cagents.mobile.protocol.PullRequestPage
 import dev.cagents.mobile.protocol.Work
 import dev.cagents.mobile.protocol.WorkChanges
+import dev.cagents.mobile.protocol.WorkDone
+import dev.cagents.mobile.protocol.WorkNext
 import dev.cagents.mobile.protocol.WorkOptions
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -610,6 +612,14 @@ class RemoteController(
         if (page.next != null && page.next == request.cursor) throw unexpected("what changed in it")
         return page
     }
+
+    /** What can be done next with the work [item]; see docs/mobile-api.md#committing-pushing-and-pull-requests. */
+    suspend fun workNext(item: String): WorkNext =
+        answer(Call.ReadWorkNext(item)).next ?: throw unexpected("what can be done next")
+
+    /** Commits, pushes or opens a pull request, as [step] asks, and says what came of it. */
+    suspend fun takeStep(step: Call): WorkDone =
+        answer(step).done ?: throw unexpected("what came of it", ErrorCode.OutcomeUnknown)
 
     /** What [request] found; see docs/mobile-api.md#saved-conversations. */
     suspend fun searchHistory(request: Call.SearchHistory): SavedConversations =

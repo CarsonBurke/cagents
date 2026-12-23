@@ -604,7 +604,7 @@ private fun Said(by: String, text: String) {
 }
 
 @Composable
-private fun GoOnButton(label: String, busyLabel: String, busy: Boolean, enabled: Boolean, onClick: () -> Unit) {
+internal fun GoOnButton(label: String, busyLabel: String, busy: Boolean, enabled: Boolean, onClick: () -> Unit) {
     Button(onClick = onClick, enabled = enabled && !busy, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(top = 12.dp).heightIn(min = 48.dp)) {
         if (busy) {
             CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = LocalContentColor.current)
@@ -616,7 +616,7 @@ private fun GoOnButton(label: String, busyLabel: String, busy: Boolean, enabled:
 
 /** What the sheet can't offer here, and where to go on instead. */
 @Composable
-private fun SheetNote(text: String) {
+internal fun SheetNote(text: String) {
     Text(
         text,
         style = MaterialTheme.typography.bodyMedium,

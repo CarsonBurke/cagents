@@ -476,6 +476,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun pullRequest(item: String) = controller.pullRequest(item)
     suspend fun workChanges(item: String, range: String?) = controller.workChanges(item, range)
     suspend fun workFile(request: Call.ReadWorkFile) = controller.workFile(request)
+    suspend fun workNext(item: String) = controller.workNext(item)
+    suspend fun takeStep(step: Call) = controller.takeStep(step)
+
+    /** Why a step with a branch wasn't taken, or may not have been, for the person. */
+    internal fun stepFailure(e: Exception): String =
+        if (e is ConnectionLost && !e.unsent) "The answer was lost, so it may have been done. Look again once the computer reconnects." else explain(e)
 
     private val workPrefs = app.getSharedPreferences("work", android.content.Context.MODE_PRIVATE)
     private val _sectionsOpen = MutableStateFlow(workPrefs.getBoolean("sections_open", false))

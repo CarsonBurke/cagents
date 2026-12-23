@@ -1,0 +1,937 @@
+//! Committing, pushing and opening a pull request from the phone
+//! ([`api::Feature::Publish`]).
+//!
+//! Each step is first an offer that says all it would do: which files, where
+//! to, into what. The phone sends back the offer's `seen`, and the step is
+//! judged again from the checkout as it is by then, so that what is carried
+//! out is what the person was shown or nothing. A repeat of a step that was
+//! done, as after a lost answer, no longer matches its offer and does nothing.
+//!
+//! Nothing here forces, resets, merges or pushes to the branch work lands on.
+
+use std::{collections::BTreeSet, path::PathBuf};
+
+use cagents_mobile_api as api;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use url::Url;
+
+use cagents::{
+    control::{ControlClient, ControlError},
+    digest::hex,
+    github::{
+        CreatePullRequestRequest, GitHubAvailability, PullRequestCreationOutcome,
+        remote_repository_key,
+    },
+    repository::{
+        ChangeArea, ChangeKind, ChangedPath, CommitOutcome, CommitRequest, MutationFailure,
+        MutationOutcome, Oid, PathSelection, PushOutcome, PushRequest, PushTarget, RemoteRecord,
+        RepoPath, RepositoryRequest, RepositorySnapshot, StageRequest, ValidatedBranchName,
+        ValidatedRefName, WorkRange,
+    },
+    work::{Forge, PullRequestState},
+};
+
+use super::{
+    bad_request,
+    board::{
+        self, MAX_FILES, Reader, Repository, object, unavailable, uncommitted_files, unexpected,
+        unreachable_github, work_commit,
+    },
+    work,
+};
+
+/// The most of what a hook or Git said that a phone is sent, in characters.
+const MAX_REASON: usize = 1_000;
+
+/// A step of a listed item, or what its steps are.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Request {
+    Next {
+        item: String,
+    },
+    Commit {
+        item: String,
+        seen: String,
+        message: String,
+        staged_only: bool,
+    },
+    Push {
+        item: String,
+        seen: String,
+    },
+    OpenPullRequest {
+        item: String,
+        seen: String,
+        title: String,
+        body: String,
+        draft: bool,
+    },
+}
+
+impl Request {
+    /// The step `call` asks for; `None` for a call that isn't one of these.
+    pub fn of(call: api::Call) -> Option<Self> {
+        Some(match call {
+            api::Call::ReadWorkNext { item } => Self::Next { item },
+            api::Call::CommitWork {
+                item,
+                seen,
+                message,
+                staged_only,
+            } => Self::Commit {
+                item,
+                seen,
+                message,
+                staged_only,
+            },
+            api::Call::PushWork { item, seen } => Self::Push { item, seen },
+            api::Call::OpenPullRequest {
+                item,
+                seen,
+                title,
+                body,
+                draft,
+            } => Self::OpenPullRequest {
+                item,
+                seen,
+                title,
+                body,
+                draft,
+            },
+            _ => return None,
+        })
+    }
+
+    /// Whether it changes the repository or GitHub.
+    pub fn changes(&self) -> bool {
+        !matches!(self, Self::Next { .. })
+    }
+
+    pub fn opens_pull_request(&self) -> bool {
+        matches!(self, Self::OpenPullRequest { .. })
+    }
+
+    fn item(&self) -> &str {
+        match self {
+            Self::Next { item }
+            | Self::Commit { item, .. }
+            | Self::Push { item, .. }
+            | Self::OpenPullRequest { item, .. } => item,
+        }
+    }
+
+    pub fn run(self, control: &mut ControlClient) -> Result<api::Reply, api::Error> {
+        let board = board::read(control)?;
+        self.answer(&board, control)
+    }
+
+    fn answer(
+        self,
+        board: &cagents::work::Board,
+        repository: &mut (impl Repository + Change),
+    ) -> Result<api::Reply, api::Error> {
+        let mut steps = Steps {
+            reader: Reader::of(board, self.item(), repository)?,
+        };
+        let done = match self {
+            Self::Next { .. } => {
+                return Ok(api::Reply {
+                    next: Some(Box::new(steps.next()?)),
+                    ..Default::default()
+                });
+            }
+            Self::Commit {
+                seen,
+                message,
+                staged_only,
+                ..
+            } => steps.commit(&seen, message, staged_only)?,
+            Self::Push { seen, .. } => steps.push(&seen)?,
+            Self::OpenPullRequest {
+                seen,
+                title,
+                body,
+                draft,
+                ..
+            } => steps.open_pull_request(&seen, title, body, draft)?,
+        };
+        Ok(api::Reply {
+            done: Some(Box::new(done)),
+            ..Default::default()
+        })
+    }
+}
+
+/// What changes the computer's checkouts and GitHub: its daemon.
+trait Change {
+    /// Has `request` carried out. An answer that is lost leaves unknown
+    /// whether it was, which `what` says.
+    fn change(
+        &mut self,
+        request: RepositoryRequest,
+        what: &str,
+    ) -> Result<cagents::repository::RepositoryReply, api::Error>;
+}
+
+impl Change for ControlClient {
+    fn change(
+        &mut self,
+        request: RepositoryRequest,
+        what: &str,
+    ) -> Result<cagents::repository::RepositoryReply, api::Error> {
+        use cagents::device_service::{Operation, Reply};
+        let request = serde_json::to_string(&request)
+            .map_err(|error| unavailable(&format!("Couldn't ask for it: {error}")))?;
+        match self.device_operation(Operation::Repository(request)) {
+            Ok(Reply::Repository(reply)) => serde_json::from_str(&reply)
+                .map_err(|error| unsure(what, &format!("its answer can't be read: {error}"))),
+            Ok(_) => Err(unsure(what, "its daemon answered something else")),
+            Err(error @ (ControlError::NotSent(_) | ControlError::Remote { .. })) => {
+                Err(work::not_done(error))
+            }
+            Err(error) => Err(unsure(what, &error.to_string())),
+        }
+    }
+}
+
+/// `what` may or may not have been done.
+fn unsure(what: &str, why: &str) -> api::Error {
+    work::error(
+        api::ErrorCode::OutcomeUnknown,
+        &format!("The computer may or may not have {what}: {why}"),
+    )
+}
+
+fn changed_since(what: &str) -> api::Error {
+    bad_request(&format!(
+        "Nothing was {what}: the work has changed since you looked. Look again first."
+    ))
+}
+
+/// The checkout as it is now, on the branch the item is.
+struct Standing {
+    snapshot: RepositorySnapshot,
+    worktree: PathBuf,
+    branch: ValidatedBranchName,
+    /// `None` before the branch's first commit.
+    head: Option<Oid>,
+    /// Whether `worktree` has the branch checked out, rather than being the
+    /// project's checkout of another.
+    checked_out: bool,
+}
+
+/// An offer and what carries it out; `Err` is why there is none, for the
+/// person.
+type Offered<T> = Result<Option<T>, String>;
+
+struct Push {
+    offer: api::PushOffer,
+    request: PushRequest,
+    head: Oid,
+}
+
+/// Where a branch is pushed.
+struct Destination {
+    target: PushTarget,
+    remote: String,
+    branch: String,
+    /// The commit the remote's branch was last seen at.
+    at: Option<Oid>,
+}
+
+struct Steps<'a, R> {
+    reader: Reader<'a, R>,
+}
+
+impl<R: Repository + Change> Steps<'_, R> {
+    fn next(&mut self) -> Result<api::WorkNext, api::Error> {
+        let mut next = api::WorkNext::default();
+        let standing = match self.standing()? {
+            Ok(standing) => standing,
+            Err(blocked) => {
+                next.blocked = Some(blocked);
+                return Ok(next);
+            }
+        };
+        next.commit = commit_offer(&standing);
+        let pushed = match self.push_offer(&standing)? {
+            Ok(Some(push)) => {
+                next.push = Some(push.offer);
+                false
+            }
+            Ok(None) => true,
+            Err(blocked) => {
+                next.blocked = Some(blocked);
+                false
+            }
+        };
+        if pushed {
+            match self.pull_request_offer(&standing)? {
+                Ok(offer) => next.pull_request = offer.map(|(offer, _)| offer),
+                Err(blocked) => next.blocked = Some(blocked),
+            }
+        }
+        Ok(next)
+    }
+
+    fn standing(&mut self) -> Result<Result<Standing, String>, api::Error> {
+        let item = self.reader.item;
+        // The board also names the branch of a pull request that isn't here.
+        let Some(branch) = item.head.as_ref().and(item.branch.as_deref()) else {
+            return Ok(Err(if item.worktree.is_some() {
+                "This checkout isn't on a branch. Ask its agent to make one."
+            } else {
+                "This branch isn't on the computer."
+            }
+            .into()));
+        };
+        let Ok(branch) = ValidatedBranchName::parse(branch) else {
+            return Ok(Err(
+                "The branch's name can't be used from the phone. Go on at the computer.".into(),
+            ));
+        };
+        let worktree = self.reader.checkout()?;
+        let snapshot = self.reader.snapshot()?;
+        let checked_out = item.worktree.is_some();
+        if checked_out {
+            if snapshot.status.branch() != Some(branch.as_str()) {
+                return Ok(Err("The checkout is on another branch now.".into()));
+            }
+            if let Some(operation) = &snapshot.operation {
+                return Ok(Err(format!(
+                    "A {} is unfinished in this checkout. Finish it on the computer, or ask its \
+                     agent to.",
+                    operation.kind.noun()
+                )));
+            }
+            if snapshot
+                .status
+                .area(ChangeArea::Conflict)
+                .next()
+                .is_some()
+            {
+                return Ok(Err(
+                    "Files in this checkout have conflicts. Resolve them on the computer, or ask \
+                     its agent to."
+                        .into(),
+                ));
+            }
+        }
+        let reference = branch.full_ref();
+        let head = snapshot
+            .local_refs
+            .iter()
+            .find(|local| local.name.as_str() == reference)
+            .map(|local| local.oid.clone());
+        Ok(Ok(Standing {
+            snapshot,
+            worktree,
+            branch,
+            head,
+            checked_out,
+        }))
+    }
+
+    /// The push that would bring the remote's branch up to this one.
+    fn push_offer(&mut self, standing: &Standing) -> Result<Offered<Push>, api::Error> {
+        let Some(head) = standing.head.clone() else {
+            return Ok(Ok(None));
+        };
+        if self
+            .reader
+            .project
+            .is_some_and(|project| project.is_default_branch(standing.branch.as_str()))
+        {
+            return Ok(Err(
+                "This is the branch the project's work lands on. Push it from the computer.".into(),
+            ));
+        }
+        let destination = match self.destination(standing) {
+            Ok(destination) => destination,
+            Err(blocked) => return Ok(Err(blocked)),
+        };
+        let (commits, more_commits) = match &destination.at {
+            Some(at) if *at == head => return Ok(Ok(None)),
+            Some(at) => {
+                let range = self.reader.range(object(at), object(&head))?;
+                let Some(range) = range.filter(|range| {
+                    range.merge_base == *at || range.merge_base == head
+                }) else {
+                    return Ok(Err(format!(
+                        "{}/{} has commits this branch lacks. Pull them on the computer, or ask \
+                         its agent to, then push.",
+                        destination.remote, destination.branch
+                    )));
+                };
+                if range.merge_base == head {
+                    return Ok(Ok(None));
+                }
+                (range.commits, range.more_commits)
+            }
+            None => match self.own_range(&head)? {
+                Some(range) if range.merge_base == head => return Ok(Ok(None)),
+                Some(range) => (range.commits, range.more_commits),
+                // Nothing to compare with, so every commit it has goes.
+                None => (Vec::new(), true),
+            },
+        };
+        let mut offer = api::PushOffer {
+            seen: String::new(),
+            branch: standing.branch.as_str().to_owned(),
+            commits: commits.into_iter().map(work_commit).collect(),
+            more_commits,
+            address: standing
+                .snapshot
+                .remotes
+                .iter()
+                .find(|remote| remote.name == destination.remote)
+                .and_then(push_address)
+                .unwrap_or_default(),
+            remote: destination.remote,
+            remote_branch: destination.branch,
+            creates: destination.at.is_none(),
+        };
+        offer.seen = digest(&("push", head.as_str(), &offer));
+        Ok(Ok(Some(Push {
+            offer,
+            request: PushRequest {
+                worktree: standing.worktree.clone(),
+                branch: standing.branch.clone(),
+                target: destination.target,
+            },
+            head,
+        })))
+    }
+
+    /// Where the branch goes: to its upstream, else to its own name on the
+    /// remote there is or `origin`. A branch started from `origin/main`
+    /// follows that without being meant for it, so the branch work lands on
+    /// never counts as another's upstream.
+    fn destination(&self, standing: &Standing) -> Result<Destination, String> {
+        let snapshot = &standing.snapshot;
+        let reference = standing.branch.full_ref();
+        let upstream = snapshot
+            .local_refs
+            .iter()
+            .find(|local| local.name.as_str() == reference)
+            .and_then(|local| local.upstream.clone())
+            .and_then(|upstream| {
+                let (remote, branch) = remote_branch(&snapshot.remotes, &upstream)?;
+                Some((upstream, remote, branch))
+            })
+            .filter(|(upstream, remote, branch)| {
+                let lands = self
+                    .reader
+                    .project
+                    .and_then(|project| project.base.as_deref())
+                    .is_some_and(|base| base == format!("{remote}/{branch}"));
+                !lands && snapshot.remote_head(remote) != Some(upstream)
+            });
+        let at = |remote: &str, branch: &str| {
+            snapshot
+                .remote_refs
+                .iter()
+                .find(|record| record.remote == remote && record.branch == branch)
+                .map(|record| record.oid.clone())
+        };
+        if let Some((upstream, remote, branch)) = upstream {
+            return Ok(Destination {
+                at: at(&remote, &branch),
+                target: PushTarget::Upstream {
+                    remote: remote.clone(),
+                    remote_ref: upstream,
+                },
+                remote,
+                branch,
+            });
+        }
+        let remote = match snapshot.remotes.as_slice() {
+            [] => return Err("The project has no remote to push to.".into()),
+            [only] => only,
+            several => several
+                .iter()
+                .find(|remote| remote.name == "origin")
+                .ok_or("The project has several remotes. Push this branch once from the computer to choose one.")?,
+        };
+        Ok(Destination {
+            at: at(&remote.name, standing.branch.as_str()),
+            target: PushTarget::SetUpstream {
+                remote: remote.name.clone(),
+                remote_branch: standing.branch.clone(),
+            },
+            remote: remote.name.clone(),
+            branch: standing.branch.as_str().to_owned(),
+        })
+    }
+
+    fn own_range(&mut self, head: &Oid) -> Result<Option<WorkRange>, api::Error> {
+        self.reader.range_from_base(head)
+    }
+
+    /// The pull request for a branch whose commits the remote has.
+    fn pull_request_offer(
+        &mut self,
+        standing: &Standing,
+    ) -> Result<Offered<(api::PullRequestOffer, CreatePullRequestRequest)>, api::Error> {
+        let (item, project) = (self.reader.item, self.reader.project);
+        let (Some(head), Some(project)) = (standing.head.clone(), project) else {
+            return Ok(Ok(None));
+        };
+        if matches!(project.forge, Forge::NotGitHub)
+            || item
+                .pull_request
+                .as_ref()
+                .is_some_and(|pull_request| pull_request.state == PullRequestState::Open)
+        {
+            return Ok(Ok(None));
+        }
+        let destination = match self.destination(standing) {
+            Ok(destination) if destination.at.is_some() => destination,
+            _ => return Ok(Ok(None)),
+        };
+        let Some(range) = self
+            .own_range(&head)?
+            .filter(|range| range.merge_base != range.head)
+        else {
+            return Ok(Ok(None));
+        };
+        let read = self
+            .reader
+            .repository
+            .ask(RepositoryRequest::GitHub {
+                worktree: standing.worktree.clone(),
+                revalidate: false,
+                branches: Vec::new(),
+            })?
+            .into_github()
+            .map_err(unexpected)?;
+        let repository = match &read.availability {
+            GitHubAvailability::NotAssociated => return Ok(Ok(None)),
+            availability => match availability.repository_key() {
+                Some(key) => key.clone(),
+                None => {
+                    let reason = availability.guidance();
+                    return Ok(Err(unreachable_github(&reason).unwrap_or(reason)));
+                }
+            },
+        };
+        let Some(from) = standing
+            .snapshot
+            .remotes
+            .iter()
+            .find(|remote| remote.name == destination.remote)
+            .and_then(|remote| remote.push_url.as_deref().or(remote.fetch_url.as_deref()))
+            .and_then(remote_repository_key)
+        else {
+            return Ok(Err(format!(
+                "The branch is on {}, which isn't GitHub, so no pull request can be opened for it.",
+                destination.remote
+            )));
+        };
+        if !from.host.eq_ignore_ascii_case(&repository.host) || from.port != repository.port {
+            return Ok(Err(format!(
+                "The branch is on {}, which {} can't open a pull request from.",
+                destination.remote, repository.host
+            )));
+        }
+        let head_name = if from.same_repository(&repository) {
+            destination.branch.clone()
+        } else {
+            format!("{}:{}", from.owner, destination.branch)
+        };
+        // The board may not have heard of one opened a moment ago.
+        if let GitHubAvailability::Ready { pull_requests, .. } = &read.availability
+            && let Some((open, _)) = pull_requests.iter().find(|(pull_request, _)| {
+                pull_request.head_ref_name == destination.branch
+                    && pull_request.work_state() == PullRequestState::Open
+                    && pull_request
+                        .head_repository_owner
+                        .as_ref()
+                        .is_none_or(|owner| owner.login.eq_ignore_ascii_case(&from.owner))
+            })
+        {
+            return Ok(Err(format!(
+                "This branch already has pull request #{}.",
+                open.number
+            )));
+        }
+        let Some(base) = project
+            .base
+            .as_deref()
+            .map(|base| base_branch(&standing.snapshot.remotes, base))
+        else {
+            return Ok(Err(
+                "The computer doesn't know which branch the project's work lands on.".into(),
+            ));
+        };
+        let (title, body) = described(&range);
+        let mut offer = api::PullRequestOffer {
+            seen: String::new(),
+            repository: repository.gh_selector(),
+            base: base.clone(),
+            head: head_name.clone(),
+            title,
+            body,
+        };
+        offer.seen = digest(&("pull request", head.as_str(), &offer));
+        Ok(Ok(Some((
+            offer,
+            CreatePullRequestRequest {
+                repository,
+                base,
+                head: head_name,
+                title: String::new(),
+                body: String::new(),
+                draft: false,
+                labels: Vec::new(),
+                reviewers: Vec::new(),
+            },
+        ))))
+    }
+
+    /// The checkout, to change it as an offer said.
+    fn ready(&mut self) -> Result<Standing, api::Error> {
+        self.standing()?.map_err(|blocked| unavailable(&blocked))
+    }
+
+    fn commit(
+        &mut self,
+        seen: &str,
+        message: String,
+        staged_only: bool,
+    ) -> Result<api::WorkDone, api::Error> {
+        if message.trim().is_empty() {
+            return Err(bad_request("Say what the commit does first."));
+        }
+        let standing = self.ready()?;
+        let Some(offer) = commit_offer(&standing).filter(|offer| offer.seen == seen) else {
+            return Err(changed_since("committed"));
+        };
+        let entries = &standing.snapshot.status.entries;
+        let files = if staged_only && !offer.staged.is_empty() {
+            offer.staged.len()
+        } else {
+            self.stage(&standing, entries)?;
+            offer.files.len() + usize::try_from(offer.more_files).unwrap_or(0)
+        };
+        let commit = RepositoryRequest::Commit {
+            request: CommitRequest {
+                worktree: standing.worktree.clone(),
+                message,
+            },
+            amend: false,
+            amends: None,
+        };
+        let outcome = self
+            .reader
+            .repository
+            .change(commit, "committed it")?
+            .into_commit()
+            .map_err(|error| unsure("committed it", &error))?;
+        match outcome {
+            CommitOutcome::Created { warnings, .. } => {
+                let mut text = format!(
+                    "Committed {} to {}.",
+                    count(files, "file"),
+                    standing.branch.as_str()
+                );
+                for warning in &warnings {
+                    text.push_str(" Afterwards: ");
+                    text.push_str(&reason(warning));
+                }
+                Ok(api::WorkDone { text, url: None })
+            }
+            CommitOutcome::NotCreated { failure } => Err(unavailable(&format!(
+                "Nothing was committed: {}",
+                reason(&failure)
+            ))),
+            CommitOutcome::OutcomeUnknown { failure } => {
+                Err(unsure("committed it", &reason(&failure)))
+            }
+        }
+    }
+
+    /// Stages every change of `entries`, and makes sure nothing else is
+    /// staged besides: an agent may be at work in the checkout.
+    fn stage(&mut self, standing: &Standing, entries: &[ChangedPath]) -> Result<(), api::Error> {
+        let selection: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.area != ChangeArea::Staged)
+            .map(PathSelection::from_changed_path)
+            .collect();
+        if selection.is_empty() {
+            return Ok(());
+        }
+        let stage = RepositoryRequest::Stage(StageRequest {
+            worktree: standing.worktree.clone(),
+            selection,
+        });
+        let outcome = self
+            .reader
+            .repository
+            .change(stage, "staged the files")?
+            .into_mutation()
+            .map_err(|error| unsure("staged the files", &error))?;
+        let failure = match outcome {
+            MutationOutcome::Applied { .. } => None,
+            MutationOutcome::PartiallyApplied { failures, .. } => failures.into_iter().next(),
+            MutationOutcome::NotApplied { failure }
+            | MutationOutcome::OutcomeUnknown { failure } => Some(failure),
+        };
+        if let Some(failure) = failure {
+            return Err(unavailable(&format!(
+                "Nothing was committed: {}",
+                reason(&failure)
+            )));
+        }
+        let shown = paths(entries);
+        let now = self.reader.snapshot()?.status;
+        let staged: Vec<_> = now.area(ChangeArea::Staged).cloned().collect();
+        if now.branch() != Some(standing.branch.as_str()) || !paths(&staged).is_subset(&shown) {
+            return Err(changed_since("committed"));
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, seen: &str) -> Result<api::WorkDone, api::Error> {
+        let standing = self.ready()?;
+        let push = self
+            .push_offer(&standing)?
+            .map_err(|blocked| unavailable(&blocked))?
+            .filter(|push| push.offer.seen == seen)
+            .ok_or_else(|| changed_since("pushed"))?;
+        let outcome = self
+            .reader
+            .repository
+            .change(RepositoryRequest::Push(push.request), "pushed it")?
+            .into_push()
+            .map_err(|error| unsure("pushed it", &error))?;
+        let place = format!("{}/{}", push.offer.remote, push.offer.remote_branch);
+        match outcome {
+            PushOutcome::Pushed { oid, .. } => Ok(api::WorkDone {
+                text: if oid == push.head {
+                    format!("Pushed to {place}.")
+                } else {
+                    format!("Pushed to {place}, with what was committed since you looked.")
+                },
+                url: None,
+            }),
+            PushOutcome::NotPushed { failure } => Err(unavailable(&format!(
+                "Nothing was pushed: {}",
+                reason(&failure)
+            ))),
+            PushOutcome::OutcomeUnknown { failure } => Err(unsure("pushed it", &reason(&failure))),
+        }
+    }
+
+    fn open_pull_request(
+        &mut self,
+        seen: &str,
+        title: String,
+        body: String,
+        draft: bool,
+    ) -> Result<api::WorkDone, api::Error> {
+        let standing = self.ready()?;
+        let title = title.trim().to_owned();
+        if title.is_empty() {
+            return Err(bad_request("Give the pull request a title first."));
+        }
+        // One whose commits aren't all pushed would leave some out.
+        if self
+            .push_offer(&standing)?
+            .map_err(|blocked| unavailable(&blocked))?
+            .is_some()
+        {
+            return Err(changed_since("opened"));
+        }
+        let (_, request) = self
+            .pull_request_offer(&standing)?
+            .map_err(|blocked| unavailable(&blocked))?
+            .filter(|(offer, _)| offer.seen == seen)
+            .ok_or_else(|| changed_since("opened"))?;
+        let request = CreatePullRequestRequest {
+            title,
+            body,
+            draft,
+            ..request
+        };
+        request
+            .validate()
+            .map_err(|error| bad_request(&error.to_string()))?;
+        let create = RepositoryRequest::CreatePullRequest {
+            worktree: standing.worktree,
+            request,
+        };
+        const OPENED: &str = "opened the pull request";
+        let refused = |reason: String| {
+            let reason = unreachable_github(&reason).unwrap_or(reason);
+            unavailable(&format!("The pull request wasn't opened: {reason}"))
+        };
+        let answer = self.reader.repository.change(create, OPENED)?;
+        let cagents::repository::RepositoryReply::PullRequestCreated(outcome) = answer else {
+            return Err(unsure(OPENED, "its daemon answered something else"));
+        };
+        // gh never ran.
+        match outcome.map_err(refused)? {
+            PullRequestCreationOutcome::Created { key, url, .. } => Ok(api::WorkDone {
+                text: format!("Opened pull request #{}.", key.number),
+                url: Some(url.into()),
+            }),
+            PullRequestCreationOutcome::NotCreated { failure } => {
+                Err(refused(failure.reported_detail()))
+            }
+            PullRequestCreationOutcome::OutcomeUnknown { failure } => {
+                Err(unsure(OPENED, &failure.reported_detail()))
+            }
+        }
+    }
+}
+
+/// The commit of everything changed in the checkout.
+fn commit_offer(standing: &Standing) -> Option<api::CommitOffer> {
+    let entries = &standing.snapshot.status.entries;
+    if !standing.checked_out || entries.is_empty() {
+        return None;
+    }
+    let mut files = uncommitted_files(entries);
+    let staged: Vec<_> = standing
+        .snapshot
+        .status
+        .area(ChangeArea::Staged)
+        .cloned()
+        .collect();
+    let mut staged = if staged.len() < entries.len() {
+        uncommitted_files(&staged)
+    } else {
+        Vec::new()
+    };
+    let more = files.len().saturating_sub(MAX_FILES);
+    files.truncate(MAX_FILES);
+    // Never offered alone when it can't be shown whole.
+    if staged.len() > MAX_FILES {
+        staged.clear();
+    }
+    let head = standing.head.as_ref().map(Oid::as_str);
+    Some(api::CommitOffer {
+        seen: digest(&("commit", standing.branch.as_str(), head, entries)),
+        branch: standing.branch.as_str().to_owned(),
+        files,
+        more_files: u32::try_from(more).unwrap_or(u32::MAX),
+        staged,
+    })
+}
+
+/// Every path `entries` change, both of a rename's.
+fn paths(entries: &[ChangedPath]) -> BTreeSet<&RepoPath> {
+    entries
+        .iter()
+        .flat_map(|entry| {
+            let from = entry
+                .old_path
+                .as_ref()
+                .filter(|_| entry.kind == ChangeKind::Renamed);
+            [Some(&entry.path), from]
+        })
+        .flatten()
+        .collect()
+}
+
+fn digest(of: &impl Serialize) -> String {
+    let bytes = serde_json::to_vec(of).expect("an offer is plain data");
+    hex(&Sha256::digest(bytes)[..16])
+}
+
+/// The remote and its branch that a remote-tracking `reference` stands for. A
+/// remote's name may hold a slash, so the longest that fits is meant.
+fn remote_branch(
+    remotes: &[RemoteRecord],
+    reference: &ValidatedRefName,
+) -> Option<(String, String)> {
+    split_remote(remotes, reference.as_str().strip_prefix("refs/remotes/")?)
+}
+
+fn split_remote(remotes: &[RemoteRecord], name: &str) -> Option<(String, String)> {
+    remotes
+        .iter()
+        .filter_map(|remote| {
+            let branch = name.strip_prefix(&remote.name)?.strip_prefix('/')?;
+            Some((remote.name.clone(), branch.to_owned()))
+        })
+        .max_by_key(|(remote, _)| remote.len())
+}
+
+/// The project's base as its repository names it: `main` for `origin/main`.
+fn base_branch(remotes: &[RemoteRecord], base: &str) -> String {
+    split_remote(remotes, base).map_or_else(|| base.to_owned(), |(_, branch)| branch)
+}
+
+/// Where a push to `remote` goes, without what signs it in.
+fn push_address(remote: &RemoteRecord) -> Option<String> {
+    let address = remote.push_url.as_deref().or(remote.fetch_url.as_deref())?;
+    if let Some(key) = remote_repository_key(address) {
+        return Some(key.gh_selector());
+    }
+    if address.contains("://") {
+        let Ok(url) = Url::parse(address) else {
+            return Some("an address that can't be read".into());
+        };
+        let port = url.port().map(|port| format!(":{port}")).unwrap_or_default();
+        return Some(format!(
+            "{}{port}{}",
+            url.host_str().unwrap_or_default(),
+            url.path()
+        ));
+    }
+    // `user@host:path`, or a path on this computer.
+    match address.split_once(':') {
+        Some((host, path)) if !host.contains('/') => {
+            let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+            Some(format!("{host}:{path}"))
+        }
+        _ => Some(address.to_owned()),
+    }
+}
+
+/// A title and description to begin with, from what the commits say.
+fn described(range: &WorkRange) -> (String, String) {
+    match range.commits.as_slice() {
+        [] => Default::default(),
+        [only] if !range.more_commits => (only.subject.clone(), only.body.trim().to_owned()),
+        // The first commit is what the branch was made for.
+        [.., first] => {
+            let subjects = range.commits.iter().rev();
+            let list: Vec<_> = subjects.map(|commit| format!("- {}", commit.subject)).collect();
+            let title = if range.more_commits {
+                String::new()
+            } else {
+                first.subject.clone()
+            };
+            (title, list.join("\n"))
+        }
+    }
+}
+
+/// Why Git didn't do it, with what a hook said, which is what the person has
+/// to act on.
+fn reason(failure: &MutationFailure) -> String {
+    match failure {
+        MutationFailure::Process(process) => {
+            let said = process.stderr_excerpt(MAX_REASON);
+            if said.trim().is_empty() {
+                process.reported_detail()
+            } else {
+                said
+            }
+        }
+        failure => failure.to_string(),
+    }
+}
+
+fn count(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
+#[cfg(test)]
+#[path = "publish_tests.rs"]
+mod tests;

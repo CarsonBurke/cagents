@@ -1,0 +1,562 @@
+use std::path::Path;
+
+use cagents::{
+    github::{GitHubRepoKey, PullRequest},
+    github_identity::PullRequestKey,
+    process::CancellationToken,
+    repository::{GitHubRead, RepositoryReply, RepositoryService, git_failure},
+    work::{Forge, Item},
+};
+
+use super::*;
+use crate::mobile_bridge::board::tests::{Computer, git};
+
+/// A computer whose `feature` branch can be pushed to a bare repository,
+/// with Git's answers for real and GitHub's given.
+struct Desk {
+    computer: Computer,
+    remote: tempfile::TempDir,
+    github: GitHubAvailability,
+    created: Vec<CreatePullRequestRequest>,
+    /// Runs in the checkout once it has been changed next, as an agent might.
+    meanwhile: Option<fn(&Path)>,
+    /// Whether the next change's answer is lost.
+    lost: bool,
+}
+
+impl Desk {
+    fn new() -> Self {
+        let computer = Computer::new();
+        let remote = tempfile::tempdir().unwrap();
+        let root = computer.root();
+        git(remote.path(), &["init", "--quiet", "--bare"]);
+        for (key, value) in [
+            ("user.name", "Ada"),
+            ("user.email", "ada@example.invalid"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", ".git/hooks"),
+        ] {
+            git(root, &["config", key, value]);
+        }
+        let address = remote.path().to_str().unwrap();
+        git(root, &["remote", "add", "origin", address]);
+        git(root, &["push", "--quiet", "origin", "main"]);
+        Self {
+            computer,
+            remote,
+            github: GitHubAvailability::NotAssociated,
+            created: Vec::new(),
+            meanwhile: None,
+            lost: false,
+        }
+    }
+
+    /// One whose `origin` says it is on GitHub. Nothing is asked of it there.
+    fn on_github() -> Self {
+        let mut desk = Self::new();
+        git(
+            desk.root(),
+            &["push", "--quiet", "--set-upstream", "origin", "feature"],
+        );
+        desk.origin("https://ada:hunter2@github.com/acme/shop.git");
+        desk.github = GitHubAvailability::Ready {
+            repository_key: GitHubRepoKey::new("github.com", None, "acme", "shop").unwrap(),
+            pull_requests: Vec::new(),
+            read: None,
+        };
+        desk
+    }
+
+    fn root(&self) -> &Path {
+        self.computer.root()
+    }
+
+    fn origin(&self, address: &str) {
+        git(self.root(), &["remote", "set-url", "origin", address]);
+    }
+
+    fn on_remote(&self, branch: &str) -> String {
+        git(self.remote.path(), &["rev-parse", branch])
+    }
+
+    fn act(
+        &mut self,
+        item: &Item,
+        call: impl FnOnce(String) -> api::Call,
+    ) -> Result<api::Reply, api::Error> {
+        let mut board = self.computer.board(vec![item.clone()]);
+        board.projects[0].base = Some("origin/main".into());
+        board.projects[0].forge = Forge::Pending;
+        let call = call(board::item_id(item));
+        Request::of(call).unwrap().answer(&board, self)
+    }
+
+    fn next(&mut self) -> api::WorkNext {
+        let item = self.computer.item();
+        self.next_of(&item)
+    }
+
+    fn next_of(&mut self, item: &Item) -> api::WorkNext {
+        *self
+            .act(item, |item| api::Call::ReadWorkNext { item })
+            .unwrap()
+            .next
+            .unwrap()
+    }
+
+    fn commit(&mut self, seen: &str, staged_only: bool) -> Result<String, api::Error> {
+        let item = self.computer.item();
+        self.act(&item, |item| api::Call::CommitWork {
+            item,
+            seen: seen.into(),
+            message: "Say it".into(),
+            staged_only,
+        })
+        .map(|reply| reply.done.unwrap().text)
+    }
+
+    fn push(&mut self, seen: &str) -> Result<String, api::Error> {
+        let item = self.computer.item();
+        self.act(&item, |item| api::Call::PushWork {
+            item,
+            seen: seen.into(),
+        })
+        .map(|reply| reply.done.unwrap().text)
+    }
+
+    fn open(&mut self, seen: &str) -> Result<api::WorkDone, api::Error> {
+        let item = self.computer.item();
+        self.act(&item, |item| api::Call::OpenPullRequest {
+            item,
+            seen: seen.into(),
+            title: " Digits ".into(),
+            body: "All of them.".into(),
+            draft: true,
+        })
+        .map(|reply| *reply.done.unwrap())
+    }
+}
+
+impl Repository for Desk {
+    fn ask(&mut self, request: RepositoryRequest) -> Result<RepositoryReply, api::Error> {
+        match request {
+            RepositoryRequest::GitHub { .. } => Ok(RepositoryReply::GitHub(GitHubRead {
+                availability: self.github.clone(),
+                head_repositories: Vec::new(),
+            })),
+            request => self.computer.ask(request),
+        }
+    }
+}
+
+impl Change for Desk {
+    fn change(
+        &mut self,
+        request: RepositoryRequest,
+        what: &str,
+    ) -> Result<RepositoryReply, api::Error> {
+        let service = RepositoryService::system("git");
+        let never = CancellationToken::new();
+        let reply = match request {
+            // The daemon's own of these two isn't part of this lane.
+            RepositoryRequest::Stage(request) => {
+                let paths: Vec<_> = request
+                    .selection
+                    .iter()
+                    .flat_map(|selected| [Some(&selected.path), selected.old_path.as_ref()])
+                    .flatten()
+                    .cloned()
+                    .collect();
+                let stage = ["add", "--all", "--"].map(std::ffi::OsString::from);
+                let stage = service.git_literal_mutation(
+                    &request.worktree,
+                    stage
+                        .into_iter()
+                        .chain(paths.iter().map(|path| path.as_path().into())),
+                );
+                assert!(service.run(&stage, &never).unwrap().success);
+                RepositoryReply::Mutation(MutationOutcome::Applied { paths })
+            }
+            RepositoryRequest::Commit {
+                request,
+                amend: false,
+                amends: None,
+            } => {
+                let commit = service
+                    .git_literal_mutation(&request.worktree, ["commit", "--quiet", "--message"])
+                    .arg(&request.message);
+                let output = service.run(&commit, &never).unwrap();
+                RepositoryReply::Commit(if output.success {
+                    let oid = git(&request.worktree, &["rev-parse", "HEAD"]);
+                    CommitOutcome::Created {
+                        oid: Oid::parse_object(&oid).unwrap(),
+                        warnings: Vec::new(),
+                    }
+                } else {
+                    CommitOutcome::NotCreated {
+                        failure: git_failure(&commit, output).into(),
+                    }
+                })
+            }
+            RepositoryRequest::Push(request) => {
+                RepositoryReply::Push(service.push(&request, &never).unwrap())
+            }
+            RepositoryRequest::CreatePullRequest { request, .. } => {
+                let repository = request.repository.clone();
+                self.created.push(request);
+                RepositoryReply::PullRequestCreated(Ok(PullRequestCreationOutcome::Created {
+                    key: PullRequestKey {
+                        repository,
+                        number: 9,
+                    },
+                    url: Url::parse("https://github.com/acme/shop/pull/9").unwrap(),
+                    pull_request: None,
+                    normalization_warning: None,
+                }))
+            }
+            request => panic!("a phone's change asked for {request:?}"),
+        };
+        if let Some(meanwhile) = self.meanwhile.take() {
+            meanwhile(self.root());
+        }
+        if std::mem::take(&mut self.lost) {
+            return Err(unsure(what, "the connection closed"));
+        }
+        Ok(reply)
+    }
+}
+
+fn names(files: &[api::FileChange]) -> Vec<&str> {
+    files.iter().map(|file| file.path.as_str()).collect()
+}
+
+fn subjects(commits: &[api::WorkCommit]) -> Vec<&str> {
+    commits.iter().map(|commit| &*commit.subject).collect()
+}
+
+#[test]
+fn everything_shown_is_committed_and_nothing_twice() {
+    let mut desk = Desk::new();
+    desk.computer.write("count", "1\n2\n3\n");
+    desk.computer.write("notes.md", "Digits\n");
+    git(desk.root(), &["rm", "--quiet", "new name"]);
+
+    let offer = desk.next().commit.unwrap();
+    assert_eq!(offer.branch, "feature");
+    assert_eq!(names(&offer.files), ["count", "new name", "notes.md"]);
+    assert_eq!(names(&offer.staged), ["new name"]);
+
+    let done = desk.commit(&offer.seen, false).unwrap();
+
+    assert_eq!(done, "Committed 3 files to feature.");
+    let root = desk.root();
+    assert_eq!(git(root, &["status", "--porcelain"]), "");
+    assert_eq!(git(root, &["log", "-1", "--format=%B"]), "Say it");
+    assert!(desk.next().commit.is_none());
+    // As after a lost answer.
+    let again = desk.commit(&offer.seen, false).unwrap_err();
+    assert_eq!(again.code, api::ErrorCode::BadRequest);
+    assert!(again.message.starts_with("Nothing was committed"));
+}
+
+#[test]
+fn what_is_staged_can_be_committed_alone() {
+    let mut desk = Desk::new();
+    desk.computer.write("count", "1\n2\n3\n");
+    git(desk.root(), &["add", "count"]);
+    let all_staged = desk.next().commit.unwrap();
+    assert!(all_staged.staged.is_empty(), "it is everything");
+    desk.computer.write("notes.md", "Digits\n");
+
+    let offer = desk.next().commit.unwrap();
+    let done = desk.commit(&offer.seen, true).unwrap();
+
+    assert_eq!(done, "Committed 1 file to feature.");
+    let left = desk.next().commit.unwrap();
+    assert_eq!(names(&left.files), ["notes.md"]);
+}
+
+#[test]
+fn a_commit_of_other_than_what_was_shown_is_refused() {
+    let mut desk = Desk::new();
+    desk.computer.write("count", "1\n2\n3\n");
+    let offer = desk.next().commit.unwrap();
+    let before = desk.computer.oid("HEAD");
+
+    desk.computer.write("more", "Another\n");
+    let refused = desk.commit(&offer.seen, false).unwrap_err();
+    assert!(refused.message.contains("changed since you looked"));
+
+    // An agent stages something else while the phone's files are staged.
+    let offer = desk.next().commit.unwrap();
+    desk.meanwhile = Some(|root| {
+        std::fs::write(root.join("late"), "Later\n").unwrap();
+        git(root, &["add", "late"]);
+    });
+    let refused = desk.commit(&offer.seen, false).unwrap_err();
+    assert!(refused.message.contains("changed since you looked"));
+    assert_eq!(desk.computer.oid("HEAD"), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hook_that_refuses_a_commit_is_heard() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut desk = Desk::new();
+    let hook = desk.root().join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\necho 'count is not sorted' >&2\nexit 1\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    desk.computer.write("count", "3\n2\n1\n");
+
+    let offer = desk.next().commit.unwrap();
+    let refused = desk.commit(&offer.seen, false).unwrap_err();
+
+    assert_eq!(refused.code, api::ErrorCode::Unavailable);
+    assert!(refused.message.starts_with("Nothing was committed: "));
+    assert!(refused.message.contains("count is not sorted"));
+}
+
+#[test]
+fn a_new_branch_is_pushed_under_its_own_name() {
+    let mut desk = Desk::new();
+    // As `git switch -c feature origin/main` leaves it.
+    git(
+        desk.root(),
+        &["branch", "--quiet", "--set-upstream-to=origin/main"],
+    );
+    let next = desk.next();
+    let offer = next.push.unwrap();
+    assert_eq!(subjects(&offer.commits), ["Name it", "Count in digits"]);
+    assert!(offer.creates);
+    assert_eq!(
+        (&*offer.remote, &*offer.remote_branch),
+        ("origin", "feature")
+    );
+    assert_eq!(offer.address, desk.remote.path().to_str().unwrap());
+    assert_eq!(next.pull_request, None, "its commits aren't there yet");
+    let main = desk.on_remote("main");
+
+    let done = desk.push(&offer.seen).unwrap();
+
+    assert_eq!(done, "Pushed to origin/feature.");
+    assert_eq!(desk.on_remote("feature"), desk.computer.oid("feature"));
+    assert_eq!(desk.on_remote("main"), main);
+    assert_eq!(desk.next(), api::WorkNext::default());
+
+    desk.computer.write("count", "1\n2\n3\n");
+    let offer = desk.next().commit.unwrap();
+    desk.commit(&offer.seen, false).unwrap();
+    let offer = desk.next().push.unwrap();
+    assert_eq!(subjects(&offer.commits), ["Say it"]);
+    assert!(!offer.creates);
+}
+
+#[test]
+fn a_push_whose_answer_is_lost_may_have_happened() {
+    let mut desk = Desk::new();
+    let offer = desk.next().push.unwrap();
+    desk.lost = true;
+
+    let error = desk.push(&offer.seen).unwrap_err();
+
+    assert_eq!(error.code, api::ErrorCode::OutcomeUnknown);
+    // Looking again shows that it did.
+    assert_eq!(desk.next().push, None);
+    let again = desk.push(&offer.seen).unwrap_err();
+    assert!(again.message.starts_with("Nothing was pushed"));
+}
+
+#[test]
+fn a_push_never_replaces_what_the_remote_has() {
+    let mut desk = Desk::new();
+    git(
+        desk.root(),
+        &["push", "--quiet", "--set-upstream", "origin", "feature"],
+    );
+    git(
+        desk.root(),
+        &["commit", "--quiet", "--amend", "-m", "Name it better"],
+    );
+
+    let next = desk.next();
+
+    assert_eq!(next.push, None);
+    let blocked = next.blocked.unwrap();
+    assert!(
+        blocked.starts_with("origin/feature has commits"),
+        "{blocked}"
+    );
+}
+
+#[test]
+fn a_commit_made_since_the_push_was_shown_is_not_pushed() {
+    let mut desk = Desk::new();
+    let offer = desk.next().push.unwrap();
+    git(
+        desk.root(),
+        &["commit", "--quiet", "--allow-empty", "-m", "Unseen"],
+    );
+
+    let refused = desk.push(&offer.seen).unwrap_err();
+
+    assert!(refused.message.contains("changed since you looked"));
+    let branches = git(desk.remote.path(), &["branch", "--list", "feature"]);
+    assert_eq!(branches, "");
+}
+
+#[test]
+fn what_a_phone_cannot_finish_is_said() {
+    let mut desk = Desk::new();
+    let item = desk.computer.item();
+
+    let main = Item {
+        branch: Some("main".into()),
+        worktree: None,
+        ..item.clone()
+    };
+    git(
+        desk.root(),
+        &["commit", "--quiet", "--allow-empty", "-m", "More"],
+    );
+    git(desk.root(), &["branch", "--force", "main", "feature"]);
+    let next = desk.next_of(&main);
+    assert_eq!(next.push, None);
+    assert!(next.blocked.unwrap().contains("lands on"));
+
+    let elsewhere = Item {
+        branch: Some("elsewhere".into()),
+        worktree: None,
+        head: None,
+        ..item.clone()
+    };
+    let next = desk.next_of(&elsewhere);
+    assert_eq!(
+        next.blocked.as_deref(),
+        Some("This branch isn't on the computer.")
+    );
+
+    git(desk.root(), &["remote", "rename", "origin", "one"]);
+    git(desk.root(), &["remote", "add", "two", "/nowhere"]);
+    let next = desk.next();
+    assert!(next.blocked.unwrap().contains("several remotes"));
+
+    git(desk.root(), &["switch", "--quiet", "--detach"]);
+    let next = desk.next_of(&item);
+    assert_eq!(
+        next.blocked.as_deref(),
+        Some("The checkout is on another branch now.")
+    );
+    assert_eq!(next.commit, None);
+}
+
+#[test]
+fn an_unfinished_merge_is_left_to_the_computer() {
+    let mut desk = Desk::new();
+    let root = desk.root();
+    git(root, &["switch", "--quiet", "-c", "other", "main"]);
+    git(
+        root,
+        &["commit", "--quiet", "--allow-empty", "-m", "Elsewhere"],
+    );
+    git(root, &["switch", "--quiet", "feature"]);
+    git(root, &["merge", "--quiet", "--no-commit", "--no-ff", "other"]);
+
+    let next = desk.next();
+
+    assert!(next.blocked.unwrap().starts_with("A merge is unfinished"));
+    assert_eq!((next.commit, next.push), (None, None));
+}
+
+#[test]
+fn a_pull_request_is_opened_as_it_was_shown() {
+    let mut desk = Desk::on_github();
+
+    let next = desk.next();
+    let offer = next.pull_request.unwrap();
+
+    assert_eq!(next.blocked, None);
+    assert_eq!(offer.repository, "github.com/acme/shop");
+    assert_eq!((&*offer.base, &*offer.head), ("main", "feature"));
+    assert_eq!(offer.title, "Count in digits");
+    assert_eq!(offer.body, "- Count in digits\n- Name it");
+
+    let done = desk.open(&offer.seen).unwrap();
+
+    assert_eq!(done.text, "Opened pull request #9.");
+    assert_eq!(
+        done.url.as_deref(),
+        Some("https://github.com/acme/shop/pull/9")
+    );
+    let created = desk.created.pop().unwrap();
+    assert_eq!(created.title, "Digits");
+    assert_eq!(created.body, "All of them.");
+    assert!(created.draft);
+    assert_eq!((&*created.base, &*created.head), ("main", "feature"));
+}
+
+#[test]
+fn a_pull_request_that_would_leave_a_commit_out_is_refused() {
+    let mut desk = Desk::on_github();
+    let offer = desk.next().pull_request.unwrap();
+    git(
+        desk.root(),
+        &["commit", "--quiet", "--allow-empty", "-m", "Unpushed"],
+    );
+
+    let refused = desk.open(&offer.seen).unwrap_err();
+
+    assert!(refused.message.contains("changed since you looked"));
+    assert!(desk.created.is_empty());
+}
+
+#[test]
+fn a_branch_has_one_open_pull_request() {
+    let mut desk = Desk::on_github();
+    let open: PullRequest = serde_json::from_value(serde_json::json!({
+        "number": 8, "title": "Digits", "state": "OPEN", "headRefName": "feature",
+        "headRepositoryOwner": {"login": "acme"}, "baseRefName": "main",
+        "updatedAt": "2026-10-21T00:00:30Z", "url": "https://github.com/acme/shop/pull/8"
+    }))
+    .unwrap();
+    if let GitHubAvailability::Ready { pull_requests, .. } = &mut desk.github {
+        pull_requests.push((open, Vec::new()));
+    }
+    let next = desk.next();
+    assert_eq!(next.pull_request, None);
+    assert!(next.blocked.unwrap().contains("#8"));
+}
+
+#[test]
+fn a_fork_is_named_by_its_owner() {
+    let mut desk = Desk::on_github();
+    desk.origin("git@github.com:ada/shop.git");
+    let offer = desk.next().pull_request.unwrap();
+    assert_eq!(offer.repository, "github.com/acme/shop");
+    assert_eq!(offer.head, "ada:feature");
+
+    desk.origin("git@gitlab.com:ada/shop.git");
+    assert!(desk.next().blocked.unwrap().contains("github.com can't"));
+}
+
+#[test]
+fn a_remotes_credentials_are_not_shown() {
+    let address = |url: &str| {
+        push_address(&RemoteRecord {
+            name: "origin".into(),
+            fetch_url: Some(url.into()),
+            push_url: None,
+            gh_resolved: None,
+        })
+        .unwrap()
+    };
+    for (url, shown) in [
+        ("https://ada:hunter2@github.com/acme/shop.git", "github.com/acme/shop"),
+        ("https://ada:hunter2@git.example.com:8443/a/b/c", "git.example.com:8443/a/b/c"),
+        ("https://git.example.com/a/b/c?token=hunter2#x", "git.example.com/a/b/c"),
+        ("ada@git.example.com:a/b/c.git", "git.example.com:a/b/c.git"),
+        ("/srv/git/shop.git", "/srv/git/shop.git"),
+    ] {
+        assert_eq!(address(url), shown);
+    }
+}

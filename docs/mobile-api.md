@@ -248,6 +248,7 @@ Decide by features, never by comparing `server_version`.
 | `step_titles` | Each step item's `step`, each changed file's `preview`, and the state's `finished`: a step named as the desktop's row names it, what it counts as in its group's summary, an edit's first changed lines, and how a settled conversation's last turn ended. See [Steps as the desktop names them](#steps-as-the-desktop-names-them). |
 | `terminal_history` | `terminal.history`, and a `terminal_screen`'s `earlier`: reading what a watched terminal agent printed above its screen. See [What is above the screen](#what-is-above-the-screen). |
 | `work` | The `work` event, and `work.watch`, `work.unwatch`, `work.pull_request`, `work.changes` and `work.file`: the branches and pull requests in progress, and what each says and changes. See [Work in progress](#work-in-progress). |
+| `publish` | `work.next`, `work.commit`, `work.push` and `work.open_pull_request`: committing a branch's changes, pushing them and opening its pull request, each shown before it is done. Only for a phone paired to start work, and withheld with `start_work`. See [Committing, pushing and pull requests](#committing-pushing-and-pull-requests). |
 | `history` | `history.search`, and, for a phone paired to start work, `history.reopen` and `history.resume`: finding the conversations the computer's providers keep and going on with one. See [Saved conversations](#saved-conversations). |
 
 - An absent `features` means the computer predates the list and has no
@@ -268,8 +269,8 @@ Decide by features, never by comparing `server_version`.
   before `features`. It is true exactly when `features` lists
   `conversation_details`. Later features are only in `features`.
 - `withheld` lists features this computer serves but this phone's pairing
-  doesn't allow, so they aren't in `features`: today only `start_work`, for
-  a phone paired before the person was asked about starting work. Its ops
+  doesn't allow, so they aren't in `features`: today `start_work` and `publish`, for
+  a phone paired before the person was asked about starting work. Their ops
   are refused with `not_allowed`. Where the person would look for the
   control, say that the computer's phone menu allows it, as does pairing the
   phone again. An absent `withheld` withholds nothing.
@@ -358,6 +359,10 @@ Detail requests return one page in the request's `ok` reply.
 | `work.pull_request` | `item` | Reads a listed item's pull request from GitHub, and answers with it in `pull_request`. See [Work in progress](#work-in-progress). |
 | `work.changes` | `item`, `range` | Answers with the item's commits, the files they change and what is uncommitted, in `changes`. |
 | `work.file` | `item`, `path`, `from`, `range`, `cursor` | Reads one changed file's patch, a `page` at a time. |
+| `work.next` | `item` | Answers with what can be done next with the item, each step as it would be carried out, in `next`. See [Committing, pushing and pull requests](#committing-pushing-and-pull-requests). |
+| `work.commit` | `item`, `seen`, `message`, `staged_only` | Commits what `next.commit` listed, and answers with `done`. |
+| `work.push` | `item`, `seen` | Pushes what `next.push` listed, and answers with `done`. |
+| `work.open_pull_request` | `item`, `seen`, `title`, `body`, `draft` | Opens the pull request `next.pull_request` described, and answers with `done`. |
 | `history.search` | `query`, `project`, `from` | Answers with `saved`: the conversations in the computer's open projects, or in `project`, that match. See [Saved conversations](#saved-conversations). |
 | `history.reopen` | `session` | Opens the session a saved conversation is open in, reopening it if its provider stopped, and answers with `session`. |
 | `history.resume` | `conversation`, `prompt`, `idempotency_key` | Starts an agent that goes on with a saved conversation from `prompt`, and answers as `session.start` does. |
@@ -968,7 +973,10 @@ the computer. `size` counts what its commits change, once measured, and
 computer has commits the pull request lacks. `touched_at` is Unix
 milliseconds to the minute. A `stale` item is one nothing has touched for as
 long as the person's settings call stale, which a client may fold away.
-`sessions` are the `id`s of those at work in its checkout.
+`sessions` are the `id`s of those at work in its checkout. `sent_back` is what
+became of its open pull request's conflicts, failed checks and refused reviews:
+a `text` in the desktop's words, such as "Sent back to its agent", and
+`needs_you` when the person has to do something about it.
 
 A pull request's `state` is `open`, `merged` or `closed`, and `review`, when
 GitHub has a decision, `approved`, `changes_requested` or `required`.
@@ -1019,6 +1027,48 @@ while Git lists it as changed, so nothing the person has Git ignore can be
 read by naming it.
 
 A few reads can be under way at once on a connection; more are `unavailable`.
+
+### Committing, pushing and pull requests
+
+On a computer with the `publish` feature, from a phone paired to start work,
+the person can finish a listed branch: commit its changes, push it and open its
+pull request. `work.next` says what each step would do, and a step is absent
+when there is nothing to do or it can't be done yet:
+
+```json
+{"type":"ok","id":80,"next":{
+  "commit":{"seen":"9d2a…","branch":"invoice-totals",
+    "files":[{"path":"src/totals.rs","change":"updated",
+      "added_lines":14,"removed_lines":3}]},
+  "push":{"seen":"1f0c…","branch":"invoice-totals",
+    "commits":[{"id":"bbbb…","subject":"Total invoices by currency",
+      "author":"Ada","at":1700000000000}],
+    "remote":"origin","address":"github.com/acme/shop",
+    "remote_branch":"invoice-totals","creates":true}}}
+```
+
+- `commit` has every changed `files` entry, with `more_files` saying how many
+  are left out, and `staged` when only part of them is staged, which
+  `staged_only` commits alone. Files Git ignores are never among them.
+- `push` has the `commits` the remote lacks, and where they go: the `remote`'s
+  name, its `address` without credentials and the `remote_branch`, which
+  `creates` says isn't there yet. `more_commits` says older ones go too.
+- `pull_request` is offered once the branch is pushed and has no open one. It
+  has the `repository` it is opened in, its `base` and `head`, and a `title`
+  and `body` to begin with from the commits.
+- `blocked` says what stands in the way of the rest, for the person to read:
+  an unfinished merge, commits only the remote has, the branch the project's
+  work lands on, or GitHub not being signed in.
+
+Show the person all of an offer before sending its op, with the offer's
+`seen`. The computer reads the checkout again first and does nothing, with
+`bad_request`, when it would do other than what was shown, as when an agent
+has changed another file. So a repeated op does nothing twice. Nothing is
+ever forced, and no hook is skipped. `unavailable` means it wasn't done, with
+what Git, a hook or GitHub said; a commit a hook refused leaves its files
+staged. `outcome_unknown` means it may have been: read `work.next` again.
+`done` has a `text` for the person and the `url` of a new pull request. The
+`work` event follows by itself. One step runs at a time on a connection.
 
 ### Starting work
 

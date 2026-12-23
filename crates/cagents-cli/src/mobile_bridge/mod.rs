@@ -29,6 +29,7 @@ mod details;
 mod history;
 mod overview;
 mod presence;
+mod publish;
 mod push;
 mod terminal;
 mod terminal_history;
@@ -121,7 +122,7 @@ impl Scope {
         if self.start_work {
             Vec::new()
         } else {
-            vec![api::Feature::StartWork]
+            vec![api::Feature::StartWork, api::Feature::Publish]
         }
     }
 }
@@ -330,6 +331,7 @@ const FEATURES: &[api::Feature] = &[
     api::Feature::TerminalHistory,
     api::Feature::StartChoices,
     api::Feature::Work,
+    api::Feature::Publish,
 ];
 
 /// How long the computer waits to take an answer given outside its
@@ -745,6 +747,9 @@ struct Bridge {
     fresh_slots: Arc<()>,
     /// Held by each read of a branch or pull request.
     board_slots: Arc<()>,
+    /// Held by a commit, a push or a new pull request: one at a time, so that
+    /// none is judged against what another is changing.
+    publish_slot: Arc<()>,
     searches: Arc<Mutex<Searches>>,
     /// The person's settings, read for each start.
     settings: work::LoadSettings,
@@ -815,6 +820,7 @@ impl Bridge {
             options_slots: Arc::new(()),
             fresh_slots: Arc::new(()),
             board_slots: Arc::new(()),
+            publish_slot: Arc::new(()),
             searches: Arc::default(),
             settings: work::installation_settings(),
             detail: Arc::default(),
@@ -947,6 +953,41 @@ impl Bridge {
                     )?,
                     move |control, _| request.run(control),
                 )
+            }
+            call @ (api::Call::ReadWorkNext { .. }
+            | api::Call::CommitWork { .. }
+            | api::Call::PushWork { .. }
+            | api::Call::OpenPullRequest { .. }) => {
+                let request = publish::Request::of(call).expect("a step of work");
+                let slot = if request.changes() {
+                    Slot::take(
+                        &self.publish_slot,
+                        1,
+                        "The computer is still committing or pushing other work; try again \
+                         shortly.",
+                    )
+                } else {
+                    Slot::take(
+                        &self.board_slots,
+                        MAX_BOARD_READS,
+                        "The computer is still reading other work; try again shortly.",
+                    )
+                }?;
+                let daemon = self.welcomed();
+                self.apart(id, "mobile-publish", slot, move |control, _| {
+                    let opens = request.opens_pull_request();
+                    let done = request.run(control)?;
+                    if opens {
+                        // The daemon sees commits and pushes by itself, but
+                        // asks GitHub only now and then.
+                        thread::spawn(move || {
+                            if let Ok(mut control) = daemon.connect() {
+                                board::refresh(&mut control);
+                            }
+                        });
+                    }
+                    Ok(done)
+                })
             }
             api::Call::AcknowledgeNotification { id: notice } => {
                 let notice = uuid::Uuid::parse_str(&notice)
