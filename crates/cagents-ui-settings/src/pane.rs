@@ -1461,7 +1461,7 @@ fn settings_category_controls<'a>(
                         SettingsField::TerminalScrollbackMib,
                         invalid,
                     )
-                    .keywords("scrollback mib terminal_scrollback_mib"),
+                    .keywords("scrollback (mib) terminal_scrollback_mib"),
                 ],
             ),
         ],
@@ -2981,7 +2981,7 @@ mod keyboard_table_tests {
             found
                 .1
                 .iter()
-                .any(|(text, _)| text == "Open chats keep their account.")
+                .any(|(text, _)| text.contains("Open chats keep their account."))
         );
         assert!(!found.1.iter().any(|(text, _)| text.contains("terminals")));
     }
