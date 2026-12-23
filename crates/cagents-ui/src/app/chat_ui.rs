@@ -3460,6 +3460,7 @@ fn run_chat_command(
         id,
         command,
         delivery,
+        saw,
         ..
     } = dispatch;
     let handle = handle.map(|handle| (handle.place(), handle));
@@ -3477,7 +3478,10 @@ fn run_chat_command(
                     if let Some(saved) = saved {
                         saved.landed()?;
                     }
-                    handle.send_from(place, command, delivery)
+                    match saw {
+                        Some(seen) => handle.stop_from(place, seen),
+                        None => handle.send_from(place, command, delivery).map(|()| false),
+                    }
                 })
                 .await
                 .unwrap_or_else(|error| {
@@ -3498,8 +3502,11 @@ fn run_chat_command(
                     && failure.message == chat::failure::PARKED_BEFORE_INPUT
             }) {
             Action::ProviderParkedBeforeSend(target, id)
+        } else if matches!(result, Ok(true)) {
+            Action::StopCameLate(target, id)
         } else {
-            Action::CommandFinished(target, id, result.map_err(|failure| failure.message))
+            let result = result.map(|_| ()).map_err(|failure| failure.message);
+            Action::CommandFinished(target, id, result)
         };
         Message::ChatUi(action)
     })
@@ -4284,6 +4291,9 @@ pub(super) struct Runtime {
     /// The turn whose end sends what is held here even if it is stopped: the
     /// reader stopped it here, or wrote what is held after it was stopped.
     pub(super) followups_go: Option<u64>,
+    /// The turn on screen as the last Stop said what it was for, and whether
+    /// that Stop came late: see [`Self::name_seen_turn`].
+    pub(super) stop_named: Option<(u64, bool)>,
     /// The identity the daemon last reserved an account for, for this
     /// draft's conversation. A Send that didn't start it routes again under
     /// the same identity, which moves that reservation rather than adding

@@ -1867,6 +1867,7 @@ impl Runtime {
             update_holds: false,
             followups_stopped: false,
             followups_go: None,
+            stop_named: None,
             routed_chat: None,
             restored_wait: None,
             resume_guards: Vec::new(),
