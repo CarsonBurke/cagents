@@ -313,6 +313,7 @@ fn ceditor_checkout_rejects_inflight_same_head_review_identity_changes() {
         },
         entries: Vec::new(),
         discussion_stamp: None,
+        merging: None,
     };
     let service = RepositoryService::system("git");
     let plan = service
