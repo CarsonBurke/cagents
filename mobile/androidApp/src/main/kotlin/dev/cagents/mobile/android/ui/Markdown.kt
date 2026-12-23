@@ -101,7 +101,7 @@ internal fun wholeMarkdown(text: String): List<MarkdownBlock>? {
 /** A line of nothing but marks that open a quote, a list item or a rule. */
 private fun String.onlyMarks(): Boolean = replace(itemNumber, "").all { it.isWhitespace() || it in ">*+-" }
 
-private val itemNumber = Regex("""\d+[.)](?=\s)""")
+private val itemNumber = Regex("""\d{1,9}[.)](?=\s)""")
 
 /** What [text] says, without the marks that only set it. */
 private fun said(text: String): String = text.filterNot { it.isWhitespace() || it in MARKS }
