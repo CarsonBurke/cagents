@@ -2697,7 +2697,8 @@ fn an_agent_cut_off_by_a_reboot_goes_on_with_what_it_had() {
     let mut agent = LimitedAgent::new(|_, _| {});
     let accounts = &agent.chat.accounts;
     accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
-    agent.chat.choose_mode(agent.chat.chat.id, "plan");
+    // Choosing it in a window would take the agent over from its owner.
+    agent.chat.choose_mode_unadmitted("plan");
     let run = agent.submit("HOLD_UNTIL_INTERRUPT");
     eventually("the turn beginning", || {
         agent.chat.root.join("turn-open").exists()
