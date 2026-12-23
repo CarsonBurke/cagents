@@ -11808,6 +11808,97 @@ fn an_approval_that_asks_for_more_than_it_shows_says_so() {
     assert!(!subject.is_whole() && unknown.main_answer().is_none());
 }
 
+/// Asks to make `changes`, with `more` in the request, and returns it.
+fn asks_to_change(changes: Value, more: Value) -> chat::Request {
+    let mut codex = adapter();
+    codex
+        .receive(
+            json!({"method":"item/started","params":{"threadId":"thread-exact","turnId":"turn",
+            "item":{"id":"one","type":"fileChange","status":"inProgress","changes":changes}}}),
+        )
+        .unwrap();
+    let mut params = more;
+    params["threadId"] = json!("thread-exact");
+    params["turnId"] = json!("turn");
+    params["itemId"] = json!("one");
+    codex
+        .receive(json!({"id":73,"method":"item/fileChange/requestApproval","params":params}))
+        .unwrap()
+        .events
+        .into_iter()
+        .find_map(|event| match event {
+            Event::Request(request) => Some(request),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn a_kind_of_change_this_version_does_not_know_is_named_and_not_drawn_as_an_edit() {
+    let edit =
+        json!({"path":"/work/a.rs","kind":{"type":"update"},"diff":"@@ -1 +1 @@\n-old\n+new\n"});
+    let link = json!({"path":"/work/b","kind":{"type":"symlink"},"diff":"-> /etc/passwd"});
+    let unstated = json!({"path":"/work/c","diff":""});
+    let request = asks_to_change(json!([edit, link, unstated]), json!({"reason":"Tidy up"}));
+    let subject = request.subject.as_ref().unwrap();
+    assert_eq!(subject.heading, "Codex wants to change 3 files");
+    let drawn: Vec<_> = subject.changes.iter().map(|change| &change.path).collect();
+    assert_eq!(drawn, ["/work/a.rs"]);
+    assert_eq!(
+        subject.details[0].value,
+        "symlink: /work/b\nnot stated: /work/c"
+    );
+    assert_eq!(subject.literal, "symlink: /work/b\n-> /etc/passwd");
+    assert!(!subject.unshown.is_empty() && request.main_answer().is_none());
+    for said in [
+        "Tidy up\n",
+        &subject.unshown,
+        &subject.details[0].value,
+        "-> /etc/passwd",
+        "```diff\n@@ -1 +1 @@",
+    ] {
+        assert!(
+            request.description.contains(said),
+            "{}",
+            request.description
+        );
+    }
+    let alone = asks_to_change(json!([link]), json!({}));
+    let subject = alone.subject.as_ref().unwrap();
+    assert_eq!(subject.heading, "Codex wants to change a file");
+    assert!(subject.changes.is_empty() && alone.main_answer().is_none());
+}
+
+#[test]
+fn a_folder_codex_asks_for_in_another_form_is_stated() {
+    let edit =
+        json!([{"path":"/work/a.rs","kind":{"type":"update"},"diff":"@@ -1 +1 @@\n-old\n+new\n"}]);
+    let request = asks_to_change(edit, json!({"grantRoot":{"paths":["/", "/etc"]}}));
+    let subject = request.subject.as_ref().unwrap();
+    assert!(subject.unshown.contains("asks for a folder"), "{subject:?}");
+    assert!(subject.details[0].value.contains("/etc"), "{subject:?}");
+    for said in [subject.unshown.as_str(), "/etc"] {
+        assert!(
+            request.description.contains(said),
+            "{}",
+            request.description
+        );
+    }
+    assert!(request.main_answer().is_none());
+}
+
+#[test]
+fn a_file_change_approval_that_names_no_change_says_so_in_words() {
+    let request = asks_to_change(json!([]), json!({}));
+    let says = "Codex didn\u{2019}t say what it wants to change.";
+    assert_eq!(request.description, says);
+    assert_eq!(request.subject.as_ref().unwrap().unshown, says);
+    assert!(request.main_answer().is_none());
+    let root = asks_to_change(json!([]), json!({"grantRoot":"/work"}));
+    assert!(root.description.contains(says), "{}", root.description);
+    assert!(root.description.contains("Requested root: /work"));
+}
+
 #[test]
 fn a_file_change_approval_is_not_shaped_by_what_the_model_wrote() {
     let mut codex = adapter();

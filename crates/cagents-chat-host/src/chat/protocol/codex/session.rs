@@ -1634,6 +1634,10 @@ impl Codex {
                     self.output_windows.insert(item.id.clone(), window);
                 }
                 self.active_items.insert(item.id.clone(), item.clone());
+                self.unknown_kinds
+                    .retain(|id, _| self.active_items.contains_key(id));
+                self.unknown_kinds
+                    .insert(item.id.clone(), unknown_kinds(value));
             }
         } else {
             self.active_items.remove(&item.id);
@@ -2113,17 +2117,22 @@ impl Codex {
     /// What the item a file change approval names would change. The request
     /// itself says only which item it asks about, and Codex starts the item
     /// before it asks. A child's items are its own, and while its history
-    /// loads they wait beside it.
-    fn asked_changes(&self, params: &Value) -> Option<Vec<FileChange>> {
+    /// loads they wait beside it. Beside them are the places of those whose
+    /// kind this version doesn't know, with the kind as Codex gave it.
+    fn asked_changes(&self, params: &Value) -> Option<(Vec<FileChange>, Vec<(usize, String)>)> {
         let turn = params["turnId"].as_str()?;
         let item = params["itemId"].as_str()?;
         let thread = params["threadId"].as_str()?;
         let owner = self.children.get(thread).map_or(self, |child| child);
-        let changes = match owner.active_items.get(&item_key(turn, item)) {
+        let key = item_key(turn, item);
+        let (changes, kinds) = match owner.active_items.get(&key) {
             Some(Item {
                 content: ItemContent::Changes { changes, .. },
                 ..
-            }) => changes.clone(),
+            }) => (
+                changes.clone(),
+                owner.unknown_kinds.get(&key).cloned().unwrap_or_default(),
+            ),
             _ => self
                 .child_buffer
                 .get(thread)?
@@ -2137,9 +2146,12 @@ impl Codex {
                         && params["item"]["id"] == item
                         && params["item"]["type"] == "fileChange"
                 })
-                .and_then(|(_, params)| file_changes(&params["item"]).ok())?,
+                .and_then(|(_, params)| {
+                    let item = &params["item"];
+                    Some((file_changes(item).ok()?, unknown_kinds(item)))
+                })?,
         };
-        (!changes.is_empty()).then_some(changes)
+        (!changes.is_empty()).then_some((changes, kinds))
     }
     pub(super) fn request(&mut self, frame: Value, step: &mut Step) -> Result<(), String> {
         let id = rpc_id(&frame["id"])?;
@@ -2244,16 +2256,49 @@ impl Codex {
             }
             "item/fileChange/requestApproval" => {
                 let root = params["grantRoot"].as_str();
-                let changes = self.asked_changes(params);
-                asked = if root.is_some() {
-                    terms::Asked::Folder
+                let (mut changes, kinds) = self.asked_changes(params).unwrap_or_default();
+                asked = if params["grantRoot"].is_null() {
+                    terms::Asked::Files(changes.len())
                 } else {
-                    terms::Asked::Files(changes.as_ref().map_or(0, Vec::len))
+                    terms::Asked::Folder
                 };
-                subject.heading =
-                    chat::Subject::wants_changes(agent, changes.as_deref().unwrap_or_default());
-                if changes.is_none() {
-                    subject.unshown = "Codex didn\u{2019}t say what it wants to change.".into();
+                subject.heading = match changes.len() {
+                    1 if !kinds.is_empty() => format!("{agent} wants to change a file"),
+                    _ => chat::Subject::wants_changes(agent, &changes),
+                };
+                // What the card can't state in parts, a sentence each. The
+                // description says the same, for the surfaces that show it.
+                let mut unshown: Vec<String> = Vec::new();
+                if changes.is_empty() {
+                    unshown.push("Codex didn\u{2019}t say what it wants to change.".into());
+                }
+                let mut beyond_parts = String::new();
+                if !kinds.is_empty() {
+                    unshown.push(
+                        "This version of cagents doesn\u{2019}t know what Codex would do to a \
+                         file here."
+                            .into(),
+                    );
+                    let (named, patches) = take_unknown(&mut changes, &kinds);
+                    beyond_parts = format!("\nUnknown kind of change:\n{named}\n{patches}");
+                    subject.detail("Unknown kind", named);
+                    subject.literal = patches;
+                }
+                if root.is_none() && !params["grantRoot"].is_null() {
+                    unshown.push(
+                        "Codex also asks for a folder in a form this version of cagents \
+                         can\u{2019}t read."
+                            .into(),
+                    );
+                    let folder = crate::chat::readable::value(&params["grantRoot"]);
+                    beyond_parts.push_str(&format!("\nRequested root:\n{folder}"));
+                    subject.detail("Asks to write in", folder);
+                }
+                subject.unshown = unshown.join(" ");
+                for said in unshown.iter().chain([&beyond_parts]) {
+                    if !said.trim().is_empty() {
+                        description = format!("{}\n{}", description.trim_end(), said.trim());
+                    }
                 }
                 if let Some(root) = root {
                     let beyond = "Codex also asks to write anywhere in the folder it names, \
@@ -2267,17 +2312,8 @@ impl Codex {
                 if !details.is_empty() {
                     description = format!("{description}\n{}", terms::approval_details(details));
                 }
-                description = match changes {
-                    Some(changes) => {
-                        let description = file_change_description(&description, root, &changes);
-                        subject.changes = changes;
-                        description
-                    }
-                    None => format!(
-                        "{description}\nRequested root: {}",
-                        root.unwrap_or("(not supplied)")
-                    ),
-                };
+                description = file_change_description(&description, root, &changes);
+                subject.changes = changes;
                 for decision in ["accept", "acceptForSession", "decline", "cancel"] {
                     actions.insert(decision.into(), json!(decision));
                 }

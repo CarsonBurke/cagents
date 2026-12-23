@@ -1962,6 +1962,7 @@ impl Codex {
                     && let ItemContent::Changes { changes, .. } = &mut item.content
                 {
                     *changes = file_changes(params)?;
+                    self.unknown_kinds.insert(id, unknown_kinds(params));
                     step.events.push(Event::Item(item.clone()));
                 }
             }

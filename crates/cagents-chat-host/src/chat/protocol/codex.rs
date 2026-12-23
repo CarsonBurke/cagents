@@ -681,6 +681,7 @@ fn create_inner(
             request_limit_notified: false,
             terminals: terminals::Terminals::new(joined_server),
             active_items: BTreeMap::new(),
+            unknown_kinds: BTreeMap::new(),
             output_streams: BTreeMap::new(),
             output_windows: BTreeMap::new(),
             models: Vec::new(),
@@ -1183,6 +1184,10 @@ struct Codex {
     request_limit_notified: bool,
     terminals: terminals::Terminals,
     active_items: BTreeMap<String, Item>,
+    /// For each running file change, the entries whose kind this version
+    /// doesn't know, by their place in its changes, with the kind as Codex
+    /// gave it. The transcript draws those as updates; an approval must not.
+    unknown_kinds: BTreeMap<String, Vec<(usize, String)>>,
     /// What is held of each running command's output between deltas: the
     /// start of an escape sequence the next delta finishes. An entry exists
     /// only for an item in `active_items`, and goes when the item does.
@@ -1865,6 +1870,52 @@ fn command_intent(actions: &Value) -> (CommandAction, String) {
     } else {
         unclassified
     }
+}
+/// Takes the changes `kinds` names out of `changes`, so that none is drawn as
+/// a kind it isn't: the kind and path of each, a line each, and then the text
+/// Codex sent for them.
+fn take_unknown(changes: &mut Vec<FileChange>, kinds: &[(usize, String)]) -> (String, String) {
+    const MAX_SHOWN: usize = 32 * 1024;
+    let (mut named, mut patches) = (Vec::new(), String::new());
+    // From the last, so that the places before it stay as they were.
+    for (at, kind) in kinds.iter().rev() {
+        if *at >= changes.len() {
+            continue;
+        }
+        let change = changes.remove(*at);
+        // Each is one line, whatever Codex put in it.
+        let line = format!("{kind}: {}", change.path).replace(char::is_control, "\u{fffd}");
+        let patch = if change.patch_too_large || patches.len() + change.diff.len() > MAX_SHOWN {
+            "Its patch is too large to show here."
+        } else {
+            change.diff.trim_end()
+        };
+        if !patch.is_empty() {
+            patches = format!("{line}\n{patch}\n{patches}");
+        }
+        named.push(line);
+    }
+    named.reverse();
+    (named.join("\n"), patches.trim_end().to_owned())
+}
+/// The entries of a file change whose kind [`file_changes`] doesn't know, by
+/// their place in it, each with the kind as Codex gave it.
+fn unknown_kinds(value: &Value) -> Vec<(usize, String)> {
+    value["changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(at, change)| {
+            let kind = &change["kind"];
+            match kind["type"].as_str() {
+                Some("add" | "delete" | "update") => None,
+                Some(other) => Some((at, other.to_owned())),
+                None if kind.is_null() => Some((at, "not stated".to_owned())),
+                None => Some((at, kind.to_string())),
+            }
+        })
+        .collect()
 }
 /// Codex keys a patch by the file it read, so an update's `move_path` is where
 /// the file ended up while the entry's own `path` is where it came from.
