@@ -2546,16 +2546,13 @@ impl Cagents {
         }
     }
 
-    /// Puts the keyboard in the pane's open menu, when one is.
+    /// Puts the keyboard in the pane's open menu, when one was opened with it.
     fn account_menu_focus(&self) -> Task<Message> {
         let table = &self.account_ui.table;
         if table.menu.is_none() && table.provider_menu.is_none() && !table.add_menu {
             return Task::none();
         }
-        crate::ui_controls::focus_within(
-            table::open_menu_id(),
-            crate::ui_controls::FocusStep::First,
-        )
+        crate::ui_controls::enter_popover(table::open_menu_id())
     }
 
     /// Whether the Accounts pane shows `provider`'s usage history above its
