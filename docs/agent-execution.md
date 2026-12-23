@@ -93,7 +93,8 @@ From Claude Code 2.1.323, an interrupt ends the turn and leaves its background
 subagents running; `--including-subagents` stops them with it, or stops those it
 left running once the turn has ended. With Codex it stops each of them as well
 as the turn. Oh My Pi can't stop a background subagent, so there the turn stops
-and the command fails, saying which subagents go on. Before Claude Code 2.1.323
+and the command fails, saying which subagents go on. The same holds when the
+interrupt only withdraws a prompt that hadn't been sent. Before Claude Code 2.1.323
 an interrupt stops them too, even one waiting on its own background work. The
 daemon refuses such an interrupt unless you pass `--including-subagents`, and names the
 subagents it would stop by their tasks. It checks the current tasks at provider
