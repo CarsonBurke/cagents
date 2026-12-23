@@ -1672,6 +1672,17 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   and safe-save behavior; removed content is selectable read-only context.
   Staged and historical content are read-only. Syntax highlighting is kept in
   file and diff views.
+- Select text in a diff as in the editor: drag, double-click a word,
+  triple-click a line, **Shift+click** to extend, **Ctrl+A** for all of it. In
+  a split diff the selection stays on the side it began on. **Ctrl+C** copies
+  the code alone, without line numbers or signs, and includes the lines of a
+  fold inside the selection. The arrow keys, **Home**, **End**, **Page Up** and
+  **Page Down** move the caret, and select with **Shift**.
+- Right-click a selection or a line of a diff for the rest. **Copy as patch**
+  gives a patch of just those lines, which `git apply` takes on the old
+  version. **Copy line reference** gives `path:12-18`, and says `(old)` for
+  lines the new version doesn't have. **Copy without removed lines** appears
+  when a selection has both. **Open in editor** goes to the line in the file.
 - Comparisons load on demand and cancelled jobs stop. Switching files or modes
   keeps bounded in-memory viewport positions without duplicating buffers or
   writing every scroll to disk.
