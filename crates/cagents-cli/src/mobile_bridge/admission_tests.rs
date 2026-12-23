@@ -186,7 +186,11 @@ fn a_phone_is_served_what_the_person_allowed_until_the_daemon_ends_it() {
     };
     assert_eq!(
         welcome.withheld,
-        [api::Feature::StartWork, api::Feature::Publish]
+        [
+            api::Feature::StartWork,
+            api::Feature::Publish,
+            api::Feature::Merge
+        ]
     );
     assert!(phone.ended.try_recv().is_err());
 
@@ -210,7 +214,11 @@ fn a_daemon_that_keeps_no_record_serves_a_line_as_it_did_but_never_a_named_phone
     };
     assert_eq!(
         welcome.withheld,
-        [api::Feature::StartWork, api::Feature::Publish]
+        [
+            api::Feature::StartWork,
+            api::Feature::Publish,
+            api::Feature::Merge
+        ]
     );
     assert_eq!(phone.hangs_up(), Ok(()));
 
