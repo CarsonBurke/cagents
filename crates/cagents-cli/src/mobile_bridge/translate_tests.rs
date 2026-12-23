@@ -299,6 +299,7 @@ fn a_pending_approval_reaches_the_phone_with_its_choices() {
                 description: String::new(),
             },
         ],
+        subject: None,
     }];
     let state = conversation_state(&held);
     assert_eq!(state.activity, api::Activity::Waiting);
@@ -337,6 +338,7 @@ fn a_question_says_which_fields_also_take_a_typed_answer() {
         description: String::new(),
         fields: vec![field("open", false), field("closed", true)],
         actions: vec![choice("allow")],
+        subject: None,
     }];
     let state = conversation_state(&held);
     let fields: Vec<_> = state.requests[0]
@@ -361,6 +363,7 @@ fn a_note_to_the_agent_rides_on_deny_rather_than_reaching_the_phone_as_a_field()
         description: String::new(),
         fields,
         actions: vec![choice("allow"), choice(chat::DENY)],
+        subject: None,
     };
     let note = chat::Field {
         id: chat::DENIAL_NOTE.into(),
@@ -392,6 +395,133 @@ fn a_note_to_the_agent_rides_on_deny_rather_than_reaching_the_phone_as_a_field()
         [("allow".to_owned(), false), ("deny".to_owned(), false)],
         "a provider that takes no note offers none"
     );
+}
+
+/// The phone tells what an answer grants by its label alone, in the words it
+/// was released with.
+#[test]
+fn the_phone_reads_what_an_answer_grants_from_its_label() {
+    let label = |id: &str, label: &str| {
+        action_label(&chat::Choice {
+            id: id.into(),
+            label: label.into(),
+            description: String::new(),
+        })
+    };
+    for (id, desktop, phone) in [
+        (
+            "approve:bypassPermissions",
+            "Approve",
+            "Approve and bypass permissions",
+        ),
+        ("approve:manual", "Approve", "Approve and ask before edits"),
+        (
+            "decision-1",
+            "Always allow \u{201c}git rebase --abort\u{201d}",
+            "Allow and remember \u{201c}git rebase --abort\u{201d}",
+        ),
+        ("decision-2", "Always deny", "Deny and remember"),
+        ("allow", "Allow once", "Allow once"),
+    ] {
+        assert_eq!(label(id, desktop), phone);
+    }
+}
+
+/// The phone lays an approval out from its parts, and offers a main answer
+/// only for one it can show whole.
+#[test]
+fn an_approval_reaches_the_phone_in_parts() {
+    let choice = |id: &str| chat::Choice {
+        id: id.into(),
+        label: id.into(),
+        description: String::new(),
+    };
+    let change = |path: &str, patch_too_large| chat::FileChange {
+        lines: chat::LineOrigin::File,
+        path: path.into(),
+        kind: chat::ChangeKind::Updated,
+        diff: if patch_too_large {
+            String::new()
+        } else {
+            "@@ -1 +1 @@\n-old\n+new\n".into()
+        },
+        patch_too_large,
+    };
+    let approval = |changes: Vec<chat::FileChange>, unshown: &str| chat::Request {
+        kind: chat::RequestKind::Approval,
+        id: "a1".into(),
+        title: "File change approval".into(),
+        description: "Fix\u{202e} it".into(),
+        fields: Vec::new(),
+        actions: vec![choice("decision-0"), choice("decision-1")],
+        subject: Some(Box::new(chat::Subject {
+            heading: "Codex wants to edit a file".into(),
+            reason: "Fix\u{202e} it".into(),
+            changes,
+            notes: vec!["This replaces the whole file.".into()],
+            details: vec![chat::subject::Detail {
+                label: "Folder".into(),
+                value: "/srv/app".into(),
+            }],
+            unshown: unshown.into(),
+            allows: Some("decision-0".into()),
+            refuses: Some("decision-1".into()),
+            ..chat::Subject::default()
+        })),
+    };
+    let mut held = snapshot(Vec::new());
+    let hidden = chat::Request {
+        kind: chat::RequestKind::Plan,
+        title: "Plan\u{200b}".into(),
+        actions: vec![chat::Choice {
+            label: "Yes\u{202e}".into(),
+            ..choice("yes")
+        }],
+        ..approval(Vec::new(), "")
+    };
+    held.requests = vec![hidden];
+    let shown = conversation_state(&held).requests.remove(0);
+    assert_eq!(shown.title, "Plan\\u{200b}");
+    assert_eq!(shown.description, "Fix\\u{202e} it");
+    assert_eq!(shown.actions[0].label, "Yes\\u{202e}");
+    held.requests = vec![
+        approval(vec![change("src/__init__.py", false)], ""),
+        approval(vec![change("src/lock.json", true)], ""),
+        approval(
+            Vec::new(),
+            "Codex didn\u{2019}t say what it wants to change.",
+        ),
+        chat::Request {
+            subject: None,
+            ..approval(Vec::new(), "")
+        },
+    ];
+    let requests = conversation_state(&held).requests;
+    let parts = |index: usize| requests[index].parts.clone().expect("parts");
+    assert_eq!(
+        parts(0),
+        api::RequestParts {
+            reason: "Fix\\u{202e} it".into(),
+            files: vec!["src/__init__.py".into()],
+            notes: vec!["This replaces the whole file.".into()],
+            details: vec![api::RequestDetail {
+                label: "Folder".into(),
+                value: "/srv/app".into(),
+            }],
+            unshown: String::new(),
+            main: Some("decision-0".into()),
+            refuses: Some("decision-1".into()),
+        }
+    );
+    assert_eq!(requests[0].description, "Fix\\u{202e} it");
+    assert!(!parts(1).unshown.is_empty(), "a patch too large to carry");
+    assert_eq!(parts(1).main, None);
+    assert_eq!(
+        parts(2).unshown,
+        "Codex didn\u{2019}t say what it wants to change."
+    );
+    assert_eq!(parts(2).main, None);
+    assert_eq!(requests[3].parts, None, "its source doesn't say");
 }
 
 #[test]

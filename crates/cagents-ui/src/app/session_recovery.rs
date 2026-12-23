@@ -297,12 +297,7 @@ impl Cagents {
         if let Some(restore) = self.session_recovery.restore_keyboard_nav.take() {
             self.core.set_keyboard_nav(restore);
         }
-        let target = self
-            .workspace
-            .focused()
-            .map(|card| self.card_keyboard_focus(card))
-            .unwrap_or_else(|| widget::Id::new(TOOLBAR_FOCUS_ID));
-        iced::widget::operation::focus(target).map(cosmic::Action::App)
+        self.focus_after_dialog()
     }
 
     pub(super) fn adopt_session_recovery_keyboard_nav(&mut self, restore: bool) -> bool {

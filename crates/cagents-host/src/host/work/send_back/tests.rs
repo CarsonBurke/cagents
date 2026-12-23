@@ -10,13 +10,16 @@ use super::{
 };
 use crate::{
     agent::Provider,
-    agent_execution::{Destination, ResultSummary, Spec, State, Submit, Surface, Target, Update},
+    agent_execution::{
+        Destination, Placement, ResultSummary, Spec, State, Submit, Surface, Target, Update,
+    },
     chat::runtime::Handle as Chat,
     github::GitHubRepoKey,
     host::unfinished,
-    model::TerminalId,
+    model::{CardId, CardKind, TerminalId},
     repository::{CancellationToken, CommandSpec, ProcessExecutor, ProcessFailure, ProcessOutput},
-    work::Read,
+    work::{ItemKey, Read},
+    workspace_model::{ModelEdit, views::Pane},
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -168,6 +171,24 @@ impl Fixture {
         self.reads_chats();
         self.daemon.restart();
         self.watcher = watcher(&self.forge);
+    }
+
+    /// The next daemon isn't hosting `session`, which had ended.
+    fn restart_without(&mut self, session: TerminalId) {
+        self.daemon.close(session);
+        self.restart();
+        // It has read what there is to read.
+        self.daemon.turn(session);
+    }
+
+    /// What `cagents work` says the holder of #7 is doing.
+    fn holder_state(&self) -> Standing {
+        let held = self.daemon.work.held(&self.daemon.host, &Scope::All);
+        let branch = ItemKey::Branch("fix/login".into());
+        held.unwrap()
+            .of(&self.daemon.repository(), &branch)
+            .unwrap()
+            .state
     }
 
     /// The board reads GitHub at `minute`.
@@ -700,6 +721,118 @@ fn a_closed_agent_is_not_reopened() {
     let row = fixture.row(7).unwrap();
     assert_eq!(row, SendBack::AgentClosed);
     assert_eq!(row.label().unwrap(), "Needs you: its agent is closed");
+}
+
+/// It was started from the command line and no window ever showed it, so the
+/// next daemon has no chat and no pane of it.
+#[test]
+fn a_finished_agent_no_window_shows_is_told_once_after_a_restart() {
+    let mut fixture = Fixture::new(conflicting());
+    let agent = fixture.handed_over();
+    let session = fixture.agent_record(agent).session.unwrap().id();
+    fixture.restart_without(session);
+    assert_eq!(fixture.holder_state(), Standing::Exited);
+    fixture.list(70);
+    fixture.look(71);
+    let message = fixture.message(7, Problem::Conflict).unwrap();
+    assert_eq!(message.to.lineage, Some(Lineage(session)));
+    assert_eq!(fixture.row(7), Some(SendBack::Sent));
+
+    fixture.restart();
+    fixture.list(80);
+    fixture.look(81);
+    let name = ["github.com/me/repo#7".to_owned()];
+    let told = fixture.daemon.work.store(|store| store.told(&name));
+    assert_eq!(told.unwrap()[&name[0]].len(), 1);
+}
+
+#[test]
+fn an_agent_the_person_put_away_is_not_told_with_or_without_a_restart() {
+    let closes: [fn(&mut Registry, &Agent); 3] = [
+        |registry, agent| {
+            registry.close_agent(&Origin::User, agent.id).unwrap();
+        },
+        close_pane,
+        |registry, agent| {
+            let id = agent.channel().unwrap();
+            registry.apply(&ModelEdit::DeleteChannel { id }).unwrap();
+        },
+    ];
+    for (close, restarts) in closes
+        .into_iter()
+        .flat_map(|close| [(close, true), (close, false)])
+    {
+        let mut fixture = Fixture::new(conflicting());
+        let id = fixture.handed_over();
+        let agent = fixture.agent_record(id);
+        let registry = agent_execution::registry(&fixture.daemon.host).unwrap();
+        close(&mut registry.lock().unwrap(), &agent);
+        if restarts {
+            fixture.restart_without(agent.session.unwrap().id());
+            assert_eq!(fixture.holder_state(), Standing::Closed);
+        }
+        fixture.list(70);
+        fixture.look(71);
+        assert_eq!(fixture.message(7, Problem::Conflict), None);
+        assert_eq!(fixture.row(7), Some(SendBack::AgentClosed));
+    }
+}
+
+/// Closing its pane while nothing runs in it leaves the agent's record open.
+fn close_pane(registry: &mut Registry, agent: &Agent) {
+    let edit = ModelEdit::SeedView {
+        scope: agent.placement.clone(),
+        panes: Vec::new(),
+        closed: vec![CardId::from_uuid(agent.id.as_uuid())],
+    };
+    registry.apply(&edit).unwrap();
+}
+
+#[test]
+fn an_agent_whose_conversation_is_open_in_another_pane_was_not_put_away() {
+    let mut fixture = Fixture::new(conflicting());
+    let id = fixture.handed_over();
+    let agent = fixture.agent_record(id);
+    let Some(HostedSession::Chat(session)) = agent.session.clone() else {
+        panic!("it has no chat");
+    };
+    let registry = agent_execution::registry(&fixture.daemon.host).unwrap();
+    let mut registry = registry.lock().unwrap();
+    close_pane(&mut registry, &agent);
+    assert!(registry.was_put_away(&agent).unwrap());
+
+    let path = fixture.daemon.root.join("app");
+    let edit = ModelEdit::SeedView {
+        scope: Placement::Worktree {
+            repository: fixture.daemon.repository(),
+            path: path.clone(),
+        },
+        panes: vec![Pane {
+            id: CardId::new(),
+            title: "Reopened".into(),
+            user_title: None,
+            agent_title: None,
+            pending_terminal_start: false,
+            width_fraction: 1.0,
+            kind: CardKind::Chat(session),
+            scope: Some(path),
+        }],
+        closed: Vec::new(),
+    };
+    registry.apply(&edit).unwrap();
+    assert!(!registry.was_put_away(&agent).unwrap());
+}
+
+#[test]
+fn an_agent_the_person_stopped_that_no_window_shows_is_left_alone_after_a_restart() {
+    let mut fixture = Fixture::new(conflicting());
+    let agent = fixture.handed_over();
+    let session = fixture.stops(agent);
+    fixture.restart_without(session);
+    fixture.list(70);
+    fixture.look(71);
+    assert_eq!(fixture.message(7, Problem::Conflict), None);
+    assert_eq!(fixture.row(7), Some(SendBack::AgentStopped));
 }
 
 #[test]

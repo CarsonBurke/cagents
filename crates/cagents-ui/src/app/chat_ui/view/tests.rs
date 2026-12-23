@@ -1001,6 +1001,7 @@ fn review_artifact_button_retains_exact_uri_and_rendered_origin_without_answerin
                 choices_only: false,
             }],
             actions: vec![],
+            subject: None,
         };
         let answers = Answers::new();
         let target = Target {
@@ -1009,18 +1010,9 @@ fn review_artifact_button_retains_exact_uri_and_rendered_origin_without_answerin
         };
         let document = Some(PathBuf::from("/producing/worktree/.chat"));
         let answer_context = AnswerContext::fixture(TerminalId::new());
-        let mut element = request_view(
-            target,
-            &answer_context,
-            &request,
-            &answers,
-            false,
-            None,
-            true,
-            RequestSurface::Transcript,
-            None,
-        )
-        .map(move |message| capture_document_link(message, target, &document));
+        let mut element = RequestCard::new(target, answer_context.clone(), &request, &answers)
+            .view()
+            .map(move |message| capture_document_link(message, target, &document));
         let renderer = crate::app::tests::headless_renderer();
         let mut tree = Tree::new(element.as_widget());
         let viewport = Rectangle::with_size(Size::new(520.0, 1000.0));
@@ -1146,6 +1138,7 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
             field("plain", vec![], true),
         ],
         actions: vec![choice("accept")],
+        subject: None,
     };
     let answers = Answers::new();
     let target = Target {
@@ -1153,17 +1146,7 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
         generation: 1,
     };
     let answer_context = AnswerContext::fixture(TerminalId::new());
-    let mut element = request_view(
-        target,
-        &answer_context,
-        &request,
-        &answers,
-        false,
-        None,
-        true,
-        RequestSurface::Transcript,
-        None,
-    );
+    let mut element = RequestCard::new(target, answer_context.clone(), &request, &answers).view();
     let renderer = crate::app::tests::headless_renderer();
     let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(520.0, 1000.0));
     let inputs = operated(&mut element, &mut tree, &node, &renderer, Inputs::default());
@@ -1195,19 +1178,14 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
         description: String::new(),
         fields: vec![field(chat::DENIAL_NOTE, vec![], false)],
         actions: vec![choice("allow"), choice(chat::DENY)],
+        subject: None,
     };
     for noting in [false, true] {
-        let mut element = request_view(
-            target,
-            &answer_context,
-            &approval,
-            &answers,
+        let mut element = RequestCard {
             noting,
-            None,
-            true,
-            RequestSurface::Transcript,
-            None,
-        );
+            ..RequestCard::new(target, answer_context.clone(), &approval, &answers)
+        }
+        .view();
         let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(520.0, 1000.0));
         let inputs = operated(&mut element, &mut tree, &node, &renderer, Inputs::default());
         assert_eq!(inputs.0.len(), usize::from(noting), "{:?}", inputs.0);
@@ -1220,9 +1198,9 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
             .filter_map(|node| node.node().label())
             .collect();
         let expected = if noting {
-            ["Remove note", "deny", "allow"]
+            ["Remove note", "allow", "deny"]
         } else {
-            ["deny", "Deny with a note", "allow"]
+            ["allow", "deny", "Deny with a note"]
         };
         assert_eq!(buttons, expected);
     }
@@ -1240,6 +1218,7 @@ fn pending_request_title_is_live_in_the_conversation_only() {
         description: "The agent needs permission to continue.".into(),
         fields: vec![],
         actions: vec![],
+        subject: None,
     };
     let answers = Answers::new();
     let target = Target {
@@ -1252,17 +1231,12 @@ fn pending_request_title_is_live_in_the_conversation_only() {
         (RequestSurface::Transcript, Live::Polite),
         (RequestSurface::Permissions, Live::Off),
     ] {
-        let mut view = request_view(
-            target,
-            &answer_context,
-            &request,
-            &answers,
-            false,
-            None,
-            false,
+        let mut view = RequestCard {
+            available: false,
             surface,
-            None,
-        );
+            ..RequestCard::new(target, answer_context.clone(), &request, &answers)
+        }
+        .view();
         let (tree, layout) = laid_out(&mut view, &renderer, Size::new(520.0, 1000.0));
         let nodes =
             view.as_widget()
@@ -5891,6 +5865,7 @@ fn native_child_header_returns_to_the_conversation_through_a_real_narrow_rebuild
                 description: String::new(),
             },
         ],
+        subject: None,
     });
     app.card_state_mut(target.card).unwrap().kind = CardKind::Chat(live.session.clone());
     app.cards
@@ -8307,6 +8282,7 @@ fn a_narrow_inspector_keeps_its_controls_apart_and_inside_it() {
                 narrow_width: Some(width),
                 medium_width: Some(width),
                 wide_width: Some(width),
+                wider_width: Some(width),
                 floating_width: None,
             };
             assert_eq!(app.pane_inspector_width(card), width);
@@ -8842,6 +8818,7 @@ fn reading_column_is_stable_across_transcript_states() {
                         description: "Run cargo test".into(),
                         fields: vec![],
                         actions: vec![],
+                        subject: None,
                     });
             }
             if state == 3 {
@@ -12713,10 +12690,10 @@ fn choice(id: &str) -> chat::Choice {
 }
 
 /// The order the answers are drawn in is the order the keyboard reaches
-/// them, so a permission request has to put refusing first and the widest
-/// grant last - and must not hand Enter to anything that grants.
+/// them: the narrowest yes, the no beside it, and the widest grant last.
+/// Enter gives none of them.
 #[test]
-fn the_safe_answer_comes_first_and_enter_never_grants() {
+fn the_no_stands_beside_the_narrowest_yes_and_enter_never_grants() {
     let permission = chat::Request {
         kind: crate::chat::RequestKind::Approval,
         id: "r1".into(),
@@ -12728,6 +12705,7 @@ fn the_safe_answer_comes_first_and_enter_never_grants() {
             choice("accept"),
             choice("decline"),
         ],
+        subject: None,
     };
     let mut ordered = permission.actions.clone();
     ordered.sort_by_key(stake);
@@ -12736,7 +12714,7 @@ fn the_safe_answer_comes_first_and_enter_never_grants() {
             .iter()
             .map(|choice| choice.id.as_str())
             .collect::<Vec<_>>(),
-        vec!["decline", "accept", "acceptForSession"]
+        vec!["accept", "decline", "acceptForSession"]
     );
     assert_eq!(
         submit_answer(&permission),
@@ -12795,7 +12773,7 @@ fn the_safe_answer_comes_first_and_enter_never_grants() {
         };
         assert!(submit_answer(&explicit).is_none());
         assert!(primary_answer(&explicit).is_none());
-        assert_eq!(ordered_answers(&explicit)[0].id, "cancel");
+        assert_eq!(ordered_answers(&explicit)[0].id, "submit");
     }
     // Claude's transport retains allow/deny while the product is a question.
     let claude = chat::Request {
@@ -12813,9 +12791,9 @@ fn the_safe_answer_comes_first_and_enter_never_grants() {
     assert_eq!(ordered_answers(&claude)[0].id, "allow");
 }
 
-/// Codex names its decisions only by label. "Allow and remember" keeps a rule
-/// past the session, so it is drawn with the broad grants, never before
-/// allowing for the session as though it were allowing once.
+/// Codex names its decisions only by label. "Always allow" keeps a rule past
+/// the chat, so it is drawn with the broad grants, never before allowing for
+/// the chat as though it were allowing once.
 #[test]
 fn a_grant_that_is_remembered_is_the_broadest_answer() {
     let labelled = |id: &str, label: &str| chat::Choice {
@@ -12831,17 +12809,18 @@ fn a_grant_that_is_remembered_is_the_broadest_answer() {
         fields: vec![],
         actions: vec![
             labelled("decision-0", "Allow once"),
-            labelled("decision-1", "Allow for session"),
-            labelled("decision-2", "Allow and remember"),
+            labelled("decision-1", "Allow in this chat"),
+            labelled("decision-2", "Always allow “cargo fetch”"),
             labelled("decision-3", "Deny"),
         ],
+        subject: None,
     };
     assert_eq!(
         ordered_answers(&codex)
             .iter()
             .map(|choice| choice.id.as_str())
             .collect::<Vec<_>>(),
-        ["decision-3", "decision-0", "decision-1", "decision-2"]
+        ["decision-0", "decision-3", "decision-1", "decision-2"]
     );
 }
 
@@ -12864,22 +12843,23 @@ fn what_an_approval_would_remember_is_named_and_written_out() {
             answer("decision-0", "Allow once", ""),
             answer(
                 "decision-1",
-                "Allow and remember npm run cancel-jobs",
-                "Remembers commands starting with: npm run cancel-jobs",
+                "Always allow “npm run cancel-jobs”",
+                "Allows every command that starts with npm run cancel-jobs, in every chat.",
             ),
             answer(
                 "decision-2",
-                "Allow and remember deny.example.com",
-                "Remembers to allow network access to deny.example.com",
+                "Always allow “deny.example.com”",
+                "Allows network access to deny.example.com, in every chat.",
             ),
             answer(
                 "decision-3",
-                "Deny and remember every.example.com",
-                "Remembers to refuse network access to every.example.com",
+                "Always deny “every.example.com”",
+                "Refuses network access to every.example.com, in every chat.",
             ),
             // One this version doesn't know is as broad as it may be.
             answer("decision-4", "Accept for folder", "path: /srv"),
         ],
+        subject: None,
     };
     assert_eq!(
         ordered_answers(&request)
@@ -12887,8 +12867,8 @@ fn what_an_approval_would_remember_is_named_and_written_out() {
             .map(|choice| choice.id.as_str())
             .collect::<Vec<_>>(),
         [
-            "decision-3",
             "decision-0",
+            "decision-3",
             "decision-1",
             "decision-2",
             "decision-4"
@@ -12897,20 +12877,19 @@ fn what_an_approval_would_remember_is_named_and_written_out() {
     let answers = Answers::new();
     let answer_context = AnswerContext::fixture(TerminalId::new());
     for surface in [RequestSurface::Transcript, RequestSurface::Permissions] {
-        let mut element = request_view(
-            Target {
-                card: CardId::new(),
-                generation: 1,
-            },
-            &answer_context,
-            &request,
-            &answers,
-            false,
-            None,
-            true,
+        let mut element = RequestCard {
             surface,
-            None,
-        );
+            ..RequestCard::new(
+                Target {
+                    card: CardId::new(),
+                    generation: 1,
+                },
+                answer_context.clone(),
+                &request,
+                &answers,
+            )
+        }
+        .view();
         let said = super::super::test_support::texts(&mut element, iced::Size::new(520.0, 1000.0));
         for choice in &request.actions[1..] {
             let terms = format!("{}: {}", choice.label, choice.description);
@@ -12919,12 +12898,10 @@ fn what_an_approval_would_remember_is_named_and_written_out() {
     }
 }
 
-/// A plan is approved by its primary answer, in the provider's order, with
-/// keeping it planning last. Once the reader says what should change, only
-/// keeping it planning sends that: it becomes primary, Enter sends it, and
-/// approving, which would drop it, is unavailable.
+/// A plan whose request doesn't say which answer keeps the permission setting
+/// offers them all alike, in the provider's order, and no key gives one.
 #[test]
-fn a_plan_is_approved_first_and_what_should_change_keeps_it_planning() {
+fn a_plan_that_does_not_say_what_approving_does_recommends_nothing() {
     let plan = chat::Request {
         kind: chat::RequestKind::Plan,
         id: "plan".into(),
@@ -12945,6 +12922,7 @@ fn a_plan_is_approved_first_and_what_should_change_keeps_it_planning() {
             choice("approve:manual"),
             choice("deny"),
         ],
+        subject: None,
     };
     assert_eq!(
         ordered_answers(&plan)
@@ -12953,37 +12931,153 @@ fn a_plan_is_approved_first_and_what_should_change_keeps_it_planning() {
             .collect::<Vec<_>>(),
         ["approve:acceptEdits", "approve:manual", "deny"]
     );
-    assert_eq!(
-        primary_answer(&plan).map(|choice| choice.id.as_str()),
-        Some("approve:acceptEdits")
-    );
-    assert_eq!(
-        submit_answer(&plan).map(|choice| choice.id.as_str()),
-        Some("deny"),
-        "Enter never approves a plan"
-    );
-    let mut answers = Answers::new();
-    assert!(!plan_revised(&plan, &answers));
-    answers.insert(("plan".into(), "feedback".into()), vec!["  ".into()]);
-    assert!(!plan_revised(&plan, &answers), "blank says nothing");
-    answers.insert(("plan".into(), "feedback".into()), vec!["Smaller".into()]);
-    assert!(plan_revised(&plan, &answers));
-    assert_eq!(
-        keep_planning(&plan).map(|choice| choice.id.as_str()),
-        Some("deny")
-    );
+    assert_eq!(primary_answer(&plan), None);
+    assert_eq!(submit_answer(&plan), None, "Enter never answers a plan");
 }
 
-/// The plan's room is a share of the pane, so a tall pane shows more of it
+/// While a request stands above the composer, the conversation says once that
+/// it waits: on the row of the call that asks, in place of its spinner, or on
+/// the closing line where no row can say it.
+#[test]
+fn a_conversation_that_waits_on_the_person_says_so_once() {
+    use crate::sidebar::AttentionState;
+    let call = |id: &str, name: &str, input: serde_json::Value, status| chat::Item {
+        id: id.into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Tool {
+            name: name.into(),
+            input: input.to_string(),
+            output: String::new(),
+            status,
+        },
+        started_at: Some(1_000),
+        at: None,
+    };
+    let fetch = |status| {
+        call(
+            "fetch",
+            "WebFetch",
+            serde_json::json!({ "url": "https://example.com" }),
+            status,
+        )
+    };
+    let waiting = |item: chat::Item, kind| {
+        let prompt = chat::Item {
+            id: "prompt".into(),
+            role: chat::Role::User,
+            content: ItemContent::Text {
+                text: "Read the page".into(),
+                thinking: false,
+                phase: chat::Phase::Final,
+            },
+            started_at: Some(1_000),
+            at: Some(1_000),
+        };
+        let (mut runtime, handle) = frame_cost::live_runtime(&[prompt, item]);
+        let snapshot = Arc::make_mut(&mut runtime.snapshot);
+        snapshot.busy = true;
+        snapshot.requests = vec![chat::Request {
+            kind,
+            id: "asked".into(),
+            title: "Allow it?".into(),
+            description: String::new(),
+            fields: vec![],
+            actions: vec![choice("allow"), choice("deny")],
+            subject: None,
+        }];
+        runtime.turns = turn::group(
+            &runtime.snapshot.items,
+            &runtime.asked_after,
+            crate::app::chat_ui::Presentations(&runtime.cache),
+        )
+        .into();
+        (runtime, handle)
+    };
+    let closing = |runtime: &Runtime| {
+        let (glyph, label) = runtime
+            .timeline_activity(false, None)
+            .expect("the agent waits");
+        runtime.closing_line(glyph, label, false, None)
+    };
+
+    // The call it asks for says what it waits on, and nothing repeats it.
+    let (mut runtime, _handle) = waiting(
+        fetch(chat::ToolStatus::Running),
+        chat::RequestKind::Approval,
+    );
+    assert_eq!(
+        runtime.strip_status(&runtime.turns[0]),
+        Some(disclosure::Status::Waiting(AttentionState::Approval))
+    );
+    assert_eq!(closing(&runtime), None);
+    // What subagents do meanwhile is said nowhere else.
+    Arc::make_mut(&mut runtime.snapshot).subagents = vec![native_child_fixture()];
+    assert_eq!(
+        closing(&runtime),
+        Some((TurnStateGlyph::WorkingDot, "1 subagent working".to_owned()))
+    );
+    // Answered, the call runs.
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.subagents.clear();
+    snapshot.requests.clear();
+    assert_eq!(
+        runtime.strip_status(&runtime.turns[0]),
+        Some(chat::ToolStatus::Running.into())
+    );
+
+    // No row runs, so the closing line is the one to say it.
+    let (runtime, _handle) = waiting(
+        fetch(chat::ToolStatus::Succeeded),
+        chat::RequestKind::Approval,
+    );
+    let said = |state: AttentionState| {
+        Some((
+            TurnStateGlyph::Icon(state.glyph().expect("a glyph")),
+            state.look().label.to_owned(),
+        ))
+    };
+    assert_eq!(closing(&runtime), said(AttentionState::Approval));
+
+    // A plan's own row says it waits to be read. A row for an agent at work
+    // says only that, so what that agent asks for is said below it.
+    let plan = || {
+        call(
+            "plan",
+            "ExitPlanMode",
+            serde_json::json!({ "plan": "# Read the page" }),
+            chat::ToolStatus::Running,
+        )
+    };
+    let (runtime, _handle) = waiting(plan(), chat::RequestKind::Plan);
+    assert_eq!(closing(&runtime), None);
+    let (runtime, _handle) = waiting(plan(), chat::RequestKind::Approval);
+    assert_eq!(closing(&runtime), said(AttentionState::Approval));
+    let (runtime, _handle) = waiting(
+        call(
+            "agent",
+            "Agent",
+            serde_json::json!({
+                "subagent_type": "reviewer",
+                "description": "Read the page",
+                "prompt": "Read the page"
+            }),
+            chat::ToolStatus::Running,
+        ),
+        chat::RequestKind::Approval,
+    );
+    assert_eq!(closing(&runtime), said(AttentionState::Approval));
+}
+
+/// What is decided takes a share of the pane, so a tall pane shows more of it
 /// and a short one keeps the answers in reach, and the conversation says it
 /// waits on a plan rather than a permission.
 #[test]
 fn a_plan_takes_a_share_of_the_pane_and_is_named_as_what_waits() {
-    let (short, tall) = (plan_ceilings(560.0), plan_ceilings(1360.0));
-    assert!(tall.0 > short.0 && tall.1 > short.1, "{short:?} {tall:?}");
-    assert!(tall.0 < 1360.0 * 0.75, "the conversation keeps some of it");
-    assert!(short.1 >= 120.0 && short.0 >= 320.0, "{short:?}");
-    assert!(tall.1 < tall.0);
+    let (short, tall) = (request_ceiling(400.0), request_ceiling(1360.0));
+    assert!(tall > short, "{short} {tall}");
+    assert!(tall < 1360.0 * 0.75, "the conversation keeps some of it");
+    assert!(short >= 320.0, "{short}");
+    assert!(request_ceiling(f32::INFINITY).is_finite());
 
     let (mut runtime, _handle) = furnished_runtime();
     let plan = chat::Request {
@@ -12993,6 +13087,7 @@ fn a_plan_takes_a_share_of_the_pane_and_is_named_as_what_waits() {
         description: "# Plan".into(),
         fields: vec![],
         actions: vec![choice("approve:acceptEdits"), choice("deny")],
+        subject: None,
     };
     Arc::make_mut(&mut runtime.snapshot).requests = vec![plan.clone()];
     assert_eq!(
@@ -13010,28 +13105,6 @@ fn a_plan_takes_a_share_of_the_pane_and_is_named_as_what_waits() {
         "Waiting for your permission",
         "a permission alongside it is the one to name"
     );
-}
-
-/// What should change about a plan goes as a message from the composer
-/// does: Ctrl+Enter always, Enter alone under that preference, and
-/// Shift+Enter is a new line under either.
-#[test]
-fn plan_feedback_is_sent_as_the_composer_sends() {
-    let press = |modifiers| press(modifiers, true);
-    for enter_sends in [false, true] {
-        assert!(feedback_sends(
-            &press(keyboard::Modifiers::COMMAND),
-            enter_sends
-        ));
-        assert!(!feedback_sends(
-            &press(keyboard::Modifiers::SHIFT),
-            enter_sends
-        ));
-        assert_eq!(
-            feedback_sends(&press(keyboard::Modifiers::empty()), enter_sends),
-            enter_sends
-        );
-    }
 }
 
 fn model(id: &str, label: &str) -> chat::Model {
@@ -17532,6 +17605,7 @@ fn the_step_in_hand_spins_only_while_the_agent_works_on_it() {
         description: String::new(),
         fields: vec![],
         actions: vec![],
+        subject: None,
     });
     assert!(!works_on_plan(&snapshot));
     snapshot.requests.clear();

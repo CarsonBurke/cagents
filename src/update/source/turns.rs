@@ -426,6 +426,7 @@ mod tests {
                 description: String::new(),
                 fields: Vec::new(),
                 actions: Vec::new(),
+                subject: None,
             }],
             subagents: vec![child(ToolStatus::Running)],
             ..Default::default()

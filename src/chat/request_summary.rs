@@ -143,6 +143,10 @@ impl Request {
         let whole = whole
             && more == 0
             && self.shows_plainly()
+            && self
+                .subject
+                .as_ref()
+                .is_none_or(|subject| subject.is_whole())
             && presentation::line(&text, SUMMARY_CHARS * 64) == summary;
         let read = |action: &str| reading.and_then(|reading| reading.answers.get(action).copied());
         (!summary.is_empty() && !text.is_empty()).then(|| RequestSummary {
@@ -388,16 +392,39 @@ fn approval(request: &Request, directory: Option<&Path>) -> Read {
     };
     match fence {
         // An edit's patch does not say which file it is for; the lines
-        // before it name each one.
+        // just before it name each one, and all alike, absolute or not: a
+        // reason above them, such as "Cleanup.", can look like a path too.
         Some(("diff", _)) => {
-            let paths: Vec<&str> = prose_text
+            let mut lines = prose_text
+                .trim_end()
                 .lines()
+                .rev()
                 .map(str::trim)
-                .filter(|line| looks_like_path(line))
+                .peekable();
+            let absolute = lines.peek().is_some_and(|last| last.starts_with('/'));
+            let paths: Vec<&str> = lines
+                .take_while(|line| match absolute {
+                    true => line.starts_with('/'),
+                    false => looks_like_path(line) && !line.starts_with('/'),
+                })
                 .collect();
-            match paths.split_first() {
+            match paths.split_last() {
                 Some((first, rest)) => {
-                    Read::part(format!("{tool} {}", relative(first, directory)), rest.len())
+                    // Codex titles the request, not the tool; a child
+                    // agent's keeps the name of the agent asking.
+                    let tool = match tool.strip_suffix("File change approval") {
+                        Some(asker) => format!("{asker}Edit"),
+                        None => tool.to_owned(),
+                    };
+                    let target = relative(first, directory);
+                    // An agent's own title often names the file already.
+                    let titled = relative_within(&tool, directory);
+                    let line = if titled.contains(&target) {
+                        titled
+                    } else {
+                        format!("{tool} {target}")
+                    };
+                    Read::part(line, rest.len())
                 }
                 None => Read::part(tool.to_owned(), 0),
             }

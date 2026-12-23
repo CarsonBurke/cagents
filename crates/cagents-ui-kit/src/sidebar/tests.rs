@@ -6632,6 +6632,11 @@ fn the_panel_fetches_pulls_or_asks_how_to() {
     assert!(says(&names, "Commit your changes to rebase."), "{names:?}");
     // Someone else joined them meanwhile, so nothing is left to ask.
     assert_eq!(pulls(&shows(&standing(3, 0), &state).1), []);
+    state.settle_pull_choice(&diverged);
+    assert!(state.asks_how_to_pull(&diverged.key), "it still applies");
+    state.settle_pull_choice(&standing(3, 0));
+    assert!(!state.asks_how_to_pull(&diverged.key), "it doesn't return");
+    state.apply(ask);
 
     let pull = actions
         .iter()

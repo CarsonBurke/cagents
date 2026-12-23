@@ -116,6 +116,11 @@ impl TerminalSurface {
         self.handle.take_observed_output()
     }
 
+    /// See [`HostedTerminalHandle::take_input_resumed`].
+    pub fn take_input_resumed(&self) -> bool {
+        self.handle.take_input_resumed()
+    }
+
     pub fn acknowledge_updates(&self) -> Result<(), TerminalSendError> {
         self.handle.acknowledge_updates()
     }

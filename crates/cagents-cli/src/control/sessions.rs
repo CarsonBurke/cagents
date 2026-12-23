@@ -949,7 +949,10 @@ pub(super) fn session_row(
             entry.provider.map(|provider| provider.executable()),
         )
         .put_unless("surface", surface, entry.surface == Surface::Chat)
-        .put("state", member.state_label())
+        .put(
+            "state",
+            member.state_label().map(|state| state.replace(' ', "_")),
+        )
         .put("background", left_going(member, now))
         .put("title", &entry.title)
         .put("project", &entry.project_name)

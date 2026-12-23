@@ -1914,6 +1914,17 @@ impl SidebarState {
         self.pull_choice.as_ref() == Some(key)
     }
 
+    /// Puts the question away once a read shows it settled some other way, as
+    /// by an agent, so it doesn't come back when the branches next diverge.
+    pub fn settle_pull_choice(&mut self, source: &SourceControlModel) {
+        if self.asks_how_to_pull(&source.key)
+            && matches!(source.data_state, SidebarDataState::Ready)
+            && !source.can_ask_how_to_pull()
+        {
+            self.pull_choice = None;
+        }
+    }
+
     /// Clears the commit input. A successful commit calls this; a failed one
     /// must not, because the message is the user's work.
     pub fn clear_commit_message(&mut self) {

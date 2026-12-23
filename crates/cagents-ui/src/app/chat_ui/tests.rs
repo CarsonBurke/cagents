@@ -156,6 +156,7 @@ fn a_stopped_claude_pane_keeps_its_permissions_surface_without_refreshing_the_ac
             label: "Deny".into(),
             description: String::new(),
         }],
+        subject: None,
     }];
     runtime.resume_failed = true;
     runtime.error = Some("Account recovery could not resume the conversation.".into());
@@ -6612,6 +6613,7 @@ fn selection_catalog_is_rebuilt_only_when_exposed_text_or_disclosure_changes() {
         description: String::new(),
         fields: vec![],
         actions: vec![],
+        subject: None,
     }];
     show_chat_snapshot_for_test(&mut app, card, snapshot);
     assert_eq!(chat_runtime(&app, card).presentation_revision, presented);
@@ -12282,22 +12284,19 @@ fn permission_approval_popup_and_transcript_keep_distinct_named_widget_state() {
                 description: String::new(),
             })
             .to_vec(),
+        subject: None,
     }];
     let runtime = chat_runtime(&app, card);
     let render = || -> Element<'_, Message> {
         let answer_context = runtime.answer_context();
         widget::column::with_children(vec![
-            view::request_view(
+            view::RequestCard::new(
                 runtime.target,
-                &answer_context,
+                answer_context,
                 &runtime.snapshot.requests[0],
                 &runtime.answers,
-                false,
-                None,
-                true,
-                view::RequestSurface::Transcript,
-                None,
-            ),
+            )
+            .view(),
             runtime.permissions_view(true, 520.0, None, None),
         ])
         .into()
@@ -12452,6 +12451,7 @@ fn permission_keyboard_traverses_visible_approvals_pages_retry_and_close_both_wa
                 description: String::new(),
             })
             .to_vec(),
+        subject: None,
     }];
     snapshot.permission_denials = [false, true]
         .into_iter()
@@ -12492,8 +12492,8 @@ fn permission_keyboard_traverses_visible_approvals_pages_retry_and_close_both_wa
         "page:Blocked",
         "page:Rules",
         "page:Environment",
-        "answer:approval:deny",
         "answer:approval:allow",
+        "answer:approval:deny",
         "answer:approval:allowForSession",
         "retry:exact",
         "dismiss:exact",
@@ -20112,6 +20112,29 @@ fn finish_parked_resume(app: &mut Cagents, card: CardId, ready: bool) -> Arc<Cli
     let handle = Arc::new(ClientHandle::fixture(session, snapshot));
     answer_start(app, attempt.target, Ok(handle.clone()));
     handle
+}
+
+/// A chat that was resumed and then asks something is one that needs the
+/// person, as one that never stopped is.
+#[test]
+fn a_resumed_chat_that_asks_needs_attention() {
+    let (mut app, card, target) = parked_claude_chat();
+    assert!(!app.sidebar_state.card_attention(card).waits_on_user());
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .replace_draft(text_editor::Content::with_text("Continue from here"));
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    let live = finish_parked_resume(&mut app, card, true);
+
+    live.observe_activity_for_test(crate::agent::ActivityState::Question);
+    let resumed = chat_runtime(&app, card).target;
+    drop(app.update(Message::ChatUi(Action::Wake(resumed, Wake::Activity))));
+    assert!(app.sidebar_state.card_attention(card).waits_on_user());
+    assert!(
+        app.sidebar_state
+            .attention_cards()
+            .any(|listed| listed == card)
+    );
 }
 
 #[test]
@@ -39153,6 +39176,7 @@ fn a_choices_only_answer_is_taken_back_by_choosing_it_again_and_never_preset_to_
             field("open", false, "mars"),
         ],
         actions: vec![choice("accept")],
+        subject: None,
     }];
     show_chat_snapshot_for_test(&mut app, card, snapshot);
     let answer = |app: &Cagents, field: &str| {
@@ -39229,6 +39253,7 @@ fn a_denial_note_goes_only_with_its_refusal() {
                     description: String::new(),
                 })
                 .to_vec(),
+            subject: None,
         };
         let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
         snapshot.generation += 1;
@@ -39260,108 +39285,6 @@ fn a_denial_note_goes_only_with_its_refusal() {
             "{action}"
         );
     }
-}
-
-/// What is written in a plan's feedback box is what Keep planning sends:
-/// every edit updates the answer, an empty box sends none, and a plan that
-/// is no longer asked about takes its box and answer with it.
-#[test]
-fn a_plan_s_feedback_box_keeps_its_answer_in_step() {
-    let (mut app, card, _) = live_app_for(Provider::Claude, Some("plan-feedback"));
-    let target = chat_runtime(&app, card).target;
-    let plan = |id: &str| chat::Request {
-        kind: chat::RequestKind::Plan,
-        id: id.into(),
-        title: "Claude proposed a plan".into(),
-        description: "# Plan\n\n1. Edit".into(),
-        fields: vec![chat::Field {
-            id: "feedback".into(),
-            label: "What should change?".into(),
-            description: String::new(),
-            choices: Vec::new(),
-            multiple: false,
-            secret: false,
-            initial: String::new(),
-            choices_only: false,
-        }],
-        actions: ["approve:acceptEdits", "deny"]
-            .map(|id| chat::Choice {
-                id: id.into(),
-                label: id.into(),
-                description: String::new(),
-            })
-            .to_vec(),
-    };
-    let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
-    snapshot.generation += 1;
-    snapshot.requests = vec![plan("first")];
-    show_chat_snapshot_for_test(&mut app, card, snapshot.clone());
-    let edit = |app: &mut Cagents, edit: text_editor::Action| {
-        drop(app.update(Message::ChatUi(Action::PlanFeedback(
-            target,
-            "first".into(),
-            "feedback".into(),
-            edit,
-        ))));
-    };
-    let answer = |app: &Cagents| {
-        chat_runtime(app, card)
-            .answers
-            .get(&("first".to_owned(), "feedback".to_owned()))
-            .cloned()
-            .unwrap_or_default()
-    };
-    let feedback = |app: &Cagents| {
-        chat_runtime(app, card)
-            .plans
-            .get("first")
-            .map(|plan| plan.feedback.text())
-    };
-    assert_eq!(feedback(&app).as_deref(), Some(""));
-    assert!(answer(&app).is_empty());
-
-    edit(
-        &mut app,
-        text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(
-            "Smaller steps\nwith tests  \n".into(),
-        ))),
-    );
-    assert_eq!(answer(&app), ["Smaller steps\nwith tests"]);
-    assert_eq!(
-        feedback(&app).as_deref(),
-        Some("Smaller steps\nwith tests  \n"),
-        "the box keeps what was typed; only the answer is trimmed"
-    );
-
-    // Moving the cursor or selecting changes nothing that is sent.
-    edit(&mut app, text_editor::Action::SelectAll);
-    assert_eq!(answer(&app), ["Smaller steps\nwith tests"]);
-    edit(
-        &mut app,
-        text_editor::Action::Edit(text_editor::Edit::Backspace),
-    );
-    assert!(answer(&app).is_empty(), "an emptied box sends no feedback");
-
-    edit(
-        &mut app,
-        text_editor::Action::Edit(text_editor::Edit::Insert('F')),
-    );
-    assert_eq!(answer(&app), ["F"]);
-    snapshot.generation += 1;
-    snapshot.requests = vec![plan("second")];
-    show_chat_snapshot_for_test(&mut app, card, snapshot);
-    let runtime = chat_runtime(&app, card);
-    assert!(!runtime.plans.contains_key("first"));
-    assert!(
-        !runtime
-            .answers
-            .contains_key(&("first".to_owned(), "feedback".to_owned()))
-    );
-    assert_eq!(
-        runtime.plans.get("second").map(|plan| plan.feedback.text()),
-        Some(String::new()),
-        "the next plan starts with an empty box"
-    );
 }
 
 /// A question that ended unanswered keeps its question in sight: its output

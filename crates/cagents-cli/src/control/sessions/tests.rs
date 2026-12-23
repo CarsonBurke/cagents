@@ -593,7 +593,7 @@ fn a_session_says_which_command_goes_on() {
         ),
         (
             ActivityState::LeftRunning,
-            "left running",
+            "left_running",
             "A background command is still running: cargo build",
         ),
     ] {
@@ -605,6 +605,7 @@ fn a_session_says_which_command_goes_on() {
         assert!(context(&Row::from(&member), 8, false, None, 0).contains(says));
         assert!(format_member_line(&member).contains(says));
     }
+    assert_eq!(member.state_label(), Some("left running"));
 
     let mut working = member.clone();
     working.session.state = ActivityState::Working;
