@@ -256,7 +256,7 @@ impl Daemon {
     }
 
     /// `fix/login` was checked out in its worktree at `minute`.
-    fn checked_out_since(&self, minute: u64) {
+    pub(in crate::host::work) fn checked_out_since(&self, minute: u64) {
         std::fs::File::options()
             .write(true)
             .open(self.repository().join("worktrees/login/HEAD"))
@@ -364,7 +364,7 @@ pub(in crate::host::work) fn printed(number: u64, owner: &str, branch: &str, mor
     fields
 }
 
-fn git(directory: &Path, arguments: &[&str]) {
+pub(in crate::host::work) fn git(directory: &Path, arguments: &[&str]) {
     let output = Command::new("git")
         .arg("-C")
         .arg(directory)
@@ -434,7 +434,13 @@ pub(in crate::host::work) fn ran(
 }
 
 /// Claude calls `tool` in `directory`, which ends in `result`.
-fn called(minute: u64, directory: &Path, tool: &str, input: Value, mut result: Value) -> String {
+pub(in crate::host::work) fn called(
+    minute: u64,
+    directory: &Path,
+    tool: &str,
+    input: Value,
+    mut result: Value,
+) -> String {
     let id = format!("toolu_{}", uuid::Uuid::new_v4().simple());
     let message = |kind: &str, block: Value| {
         line(&json!({
