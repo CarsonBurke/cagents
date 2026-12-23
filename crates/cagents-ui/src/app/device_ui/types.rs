@@ -46,6 +46,7 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::HideReadAttention
         | SidebarAction::ToggleInProgress
         | SidebarAction::ListHover(_)
+        | SidebarAction::SearchFocused(_)
         | SidebarAction::ToggleControls
         | SidebarAction::CloseControls
         | SidebarAction::OpenFirstSearchResult

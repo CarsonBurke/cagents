@@ -1532,24 +1532,15 @@ impl Cagents {
                 NewTab::Editor => Icon::TextFile.handle(),
             };
             let tooltip: crate::interaction::TipBody<'_> = match kind {
-                NewTab::Thread => crate::interaction::RichTip::new(
-                    workspace_widget::shortcut_descriptor(
-                        workspace_widget::GlobalShortcut::NewThread,
-                    )
-                    .label,
-                )
-                .shortcut_maybe(self.shortcut_here(workspace_widget::GlobalShortcut::NewThread))
-                .into(),
-                NewTab::Terminal => workspace_widget::shortcut_tooltip(
-                    workspace_widget::GlobalShortcut::NewTerminal,
-                    &self.settings.keyboard_shortcuts,
-                )
-                .into(),
-                NewTab::Editor => workspace_widget::shortcut_tooltip(
-                    workspace_widget::GlobalShortcut::NewEditor,
-                    &self.settings.keyboard_shortcuts,
-                )
-                .into(),
+                NewTab::Thread => self
+                    .shortcut_action_tip(workspace_widget::GlobalShortcut::NewThread)
+                    .into(),
+                NewTab::Terminal => self
+                    .shortcut_action_tip(workspace_widget::GlobalShortcut::NewTerminal)
+                    .into(),
+                NewTab::Editor => self
+                    .shortcut_action_tip(workspace_widget::GlobalShortcut::NewEditor)
+                    .into(),
                 NewTab::Browser | NewTab::Resume => description.clone().into(),
             };
             crate::interaction::tooltip(
@@ -1757,11 +1748,7 @@ impl Cagents {
             1 => Cow::Borrowed("Worktrees, 1 pull request needs your review"),
             count => Cow::Owned(format!("Worktrees, {count} pull requests need your review")),
         };
-        let label = workspace_widget::shortcut_tooltip_named(
-            workspace_widget::GlobalShortcut::OpenWorktrees,
-            &self.settings.keyboard_shortcuts,
-            name,
-        );
+        let label = self.shortcut_tip(workspace_widget::GlobalShortcut::OpenWorktrees, name);
         crate::ui_controls::counted(
             crate::ui_controls::icon_button(Icon::Worktree, label)
                 .id(widget::Id::new("worktrees.control"))
@@ -1786,9 +1773,8 @@ impl Cagents {
     /// Opens the palette on the saved commands, and says so while it shows
     /// them.
     fn commands_control(&self) -> Element<'_, Message> {
-        let label = workspace_widget::shortcut_tooltip_named(
+        let label = self.shortcut_tip(
             workspace_widget::GlobalShortcut::RunSavedCommand,
-            &self.settings.keyboard_shortcuts,
             "Commands",
         );
         crate::ui_controls::icon_button(Icon::Command, label)
@@ -1812,9 +1798,8 @@ impl Cagents {
                 .focused()
                 .and_then(|id| self.card_state(id))
                 .is_some_and(|card| card.kind == CardKind::Work);
-        let label = workspace_widget::shortcut_tooltip_named(
+        let label = self.shortcut_tip(
             workspace_widget::GlobalShortcut::OpenCandidates,
-            &self.settings.keyboard_shortcuts,
             "Candidates",
         );
         Some(
@@ -3152,13 +3137,11 @@ impl Cagents {
                         )
                     };
                     if focused {
-                        crate::interaction::RichTip::new(label.into_owned())
-                            .shortcut_maybe(
-                                self.shortcut_here(
-                                    workspace_widget::GlobalShortcut::CloseFocusedCard,
-                                ),
-                            )
-                            .into()
+                        self.shortcut_tip(
+                            workspace_widget::GlobalShortcut::CloseFocusedCard,
+                            label.into_owned(),
+                        )
+                        .into()
                     } else {
                         crate::interaction::TipBody::from(label)
                     }
@@ -3201,7 +3184,10 @@ impl Cagents {
                     id,
                     focused,
                     self.is_workspace_slot(id),
-                    &self.settings.keyboard_shortcuts,
+                    &workspace_widget::shortcuts_in(
+                        &self.settings.keyboard_shortcuts,
+                        self.focused_pane(),
+                    ),
                 ),
                 self.pane_menu_entries(id),
             )

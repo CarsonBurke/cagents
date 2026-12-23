@@ -1192,9 +1192,8 @@ impl Cagents {
     /// shows whether any is open. None while no pane in the strip has one.
     pub(super) fn all_inspectors_control(&self) -> Option<Element<'_, Message>> {
         let open = self.strip_inspectors_state()?;
-        let label = workspace_widget::shortcut_tooltip_named(
+        let label = self.shortcut_tip(
             workspace_widget::GlobalShortcut::ToggleAllInspectors,
-            &self.settings.keyboard_shortcuts,
             if open {
                 "Hide all inspectors"
             } else {
@@ -1394,7 +1393,10 @@ impl Cagents {
             workspace_widget::GlobalShortcut::ToggleInspector,
             &self.settings.keyboard_shortcuts,
             match self.cards.get(&card) {
-                Some(CardRuntime::Terminal(_)) => self.live_terminal_pane(),
+                // Over the terminal, the inspector has the keyboard itself.
+                Some(CardRuntime::Terminal(_)) if !self.pane_content_inputs_blocked(card) => {
+                    self.live_terminal_pane()
+                }
                 _ => workspace_widget::FocusedPane::Other,
             },
         );

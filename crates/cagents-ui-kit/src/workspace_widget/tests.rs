@@ -1871,6 +1871,90 @@ fn a_chosen_chord_works_over_a_terminal_whatever_the_shell_does_with_it() {
     );
 }
 
+/// The terminal's Find borrows `Ctrl+Shift+F` only in place of a default the
+/// shell took, and only while no other action there has it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_terminals_find_borrows_a_chord_only_for_the_one_its_shell_took() {
+    use keyboard::{Modifiers, key::Code};
+
+    let ctrl_shift_f = key_press("f", Code::KeyF, Modifiers::CTRL | Modifiers::SHIFT, false);
+    let finding = FocusedPane::TerminalFind { shell_first: true };
+    for (shortcuts, terminal, elsewhere) in [
+        (
+            linux_shortcuts(),
+            Some(GlobalShortcut::FindInPane),
+            Some(GlobalShortcut::FocusProjectSearch),
+        ),
+        // Find was left with no chord, and stays without one.
+        (
+            KeyboardShortcuts {
+                find_in_pane: Vec::new(),
+                ..linux_shortcuts()
+            },
+            Some(GlobalShortcut::FocusProjectSearch),
+            Some(GlobalShortcut::FocusProjectSearch),
+        ),
+        // Project search went elsewhere, which leaves the chord free.
+        (
+            KeyboardShortcuts {
+                search_projects: vec!["Alt+Shift+F".into()],
+                ..linux_shortcuts()
+            },
+            Some(GlobalShortcut::FindInPane),
+            None,
+        ),
+        (
+            KeyboardShortcuts {
+                search_projects: Vec::new(),
+                new_terminal: vec!["Ctrl+Shift+F".into()],
+                ..linux_shortcuts()
+            },
+            Some(GlobalShortcut::NewTerminal),
+            Some(GlobalShortcut::NewTerminal),
+        ),
+    ] {
+        let action = |focused| global_shortcut(&ctrl_shift_f, &shortcuts, focused);
+        assert_eq!(action(SHELL_FIRST), terminal);
+        assert_eq!(action(finding), terminal, "from the Find field");
+        assert_eq!(action(FocusedPane::Other), elsewhere);
+        let here = shortcuts_in(&shortcuts, SHELL_FIRST);
+        for descriptor in GLOBAL_SHORTCUT_DESCRIPTORS {
+            assert!(
+                chords_in(descriptor.action, &shortcuts, SHELL_FIRST)
+                    .map(|(chord, _)| chord)
+                    .eq(shortcut_keys(descriptor.action, &here)),
+                "{:?}",
+                descriptor.action
+            );
+        }
+    }
+}
+
+/// With Num Lock on, Ctrl and the keypad's 9 are no Ctrl+PageUp.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_keypad_digit_is_not_the_key_it_is_without_num_lock() {
+    use keyboard::key::{Code, Named, Physical};
+
+    let page_up = keyboard::Key::Named(Named::PageUp);
+    let press = |modified_key| keyboard::Event::KeyPressed {
+        key: page_up.clone(),
+        modified_key,
+        physical_key: Physical::Code(Code::Numpad9),
+        location: keyboard::Location::Numpad,
+        modifiers: keyboard::Modifiers::CTRL,
+        text: None,
+        repeat: false,
+    };
+    let action = |event| global_shortcut(&event, &linux_shortcuts(), FocusedPane::Other);
+    assert_eq!(action(press(keyboard::Key::Character("9".into()))), None);
+    assert_eq!(
+        action(press(page_up.clone())),
+        Some(GlobalShortcut::FocusAdjacent(FocusDirection::Left))
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn hints_over_a_terminal_name_a_chord_that_works_there() {

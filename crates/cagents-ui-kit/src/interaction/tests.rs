@@ -2023,6 +2023,22 @@ fn font_zoom_accepts_layout_variants_without_claiming_typing() {
         font_zoom_chord(&Key::Character("=".into()), equal, Modifiers::empty()),
         None
     );
+    // Dvorak types brackets with these keys, and AZERTY `à` with the 0 key.
+    for (typed, code, zoom) in [
+        ("]", Code::Equal, None),
+        ("[", Code::Minus, None),
+        ("à", Code::Digit0, Some(0)),
+    ] {
+        assert_eq!(
+            font_zoom_chord(
+                &Key::Character(typed.into()),
+                Physical::Code(code),
+                Modifiers::COMMAND
+            ),
+            zoom,
+            "{typed}"
+        );
+    }
     assert_eq!(
         font_zoom_chord(
             &Key::Character("=".into()),

@@ -328,10 +328,13 @@ impl Cagents {
         // everything while it is up would strand it with no way out - a
         // worse fault than the one this guard exists for.
         // The pointer's coming and going is reported whatever is open, so a
-        // hold does not outlast the dialog.
+        // hold does not outlast the dialog, and so is the keyboard's.
         if self.modal_is_open()
             && !action.answers_confirmation()
-            && !matches!(action, SidebarAction::ListHover(_))
+            && !matches!(
+                action,
+                SidebarAction::ListHover(_) | SidebarAction::SearchFocused(_)
+            )
         {
             return ControlFlow::Break(Task::none());
         }
@@ -1145,7 +1148,9 @@ impl Cagents {
             | SidebarAction::SetFilter(_)
             | SidebarAction::ToggleProject(_)
             | SidebarAction::ToggleWorktrees(_) => self.save_window_view_soon(),
-            SidebarAction::ToggleInProgress | SidebarAction::ListHover(_) => Task::none(),
+            SidebarAction::ToggleInProgress
+            | SidebarAction::ListHover(_)
+            | SidebarAction::SearchFocused(_) => Task::none(),
             // Nothing offers these while checkouts are withheld; one sent
             // anyway, as from another window's stale menu, changes nothing.
             SidebarAction::ToggleCheckouts | SidebarAction::SetWorktreeDisplay { .. }

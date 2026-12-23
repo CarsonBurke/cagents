@@ -1274,9 +1274,8 @@ impl Cagents {
             return None;
         }
         let shown = self.slots_ui.installed;
-        let tip = workspace_widget::shortcut_tooltip_named(
+        let tip = self.shortcut_tip(
             workspace_widget::GlobalShortcut::ToggleWorkspace,
-            &self.settings.keyboard_shortcuts,
             if shown {
                 "Leave workspace"
             } else {
@@ -1337,10 +1336,7 @@ impl Cagents {
             crate::interaction::tooltip(
                 crate::ui_controls::button::quiet("Leave workspace")
                     .on_press_maybe(enabled.then_some(Message::Slots(Action::Toggle))),
-                workspace_widget::shortcut_tooltip(
-                    workspace_widget::GlobalShortcut::ToggleWorkspace,
-                    &self.settings.keyboard_shortcuts,
-                ),
+                self.shortcut_action_tip(workspace_widget::GlobalShortcut::ToggleWorkspace),
             ),
         ])
         .spacing(space::S)
@@ -1468,10 +1464,7 @@ impl Cagents {
         }
 
         let mut hints: Vec<(&[&str], &str)> = vec![(&["Middle-click"][..], "open in new slot")];
-        let toggle_chord = workspace_widget::primary_shortcut(
-            workspace_widget::GlobalShortcut::ToggleWorkspace,
-            &self.settings.keyboard_shortcuts,
-        );
+        let toggle_chord = self.shortcut_here(workspace_widget::GlobalShortcut::ToggleWorkspace);
         let toggle_keys: Vec<&str> = toggle_chord.as_deref().into_iter().collect();
         if !toggle_keys.is_empty() {
             hints.push((toggle_keys.as_slice(), "toggle workspace"));

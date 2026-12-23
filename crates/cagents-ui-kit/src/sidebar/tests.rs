@@ -1931,6 +1931,53 @@ fn fuzzy_highlights_preserve_utf8_boundaries_and_casefold_expansions() {
     assert!(search_highlight_ranges("Feature", "").is_empty());
 }
 
+/// However focus reaches the search field, the application hears of it once:
+/// a terminal's chords are the application's while something else is typed in.
+#[test]
+fn the_search_field_reports_taking_and_losing_the_keyboard() {
+    use cosmic::iced::{
+        Event, Rectangle,
+        advanced::{Shell, clipboard, widget::operation},
+        mouse, window,
+    };
+    let renderer = headless_renderer();
+    let viewport = Rectangle::with_size(Size::new(240.0, 48.0));
+    for (focused, reported) in [(false, false), (true, false), (true, true), (false, true)] {
+        let state = SidebarState {
+            search_focused: reported,
+            ..SidebarState::default()
+        };
+        let mut element = search(&state, false);
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        if focused {
+            element.as_widget_mut().operate(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &mut operation::focusable::focus::<()>(search_focus_id()),
+            );
+        }
+        let mut messages = Vec::new();
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Window(window::Event::RedrawRequested(std::time::Instant::now())),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &viewport,
+        );
+        let expected = (focused != reported).then_some(SidebarAction::SearchFocused(focused));
+        assert_eq!(messages, expected.into_iter().collect::<Vec<_>>());
+    }
+}
+
 #[test]
 fn search_navigation_and_escape_require_enabled_input_focus() {
     use cosmic::iced::{
@@ -1943,7 +1990,10 @@ fn search_navigation_and_escape_require_enabled_input_focus() {
         keyboard::key::Named::Escape,
     ] {
         for (focused, modal) in [(false, false), (true, false), (true, true)] {
-            let state = SidebarState::default();
+            let state = SidebarState {
+                search_focused: focused,
+                ..SidebarState::default()
+            };
             let renderer = headless_renderer();
             let mut element = search(&state, modal);
             let mut tree = Tree::new(&element);

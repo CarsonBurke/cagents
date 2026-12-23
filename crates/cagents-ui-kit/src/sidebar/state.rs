@@ -1516,6 +1516,11 @@ impl SidebarState {
         self.nav.controls_expanded
     }
 
+    /// Whether what is typed goes into the search field.
+    pub fn search_focused(&self) -> bool {
+        self.nav.controls_expanded && self.search_focused
+    }
+
     pub fn in_progress_collapsed(&self) -> bool {
         self.nav.in_progress_collapsed
     }
@@ -1962,6 +1967,7 @@ impl SidebarState {
                     self.nav.list_hold.release();
                 }
             }
+            SidebarAction::SearchFocused(focused) => self.search_focused = *focused,
             SidebarAction::ToggleInProgress => {
                 if self.nav.in_progress_collapsed {
                     self.unfold_in_progress();
@@ -1978,9 +1984,11 @@ impl SidebarState {
                 // can see would keep hiding rows.
                 if !nav.controls_expanded {
                     nav.query.clear();
+                    self.search_focused = false;
                 }
             }
             SidebarAction::CloseControls => {
+                self.search_focused = false;
                 if self.nav.list_hold.is_held()
                     || self.nav.controls_expanded
                     || !self.nav.query.is_empty()

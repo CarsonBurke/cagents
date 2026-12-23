@@ -218,6 +218,9 @@ pub enum FocusedPane {
     /// and terminal programs use too, as
     /// `AppSettings::terminal_takes_shell_shortcuts` has it.
     Terminal { shell_first: bool },
+    /// A terminal whose Find field holds the keyboard, so that its process
+    /// gets no keys.
+    TerminalFind { shell_first: bool },
     /// A pull request review pane.
     Review,
     /// A native chat composer and transcript.
@@ -757,41 +760,95 @@ pub fn shortcut_keys(action: GlobalShortcut, shortcuts: &KeyboardShortcuts) -> &
 /// written and as they parse. Everywhere but a terminal that comes first they
 /// are the chords bound to it, whichever panes the action's scope covers.
 ///
-/// Such a terminal keeps the default chords its shell uses. Its own Find
-/// would then have none left, so there `Ctrl+Shift+F` finds in the terminal,
-/// as it does in other terminal emulators, rather than searching projects.
+/// Such a terminal keeps the default chords its shell uses. When that leaves
+/// its own Find none of them, `Ctrl+Shift+F` finds in the terminal, as it
+/// does in other terminal emulators, rather than searching projects.
 pub fn chords_in<'a>(
     action: GlobalShortcut,
     shortcuts: &'a KeyboardShortcuts,
     focused: FocusedPane,
 ) -> impl Iterator<Item = (&'a str, ShortcutBinding)> {
     let shell_first = focused == (FocusedPane::Terminal { shell_first: true });
-    let bound = move |action| {
-        shortcut_keys(action, shortcuts)
-            .iter()
-            .filter_map(|chord| Some((chord.as_str(), parse_shortcut(chord).ok()?)))
-            .filter(move |(_, binding)| {
-                !(shell_first && binding.shells_use() && is_built_in(action, *binding))
-            })
-    };
-    // The project search chord Find takes over, while it has none of its own.
-    let lends_search = shell_first
+    let lends_find = (shell_first || focused == (FocusedPane::TerminalFind { shell_first: true }))
         && matches!(
             action,
             GlobalShortcut::FindInPane | GlobalShortcut::FocusProjectSearch
         )
-        && bound(GlobalShortcut::FindInPane).next().is_none();
-    let lent = move |binding: ShortcutBinding| {
-        lends_search && is_built_in(GlobalShortcut::FocusProjectSearch, binding)
-    };
-    let borrowed = (lends_search && action == GlobalShortcut::FindInPane)
-        .then(|| bound(GlobalShortcut::FocusProjectSearch))
+        && shell_keeps_find(shortcuts);
+    let bound = parsed_chords(action, shortcuts).filter(move |(_, binding)| {
+        !(shell_first && yields_to_shell(action, *binding))
+            && !(lends_find
+                && action == GlobalShortcut::FocusProjectSearch
+                && is_built_in(action, *binding))
+    });
+    let lent = (lends_find && action == GlobalShortcut::FindInPane)
+        .then(|| parsed_chords(GlobalShortcut::FocusProjectSearch, &BUILT_IN_SHORTCUTS))
         .into_iter()
         .flatten()
-        .filter(move |(_, binding)| lent(*binding));
-    bound(action)
-        .filter(move |(_, binding)| action != GlobalShortcut::FocusProjectSearch || !lent(*binding))
-        .chain(borrowed)
+        .filter(move |(_, binding)| {
+            GLOBAL_SHORTCUT_DESCRIPTORS.iter().all(|descriptor| {
+                descriptor.action == GlobalShortcut::FocusProjectSearch
+                    || !descriptor.scope.applies_to(focused)
+                    || parsed_chords(descriptor.action, shortcuts).all(|(_, held)| held != *binding)
+            })
+        });
+    bound.chain(lent)
+}
+
+/// The chords bound to `action`, as they are written and as they parse.
+fn parsed_chords(
+    action: GlobalShortcut,
+    shortcuts: &KeyboardShortcuts,
+) -> impl Iterator<Item = (&str, ShortcutBinding)> {
+    shortcut_keys(action, shortcuts)
+        .iter()
+        .filter_map(|chord| Some((chord.as_str(), parse_shortcut(chord).ok()?)))
+}
+
+/// Whether a terminal that comes first receives `action`'s chord `binding`: a
+/// default that shells use too, rather than one the person bound.
+fn yields_to_shell(action: GlobalShortcut, binding: ShortcutBinding) -> bool {
+    binding.shells_use() && is_built_in(action, binding)
+}
+
+/// Whether a terminal that comes first takes every chord Find has. One the
+/// person left without any is to have none there either.
+fn shell_keeps_find(shortcuts: &KeyboardShortcuts) -> bool {
+    let mut chords = parsed_chords(GlobalShortcut::FindInPane, shortcuts).peekable();
+    chords.peek().is_some()
+        && chords.all(|(_, binding)| yields_to_shell(GlobalShortcut::FindInPane, binding))
+}
+
+/// `shortcuts` as they are while `focused` has focus, for controls that show
+/// several actions' chords: see [`chords_in`].
+pub fn shortcuts_in(
+    shortcuts: &KeyboardShortcuts,
+    focused: FocusedPane,
+) -> std::borrow::Cow<'_, KeyboardShortcuts> {
+    if !matches!(
+        focused,
+        FocusedPane::Terminal { shell_first: true }
+            | FocusedPane::TerminalFind { shell_first: true }
+    ) {
+        return std::borrow::Cow::Borrowed(shortcuts);
+    }
+    let mut here = shortcuts.clone();
+    for descriptor in GLOBAL_SHORTCUT_DESCRIPTORS {
+        let bound = shortcut_keys(descriptor.action, shortcuts);
+        let works = chords_in(descriptor.action, shortcuts, focused)
+            .map(|(chord, _)| chord.to_owned())
+            .collect::<Vec<_>>();
+        // An action's place in the table is that of the chords it reads.
+        if works != bound
+            && let Some(index) = shortcuts
+                .actions()
+                .iter()
+                .position(|chords| std::ptr::eq(chords.as_slice(), bound))
+        {
+            here.set_action(index, works);
+        }
+    }
+    std::borrow::Cow::Owned(here)
 }
 
 /// Whether `binding` is one of `action`'s built-in chords, rather than one
@@ -1354,11 +1411,19 @@ fn global_shortcut_event_descriptor(
         key,
         modified_key,
         physical_key,
+        location,
         modifiers,
         ..
     } = event
     else {
         return None;
+    };
+    // Of a keypad key, only `modified_key` heeds Num Lock: `key` calls its 9
+    // PageUp either way, and Ctrl+9 there is no Ctrl+PageUp.
+    let key = if *location == keyboard::Location::Numpad {
+        modified_key
+    } else {
+        key
     };
     // Try every eligible base-key binding before considering the symbol
     // produced by Shift (for example 1 versus !).

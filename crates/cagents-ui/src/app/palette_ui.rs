@@ -2168,7 +2168,8 @@ impl Cagents {
         if let Some(pick) = self.palette.slot_pick {
             return self.slot_pick_palette_entries(pick, live_status);
         }
-        let focused_pane = self.focused_pane();
+        // The palette covers the pane its commands go to.
+        let focused_pane = self.pane_in_use();
         let mut entries: Vec<_> = workspace_widget::GLOBAL_SHORTCUT_DESCRIPTORS
             .iter()
             // The palette is open already, and lists the saved commands

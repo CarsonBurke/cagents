@@ -544,8 +544,14 @@ mod tests {
         assert!(!opened(&app), "Ctrl+F is the shell's");
         drop(app.update(find(Modifiers::CTRL | Modifiers::SHIFT)));
         assert!(opened(&app), "Ctrl+Shift+F finds in the terminal");
-        // The field has the keyboard now, so nothing is left to the shell.
-        assert_eq!(app.focused_pane(), workspace_widget::FocusedPane::Other);
+        // The field has the keyboard now, so nothing is left to the shell,
+        // and the chord that opened it stays the terminal's.
+        assert_eq!(
+            app.focused_pane(),
+            workspace_widget::FocusedPane::TerminalFind { shell_first: true }
+        );
+        drop(app.update(find(Modifiers::CTRL | Modifiers::SHIFT)));
+        assert!(!app.sidebar_state.search_focused());
         drop(app.handle_terminal_find(Action::Close(card)));
 
         app.settings.terminal_takes_shell_shortcuts = false;
@@ -554,6 +560,45 @@ mod tests {
             opened(&app),
             "Ctrl+F is cagents' once the shell comes second"
         );
+    }
+
+    /// A chord is left to the shell only while the shell would get it.
+    #[test]
+    fn a_terminal_that_takes_no_keys_leaves_the_chords_to_the_app() {
+        use crate::sidebar::SidebarAction;
+        use workspace_widget::{FocusedPane, GlobalShortcut};
+
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        app.cards.insert(
+            card,
+            CardRuntime::Terminal(super::super::tests::unconnected_surface(
+                directory.path(),
+                TerminalId::new(),
+            )),
+        );
+        let terminal = FocusedPane::Terminal { shell_first: true };
+        assert_eq!(app.focused_pane(), terminal);
+
+        if !app.sidebar_state.controls_expanded() {
+            drop(app.update(Message::Sidebar(SidebarAction::ToggleControls)));
+        }
+        drop(app.update(Message::Sidebar(SidebarAction::SearchFocused(true))));
+        assert_eq!(
+            app.focused_pane(),
+            FocusedPane::Other,
+            "typing in the sidebar"
+        );
+        drop(app.update(Message::Sidebar(SidebarAction::ToggleControls)));
+        assert_eq!(app.focused_pane(), terminal, "the search has gone");
+
+        drop(
+            app.run_workspace_command(GlobalShortcut::CommandPalette, keyboard::Modifiers::empty()),
+        );
+        assert!(app.pane_content_inputs_blocked(card));
+        assert_eq!(app.focused_pane(), FocusedPane::Other, "behind the palette");
+        assert_eq!(app.pane_in_use(), terminal, "which lists what runs there");
     }
 
     #[test]

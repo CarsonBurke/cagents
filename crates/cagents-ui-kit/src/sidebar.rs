@@ -3613,6 +3613,8 @@ pub struct SidebarState {
     /// A press asked to fold In progress, and the fold waits on a probe of
     /// where keyboard focus is; see [`Self::toggle_in_progress`].
     in_progress_fold_pending: bool,
+    /// Whether the search field holds the keyboard, as it last reported.
+    search_focused: bool,
     /// The pane workspace focus names, as the application last reported it.
     focused_card: Option<CardId>,
     /// The pane row the Attention list draws as current: the row of the
@@ -3796,6 +3798,8 @@ pub enum SidebarAction {
     /// The pointer came over the project list, or left it. See
     /// [`SidebarState::hover_list`].
     ListHover(bool),
+    /// The search field took the keyboard, or lost it.
+    SearchFocused(bool),
     /// Folds or unfolds the Attention list's "In progress" section.
     ToggleInProgress,
     /// Shows or hides the search controls. Hiding them returns the keyboard

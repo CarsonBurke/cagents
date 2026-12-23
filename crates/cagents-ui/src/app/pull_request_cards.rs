@@ -234,29 +234,51 @@ impl Cagents {
         self.apply_pull_request_review(card, action)
     }
 
-    /// The kind of the focused pane, which decides which shortcut scopes
-    /// apply. A terminal counts as focused exactly when it is the one its own
-    /// widget forwards keys from, so a chord its scope leaves to the terminal
-    /// always reaches one.
+    /// The kind of the pane the keyboard is in, which decides which shortcut
+    /// scopes apply. A terminal counts as one exactly when its own widget
+    /// forwards keys, so a chord its scope leaves to the terminal always
+    /// reaches one: not while the palette, a dialog or the pane's inspector
+    /// covers it, nor while the sidebar's search has the keyboard.
+    pub(super) fn focused_pane(&self) -> workspace_widget::FocusedPane {
+        let pane = self.pane_in_use();
+        let elsewhere = matches!(pane, workspace_widget::FocusedPane::Terminal { .. })
+            && (self.sidebar_state.search_focused()
+                || self
+                    .workspace
+                    .focused()
+                    .is_some_and(|card| self.pane_content_inputs_blocked(card)));
+        if elsewhere {
+            workspace_widget::FocusedPane::Other
+        } else {
+            pane
+        }
+    }
+
+    /// The kind of the focused pane whatever covers it, which is where the
+    /// keyboard returns.
     ///
     /// A terminal that has ended, or is closing, is read-only and forwards
-    /// nothing, and one whose Find field holds the keyboard forwards nothing
-    /// either, so each counts as any other pane.
-    pub(super) fn focused_pane(&self) -> workspace_widget::FocusedPane {
+    /// nothing, so it counts as any other pane.
+    pub(super) fn pane_in_use(&self) -> workspace_widget::FocusedPane {
         let Some(card) = self.workspace.focused() else {
             return workspace_widget::FocusedPane::None;
         };
         match self.cards.get(&card) {
             Some(CardRuntime::Terminal(_))
-                if self.ended_terminal(card).is_none()
-                    && !self.terminal_close_pending(card)
-                    && !self
-                        .terminal_ui
-                        .find
-                        .get(&card)
-                        .is_some_and(|find| find.open && find.focused) =>
+                if self.ended_terminal(card).is_none() && !self.terminal_close_pending(card) =>
             {
-                self.live_terminal_pane()
+                let finding = self
+                    .terminal_ui
+                    .find
+                    .get(&card)
+                    .is_some_and(|find| find.open && find.focused);
+                if finding {
+                    workspace_widget::FocusedPane::TerminalFind {
+                        shell_first: self.settings.terminal_takes_shell_shortcuts,
+                    }
+                } else {
+                    self.live_terminal_pane()
+                }
             }
             Some(CardRuntime::Chat(_)) => workspace_widget::FocusedPane::Chat,
             Some(CardRuntime::PullRequests(_)) => workspace_widget::FocusedPane::Review,
@@ -290,6 +312,24 @@ impl Cagents {
             &self.settings.keyboard_shortcuts,
             self.focused_pane(),
         )
+    }
+
+    /// [`Self::shortcut_tip`] under the action's own name.
+    pub(super) fn shortcut_action_tip(
+        &self,
+        action: workspace_widget::GlobalShortcut,
+    ) -> crate::interaction::RichTip<'static> {
+        self.shortcut_tip(action, workspace_widget::shortcut_descriptor(action).label)
+    }
+
+    /// The tooltip of a control named `label` that runs `action`, with the
+    /// chord that runs it now.
+    pub(super) fn shortcut_tip(
+        &self,
+        action: workspace_widget::GlobalShortcut,
+        label: impl Into<Cow<'static, str>>,
+    ) -> crate::interaction::RichTip<'static> {
+        crate::interaction::RichTip::new(label).shortcut_maybe(self.shortcut_here(action))
     }
 
     /// [`Self::handle_pull_request_review`] without the modal gate, for

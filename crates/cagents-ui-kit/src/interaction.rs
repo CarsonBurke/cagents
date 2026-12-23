@@ -394,6 +394,10 @@ pub fn latin_key(
         .map(|key| key.to_ascii_lowercase())
 }
 
+/// The text size step a press asks for, by what the key types. Where a layout
+/// types no ASCII character with the key a US one has `=`, `-` or `0` on, as
+/// AZERTY types `à`, the key's place counts instead. One that types another,
+/// such as Dvorak's `[`, is that chord: Escape to a terminal's program.
 pub fn font_zoom_chord(
     key: &cosmic::iced::keyboard::Key,
     physical: cosmic::iced::keyboard::key::Physical,
@@ -406,12 +410,18 @@ pub fn font_zoom_chord(
     if !crate::settings::primary_alone(modifiers.control(), modifiers.alt(), modifiers.logo()) {
         return None;
     }
+    let physical = match key.as_ref() {
+        Key::Character(typed) if typed.is_ascii() => None,
+        _ => Some(physical),
+    };
     match (key.as_ref(), physical) {
-        (Key::Character("=" | "+"), _) | (_, Physical::Code(Code::Equal)) => Some(1),
-        (Key::Character("-"), _) | (_, Physical::Code(Code::Minus)) if !modifiers.shift() => {
+        (Key::Character("=" | "+"), _) | (_, Some(Physical::Code(Code::Equal))) => Some(1),
+        (Key::Character("-"), _) | (_, Some(Physical::Code(Code::Minus))) if !modifiers.shift() => {
             Some(-1)
         }
-        (Key::Character("0"), _) | (_, Physical::Code(Code::Digit0)) if !modifiers.shift() => {
+        (Key::Character("0"), _) | (_, Some(Physical::Code(Code::Digit0)))
+            if !modifiers.shift() =>
+        {
             Some(0)
         }
         _ => None,

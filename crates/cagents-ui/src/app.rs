@@ -2113,7 +2113,7 @@ impl Application for Cagents {
             sidebar_mode,
             self.settings.sidebar_width,
             self.modal_is_open(),
-            &self.settings.keyboard_shortcuts,
+            &workspace_widget::shortcuts_in(&self.settings.keyboard_shortcuts, self.focused_pane()),
             sidebar::WindowCorner {
                 rounded: !self.window_corners_sharp(),
                 controls: self.window_controls(),

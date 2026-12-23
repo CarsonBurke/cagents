@@ -934,7 +934,11 @@ pub(super) fn search<'a>(state: &'a SidebarState, modal_open: bool) -> Element<'
             ));
         }
     }
-    RowInteraction::search(input.id(search_focus_id()).into(), !modal_open)
+    RowInteraction::search(
+        input.id(search_focus_id()).into(),
+        !modal_open,
+        state.search_focused,
+    )
 }
 
 pub(super) fn body<'a>(
