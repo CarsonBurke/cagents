@@ -1,9 +1,23 @@
 # Notifications
 
+cagents alerts you when an agent finishes, fails or needs an answer in the
+background, even with every window closed. On Linux, click an alert to open its
+conversation. Opening a request never approves it.
+
+Choose what you are alerted to under **Settings → Notifications**, and use
+**Send test notification** there to check that your desktop shows them. For
+alerts on your phone, use [ntfy](#phone-alerts-through-ntfy) or
+[the cagents app](#phone-alerts-through-the-cagents-app).
+
+On a Mac, alerts come from Script Editor, and clicking one opens Script Editor
+rather than the conversation. If none appear, allow Script Editor under
+**System Settings → Notifications**.
+
+## What desktop notifications show
+
 The daemon owns desktop delivery and the attention journal. Windows share that
 attention and report which conversation is being viewed; opening a notice uses
-its exact session, review or automation identity. Opening an approval request
-never approves it.
+its exact session, review or automation identity.
 
 By default, desktop notifications show the provider and folder with a concise
 outcome. In Settings → Notifications, **Show what was said** opts in to the
@@ -30,6 +44,8 @@ reasoning and raw tool output, remove control sequences and bound the excerpt to
 240 characters. A code-only response keeps a short code excerpt. Request previews
 never include secret field values. Observed CLI sessions can supply a conversation
 name; cagents does not scrape their terminal screens for notification text.
+
+## How desktop notifications are delivered
 
 Updates from one conversation coalesce briefly before desktop delivery; continuous
 updates wait at most two seconds. Unrelated conversations have independent

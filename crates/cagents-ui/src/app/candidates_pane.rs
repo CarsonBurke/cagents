@@ -159,6 +159,26 @@ impl Cagents {
         Task::batch([layout, opened, shown, page])
     }
 
+    /// Why the window can't go yet without losing feedback written on a
+    /// candidate. Turned off, candidates are nowhere to send it from.
+    pub(super) fn feedback_close_blocker(&self) -> Option<&'static str> {
+        self.candidates_enabled()
+            .then(|| self.candidates_ui.draft_close_blocker())
+            .flatten()
+    }
+
+    /// Shows the unsent feedback where it was written.
+    pub(super) fn return_to_feedback(&mut self) -> Task<Message> {
+        let Some(candidate) = self.candidates_ui.unsent_candidates().next() else {
+            return self.open_candidates(None);
+        };
+        let open = self.open_candidates(Some(candidate));
+        Task::batch([
+            open,
+            self.update_candidates_ui(Action::Page(PageAction::FocusUnsent)),
+        ])
+    }
+
     /// Reads what the view shows when it comes on screen.
     pub(super) fn candidates_shown(&mut self) -> Task<Message> {
         if !self.candidates_enabled() {
@@ -342,9 +362,9 @@ impl Cagents {
                 warning,
             } => {
                 let notice = if warning {
-                    TransientNotice::warning(text)
+                    TransientNotice::warning(Raised::Asked, text)
                 } else {
-                    TransientNotice::success(text)
+                    TransientNotice::success(Raised::Asked, text)
                 };
                 self.status = Some(match details {
                     Some(details) => notice.with_details(details),
@@ -533,6 +553,7 @@ impl Cagents {
                     }
                     None => {
                         self.status = Some(TransientNotice::warning(
+                            Raised::Asked,
                             "The candidate was dismissed; its worktree isn’t open in this window, so it was kept",
                         ));
                         Task::none()
@@ -580,6 +601,7 @@ impl Cagents {
             .map(|project| project.id)
         else {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "Open the candidate’s project in this window to open its pull request",
             ));
             return Task::none();
@@ -967,6 +989,52 @@ mod tests {
         assert_eq!(app.candidates_ui.page().map(|page| page.id()), Some(id));
         drop(app.update_candidates_ui(Action::Back));
         assert!(app.candidates_ui.page().is_none());
+    }
+
+    /// Only the window has feedback that isn't sent, so neither closing it
+    /// nor an update takes it without asking.
+    #[test]
+    fn closing_the_window_asks_about_feedback_that_is_not_sent() {
+        use cosmic::iced::widget::text_editor;
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.settings.candidates_enabled = true;
+        let window = window::Id::unique();
+        app.core.set_main_window_id(Some(window));
+        let id = CandidateId::from(uuid::Uuid::from_u128(7));
+        drop(app.open_candidates(Some(id)));
+        assert_eq!(app.draft_blocker(), None);
+        drop(app.update_candidates_ui(Action::Page(PageAction::Compose(
+            text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(
+                "Split this function".into(),
+            ))),
+        ))));
+        drop(app.update_candidates_ui(Action::Back));
+        assert!(app.draft_blocker().is_some());
+        assert_eq!(app.window_update_blocker(), app.draft_blocker());
+
+        drop(app.update(Message::WindowCloseRequested(window)));
+        assert_eq!(app.dialogs.transient_work_close, Some(window));
+        drop(app.update(Message::ReturnToFeedbackBeforeClose));
+        assert_eq!(app.dialogs.transient_work_close, None);
+        let page = app
+            .candidates_ui
+            .page()
+            .expect("the page it was written on");
+        assert_eq!(page.id(), id);
+        assert_eq!(page.composer_text().trim(), "Split this function");
+
+        drop(app.update(Message::WindowCloseRequested(window)));
+        let asked = app.dialogs.automation_close_generation;
+        drop(app.update(Message::DiscardFeedbackAndClose(asked - 1)));
+        assert_eq!(
+            app.dialogs.transient_work_close,
+            Some(window),
+            "an answer to an earlier question discards nothing"
+        );
+        drop(app.update(Message::DiscardFeedbackAndClose(asked)));
+        assert_eq!(app.dialogs.transient_work_close, None);
+        assert_eq!(app.draft_blocker(), None);
+        assert_eq!(app.window_update_blocker(), None);
     }
 
     /// The list opens on pull requests. Another choice stays when the pane is

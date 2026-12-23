@@ -8,7 +8,8 @@
 
 pub mod commands;
 pub mod git;
-#[cfg(any(feature = "host", feature = "ui"))]
+// The CLI links it for the phone's bridge; its tests run in the other lanes.
+#[cfg(any(feature = "host", feature = "ui", not(test)))]
 pub mod github;
 pub mod github_identity;
 #[doc(hidden)]

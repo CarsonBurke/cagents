@@ -751,7 +751,7 @@ impl Cagents {
             return Some("Project removal is already in progress.".into());
         }
         self.project_has_unsaved_editors(project)
-            .then(|| "Save or close this project's unsaved editor buffers first.".into())
+            .then(|| "Save or close the files with unsaved changes in this project first.".into())
             .or_else(|| self.project_review_checkout_blocker(project))
     }
 
@@ -859,7 +859,7 @@ impl Cagents {
         consent: Consent,
     ) -> Task<Message> {
         if let Some(reason) = self.selected_worktree_deletion_blocker(project, worktree) {
-            self.status = Some(TransientNotice::warning(reason));
+            self.status = Some(TransientNotice::warning(Raised::Asked, reason));
             return Task::none();
         }
         let Some(target) = self.project_target(project, Some(worktree)) else {
@@ -1032,6 +1032,7 @@ impl Cagents {
                 if self.project_ui.close_started[&project].elapsed() > Duration::from_secs(45) {
                     self.project_ui.close_failed.insert(project);
                     self.status = Some(TransientNotice::error(
+                        Raised::Asked,
                         "A project session did not finish starting. Retry removal after resolving its card.",
                     ));
                     return Task::none();
@@ -1087,9 +1088,12 @@ impl Cagents {
             .sidebar_model
             .project(project)
             .map_or("This project", |row| row.name.as_str());
-        TransientNotice::warning(format!(
-            "{name} was closed in another window. Save or discard the changes in its open files, or resolve their file warnings, to finish closing it here."
-        ))
+        TransientNotice::warning(
+            Raised::Background,
+            format!(
+                "{name} was closed in another window. Save or discard the changes in its open files, or resolve their file warnings, to finish closing it here."
+            ),
+        )
     }
 
     /// Read while the group deletion dialog is drawn; see
@@ -1236,7 +1240,7 @@ impl Cagents {
         // An accepted checkout can begin after session census but before this
         // callback. Keep its owner and the committed close pending until it settles.
         if let Some(reason) = self.project_review_checkout_blocker(id) {
-            self.status = Some(TransientNotice::warning(reason));
+            self.status = Some(TransientNotice::warning(Raised::Asked, reason));
             return Task::none();
         }
         let Some(repository) = self.project_ui.closing.remove(&id) else {
@@ -1445,6 +1449,7 @@ impl Cagents {
             .cloned()
         else {
             self.status = Some(TransientNotice::error(
+                Raised::Asked,
                 "The selected editor is no longer available.",
             ));
             return Task::none();
@@ -1525,9 +1530,11 @@ impl Cagents {
                     Err(error) => {
                         self.project_ui.close_failed.insert(project);
                         self.status = Some(
-                            TransientNotice::error("Could not finish removing project")
-                                .with_workspace_error(error)
-                                .answering_request_if(self.project_cleanup_requested_here(project)),
+                            TransientNotice::error(
+                                Raised::asked_if(self.project_cleanup_requested_here(project)),
+                                "Could not finish removing project",
+                            )
+                            .with_workspace_error(error),
                         );
                     }
                 }
@@ -1546,10 +1553,10 @@ impl Cagents {
                     }
                     if running.started_at.elapsed() > Duration::from_secs(45) {
                         let reason = "A terminal or chat did not finish starting; close or retry its card, then retry deletion.".to_owned();
-                        self.status = Some(TransientNotice::error(format!(
-                            "Could not delete {}: {reason}",
-                            target.label
-                        )));
+                        self.status = Some(TransientNotice::error(
+                            Raised::Asked,
+                            format!("Could not delete {}: {reason}", target.label),
+                        ));
                         if let Some(id) = target.worktree
                             && let Some(deletion) = self.project_ui.deletions.get_mut(&id)
                         {
@@ -1578,7 +1585,15 @@ impl Cagents {
                     }
                     self.project_ui.editors = editors;
                 }
-                Err(error) => self.status = Some(TransientNotice::warning(error)),
+                Err(error) => {
+                    self.status = Some(
+                        TransientNotice::warning(
+                            Raised::Background,
+                            "Couldn't look up the editors installed on this computer.",
+                        )
+                        .with_details(error),
+                    )
+                }
             },
             Action::AvatarLoaded {
                 owner,
@@ -1804,6 +1819,7 @@ impl Cagents {
                             return self.open_clicked_link(url);
                         }
                         self.status = Some(TransientNotice::warning(
+                            Raised::Asked,
                             "No GitHub repository URL is available yet. Sign in with gh auth login, or wait for the repository to finish loading.",
                         ));
                     }
@@ -1842,17 +1858,19 @@ impl Cagents {
                     .filter(|project| project.repository == removal.repository)
                 else {
                     self.status = Some(TransientNotice::warning(
+                        Raised::Asked,
                         "The project changed. Try removing it again.",
                     ));
                     return self.project_dialog_closed();
                 };
                 if let Some(reason) = self.project_review_checkout_blocker(project_id) {
-                    self.status = Some(TransientNotice::warning(reason));
+                    self.status = Some(TransientNotice::warning(Raised::Asked, reason));
                     return self.project_dialog_closed();
                 }
                 if self.project_has_unsaved_editors(project_id) {
                     self.status = Some(TransientNotice::warning(
-                        "Save or close this project's unsaved editor buffers before removing it.",
+                        Raised::Asked,
+                        "Save or close the files with unsaved changes in this project before removing it.",
                     ));
                     return self.project_dialog_closed();
                 }
@@ -1960,6 +1978,7 @@ impl Cagents {
                     match error {
                         ProjectRemovalError::ChannelsChanged { registry, channels } => {
                             self.status = Some(TransientNotice::warning(
+                                Raised::Asked,
                                 "The project's channels changed. Review them before removing the project.",
                             ));
                             if channels.is_some()
@@ -1984,9 +2003,8 @@ impl Cagents {
                         }
                         ProjectRemovalError::Failed(error) => {
                             self.status = Some(
-                                TransientNotice::error("Could not remove project")
-                                    .with_workspace_error(error)
-                                    .answering_request(),
+                                TransientNotice::error(Raised::Asked, "Could not remove project")
+                                    .with_workspace_error(error),
                             );
                         }
                     }
@@ -2091,10 +2109,10 @@ impl Cagents {
                     return self.ask_worktree_deletion(target);
                 }
                 if let Some(blocker) = self.worktree_deletion_blocker(&target) {
-                    self.status = Some(TransientNotice::warning(format!(
-                        "Could not delete {}: {blocker}",
-                        target.label
-                    )));
+                    self.status = Some(TransientNotice::warning(
+                        Raised::Asked,
+                        format!("Could not delete {}: {blocker}", target.label),
+                    ));
                     if let Some(deletion) = self.project_ui.deletions.get_mut(&id) {
                         deletion.failure = Some(Failure::retry(blocker));
                     }
@@ -2123,12 +2141,14 @@ impl Cagents {
                         };
                         let reconfirm = failure.reconfirm;
                         self.status = Some(worktree_deletion::with_retrieval(
-                            TransientNotice::error(format!(
-                                "Could not delete {}: {}",
-                                target.label,
-                                failure.described()
-                            ))
-                            .answering_request(),
+                            TransientNotice::error(
+                                Raised::Asked,
+                                format!(
+                                    "Could not delete {}: {}",
+                                    target.label,
+                                    failure.described()
+                                ),
+                            ),
                             &self.project_ui.saved_work,
                         ));
                         if let Some(deletion) = target
@@ -2297,7 +2317,11 @@ impl Cagents {
             }
             Action::Finished(result) => {
                 if let Err(error) = result {
-                    self.status = Some(TransientNotice::error(error));
+                    self.status = Some(TransientNotice::failure(
+                        Raised::Asked,
+                        "Couldn't open that app.",
+                        error,
+                    ));
                 }
             }
         }
@@ -2520,7 +2544,7 @@ impl Cagents {
             };
             let deletion = self.project_ui.deletions.get_mut(&id).unwrap();
             if let Some(failure) = refusal {
-                self.status = Some(TransientNotice::warning(failure.described()));
+                self.status = Some(TransientNotice::warning(Raised::Asked, failure.described()));
                 deletion.failure = Some(failure);
                 self.sync_worktree_operation_rows();
                 continue;
@@ -2537,7 +2561,7 @@ impl Cagents {
         let Some(reason) = self.deleting_worktree_reason(directory) else {
             return false;
         };
-        self.status = Some(TransientNotice::warning(reason));
+        self.status = Some(TransientNotice::warning(Raised::Asked, reason));
         true
     }
 
@@ -2562,7 +2586,7 @@ impl Cagents {
         let Some(reason) = self.deleting_card_reason(card) else {
             return false;
         };
-        self.status = Some(TransientNotice::warning(reason));
+        self.status = Some(TransientNotice::warning(Raised::Asked, reason));
         true
     }
 
@@ -2593,6 +2617,7 @@ impl Cagents {
         };
         if self.project_ui.removing.contains_key(&project.repository) {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "Project removal is already in progress.",
             ));
             return Task::none();
@@ -2692,6 +2717,7 @@ impl Cagents {
         };
         if self.project_ui.removing.contains_key(repository) {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "Project removal is already in progress.",
             ));
             return Task::none();
@@ -2835,14 +2861,8 @@ impl Cagents {
 
     /// Hands focus back to whatever the dialog covered.
     fn project_dialog_closed(&mut self) -> Task<Message> {
-        let focus = self.nested_modal_focus_target().unwrap_or_else(|| {
-            self.workspace
-                .focused()
-                .map(|card| self.card_keyboard_focus(card))
-                .unwrap_or_else(|| widget::Id::new(TOOLBAR_FOCUS_ID))
-        });
         Task::batch([
-            iced::widget::operation::focus(focus).map(cosmic::Action::App),
+            self.focus_after_dialog(),
             self.lifecycle_sweep(),
             self.sync_chrome(),
         ])

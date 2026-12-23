@@ -52,6 +52,7 @@ pub mod file_icon;
 pub mod file_manager;
 #[doc(hidden)]
 pub mod fingerprint;
+pub mod github_markdown;
 pub mod image_clipboard;
 pub mod image_surface;
 pub mod input_trace;
@@ -88,6 +89,7 @@ mod sticky_tree;
 pub(crate) mod syntax_theme;
 pub mod tab_history;
 pub mod tab_strip;
+pub mod table_layout;
 pub mod text_selection;
 pub mod theme;
 #[cfg(test)]

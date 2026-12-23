@@ -763,16 +763,20 @@ pub(super) fn report(saved: &[(String, Saved)], branch: &BranchOutcome) -> Trans
     let deleted = match branch {
         BranchOutcome::DeletionFailed(error) => {
             return with_retrieval(
-                TransientNotice::warning(format!(
-                    "Worktree deleted, but its branch was kept: {}.",
-                    error.trim_end_matches('.')
-                )),
+                TransientNotice::warning(
+                    Raised::Asked,
+                    format!(
+                        "Worktree deleted, but its branch was kept: {}.",
+                        error.trim_end_matches('.')
+                    ),
+                ),
                 saved,
             );
         }
         BranchOutcome::Unknown => {
             return with_retrieval(
                 TransientNotice::warning(
+                    Raised::Asked,
                     "Worktree deleted, but cagents couldn't confirm that its branch was too.",
                 ),
                 saved,
@@ -794,7 +798,7 @@ pub(super) fn report(saved: &[(String, Saved)], branch: &BranchOutcome) -> Trans
             several.len()
         ),
     };
-    with_retrieval(TransientNotice::success(message), saved)
+    with_retrieval(TransientNotice::success(Raised::Asked, message), saved)
 }
 
 /// Adds how to get back what finished deletions saved, which no later notice

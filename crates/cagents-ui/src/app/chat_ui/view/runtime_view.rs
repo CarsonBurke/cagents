@@ -514,13 +514,19 @@ impl Runtime {
             {
                 Some((glyph, label))
             }
-            // The turn stays open on its background commands alone.
-            Some(Icon::AgentBackground) if snapshot.busy => Some((Icon::AgentBackground, label)),
+            // Commands go on in the background, with the turn open for them
+            // or beside the finished stamp, which alone would read as all
+            // being done.
+            Some(Icon::AgentBackground) => Some((Icon::AgentBackground, label)),
             // A recent failed task stays actionable even after the lead finishes.
             Some(Icon::Error) if children.failed > 0 => Some((Icon::Error, label)),
             // Nothing is asked of the reader, but the finished stamp alone
             // would read as everything being done.
             _ if children.on_background_work > 0 => Some((Icon::AgentBackground, label)),
+            // The turn's own failure is told by its notice.
+            Some(Icon::Error | Icon::UsageLimit) => self
+                .status_background()
+                .map(|background| (Icon::AgentBackground, background)),
             _ => None,
         }
     }
@@ -730,7 +736,7 @@ impl Runtime {
             None if plain == "Working"
                 && !self.snapshot.compacting
                 && !self.snapshot.stopping()
-                && self.snapshot.detail != chat::WAITING_ON_BACKGROUND_WORK
+                && !self.snapshot.waits_on_background_work()
                 && !self.snapshot.detail.is_empty() =>
             {
                 Some(self.snapshot.detail.as_str())
@@ -862,12 +868,22 @@ impl Runtime {
     /// How many waiting messages Send now would hand to the running turn:
     /// those the provider holds, where it can take them early, and not on
     /// their way back to the composer. Messages this app still holds, such
-    /// as follow-ups for a provider without a queue, cannot go early.
+    /// as follow-ups for a provider without a queue, cannot go early, unless
+    /// the turn was stopped and they wait for the reader.
     pub(in crate::app::chat_ui) fn send_now_count(&self) -> usize {
+        let held = if self.followups_wait_for_reader() {
+            self.followups
+                .iter()
+                .filter(|followup| !self.followup_sending(followup.id))
+                .count()
+        } else {
+            0
+        };
         if !self.snapshot.queue_can_go_early() {
-            return 0;
+            return held;
         }
-        self.snapshot
+        held + self
+            .snapshot
             .queued_messages
             .iter()
             .filter(|queued| {
@@ -878,10 +894,12 @@ impl Runtime {
             .count()
     }
 
-    /// Whether the provider holds what is queued for the reader, as a stop
-    /// or a refusal leaves it: no turn is running to send it when it ends.
+    /// Whether what is queued waits for the reader, as a stop or a refusal
+    /// leaves it: no turn is running to send it when it ends.
     pub(in crate::app::chat_ui) fn queue_held(&self) -> bool {
-        self.snapshot.capabilities.queue_holds && !self.snapshot.busy && self.send_now_count() > 0
+        (self.snapshot.capabilities.queue_holds || self.followups_wait_for_reader())
+            && !self.snapshot.busy
+            && self.send_now_count() > 0
     }
 
     /// Whether Send now can be asked for this moment: one already on its way
@@ -889,7 +907,8 @@ impl Runtime {
     /// the queue changes, and a turn being stopped takes nothing until it
     /// has.
     pub(in crate::app::chat_ui) fn can_send_now(&self) -> bool {
-        self.send_now_offered() && self.snapshot.send_now_askable()
+        self.send_now_offered()
+            && (self.snapshot.send_now_askable() || self.followups_wait_for_reader())
     }
 
     /// Whether the conversation can take what is queued at all: it is
@@ -1059,9 +1078,10 @@ impl Runtime {
         let tooltip: Cow<'_, str> = if transitioning {
             "Wait for the conversation to finish changing before sending queued messages.".into()
         } else if held {
+            let these = if one { "this one goes" } else { "these go" };
             format!(
-                "Send {it} to {provider} now, starting the next turn. A message you send goes \
-                 after {it}."
+                "Send {it} to {provider} now, starting the next turn. Or send another message, \
+                 and {these} with it."
             )
             .into()
         } else {
@@ -1152,27 +1172,33 @@ impl Runtime {
     /// The closing caption, its full time, and any `"runs again …"` clause
     /// for the inline Scheduled link, from one reading of the clock.
     pub(in crate::app::chat_ui) fn closing(&self) -> Option<(String, String, Option<String>)> {
-        let snapshot = &self.snapshot;
-        let idle = snapshot.activity() == crate::agent::ActivityState::Idle
-            || (self.silently_parked()
-                && !snapshot.busy
-                && !snapshot.waiting
-                && snapshot.requests.is_empty()
-                && !snapshot.is_working());
-        if snapshot.has_later
-            || !idle
-            || !snapshot.queued_messages.is_empty()
-            || self.queued.is_some()
-            || !self.followups.is_empty()
-            || self.sending()
-        {
+        // The sign-in it needs, or needed, already says how the turn ended.
+        if !self.settled() || self.auth_error().is_some() || self.unanswered().is_some() {
             return None;
         }
         let stamp = self.finished_stamp.as_ref()?;
         let caption = self.finished_outcome().caption(&stamp.when);
         // A chat the provider will run again by itself is not done.
-        let again = schedule::again(&snapshot.schedule, chat::now_ms().unwrap_or_default());
+        let again = schedule::again(&self.snapshot.schedule, chat::now_ms().unwrap_or_default());
         Some((caption, stamp.full.clone(), again))
+    }
+
+    /// Whether the newest turn has ended with nothing sent since.
+    pub(in crate::app::chat_ui) fn settled(&self) -> bool {
+        let snapshot = &self.snapshot;
+        // What a finished agent left running is said beside this.
+        let idle = snapshot.has_finished()
+            || (self.silently_parked()
+                && !snapshot.busy
+                && !snapshot.waiting
+                && snapshot.requests.is_empty()
+                && !snapshot.is_working());
+        !snapshot.has_later
+            && idle
+            && snapshot.queued_messages.is_empty()
+            && self.queued.is_none()
+            && self.followups.is_empty()
+            && !self.sending()
     }
 
     /// The answer the transcript ends on, when it is the agent's own text
@@ -1230,7 +1256,6 @@ impl Runtime {
         let mut actions = Vec::new();
         if again.is_some() {
             actions.push(crate::app::notice_surface_quiet_action(
-                severity,
                 "Scheduled",
                 "Show what is scheduled",
                 card_control_id(self.target.card, "unknown-outcome-scheduled"),
@@ -1246,21 +1271,9 @@ impl Runtime {
             let name = "Ask the agent to check its work, then carry on";
             // After the reader's own Stop, carrying on is the lesser choice.
             actions.push(if own_stop {
-                crate::app::notice_surface_quiet_action(
-                    severity,
-                    CHECK_AND_CONTINUE_LABEL,
-                    name,
-                    id,
-                    message,
-                )
+                crate::app::notice_surface_quiet_action(CHECK_AND_CONTINUE_LABEL, name, id, message)
             } else {
-                crate::app::notice_surface_action(
-                    severity,
-                    CHECK_AND_CONTINUE_LABEL,
-                    name,
-                    id,
-                    message,
-                )
+                crate::app::notice_surface_action(CHECK_AND_CONTINUE_LABEL, name, id, message)
             });
         }
         let notice_actions = match actions.len() {
@@ -1971,7 +1984,6 @@ impl Runtime {
             self.send_refusal(fresh_available).map(|(_, note)| note),
             true,
             None,
-            None,
             Vec::new(),
             1.0,
         )
@@ -1999,7 +2011,6 @@ impl Runtime {
         waiting_for_workspace: bool,
         send_refusal: Option<String>,
         provider_available: bool,
-        pane_title: Option<&str>,
         prompt_answering: Option<crate::prompt_answering_ui::SessionReview>,
         // Requests this conversation's agent made of the person outside its
         // provider's prompts, such as for scheduled work, drawn by the
@@ -2289,27 +2300,13 @@ impl Runtime {
                 reset_controls.as_ref(),
             ));
         }
-        // A chat's heading is the conversation's own name or nothing at all.
-        //
-        // It used to be followed by the newest system item's first line,
-        // pinned on every frame. That row was status narration of the kind
-        // this surface has been shedding: it cost the transcript a row
-        // whatever the provider had put in it, a reader could not act on it,
-        // and a genuine failure reaches them through the error surface
-        // further down. Notices are prose in the transcript now, beside the
-        // rest of what the session said.
-        //
-        // The pane's header names the pane, and a provider's name for its
-        // conversation becomes that name, so repeating it here stacked the
-        // same words twice. The heading stays only where it says something
-        // the header doesn't: a pane the user renamed, or the primary chat of
-        // a channel the user named.
-        let mut content: Vec<Element<'_, Message>> = snapshot
-            .title
-            .iter()
-            .filter(|title| !pane_title.is_some_and(|shown| names_same_pane(title, shown)))
-            .map(|title| -> Element<'_, Message> { design::heading(title.as_str()).into() })
-            .collect();
+        // The pane's tab says what the chat is called, so nothing here does: a
+        // heading could only repeat the tab, or the message it is a short form
+        // of, or call the chat something else. Nor is the newest notice pinned
+        // here. Notices are prose in the transcript, beside the rest of what
+        // the session said, and a genuine failure reaches the reader through
+        // the error surface further down.
+        let mut content: Vec<Element<'_, Message>> = Vec::new();
         if self.changes.open {
             content.push(self.changes_view(content_width));
         }
@@ -3049,6 +3046,28 @@ impl Runtime {
         // siblings but does not move their trees to new indices.
         // Only the transcript layer spans the pane; everything around it
         // keeps the reading column.
+        // A new chat with nothing said yet is the composer and where it
+        // starts, in the middle of the pane. An image opened from the draft
+        // needs the transcript's room, so the composer stands below it.
+        let mut place = place;
+        let scope = place.scope.take().filter(|_| selected.is_none());
+        let centred = scope.is_some()
+            && show_transcript
+            && self.nothing_said()
+            && self.image_viewer.is_none();
+        if let Some(scope) = scope {
+            content.push(self.new_chat_row(scope, transitioning));
+        }
+        let transcript_slot = if centred {
+            widget::Space::new().into()
+        } else {
+            transcript_slot
+        };
+        let body_height = if centred {
+            Length::Shrink
+        } else {
+            Length::Fill
+        };
         let transcript_last = content.is_empty();
         let above_slot: Element<'_, Message> =
             widget::column::with_children(above.into_iter().enumerate().map(|(index, child)| {
@@ -3090,7 +3109,7 @@ impl Runtime {
         let mut content = vec![
             widget::column![above_slot, transcript_slot, below_slot]
                 .align_x(Alignment::Center)
-                .height(Length::Fill)
+                .height(body_height)
                 .into(),
         ];
         let has_draft = self.composer_has_draft();
@@ -3327,6 +3346,7 @@ impl Runtime {
                     }
                     let picking = self.model_picker.is_some()
                         || self.account_picker
+                        || self.scope_picker.is_some()
                         || self.permission_picker;
                     // While dictating, Escape stops listening and keeps what
                     // was said, ahead of closing an image or interrupting
@@ -3840,7 +3860,12 @@ impl Runtime {
                 .map(|control| card_control_id(target.card, control)),
             ),
         );
-        let pane = widget::container(super::super::layout::pane(
+        let arrange = if centred {
+            super::super::layout::centred_pane
+        } else {
+            super::super::layout::pane
+        };
+        let pane = widget::container(arrange(
             // The first block holds the transcript, which runs on down to
             // the next block when it ends that one: see `transcript` above.
             widget::column::with_children(content.into_iter().enumerate().map(|(index, child)| {
@@ -3861,7 +3886,7 @@ impl Runtime {
                 }
             }))
             .align_x(Alignment::Center)
-            .height(Length::Fill)
+            .height(body_height)
             .width(Length::Fill)
             .into(),
             // Drawn a control's inset further out than the composer's glyphs,

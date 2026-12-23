@@ -1229,12 +1229,14 @@ impl Cagents {
                     }
                     tracing::warn!(%browser, ?control, message = %failure.message, details = failure.details, "an agent browser pane's hand-over failed");
                     self.status = Some(
-                        TransientNotice::error(match control {
-                            BrowserControl::Person => "Couldn't take over this page",
-                            _ => "Couldn't return this page",
-                        })
-                        .with_details(failure.cause())
-                        .answering_request(),
+                        TransientNotice::error(
+                            Raised::Asked,
+                            match control {
+                                BrowserControl::Person => "Couldn't take over this page",
+                                _ => "Couldn't return this page",
+                            },
+                        )
+                        .with_details(failure.cause()),
                     );
                 }
                 Task::none()
@@ -1639,8 +1641,10 @@ impl Cagents {
                 }
                 Err(error) => {
                     tracing::warn!(?card, %error, "browser command failed");
-                    self.status = Some(TransientNotice::error(
-                        "A browser operation failed".to_owned(),
+                    self.status = Some(TransientNotice::failure(
+                        Raised::Asked,
+                        BROWSER_ACTION_FAILED,
+                        error,
                     ));
                 }
             }
@@ -1668,8 +1672,10 @@ impl Cagents {
                 }
                 Err(error) => {
                     tracing::warn!(?card, %error, "browser command failed");
-                    self.status = Some(TransientNotice::error(
-                        "A browser operation failed".to_owned(),
+                    self.status = Some(TransientNotice::failure(
+                        Raised::Asked,
+                        BROWSER_ACTION_FAILED,
+                        error,
                     ));
                 }
             }

@@ -562,9 +562,9 @@ fn default_account_choice<'a>(
         _ => provider.label(),
     };
     let detail = if provider == Provider::Antigravity {
-        "Open chats keep their account."
+        "Automatic picks by what each account has left. An account you choose comes first, and others stand in only while it is out. Open chats keep their account."
     } else {
-        ""
+        "Automatic picks by what each account has left. An account you choose comes first, and others stand in only while it is out. A project with its own account keeps to it."
     };
     let selected = Some(
         choices
@@ -1138,7 +1138,7 @@ fn settings_category_controls<'a>(
                     )
                     .keywords("open default closed panel new panes hide all inspectors show inspectors by default inspector_open_by_default"),
                     setting_stepper(
-                        "Or drag its edge.",
+                        "In a wide pane. A narrower one gives it less. You can also drag its edge.",
                         &draft.inspector_width,
                         SettingsField::InspectorWidth,
                         Steps {
@@ -1576,7 +1576,8 @@ fn settings_category_controls<'a>(
     }
 }
 
-fn category_icon(category: SettingsCategory) -> Icon {
+/// The glyph a page of Settings goes by.
+pub fn category_icon(category: SettingsCategory) -> Icon {
     match category {
         SettingsCategory::Notifications => Icon::Attention,
         SettingsCategory::General => Icon::Settings,
@@ -2169,7 +2170,8 @@ fn shortcut_group(field: SettingsField) -> &'static str {
         | Action::OpenProject
         | Action::OpenSettings
         | Action::OpenWorktrees
-        | Action::OpenCandidates => "Navigation",
+        | Action::OpenCandidates
+        | Action::NextDecision => "Navigation",
         Action::ToggleTabFocus => "Editor",
         _ => "Panes",
     }

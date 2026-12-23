@@ -1,0 +1,96 @@
+//! One terminal's recovery, attachment and transcript.
+
+use super::*;
+
+pub(super) fn recover(
+    host: &SharedHost,
+    client_id: ClientId,
+    stream: &UnixStream,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let recovery = payload::<RecoverTerminal>(frame)?;
+    let recovered = super::super::terminal_recovery::answer(host, client_id, &recovery, stream)
+        .map_err(WireFailure::reply)?;
+    reply::<RecoverTerminal>(frame, proof, recovered, Vec::new())
+}
+
+pub(super) fn attach_checked(
+    host: &SharedHost,
+    client_id: ClientId,
+    stream: &UnixStream,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let attach = payload::<AttachCheckedTerminal>(frame)?;
+    let request = ClientRequest::Attach {
+        terminal_id: attach.terminal_id,
+        after_generation: attach.after_generation,
+        after_event_sequence: attach.after_event_sequence,
+    };
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    ensure_request_open(host, &request)?;
+    ensure_startup_recovery_request(host, &request)?;
+    crate::host::agent_execution::terminals::admit(host, client_id, &request)?;
+    crate::host::account_lifecycle::admit(host, &request)?;
+    crate::host::worktree_removal::admit(host, &request)?;
+    if request_abandoned(stream, true) {
+        return Err(WireFailure::Abandoned.reply());
+    }
+    let (response, extras, _) = attach_terminal_for_replay(
+        host,
+        client_id,
+        attach.terminal_id,
+        attach.after_generation,
+        attach.after_event_sequence,
+        Some(attach.worker),
+    )?;
+    let ServerResponse::Attached { terminal } = response else {
+        unreachable!("checked attachment uses the standard terminal replay")
+    };
+    reply::<AttachCheckedTerminal>(
+        frame,
+        proof,
+        AttachCheckedTerminalReply {
+            terminal,
+            worker: attach.worker,
+        },
+        extras,
+    )
+}
+
+pub(super) fn prepare_transcript(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+    pending_transcript: &mut Option<PendingTranscript>,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let request = frame
+        .decode_payload::<PrepareTerminalTranscript>()
+        .map_err(|_| {
+            ProtocolError::new(
+                ProtocolErrorCode::InvalidRequest,
+                "invalid terminal transcript request payload",
+                false,
+            )
+        })?;
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    let home = ClientRequest::DeviceOperation {
+        operation: crate::device_service::Operation::Home,
+    };
+    ensure_request_open(host, &home)?;
+    ensure_startup_recovery_request(host, &home)?;
+    crate::host::agent_execution::terminals::admit(host, client_id, &home)?;
+    let path = crate::terminal::transcript_path(request.terminal).filter(|path| path.is_absolute());
+    if let Some(pane) = request.pending_pane {
+        *pending_transcript = path.clone().map(|path| PendingTranscript {
+            pane,
+            terminal: request.terminal,
+            path,
+        });
+    }
+    reply::<PrepareTerminalTranscript>(frame, proof, path, Vec::new())
+}

@@ -699,15 +699,13 @@ pub(in crate::app) mod tests {
         );
         assert_eq!(
             app.selected_project_removal_blocker(project).as_deref(),
-            Some("Save or close this project's unsaved editor buffers first.")
+            Some("Save or close the files with unsaved changes in this project first.")
         );
         let review_blocker = app
             .selected_project_removal_blocker(reviewing)
             .expect("PR checkout reconciliation blocks project removal");
         assert!(
-            review_blocker.contains(
-                "Wait for checkout reconciliation to settle before closing or updating the window."
-            ),
+            review_blocker.contains("A pull request is still being checked out."),
             "{review_blocker}"
         );
         assert_eq!(app.selected_project_removal_blocker(idle), None);
@@ -918,10 +916,10 @@ impl Cagents {
                         })
                     }) =>
             {
-                self.status = Some(
-                    TransientNotice::warning("The main checkout can't be deleted.")
-                        .answering_gesture(),
-                );
+                self.status = Some(TransientNotice::warning(
+                    Raised::Asked,
+                    "The main checkout can't be deleted.",
+                ));
                 Task::none()
             }
             SelectionRow::Worktree(project_id, worktree_id) => {
@@ -1064,6 +1062,7 @@ impl Cagents {
             .any(|row| std::mem::discriminant(row) != std::mem::discriminant(&first))
         {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "Select only projects, worktrees, or channels to delete together.",
             ));
             return Task::none();
@@ -1095,7 +1094,7 @@ impl Cagents {
                 Task::batch([self.focus_sidebar_selection(), check])
             }
             Err(error) => {
-                self.status = Some(TransientNotice::warning(error));
+                self.status = Some(TransientNotice::warning(Raised::Asked, error));
                 Task::none()
             }
         }
@@ -1110,14 +1109,14 @@ impl Cagents {
             if let Some(confirmation) = confirmation {
                 self.dismiss_confirmation(confirmation);
             }
-            return dialog
-                .targets
-                .first()
-                .filter(|target| self.visible_sidebar_rows().contains(&target.row))
-                .map_or_else(Task::none, |target| {
-                    iced::widget::operation::focus(sidebar::selection_row_focus_id(target.row))
+            let visible = self.visible_sidebar_rows();
+            return match dialog.targets.first().map(|target| target.row) {
+                Some(row) if visible.contains(&row) => {
+                    iced::widget::operation::focus(sidebar::selection_row_focus_id(row))
                         .map(cosmic::Action::App)
-                });
+                }
+                _ => self.focus_after_dialog(),
+            };
         }
         if matches!(action, Action::CheckAgain) {
             let check = self.check_worktree_deletions(
@@ -1197,7 +1196,8 @@ impl Cagents {
             }
         }
         self.sidebar_state.clear_row_selection();
-        Task::batch(tasks)
+        // First, so a deletion that asks something keeps the keyboard.
+        Task::batch([self.focus_after_dialog(), Task::batch(tasks)])
     }
 
     /// Whether a selected worktree's review is still due or refused, so there

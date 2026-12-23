@@ -23,13 +23,13 @@ impl Tokens {
 }
 
 /// Rates in 1/10,000 microdollars per token, keeping fractions until presentation.
-struct Rates {
-    input: u64,
-    cached: u64,
-    write: u64,
-    output: u64,
+pub(super) struct Rates {
+    pub(super) input: u64,
+    pub(super) cached: u64,
+    pub(super) write: u64,
+    pub(super) output: u64,
 }
-fn rates(model: &str, tier: Option<&str>, long: bool) -> Option<Rates> {
+pub(super) fn rates(model: &str, tier: Option<&str>, long: bool) -> Option<Rates> {
     // Recognize dated snapshots without treating arbitrary model suffixes as aliases.
     let model = if model.len() > 11 && model.as_bytes()[model.len() - 11] == b'-' {
         let suffix = &model[model.len() - 10..];
@@ -48,11 +48,13 @@ fn rates(model: &str, tier: Option<&str>, long: bool) -> Option<Rates> {
         model
     };
     let (input, cached, write, output, long_context) = match model {
+        "gpt-6.3-astra" | "gpt-6.2-astra" => (80_000, 4_000, 100_000, 400_000, true),
         "gpt-6-astra" => (100_000, 10_000, 125_000, 500_000, true),
-        "gpt-6.1-sol" => (20_000, 1_000, 25_000, 100_000, true),
+        "gpt-6.2-sol" | "gpt-6.1-sol" => (20_000, 1_000, 25_000, 100_000, true),
         "gpt-6-sol" => (20_000, 2_000, 25_000, 100_000, true),
+        "gpt-6.1-terra" => (10_000, 500, 12_500, 50_000, true),
         "gpt-6-luna" => (1_000, 100, 1_250, 5_000, true),
-        "gpt-5.6" | "gpt-5.6-sol" => (40_000, 4_000, 50_000, 200_000, true),
+        "gpt-5.6" | "gpt-5.6-sol" => (50_000, 5_000, 62_500, 300_000, true),
         "gpt-5.6-terra" => (20_000, 2_000, 25_000, 120_000, true),
         "gpt-5.6-luna" => (2_000, 200, 2_500, 12_000, true),
         "gpt-5.5" => (50_000, 5_000, 50_000, 300_000, true),
@@ -64,14 +66,27 @@ fn rates(model: &str, tier: Option<&str>, long: bool) -> Option<Rates> {
     };
     let (numerator, denominator) = match tier {
         None | Some("default" | "standard") => (1, 1),
-        Some("fast" | "priority") if !matches!(model, "gpt-5.4-mini" | "gpt-5.4-nano") => (2, 1),
+        // No faster price is published for their long requests.
+        Some("fast" | "priority") if long && matches!(model, "gpt-5.4" | "gpt-5.5") => {
+            return None;
+        }
+        Some("fast" | "priority") if model == "gpt-5.5" => (5, 2),
+        Some("fast" | "priority") if model != "gpt-5.4-nano" => (2, 1),
+        Some("flex")
+            if matches!(
+                model,
+                "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-5.3-codex"
+            ) =>
+        {
+            return None;
+        }
         Some("flex" | "batch") if model != "gpt-5.3-codex" => (1, 2),
+        // GPT-6.2 Astra and Sol have a promotional Ultrafast price with an end
+        // date, so a rate that ignores the date would become wrong unnoticed.
         Some("ultrafast") if model == "gpt-6.1-sol" || model == "gpt-6-astra" => (6, 1),
         _ => return None,
     };
-    let long = long
-        && long_context
-        && !(matches!(model, "gpt-5.4" | "gpt-5.5") && matches!(tier, Some("fast" | "priority")));
+    let long = long && long_context;
     Some(Rates {
         input: input * numerator / denominator * if long { 2 } else { 1 },
         cached: cached * numerator / denominator * if long { 2 } else { 1 },
@@ -202,6 +217,97 @@ mod tests {
             tracker.update(Some("gpt-6-luna"), Some("flex"), tokens(n, 0, n, 0), lunar);
         }
         assert_eq!(tracker.units, 5_000);
+    }
+    /// What a million each of ordinary input, cached input, cache writes and
+    /// output cost, in cents, against the published price table.
+    #[test]
+    fn codex_estimate_uses_the_published_price_of_each_model_and_tier() {
+        const MILLION: u64 = 1_000_000;
+        let cents = |model, tier, long| {
+            let rates = rates(model, tier, long)?;
+            Some([rates.input, rates.cached, rates.write, rates.output].map(|rate| rate / 100))
+        };
+        for (model, tier, long, expected) in [
+            ("gpt-6.3-astra", None, false, [800, 40, 1_000, 4_000]),
+            ("gpt-6.3-astra", None, true, [1_600, 80, 2_000, 6_000]),
+            (
+                "gpt-6.3-astra",
+                Some("fast"),
+                false,
+                [1_600, 80, 2_000, 8_000],
+            ),
+            ("gpt-6.2-astra", None, false, [800, 40, 1_000, 4_000]),
+            (
+                "gpt-6.2-astra",
+                Some("fast"),
+                true,
+                [3_200, 160, 4_000, 12_000],
+            ),
+            ("gpt-6.2-sol", None, false, [200, 10, 250, 1_000]),
+            ("gpt-6.2-sol", Some("fast"), false, [400, 20, 500, 2_000]),
+            ("gpt-6.1-terra", None, false, [100, 5, 125, 500]),
+            ("gpt-6.1-terra", None, true, [200, 10, 250, 750]),
+            ("gpt-6.1-terra", Some("fast"), false, [200, 10, 250, 1_000]),
+            ("gpt-5.6-sol", None, false, [500, 50, 625, 3_000]),
+            ("gpt-5.6", None, true, [1_000, 100, 1_250, 4_500]),
+            ("gpt-5.4-mini", Some("fast"), false, [150, 15, 150, 900]),
+        ] {
+            assert_eq!(
+                cents(model, tier, long),
+                Some(expected),
+                "{model} {tier:?} long={long}"
+            );
+        }
+        // Published without a cache-write price, and $12.50, $1.25 and $75 in Fast.
+        let fast = rates("gpt-5.5", Some("fast"), false).unwrap();
+        assert_eq!(
+            [fast.input, fast.cached, fast.output],
+            [125_000, 12_500, 750_000]
+        );
+        for (model, tier) in [
+            ("gpt-6.3-astra", "flex"),
+            ("gpt-6.2-astra", "flex"),
+            ("gpt-6.2-sol", "flex"),
+            ("gpt-6.3-astra", "ultrafast"),
+            ("gpt-6.2-astra", "ultrafast"),
+            ("gpt-6.2-sol", "ultrafast"),
+        ] {
+            assert!(rates(model, Some(tier), false).is_none(), "{model} {tier}");
+        }
+        for model in ["gpt-5.4", "gpt-5.5"] {
+            assert!(rates(model, None, true).is_some(), "{model}");
+            assert!(rates(model, Some("fast"), true).is_none(), "{model}");
+        }
+        // In 1/10,000 microdollars, which cents are too coarse for.
+        for (model, expected) in [
+            ("gpt-6-astra", [100_000, 10_000, 125_000, 500_000]),
+            ("gpt-6.1-sol", [20_000, 1_000, 25_000, 100_000]),
+            ("gpt-6-sol", [20_000, 2_000, 25_000, 100_000]),
+            ("gpt-6-luna", [1_000, 100, 1_250, 5_000]),
+            ("gpt-5.6-terra", [20_000, 2_000, 25_000, 120_000]),
+            ("gpt-5.6-luna", [2_000, 200, 2_500, 12_000]),
+        ] {
+            for (tier, half) in [(None, 1), (Some("flex"), 2), (Some("batch"), 2)] {
+                let rates = rates(model, tier, false).unwrap();
+                assert_eq!(
+                    [rates.input, rates.cached, rates.write, rates.output],
+                    expected.map(|rate| rate / half),
+                    "{model} {tier:?}"
+                );
+            }
+        }
+        assert_eq!(
+            cost(
+                Tokens {
+                    input: 3 * MILLION,
+                    cached_input: MILLION,
+                    cache_write_input: MILLION,
+                    output: MILLION,
+                },
+                rates("gpt-6.3-astra", None, false).unwrap(),
+            ),
+            Some(584_000 * u128::from(MILLION))
+        );
     }
     #[test]
     fn codex_estimate_keeps_previous_model_rates_when_fast_mode_changes() {

@@ -1395,6 +1395,8 @@ fn a_channel_deletion_names_the_agents_it_stops() {
         (ActivityState::Working, true),
         (ActivityState::Approval, true),
         (ActivityState::Question, true),
+        (ActivityState::Background, true),
+        (ActivityState::LeftRunning, false),
         (ActivityState::Idle, false),
         (ActivityState::Unknown, false),
     ] {

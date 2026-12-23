@@ -204,6 +204,38 @@ fn has_internal_jargon(lower: &str) -> bool {
         || lower.contains("do not delete recovery state")
 }
 
+/// Words of the machinery, which say nothing to someone who only updated.
+fn is_for_developers(lower: &str) -> bool {
+    has_internal_jargon(lower)
+        || [
+            "daemon",
+            "protocol",
+            "socket",
+            "os error",
+            "checkpoint",
+            "exit status",
+        ]
+        .iter()
+        .any(|word| lower.contains(word))
+        || lower
+            .split_whitespace()
+            .any(|word| word.trim_start_matches(['`', '"', '(']).starts_with('/'))
+}
+
+/// `text`, a worker's own account of a failure, led by what it is about where
+/// it doesn't say so itself.
+fn led_by_the_update(text: &str) -> String {
+    let lower = text.to_lowercase();
+    if ["update", "the update", "cagents "]
+        .iter()
+        .any(|lead| lower.starts_with(lead))
+    {
+        text.to_owned()
+    } else {
+        format!("Update failed: {text}")
+    }
+}
+
 /// Formats a failed or unverified update job for display, keeping internal
 /// census/lineage walls out of the headline and tucked behind on-demand
 /// disclosure.
@@ -245,7 +277,7 @@ pub(super) fn present_update_failure(job: &UpdateJob) -> UpdateNoticePresentatio
             );
             (summary, headline)
         };
-        let notice = TransientNotice::warning(headline.clone());
+        let notice = TransientNotice::warning(Raised::Asked, headline.clone());
         let record = UpdateNoticeRecord {
             version: job.version.clone(),
             headline,
@@ -266,7 +298,7 @@ pub(super) fn present_update_failure(job: &UpdateJob) -> UpdateNoticePresentatio
         let headline = format!(
             "{subject} couldn't reconnect every saved session. Original processes are still running."
         );
-        let notice = TransientNotice::warning(headline.clone());
+        let notice = TransientNotice::warning(Raised::Asked, headline.clone());
         let record = UpdateNoticeRecord {
             version: job.version.clone(),
             headline,
@@ -289,15 +321,23 @@ pub(super) fn present_update_failure(job: &UpdateJob) -> UpdateNoticePresentatio
 
     if !preserve_verbatim
         && (base.notice.message.len() > MAX_INLINE_UPDATE_NOTICE_BYTES
-            || has_internal_jargon(&base.notice.message.to_lowercase()))
+            || is_for_developers(&base.notice.message.to_lowercase()))
     {
-        let concise = if has_internal_jargon(&base.notice.message.to_lowercase()) {
-            format!("{subject} needs attention. Open details or the update log for diagnostics.")
+        let concise = if is_for_developers(&base.notice.message.to_lowercase()) {
+            match job.version.trim() {
+                "" => "Update failed: something went wrong.".to_owned(),
+                version => {
+                    format!("Update failed: something went wrong while updating to {version}.")
+                }
+            }
         } else {
-            first_sentence_or_clamped(&base.notice.message, MAX_INLINE_UPDATE_NOTICE_BYTES)
+            led_by_the_update(&first_sentence_or_clamped(
+                &base.notice.message,
+                MAX_INLINE_UPDATE_NOTICE_BYTES,
+            ))
         };
         let summary = concise.trim_end_matches('.').to_owned();
-        let notice = TransientNotice::error(concise.clone());
+        let notice = TransientNotice::error(Raised::Asked, concise.clone());
         let record = UpdateNoticeRecord {
             version: job.version.clone(),
             headline: concise,
@@ -313,7 +353,21 @@ pub(super) fn present_update_failure(job: &UpdateJob) -> UpdateNoticePresentatio
         };
     }
 
-    let headline = base.notice.message.clone();
+    let headline = if preserve_verbatim {
+        base.notice.message.clone()
+    } else {
+        led_by_the_update(&base.notice.message)
+    };
+    let summary = if preserve_verbatim {
+        base.summary
+    } else {
+        headline.trim_end_matches('.').to_owned()
+    };
+    let raw_startup_notice = (headline != base.notice.message).then(|| base.notice.message.clone());
+    let notice = TransientNotice {
+        message: headline.clone(),
+        ..base.notice
+    };
     let record = UpdateNoticeRecord {
         version: job.version.clone(),
         headline,
@@ -322,9 +376,9 @@ pub(super) fn present_update_failure(job: &UpdateJob) -> UpdateNoticePresentatio
         details_expanded: false,
     };
     UpdateNoticePresentation {
-        summary: base.summary,
-        notice: base.notice,
-        raw_startup_notice: None,
+        summary,
+        notice,
+        raw_startup_notice,
         record,
     }
 }
@@ -354,7 +408,7 @@ pub(super) fn present_update_complete(
         } else {
             format!("Updated to cagents {}", job.version)
         };
-        let notice = TransientNotice::success(headline.clone())
+        let notice = TransientNotice::success(Raised::Asked, headline.clone())
             .with_key(NoticeKey::UpdateVerification(job.id.clone()));
         let record = UpdateNoticeRecord {
             version: job.version.clone(),
@@ -367,7 +421,8 @@ pub(super) fn present_update_complete(
     }
 
     let headline = format!("Updated to cagents {}", job.version);
-    let notice = TransientNotice::success(headline.clone()).with_details(job.message.clone());
+    let notice =
+        TransientNotice::success(Raised::Asked, headline.clone()).with_details(job.message.clone());
     (notice, None)
 }
 
@@ -383,6 +438,10 @@ pub(super) fn compact_progress_message(message: &str) -> String {
     truncate_cleanly(trimmed, MAX_INLINE_PROGRESS_BYTES)
 }
 
+pub(in crate::app) fn notice_way_on_id(entry_id: u64) -> String {
+    format!("chrome.notices.update.way-on.{entry_id}")
+}
+
 pub(in crate::app) fn notice_toggle_details_id(entry_id: u64) -> String {
     format!("chrome.notices.update.toggle.{entry_id}")
 }
@@ -396,6 +455,117 @@ pub(in crate::app) fn notice_open_log_id(entry_id: u64) -> String {
 }
 
 impl Cagents {
+    /// Says how the failed or refused `job` ended, once: in the status bar
+    /// and in Notices, as any answer, until someone puts it away.
+    pub(super) fn report_update_failure(&mut self, job: &UpdateJob) {
+        let (notice, raw_startup_notice) = match &job.refusal {
+            Some(refusal) => (
+                TransientNotice::warning(
+                    Raised::Asked,
+                    format!("Update not installed: {}.", refusal.past_summary()),
+                )
+                .with_details(refusal.details().join("\n")),
+                None,
+            ),
+            None => {
+                let failure = present_update_failure(job);
+                self.remember_update_notice_record(&job.id, failure.record);
+                (failure.notice, failure.raw_startup_notice)
+            }
+        };
+        let told = Some((job.id.clone(), notice.message.clone()));
+        // This window may have said the same as it restored its panes.
+        let reported = self.startup_gate.reported_notice();
+        let already_reported = reported.is_some_and(|reported| {
+            reported == notice.message || raw_startup_notice.as_deref() == Some(reported)
+        });
+        if self.update_ui.put_aside.as_ref() == Some(&job.id)
+            || self.update_ui.told_failure == told
+            || already_reported
+        {
+            return;
+        }
+        self.update_ui.told_failure = told;
+        self.status = Some(notice.with_key(NoticeKey::UpdateVerification(job.id.clone())));
+    }
+
+    /// Withdraws what the last update's failure said, which another attempt
+    /// or a later install has settled.
+    pub(super) fn withdraw_update_failure(&mut self) {
+        if let Some(job) = self.update_ui.failed() {
+            let key = NoticeKey::UpdateVerification(job.id.clone());
+            self.resolve_notice(key);
+        }
+    }
+
+    /// Someone is putting away the notice `id`, or every one. If the last
+    /// update's failure is among them, no window brings it up again.
+    pub(in crate::app) fn put_update_failure_aside(&mut self, id: Option<u64>) -> Task<Message> {
+        let Some(job) = self.update_ui.failed().map(|job| job.id.clone()) else {
+            return Task::none();
+        };
+        let key = NoticeKey::UpdateVerification(job.clone());
+        if self.update_ui.put_aside.as_ref() == Some(&job)
+            || !self.notices.recent().any(|entry| {
+                id.is_none_or(|id| entry.id == id) && entry.notice.key.as_ref() == Some(&key)
+            })
+        {
+            return Task::none();
+        }
+        self.update_ui.put_aside = Some(job.clone());
+        cosmic::Task::future(async move {
+            let kept =
+                tokio::task::spawn_blocking(move || crate::update::put_failure_aside(&job)).await;
+            match kept {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "could not record that the update's failure was put away");
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not record that the update's failure was put away");
+                }
+            }
+        })
+        .discard()
+    }
+
+    /// The one thing to do about the failed update `entry` reports, while
+    /// something can be done from here. One that ends with a command to run
+    /// offers that instead.
+    pub(in crate::app) fn update_way_on(&self, entry: &LoggedNotice) -> Option<NoticeAction> {
+        let state = &self.update_ui;
+        let failed = state.failed()?;
+        if entry.notice.key.as_ref() != Some(&NoticeKey::UpdateVerification(failed.id.clone()))
+            || state.applying
+            || state.restarting
+            || self.window_update_blocker().is_some()
+            || super::super::command_text::trailing_command(&entry.notice.message).is_some()
+        {
+            return None;
+        }
+        let (label, name, action) = if state.superseded.is_some() {
+            (
+                "Reopen windows",
+                "Reopen windows with the installed build".to_owned(),
+                Action::Restart,
+            )
+        } else if let Some(UpdateState::Available { release }) = &state.result {
+            (
+                "Try again",
+                format!("Try again to update to {}", release.version),
+                Action::Apply,
+            )
+        } else {
+            return None;
+        };
+        Some(NoticeAction::new(
+            label,
+            name,
+            notice_way_on_id(entry.id),
+            Message::UpdateUi(action),
+        ))
+    }
+
     /// Keyboard focus targets rendered for an update notice's on-demand
     /// disclosure controls, in visual order.
     pub(in crate::app) fn update_notice_focus_ids(
@@ -420,11 +590,10 @@ impl Cagents {
     }
 
     /// On-demand technical disclosure controls and expandable diagnostics for
-    /// an update notice inside the Application Notices popover.
+    /// an update notice inside Notices.
     pub(in crate::app) fn update_notice_disclosure_views(
         &self,
         entry_id: u64,
-        severity: NoticeSeverity,
         job_id: &str,
     ) -> Vec<Element<'_, Message>> {
         let Some(record) = self.update_ui.notice_records.get(job_id) else {
@@ -440,7 +609,6 @@ impl Cagents {
         };
         let mut buttons = vec![
             super::super::notice_surface_quiet_action(
-                severity,
                 toggle_label,
                 if record.details_expanded {
                     "Hide technical update details"
@@ -451,7 +619,6 @@ impl Cagents {
                 Message::UpdateUi(Action::ToggleNoticeDetails(job_id.to_owned())),
             ),
             super::super::notice_surface_quiet_action(
-                severity,
                 "Copy details",
                 "Copy technical update details to the clipboard",
                 widget::Id::new(notice_copy_details_id(entry_id)),
@@ -460,7 +627,6 @@ impl Cagents {
         ];
         if record.log_path.is_some() {
             buttons.push(super::super::notice_surface_quiet_action(
-                severity,
                 "Open log",
                 "Open the update log file",
                 widget::Id::new(notice_open_log_id(entry_id)),
@@ -476,7 +642,7 @@ impl Cagents {
                 }
                 body.push_str(&format!("Log: {}", path.display()));
             }
-            views.push(super::super::notice_surface_detail(severity, body));
+            views.push(super::super::notice_detail(body));
         }
         views
     }

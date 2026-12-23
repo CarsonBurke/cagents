@@ -177,26 +177,19 @@ impl Cagents {
             body.push(notice_body(format!(
                 "Panes in {name} aren't shared with your other windows"
             )));
-            body.push(notice_surface_detail(severity, error.as_str()));
+            body.push(notice_detail(error.as_str()));
         }
         if self.workspace_write_held() {
-            body.push(notice_surface_detail(
-                severity,
-                crate::app::chat_ui::WAITING_FOR_WORKSPACE,
-            ));
+            body.push(notice_detail(crate::app::chat_ui::WAITING_FOR_WORKSPACE));
         } else if self.can_retry_view_seeds() {
             body.push(notice_surface_action(
-                severity,
                 "Retry",
                 "Offer this channel's panes to the workspace again",
                 widget::Id::new(RETRY_ID),
                 Message::RetrySharedViewSeeds,
             ));
         } else {
-            body.push(notice_surface_detail(
-                severity,
-                "Retry requested; waiting for the workspace.",
-            ));
+            body.push(notice_detail("Retry requested; waiting for the workspace."));
         }
         Some(notice_surface(
             severity,

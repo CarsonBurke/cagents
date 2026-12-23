@@ -2309,6 +2309,15 @@ fn a_turn_without_an_outcome_reads_as_unknown_not_finished() {
     );
     assert!(runtime.unknown_outcome_notice().is_none());
     assert_eq!(runtime.closing().map(|(.., again)| again), Some(None));
+    // What it left running is said beside that, not instead of it.
+    let server = crate::agent::background::Task::new(None, "npm run dev", true);
+    Arc::make_mut(&mut runtime.snapshot).left_running =
+        crate::agent::background::Tasks::new([server]);
+    assert_eq!(
+        runtime.closing_caption().map(|(caption, _)| caption),
+        Some("Finished 5 min ago".into())
+    );
+    Arc::make_mut(&mut runtime.snapshot).left_running = Default::default();
     // A chat that runs again by itself says so, and the same reading offers
     // its inline `"runs again at …"` words as a direct control to Scheduled.
     Arc::make_mut(&mut runtime.snapshot).schedule = chat::Schedule {
@@ -7161,7 +7170,6 @@ fn lay_out_with_status_bar(
         runtime.send_refusal(true).map(|(_, note)| note),
         true,
         None,
-        None,
         Vec::new(),
         1.0,
     );
@@ -7266,7 +7274,39 @@ fn fixture_accounts() -> ChatAccounts<'static> {
         gauge: None,
         choosable: true,
         choices: Default::default(),
+        held: None,
+        rerouted: None,
     }
+}
+
+/// A draft says why it won't start on the reader's default only while Send
+/// may choose its account: one that names a skill or a command starts on the
+/// account it shows, and a started chat has its account already.
+#[test]
+fn a_draft_says_why_it_leaves_the_default_while_send_may_choose() {
+    let (mut runtime, _handle) = furnished_runtime();
+    let accounts = ChatAccounts {
+        rerouted: Some("This account is out."),
+        ..fixture_accounts()
+    };
+    assert_eq!(runtime.rerouted(&accounts), None);
+
+    runtime.connection = Connection::Draft;
+    Arc::make_mut(&mut runtime.snapshot).skills = vec![chat::Skill {
+        name: "review".into(),
+        description: String::new(),
+        invocation: "/review".into(),
+    }];
+    for (draft, said) in [
+        ("", accounts.rerouted),
+        ("Fix the layout", accounts.rerouted),
+        ("/review the layout", None),
+        ("/resume layout", None),
+    ] {
+        runtime.replace_draft(text_editor::Content::with_text(draft));
+        assert_eq!(runtime.rerouted(&accounts), said, "{draft:?}");
+    }
+    assert_eq!(runtime.rerouted(&fixture_accounts()), None);
 }
 
 #[test]
@@ -7575,6 +7615,7 @@ fn composer_status_bar_hides_branch_cost_and_schedule_by_default_and_toggles_eve
     let place = Place {
         works_in: None,
         branch: Some("feat/status-bar".into()),
+        scope: None,
     };
     let (mut runtime, _handle) = furnished_runtime();
     // A chat on a loop, every half hour.
@@ -7841,6 +7882,8 @@ fn the_account_ring_fits_the_footer_and_a_sole_account_offers_no_picker() {
                 gauge: Some(&gauge),
                 choosable,
                 choices: Default::default(),
+                held: None,
+                rerouted: None,
             };
             let laid = lay_out(&runtime, width, Some(accounts), &["chat-account-picker"]);
             let names = laid.footer_names.join(" | ");
@@ -8041,6 +8084,205 @@ fn inspector_chat_fixture(width: f32) -> (Cagents, CardId) {
     (app, card)
 }
 
+/// A chat whose open inspector has something in every section: pull requests
+/// with long titles and checks, running and finished subagents, and a
+/// worktree with staged, unstaged, new and conflicted files.
+fn busy_inspector() -> (Cagents, CardId) {
+    use crate::work::{
+        Checks, ConversationPullRequest, DiffStat, PullRequest, PullRequestState, Relation,
+    };
+
+    let (mut app, card) = inspector_chat_fixture(1600.0);
+    app.sidebar_model = crate::sidebar::test_support::panel_model();
+    app.sidebar_state = crate::sidebar::test_support::panel_state(&app.sidebar_model);
+    let CardKind::Chat(session) = &mut app.card_state_mut(card).unwrap().kind else {
+        unreachable!("the fixture's pane is a chat")
+    };
+    session.launch.recipe.working_directory = "/repo/main".into();
+    let conversation = session.id;
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
+        unreachable!("the fixture's chat is mounted")
+    };
+    runtime.session.launch.recipe.working_directory = "/repo/main".into();
+    let subagent = |id: &str, kind: &str, status, waiting| chat::Subagent {
+        id: id.into(),
+        kind: kind.into(),
+        description: "A long task description told apart from its name".into(),
+        status,
+        waiting,
+        model: None,
+        detail: String::new(),
+        background: true,
+        items: Vec::new(),
+    };
+    Arc::make_mut(&mut runtime.snapshot).subagents = vec![
+        subagent(
+            "scout",
+            "Check the retry change against main",
+            chat::ToolStatus::Running,
+            false,
+        ),
+        subagent(
+            "tests",
+            "Run the interface tests",
+            chat::ToolStatus::Running,
+            true,
+        ),
+        subagent(
+            "reader",
+            "Read the earlier decisions",
+            chat::ToolStatus::Succeeded,
+            false,
+        ),
+    ];
+    runtime.child_ordinals.observe(&runtime.snapshot.subagents);
+
+    app.open_pane_inspector_now(card);
+    drop(app.rebind_source_control());
+    app.sync_pull_request_inspector();
+    let repository = crate::github::GitHubRepoKey::new("example.invalid", None, "o", "r").unwrap();
+    let row = |number: u64, title: &str, state, relation| ConversationPullRequest {
+        repository: repository.clone(),
+        number,
+        relation,
+        by_subagent: false,
+        current_branch: number == 4021,
+        pull_request: Some(PullRequest {
+            number,
+            title: title.into(),
+            url: format!("https://example.invalid/o/r/pull/{number}"),
+            state,
+            draft: false,
+            head_oid: String::new(),
+            contains_local_head: true,
+            checks: Some(Checks {
+                passed: 11,
+                failed: 1,
+                pending: 2,
+                cancelled: 0,
+                skipped: 0,
+            }),
+            review: None,
+            updated_at: String::new(),
+            read: Some(crate::work::Read::new("reader", 0)),
+            size: None,
+            created_at: None,
+            mergeable: None,
+        }),
+        observed_at_unix_ms: Some(1),
+        diff: Some(DiffStat {
+            additions: 1204,
+            deletions: 318,
+        }),
+        checks: Vec::new(),
+        changed_files: Some(14),
+    };
+    drop(
+        app.handle_pull_request_ui(crate::app::pull_request_ui::tests::listed_rows(
+            conversation,
+            vec![
+                row(
+                    4021,
+                    "Keep retries in order across a restart",
+                    PullRequestState::Open,
+                    Relation::Created,
+                ),
+                row(
+                    4007,
+                    "Cancel a stopped job's retry",
+                    PullRequestState::Open,
+                    Relation::Pushed,
+                ),
+                row(
+                    3990,
+                    "Say why a job was dropped",
+                    PullRequestState::Merged,
+                    Relation::Created,
+                ),
+            ],
+        )),
+    );
+    (app, card)
+}
+
+/// At the narrowest inspector, as at its default width, every control of its
+/// sections lies inside it and none lies over another.
+#[test]
+fn a_narrow_inspector_keeps_its_controls_apart_and_inside_it() {
+    use iced::advanced::widget::{Operation, Tree, operation::Focusable};
+    use iced::advanced::{Layout, layout};
+
+    struct Controls(Vec<(Option<widget::Id>, iced::Rectangle)>);
+    impl Operation for Controls {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            bounds: iced::Rectangle,
+            _: &mut dyn Focusable,
+        ) {
+            self.0.push((id.cloned(), bounds));
+        }
+    }
+
+    let (mut app, card) = busy_inspector();
+    let renderer = crate::app::tests::headless_renderer();
+    let size = iced::Size::new(1600.0, 1100.0);
+    for files in [false, true] {
+        app.context_sections.changes_shown = files;
+        for width in [200.0, 240.0, 300.0, 380.0] {
+            app.settings.inspector_width = width;
+            app.settings.inspector_fit = crate::settings::InspectorFit {
+                narrow_width: Some(width),
+                medium_width: Some(width),
+                wide_width: Some(width),
+                floating_width: None,
+            };
+            assert_eq!(app.pane_inspector_width(card), width);
+            let mut element = app.card_view(card, true, false);
+            let mut tree = Tree::new(&element);
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, size),
+            );
+            let mut controls = Controls(Vec::new());
+            element.as_widget_mut().operate(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &mut controls,
+            );
+            let left = size.width - width;
+            let inside: Vec<_> = controls
+                .0
+                .into_iter()
+                .filter(|(_, bounds)| bounds.center_x() > left && bounds.width > 0.0)
+                .collect();
+            assert!(inside.len() > 12, "{width}: {} controls", inside.len());
+            for (index, (id, bounds)) in inside.iter().enumerate() {
+                assert!(
+                    bounds.x >= left - 0.5 && bounds.x + bounds.width <= size.width + 0.5,
+                    "{width}, files {files}: {id:?} at {bounds:?} leaves the inspector"
+                );
+                for (other, over) in &inside[index + 1..] {
+                    let shared = bounds.intersection(over);
+                    let nested =
+                        |inner: &iced::Rectangle, outer: &iced::Rectangle| inner.is_within(outer);
+                    assert!(
+                        shared.is_none_or(|shared| shared.width <= 0.5 || shared.height <= 0.5)
+                            || nested(bounds, over)
+                            || nested(over, bounds),
+                        "{width}, files {files}: {id:?} at {bounds:?} lies over {other:?} at {over:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn inspector_toggle_clearance_keeps_transcript_rows_out_of_its_footprint() {
     use iced::advanced::widget::{Operation, operation::Focusable};
@@ -8239,7 +8481,7 @@ fn inspector_saved_admission_actions_clear_the_floating_toggle() {
 }
 
 #[test]
-fn inspector_overlay_fills_its_pane_and_escape_restores_the_retained_toggle_focus() {
+fn an_inspector_floats_over_a_side_of_its_pane_and_escape_restores_the_retained_toggle_focus() {
     use iced::advanced::widget::{Operation, operation};
     use iced::futures::StreamExt;
     use iced::runtime::user_interface::{Cache, UserInterface};
@@ -8351,10 +8593,11 @@ fn inspector_overlay_fills_its_pane_and_escape_restores_the_retained_toggle_focu
         );
         assert_eq!(focused, Some(card_control_id(card, "inspector.toggle")));
         let bounds = bounds.expect("actual overlay panel");
+        let floating = crate::layout_metrics::INSPECTOR_FLOATING_WIDTH;
         assert_eq!(
             (bounds.x, bounds.width),
-            (0.0, width),
-            "overlay fills the pane"
+            (width - floating, floating),
+            "the inspector leaves the rest of the pane in view"
         );
         let closed = app.update(Message::KeyEvent {
             event: coded_key(keyboard::key::Named::Escape, keyboard::key::Code::Escape),
@@ -14270,13 +14513,67 @@ fn composer_is_one_row_and_offers_stop_while_busy_with_an_empty_draft() {
     }
 }
 
+/// The label and description of everything `runtime` shows.
+fn described(runtime: &Runtime) -> Vec<(String, String)> {
+    use iced::advanced::Layout;
+    let renderer = crate::app::tests::headless_renderer();
+    let mut element = view_at(runtime, 960.0);
+    let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(960.0, 900.0));
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, iced::mouse::Cursor::Unavailable);
+    a11y_nodes(&accessible)
+        .map(|node| {
+            (
+                node.node().label().unwrap_or_default().to_owned(),
+                node.node().description().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// Where the provider spares background subagents, Stop asks nothing and
+/// says that they keep running.
+#[test]
+fn stop_says_which_subagents_keep_running() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.capabilities.interrupt_stops_background = false;
+    for (id, says) in [
+        ("scout", "Its background subagent keeps running."),
+        ("planner", "Its 2 background subagents keep running."),
+    ] {
+        Arc::make_mut(&mut runtime.snapshot)
+            .subagents
+            .push(chat::Subagent {
+                model: None,
+                waiting: false,
+                detail: String::new(),
+                id: id.into(),
+                kind: String::new(),
+                description: String::new(),
+                status: chat::ToolStatus::Running,
+                background: true,
+                items: Vec::new(),
+            });
+        let nodes = described(&runtime);
+        assert!(
+            nodes.iter().any(
+                |(label, description)| label.starts_with("Cancel active turn")
+                    && description.ends_with(says)
+            ),
+            "{nodes:?}"
+        );
+    }
+}
+
 /// Stop and Send now are the two ways to reach a working turn, and each
 /// says how it differs from the other: Stop cancels the turn and what it
 /// started, Send now cancels nothing.
 #[test]
 fn stop_and_send_now_each_say_what_the_other_does() {
-    use iced::advanced::Layout;
-    let renderer = crate::app::tests::headless_renderer();
     let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.busy = true;
@@ -14284,27 +14581,16 @@ fn stop_and_send_now_each_say_what_the_other_does() {
     snapshot.capabilities.send_queued_now = true;
     snapshot.capabilities.interrupt_stops_background = true;
     snapshot.queued_messages = vec![chat::QueuedMessage::new("a".into(), "First".into())];
-    let mut element = view_at(&runtime, 960.0);
-    let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(960.0, 900.0));
-    let accessible =
-        element
-            .as_widget()
-            .a11y_nodes(Layout::new(&node), &tree, iced::mouse::Cursor::Unavailable);
-    let nodes: Vec<_> = a11y_nodes(&accessible)
-        .map(|node| {
-            (
-                node.node().label().unwrap_or_default().to_owned(),
-                node.node().description().unwrap_or_default().to_owned(),
-            )
-        })
-        .collect();
+    let nodes = described(&runtime);
     let stop = nodes
         .iter()
         .find(|(label, _)| label.starts_with("Cancel active turn"))
         .unwrap_or_else(|| panic!("Stop: {nodes:?}"));
     assert!(
-        stop.1
-            .ends_with("Send now delivers queued messages without cancelling the turn."),
+        stop.1.ends_with(
+            "Queued messages return to the composer. Send now delivers them without \
+                 stopping the turn."
+        ),
         "{stop:?}"
     );
     let send_now = nodes
@@ -15324,7 +15610,7 @@ fn a_send_now_under_way_says_how_it_stands() {
 
 /// What the queue draws at `width`: its height, and the names of what it
 /// shows and offers.
-fn queue_shown(runtime: &Runtime, width: f32) -> (f32, Vec<String>) {
+pub(in crate::app::chat_ui) fn queue_shown(runtime: &Runtime, width: f32) -> (f32, Vec<String>) {
     let renderer = crate::app::tests::headless_renderer();
     let mut element = runtime.queue_view(false, width).unwrap();
     let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 400.0));

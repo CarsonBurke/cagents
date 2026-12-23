@@ -1,28 +1,24 @@
 #!/usr/bin/python3
 """Plan, verify and run the repository's script contract suites.
 
-CI checks out a single revision, a pull request's merge result or a main
-commit, and every job runs this script from that revision. The suite list and
+CI checks out a single main commit, and every job runs this script from that revision. The suite list and
 the files it tests therefore always come from the same commit; there is no
 older-head applicability case to tolerate.
 
   verify            refuse missing, symlinked or unlisted suites and bad shell
                     syntax; every problem is reported at once
-  plan [--event EVENT] [--base REV] [--job N]
+  plan [--base REV] [--job N]
                     print what each CI job runs: the selected suites, a long
                     one split into shards, packed into at most MAX_JOBS jobs
                     that each run WORKERS units at once, by the durations
                     recorded in script-contracts-durations.json. The first job
                     also makes the source checks, which every run makes. With
                     --job, print only that job's units, as run --units takes
-                    them; every job of a run plans alike. A pull request
-                    gets the suites that declare a file it changes, or every
-                    suite when it changes what runs them or a file that none
-                    declares. An edit here to suites' entries alone gets those
-                    suites; any other event gets every suite, and a pull
-                    request whose change Git cannot say is refused. --base
-                    previews the selection for HEAD's commits since it left
-                    REV
+                    them; every job of a run plans alike. --base
+                    plans only the suites that declare a file changed by
+                    HEAD's commits since it left REV, or every suite when they
+                    change what runs them or a file that none declares. An
+                    edit here to suites' entries alone gets those suites
   protocol-base     print the commit the protocol contract compares with
   run [--verbose] [--workers N] [--units JSON | GROUP]
                     run one group's suites, or the [SUITE, "I/N"] units a
@@ -80,7 +76,7 @@ class Suite:
     isolated: bool = True
     env: tuple[tuple[str, str], ...] = ()
     # Globs over more checked-out files the suite reads than it can list in
-    # `sources`. A pull request runs the suites that read a file it changes.
+    # `sources`, by which `plan --base` picks the suites a change affects.
     reads: tuple[str, ...] = ()
     # Globs over the files that a check of the whole tree reads only as text.
     # They select the suite too, but do not show that no other suite needs one:
@@ -111,10 +107,10 @@ CARGO_GATE = ("scripts/cargo-gate", "scripts/cargo-gate-command.py", "scripts/ca
               "scripts/native_slots.py", "scripts/offload_client.py", "scripts/prune-build-dirs",
               "scripts/seed-build-dir")
 # What scripts/main-build-sentinel loads, and scripts/land-pr with it:
-SENTINEL = ("mise.toml", "scripts/main-build-sentinel", "scripts/cargo_warnings.py", "scripts/lane_manifest.py",
-            "scripts/script_loader.py")
+SENTINEL = ("mise.toml", "scripts/main-build-sentinel", "scripts/cargo_warnings.py", "scripts/github_runs.py",
+            "scripts/lane_manifest.py", "scripts/script_loader.py")
 LANDING = ("scripts/land-pr", "scripts/landing_checks.py", "scripts/script_reads.py", "scripts/check-older-clients",
-           "scripts/gh-pr-status", "scripts/cargo_artifacts.py", *SENTINEL)
+           "scripts/check-protocol-contract", "scripts/gh-pr-status", "scripts/cargo_artifacts.py", *SENTINEL)
 # The tool rows' Codex peer, which other fixtures build on:
 CODEX_PEER = ("tests/fixtures/codex-tool-rows.py", "tests/fixtures/terminal-escape-codex.py", "scripts/fixture_home.py")
 # Every Cargo manifest, which `cargo metadata` and the lane manifest read:
@@ -183,7 +179,8 @@ JOBS = (
         Suite("build directory pruning", "tests/prune_build_dirs.py",
               sources=("scripts/prune-build-dirs", "scripts/cargo_build_layout.py", "scripts/script_loader.py")),
         Suite("worktree pruning", "tests/prune_worktrees.py",
-              sources=("scripts/prune-worktrees", "scripts/script_loader.py")),
+              sources=("scripts/prune-worktrees", "scripts/script_loader.py",
+                       "src/repository/ignored_worktree_files.rs")),
         Suite("build directory seeding", "tests/seed_build_dir.py",
               sources=("scripts/seed-build-dir", "scripts/cargo_build_layout.py", "rust-toolchain.toml",
                        "tests/cargo_fixture.py"),
@@ -202,13 +199,16 @@ JOBS = (
         Suite("lane isolation", "tests/check_lane_isolation.py",
               sources=("scripts/check-lane-isolation", "scripts/lane_manifest.py", "mise.toml")),
         Suite("lane manifest", "tests/lane_manifest.py",
-              sources=(*SENTINEL, "scripts/check-lane-isolation", "scripts/test-lib", "scripts/rust_modules.py"),
-              reads=MANIFESTS),
+              sources=(*SENTINEL, "scripts/check-lane-isolation", "scripts/test-lib", "scripts/rust_modules.py",
+                       "scripts/rust-ci", "scripts/script_reads.py"),
+              reads=(*MANIFESTS, ".github/workflows/rust.yml")),
         # Reads every script and Python test as text.
         Suite("script loader", "tests/script_loader.py", sources=LANDING, scans=("scripts/**", "tests/**")),
         Suite("HOST test helper", "tests/cargo_host_test_helper.py", sources=(*CARGO_GATE, "scripts/script_loader.py")),
         Suite("main build sentinel", "tests/main_build_sentinel.py", sources=(*SENTINEL, "scripts/darwin-cc"),
               syntax=(("sh", "scripts/darwin-cc"),)),
+        Suite("GitHub's runs on main", "tests/github_runs.py", sources=("scripts/github_runs.py",),
+              reads=(".github/workflows/*.yml",)),
         Suite("release prebuild", "tests/prebuild_release.py",
               sources=("scripts/prebuild-release", "scripts/release-build-cache",
                        "scripts/release-cache-identity", "scripts/prepare-release-smoke-rootfs",
@@ -401,8 +401,10 @@ JOBS = (
         Suite("GitHub request coordination", "tests/gh-coordinate.py", sources=("scripts/gh-coordinate.py",)),
         Suite("pull request landing", "tests/land_pr.py",
               sources=(*LANDING, "scripts/rust-ci", ".github/workflows/rust.yml", "scripts/script-contracts",
-                       "scripts/script-contracts-durations.json"),
-              reads=(".github/workflows/*.yml",)),
+                       "scripts/script-contracts-durations.json", "scripts/protocol_contract_source.py"),
+              reads=(".github/workflows/*.yml", "src/agent.rs", "src/agent_execution.rs", "src/terminal/ipc.rs",
+                     "src/terminal/ipc/named.rs", "crates/cagents-host/src/host/client/older_clients.rs",
+                     "tests/fixtures/protocol-contract/*", "tests/fixtures/wire-formats/**")),
         Suite("Rust lanes in CI", "tests/rust_ci.py",
               sources=(*LANDING, "scripts/rust-ci", ".github/workflows/rust.yml", "scripts/cargo-lane")),
         Suite("merge train", "tests/merge_train.py",
@@ -420,7 +422,7 @@ JOBS = (
         Suite("Android release packaging", "tests/package_android.py",
               sources=("scripts/package-android", "mobile/androidApp/build.gradle.kts")),
         # What every crate reads outside itself, by the repository's Rust.
-        # And the paths that start a pull request's Rust lanes, by what they build.
+        # And the paths that start main's Rust lanes, by what they build.
         Suite("lane reads", "tests/lane_reads.py",
               sources=(*LANDING, "Cargo.lock", "scripts/script-contracts"),
               reads=("crates/**.rs", "vendor/*/build.rs", ".github/workflows/*.yml", *MANIFESTS),
@@ -635,7 +637,7 @@ DURATIONS = Path(__file__).resolve().with_name("script-contracts-durations.json"
 # A hosted runner has four cores, and a suite keeps about two thirds of one busy
 # and otherwise waits, so each job runs a few more units at once than that.
 WORKERS = 5
-# Every pull request of the account shares its 20 hosted runners, so a run
+# Everything the account runs shares its 20 hosted runners, so a run
 # takes few: about one for each JOB_SECONDS that its units would keep a job's
 # workers busy, up to MAX_JOBS. A suite longer than SHARD_SECONDS is split into
 # shards so that it packs too. A suite with no recorded duration counts as
@@ -821,8 +823,6 @@ DECLARATIONS = ("JOBS", "SOURCE_FIXTURES", "UNSCHEDULED", "SHELL_SYNTAX")
 WORKFLOWS = (".github/workflows/script-contracts.yml", ".github/workflows/script-contracts-more.yml")
 # What runs the suites, which changes them all.
 RUNNER = ("scripts/script-contracts", *WORKFLOWS, ".github/actions/script-contracts-setup/**")
-# What none of the source checks reads.
-UNCHECKED = ("website/**", "mobile/**", "docs/**.md", "*.md")
 
 
 def glob_pattern(glob):
@@ -843,6 +843,11 @@ def declares(suite, path):
 
 def affects(suite, path):
     return declares(suite, path) or matches(path, suite.scans)
+
+
+def merge_base(root, base, head="HEAD"):
+    found = subprocess.run(["git", "-C", str(root), "merge-base", base, head], capture_output=True, text=True)
+    return found.stdout.strip() or None
 
 
 def changed_paths(root, base, merge_base=False, head="HEAD"):
@@ -922,7 +927,7 @@ def select(jobs, changed, unselected=(*SOURCE_FIXTURES, *UNSCHEDULED, DURATIONS.
     suites' ENTRIES runs those, and any suite that reads this script.
     """
     if changed is None:
-        return tuple(jobs), "no pull request change to select by, so every suite runs"
+        return tuple(jobs), "no change to select by, so every suite runs"
     if not changed:
         return tuple(jobs), "no path changed, so every suite runs"
     suites = [suite for job in jobs for suite in job.suites]
@@ -943,41 +948,6 @@ def select(jobs, changed, unselected=(*SOURCE_FIXTURES, *UNSCHEDULED, DURATIONS.
     paths = f"{len(changed)} changed path{'' if len(changed) == 1 else 's'}"
     return tuple(selected), (f"{count} of {len(suites)} suites test or read {'it' if len(changed) == 1 else 'one'}"
                              f"{' or have a new entry' if entries else ''} ({paths})")
-
-
-def compared(root, event=None, base=None):
-    """The commit that `changes` compares HEAD with, or None."""
-    if base is not None:
-        found = subprocess.run(["git", "-C", str(root), "merge-base", base, "HEAD"], capture_output=True, text=True)
-        return found.stdout.strip() or None
-    return protocol_base(root, event) if event == "pull_request" else None
-
-
-def changes(root, event=None, base=None):
-    """The paths whose suites CI must run: those a pull request's merge result
-    changes against its base parent, or HEAD against its merge base with BASE.
-    None, so every suite runs, for any other event. A pull request's jobs each
-    ask this, so one that Git cannot answer fails: answering None would plan
-    other jobs than the rest did, and leave units that no job runs."""
-    if base is not None:
-        return changed_paths(root, base, merge_base=True)
-    if event != "pull_request":
-        return None
-    changed = changed_paths(root, protocol_base(root, event))
-    if changed is None:
-        raise ContractError("Git cannot say what the pull request changes")
-    return changed
-
-
-def required_workflows(changed):
-    """The workflows that a pull request changing these paths has to have run:
-    the first for the source checks or a suite, the second when the plan needs
-    more than one job. scripts/land-pr holds a pull request to these; their own
-    path filters start the same ones or more."""
-    jobs, _ = select(JOBS, changed)
-    units = [job["units"] for job in plan(jobs)]
-    first = any(units) or changed is None or not all(matches(path, UNCHECKED) for path in changed)
-    return {workflow for workflow, needed in zip(WORKFLOWS, (first, any(units[1:]))) if needed}
 
 
 def parse_shard(suite, text, shards):
@@ -1114,7 +1084,7 @@ class RunningUnit:
         if undeclared:
             shown = ", ".join(undeclared[:5]) + (f" and {len(undeclared) - 5} more" if len(undeclared) > 5 else "")
             print(f"{self.name} reads {shown}, which its entry in scripts/script-contracts does not declare, so a "
-                  "pull request that changes only that would not run it: add it to the suite's `sources`, or a glob "
+                  "`plan --base` for a change to only that would leave it out: add it to the suite's `sources`, or a glob "
                   "to its `reads`", flush=True)
         return status
 
@@ -1259,17 +1229,12 @@ def run_all(root, jobs=JOBS, source_fixtures=SOURCE_FIXTURES, verbose=None, work
 def protocol_base(root, event, before=None, fetch=True):
     """The commit the protocol contract compares this revision with.
 
-    A pull request's merge result is compared with the base side of its merge;
-    a main push with the commit it replaced, fetched if the checkout is shallow.
+    A main push is compared with the commit it replaced, fetched if the
+    checkout is shallow.
     """
     def git(*arguments, **options):
         return subprocess.run(["git", "-C", str(root), *arguments], capture_output=True, text=True, **options)
 
-    if event == "pull_request":
-        parents = git("rev-list", "--parents", "-n", "1", "HEAD").stdout.split()[1:]
-        if len(parents) != 2:
-            raise ContractError("A pull request is tested as its two-parent merge result; HEAD is not one")
-        return parents[0]
     if event != "push":
         raise ContractError(f"No protocol comparison base for a {event!r} event")
     if not re.fullmatch(r"[0-9a-f]{40}", before or "") or before == "0" * 40:
@@ -1342,8 +1307,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("verify")
     plan_parser = commands.add_parser("plan")
-    plan_parser.add_argument("--event", help="the GitHub event; a pull_request runs only the suites its change affects")
-    plan_parser.add_argument("--base", help="preview the plan for HEAD's committed changes since its merge base with BASE")
+    plan_parser.add_argument("--base", help="plan only what HEAD's committed changes since its merge base with BASE affect")
     plan_parser.add_argument("--job", type=int, choices=range(1, MAX_JOBS + 1),
                              help="print only this job's units, none when the plan needs fewer jobs")
     base_parser = commands.add_parser("protocol-base")
@@ -1375,8 +1339,8 @@ def main():
             print(protocol_base(root, args.event, args.before))
             return 0
         if args.command == "plan":
-            changed = changes(root, args.event, args.base)
-            entries = redeclared(root, compared(root, args.event, args.base)) if RUNNER[0] in (changed or ()) else None
+            changed = changed_paths(root, args.base, merge_base=True) if args.base is not None else None
+            entries = redeclared(root, merge_base(root, args.base)) if RUNNER[0] in (changed or ()) else None
             jobs, reason = select(JOBS, changed, entries=entries)
             print(f"Selected {sum(len(job.suites) for job in jobs)} suites: {reason}", file=sys.stderr)
             planned_jobs = plan(jobs)

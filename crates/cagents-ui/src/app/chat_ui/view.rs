@@ -4,6 +4,7 @@ use iced_accessibility::accesskit::Live;
 
 mod composer_view;
 mod model_picker;
+mod new_chat_row;
 mod request_plan;
 mod runtime_view;
 mod schedule;
@@ -3243,8 +3244,11 @@ impl Cagents {
 
     /// Where the conversation works, and its current worktree branch when the
     /// user chooses to display it in the composer status bar.
-    fn chat_place(&self, card: CardId, directory: &std::path::Path) -> Place {
+    fn chat_place(&self, runtime: &Runtime) -> Place {
+        let card = runtime.target.card;
+        let directory = &runtime.session.launch.recipe.working_directory;
         Place {
+            scope: self.new_chat_scope(runtime),
             works_in: self
                 .card_chrome
                 .get(&card)
@@ -3297,7 +3301,7 @@ impl Cagents {
                 runtime.pending_admission_view(trailing_clearance, self.pending_pane(card))
             }
             Some(CardRuntime::Chat(runtime)) => {
-                let place = self.chat_place(card, &runtime.session.launch.recipe.working_directory);
+                let place = self.chat_place(runtime);
                 let accounts = self.chat_accounts(
                     runtime.session.launch.provider,
                     &runtime.session.launch.recipe,
@@ -3359,8 +3363,6 @@ impl Cagents {
                     self.workspace_holds_chat_start(card),
                     self.composer_send_refusal(runtime.target),
                     self.chat_provider_available(current),
-                    self.card_state(card)
-                        .map(|state| self.card_display_title(state)),
                     self.prompt_answering_for(runtime.session.id),
                     self.automation_request_cards(card),
                     effective_surface_scale(
@@ -3491,13 +3493,6 @@ pub(super) fn family_label(provider: Provider) -> &'static str {
     }
 }
 
-/// Whether a provider's conversation `title` reads as the pane header's
-/// `shown` name, as it does once it has become the channel's name.
-fn names_same_pane(title: &str, shown: &str) -> bool {
-    title.trim() == shown.trim()
-        || crate::workspace_model::channel_title(title).is_some_and(|named| named == shown)
-}
-
 /// Where a conversation runs, as its footer names it.
 #[derive(Clone, Default)]
 struct Place {
@@ -3505,6 +3500,8 @@ struct Place {
     works_in: Option<String>,
     /// Current worktree branch, shown when enabled in composer status bar settings.
     branch: Option<String>,
+    /// The project and device a new chat can still change.
+    scope: Option<super::new_chat_scope::NewChatScope>,
 }
 
 /// How much of a command an agent waits on its caption names. The caption
@@ -4726,7 +4723,7 @@ pub(super) fn linked_runtime_for_test(turns: usize) -> Runtime {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 #[cfg(test)]
 mod prepared_disclosure_tests {
@@ -4774,28 +4771,5 @@ mod prepared_disclosure_tests {
             assert!(cached.fences.palette(false).ptr_eq(&palettes[0]));
             assert!(cached.fences.palette(true).ptr_eq(&palettes[1]));
         }
-    }
-}
-
-#[cfg(test)]
-mod pane_heading_tests {
-    use super::names_same_pane;
-
-    #[test]
-    fn a_conversation_named_like_its_pane_is_not_repeated() {
-        assert!(names_same_pane(
-            "Take Over Claude Lead",
-            "Take Over Claude Lead"
-        ));
-        assert!(names_same_pane(
-            "  Take Over Claude Lead\n",
-            "Take Over Claude Lead"
-        ));
-    }
-
-    #[test]
-    fn a_renamed_pane_keeps_the_conversation_heading() {
-        assert!(!names_same_pane("Take Over Claude Lead", "Release review"));
-        assert!(!names_same_pane("Take Over Claude Lead", "Claude"));
     }
 }

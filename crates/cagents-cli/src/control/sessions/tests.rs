@@ -573,6 +573,47 @@ fn a_session_with_a_cold_cache_says_so_only_where_it_matters() {
     );
 }
 
+/// What an agent left running is said in every form of a listing, and
+/// nowhere once it exits or is back at work.
+#[test]
+fn a_session_says_which_command_goes_on() {
+    use cagents::agent::background::{Background, Task, Tasks};
+    let mut member = live(entry());
+    member.background = Some(Background {
+        tasks: Tasks::new([Task::new(None, "cargo build", true)]),
+        ..Default::default()
+    });
+    let mut says = "";
+    for (state, sentence) in [
+        (
+            ActivityState::Background,
+            "Waiting for a background command: cargo build",
+        ),
+        (
+            ActivityState::LeftRunning,
+            "A background command is still running: cargo build",
+        ),
+    ] {
+        says = sentence;
+        member.session.state = state;
+        let row = session_row(&member, None, Detail::Sparse, 0);
+        assert_eq!(row["state"], "background");
+        assert_eq!(row["background"], says);
+        assert!(context(&Row::from(&member), 8, false, None, 0).contains(says));
+        assert!(format_member_line(&member).contains(says));
+    }
+
+    let mut working = member.clone();
+    working.session.state = ActivityState::Working;
+    working.background = None;
+    member.exited = true;
+    for member in [working, member] {
+        let row = session_row(&member, None, Detail::Sparse, 0);
+        assert!(row.get("background").is_none());
+        assert!(!format_member_line(&member).contains(says));
+    }
+}
+
 pub(in crate::control) fn live(session: Entry) -> Member {
     Member {
         session,
@@ -584,6 +625,7 @@ pub(in crate::control) fn live(session: Entry) -> Member {
         cache: None,
         context: None,
         request: None,
+        background: None,
     }
 }
 
@@ -1099,6 +1141,7 @@ fn a_channel_lists_how_each_member_ended_and_when_it_last_worked() {
         cache: None,
         context: None,
         request: None,
+        background: None,
     };
     let mut members = Members {
         channel,
