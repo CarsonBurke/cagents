@@ -463,7 +463,7 @@ impl Renderer {
     }
 
     /// The `count` pictures from `first` on, beside each other where there is
-    /// room, each named beneath. While one of them has no preview, its line
+    /// room, each named above, as a table's heading names its column. While one of them has no preview, its line
     /// and the others go one above the other, so those stay large.
     fn pictures(
         &self,
@@ -510,7 +510,7 @@ impl Renderer {
     }
 
     /// The image `item` at this renderer's path, `together` with others or
-    /// not, with its caption beneath, which is selectable and found as the
+    /// not, with its caption above, which is selectable and found as the
     /// answer's other text. One a link or a path names is drawn only once
     /// there is a picture.
     fn image(
@@ -555,7 +555,7 @@ impl Renderer {
         }
         let name = alt.plain();
         // The line for an image not shown names its file where the caption
-        // beneath already has its name.
+        // above already has its name.
         let named = if !shown && title.is_empty() && caption.is_some() {
             images::preview::file_name(url)
         } else {
@@ -580,7 +580,7 @@ impl Renderer {
             }
             None => return figure,
         };
-        widget::column::with_children(vec![figure, caption])
+        widget::column::with_children(vec![caption, figure])
             .spacing(step::GAP_XS)
             .into()
     }
