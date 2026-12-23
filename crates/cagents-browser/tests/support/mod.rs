@@ -2,9 +2,12 @@
 //! does.
 
 use std::{
+    io::{BufRead, BufReader, Write},
+    net::TcpListener,
     os::{fd::AsRawFd, unix::process::CommandExt},
     path::PathBuf,
     process::{Child, Command, Stdio},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -13,6 +16,35 @@ use cagents_browser::{
     protocol::{self as wire, Event, PaneId, Request, Size},
     transport::{self, Channel},
 };
+
+/// Serves the page `page` gives for each path, at the address returned, which
+/// ends in a slash.
+pub fn serve(page: impl Fn(&str) -> String + Send + Sync + 'static) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/", listener.local_addr().unwrap());
+    let page = Arc::new(page);
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let page = page.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut asked = String::new();
+                let _ = reader.read_line(&mut asked);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 && !line.trim().is_empty() {
+                    line.clear();
+                }
+                let page = page(asked.split_whitespace().nth(1).unwrap_or("/"));
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                    page.len()
+                );
+            });
+        }
+    });
+    base
+}
 
 pub struct Host {
     channel: Channel,
@@ -70,10 +102,19 @@ impl Host {
     }
 
     pub fn open(&self, url: String, profile: Option<agent::Profile>) {
-        self.open_in(PANE, url, profile);
+        self.open_as(PANE, url, profile, false);
     }
 
     pub fn open_in(&self, pane: PaneId, url: String, profile: Option<agent::Profile>) {
+        self.open_as(pane, url, profile, false);
+    }
+
+    /// Opens a pane an agent drives.
+    pub fn open_driven(&self, url: String, profile: agent::Profile) {
+        self.open_as(PANE, url, Some(profile), true);
+    }
+
+    fn open_as(&self, pane: PaneId, url: String, profile: Option<agent::Profile>, driven: bool) {
         self.send(Request::Open {
             pane,
             url,
@@ -82,7 +123,7 @@ impl Host {
             hidden: false,
             focused: false,
             profile,
-            driven: false,
+            driven,
             software: true,
             scroll: None,
         });

@@ -5,6 +5,7 @@
 //!
 //! It needs the CEF runtime the build linked, and no display.
 
+#[allow(dead_code, reason = "each test uses part of the shared support")]
 mod support;
 
 use std::{

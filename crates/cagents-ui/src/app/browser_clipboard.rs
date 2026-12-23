@@ -60,7 +60,7 @@ pub enum Action {
 /// What the person reads of `origin`: the host and port of an `https`
 /// origin, and the whole of any other, which says that the page isn't
 /// encrypted.
-fn shown(origin: &str) -> &str {
+pub(super) fn shown(origin: &str) -> &str {
     origin.strip_prefix("https://").unwrap_or(origin)
 }
 
@@ -266,6 +266,7 @@ mod tests {
                 document: None,
                 find: None,
                 zoom: cagents_browser::zoom::FULL,
+                dialog: None,
                 profile: None,
                 driven: false,
                 agent_connected: false,

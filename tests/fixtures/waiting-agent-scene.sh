@@ -60,6 +60,8 @@ esac
 here=$(cd "$(dirname "$0")" && pwd)
 frames=$here/waiting-agent-scene
 ne=$here/../../scripts/native-evidence
+evidence() { "$ne" "$@"; }
+. "$here/lib/palette.sh"
 : "${CAGENTS_EVIDENCE_TASK:?name the native-evidence task}"
 fixture=$CAGENTS_EVIDENCE_TASK/fixture
 config=$fixture/home/.claude
@@ -119,25 +121,7 @@ find_composer() {
 # The Work board, from the command palette, shot as NAME; closing it again
 # returns to the conversation.
 board() {
-    local opened=false
-    for _ in 1 2 3; do
-        "$ne" drive key ctrl+shift+p >/dev/null 2>&1
-        # The palette's field no longer names commands, and its placeholder
-        # is no accessible name; its commands are listed beneath it.
-        if "$ne" drive wait 'Open settings' --timeout 5 >/dev/null 2>&1 ||
-            "$ne" drive wait 'Search commands' --timeout 1 >/dev/null 2>&1; then
-            opened=true
-            break
-        fi
-        "$ne" drive key Escape >/dev/null 2>&1
-        sleep 1
-    done
-    if [ "$opened" != true ]; then
-        log "the command palette did not open"
-        return 1
-    fi
-    "$ne" drive type 'Open Work board' >/dev/null 2>&1
-    "$ne" drive key Return >/dev/null 2>&1
+    palette 'Open Work board' || return 1
     # The board's first scan reads every checkout; its first column is
     # Active. Close only a board that came up: anything else focused would
     # be the conversation.

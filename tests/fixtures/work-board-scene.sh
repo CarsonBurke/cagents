@@ -35,6 +35,7 @@ turns=$fixture/home/.claude/fixture-turns.jsonl
 require_fixture_home CLAUDE_CONFIG_DIR "$frames"
 require_fixture_home CLAUDE_CONFIG_DIR "$turns"
 . "$here/tests/fixtures/lib/scene-agents.sh"
+. "$here/tests/fixtures/lib/palette.sh"
 
 cmd_live() {
     local project
@@ -52,19 +53,7 @@ cmd_live() {
 }
 
 cmd_open() {
-    local opened=false
-    for _ in 1 2 3; do
-        evidence drive key ctrl+shift+p >/dev/null
-        if evidence drive wait 'Search commands' --timeout 5 >/dev/null 2>&1; then
-            opened=true
-            break
-        fi
-        evidence drive key Escape >/dev/null
-        sleep 1
-    done
-    [ "$opened" = true ] || { echo 'the command palette did not open' >&2; return 1; }
-    evidence drive type 'Open Work board' >/dev/null
-    evidence drive key Return >/dev/null
+    palette 'Open Work board'
     # The board's first scan reads every checkout and asks the forge.
     evidence drive wait 'Stale' --timeout 60 >/dev/null
     sleep 8
