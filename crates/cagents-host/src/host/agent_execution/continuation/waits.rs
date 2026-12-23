@@ -1022,7 +1022,7 @@ fn sooner_than_known(host: &SharedHost, wait: &LimitWait, here: bool) -> Result<
         return Ok(true);
     };
     let provider = wait.session.launch.provider;
-    let accounts = AccountSelection::current(host)?.for_conversation();
+    let accounts = AccountSelection::current(host)?.unattended(wait.run.is_some());
     let model = super::super::settings::normalize_recorded_model(provider, wait.kept.model.clone());
     let (model, effort) = (model.as_deref(), wait.kept.reasoning.as_deref());
     if let Some(own) = wait
@@ -1055,8 +1055,13 @@ fn sooner_than_known(host: &SharedHost, wait: &LimitWait, here: bool) -> Result<
     left.insert(on.clone());
     left.extend(barred.iter().map(Account::id));
     Ok(accounts
-        .select_elsewhere(provider, &left, model, effort)
-        .is_some())
+        .decide(&account_selection::Work::GoOn {
+            provider,
+            left: &left,
+            model,
+            reasoning_effort: effort,
+        })
+        .is_ok())
 }
 
 /// Whether the usage `wait` is for has been back so long that starting the old

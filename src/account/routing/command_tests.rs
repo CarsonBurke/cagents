@@ -28,6 +28,7 @@ fn account<'a>(
         usage,
         antigravity_models: None,
         sessions: &[],
+        expected_subagents: 0,
         evidence: None,
     }
 }
@@ -1219,4 +1220,184 @@ fn a_capacity_score_forecasts_every_window_that_binds_the_account() {
     );
     assert!(session.with_proposed.sd_ppm >= session.committed.sd_ppm);
     assert_eq!(session.span_ms, 5 * HOUR * 1_000);
+}
+
+/// Three accounts of Codex.
+fn codex_accounts() -> [AccountId; 3] {
+    ["a", "b", "c"].map(|digit| {
+        format!(
+            "codex/{0}-{1}-{1}-{1}-{2}",
+            digit.repeat(8),
+            digit.repeat(4),
+            digit.repeat(12)
+        )
+        .parse()
+        .unwrap()
+    })
+}
+
+/// Ten agents started one after another, each before any other has spent
+/// anything, over accounts that lose what they have left at different times.
+#[test]
+fn ten_agents_use_first_what_is_lost_first_and_do_not_pile_up() {
+    let ids = codex_accounts();
+    // Its week ends within a day and its session within the hour; three
+    // days; and just begun.
+    let usage = [
+        reading([
+            window(WindowKind::Session, 0.3, Some(45 * 60)),
+            window(WindowKind::Weekly, 0.4, Some(20 * HOUR)),
+        ]),
+        reading([
+            window(WindowKind::Session, 0.1, Some(3 * HOUR)),
+            window(WindowKind::Weekly, 0.2, Some(3 * DAY)),
+        ]),
+        reading([
+            window(WindowKind::Session, 0.0, Some(5 * HOUR)),
+            window(WindowKind::Weekly, 0.05, Some(150 * HOUR)),
+        ]),
+    ];
+    // Plans on which an agent spends a fifth of what is assumed at first.
+    let learned = |span: u64| capacity::learning::Evidence {
+        work_hours: 40.0,
+        busy_hours: 40.0,
+        busy_used: 8.0 * capacity::Rate::prior(span * 1_000).per_hour,
+        idle_hours: 0.0,
+        idle_used: 0.0,
+        stretches: 400,
+    };
+    let evidence = capacity::learning::AccountEvidence::from([
+        ("5-hour".to_owned(), learned(5 * HOUR)),
+        ("Weekly".to_owned(), learned(WEEK)),
+    ]);
+    let mut sessions: [Vec<capacity::Session>; 3] = Default::default();
+    let mut order = Vec::new();
+    for _ in 0..10 {
+        // Listed last to first, so nothing is owed to their order.
+        let accounts: Vec<_> = (0..3)
+            .rev()
+            .map(|index| CommandAccount {
+                sessions: &sessions[index],
+                evidence: Some(&evidence),
+                ..account(&ids[index], Provider::Codex, Some(&usage[index]))
+            })
+            .collect();
+        let decision = route(&[variant(Provider::Codex)], &accounts, None, NOW);
+        let score = capacity(&decision);
+        assert!(score.safe(), "{order:?}: {score:?}");
+        if score.runs_out.is_some() {
+            for (other, _) in decision.alternatives() {
+                let Ok(RoutingBasis::Capacity(other)) = &other.outcome else {
+                    panic!("{other:?}");
+                };
+                assert!(
+                    !other.safe() || other.runs_out.is_some(),
+                    "{order:?}: piled up while another had room"
+                );
+            }
+        }
+        let chosen = &decision.chosen().unwrap().account;
+        let index = ids.iter().position(|id| id == chosen).unwrap();
+        sessions[index].push(capacity::Session::proposed(NOW, true));
+        order.push(index);
+    }
+    let first = |index| order.iter().position(|chosen| *chosen == index);
+    assert!(order.starts_with(&[0, 0, 0]), "{order:?}");
+    assert!(first(1) > first(0), "{order:?}");
+    assert!(first(2) > first(1), "{order:?}");
+}
+
+#[test]
+fn an_agent_goes_elsewhere_once_the_work_on_an_account_uses_it_up() {
+    let [soon, later, _] = codex_accounts();
+    // At the assumed pace one agent lasts for 32 hours on what is left.
+    let tomorrow = reading([window(WindowKind::Weekly, 0.2, Some(DAY))]);
+    let friday = reading([window(WindowKind::Weekly, 0.2, Some(5 * DAY))]);
+    let agent = |subagents| {
+        [capacity::Session {
+            subagents,
+            autonomous: true,
+            ..busy(1)[0]
+        }]
+    };
+    let choose = |sessions: &[capacity::Session], autonomous| {
+        let accounts = [
+            CommandAccount {
+                sessions,
+                ..account(&soon, Provider::Codex, Some(&tomorrow))
+            },
+            account(&later, Provider::Codex, Some(&friday)),
+        ];
+        let variants = [variant(Provider::Codex)];
+        let decision = route_command(&variants, &accounts, None, Proposal { autonomous }, NOW);
+        let (_, reason) = decision.alternatives().next().unwrap();
+        (
+            decision.chosen().unwrap().account.clone(),
+            reason == RoutingAlternative::InUse,
+            runs_out(&accounts[0], NOW).map(|runs_out| runs_out.window),
+        )
+    };
+    assert_eq!(choose(&agent(0), true), (soon.clone(), false, None));
+    // Its helper spends too, and together they would run out.
+    let weekly = Some(ScoredWindow::Weekly);
+    assert_eq!(choose(&agent(1), true), (later.clone(), true, weekly));
+    // A chat someone starts goes where it always did.
+    assert_eq!(choose(&agent(1), false), (soon, false, weekly));
+}
+
+#[test]
+fn an_old_reading_is_used_once_no_current_one_has_room_and_a_missing_one_last() {
+    let [unknown, measured, another] = codex_accounts();
+    let old = UsageSnapshot {
+        observed_at: NOW - 9 * HOUR * 1_000,
+        ..reading([window(WindowKind::Weekly, 0.05, Some(DAY))])
+    };
+    // The work there uses it up in seven hours, but likely ends before.
+    let in_use = reading([window(WindowKind::Weekly, 0.5, Some(DAY))]);
+    // Likely to run out before its reset, though not for a while.
+    let crowded = reading([window(WindowKind::Session, 0.4, Some(4 * HOUR))]);
+    let spent = reading([window(WindowKind::Session, 0.99, Some(4 * HOUR))]);
+    let sessions = busy(3);
+    let choose = |usage, other, autonomous| {
+        let accounts = [
+            account(&unknown, Provider::Codex, usage),
+            CommandAccount {
+                sessions: &sessions,
+                ..account(&measured, Provider::Codex, Some(other))
+            },
+        ];
+        let variants = [variant(Provider::Codex)];
+        let decision = route_command(&variants, &accounts, None, Proposal { autonomous }, NOW);
+        decision.chosen().unwrap().account.clone()
+    };
+    for usage in [None, Some(&old)] {
+        assert_eq!(choose(usage, &in_use, true), measured);
+        assert_eq!(choose(usage, &spent, true), unknown, "it has no room");
+        assert_eq!(
+            choose(usage, &crowded, false),
+            unknown,
+            "a chat's rule stands"
+        );
+    }
+    assert_eq!(choose(None, &crowded, true), measured);
+    assert_eq!(choose(Some(&old), &crowded, true), unknown);
+    // It was spent when it was read, and that has yet to reset.
+    let mut out = old.clone();
+    out.windows[0].used = 1.0;
+    out.status = UsageStatus::Limited;
+    assert_eq!(choose(Some(&out), &crowded, true), measured);
+
+    // Among several, the one with the least at work.
+    let accounts = [
+        CommandAccount {
+            sessions: &sessions,
+            ..account(&unknown, Provider::Codex, Some(&old))
+        },
+        CommandAccount {
+            sessions: &sessions[..1],
+            ..account(&another, Provider::Codex, Some(&old))
+        },
+    ];
+    let decision = route(&[variant(Provider::Codex)], &accounts, None, NOW);
+    assert_eq!(decision.chosen().unwrap().account, another);
 }

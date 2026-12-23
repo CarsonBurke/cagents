@@ -1434,9 +1434,11 @@ impl<'a> Attempt<'a> {
         let reach = account_selection::reach(self.host, source)?;
         let seen = self.wait.waits_for.as_ref().map(|waits| waits.seen_ms);
         let since = seen.filter(|_| !self.begin.reread);
+        // An agent's run spreads over the accounts as a new agent does.
+        let unattended = self.wait.run.is_some();
         let mut refreshed = None;
         loop {
-            let accounts = AccountSelection::current(self.host)?.for_conversation();
+            let accounts = AccountSelection::current(self.host)?.unattended(unattended);
             let current = match handle {
                 Some(_) => accounts.running(self.host, source),
                 None => self
@@ -1472,17 +1474,20 @@ impl<'a> Attempt<'a> {
             })?;
             left.extend(current.as_ref().map(Account::id));
             left.extend(barred.iter().map(Account::id));
+            let mut unread = None;
             if let Some(current) = current.as_ref().filter(|_| !own) {
-                let reservations = Arc::clone(self.host.account_reservations());
-                let mut routing = account_selection::Routing::lock(&reservations);
-                let accounts = AccountSelection::current(self.host)?
-                    .for_conversation()
-                    .with_load(self.host, &mut routing);
-                if let Some(Selected {
+                let work = account_selection::Work::GoOn {
+                    provider,
+                    left: &left,
+                    model,
+                    reasoning_effort: effort,
+                };
+                if let Ok(account_selection::Taken {
                     account,
                     score,
-                    decision,
-                }) = accounts.select_elsewhere(provider, &left, model, effort)
+                    accounts,
+                    reservation,
+                }) = account_selection::take(self.host, &work, unattended)
                 {
                     let notice = notice(
                         accounts.label(&account),
@@ -1491,23 +1496,27 @@ impl<'a> Attempt<'a> {
                         own_back.and_then(|at| i64::try_from(at / 1000).ok()),
                         &Calendar::now(),
                     );
-                    let reservation = routing.reserve(
-                        &account,
-                        accounts.proposal().autonomous,
-                        accounts.now(),
-                        decision,
-                    );
-                    return Ok(Go::Elsewhere(Choice {
+                    let old = account
+                        .cache_key()
+                        .is_some_and(|key| !accounts.freshly_read(&key));
+                    let choice = Choice {
                         account,
                         left: current.id(),
                         back: own_back,
                         notice,
                         score,
                         reservation,
-                    }));
+                    };
+                    // One chosen by an old reading is read again first.
+                    if unattended && old && refreshed.is_none() {
+                        unread = Some(choice);
+                    } else {
+                        return Ok(Go::Elsewhere(choice));
+                    }
                 }
             }
             if refreshed.is_none() {
+                let since = since.filter(|_| unread.is_none());
                 let elsewhere = (!own)
                     .then(|| accounts.prepare_refresh_elsewhere(self.host, provider, &left, since))
                     .flatten();
@@ -1522,6 +1531,8 @@ impl<'a> Attempt<'a> {
                     });
                 let refreshes: Vec<_> = elsewhere.into_iter().chain(here).collect();
                 if !refreshes.is_empty() {
+                    // It is chosen anew by what the reads say.
+                    drop(unread);
                     refreshed = Some(accounts.now());
                     for refresh in refreshes {
                         // What is known stands until the next look.
@@ -1531,6 +1542,9 @@ impl<'a> Attempt<'a> {
                     }
                     continue;
                 }
+            }
+            if let Some(choice) = unread {
+                return Ok(Go::Elsewhere(choice));
             }
             let mut first = own_back.map(|at| (at, current.as_ref().map(Account::id)));
             if !own {

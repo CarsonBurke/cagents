@@ -3,7 +3,9 @@
 //! Each eligible account is scored by [`capacity`]: the probability that it
 //! sustains the work already on it plus the proposed conversation until its
 //! allowance resets, and how much allowance the conversation would save from
-//! expiring unused there.
+//! expiring unused there. Work that runs unattended also spreads: it goes to
+//! an account whose present work would use it up before its reset only where
+//! no other has room.
 use std::{collections::BTreeMap, fmt, time::Duration};
 
 use serde::{Deserialize, Serialize};
@@ -44,6 +46,8 @@ pub struct CommandAccount<'a> {
     /// The conversations already working on this account, or reserved for it
     /// by launches that have yet to start.
     pub sessions: &'a [capacity::Session],
+    /// How many subagents an agent started on this account is likely to run.
+    pub expected_subagents: u32,
     /// What the account's history says about how fast its work draws on
     /// each window, which updates the priors.
     pub evidence: Option<&'a capacity::learning::AccountEvidence>,
@@ -74,6 +78,8 @@ pub struct RoutingCandidate {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub outcome: Result<RoutingBasis, RoutingRefusal>,
+    /// Where an eligible candidate stands among the others.
+    rank: Option<Rank>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -115,10 +121,29 @@ pub struct CapacityScore {
     /// What the model expects of each window that binds the account, for
     /// scoring against what follows.
     pub forecasts: Vec<super::forecasts::WindowForecast>,
+    /// When the work already on the account uses up its session or week at
+    /// its present pace, where that is before the reset.
+    pub runs_out: Option<RunsOut>,
+    /// Whether every window lasts that work and the conversation, at that
+    /// pace, for as long as its reading can be gone by.
+    pub has_room: bool,
+}
+
+/// When an account's present work uses up one of its windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunsOut {
+    pub window: ScoredWindow,
+    /// Unix milliseconds.
+    pub at_ms: u64,
 }
 
 impl CapacityScore {
-    fn new(windows: &[ScoredCapacity], outlook: &capacity::Outlook) -> Option<Self> {
+    fn new(
+        windows: &[ScoredCapacity],
+        outlook: &capacity::Outlook,
+        runs_out: Option<RunsOut>,
+        has_room: bool,
+    ) -> Option<Self> {
         let fraction =
             |value: f64| (value.clamp(0.0, 1.0) * f64::from(FULL_ALLOWANCE)).round() as u16;
         let index_of = |chosen: &capacity::WindowOutlook| {
@@ -163,6 +188,8 @@ impl CapacityScore {
                 .round()
                 .clamp(0.0, f64::from(u32::MAX)) as u32,
             forecasts,
+            runs_out,
+            has_room,
         })
     }
 
@@ -200,13 +227,75 @@ impl CapacityScore {
     }
 }
 
+/// Which group an eligible candidate is in, then where it stands there.
+type Rank = (u8, (bool, i64, i32));
+
 /// How an eligible candidate ranks: a safe measured account, then one
 /// with no usable figures, then a measured account likely to run out.
-fn rank(basis: &RoutingBasis) -> (u8, (bool, i64, i32)) {
+///
+/// Work that runs unattended comes many at a time, and moves on by itself
+/// when an account runs out. A safe account whose present work uses it up
+/// before its reset gives way to one it doesn't. One that had room when it was
+/// last read, however long ago, comes after those: before more is piled on an
+/// account likely to run out, the least used of the old ones takes it.
+fn rank(
+    basis: &RoutingBasis,
+    variant: &CommandVariant<'_>,
+    account: &CommandAccount<'_>,
+    proposal: Proposal,
+    now: u64,
+) -> Rank {
     match basis {
-        RoutingBasis::Capacity(score) if score.safe() => (2, score.rank()),
+        RoutingBasis::Capacity(score) => {
+            let group = match (score.safe(), proposal.autonomous) {
+                (true, true) if score.runs_out.is_some() => 4,
+                (true, _) => 5,
+                (false, true) if score.has_room => 2,
+                (false, _) => 0,
+            };
+            (group, score.rank())
+        }
+        RoutingBasis::Unmeasured(UsageGap::Stale)
+            if proposal.autonomous
+                && account
+                    .usage
+                    .is_some_and(|snapshot| had_room(variant, snapshot, now)) =>
+        {
+            // How much is left by now is anyone's guess, so only what cagents
+            // itself has at work there tells them apart.
+            let at_work: i64 = account
+                .sessions
+                .iter()
+                .filter(|session| session.working)
+                .map(|session| 1 + i64::from(session.subagents))
+                .sum();
+            (3, (false, -at_work, 0))
+        }
         RoutingBasis::Unmeasured(_) => (1, (false, 0, 0)),
-        RoutingBasis::Capacity(score) => (0, score.rank()),
+    }
+}
+
+/// Whether `snapshot`, too old to go by, showed room for this work, and
+/// whatever it showed spent has reset since. Never for Antigravity, whose
+/// models can be placed only on complete current usage.
+fn had_room(variant: &CommandVariant<'_>, snapshot: &UsageSnapshot, now: u64) -> bool {
+    if variant.provider == Provider::Antigravity
+        || snapshot.observed_at > now.saturating_add(schedule::CLOCK_SLACK)
+    {
+        return false;
+    }
+    let spent: Vec<_> = snapshot
+        .windows
+        .iter()
+        .filter(|window| window.used >= 1.0 && command_window_kind(variant, None, window).is_some())
+        .collect();
+    let back = spent
+        .iter()
+        .all(|window| window.reset_ms().is_some_and(|reset| reset <= now));
+    back && match snapshot.status {
+        UsageStatus::Ok | UsageStatus::Warning => available(snapshot, snapshot.observed_at),
+        UsageStatus::Limited => !spent.is_empty(),
+        _ => false,
     }
 }
 
@@ -284,6 +373,8 @@ pub enum RoutingAlternative<'a> {
     Refused(&'a RoutingRefusal),
     /// Safe, but less of its allowance would otherwise go unused.
     LessToSpare,
+    /// Safe, but the work on it uses it up before its reset.
+    InUse,
     /// Likelier to run out before its reset.
     Risky {
         risk_basis_points: u16,
@@ -300,9 +391,7 @@ impl RoutingEvaluation {
     pub fn alternatives(
         &self,
     ) -> impl Iterator<Item = (&RoutingCandidate, RoutingAlternative<'_>)> {
-        let winner = self
-            .chosen()
-            .and_then(|chosen| chosen.outcome.as_ref().ok());
+        let winner = self.chosen();
         self.candidates
             .iter()
             .enumerate()
@@ -312,30 +401,26 @@ impl RoutingEvaluation {
                 }
                 let reason = match (&candidate.outcome, winner) {
                     (Err(refusal), _) => RoutingAlternative::Refused(refusal),
-                    (Ok(RoutingBasis::Capacity(score)), Some(best))
-                        if !score.safe() && rank(best).0 >= 1 =>
-                    {
-                        RoutingAlternative::Risky {
-                            risk_basis_points: score.risk_basis_points,
-                        }
-                    }
-                    (Ok(RoutingBasis::Capacity(score)), Some(RoutingBasis::Capacity(best)))
-                        if score.rank() < best.rank() =>
-                    {
-                        if score.safe() {
-                            RoutingAlternative::LessToSpare
-                        } else {
+                    (Ok(basis), Some(best)) => match basis {
+                        _ if candidate.rank >= best.rank => RoutingAlternative::LowerPreference,
+                        RoutingBasis::Unmeasured(gap) => match best.outcome {
+                            Ok(RoutingBasis::Capacity(_)) => RoutingAlternative::Unmeasured(*gap),
+                            _ => RoutingAlternative::LowerPreference,
+                        },
+                        RoutingBasis::Capacity(score) if !score.safe() => {
                             RoutingAlternative::Risky {
                                 risk_basis_points: score.risk_basis_points,
                             }
                         }
-                    }
-                    (Ok(RoutingBasis::Unmeasured(gap)), Some(RoutingBasis::Capacity(best)))
-                        if best.safe() =>
-                    {
-                        RoutingAlternative::Unmeasured(*gap)
-                    }
-                    (Ok(_), _) => RoutingAlternative::LowerPreference,
+                        RoutingBasis::Capacity(_)
+                            if candidate.rank.map(|(group, _)| group)
+                                < best.rank.map(|(group, _)| group) =>
+                        {
+                            RoutingAlternative::InUse
+                        }
+                        RoutingBasis::Capacity(_) => RoutingAlternative::LessToSpare,
+                    },
+                    (Ok(_), None) => RoutingAlternative::LowerPreference,
                 };
                 Some((candidate, reason))
             })
@@ -371,7 +456,7 @@ pub fn route_command(
     now: u64,
 ) -> RoutingEvaluation {
     let mut candidates = Vec::new();
-    let mut best: Option<(usize, (u8, (bool, i64, i32)))> = None;
+    let mut best: Option<(usize, Rank)> = None;
     for (variant_index, variant) in (0..=u32::MAX).zip(variants) {
         for account in accounts
             .iter()
@@ -382,11 +467,14 @@ pub fn route_command(
             } else {
                 command_basis(variant, account, proposal, now)
             };
-            if let Ok(basis) = &outcome {
-                let rank = rank(basis);
-                if best.is_none_or(|(_, best_rank)| rank > best_rank) {
-                    best = Some((candidates.len(), rank));
-                }
+            let rank = outcome
+                .as_ref()
+                .ok()
+                .map(|basis| rank(basis, variant, account, proposal, now));
+            if let Some(rank) = rank
+                && best.is_none_or(|(_, best_rank)| rank > best_rank)
+            {
+                best = Some((candidates.len(), rank));
             }
             candidates.push(RoutingCandidate {
                 account: account.id.clone(),
@@ -396,6 +484,7 @@ pub fn route_command(
                 model: variant.model.map(str::to_owned),
                 effort: variant.effort.map(str::to_owned),
                 outcome,
+                rank,
             });
         }
     }
@@ -403,6 +492,22 @@ pub fn route_command(
         candidates,
         chosen: best.map(|(index, _)| index),
         evaluated_ms: now,
+    }
+}
+
+/// When the work on `account` now, subagents included, uses up its session
+/// or week at its present pace, whichever is first, if that is before the
+/// reset. `None` also without a current reading, and for Antigravity, whose
+/// allowances belong to models rather than to the account.
+pub fn runs_out(account: &CommandAccount<'_>, now: u64) -> Option<RunsOut> {
+    let variant = CommandVariant {
+        provider: account.provider,
+        model: None,
+        effort: None,
+    };
+    match command_basis(&variant, account, Proposal { autonomous: true }, now) {
+        Ok(RoutingBasis::Capacity(score)) => score.runs_out,
+        _ => None,
     }
 }
 
@@ -543,11 +648,18 @@ fn command_basis(
         .filter(|(_, window)| window.kind != ScoredWindow::Other)
         .max_by_key(|(_, window)| (window.kind, window.span_ms))
         .map(|(index, _)| index);
+    let budget_rate = budget.map(|index| modeled[index].rate.per_hour);
     for (index, (window, model)) in scored.iter().zip(&mut modeled).enumerate() {
         model.weight = if Some(index) == budget {
             1.0
         } else if window.kind == ScoredWindow::Other {
             0.0
+        } else if let Some(budget_rate) = budget_rate.filter(|_| proposal.autonomous) {
+            // The same work spends a far larger part of a session than of a
+            // week. Counted in the budget's own terms, a session only settles
+            // what the budgets leave even, rather than outweighing a week
+            // about to be lost.
+            capacity::PACING_WEIGHT * (budget_rate / model.rate.per_hour).min(1.0)
         } else {
             capacity::PACING_WEIGHT
         };
@@ -565,21 +677,33 @@ fn command_basis(
     if !expired_limit && snapshot.status == UsageStatus::Limited {
         return Err(RoutingRefusal::Limited { reset_ms: None });
     }
-    if !incomplete
-        && snapshot.status != UsageStatus::Unavailable
-        && budget.is_some()
-        && let Some(score) = CapacityScore::new(
-            &scored,
-            &capacity::Outlook::new(
-                &modeled,
-                account.sessions,
-                capacity::Session::proposed(now, proposal.autonomous),
-                &capacity::Behavior::default(),
-                now,
-            ),
-        )
-    {
-        return Ok(RoutingBasis::Capacity(score));
+    if !incomplete && snapshot.status != UsageStatus::Unavailable && budget.is_some() {
+        let behavior = capacity::Behavior::default();
+        let mut proposed = capacity::Session::proposed(now, proposal.autonomous);
+        if proposal.autonomous {
+            proposed.subagents = account.expected_subagents;
+        }
+        let runs_out = scored
+            .iter()
+            .zip(&modeled)
+            .filter(|(window, _)| window.kind != ScoredWindow::Other)
+            .filter_map(|(window, model)| {
+                Some(RunsOut {
+                    window: window.kind,
+                    at_ms: model.used_up_at(account.sessions, &behavior, now)?,
+                })
+            })
+            .min_by_key(|runs_out| runs_out.at_ms);
+        let mut sessions = account.sessions.to_vec();
+        sessions.push(proposed);
+        // The next reading can send later work elsewhere.
+        let has_room = modeled
+            .iter()
+            .all(|model| model.lasts(&sessions, &behavior, now, schedule::DISPLAY_STALE_AFTER));
+        let outlook = capacity::Outlook::new(&modeled, account.sessions, proposed, &behavior, now);
+        if let Some(score) = CapacityScore::new(&scored, &outlook, runs_out, has_room) {
+            return Ok(RoutingBasis::Capacity(score));
+        }
     }
     unmeasured(if stale {
         UsageGap::Stale
@@ -772,6 +896,7 @@ impl fmt::Display for RoutingAlternative<'_> {
         match self {
             Self::Refused(refusal) => write!(f, "{refusal}"),
             Self::LessToSpare => f.write_str("Less of its allowance is at risk of going unused"),
+            Self::InUse => f.write_str("Work on it uses it up before its reset"),
             Self::Risky { risk_basis_points } => write!(
                 f,
                 "{}% likely to run out before its reset",
@@ -1196,12 +1321,13 @@ pub fn passed_over_for_model(
 /// function and remain concrete choices, as does the reader's default for as
 /// long as it can take work.
 ///
-/// `preferred` is the account new work would use without routing. It stays
-/// the choice wherever evidence is lacking: another login is chosen only on
-/// positive, current provider evidence that it is signed in, is the login
-/// the registry names, and has allowance for the requested model. An account
-/// whose own list leaves the requested model out gives way to those that
-/// list it, `preferred` included.
+/// `preferred` is the account new work would use without routing. It stays the
+/// choice wherever evidence is lacking: another login is chosen only on
+/// positive, current provider evidence that it is signed in, is the login the
+/// registry names, and has allowance for the requested model. Unattended work
+/// can also go to one that had room when it was last read, once no other has.
+/// An account whose own list leaves the requested model out gives way to those
+/// that list it, `preferred` included.
 #[cfg(any(feature = "ui", feature = "host"))]
 #[allow(clippy::too_many_arguments)]
 pub fn select_cached<'e>(
@@ -1210,6 +1336,7 @@ pub fn select_cached<'e>(
     preferred: super::Account,
     entries: &std::collections::BTreeMap<String, super::cache::RoutingEntry>,
     load: &dyn Fn(&AccountId) -> Vec<capacity::Session>,
+    expected_subagents: &dyn Fn(&AccountId) -> u32,
     evidence: &dyn Fn(&str) -> Option<&'e capacity::learning::AccountEvidence>,
     proposal: Proposal,
     now: u64,
@@ -1231,6 +1358,7 @@ pub fn select_cached<'e>(
         now,
         model,
         reasoning_effort,
+        proposal.autonomous,
     )
     .into_iter()
     .filter(|candidate| candidate.id() != preferred.id());
@@ -1274,6 +1402,7 @@ pub fn select_cached<'e>(
         &candidates,
         entries,
         load,
+        expected_subagents,
         evidence,
         proposal,
         now,
@@ -1285,8 +1414,10 @@ pub fn select_cached<'e>(
 
 /// The accounts of `provider` that positive, current provider evidence shows
 /// can take this work: signed in, as the login the registry names, and with
-/// allowance for the requested model.
+/// allowance for the requested model. With `old`, also those whose last
+/// evidence, though no longer current, showed that.
 #[cfg(any(feature = "ui", feature = "host"))]
+#[allow(clippy::too_many_arguments)]
 fn confirmed(
     registry: &super::registry::Registry,
     homes: Option<&super::home::Homes>,
@@ -1295,7 +1426,13 @@ fn confirmed(
     now: u64,
     model: Option<&str>,
     reasoning_effort: Option<&str>,
+    old: bool,
 ) -> Vec<super::Account> {
+    let variant = CommandVariant {
+        provider,
+        model,
+        effort: reasoning_effort,
+    };
     let pool = match (provider, model) {
         (crate::agent::Provider::Antigravity, Some(model)) => {
             let Some(pool) = AntigravityPool::for_model(model) else {
@@ -1323,7 +1460,10 @@ fn confirmed(
                             .is_some_and(|quota| quota.offers(model, reasoning_effort))
                         && pool.remaining(snapshot, now).is_some_and(|left| left > 0.0)
                 }
-                None => available(snapshot, now),
+                None => {
+                    available(snapshot, now)
+                        || old && !fresh(snapshot, now) && had_room(&variant, snapshot, now)
+                }
             };
             evidence
                 && candidate
@@ -1342,7 +1482,8 @@ fn confirmed(
 
 /// Where work that `left` can take no more of goes on: the reader's default
 /// where that can take it, and otherwise the account with the most room among
-/// those that can. `None` where no other account is known to have room.
+/// those that can. `None` where no other account is known to have room, or,
+/// for unattended work, to have had it when it was last read.
 #[cfg(feature = "host")]
 #[allow(clippy::too_many_arguments)]
 pub fn select_elsewhere<'e>(
@@ -1352,6 +1493,7 @@ pub fn select_elsewhere<'e>(
     left: &std::collections::BTreeSet<AccountId>,
     entries: &std::collections::BTreeMap<String, super::cache::RoutingEntry>,
     load: &dyn Fn(&AccountId) -> Vec<capacity::Session>,
+    expected_subagents: &dyn Fn(&AccountId) -> u32,
     evidence: &dyn Fn(&str) -> Option<&'e capacity::learning::AccountEvidence>,
     proposal: Proposal,
     now: u64,
@@ -1366,6 +1508,7 @@ pub fn select_elsewhere<'e>(
         now,
         model,
         reasoning_effort,
+        proposal.autonomous,
     )
     .into_iter()
     .filter(|candidate| !left.contains(&candidate.id()))
@@ -1402,6 +1545,15 @@ pub fn select_elsewhere<'e>(
         && let Some(default) = candidates
             .iter()
             .find(|account| registry.is_default(account))
+            .filter(|default| {
+                // By an old reading it comes after the others, as any does,
+                // which Antigravity's accounts are never chosen by.
+                provider == Provider::Antigravity
+                    || default
+                        .cache_key()
+                        .and_then(|key| entries.get(&key))
+                        .is_some_and(|reading| fresh(reading.snapshot(), now))
+            })
     {
         return Some(Selected {
             account: default.clone(),
@@ -1413,6 +1565,7 @@ pub fn select_elsewhere<'e>(
         &candidates,
         entries,
         load,
+        expected_subagents,
         evidence,
         proposal,
         now,
@@ -1429,6 +1582,7 @@ fn best<'e>(
     candidates: &[super::Account],
     entries: &std::collections::BTreeMap<String, super::cache::RoutingEntry>,
     load: &dyn Fn(&AccountId) -> Vec<capacity::Session>,
+    expected_subagents: &dyn Fn(&AccountId) -> u32,
     evidence: &dyn Fn(&str) -> Option<&'e capacity::learning::AccountEvidence>,
     proposal: Proposal,
     now: u64,
@@ -1468,6 +1622,7 @@ fn best<'e>(
                 usage: reading.map(|reading| &reading.entry.snapshot),
                 antigravity_models: catalogs[index],
                 sessions: &loads[index],
+                expected_subagents: expected_subagents(&ids[index]),
                 evidence: candidate.cache_key().and_then(|key| evidence(&key)),
             }
         })
@@ -1873,6 +2028,7 @@ mod tests {
                     preferred.clone(),
                     &cache.load_for_routing(now),
                     &|_| Vec::new(),
+                    &|_| 0,
                     &|_| None,
                     Proposal { autonomous: false },
                     now,
@@ -1978,6 +2134,7 @@ mod tests {
                 preferred.clone(),
                 &cache.load_for_routing(now),
                 &|_| Vec::new(),
+                &|_| 0,
                 &|_| None,
                 Proposal { autonomous: false },
                 now,
@@ -2142,6 +2299,7 @@ mod tests {
                 preferred.clone(),
                 &cache.load_for_routing(now),
                 &|_| Vec::new(),
+                &|_| 0,
                 &|_| None,
                 Proposal { autonomous: false },
                 now,

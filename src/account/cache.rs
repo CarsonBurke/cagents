@@ -1269,8 +1269,17 @@ impl Cache {
         )
     }
 
+    /// How many subagents each account's work ran, as of `now`, Unix
+    /// milliseconds. Reads the workload file without the lock.
+    pub fn delegation(&self, now: u64) -> workload::Delegation {
+        let mut workload = workload::read(&workload::path(&self.directory));
+        workload.hide_future(now);
+        workload.delegation()
+    }
+
     /// Path of the workload file, whose replacement says when
-    /// [`Cache::consumption`] may have something new.
+    /// [`Cache::consumption`] and [`Cache::delegation`] may have something
+    /// new.
     pub fn workload_path(&self) -> PathBuf {
         workload::path(&self.directory)
     }
