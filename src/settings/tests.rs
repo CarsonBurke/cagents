@@ -1170,7 +1170,12 @@ fn problems_are_sent_back_unless_the_saved_settings_say_otherwise() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("settings.toml");
     assert_eq!(send_problems_back(&path), Ok(true));
-    fs::write(&path, "terminal_font_size = 12.0\n").unwrap();
+    // As saved before the setting existed.
+    save(&path, &AppSettings::default()).unwrap();
+    let saved = fs::read_to_string(&path).unwrap();
+    let older = saved.replace("send_problems_back = true\n", "");
+    assert_ne!(older, saved);
+    fs::write(&path, older).unwrap();
     assert_eq!(send_problems_back(&path), Ok(true));
     assert!(load(&path).unwrap().send_problems_back);
     let settings = AppSettings {
