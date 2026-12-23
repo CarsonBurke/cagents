@@ -457,7 +457,6 @@ fn item_fixture(root: &Path) -> Item {
         subject: None,
         summary: None,
         size: None,
-        record: Default::default(),
     }
 }
 fn plan_fixture(root: &Path) -> RemovalPlan {

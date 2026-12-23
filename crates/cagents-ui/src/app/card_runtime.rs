@@ -128,6 +128,8 @@ pub(super) struct BrowserRuntime {
     pub(super) driven: bool,
     /// An agent's DevTools connection is on the page now.
     pub(super) agent_connected: bool,
+    /// The pane whose page opened this one's as a window.
+    pub(super) opener: Option<CardId>,
 }
 
 pub(super) enum CardRuntime {

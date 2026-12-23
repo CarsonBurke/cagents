@@ -17244,7 +17244,7 @@ fn failed_terminal_hydration_frees_budget_for_an_immediate_sweep() {
 }
 
 /// Four terminal panes with the first focused, as the window restores them.
-fn four_terminals() -> (Cagents, Vec<CardId>) {
+pub(super) fn four_terminals() -> (Cagents, Vec<CardId>) {
     let mut app = context_inspector_test_app(false);
     let cards: Vec<CardState> = (0..4).map(|_| terminal_card_state()).collect();
     let ids: Vec<CardId> = cards.iter().map(|card| card.id).collect();
@@ -18459,7 +18459,7 @@ fn deleting_the_worktree_the_window_is_in_from_the_candidates_list_keeps_the_lis
 #[test]
 fn a_dismissal_answered_after_candidates_are_turned_off_still_finishes() {
     use crate::candidates::{Candidate, CandidateId, State};
-    use crate::candidates_ui::{Action, Bulk, Listed};
+    use crate::candidates_ui::{Action, Listed};
     let (mut app, _directory, project, worktree) = deletable_worktree_app();
     let _ = app.open_candidates(None);
     let id = CandidateId::new_v4();
@@ -18487,12 +18487,10 @@ fn a_dismissal_answered_after_candidates_are_turned_off_still_finishes() {
     let _ = app.sync_candidates_enabled();
     assert!(!app.candidates_ui.reading());
 
-    let _ = app.update(Message::CandidatesUi(Action::Changed(
-        Bulk::Dismiss {
-            delete_worktrees: true,
-        },
-        vec![(id, Ok(Box::new(dismissed.clone())))],
-    )));
+    let _ = app.update(Message::CandidatesUi(Action::Dismissed {
+        delete_worktrees: true,
+        results: vec![(id, Ok(Box::new(dismissed.clone())))],
+    }));
     assert!(
         app.project_ui
             .deleting_directory(Path::new("/repo/feature")),
@@ -18515,12 +18513,10 @@ fn a_dismissal_answered_after_candidates_are_turned_off_still_finishes() {
     );
 
     // A dismissal refused, in bulk or from a page since closed, says so.
-    let _ = app.update(Message::CandidatesUi(Action::Changed(
-        Bulk::Dismiss {
-            delete_worktrees: false,
-        },
-        vec![(CandidateId::new_v4(), Err("refused in bulk".into()))],
-    )));
+    let _ = app.update(Message::CandidatesUi(Action::Dismissed {
+        delete_worktrees: false,
+        results: vec![(CandidateId::new_v4(), Err("refused in bulk".into()))],
+    }));
     let notice = app
         .notices
         .recent()
@@ -18551,12 +18547,7 @@ fn a_dismissal_answered_after_candidates_are_turned_off_still_finishes() {
     // A read's answer still lists nothing.
     let _ = app.update(Message::CandidatesUi(Action::Listed(
         crate::live_read::Ticket::outdated(),
-        Ok(Some(Listed {
-            candidates: vec![dismissed],
-            sessions: Vec::new(),
-            truncated: false,
-            revision: None,
-        })),
+        Ok(Some(Listed::new(vec![dismissed], Vec::new(), None))),
     )));
     assert!(app.candidates_ui.candidates().is_empty());
 
@@ -19106,12 +19097,7 @@ fn the_candidates_view_catches_up_when_the_window_returns() {
             .expect("a read in flight");
         drop(app.update(Message::CandidatesUi(Action::Listed(
             ticket,
-            Ok(Some(Listed {
-                candidates: Vec::new(),
-                sessions: Vec::new(),
-                truncated: false,
-                revision: None,
-            })),
+            Ok(Some(Listed::new(Vec::new(), Vec::new(), None))),
         ))));
         assert!(!app.candidates_ui.reading());
     };
@@ -19426,7 +19412,6 @@ fn cross_view_pull_request_state_syncs_through_app_update_with_distinct_read_tim
                         subject: None,
                         summary: None,
                         size: None,
-                        record: Default::default(),
                     }],
                     linear_unavailable: None,
                 }),

@@ -2044,6 +2044,14 @@ impl Cagents {
                 ])
             }
             Message::OpenBrowserFromPage(url) => self.add_browser(url),
+            #[cfg(target_os = "linux")]
+            Message::OpenPageWindow {
+                opener,
+                url,
+                window,
+            } => self.add_browser_pane(url, Some((opener, window))),
+            #[cfg(target_os = "linux")]
+            Message::PageClosed(card) => self.page_closed(card),
             Message::OpenBrowserInSystem(card) => self.open_browser_in_system(card),
             Message::BrowserSystemOpened {
                 card,

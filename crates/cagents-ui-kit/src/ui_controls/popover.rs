@@ -2193,7 +2193,7 @@ pub(crate) fn focuses<T>(task: iced::Task<T>, control: &widget::Id) -> bool {
 /// Unlike [`crate::interaction::reveal_list_selection`], it measures the
 /// focused row, so its rows need not share a height.
 pub fn focus_and_reveal<T: Send + 'static>(control: widget::Id, list: widget::Id) -> iced::Task<T> {
-    reveal_in(control, list, true, false)
+    reveal_in(control, list, true, None)
 }
 
 /// Scroll the scrollable `list` so `control` heads it, as far as the list
@@ -2204,14 +2204,28 @@ pub fn reveal_at_top<T: Send + 'static>(
     list: widget::Id,
     focus: bool,
 ) -> iced::Task<T> {
-    reveal_in(control, list, focus, true)
+    reveal_in(control, list, focus, Some(0.0))
 }
 
+/// Focus `control` and scroll the scrollable `list` until it is `above` from
+/// the top, as far as the list scrolls: for a line that has just unfolded
+/// what follows it, which would otherwise stay out of sight, while some of
+/// what precedes it still says where the reader is.
+pub fn reveal_near_top<T: Send + 'static>(
+    control: widget::Id,
+    list: widget::Id,
+    above: f32,
+) -> iced::Task<T> {
+    reveal_in(control, list, true, Some(above))
+}
+
+/// Scrolls `list` to show `control`: with `above`, until that much of the
+/// list is left over it, and otherwise by the least that shows it whole.
 fn reveal_in<T: Send + 'static>(
     control: widget::Id,
     list: widget::Id,
     focus: bool,
-    at_top: bool,
+    above: Option<f32>,
 ) -> iced::Task<T> {
     use iced::advanced::widget::{Operation, operation};
     use iced::{Rectangle, Vector};
@@ -2220,7 +2234,7 @@ fn reveal_in<T: Send + 'static>(
         list: widget::Id,
         bounds: Option<Rectangle>,
         focus: bool,
-        at_top: bool,
+        above: Option<f32>,
     }
     impl<T: 'static> Operation<T> for Focus {
         fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<T>)) {
@@ -2246,7 +2260,7 @@ fn reveal_in<T: Send + 'static>(
                 operation::Outcome::Chain(Box::new(Reveal {
                     list: self.list.clone(),
                     bounds,
-                    at_top: self.at_top,
+                    above: self.above,
                 }))
             })
         }
@@ -2254,7 +2268,7 @@ fn reveal_in<T: Send + 'static>(
     struct Reveal {
         list: widget::Id,
         bounds: Rectangle,
-        at_top: bool,
+        above: Option<f32>,
     }
     impl<T> Operation<T> for Reveal {
         fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<T>)) {
@@ -2278,16 +2292,15 @@ fn reveal_in<T: Send + 'static>(
             if top < 0.0 || top >= content.height {
                 return;
             }
-            let y = if self.at_top {
-                top.min((content.height - bounds.height).max(0.0))
-            } else {
-                crate::interaction::selection_offset(
+            let y = match self.above {
+                Some(above) => (top - above).clamp(0.0, (content.height - bounds.height).max(0.0)),
+                None => crate::interaction::selection_offset(
                     top,
                     self.bounds.height,
                     bounds.height,
                     content.height,
                     translation.y,
-                )
+                ),
             };
             state.scroll_to(operation::scrollable::AbsoluteOffset {
                 x: None,
@@ -2300,7 +2313,7 @@ fn reveal_in<T: Send + 'static>(
         list,
         bounds: None,
         focus,
-        at_top,
+        above,
     })
 }
 
