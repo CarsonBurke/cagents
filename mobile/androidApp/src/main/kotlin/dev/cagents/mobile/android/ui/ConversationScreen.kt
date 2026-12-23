@@ -495,8 +495,11 @@ private fun BottomPanel(
     }
     // Answered or withdrawn: the next decision opens as a sheet again.
     LaunchedEffect(requests.isEmpty()) { if (requests.isEmpty()) decisions.replying = false }
+    val waiting by watch.limitWaits.state.collectAsStateWithLifecycle()
     val blocked = state.readOnly ?: when {
         conversation.ended != null -> "This conversation can't be followed right now."
+        // A chat waits for usage without its agent, which the computer starts again.
+        state.exited && waiting.wait != null -> "Its agent has stopped."
         state.exited -> "This conversation has ended."
         else -> null
     }
@@ -527,7 +530,8 @@ private fun BottomPanel(
             Column(Modifier.clearOfSides()) {
                 if (requests.isNotEmpty() && blocked == null) DecisionReminder(requests, decisions)
 
-                if (blocked == null) limited()
+                // Also for one that has ended: it may be why, and may go on by itself.
+                if (state.readOnly == null) limited()
 
                 if (blocked == null) UnconfirmedNotice(vm, session, watch, connected)
 

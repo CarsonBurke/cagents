@@ -47,8 +47,8 @@ import kotlinx.coroutines.delay
 import kotlin.time.Duration.Companion.minutes
 
 /**
- * What a chat that ran out of usage waits for, above its composer, and how to
- * have it go on. The computer waits and acts; this asks how it stands while
+ * What a chat that ran out of usage waits for, above its composer or what is
+ * in its place once it ended, and how to have it go on. The computer waits and acts; this asks how it stands while
  * the agent rests. Nothing shows for a chat no limit stopped.
  */
 @Composable
