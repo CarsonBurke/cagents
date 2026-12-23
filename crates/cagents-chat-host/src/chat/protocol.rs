@@ -773,6 +773,17 @@ pub struct MetadataWake {
 }
 
 impl MetadataWake {
+    /// One wake for both checks: when the first is due, and no later than
+    /// either allows.
+    pub fn with(self, other: Self) -> Self {
+        let at = self.at.min(other.at);
+        let latest = (self.at + self.slack).min(other.at + other.slack);
+        Self {
+            at,
+            slack: latest.saturating_duration_since(at),
+        }
+    }
+
     pub fn retry(at: std::time::Instant) -> Self {
         Self {
             at,

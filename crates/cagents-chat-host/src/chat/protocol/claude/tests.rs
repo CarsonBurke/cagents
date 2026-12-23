@@ -22229,3 +22229,18 @@ fn a_reopened_stop_follows_the_steer_it_came_after() {
         .collect();
     assert_eq!(ids, ["prompt:0", "work:0", "steer:0", "saved-stop"]);
 }
+
+#[test]
+fn a_patient_check_does_not_delay_one_due_soon_after_it() {
+    use super::super::MetadataWake;
+    let now = Instant::now();
+    let patient = MetadataWake {
+        at: now,
+        slack: Duration::from_secs(200),
+    };
+    let soon = MetadataWake::retry(now + Duration::from_secs(1));
+    for wake in [patient.with(soon), soon.with(patient)] {
+        assert_eq!(wake.at, now);
+        assert_eq!(wake.at + wake.slack, soon.at + soon.slack);
+    }
+}

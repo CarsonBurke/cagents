@@ -215,7 +215,7 @@ impl Adapter for Claude {
             })
             .and_then(|history| history.tail.as_ref()?.retry_at)
             .map(super::super::MetadataWake::retry);
-        title.into_iter().chain(tail).min_by_key(|wake| wake.at)
+        title.into_iter().chain(tail).reduce(|a, b| a.with(b))
     }
     fn set_visible(&mut self, visible: bool) {
         if let Some(titles) = &mut self.titles {
