@@ -1908,6 +1908,12 @@ fn exercise_automation_takeover(deferred: bool) {
             .unwrap();
         assert_eq!(next.agent.id, accepted.agent.id);
         dispatch_accepted(&host, next.clone()).unwrap();
+        let why = taken_back(&host, &next.run);
+        assert!(why.contains("automatic dispatch was cancelled"), "{why}");
+        super::super::chat::reconcile_reopened_authority(&host).unwrap();
+        // Its scheduler tries it again, which ends it now that the takeover
+        // is recorded.
+        dispatch_accepted(&host, next.clone()).unwrap();
         let refused = settled(&host, next.run.id);
         assert_eq!(refused.state, State::Failed);
         assert!(
@@ -1918,7 +1924,6 @@ fn exercise_automation_takeover(deferred: bool) {
                 .is_some_and(|diagnostic| diagnostic.contains("automatic dispatch was cancelled")),
             "{refused:?}"
         );
-        super::super::chat::reconcile_reopened_authority(&host).unwrap();
     }
     assert_eq!(
         reconcile_agent_run(&host, &done, true).unwrap(),
@@ -2016,16 +2021,12 @@ fn removed_selected_account_refuses_a_queued_prompt_on_an_existing_actor() {
         })
         .unwrap();
     dispatch_accepted(&host, next.clone()).unwrap();
+    let why = taken_back(&host, &next.run);
+    assert!(why.contains("removed"), "{why}");
+    // As its scheduler does once it has tried often enough.
+    give_up_unsent(&host, &next.run, why).unwrap();
     let refused = settled(&host, next.run.id);
     assert_eq!(refused.state, State::Failed);
-    assert!(
-        refused
-            .result
-            .diagnostic
-            .as_deref()
-            .unwrap()
-            .contains("removed")
-    );
     assert_eq!(
         std::fs::read_to_string(path.parent().unwrap().join("prompts")).unwrap(),
         "prompt\n"
@@ -2035,6 +2036,27 @@ fn removed_selected_account_refuses_a_queued_prompt_on_an_existing_actor() {
         Reconciliation::Closed,
         "removal never blocks exact cleanup"
     );
+}
+
+/// Why the run of an automation that was dispatched went back to its scheduler,
+/// with nothing sent.
+fn taken_back(host: &SharedHost, run: &Run) -> String {
+    let mut why = None;
+    eventually(
+        || {
+            let registry = registry(host).unwrap();
+            let registry = registry.lock().unwrap();
+            why = registry
+                .active_automation_firings()
+                .unwrap()
+                .into_iter()
+                .find(|firing| firing.run == Some(run.id))
+                .and_then(|firing| firing.retry_cause().map(str::to_owned));
+            why.is_some()
+        },
+        "the run was not taken back",
+    );
+    why.unwrap()
 }
 
 fn automation_fixture(host: &SharedHost, request: &Submit) -> crate::automations::Automation {
