@@ -2556,6 +2556,10 @@ pub struct WorkspaceState {
     /// Delivery checks that still apply to the saved open composers.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub chat_draft_deliveries: HashMap<CardId, ChatDraftDelivery>,
+    /// Saved open composers holding a message that was being sent, which its
+    /// conversation may have, with what the reader had said last by then.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub chat_drafts_sending: HashMap<CardId, SentAfter>,
     /// The model and effort each unstarted chat's draft shows, keyed by its card.
     #[serde(default)]
     pub chat_draft_models: HashMap<CardId, ChatDraftModel>,
@@ -2715,6 +2719,7 @@ impl Default for WorkspaceState {
             chat_drafts: HashMap::new(),
             chat_draft_attachments: HashMap::new(),
             chat_draft_deliveries: HashMap::new(),
+            chat_drafts_sending: HashMap::new(),
             chat_draft_models: HashMap::new(),
             chat_waiting_messages: HashMap::new(),
             chat_update_held: HashMap::new(),

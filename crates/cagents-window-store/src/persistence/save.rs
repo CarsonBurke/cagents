@@ -157,6 +157,11 @@ pub(super) fn save_workspace_transaction(
         &format!("workspace:{workspace_id}:navigation:chat_draft_deliveries"),
         &ordered_map_json(&state.chat_draft_deliveries)?,
     )?;
+    set_metadata(
+        transaction,
+        &format!("workspace:{workspace_id}:navigation:chat_drafts_sending"),
+        &ordered_map_json(&state.chat_drafts_sending)?,
+    )?;
     // Only an open chat can come back to show what its provider held.
     let open_chats = open_chat_sessions(&state.cards);
     let models = state
@@ -224,6 +229,11 @@ pub(super) fn save_workspace_transaction(
         .map(|(id, draft)| (*id, draft.clone()))
         .collect::<HashMap<_, _>>();
     crate::model::KeptChatDraft::retain_recent(&mut kept_drafts, timestamp);
+    set_metadata(
+        transaction,
+        &format!("workspace:{workspace_id}:navigation:kept_chat_unconfirmed"),
+        &ordered_map_json(&StoredKeptUnconfirmed::for_save(&kept_drafts))?,
+    )?;
     let kept_drafts: HashMap<_, _> = kept_drafts
         .into_iter()
         .map(|(card, draft)| (card, StoredKeptChatDraft::for_save(draft)))

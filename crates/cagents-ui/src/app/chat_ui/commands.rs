@@ -711,6 +711,8 @@ pub(super) struct Commands {
     /// command that sent each, until the conversation shows them or the
     /// reader lets them go. They hold nothing else up.
     unconfirmed: Vec<Unconfirmed>,
+    /// Whether a look back at those still being delivered is on its way.
+    asks_delivering: bool,
 }
 
 /// Where a message not confirmed stands, as its row says.
@@ -1367,8 +1369,29 @@ impl Commands {
         }
     }
 
+    /// Has the questions still out asked again: what answers them no longer
+    /// reaches this chat, which goes by another target.
+    pub(super) fn retarget(&mut self) {
+        self.asks_delivering = false;
+        for unconfirmed in &mut self.unconfirmed {
+            if matches!(unconfirmed.doubt, Doubt::Asked | Doubt::Delivering) {
+                unconfirmed.doubt = Doubt::ToAsk;
+            }
+        }
+    }
+
+    /// Whether to schedule [`Self::ask_delivering_again`]: a message is still
+    /// being delivered, and nothing is to ask about it yet.
+    pub(super) fn schedule_delivering(&mut self) -> bool {
+        self.unconfirmed
+            .iter()
+            .any(|unconfirmed| unconfirmed.doubt == Doubt::Delivering)
+            && !std::mem::replace(&mut self.asks_delivering, true)
+    }
+
     /// Has the daemon asked again about the messages still being delivered.
     pub(super) fn ask_delivering_again(&mut self) {
+        self.asks_delivering = false;
         for unconfirmed in &mut self.unconfirmed {
             if unconfirmed.doubt == Doubt::Delivering {
                 unconfirmed.doubt = Doubt::ToAsk;
@@ -1391,6 +1414,8 @@ impl Commands {
             .position(|unconfirmed| unconfirmed.outgoing.delivery == key)?;
         match became {
             Became::Pending => self.unconfirmed[index].doubt = Doubt::Delivering,
+            // An earlier question can fail after a later one was answered.
+            Became::Unknown if self.unconfirmed[index].doubt == Doubt::Delivering => {}
             Became::Unknown => self.unconfirmed[index].doubt = Doubt::Unknown,
             Became::Taken => {
                 self.unconfirmed.remove(index);
@@ -1566,6 +1591,28 @@ impl Commands {
         } else {
             None
         }
+    }
+
+    /// Whether a draft's first message is on its way.
+    pub(super) fn first_prompt_going(&self) -> bool {
+        self.in_flight
+            .as_ref()
+            .is_some_and(|pending| pending.queued == Some(QueuedStep::Prompt))
+    }
+
+    /// Whether a message on its way goes back to the draft as the chat is
+    /// left, a draft's first one only to `include_first`. Unlike
+    /// [`Self::sending_draft`], it may have no words, or be held follow-ups.
+    pub(super) fn draft_may_have_gone(&self, include_first: bool) -> bool {
+        (include_first && self.first_prompt_going())
+            || self.in_flight.as_ref().is_some_and(|pending| {
+                (!pending.followups.is_empty()
+                    || pending
+                        .outgoing
+                        .as_ref()
+                        .is_some_and(|outgoing| !outgoing.arrived))
+                    && pending.left_unconfirmed(Leaving::Chat).is_none()
+            })
     }
 
     /// The anchor for a send `abandon` puts back in the composer. A retry
@@ -2847,8 +2894,43 @@ mod tests {
         assert_eq!(questions.len(), 1);
         assert_eq!(questions[0].key, key);
         assert!(commands.ask_unconfirmed().is_empty(), "asked once");
+        // A chat that goes by another target hears no answer to that one.
+        commands.retarget();
+        assert_eq!(commands.ask_unconfirmed().len(), 1);
         commands.forget_unconfirmed();
         assert!(commands.unconfirmed().is_empty());
+    }
+
+    /// A message still being delivered is asked about by one timer, and an
+    /// earlier question that failed late doesn't undo a later answer.
+    #[test]
+    fn a_message_being_delivered_is_asked_about_once_at_a_time() {
+        use chat::sent::Became;
+        let mut commands = Commands::default();
+        let key = chat::DeliveryKey::new_v4();
+        commands.restore_unconfirmed(vec![UnconfirmedMessage {
+            text: "continue".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+            sending: MessageSending { key, service: None },
+            earlier: Vec::new(),
+        }]);
+        assert!(!commands.schedule_delivering());
+        assert!(commands.became(key, Became::Pending).is_none());
+        assert!(commands.schedule_delivering());
+        assert!(!commands.schedule_delivering(), "one is on its way");
+        assert!(commands.became(key, Became::Unknown).is_none());
+        assert_eq!(commands.unconfirmed()[0].doubt, Doubt::Delivering);
+        commands.ask_delivering_again();
+        assert_eq!(commands.unconfirmed()[0].doubt, Doubt::ToAsk);
+        assert!(commands.became(key, Became::Pending).is_none());
+        assert!(commands.schedule_delivering());
+        commands.retarget();
+        assert!(commands.became(key, Became::Pending).is_none());
+        assert!(
+            commands.schedule_delivering(),
+            "the other timer went to the old target"
+        );
     }
 
     /// Each time a message was sent may have arrived, so one sent three times
@@ -4274,6 +4356,30 @@ mod tests {
         let runtime = chat_runtime(&app, card);
         assert!(runtime.commands.is_idle(), "nothing goes by itself");
         assert_eq!(runtime.composer.text().trim_end(), returned);
+    }
+
+    /// Stop moves the keyboard to the composer when it puts text there, and
+    /// only for the pane in use.
+    #[test]
+    fn stop_puts_the_keyboard_where_the_messages_went() {
+        let cases: [(&[&str], bool, bool); 3] = [
+            (&["Then fix them"], false, true),
+            (&[], false, false),
+            (&["Then fix them"], true, false),
+        ];
+        for (held, elsewhere, focused) in cases {
+            let (mut app, card, target) = holding_for_the_next_turn(held);
+            if elsewhere {
+                live_chat(&mut app, Some("another-thread"));
+            }
+            assert_eq!(app.workspace.focused() == Some(card), !elsewhere);
+            let stop = app.handle_chat_ui(Action::Interrupt(target));
+            assert_eq!(
+                crate::app::tests::task_focuses(stop, &card_control_id(card, "chat-composer")),
+                (focused, !focused),
+                "{held:?}, elsewhere: {elsewhere}"
+            );
+        }
     }
 
     /// The provider hears of the Stop before it is asked for its queue, so

@@ -2210,15 +2210,26 @@ impl Cagents {
                 // lined up behind it. The provider is still told to stop, so
                 // the turn ends as it begins.
                 let turn = runtime.snapshot.turn_generation;
+                let written = (runtime.composer.text(), runtime.attachments.len());
                 let before = runtime.withdraw_before_turn();
+                let returned = written != (runtime.composer.text(), runtime.attachments.len());
                 // What is held from here on was written after this Stop.
                 runtime.release_followups(turn.wrapping_add(u64::from(before)));
                 // Nothing written before it starts by itself, so the rest of
                 // the queue comes back too. The provider hears of the Stop
                 // first, and starts nothing it still holds.
                 let stop = self.chat_send(target, Command::Interrupt, false);
-                let back = self.take_back_queue(target).unwrap_or_else(Task::none);
-                return Task::batch([stop, back]);
+                let back = self.take_back_queue(target);
+                // The keyboard goes where the text went, as when the queue
+                // is taken back without a Stop.
+                let focus = if (returned || back.is_some())
+                    && self.workspace.focused() == Some(target.card)
+                {
+                    dictation::focus_composer(target)
+                } else {
+                    Task::none()
+                };
+                return Task::batch([stop, focus, back.unwrap_or_else(Task::none)]);
             }
             Action::SendQueuedNow(target) => {
                 let Some(runtime) = self
@@ -2715,9 +2726,6 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                let again = answers
-                    .iter()
-                    .any(|(_, became)| *became == chat::sent::Became::Pending);
                 let changed = answers
                     .iter()
                     .any(|(_, became)| *became != chat::sent::Became::Pending);
@@ -2742,6 +2750,7 @@ impl Cagents {
                     runtime.take_back_lined_up(returned);
                 }
                 runtime.prepare_local_prompt();
+                let again = runtime.commands.schedule_delivering();
                 if changed {
                     self.persist();
                 }
@@ -2826,7 +2835,7 @@ impl Cagents {
                 let answer_session = runtime.session.id;
                 let answer_ok = result.is_ok();
                 let mut followups_sent = false;
-                let mut doubted = false;
+                let mut resave = false;
                 let mut due = Task::none();
                 // A message whose outcome is unknown, with what the
                 // provider said of it, where it said anything. A copy of
@@ -2912,7 +2921,7 @@ impl Cagents {
                         // nothing of its first sending: it goes back to
                         // being not confirmed, as it was.
                         runtime.commands.return_unconfirmed(outgoing, command);
-                        doubted = true;
+                        resave = true;
                         runtime.prepare_local_prompt();
                         runtime.note(error);
                         None
@@ -2926,7 +2935,7 @@ impl Cagents {
                         // are in it now.
                         runtime.commands.hold_unconfirmed(outgoing, command);
                         runtime.let_go_as_unconfirmed(&mut pending);
-                        doubted = true;
+                        resave = true;
                         // An outcome about the conversation is its state too.
                         if !outcome.notice {
                             runtime.note(error.clone());
@@ -3057,6 +3066,7 @@ impl Cagents {
                             }
                             (None, _) if !pending.followups.is_empty() => {
                                 runtime.restore_followups();
+                                resave = true;
                             }
                             (None, _) => {}
                         }
@@ -3092,7 +3102,8 @@ impl Cagents {
                 // Sent follow-ups were saved with the draft, so a restart
                 // before the next save would offer them to send again. So
                 // was one now in doubt, which is no longer to be offered.
-                if followups_sent || doubted {
+                // Those that came back are the draft's again.
+                if followups_sent || resave {
                     self.persist();
                 }
                 if let Some((prompt, has_image)) = first_prompt {

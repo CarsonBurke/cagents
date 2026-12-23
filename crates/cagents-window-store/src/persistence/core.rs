@@ -291,6 +291,7 @@ pub struct WorkspaceManifest {
     pub chat_drafts: HashMap<CardId, String>,
     pub chat_draft_attachments: HashMap<CardId, Vec<crate::chat::Attachment>>,
     pub chat_draft_deliveries: HashMap<CardId, crate::model::ChatDraftDelivery>,
+    pub chat_drafts_sending: HashMap<CardId, crate::model::SentAfter>,
     pub chat_draft_models: HashMap<CardId, crate::model::ChatDraftModel>,
     pub chat_waiting_messages: HashMap<CardId, crate::model::SavedQueue>,
     pub chat_update_held: HashMap<CardId, Vec<crate::model::UpdateHeldPrompt>>,
@@ -363,6 +364,46 @@ impl StoredKeptChatDraft {
     fn restore(mut self) -> KeptChatDraft {
         decode_submitted_queue(&mut self.draft.waiting, self.with_agent);
         self.draft
+    }
+}
+
+/// The messages not confirmed of a closed chat, saved beside its kept draft
+/// as well. A build from before they existed drops them from the draft it
+/// saves again, but leaves this alone.
+#[derive(Serialize, Deserialize)]
+struct StoredKeptUnconfirmed {
+    messages: Vec<crate::model::UnconfirmedMessage>,
+    closed_at_unix_ms: i64,
+}
+
+impl StoredKeptUnconfirmed {
+    fn for_save(drafts: &HashMap<CardId, KeptChatDraft>) -> HashMap<CardId, Self> {
+        drafts
+            .iter()
+            .filter(|(_, draft)| !draft.unconfirmed.is_empty())
+            .map(|(card, draft)| {
+                (
+                    *card,
+                    Self {
+                        messages: draft.unconfirmed.clone(),
+                        closed_at_unix_ms: draft.closed_at_unix_ms,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Gives `drafts` back what such a build dropped from them.
+    fn restore(stored: HashMap<CardId, Self>, drafts: &mut HashMap<CardId, KeptChatDraft>) {
+        for (card, kept) in stored {
+            let draft = drafts.entry(card).or_insert_with(|| KeptChatDraft {
+                closed_at_unix_ms: kept.closed_at_unix_ms,
+                ..KeptChatDraft::default()
+            });
+            if draft.unconfirmed.is_empty() {
+                draft.unconfirmed = kept.messages;
+            }
+        }
     }
 }
 
@@ -2632,6 +2673,7 @@ impl StateStore {
             chat_drafts: manifest.chat_drafts,
             chat_draft_attachments: manifest.chat_draft_attachments,
             chat_draft_deliveries: manifest.chat_draft_deliveries,
+            chat_drafts_sending: manifest.chat_drafts_sending,
             chat_draft_models: manifest.chat_draft_models,
             chat_waiting_messages: manifest.chat_waiting_messages,
             chat_update_held: manifest.chat_update_held,
@@ -2670,6 +2712,11 @@ impl StateStore {
                     .chat_draft_attachments
                     .get(id)
                     .is_none_or(Vec::is_empty)
+        });
+        state.chat_drafts_sending.retain(|id, _| {
+            open_chats.contains_key(id)
+                && (state.chat_drafts.contains_key(id)
+                    || state.chat_draft_attachments.contains_key(id))
         });
 
         state

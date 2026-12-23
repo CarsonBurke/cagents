@@ -157,6 +157,7 @@ fn workspace_with_terminal(boot_id: &BootId) -> WorkspaceState {
         chat_drafts: HashMap::new(),
         chat_draft_attachments: HashMap::new(),
         chat_draft_deliveries: HashMap::new(),
+        chat_drafts_sending: HashMap::new(),
         chat_draft_models: HashMap::new(),
         chat_waiting_messages: HashMap::new(),
         chat_update_held: HashMap::new(),
@@ -2277,6 +2278,54 @@ fn kept_chat_drafts_survive_a_restart() {
             .kept_chat_drafts
             .is_empty()
     );
+}
+
+/// A build from before messages could be kept as not confirmed drops them
+/// from a closed chat as it saves. They are still there for the next build
+/// that knows of them, until one lets them go.
+#[test]
+fn a_closed_chats_unconfirmed_messages_outlive_an_older_builds_save() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("unconfirmed.sqlite3");
+    let store = StateStore::open(&path, boot("chat-boot")).unwrap();
+    let (mut workspace, _) = agent_workspace(crate::agent::Provider::Claude);
+    let closed = CardId::new();
+    let kept = KeptChatDraft {
+        unconfirmed: vec![crate::model::UnconfirmedMessage {
+            text: "run the migration".into(),
+            attachments: Vec::new(),
+            mode: crate::chat::PromptMode::Send,
+            sending: crate::model::MessageSending {
+                key: crate::chat::DeliveryKey::new_v4(),
+                service: None,
+            },
+            earlier: Vec::new(),
+        }],
+        closed_at_unix_ms: now_unix_ms(),
+        ..KeptChatDraft::default()
+    };
+    workspace.kept_chat_drafts.insert(closed, kept.clone());
+    let mut lane = SaveLane::default();
+    lane.save(&store, &workspace).unwrap();
+    // Such a build finds nothing it knows in the draft, and saves none.
+    let changed = Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE metadata SET value = '{}' WHERE key = ?1",
+            [format!(
+                "workspace:{}:navigation:kept_chat_drafts",
+                workspace.id
+            )],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let load = || store.load_workspace(workspace.id, None).unwrap().unwrap();
+    assert_eq!(load().kept_chat_drafts[&closed], kept);
+
+    let mut let_go = workspace.clone();
+    let_go.kept_chat_drafts.clear();
+    lane.save(&store, &let_go).unwrap();
+    assert!(load().kept_chat_drafts.is_empty());
 }
 
 /// A chat closed before the daemon answered for it, or that the daemon
