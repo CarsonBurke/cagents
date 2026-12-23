@@ -1462,6 +1462,8 @@ data class LimitWait(
     val own: Boolean = false,
     /** The account it waits for, where the person named it and this phone may start work. */
     val account: String? = null,
+    /** Every account of its provider was read as out of usage; otherwise one may not have been read. */
+    @SerialName("all_out") val allOut: Boolean = false,
 )
 
 @Serializable(with = LimitWaitState.Serializer::class)

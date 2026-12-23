@@ -3076,6 +3076,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         back: false,
                         own: false,
                         account: Some("Work".into()),
+                        all_out: false,
                     })),
                     ..Reply::default()
                 },
@@ -3092,6 +3093,24 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         back: true,
                         own: true,
                         account: None,
+                        all_out: false,
+                    })),
+                    ..Reply::default()
+                },
+            }),
+        ),
+        (
+            "ok limit of every account",
+            server(ServerLine::Ok {
+                id: 77,
+                reply: Reply {
+                    limit: Some(Box::new(LimitWait {
+                        state: LimitWaitState::Waiting,
+                        until: None,
+                        back: false,
+                        own: false,
+                        account: None,
+                        all_out: true,
                     })),
                     ..Reply::default()
                 },

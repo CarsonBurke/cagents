@@ -161,6 +161,44 @@ fn a_phone_that_cant_start_work_isnt_told_whose_account_a_conversation_waits_for
 }
 
 #[test]
+fn every_account_is_out_only_when_each_was_read_so() {
+    let home = tempfile::tempdir().unwrap();
+    let spent = |resets_at| {
+        reading(
+            UsageStatus::Limited,
+            vec![window(WindowKind::Session, "5-hour", 1.0, resets_at)],
+        )
+    };
+    let with_side = |side: &Entry| {
+        let own = spent(NOW + HOUR);
+        let mut registry = Registry::default();
+        all_out(
+            &computer(home.path(), &mut registry, &own, side),
+            Provider::Claude,
+            NOW,
+        )
+    };
+    assert!(with_side(&spent(NOW + 2 * HOUR)));
+    // It may have usage: nobody could say.
+    assert!(!with_side(&reading(UsageStatus::Unavailable, Vec::new())));
+    assert!(!with_side(&reading(UsageStatus::NeedsLogin, Vec::new())));
+    assert!(!with_side(&reading(
+        UsageStatus::Ok,
+        vec![window(WindowKind::Session, "5-hour", 0.4, NOW + HOUR)],
+    )));
+
+    let mut registry = Registry::default();
+    let own = spent(NOW + HOUR);
+    let mut unread = computer(home.path(), &mut registry, &own, &own);
+    unread
+        .entries
+        .retain(|id, _| *id == Account::system(Provider::Claude).id());
+    assert!(!all_out(&unread, Provider::Claude, NOW));
+    // There is none to speak of.
+    assert!(!all_out(&unread, Provider::Codex, NOW));
+}
+
+#[test]
 fn a_default_is_chosen_by_the_accounts_own_id_or_left_to_the_computer() {
     let chosen = DefaultChoice::of("claude", Some("claude/system"), 7).unwrap();
     assert_eq!(chosen.provider, Provider::Claude);

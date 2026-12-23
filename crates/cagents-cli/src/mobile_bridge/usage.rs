@@ -264,8 +264,8 @@ pub(super) fn read_wait(
     session: TerminalId,
     named: bool,
 ) -> Result<api::Reply, api::Error> {
-    let waits = ask(control, session, None).map_err(not_done)??;
-    Ok(reply(waits, named))
+    let wait = ask(control, session, None).map_err(not_done)??;
+    Ok(reply(control, session, wait, named))
 }
 
 /// Has `session` go on, or stay stopped, as the person decided.
@@ -274,9 +274,9 @@ pub(super) fn change_wait(
     session: TerminalId,
     change: LimitWaitChange,
 ) -> Result<api::Reply, api::Error> {
-    let waits = ask(control, session, Some(change)).map_err(unconfirmed)??;
+    let wait = ask(control, session, Some(change)).map_err(unconfirmed)??;
     // Only a phone that may start work gets here.
-    Ok(reply(waits, true))
+    Ok(reply(control, session, wait, true))
 }
 
 /// Why a conversation's change has no answer: its agent may have been asked to
@@ -333,12 +333,54 @@ fn ask(
     })
 }
 
-fn reply(wait: Option<LimitWaitView>, named: bool) -> api::Reply {
-    let limit = wait.map(|wait| Box::new(limit_wait(wait, named)));
+fn reply(
+    control: &mut ControlClient,
+    session: TerminalId,
+    wait: Option<LimitWaitView>,
+    named: bool,
+) -> api::Reply {
+    let limit = wait.map(|wait| {
+        // Only one that waits for any account speaks of all of them.
+        let all_out = named
+            && wait.state == LimitWaitState::Waiting
+            && !wait.own
+            && every_account_out(control, session);
+        Box::new(api::LimitWait {
+            all_out,
+            ..limit_wait(wait, named)
+        })
+    });
     api::Reply {
         limit,
         ..api::Reply::default()
     }
+}
+
+/// Whether each account `session`'s provider has was read as out of usage.
+/// Not, while the daemon can't say.
+fn every_account_out(control: &mut ControlClient, session: TerminalId) -> bool {
+    let provider = control.mobile_sessions().ok().and_then(|sessions| {
+        sessions
+            .into_iter()
+            .find(|member| member.session.id == session)?
+            .session
+            .provider
+    });
+    provider
+        .zip(Accounts::answered(control))
+        .zip(now_ms())
+        .is_some_and(|((provider, accounts), now)| all_out(&accounts, provider, now))
+}
+
+/// Whether each of `provider`'s accounts was read as out of usage at `now`:
+/// one never read, or that couldn't be, may have some.
+fn all_out(accounts: &Accounts, provider: Provider, now: u64) -> bool {
+    let present = present(accounts, provider);
+    !present.is_empty()
+        && present.iter().all(|account| {
+            let read = usage(provider, accounts.entries.get(&account.id()), now);
+            read.state == api::AccountState::Limited
+        })
 }
 
 fn limit_wait(wait: LimitWaitView, named: bool) -> api::LimitWait {
@@ -353,6 +395,7 @@ fn limit_wait(wait: LimitWaitView, named: bool) -> api::LimitWait {
         back: wait.back,
         own: wait.own,
         account: wait.account.filter(|_| named),
+        all_out: false,
     }
 }
 

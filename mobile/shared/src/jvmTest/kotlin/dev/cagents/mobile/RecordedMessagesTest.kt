@@ -281,6 +281,10 @@ class RecordedMessagesTest {
             assertIs<ServerLine.Ok>(server("ok limit of its own account")).limit,
         )
         assertEquals(
+            LimitWait(LimitWaitState.Waiting, allOut = true),
+            assertIs<ServerLine.Ok>(server("ok limit of every account")).limit,
+        )
+        assertEquals(
             SessionLimit(resetsAt = 1_700_009_000_000, reset = "3am (UTC)"),
             event<Event.Sessions>("event sessions out of usage").sessions.single().limit,
         )

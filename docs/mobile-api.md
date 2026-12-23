@@ -1488,8 +1488,9 @@ doesn't wait, or is about to go on. It has:
 | `until`, `back` | When it can go on, when known, and whether that has passed. |
 | `own` | It goes on only with its own account. |
 | `account` | The person's name for the account it waits for. |
+| `all_out` | Every account of its provider was read as out of usage. Without it, one may not have been read: don't say that they all are. |
 
-`account` is left out for a phone that may not start work.
+`account` and `all_out` are left out for a phone that may not start work.
 
 `limit.change` does what the desktop's buttons do, and needs the phone to be
 paired to start work. With `start`, the computer reads usage again, picks an

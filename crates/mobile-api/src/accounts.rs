@@ -142,6 +142,11 @@ pub struct LimitWait {
     /// Only for a phone allowed to start work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// Every account of its provider was read as out of usage. Without it,
+    /// none is known to have any left, which isn't the same while one hasn't
+    /// been read. Only for a phone allowed to start work.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_out: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
