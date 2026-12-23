@@ -117,8 +117,8 @@ pub(super) struct Row {
     pub id: TerminalId,
     pub provider: Provider,
     pub title: String,
-    /// What it asks, why it stopped, what it was asked or how its answer
-    /// opens, by its group, in one line.
+    /// What it asks, why it stopped, what it says it is doing or how its
+    /// answer opens, by its group, in one line.
     pub text: Option<String>,
     pub project: Option<String>,
     /// The pull request a finished agent's work is in, as the row says it.
@@ -252,7 +252,7 @@ impl Agents {
                 row.group = Group::Working;
                 row.mark = Some(AttentionState::Working);
                 row.at = latest.and_then(|latest| latest.started_at);
-                row.text = latest.and_then(asked);
+                row.text = latest.and_then(doing);
                 row.pull_request = None;
                 row.search = search(&[
                     Some(&row.title),
@@ -444,8 +444,8 @@ fn row(member: &Member, provider: Provider, known: &Known) -> Row {
     let stopped = pane.and_then(|pane| pane.stopped.as_ref());
     let (group, mark, text) = standing(member, provider, stopped, known.now_ms);
     let text = text.or_else(|| match group {
-        Group::Working => latest.and_then(asked),
-        Group::Done => latest.and_then(answered),
+        Group::Working => latest.and_then(doing),
+        Group::Done => latest.and_then(said),
         Group::NeedsYou | Group::NotFinished => None,
     });
     let project = session.project_name.clone();
@@ -499,7 +499,7 @@ fn unlisted(id: TerminalId, pane: &Pane, chat: &Chat, known: &Known) -> Row {
     let cut_off = pane.stopped.as_ref().filter(|fact| fact.unfinished);
     let text = match cut_off {
         Some(fact) => Some(left(fact)),
-        None => latest.and_then(answered),
+        None => latest.and_then(said),
     };
     let pull_request = pane
         .pull_request
@@ -538,12 +538,14 @@ fn search(shown: &[Option<&str>]) -> Box<str> {
     fold_query(&shown.join("\n"))
 }
 
-fn asked(latest: &Latest) -> Option<String> {
-    (!latest.asked.is_empty()).then(|| latest.asked.clone())
+/// What an agent at work is on, as it last said, or as it was asked while it
+/// has said nothing yet.
+fn doing(latest: &Latest) -> Option<String> {
+    said(latest).or_else(|| (!latest.asked.is_empty()).then(|| latest.asked.clone()))
 }
 
-fn answered(latest: &Latest) -> Option<String> {
-    (!latest.answered.is_empty()).then(|| latest.answered.clone())
+fn said(latest: &Latest) -> Option<String> {
+    (!latest.said.is_empty()).then(|| latest.said.clone())
 }
 
 /// What a stopped chat left unfinished, as the sidebar describes it.

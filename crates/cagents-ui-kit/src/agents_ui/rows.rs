@@ -31,8 +31,9 @@ const PARENT_CHARS_FROM: f32 = 1000.0;
 const PARENT_CHARS_NARROW: usize = 14;
 /// The pane widths from which a row has room for its line of text, then for
 /// its pull request, for whose helper it is, and for its project too. In a
-/// narrower one the title keeps the row. The narrowest window leaves about 630 beside the
-/// sidebar.
+/// narrower one the title keeps the row, and its tooltip has the rest. A row
+/// with no text to show has room for its project all the same. The narrowest
+/// window leaves about 630 beside the sidebar.
 const TEXT_FROM: f32 = 520.0;
 const FACTS_FROM: f32 = 600.0;
 const PARENT_FROM: f32 = 700.0;
@@ -50,6 +51,30 @@ pub(super) struct Room {
     parent: Option<usize>,
 }
 
+/// What a row knows and has no room to show.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct Hidden<'a> {
+    parent: Option<&'a str>,
+    project: Option<&'a str>,
+}
+
+impl Hidden<'_> {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// As the row's tooltip has it, with the time, which has no tooltip of
+    /// its own while its row does.
+    pub(super) fn describe(&self, time: Option<String>) -> String {
+        let parent = self.parent.map(|parent| format!("Helper of {parent}"));
+        [parent, self.project.map(str::to_owned), time]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+}
+
 impl Room {
     pub(super) fn of(width: f32) -> Self {
         Self {
@@ -62,6 +87,20 @@ impl Room {
             } else {
                 PARENT_CHARS_NARROW
             }),
+        }
+    }
+
+    fn shows_project(&self, row: &Row) -> bool {
+        self.project || self.text && row.text.is_none()
+    }
+
+    pub(super) fn hidden<'a>(&self, row: &'a Row) -> Hidden<'a> {
+        Hidden {
+            parent: row.helps.as_deref().filter(|parent| {
+                self.parent
+                    .is_none_or(|chars| parent.chars().count() > chars)
+            }),
+            project: row.project.as_deref().filter(|_| !self.shows_project(row)),
         }
     }
 }
@@ -151,16 +190,17 @@ impl<'a> Rows<'a> {
                     .into(),
             );
         }
-        if self.room.project {
+        if self.room.shows_project(row) {
             children.push(
                 FadeText::caption(row.project.as_deref().unwrap_or_default())
                     .width(Length::Fixed(PROJECT))
                     .into(),
             );
         }
-        children.push(self.time(row));
+        let hidden = self.room.hidden(row);
+        children.push(self.time(row, hidden.is_empty()));
         let indent = if beneath { list::TEXT_INDENT } else { 0.0 };
-        self.button(
+        let button = self.button(
             widget::row::with_children(children)
                 .spacing(space::S)
                 .align_y(Alignment::Center),
@@ -172,7 +212,15 @@ impl<'a> Rows<'a> {
             ),
             Padding::from([0.0, list::INSET]).left(list::INSET + indent),
             Action::FocusSession(row.id),
-        )
+        );
+        if hidden.is_empty() {
+            // The same wrapper, so a row keeps the keyboard when the pane
+            // grows wide enough to show it all.
+            crate::interaction::tipless_tooltip(button)
+        } else {
+            let time = self.at(row).map(|(calendar, at)| calendar.full(at));
+            crate::interaction::tooltip(button, hidden.describe(time))
+        }
     }
 
     fn mark(self, row: &Row) -> Element<'a, Action> {
@@ -239,14 +287,18 @@ impl<'a> Rows<'a> {
         Some((Calendar::at_unix_ms(self.state.now_ms), at))
     }
 
-    fn time(self, row: &Row) -> Element<'a, Action> {
+    /// The time, in full in a tooltip of its own when `tipped`.
+    fn time(self, row: &Row, tipped: bool) -> Element<'a, Action> {
         let Some((calendar, at)) = self.at(row) else {
             return iced::widget::Space::new().width(Length::Fixed(TIME)).into();
         };
-        widget::container(crate::interaction::tooltip(
-            design::caption(calendar.compact(at).text).wrapping(iced::widget::text::Wrapping::None),
-            calendar.full(at),
-        ))
+        let short =
+            design::caption(calendar.compact(at).text).wrapping(iced::widget::text::Wrapping::None);
+        widget::container(if tipped {
+            crate::interaction::tooltip(short, calendar.full(at))
+        } else {
+            short.into()
+        })
         .width(Length::Fixed(TIME))
         .align_x(Alignment::End)
         .into()

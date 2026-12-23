@@ -86,7 +86,7 @@ impl Store {
                 "CREATE TABLE latest (
                      session TEXT PRIMARY KEY NOT NULL,
                      asked TEXT NOT NULL,
-                     answered TEXT NOT NULL,
+                     said TEXT NOT NULL,
                      started_at_unix_ms INTEGER,
                      finished_at_unix_ms INTEGER,
                      changed_at_unix_ms INTEGER NOT NULL
@@ -164,7 +164,7 @@ impl Store {
         Ok(entries)
     }
 
-    /// What each chat was last asked and answered.
+    /// What each chat was last asked and last said.
     pub(super) fn load_latest(&mut self, now: u64) -> Result<Vec<(TerminalId, Latest)>, String> {
         self.0
             .execute(
@@ -175,7 +175,7 @@ impl Store {
         let mut statement = self
             .0
             .prepare(
-                "SELECT session, asked, answered, started_at_unix_ms, finished_at_unix_ms
+                "SELECT session, asked, said, started_at_unix_ms, finished_at_unix_ms
                  FROM latest ORDER BY changed_at_unix_ms DESC LIMIT ?1",
             )
             .map_err(failed)?;
@@ -186,7 +186,7 @@ impl Store {
                     row.get::<_, String>(0)?,
                     Latest {
                         asked: row.get(1)?,
-                        answered: row.get(2)?,
+                        said: row.get(2)?,
                         started_at: time(row.get(3)?),
                         finished_at: time(row.get(4)?),
                     },
@@ -214,7 +214,7 @@ impl Store {
         for (session, latest) in latest {
             tx.prepare_cached(
                 "INSERT OR REPLACE INTO latest
-                     (session, asked, answered, started_at_unix_ms, finished_at_unix_ms,
+                     (session, asked, said, started_at_unix_ms, finished_at_unix_ms,
                       changed_at_unix_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )
@@ -222,7 +222,7 @@ impl Store {
                 insert.execute(params![
                     session.to_string(),
                     latest.asked,
-                    latest.answered,
+                    latest.said,
                     latest.started_at.map(stored),
                     latest.finished_at.map(stored),
                     stored(now),

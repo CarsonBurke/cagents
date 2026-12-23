@@ -851,7 +851,7 @@ fn a_changed_search_and_a_cleared_one_show_the_list_from_its_top() {
     }
 }
 
-/// What the daemon says each of `chats` was asked, answered, and when it set
+/// What the daemon says each of `chats` was asked, last said, and when it set
 /// to work and finished.
 fn words(all: bool, change: u64, chats: &[(u128, &str, &str, u64, Option<u64>)]) -> latest::Reply {
     latest::Reply {
@@ -862,11 +862,11 @@ fn words(all: bool, change: u64, chats: &[(u128, &str, &str, u64, Option<u64>)])
         all,
         chats: chats
             .iter()
-            .map(|(id, asked, answered, started, finished)| latest::Chat {
+            .map(|(id, asked, said, started, finished)| latest::Chat {
                 session: session(*id),
                 latest: Latest {
                     asked: (*asked).to_owned(),
-                    answered: (*answered).to_owned(),
+                    said: (*said).to_owned(),
                     started_at: Some(*started),
                     finished_at: *finished,
                 },
@@ -876,7 +876,7 @@ fn words(all: bool, change: u64, chats: &[(u128, &str, &str, u64, Option<u64>)])
 }
 
 #[test]
-fn a_row_says_what_a_working_agent_was_asked_and_how_a_finished_one_answers() {
+fn a_row_says_what_a_working_agent_is_doing_and_how_a_finished_one_answers() {
     let members = vec![
         chat(1, "Renew certificates", ActivityState::Working, 0),
         chat(2, "Offline mode", ActivityState::Idle, 8),
@@ -902,6 +902,7 @@ fn a_row_says_what_a_working_agent_was_asked_and_how_a_finished_one_answers() {
         let row = row(state, title);
         (row.text.clone(), row.at)
     };
+    // It has said nothing yet, so its row has what it was asked.
     assert_eq!(
         said(&state, "Renew certificates"),
         (Some("Renew them before Friday".into()), Some(NOW - 60_000))
@@ -910,10 +911,10 @@ fn a_row_says_what_a_working_agent_was_asked_and_how_a_finished_one_answers() {
         said(&state, "Offline mode"),
         (Some("Offline mode is in.".into()), Some(2))
     );
-    // While its helper works, so does it, on what it was asked.
+    // While its helper works, so does it, as it last said.
     assert_eq!(
         said(&state, "Lead"),
-        (Some("Survey the parsers".into()), Some(3))
+        (Some("I asked a helper.".into()), Some(3))
     );
 
     // Only what changed comes with the next read, and nothing is worked out
@@ -925,11 +926,11 @@ fn a_row_says_what_a_working_agent_was_asked_and_how_a_finished_one_answers() {
     state.take(read(Some(words(
         false,
         4,
-        &[(1, "Renew them today", "", NOW, None)],
+        &[(1, "Renew them today", "Reading the renewal job.", NOW, None)],
     ))));
     assert_eq!(
         said(&state, "Renew certificates").0.as_deref(),
-        Some("Renew them today")
+        Some("Reading the renewal job.")
     );
     assert_eq!(
         said(&state, "Offline mode").0.as_deref(),
@@ -1133,4 +1134,36 @@ fn an_answer_from_before_a_reset_is_dropped() {
     state.reset();
     state.update(loaded(first));
     assert!(state.directory.is_none());
+}
+
+#[test]
+fn a_row_says_in_its_tooltip_what_it_has_no_room_to_show() {
+    let mut asking = helper_of(
+        2,
+        asks(
+            chat(1, "Certificates", ActivityState::Question, 1),
+            "Renew staging too?",
+        ),
+    );
+    asking.session.project_name = Some("acme".into());
+    let mut quiet = chat(2, "Renew the certificates", ActivityState::Idle, 1);
+    quiet.session.project_name = Some("acme".into());
+    let state = listing(vec![asking, quiet]);
+    let hidden = |width, title| {
+        rows::Room::of(width)
+            .hidden(row(&state, title))
+            .describe(None)
+    };
+    assert_eq!(hidden(1_300.0, "Certificates"), "");
+    // Its parent's name is cut short, and then neither fits.
+    assert_eq!(
+        hidden(800.0, "Certificates"),
+        "Helper of Renew the certificates"
+    );
+    assert_eq!(
+        hidden(640.0, "Certificates"),
+        "Helper of Renew the certificates · acme"
+    );
+    // Without a text there is room for the project.
+    assert_eq!(hidden(640.0, "Renew the certificates"), "");
 }

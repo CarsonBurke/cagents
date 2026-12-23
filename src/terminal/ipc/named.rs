@@ -1223,7 +1223,7 @@ mod tests {
                 session: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
                 latest: Latest {
                     asked: "Rank the results".into(),
-                    answered: "Recency wins.".into(),
+                    said: "Recency wins.".into(),
                     started_at: Some(1),
                     finished_at: Some(2),
                 },

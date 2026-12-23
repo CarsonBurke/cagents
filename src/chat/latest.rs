@@ -1,4 +1,4 @@
-//! What a chat was last asked and what it answered, in a line each, for a
+//! What a chat was last asked and what it last said, in a line each, for a
 //! list of agents that opens none of them.
 //!
 //! The words are the conversation's, so they are as private as it is: they
@@ -15,10 +15,11 @@ pub struct Latest {
     /// by who sent it, as the transcript names it, never as the person's.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub asked: String,
-    /// How its answer opens, or what it did last when it said nothing. Empty
-    /// while it is at work.
+    /// What it said last since then, in its own words: while it works, what
+    /// it is doing, and at rest, how its answer opens. Empty until it says
+    /// something.
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub answered: String,
+    pub said: String,
     /// When it set to work, in Unix milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<u64>,
@@ -78,8 +79,8 @@ impl Latest {
 #[cfg(feature = "host")]
 impl super::Snapshot {
     /// Takes note, after a provider's whole frame, of what the chat is now
-    /// asked or has just answered. Whether that changed. Runs for every
-    /// frame of a streamed answer, so it words nothing while nothing did.
+    /// asked or has just said. Whether that changed. Runs for every frame of
+    /// a streamed answer, so it words nothing while nothing did.
     pub fn observe_latest(&mut self, now: Option<u64>) -> bool {
         use crate::agent::ActivityState;
         let latest = &self.latest;
@@ -102,9 +103,7 @@ impl super::Snapshot {
                     asked: self.notification_preview.asked().to_owned(),
                     // However the turn ended: why it failed is the failure's
                     // to say.
-                    answered: self
-                        .notification_preview
-                        .response(None, crate::notifications::Kind::Succeeded),
+                    said: self.notification_preview.words(),
                     started_at: latest.started_at,
                     finished_at: self.finished_at,
                 }
@@ -112,13 +111,15 @@ impl super::Snapshot {
             // Working, or waiting for the person in the middle of it.
             _ => {
                 let asked = self.notification_preview.asked();
+                let said = self.notification_preview.said();
                 let under_way = latest.started_at.is_some() && latest.finished_at.is_none();
-                if under_way && (asked.is_empty() || asked == latest.asked) {
+                let same_task = under_way && (asked.is_empty() || asked == latest.asked);
+                if same_task && (said.is_empty() || said == latest.said) {
                     return false;
                 }
                 Latest {
-                    asked: asked.to_owned(),
-                    answered: String::new(),
+                    asked: if same_task { &latest.asked } else { asked }.to_owned(),
+                    said: said.to_owned(),
                     started_at: if under_way { latest.started_at } else { now },
                     finished_at: None,
                 }
@@ -152,7 +153,7 @@ impl super::Snapshot {
             super::notification::Preview::read_back(&self.items[begun], answer.map(AsRef::as_ref));
         let latest = Latest {
             asked: said.asked().to_owned(),
-            answered: said.response(None, crate::notifications::Kind::Succeeded),
+            said: said.words(),
             started_at: None,
             finished_at: answer.and_then(|answer| answer.at),
         };
@@ -199,7 +200,7 @@ mod tests {
         assert!(!state.observe_latest(Some(30)), "its work goes on");
         state.finished_at = Some(40);
         assert!(state.observe_latest(Some(50)));
-        assert_eq!(state.latest.answered, "Recency wins, with a cap.");
+        assert_eq!(state.latest.said, "Recency wins, with a cap.");
         assert_eq!(state.latest.started_at, Some(10));
         assert_eq!(state.latest.finished_at, Some(40));
         assert!(!state.observe_latest(Some(60)));
@@ -210,8 +211,69 @@ mod tests {
         state.finished_at = None;
         assert!(state.observe_latest(Some(70)));
         assert_eq!(state.latest.asked, "Now cap it at a week");
-        assert_eq!(state.latest.answered, "");
+        assert_eq!(state.latest.said, "");
         assert_eq!(state.latest.started_at, Some(70));
+    }
+
+    #[test]
+    fn at_work_it_says_each_thing_the_agent_said_once_it_is_whole() {
+        let mut state = Snapshot::default();
+        let delta = |state: &mut Snapshot, id: &str, text: &str| {
+            Arc::make_mut(&mut state.notification_preview).observe(&Event::TextDelta {
+                id: id.into(),
+                role: Role::Assistant,
+                thinking: false,
+                delta: text.into(),
+            });
+        };
+        let search = |state: &mut Snapshot| {
+            Arc::make_mut(&mut state.notification_preview).observe(&Event::Item(Item {
+                started_at: None,
+                id: "search".into(),
+                role: Role::Assistant,
+                content: ItemContent::WebSearch {
+                    query: "ranking".into(),
+                    results: Vec::new(),
+                },
+                at: None,
+            }));
+        };
+        say(&mut state, Role::User, "Cap recency");
+        state.busy = true;
+        state.ready = true;
+        assert!(state.observe_latest(Some(10)));
+        // Half a sentence is not worth a line, and each word of it less so.
+        delta(&mut state, "a", "Reading the ");
+        assert!(!state.observe_latest(Some(11)));
+        delta(&mut state, "a", "ranker first.");
+        assert!(!state.observe_latest(Some(12)));
+        search(&mut state);
+        assert!(state.observe_latest(Some(13)));
+        assert_eq!(state.latest.said, "Reading the ranker first.");
+        assert_eq!(state.latest.asked, "Cap recency");
+        assert_eq!(state.latest.started_at, Some(10));
+        search(&mut state);
+        assert!(!state.observe_latest(Some(14)), "it said nothing more");
+        // The next message stands once it is followed by another.
+        delta(&mut state, "b", "Now the cap.");
+        assert!(!state.observe_latest(Some(15)));
+        delta(&mut state, "c", "Tests ");
+        assert!(state.observe_latest(Some(16)));
+        assert_eq!(state.latest.said, "Now the cap.");
+        // At rest it is the last message, though a search came after it.
+        delta(&mut state, "c", "pass.");
+        search(&mut state);
+        state.busy = false;
+        state.finished_at = Some(20);
+        assert!(state.observe_latest(Some(20)));
+        assert_eq!(state.latest.said, "Tests pass.");
+        // A new turn says nothing of the one before it.
+        Arc::make_mut(&mut state.notification_preview).observe(&Event::TurnStarted);
+        state.busy = true;
+        state.finished_at = None;
+        say(&mut state, Role::User, "And by region");
+        assert!(state.observe_latest(Some(30)));
+        assert_eq!(state.latest.said, "");
     }
 
     #[test]
@@ -243,7 +305,7 @@ mod tests {
         ];
         assert!(state.observe_latest(Some(90)));
         assert_eq!(state.latest.asked, "Now cap it at a week");
-        assert_eq!(state.latest.answered, "Capped at a week.");
+        assert_eq!(state.latest.said, "Capped at a week.");
         assert_eq!(state.latest.started_at, None);
         assert_eq!(state.latest.finished_at, Some(5));
         assert!(!state.observe_latest(Some(91)));
@@ -253,7 +315,7 @@ mod tests {
         state.busy = true;
         assert!(state.observe_latest(Some(100)));
         assert_eq!(state.latest.asked, "And by region");
-        assert_eq!(state.latest.answered, "");
+        assert_eq!(state.latest.said, "");
         assert_eq!(state.latest.started_at, Some(100));
     }
 
@@ -261,7 +323,7 @@ mod tests {
     fn the_words_stay_out_of_logs() {
         let latest = Latest {
             asked: "secret question".into(),
-            answered: "secret answer".into(),
+            said: "secret answer".into(),
             started_at: Some(1),
             finished_at: None,
         };

@@ -2,7 +2,7 @@
 //! needs the person, stopped before finishing, is working or is done.
 //!
 //! The daemon's session listing says how each agent stands, and its record of
-//! them what each was last asked and answered; the window adds the names its
+//! them what each was last asked and last said; the window adds the names its
 //! panes were given and what is still unread. [`list`] works
 //! out the rows when either changes, and [`rows`] draws the ones in view.
 
@@ -173,7 +173,7 @@ impl Default for DirectoryRead {
 #[derive(Debug, Default)]
 pub struct State {
     directory: Option<Sessions>,
-    /// What each agent was last asked and answered, as far as `mark`.
+    /// What each agent was last asked and last said, as far as `mark`.
     latest: HashMap<TerminalId, Latest>,
     mark: Option<Mark>,
     window: Window,
@@ -390,7 +390,7 @@ impl State {
 
     /// Takes the exchanges that changed. Whether any did.
     fn learn(&mut self, reply: Option<latest::Reply>) -> bool {
-        // A daemon that keeps none answered: what another one said of its
+        // A daemon that keeps none replied: what another one said of its
         // agents says nothing of this one's.
         let Some(reply) = reply else {
             self.mark = None;

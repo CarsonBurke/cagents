@@ -365,7 +365,7 @@ fn what_nobody_went_back_to_is_forgotten_after_a_month() {
     assert_eq!(store.load(NOW + 31 * day).unwrap().len(), 0);
 }
 
-/// A daemon restart keeps what each chat was asked and answered.
+/// A daemon restart keeps what each chat was asked and said.
 #[test]
 fn the_latest_exchange_outlives_the_daemon() {
     use crate::chat::latest::Latest;
@@ -374,7 +374,7 @@ fn the_latest_exchange_outlives_the_daemon() {
     let chat = session(None).id;
     let latest = Latest {
         asked: "Rank the results".into(),
-        answered: "Recency wins.".into(),
+        said: "Recency wins.".into(),
         started_at: Some(1),
         finished_at: Some(2),
     };

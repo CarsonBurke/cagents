@@ -13,6 +13,12 @@ pub struct Preview {
     id: String,
     text: String,
     final_response: bool,
+    /// The last message the agent went on from, in a line. A message still
+    /// arriving is only in `text`.
+    said: String,
+    /// The message `said` is, and how much of it had arrived.
+    #[cfg(feature = "host")]
+    settled: (String, usize),
     fallback: String,
     keep_at_start: bool,
     /// The prompt that began the turn, while only a seal this preview cannot
@@ -100,11 +106,15 @@ impl Preview {
                     if self.final_response && *phase != Phase::Final {
                         return;
                     }
+                    if self.id != item.id {
+                        self.settle();
+                    }
                     self.id = bounded(&item.id, 1024);
                     self.text = bounded(text, RETAINED_BYTES);
                     self.final_response = *phase == Phase::Final;
                 }
                 ItemContent::Command { label, status, .. } => {
+                    self.settle();
                     let label = presentation::preview(label);
                     self.fallback = format!(
                         "{}{}",
@@ -117,13 +127,14 @@ impl Preview {
                     );
                 }
                 ItemContent::Tool { name, status, .. } => {
+                    self.settle();
                     self.fallback = format!(
                         "{}: {}",
                         tool_verb(*status, "Tool"),
                         presentation::title(name)
                     );
                 }
-                _ => {}
+                _ => self.settle(),
             },
             Event::TextDelta {
                 id,
@@ -135,6 +146,7 @@ impl Preview {
                     if self.final_response {
                         return;
                     }
+                    self.settle();
                     self.id = bounded(id, 1024);
                     self.text.clear();
                 }
@@ -143,6 +155,17 @@ impl Preview {
             }
             _ => {}
         }
+    }
+
+    /// The agent went on from the message in `text`, so it is worded: once,
+    /// unless more of it came since.
+    fn settle(&mut self) {
+        if self.text.is_empty() || (self.settled.1 == self.text.len() && self.settled.0 == self.id)
+        {
+            return;
+        }
+        self.said = self.words();
+        self.settled = (self.id.clone(), self.text.len());
     }
 
     fn observe_delivery(&mut self, content: &ItemContent) {
@@ -226,6 +249,17 @@ impl Preview {
         } else {
             &self.topic
         }
+    }
+
+    /// The last whole message of the turn, in a line. Empty until there is
+    /// one.
+    pub fn said(&self) -> &str {
+        &self.said
+    }
+
+    /// How the turn's last message opens, whole or not, in a line.
+    pub fn words(&self) -> String {
+        presentation::plain_preview(&presentation::preview(&self.text))
     }
 
     /// The last exchange of history read back, each side by its own item.

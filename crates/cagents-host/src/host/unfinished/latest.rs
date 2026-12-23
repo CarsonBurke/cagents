@@ -1,4 +1,4 @@
-//! What each chat was last asked and answered, and how far each client has
+//! What each chat was last asked and last said, and how far each client has
 //! read of it.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,13 +49,21 @@ impl Exchanges {
     }
 
     fn put(&mut self, id: TerminalId, latest: Latest) {
-        if self
-            .entries
-            .get(&id)
-            .is_none_or(|(_, before)| *before != latest)
-        {
-            let change = self.change();
-            self.entries.insert(id, (change, latest));
+        let before = self.entries.get(&id).map(|(_, before)| before);
+        if before == Some(&latest) {
+            return;
+        }
+        // What an agent says on its way is only for whoever is looking: a
+        // write for each of its messages would keep the disk busy, and the
+        // daemon that restarts reads how the work ended.
+        let on_its_way = latest.finished_at.is_none()
+            && before.is_some_and(|before| {
+                (&before.asked, before.started_at, before.finished_at)
+                    == (&latest.asked, latest.started_at, None)
+            });
+        let change = self.change();
+        self.entries.insert(id, (change, latest));
+        if !on_its_way {
             self.unwritten.insert(id);
         }
     }
@@ -174,6 +182,23 @@ mod tests {
         let fresh = other.since(Some(next.mark));
         assert!(fresh.all);
         assert_eq!(told(&fresh), [id(3)]);
+    }
+
+    #[test]
+    fn what_an_agent_says_on_its_way_is_told_but_not_saved() {
+        let mut exchanges = Exchanges::default();
+        exchanges.observe(id(1), &asked("One", 1));
+        assert_eq!(exchanges.take_unwritten().len(), 1);
+        let mark = exchanges.since(None).mark;
+        let mut latest = asked("One", 1);
+        latest.said = "Reading.".into();
+        exchanges.observe(id(1), &latest);
+        assert_eq!(exchanges.since(Some(mark)).chats[0].latest.said, "Reading.");
+        assert!(!exchanges.has_unwritten());
+        latest.finished_at = Some(2);
+        latest.said = "Read.".into();
+        exchanges.observe(id(1), &latest);
+        assert_eq!(exchanges.take_unwritten(), [(id(1), latest)]);
     }
 
     #[test]
