@@ -73,7 +73,7 @@ fun suggestions(draft: String, catalog: Catalog, controls: Controls?, commands: 
         if (!busy) {
             catalog.commands.forEach { add(Suggestion(it.name, it.description, "/${it.name} ", skill = false)) }
             if (controls?.compact == true && catalog.commands.none { it.name.equals(COMPACT, ignoreCase = true) }) {
-                add(Suggestion(COMPACT, "Summarise the conversation to free context", "/$COMPACT ", skill = false))
+                add(Suggestion(COMPACT, "Summarise the chat to free context", "/$COMPACT ", skill = false))
             }
         }
         catalog.skills.forEach { skill ->

@@ -164,7 +164,7 @@ fn refused_draft_offers_retry_when_the_workspace_writer_returns() {
         true,
         crate::settings::SyntaxTheme::default(),
     );
-    draft.composer = text_editor::Content::with_text(text);
+    draft.composer = text_editor::Content::with_text(text).into();
     draft.view_refused = Some(scope.clone());
     let target = mount_focused(&mut app, draft);
     app.shared_views
@@ -246,7 +246,7 @@ fn draft_send_shares_the_workspace_hold_between_the_view_and_dispatch() {
         crate::settings::SyntaxTheme::default(),
     );
     let original = "/review Keep this first message";
-    draft.composer = text_editor::Content::with_text("/rev Keep this first message");
+    draft.composer = text_editor::Content::with_text("/rev Keep this first message").into();
     Arc::make_mut(&mut draft.snapshot).skills = vec![chat::Skill {
         name: "review".into(),
         invocation: "$review".into(),
@@ -295,10 +295,11 @@ fn draft_send_shares_the_workspace_hold_between_the_view_and_dispatch() {
 
     for command in ["/resume", "/btw why?"] {
         let draft = app.chat_runtime_mut(target).unwrap();
-        draft.composer = text_editor::Content::with_text(command);
+        draft.composer = text_editor::Content::with_text(command).into();
         assert!(!draft.workspace_holds_submission(true));
     }
-    app.chat_runtime_mut(target).unwrap().composer = text_editor::Content::with_text(original);
+    app.chat_runtime_mut(target).unwrap().composer =
+        text_editor::Content::with_text(original).into();
     app.set_workspace_reopening(None);
     assert!(!chat_runtime(&app, target.card).workspace_holds_submission(false));
     assert!(
@@ -2485,7 +2486,7 @@ fn a_reopened_stop_notice_exposes_its_wording_and_button_separately() {
     assert!(button_bounds(&nodes, CHECK_AND_CONTINUE_LABEL).is_some());
     assert!(button_bounds(&nodes, "Scheduled").is_some());
 
-    runtime.composer = widget::text_editor::Content::with_text("Draft");
+    runtime.composer = widget::text_editor::Content::with_text("Draft").into();
     let mut draft_notice = runtime
         .unknown_outcome_notice()
         .expect("unknown outcome notice with draft and schedule");
@@ -7515,7 +7516,7 @@ fn a_stop_waiting_for_confirmation_keeps_its_place_and_says_what_it_stops() {
         assert!(says(&second), "{:?}", second.text);
     }
     // With a draft, Send stands where Stop was, so only Escape confirms.
-    runtime.composer = text_editor::Content::with_text("Run the tests again");
+    runtime.composer = text_editor::Content::with_text("Run the tests again").into();
     runtime.interrupt_armed = Some(Instant::now());
     let laid = lay_out(&runtime, 900.0, None, &roles);
     assert!(!laid.controls.contains_key("chat-stop"));
@@ -7551,7 +7552,7 @@ fn a_message_on_its_way_offers_no_turn_to_steer_and_stop_only_while_working() {
     let snapshot = runtime.snapshot.clone();
     assert!(runtime.commands.push(pending, message, &snapshot).is_some());
     assert!(runtime.turn_under_way());
-    runtime.composer = text_editor::Content::with_text("Then fix them");
+    runtime.composer = text_editor::Content::with_text("Then fix them").into();
     let laid = lay_out(&runtime, 900.0, None, &roles);
     assert!(laid.controls.contains_key("chat-submit-0"));
     assert!(!laid.controls.contains_key("chat-stop"));
@@ -7573,7 +7574,7 @@ fn a_message_on_its_way_offers_no_turn_to_steer_and_stop_only_while_working() {
         !laid.controls.contains_key("chat-stop"),
         "the draft's Send stands in for Stop"
     );
-    runtime.composer = text_editor::Content::new();
+    runtime.composer = text_editor::Content::new().into();
     let laid = lay_out(&runtime, 900.0, None, &roles);
     assert!(laid.controls.contains_key("chat-stop"));
 }
@@ -7596,7 +7597,7 @@ fn a_draft_shows_one_send_in_place_of_stop() {
                 "an empty draft has no Send at {width} (busy {busy})"
             );
             assert_eq!(empty.controls.contains_key("chat-stop"), busy);
-            runtime.composer = text_editor::Content::with_text("Run the tests again");
+            runtime.composer = text_editor::Content::with_text("Run the tests again").into();
             let typed = lay_out(&runtime, width, None, &roles);
             let send = typed.controls["chat-submit-0"];
             let editor = typed.controls["chat-composer"];
@@ -8176,7 +8177,7 @@ fn inspector_chat_fixture(width: f32) -> (Cagents, CardId) {
     let mut app = crate::app::tests::context_inspector_test_app(true);
     let card = app.workspace.focused().unwrap();
     runtime.target.card = card;
-    runtime.composer = text_editor::Content::with_text("retained draft");
+    runtime.composer = text_editor::Content::with_text("retained draft").into();
     app.card_state_mut(card).unwrap().kind = CardKind::Chat(runtime.session.clone());
     app.cards.insert(card, CardRuntime::Chat(Box::new(runtime)));
     drop(app.workspace.resize_viewport(width));
@@ -15951,6 +15952,30 @@ fn a_single_queued_message_is_one_line() {
     assert!(
         names.iter().any(|name| name == "Copy queued message"),
         "the keyboard still reaches a sent message's copy: {names:?}"
+    );
+}
+
+/// A waiting message shows its own words, with a mark for the lines it
+/// quotes. One of quotes alone has them for its title.
+#[test]
+fn a_queued_message_marks_the_lines_it_quotes() {
+    const QUOTE: &str = "About src/a.rs:3, in the staged changes:\n\n```rs\nlet a = 1;\n```\n\n";
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.capabilities.queue_remove = true;
+    let mut message = chat::QueuedMessage::new("a".into(), format!("{QUOTE}Why one?"));
+    message.delivery = chat::QueueDelivery::NextTurn;
+    snapshot.queued_messages = vec![message];
+    let quoted = "Next turn. Sent when this turn ends. Quotes src/a.rs, line 3, staged";
+    let (_, names) = queue_shown(&runtime, 900.0);
+    assert!(names.iter().any(|name| name == quoted), "{names:?}");
+
+    Arc::make_mut(&mut runtime.snapshot).queued_messages[0].text = QUOTE.into();
+    let (_, names) = queue_shown(&runtime, 900.0);
+    assert!(
+        !names.iter().any(|name| name.contains("Quotes")),
+        "{names:?}"
     );
 }
 

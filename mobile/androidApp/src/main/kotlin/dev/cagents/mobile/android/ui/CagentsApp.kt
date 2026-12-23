@@ -157,7 +157,7 @@ fun CagentsApp(lock: AppLock, app: AppViewModel = viewModel(), escape: EscapeKey
     val listDetail = rememberListDetailSceneStrategy<NavKey>()
     val provider = entryProvider {
         entry<ProjectsRoute>(
-            metadata = ListDetailSceneStrategy.listPane(Destination.Projects) { ChoosePlaceholder("Choose a channel or session to open it here.") },
+            metadata = ListDetailSceneStrategy.listPane(Destination.Projects) { ChoosePlaceholder("Choose a channel, chat or terminal to open it here.") },
         ) {
             val vm = current ?: return@entry
             PaneSides(ListDetailPaneScaffoldRole.List) {

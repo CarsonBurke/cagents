@@ -1411,7 +1411,7 @@ impl Cagents {
                             "Couldn't find where to keep your settings, so changes won't be saved."
                         } else if self.settings_write_blocked {
                             // Nothing saves until the unreadable file is replaced.
-                            "Couldn't read your settings, so changes aren't saved. Use Reset all settings in Settings to start over."
+                            "Couldn't read your settings, so changes aren't saved. Use Reset all settings in Settings > About to start over."
                         } else {
                             "Couldn't save your settings. Change the setting again to retry."
                         };

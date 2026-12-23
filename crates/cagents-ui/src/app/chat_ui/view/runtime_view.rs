@@ -1794,12 +1794,8 @@ impl Runtime {
             if let Some(local) = self.local_prompt()
                 && let Some(prepared) = &local.presentation.prepared
             {
-                builder.indexed(
-                    "queued-prompt",
-                    &[2],
-                    prepared.full.plain(),
-                    prepared.full.plain_prefixes(),
-                );
+                let text = prepared.shown(self.local_prompt_open(local));
+                builder.indexed("queued-prompt", &[2], text.plain(), text.plain_prefixes());
             }
         }
         builder
@@ -3203,6 +3199,11 @@ impl Runtime {
                 modes.first().copied(),
                 self.turn_running(),
             )
+        };
+        let placeholder = match self.composer.quotes().len() {
+            0 => placeholder,
+            _ if transitioning || unsendable.is_some() || changes_plan => placeholder,
+            _ => "Ask about these lines",
         };
         // Key bindings must remain available while the editor changes its own
         // contents. The action handler checks the current draft before sending;
