@@ -94,9 +94,8 @@ WAITING = ("queued", "pending", "requested", "waiting")
 # The step that decides whether a lane has to run, and refuses a bad request.
 PLAN_STEP = "Decide whether the lane has to run"
 # Seconds a new job takes to start where a runner is free, those between looks at
-# what holds requests back, the longest one is held, the longest GitHub gets, and
-# the longest it asks to be left alone.
-SETTLING, HOLD_INTERVAL, HOLD, GITHUB_TIMEOUT, RESET = 60, 120, 1800, 60, 3600
+# what holds requests back, the longest one is held, and the longest GitHub gets.
+SETTLING, HOLD_INTERVAL, HOLD, GITHUB_TIMEOUT = 60, 120, 1800, 60
 # Tests bind sockets below this, so it is short; it is private and on disk.
 TEMPORARY = Path("/var/tmp/ct/t")
 # The daemon the `host` lane's tests start, which the build gate builds for them
@@ -252,30 +251,45 @@ class Requests:
                         for run in queued if run["head_sha"] in ready]
         return waiting
 
-    def shared_waits(self):
-        """`landing_waits`, or None where GitHub did not say, and when to look
-        again. Every request held on this machine shares one look."""
+    def look(self):
+        """`landing_waits`, or None where GitHub did not say, and when to look again."""
+        try:
+            waiting, again = self.landing_waits(), 0
+        except Unread as error:
+            waiting, again = None, error.retry_at
+        return waiting, max(again, time.time() + HOLD_INTERVAL)
+
+    def shared_waits(self, deadline):
+        """A `look` that every request held on this machine shares, or None at
+        DEADLINE if another has not finished it by then."""
         folder = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache", "cagents-rust-ci")
-        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with open(folder / "landing-waits.json", "a+") as shared:
-            fcntl.flock(shared, fcntl.LOCK_EX)
-            shared.seek(0)
-            now = time.time()
-            try:
-                seen = json.loads(shared.read())
-                # Later than either only if the clock was set back.
-                if now < seen["again"] <= now + (HOLD_INTERVAL if seen["waiting"] is not None else RESET):
-                    return seen["waiting"], seen["again"]
-            except (ValueError, KeyError, TypeError):
-                pass  # New, or cut short.
-            try:
-                waiting, again = self.landing_waits(), 0
-            except Unread as error:
-                waiting, again = None, error.retry_at
-            again = max(again, time.time() + HOLD_INTERVAL)
-            shared.truncate(0)
-            shared.write(json.dumps({"waiting": waiting, "again": again}))
-            return waiting, again
+        try:
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with open(folder / "landing-waits.json", "a+") as shared:
+                while True:
+                    try:
+                        fcntl.flock(shared, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.time() >= deadline:
+                            return None, deadline
+                        time.sleep(1)
+                shared.seek(0)
+                now = time.time()
+                try:
+                    seen = json.loads(shared.read())
+                    waiting = seen["waiting"] and [(what, whose) for what, whose in seen["waiting"]]
+                    # A look is later than that only if the clock was set back, and a refusal if GitHub said so.
+                    if now < seen["again"] and (waiting is None or seen["again"] <= now + HOLD_INTERVAL):
+                        return waiting, seen["again"]
+                except (ValueError, KeyError, TypeError):
+                    pass  # New, or cut short.
+                waiting, again = self.look()
+                shared.truncate(0)
+                shared.write(json.dumps({"waiting": waiting, "again": again}))
+                return waiting, again
+        except OSError:
+            return self.look()  # Nowhere to share it.
 
     def unstarted(self, branch, sha, lanes):
         """BRANCH's requests for a commit other than SHA that no runner has
@@ -295,7 +309,7 @@ def hold(ask, branch, lanes, deadline):
     runner, or until DEADLINE."""
     said = None
     while time.time() < deadline:
-        waiting, again = ask.shared_waits()
+        waiting, again = ask.shared_waits(deadline)
         if waiting is None:
             reason = "GitHub did not say whether something about to land is waiting for a runner"
         elif others := [what for what, whose in waiting if whose != branch]:
@@ -323,18 +337,18 @@ def request(root, target, names):
     judged = ask.judged(sha)
     if not judged.keys() >= set(lanes) and not branch.startswith(MERGE_TRAIN):
         hold(ask, branch, [lane for lane in lanes if lane not in judged], time.time() + HOLD)
-    seen = sha
     try:
         # What to cancel is listed while SHA is still the head, so that none of it is newer. A
         # branch that moved, during the hold or since, has its new head tested.
-        older = ask.unstarted(branch, sha, lanes)
-        while (latest := ask.head(target)) != (branch, sha):
-            branch, sha = latest
+        while True:
             older = ask.unstarted(branch, sha, lanes)
-        judged = ask.judged(sha)
+            judged = ask.judged(sha)
+            if (latest := ask.head(target)) == (branch, sha):
+                break
+            (branch, sha), judged = latest, {}
     except Unread as error:
         print(f"starting without another look at GitHub: {error}", file=sys.stderr)
-        older, judged = [], judged if sha == seen else {}
+        older = []
     wanted = [lane for lane in lanes if lane not in judged]
     for lane in lanes:
         if lane in judged:

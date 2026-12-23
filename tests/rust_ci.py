@@ -317,19 +317,36 @@ class Requests(unittest.TestCase):
     def test_requests_held_together_share_one_look_at_what_waits(self):
         self.add(["ui"], branch="merge-train/9", sha=self.OLD)
         ask = ci.Requests(ROOT)
-        first = ask.shared_waits()
+        first = ask.shared_waits(self.now + ci.HOLD)
         self.assertEqual(first, ([("merge-train/9's ui lane", "merge-train/9")], self.now + ci.HOLD_INTERVAL))
         self.asked.clear()
-        self.assertEqual(ci.Requests(ROOT).shared_waits(), ([list(first[0][0])], first[1]))
+        self.assertEqual(ci.Requests(ROOT).shared_waits(self.now + ci.HOLD), first)
         self.assertEqual(self.asked, [])
         self.now += ci.HOLD_INTERVAL
-        ask.shared_waits()
+        ask.shared_waits(self.now + ci.HOLD)
         self.assertTrue(self.asked)
         # A clock set back does not leave the look standing.
         self.asked.clear()
         self.now -= 10 * ci.HOLD_INTERVAL
-        ask.shared_waits()
+        ask.shared_waits(self.now + ci.HOLD)
         self.assertTrue(self.asked)
+
+    def test_a_look_that_cannot_be_shared_is_made_or_given_up_at_the_limit(self):
+        self.add(["ui"], branch="merge-train/9", sha=self.OLD)
+        ask, folder, deadline = ci.Requests(ROOT), Path(self.cache, "cagents-rust-ci"), self.now + 5
+        seen = ([("merge-train/9's ui lane", "merge-train/9")], self.now + ci.HOLD_INTERVAL)
+        folder.write_text("")  # No folder can be made here.
+        self.assertEqual(ask.shared_waits(deadline), seen)
+        folder.unlink()
+        folder.mkdir()
+        for content in ("", "[]", '{"waiting": 5, "again": 9e9}', '{"waiting": null, "again": "x"}', '{"waiting": [["x"]]'):
+            with self.subTest(content=content):
+                (folder / "landing-waits.json").write_text(content)
+                self.assertEqual(ask.shared_waits(deadline), seen)
+        # Another request holds the lock and never lets go.
+        with open(folder / "landing-waits.json") as held:
+            ci.fcntl.flock(held, ci.fcntl.LOCK_EX)
+            self.assertEqual((ask.shared_waits(deadline), self.now), ((None, deadline), deadline))
 
     def test_a_held_request_asks_again_only_when_github_allows_and_starts_at_its_limit(self):
         begun = self.now

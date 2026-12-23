@@ -2689,7 +2689,8 @@ more than it needs:
   request never waits.
 - Requests waiting on one machine share one look at GitHub every two minutes,
   kept in `~/.cache/cagents-rust-ci`. If GitHub refuses one, they look again when
-  it says to, or after two minutes, and still start by the same limit.
+  it says to, or after two minutes, and still try to start at the same limit.
+  If GitHub refuses that too, the command fails and has started nothing.
 - Once the new run is started, the branch's requests for older heads are
   cancelled if none of their lanes had started and the new request names them all.
   One that can't be cancelled is named, and runs too.
