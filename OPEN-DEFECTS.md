@@ -10,8 +10,7 @@ fixed or shows it can't happen, and this file goes away with the last one.
    (`src/candidates/runs.rs` around 303-314, `runs/runner.rs` around 518)
 3. With runs held by a usage limit, `runs/progress.rs` around 58 reports work
    going on, and stopping one that already edited files may report that it
-   never started. The account shown after a move stays the old one
-   (`runs/runner.rs` around 422).
+   never started.
 4. The runs now use the comment store that landed on main (`Comment::given`).
    That merge has not been compiled or tested, and the wire recording
    `candidate.run.v1.json` still has to be made
@@ -19,9 +18,8 @@ fixed or shows it can't happen, and this file goes away with the last one.
 
 Two that another reader confirmed in the code:
 
-5. `runs/runner.rs` takes over `conversation.session` after an account move but
-   never `conversation.account`. `agent.spec.account` follows a move from #8918
-   on, so copy it from there.
+5. The account shown now follows a move (`agent.spec.account`, #8918). No test
+   shows it yet.
 6. A run held for a usage limit shows as Working.
    `Registry::agent_run_is_held` (#8921) tells it apart for OutOfUsage.
 

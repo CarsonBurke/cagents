@@ -2,6 +2,7 @@ use super::super::MessageHandoff;
 use super::admission::{MAX_QUEUED, Selection};
 use super::*;
 use crate::{
+    account::Account,
     agent::Provider,
     agent_execution::{
         AcceptanceError, Destination, MAX_CHILDREN, Spec, Surface, Target,
@@ -348,7 +349,11 @@ fn execution_delta_rebinds_only_the_changed_scope_and_agent() {
     };
     let mut successor = previous.clone();
     successor.id = crate::model::TerminalId::new();
-    assert!(registry.adopt_successor(&previous, &successor).unwrap());
+    assert!(
+        registry
+            .adopt_successor(&previous, &successor, None)
+            .unwrap()
+    );
     let (_, effects) = registry.execution_delta().unwrap();
     assert!(effects.closed.is_empty());
     assert!(effects.removed_agents.is_empty());
@@ -2204,7 +2209,7 @@ fn daemon_stop_keeps_the_agent_pane_and_channel_that_close_retires() {
             proof.host_incarnation = crate::model::HostIncarnation::new("new");
         }
         let mut other = registry;
-        assert!(other.adopt_successor(chat, &successor).unwrap());
+        assert!(other.adopt_successor(chat, &successor, None).unwrap());
         let agent = other.agent(accepted.agent.id).unwrap();
         assert_eq!(agent.session, Some(HostedSession::Chat(successor.clone())));
         assert_eq!(
@@ -2221,7 +2226,7 @@ fn daemon_stop_keeps_the_agent_pane_and_channel_that_close_retires() {
             crate::model::CardKind::Chat(successor.clone())
         );
         assert!(
-            !other.adopt_successor(chat, &successor).unwrap(),
+            !other.adopt_successor(chat, &successor, None).unwrap(),
             "a second adoption finds no agent on the predecessor"
         );
         // The adopted agent takes new work.
@@ -2250,14 +2255,14 @@ fn a_successor_cannot_adopt_a_predecessor_that_still_holds_authority() {
     successor.id = crate::model::TerminalId::new();
     assert!(
         registry
-            .adopt_successor(chat, &successor)
+            .adopt_successor(chat, &successor, None)
             .unwrap_err()
             .contains("may still be running")
     );
     let mut provider = successor.clone();
     provider.launch.provider = Provider::Codex;
-    assert!(registry.adopt_successor(chat, &provider).is_err());
-    assert!(registry.adopt_successor(chat, chat).is_err());
+    assert!(registry.adopt_successor(chat, &provider, None).is_err());
+    assert!(registry.adopt_successor(chat, chat, None).is_err());
     // A run left unsettled (no stop recorded it) also refuses.
     registry.stop_agent_process(&source, 2).unwrap();
     let follow_up = Submit {
@@ -2270,7 +2275,7 @@ fn a_successor_cannot_adopt_a_predecessor_that_still_holds_authority() {
     assert!(registry.claim_agent_dispatch(&follow_up, 3).unwrap());
     assert!(
         registry
-            .adopt_successor(chat, &successor)
+            .adopt_successor(chat, &successor, None)
             .unwrap_err()
             .contains("unsettled work")
     );
@@ -2345,7 +2350,7 @@ fn a_successor_bound_to_another_agent_is_refused_readably() {
     successor.launch = chat.launch.clone();
     assert!(
         registry
-            .adopt_successor(chat, &successor)
+            .adopt_successor(chat, &successor, None)
             .unwrap_err()
             .contains("another agent")
     );
@@ -6665,4 +6670,91 @@ fn adopt_authenticated_terminal_ignores_mutable_observations_and_rejects_proofle
             .unwrap_err()
             .contains("belongs to another session lineage")
     );
+}
+
+/// An agent's recorded spec names the account chosen for it whether or not
+/// anybody asked for one. Only the request that created it tells.
+#[test]
+fn an_agent_is_held_to_an_account_only_by_the_request_that_named_it() {
+    let (mut registry, _directory, request) = fixture();
+    let Destination::New(asked) = &request.destination else {
+        unreachable!()
+    };
+    let account = Account::system(asked.provider).id();
+    let chosen = Spec {
+        account: Some(account.clone()),
+        ..asked.clone()
+    };
+    let routed = registry
+        .submit_agent_with_spec(
+            &Origin::User,
+            &request,
+            Selection {
+                spec: Some(&chosen),
+                ..Selection::default()
+            },
+            None,
+            1,
+        )
+        .unwrap()
+        .agent;
+    registry
+        .submit_agent(&Origin::User, &follow_up(routed.id, "after"), 2)
+        .unwrap();
+    assert_eq!(routed.spec.account, Some(account));
+    assert_eq!(registry.agent_hold(&routed).unwrap(), Some(Hold::Preferred));
+
+    let named = Submit {
+        destination: Destination::New(chosen),
+        idempotency_key: "named".into(),
+        ..request
+    };
+    let named = registry
+        .submit_agent(&Origin::User, &named, 3)
+        .unwrap()
+        .agent;
+    assert_eq!(registry.agent_hold(&named).unwrap(), Some(Hold::Pinned));
+
+    // An automation is saved with an account whoever chose it.
+    let automation = Agent {
+        origin: Origin::Automation {
+            id: uuid::Uuid::new_v4(),
+        },
+        ..named
+    };
+    assert_eq!(registry.agent_hold(&automation).unwrap(), None);
+}
+
+/// The process that takes an agent's conversation over may run on another
+/// account. One that says nothing of its account leaves what is recorded.
+#[test]
+fn an_agent_is_recorded_on_the_account_its_conversation_moved_to() {
+    let (mut registry, _directory, request) = fixture();
+    let (accepted, source) = agent_in_a_turn(&mut registry, &request);
+    let HostedSession::Chat(chat) = &source else {
+        unreachable!()
+    };
+    let account = Account::linked(
+        Provider::Claude,
+        uuid::Uuid::new_v4(),
+        "/accounts/other".into(),
+    )
+    .id();
+    let mut previous = chat.clone();
+    for (at, moved_to) in [(3, Some(account.clone())), (4, None)] {
+        registry
+            .stop_agent_process(&HostedSession::Chat(previous.clone()), at)
+            .unwrap();
+        let mut successor = previous.clone();
+        successor.id = TerminalId::new();
+        assert!(
+            registry
+                .adopt_successor(&previous, &successor, moved_to)
+                .unwrap()
+        );
+        let agent = registry.agent(accepted.agent.id).unwrap();
+        assert_eq!(agent.session, Some(HostedSession::Chat(successor.clone())));
+        assert_eq!(agent.spec.account, Some(account.clone()));
+        previous = successor;
+    }
 }

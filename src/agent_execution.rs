@@ -265,7 +265,8 @@ pub enum AcceptanceError {
     /// Only for a caller that would rather wait than start without any.
     #[error("No account has any allowance left")]
     NoAllowance {
-        /// The account that ran out. Absent when none has any left.
+        /// The account that ran out, if the project starts only on that one.
+        /// Absent when none has any left.
         account: Option<crate::account::AccountId>,
         until_unix_ms: Option<u64>,
     },

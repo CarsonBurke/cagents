@@ -775,11 +775,22 @@ fn a_merged_pull_request_head_lands_the_commits() {
     commit(&fixture.repository, "merge #1");
     assert_eq!(fixture.inspect().verdict, Verdict::CommitsKept);
 
-    let request = Request {
+    // A pull request merged into another branch says nothing about main.
+    let elsewhere = Request {
         merged_head: Some(fixture.head()),
         ..fixture.request()
     };
-    assert_eq!(fixture.inspect_with(&request).verdict, Verdict::Landed);
+    assert_eq!(
+        fixture.inspect_with(&elsewhere).verdict,
+        Verdict::CommitsKept
+    );
+    let request = Request {
+        targets: vec!["refs/heads/main".into()],
+        ..elsewhere
+    };
+    let inspection = fixture.inspect_with(&request);
+    assert_eq!(inspection.verdict, Verdict::Landed);
+    assert_eq!(inspection.landed_in.as_deref(), Some("refs/heads/main"));
 }
 
 #[test]

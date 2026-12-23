@@ -7,10 +7,11 @@ pub(super) use admission::{limit_reached, rehome_automation_agent};
 
 use super::{Registry, repository_key};
 use crate::{
+    account::{AccountId, routing::Hold},
     agent::Provider,
     agent_execution::{
-        Accepted, Agent, Authority, HostedSession, Lineage, Origin, Placement, ResultSummary, Run,
-        State, Submit, Update,
+        Accepted, Agent, Authority, Destination, HostedSession, Lineage, Origin, Placement,
+        ResultSummary, Run, State, Submit, Update,
     },
     model::{AgentId, ChannelId, RunId, TerminalId},
 };
@@ -2644,6 +2645,32 @@ impl Registry {
         decode(&request)
     }
 
+    /// How firmly `agent` holds to its account, by whether the request that
+    /// created it named one. `None` for an automation, whose account is
+    /// settled when it is saved, whoever chose it.
+    pub(crate) fn agent_hold(&self, agent: &Agent) -> Result<Option<Hold>, String> {
+        if matches!(agent.origin, Origin::Automation { .. }) {
+            return Ok(None);
+        }
+        let first: Option<String> = self
+            .db
+            .query_row(
+                "SELECT request FROM agent_runs WHERE agent = ?1 ORDER BY rowid LIMIT 1",
+                [agent.id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let Some(first) = first else {
+            return Ok(None);
+        };
+        Ok(match decode::<Submit>(&first)?.destination {
+            Destination::New(asked) if asked.account.is_none() => Some(Hold::Preferred),
+            Destination::New(_) => Some(Hold::Pinned),
+            Destination::Existing(_) => None,
+        })
+    }
+
     pub(crate) fn latest_agent_run(&self, agent: AgentId) -> Result<Run, String> {
         let record: String = self
             .db
@@ -3525,10 +3552,14 @@ impl Registry {
     /// ended predecessor applies; authority issued to the successor's own
     /// process is kept, and any other under that ID is dropped. A reopen that
     /// is the very process the agent already holds proves nothing ended.
+    ///
+    /// `account` is the one the successor runs on, where that is known: a
+    /// conversation can go on under another account.
     pub(crate) fn adopt_successor(
         &mut self,
         predecessor: &crate::chat::Session,
         successor: &crate::chat::Session,
+        account: Option<AccountId>,
     ) -> Result<bool, String> {
         let in_place = successor.id == predecessor.id;
         if in_place
@@ -3624,6 +3655,9 @@ impl Registry {
         super::views::rebind_agent_pane(&tx, agent.id, &previous, &next, false)?;
         agent.session = Some(next);
         agent.console = successor.terminal.as_deref().cloned();
+        if account.is_some() {
+            agent.spec.account = account;
+        }
         tx.execute(
             "UPDATE agents SET record = ?2, session_id = ?3 WHERE id = ?1",
             params![

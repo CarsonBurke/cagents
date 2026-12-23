@@ -642,6 +642,7 @@ impl Cagents {
                             BrowserStart {
                                 session: &session,
                                 draft: draft.as_ref(),
+                                window: None,
                             },
                             profile,
                             self.browser_driven(card),
@@ -1198,7 +1199,7 @@ impl Cagents {
                     chat_ui::invalidate_copy_intent();
                     tasks.push(iced::clipboard::write(String::new()).map(cosmic::Action::App));
                 }
-                DelegateRequest::NewWindow { url } => {
+                DelegateRequest::NewWindow { url, window } => {
                     let url = url.unwrap_or_else(|| {
                         Url::parse("about:blank").expect("about:blank is a valid URL")
                     });
@@ -1207,7 +1208,14 @@ impl Cagents {
                     let popup = self
                         .browser_agent_popup(id, url.clone())
                         .unwrap_or_else(|| {
-                            cosmic::task::message(Message::OpenBrowserFromPage(url))
+                            cosmic::task::message(match window {
+                                Some(window) => Message::OpenPageWindow {
+                                    opener: id,
+                                    url,
+                                    window,
+                                },
+                                None => Message::OpenBrowserFromPage(url),
+                            })
                         });
                     tasks.push(popup);
                 }
@@ -1233,7 +1241,7 @@ impl Cagents {
                 tasks.push(cosmic::task::message(Message::LifecycleSweep));
             }
             BrowserEvent::ClosedByContent => {
-                tasks.push(cosmic::task::message(Message::CloseCard(id)));
+                tasks.push(cosmic::task::message(Message::PageClosed(id)));
             }
             BrowserEvent::Unrenderable(document) => {
                 tasks.push(self.browser_document_found(id, document));

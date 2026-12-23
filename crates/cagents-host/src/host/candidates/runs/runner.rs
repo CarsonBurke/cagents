@@ -421,6 +421,8 @@ impl Look<'_> {
         let mut next = open.clone();
         if let Some(conversation) = &mut next.part.conversation {
             conversation.session = session.or(conversation.session);
+            // It follows the conversation when that changes accounts.
+            conversation.account = agent.spec.account.clone();
         }
         let is_done = matches!(state, PartState::Done { .. });
         next.part.set_state(state);

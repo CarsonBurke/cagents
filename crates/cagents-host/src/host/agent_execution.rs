@@ -1823,14 +1823,28 @@ fn dispatch(
                 )
             })?
     } else {
-        let account = selected_account(&accepted.agent.spec).map_err(before)?;
+        let spec = &accepted.agent.spec;
+        let accounts = account_selection::AccountSelection::installation().map_err(before)?;
+        let account = accounts.select(spec).map_err(before)?;
         let mut session = chat::fresh_session(
-            accepted.agent.spec.provider,
+            spec.provider,
             TerminalId::new(),
-            accepted.agent.spec.target.directory.clone(),
+            spec.target.directory.clone(),
             &account,
         )
         .map_err(before)?;
+        // A project's own account isn't recorded: every check reads that
+        // choice anew, and versions that don't would take the agent for one
+        // that may leave it.
+        if accounts.may_route(Some(&spec.target.repository), spec.provider)
+            && let Some(hold) = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .agent_hold(&accepted.agent)
+                .map_err(before)?
+        {
+            hold.record(&mut session.launch.recipe);
+        }
         // Use each provider's existing launch policy before it can receive a
         // prompt. Post-start settings controls are unsupported by some adapters
         // and an asynchronous acknowledgement must not race the first turn.
@@ -2806,6 +2820,8 @@ fn adopt_successor(
         .unwrap_or_else(|p| p.into_inner())
         .agent(agent.id)?;
     let predecessor_ended = ended_with_its_daemon(host, &registry, &agent, predecessor, successor)?;
+    // Another one than the agent started on, once its conversation moved.
+    let account = account_selection::running_account(host, successor);
     let can_reattach = chat::is_upgrade_recovery(predecessor, successor);
     let (changed, parked) = {
         // Closes outside the dispatch gate reserve the chat before taking
@@ -2831,7 +2847,7 @@ fn adopt_successor(
         if predecessor_ended {
             store.stop_agent_process(&HostedSession::Chat(predecessor.clone()), now())?;
         }
-        let changed = store.adopt_successor(predecessor, successor)?;
+        let changed = store.adopt_successor(predecessor, successor, account.map(|a| a.id()))?;
         let mut parked = None;
         if changed {
             // The successor may have taken work before the durable binding.

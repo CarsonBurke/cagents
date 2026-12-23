@@ -204,6 +204,17 @@ pub enum Kind {
     MergedWorktree,
 }
 
+impl Kind {
+    /// Whether an unread notice of this outcome stays when `later` arrives for
+    /// the same conversation. A turn that starts settles what came before it,
+    /// so two outcomes with no start between them are of work that overlapped,
+    /// and one going well, or being stopped, doesn't undo the other's failure.
+    pub fn outlasts(self, later: Self) -> bool {
+        self == Self::Failed
+            && matches!(later, Self::Succeeded | Self::Cancelled | Self::Interrupted)
+    }
+}
+
 /// Encoded as the derived implementation would, except to a client from
 /// before the kind existed, which has no encoding for it: there it refuses to
 /// encode, and the daemon refuses or withholds the message holding it.

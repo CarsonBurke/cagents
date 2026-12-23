@@ -1031,6 +1031,7 @@ mod tests {
                     path: "chat-1/image.png".into(),
                     description: "An image".into(),
                     reference: None,
+                    steered: false,
                 },
             })],
             ..Default::default()

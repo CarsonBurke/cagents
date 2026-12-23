@@ -2,13 +2,23 @@
 //! These are isolated local protocol fixtures, not provider/native validation.
 use super::*;
 use crate::{
-    account::{home::Homes, registry::Store},
+    account::{
+        Account,
+        home::Homes,
+        registry::{Registered, Store},
+        routing::Hold,
+    },
+    agent_execution::{
+        Destination, HostedSession, Origin, ResultSummary, Spec, State, Submit, Surface, Update,
+    },
     chat::{
         Command, Event,
         protocol::{Adapter, ProcessSpec, Step},
     },
-    model::LaunchRecipe,
+    host::agent_execution::registry,
+    model::{AgentId, LaunchRecipe, ProjectKind},
     repository::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor},
+    workspace_model::ModelEdit,
 };
 use serde_json::{Value, json};
 use std::{os::unix::fs::PermissionsExt, path::Path};
@@ -16,11 +26,17 @@ use std::{os::unix::fs::PermissionsExt, path::Path};
 const CHILD: &str = "CAGENTS_RECOVERY_TARGET_ADMISSION_TEST";
 const CONVERSATION: &str = "12345678-1234-4234-8234-123456789abc";
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Target {
     Removed,
     Unreadable,
     Available,
+    /// Available to an agent whose account cagents chose.
+    Owned,
+    /// Available, but the source's account was chosen for this conversation.
+    Picked,
+    /// Available, but the source's account was chosen for its project.
+    ProjectHeld,
 }
 
 #[test]
@@ -34,6 +50,18 @@ fn unreadable_target_registry_preserves_the_original_actor_and_history() {
 #[test]
 fn available_managed_target_recovers_the_same_conversation() {
     run(Target::Available);
+}
+#[test]
+fn an_agent_goes_with_its_conversation_to_another_account() {
+    run(Target::Owned);
+}
+#[test]
+fn a_conversation_stays_on_the_account_picked_for_it() {
+    run(Target::Picked);
+}
+#[test]
+fn a_conversation_stays_on_the_account_picked_for_its_project() {
+    run(Target::ProjectHeld);
 }
 
 fn run(target: Target) {
@@ -112,6 +140,76 @@ impl Drop for CloseOnDrop {
     }
 }
 
+/// Gives `source` to an agent between turns, whose account nobody named.
+fn own(host: &SharedHost, database: &Path, source: &Session) -> AgentId {
+    let directory = source.launch.recipe.working_directory.clone();
+    let mut model = crate::host::model::Registry::at(database).unwrap();
+    model
+        .apply(&ModelEdit::OpenProject {
+            repository: directory.clone(),
+            name: "Recovery fixture".into(),
+            kind: ProjectKind::Folder,
+        })
+        .unwrap();
+    let asked = Spec {
+        provider: Provider::Claude,
+        account: None,
+        target: crate::agent_execution::Target {
+            repository: directory.clone(),
+            directory,
+            placement: None,
+        },
+        surface: Surface::Chat,
+        model: None,
+        permission_mode: None,
+        reasoning_effort: None,
+    };
+    let chosen = Spec {
+        account: Some(Account::system(Provider::Claude).id()),
+        ..asked.clone()
+    };
+    let request = Submit {
+        name: None,
+        destination: Destination::New(asked),
+        prompt: "Ended before its account changes".into(),
+        idempotency_key: "owned".into(),
+    };
+    let accepted = model
+        .submit_agent_with_spec(
+            &Origin::User,
+            &request,
+            crate::host::model::Selection {
+                spec: Some(&chosen),
+                ..Default::default()
+            },
+            None,
+            1,
+        )
+        .unwrap();
+    let session = HostedSession::Chat(source.clone());
+    model
+        .bind_agent(accepted.agent.id, None, session.clone())
+        .unwrap();
+    model.register_agent_authority(&session).unwrap();
+    let mut revision = accepted.run.revision;
+    for update in [
+        Update::Started {
+            provider_key: "turn".into(),
+        },
+        Update::Finished {
+            state: State::Failed,
+            result: ResultSummary::default(),
+        },
+    ] {
+        revision = model
+            .update_agent_run(accepted.run.id, revision, update, 2)
+            .unwrap()
+            .revision;
+    }
+    assert!(host.lock().unwrap().install_model(model));
+    accepted.agent.id
+}
+
 fn handoff(target: Target) {
     let directory = tempfile::tempdir().unwrap();
     let cwd = directory.path().canonicalize().unwrap();
@@ -153,6 +251,26 @@ done
         host_incarnation: "incarnation".into(),
     };
     let host = Arc::new(HostLock::new(HostState::new(proof.clone())));
+    let alternate = Account::managed(Provider::Claude, key, alternate_home.clone());
+    let mut recorded = LaunchRecipe {
+        program: provider.to_str().unwrap().into(),
+        arguments: Vec::new(),
+        working_directory: cwd.clone(),
+        environment: BTreeMap::from([
+            ("HOME".into(), directory.path().to_str().unwrap().into()),
+            (
+                "CLAUDE_CONFIG_DIR".into(),
+                original_home.to_str().unwrap().into(),
+            ),
+        ]),
+        unset_environment: Default::default(),
+    };
+    match target {
+        // Launched before cagents kept this with it; its request answers.
+        Target::Owned => {}
+        Target::Picked => Hold::Pinned.record(&mut recorded),
+        _ => Hold::Preferred.record(&mut recorded),
+    }
     let source = Session {
         id: TerminalId::new(),
         owned_codex_listener: None,
@@ -162,20 +280,7 @@ done
         launch: chat::Launch {
             provider: Provider::Claude,
             session_id: Some(CONVERSATION.into()),
-            recipe: LaunchRecipe {
-                program: provider.to_str().unwrap().into(),
-                arguments: Vec::new(),
-                working_directory: cwd,
-                environment: BTreeMap::from([
-                    ("HOME".into(), directory.path().to_str().unwrap().into()),
-                    (
-                        "CLAUDE_CONFIG_DIR".into(),
-                        original_home.to_str().unwrap().into(),
-                    ),
-                    (crate::account::routing::AUTOMATIC_MARKER.into(), "1".into()),
-                ]),
-                unset_environment: Default::default(),
-            },
+            recipe: recorded,
             draft_model: None,
         },
     };
@@ -255,8 +360,37 @@ done
         Target::Unreadable => {
             std::fs::write(&registry_path, "not valid TOML = [").unwrap();
         }
-        Target::Available => {}
+        Target::ProjectHeld => {
+            store
+                .update(|registry| {
+                    registry.set_project_default(&cwd, &Account::system(Provider::Claude));
+                })
+                .unwrap();
+        }
+        Target::Owned => {
+            store
+                .register_pending(
+                    &homes,
+                    Registered {
+                        key,
+                        provider: Provider::Claude,
+                        linked_home: None,
+                        label: None,
+                        email: Some("alternate@example.invalid".into()),
+                        organization: None,
+                        added_at: 1,
+                    },
+                    &[],
+                )
+                .unwrap()
+                .1
+                .unwrap();
+        }
+        Target::Available | Target::Picked => {}
     }
+    let database = directory.path().join("model.sqlite3");
+    let agent = matches!(target, Target::Owned | Target::ProjectHeld)
+        .then(|| own(&host, &database, &source));
     // This genuine system-home source never reads the damaged managed
     // registry. Both negative cases must reach replacement admission, rather
     // than accidentally passing via an earlier source-account refusal.
@@ -271,7 +405,7 @@ done
         Some(AutomaticSwitch::in_place(generation)),
         Default::default(),
     );
-    if matches!(target, Target::Available) {
+    if matches!(target, Target::Available | Target::Owned) {
         let ServerResponse::ChatAttached { session, snapshot } = result.unwrap() else {
             panic!("expected confirmed replacement")
         };
@@ -281,6 +415,16 @@ done
         assert!(handle.is_completed());
         assert!(!original.is_current());
         assert!(host.lock().unwrap().chat_spawning.is_empty());
+        if let Some(agent) = agent {
+            // The window puts away the conversation's old entry, which must
+            // not end the agent that went on with it.
+            process(&host, 1, ClientRequest::ChatClose { chat_id: source.id }).unwrap();
+            let store = registry(&host).unwrap();
+            let agent = store.lock().unwrap().agent(agent).unwrap();
+            assert!(!agent.closed);
+            assert_eq!(agent.session, Some(HostedSession::Chat(session.clone())));
+            assert_eq!(agent.spec.account, Some(alternate.id()));
+        }
         process(
             &host,
             1,
@@ -291,24 +435,33 @@ done
         .unwrap();
     } else {
         let failure = result.unwrap_err();
-        // A missing or unreadable replacement is refused before anything
-        // changed, so it is never read as the original account's removal.
-        // The registry's own sentence still says which.
+        // Refused before anything changed, so it is never read as the
+        // original account's removal.
         assert_eq!(failure.code, ProtocolErrorCode::NotAdmitted);
-        let expected = check_launch_account(&replacement_launch).unwrap_err();
-        assert_eq!(
-            expected.code,
-            if matches!(target, Target::Removed) {
-                ProtocolErrorCode::ManagedAccountRemoved(crate::terminal_ipc::RemovedAccount {
-                    provider: Provider::Claude,
-                    key,
-                    restorable_home: false,
-                })
-            } else {
-                ProtocolErrorCode::TerminalUnavailable
-            }
-        );
-        assert_eq!(failure.message, expected.message);
+        if matches!(target, Target::Picked | Target::ProjectHeld) {
+            check_launch_account(&replacement_launch).unwrap();
+            assert_eq!(
+                failure.message,
+                "This conversation stays on the account chosen for it or its project"
+            );
+        } else {
+            // The registry's own sentence says whether the replacement is
+            // missing or unreadable.
+            let expected = check_launch_account(&replacement_launch).unwrap_err();
+            assert_eq!(
+                expected.code,
+                if matches!(target, Target::Removed) {
+                    ProtocolErrorCode::ManagedAccountRemoved(crate::terminal_ipc::RemovedAccount {
+                        provider: Provider::Claude,
+                        key,
+                        restorable_home: false,
+                    })
+                } else {
+                    ProtocolErrorCode::TerminalUnavailable
+                }
+            );
+            assert_eq!(failure.message, expected.message);
+        }
         assert!(!failure.retryable);
         assert!(!handle.is_completed());
         assert!(
@@ -321,7 +474,7 @@ done
         );
         assert_eq!(
             alternate_home.exists(),
-            matches!(target, Target::Unreadable),
+            !matches!(target, Target::Removed),
             "a removed target must not be recreated"
         );
         {

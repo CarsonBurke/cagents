@@ -12,12 +12,15 @@ use crate::{
         home::Homes,
         probe,
         registry::{Registry, Store},
-        routing::{self, AdmissionBlock, Proposal},
+        routing::{self, AdmissionBlock, Hold, Proposal},
     },
+    agent::Provider,
     agent_execution::Spec,
+    chat,
     commands::RoutingReason,
     host::state::SharedHost,
     model::{RunId, TerminalId},
+    project_location::place_among,
     terminal_ipc::named::{ChatAccountRoute, ChatAccountRouteReply},
 };
 
@@ -301,20 +304,11 @@ pub(in crate::host) fn route_chat(
         score,
         decision,
     } = selected;
-    if accounts.registry.automatic(request.provider)
-        && request.repository.as_deref().is_none_or(|repository| {
-            accounts
-                .registry
-                .project_choice(repository, request.provider)
-                .is_none()
-        })
-        && matches!(
-            accounts.block_for(
-                &account,
-                request.model.as_deref(),
-                request.reasoning_effort.as_deref(),
-            ),
-            Some(AdmissionBlock::Exhausted { .. } | AdmissionBlock::LoginNeeded)
+    if accounts.may_route(request.repository.as_deref(), request.provider)
+        && accounts.is_out(
+            &account,
+            request.model.as_deref(),
+            request.reasoning_effort.as_deref(),
         )
     {
         return Err(crate::terminal_ipc::ProtocolError::new(
@@ -459,6 +453,56 @@ pub(in crate::host) fn selected_account(spec: &Spec) -> Result<Account, String> 
     AccountSelection::installation()?.select(spec)
 }
 
+/// The account to save with an automation, which every run then uses. The
+/// reader's default is kept even while it is out: by the time a run starts it
+/// may long be back.
+pub(in crate::host) fn lasting_account(spec: &Spec) -> Result<Account, String> {
+    let accounts = AccountSelection::installation()?;
+    if spec.account.is_none() && !accounts.registry.automatic(spec.provider) {
+        return Ok(accounts.registry.project_default_account(
+            &spec.target.repository,
+            spec.provider,
+            accounts.homes.as_ref(),
+        ));
+    }
+    accounts.select(spec)
+}
+
+/// How firmly the conversation `chat` runs as holds to its account.
+pub(in crate::host) fn hold(host: &SharedHost, chat: &chat::Session) -> Result<Hold, String> {
+    let accounts = AccountSelection::installation()?;
+    let (repository, asked) = match super::registry(host) {
+        Ok(registry) => {
+            let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+            // Its project may be closed by now, and its worktree gone.
+            if let Some(agent) = store.agent_for_session(chat.id)? {
+                let asked = store.agent_hold(&agent)?;
+                (Some(agent.spec.target.repository), asked)
+            } else {
+                let projects = store.projects()?;
+                // Placing the directory reads the disk.
+                drop(store);
+                let directory = &chat.launch.recipe.working_directory;
+                (place_among(directory, &projects).project, None)
+            }
+        }
+        // Conversations work without it. The window that asks has checked
+        // the projects it shows.
+        Err(_) => Default::default(),
+    };
+    Ok(accounts.registry.hold(
+        repository.as_deref(),
+        chat.launch.provider,
+        accounts.running(host, chat).as_ref(),
+        Hold::recorded(&chat.launch.recipe).or(asked),
+    ))
+}
+
+/// The listed account the conversation `chat` runs on.
+pub(in crate::host) fn running_account(host: &SharedHost, chat: &chat::Session) -> Option<Account> {
+    AccountSelection::installation().ok()?.running(host, chat)
+}
+
 impl AccountSelection {
     pub(in crate::host) fn installation() -> Result<Self, String> {
         Self::load(
@@ -491,6 +535,12 @@ impl AccountSelection {
             // work without someone replying between turns.
             proposal: Proposal { autonomous: true },
         })
+    }
+
+    fn running(&self, host: &SharedHost, chat: &chat::Session) -> Option<Account> {
+        let (provider, handle) = host.chat_presentation().provider_and_handle(chat.id)?;
+        super::account_info::Candidates::new(self.registry.all_accounts(self.homes.as_ref()))
+            .select_running(provider, &handle)
     }
 
     /// Counts the conversations each account hosts and the launches reserved
@@ -588,20 +638,8 @@ impl AccountSelection {
                 {
                     return Ok(unrouted(fixed));
                 }
-                let preferred = self.registry.project_default_account(
-                    &spec.target.repository,
-                    spec.provider,
-                    homes,
-                );
-                Ok(routing::select_cached(
-                    &self.registry,
-                    homes,
-                    preferred,
-                    self.readings(),
-                    &|account| self.load.sessions(account),
-                    &|key| self.evidence(key),
-                    self.proposal,
-                    self.now,
+                Ok(self.route(
+                    self.registry.default_account(spec.provider, homes),
                     spec.model.as_deref(),
                     spec.reasoning_effort.as_deref(),
                 ))
@@ -609,13 +647,102 @@ impl AccountSelection {
         }
     }
 
-    /// The account a native chat starts on: `request.preferred`, unless
-    /// automatic switching may route it and another account has more
-    /// capacity for it.
+    /// Where new work nobody named an account for starts. The reader's
+    /// default comes first and is left only once it can take no work; with
+    /// no default, cagents compares every account.
+    fn route(
+        &self,
+        preferred: Account,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+    ) -> routing::Selected {
+        if !self.registry.automatic(preferred.provider)
+            && !self.refuses(&preferred, model, reasoning_effort)
+        {
+            return routing::Selected {
+                account: preferred,
+                score: None,
+                decision: None,
+            };
+        }
+        routing::select_cached(
+            &self.registry,
+            self.homes.as_ref(),
+            preferred,
+            self.readings(),
+            &|account| self.load.sessions(account),
+            &|key| self.evidence(key),
+            self.proposal,
+            self.now,
+            model,
+            reasoning_effort,
+        )
+    }
+
+    /// Whether cagents may start `provider`'s new work in `repository` on
+    /// another account than the one it would use first. An account chosen
+    /// for the project is a boundary.
+    pub(in crate::host) fn may_route(
+        &self,
+        repository: Option<&std::path::Path>,
+        provider: Provider,
+    ) -> bool {
+        repository
+            .is_none_or(|repository| self.registry.project_choice(repository, provider).is_none())
+    }
+
+    /// Whether `account` is known to be spent or signed out, so work left on
+    /// it would stop.
+    fn is_out(
+        &self,
+        account: &Account,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+    ) -> bool {
+        matches!(
+            self.block_for(account, model, reasoning_effort),
+            Some(AdmissionBlock::Exhausted { .. } | AdmissionBlock::LoginNeeded)
+        )
+    }
+
+    /// Whether `account` is known to refuse this work: it [is out](Self::is_out),
+    /// or its allowance for `model` is spent.
+    fn refuses(
+        &self,
+        account: &Account,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+    ) -> bool {
+        self.reading(account).is_some_and(|reading| {
+            routing::refuses(account, reading, self.now, model, reasoning_effort)
+        })
+    }
+
+    /// Whether `account` refused this work when it was last read, too long
+    /// ago to go by, and wasn't due back since.
+    fn refused(
+        &self,
+        account: &Account,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+    ) -> bool {
+        self.reading(account).is_some_and(|reading| {
+            let snapshot = reading.snapshot();
+            let read = snapshot.observed_at;
+            !routing::fresh(snapshot, self.now)
+                && routing::refuses(account, reading, read, model, reasoning_effort)
+                && routing::back_at(snapshot, read).is_none_or(|back| back > self.now)
+        })
+    }
+
+    /// The account a native chat nobody named an account for starts on.
+    /// `request.preferred`, which its draft shows, comes first only while
+    /// the reader has no default: the default may have been out, or another
+    /// account, when the draft was opened.
     fn select_chat(&self, request: &ChatAccountRoute) -> Result<routing::Selected, String> {
         let homes = self.homes.as_ref();
         let provider = request.provider;
-        let preferred = if request.preferred == Account::system(provider).id() {
+        let shown = if request.preferred == Account::system(provider).id() {
             Account::system(provider)
         } else {
             self.registry
@@ -624,26 +751,20 @@ impl AccountSelection {
                 .find(|account| account.provider == provider && account.id() == request.preferred)
                 .ok_or("The draft's account is no longer in the account list")?
         };
-        let routed = self.registry.automatic(provider)
-            && request.repository.as_deref().is_none_or(|repository| {
-                self.registry.project_choice(repository, provider).is_none()
-            });
-        if !routed {
+        if !self.may_route(request.repository.as_deref(), provider) {
             return Ok(routing::Selected {
-                account: preferred,
+                account: shown,
                 score: None,
                 decision: None,
             });
         }
-        Ok(routing::select_cached(
-            &self.registry,
-            homes,
-            preferred,
-            self.readings(),
-            &|account| self.load.sessions(account),
-            &|key| self.evidence(key),
-            self.proposal,
-            self.now,
+        let first = if self.registry.automatic(provider) {
+            shown
+        } else {
+            self.registry.default_account(provider, homes)
+        };
+        Ok(self.route(
+            first,
             request.model.as_deref(),
             request.reasoning_effort.as_deref(),
         ))
@@ -656,20 +777,15 @@ impl AccountSelection {
         spec: &Spec,
         selected: &Account,
     ) -> Option<RoutingRefresh> {
-        if spec.account.is_some()
-            || !self.registry.automatic(spec.provider)
-            || self
-                .registry
-                .project_choice(&spec.target.repository, spec.provider)
-                .is_some()
-            || !matches!(
-                self.block(spec, selected),
-                Some(AdmissionBlock::Exhausted { .. } | AdmissionBlock::LoginNeeded)
-            )
-        {
+        if spec.account.is_some() || !self.may_route(Some(&spec.target.repository), spec.provider) {
             return None;
         }
-        self.prepare_refresh_candidates(host, selected)
+        self.prepare_refresh(
+            host,
+            selected,
+            spec.model.as_deref(),
+            spec.reasoning_effort.as_deref(),
+        )
     }
 
     /// Plan provider reads for a new native chat under the same rules as
@@ -681,42 +797,44 @@ impl AccountSelection {
         request: &ChatAccountRoute,
         selected: &Account,
     ) -> Option<RoutingRefresh> {
-        if !self.registry.automatic(request.provider)
-            || request.repository.as_deref().is_some_and(|repository| {
-                self.registry
-                    .project_choice(repository, request.provider)
-                    .is_some()
-            })
-            || !matches!(
-                self.block_for(
-                    selected,
-                    request.model.as_deref(),
-                    request.reasoning_effort.as_deref(),
-                ),
-                Some(AdmissionBlock::Exhausted { .. } | AdmissionBlock::LoginNeeded)
-            )
-        {
+        if !self.may_route(request.repository.as_deref(), request.provider) {
             return None;
         }
-        self.prepare_refresh_candidates(host, selected)
+        self.prepare_refresh(
+            host,
+            selected,
+            request.model.as_deref(),
+            request.reasoning_effort.as_deref(),
+        )
     }
 
-    fn prepare_refresh_candidates(
+    /// Provider reads that could change where work goes: the other accounts'
+    /// where `selected` refuses it, and `selected`'s own where it did when it
+    /// was last read.
+    fn prepare_refresh(
         &self,
         host: &SharedHost,
         selected: &Account,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
     ) -> Option<RoutingRefresh> {
+        let refuses = self.refuses(selected, model, reasoning_effort);
+        if !refuses && !self.refused(selected, model, reasoning_effort) {
+            return None;
+        }
         let cache = self.cache.as_ref()?;
         let readings = self.readings();
-        let mut homes = BTreeSet::new();
-        homes.extend(selected.cache_key());
+        let mut homes: BTreeSet<_> = selected
+            .cache_key()
+            .filter(|_| refuses)
+            .into_iter()
+            .collect();
         let candidates: Vec<_> = self
             .registry
             .accounts(self.homes.as_ref())
             .into_iter()
             .filter(|account| {
                 account.provider == selected.provider
-                    && account.id() != selected.id()
                     && account.cache_key().is_some_and(|key| {
                         readings
                             .get(&key)
@@ -742,13 +860,12 @@ impl AccountSelection {
         let Some(AdmissionBlock::Exhausted { reset_ms }) = self.block(spec, selected) else {
             return None;
         };
-        let is_default = !self.registry.automatic(spec.provider)
-            || self
-                .registry
-                .project_choice(&spec.target.repository, spec.provider)
-                .is_some();
+        let is_fixed = self
+            .registry
+            .fixed_account(&spec.target.repository, spec.provider, self.homes.as_ref())
+            .is_some();
         Some(Spent {
-            account: is_default.then(|| selected.id()),
+            account: is_fixed.then(|| selected.id()),
             until_unix_ms: reset_ms,
         })
     }
@@ -767,20 +884,23 @@ impl AccountSelection {
         model: Option<&str>,
         reasoning_effort: Option<&str>,
     ) -> Option<AdmissionBlock> {
+        let reading = self.reading(account)?;
+        routing::admission_block(account, reading, self.now, model, reasoning_effort)
+    }
+
+    fn reading(&self, account: &Account) -> Option<&RoutingEntry> {
         let readings = self.readings();
         if readings.is_empty() {
             return None;
         }
-        let key = account.cache_key()?;
-        let entry = readings.get(&key)?;
-        routing::admission_block(account, entry, self.now, model, reasoning_effort)
+        readings.get(&account.cache_key()?)
     }
 }
 
 /// Why a launch has no allowance.
 pub(in crate::host) struct Spent {
-    /// The account that is used by default. Absent when any can be, and none
-    /// has something left.
+    /// The account the project starts everything on. Absent when it can start
+    /// on any, and none has something left.
     pub(in crate::host) account: Option<AccountId>,
     pub(in crate::host) until_unix_ms: Option<u64>,
 }
@@ -823,8 +943,7 @@ mod tests {
     use super::*;
     use crate::{
         account::{UsageSnapshot, UsageStatus, cache::Entry, registry::Registered},
-        agent::Provider,
-        agent_execution::{Authority, Destination, Operation, Reply},
+        agent_execution::{Authority, Destination, Operation, Reply, Submit},
         host::{
             agent_execution::{
                 registry,
@@ -847,32 +966,262 @@ mod tests {
         time::{Duration, Instant},
     };
 
+    /// The root of the process `test` runs again in, with a project and
+    /// accounts of its own, or `None` once that process has passed.
+    fn isolated(test: &str) -> Option<PathBuf> {
+        const ROOT: &str = "CAGENTS_EXECUTION_FIXTURE";
+        if let Some(root) = std::env::var_os(ROOT).map(PathBuf::from) {
+            std::fs::create_dir(root.join("project")).unwrap();
+            return Some(root);
+        }
+        let directory = fixture_test::root("account-choice-", &std::env::temp_dir());
+        let root = directory.path();
+        let name = format!("{}::{test}", module_path!());
+        let command = fixture_test::exact(
+            CommandSpec::new(std::env::current_exe().unwrap()),
+            fixture_test::libtest_name(&name),
+        );
+        let command = fixture_test::retain_env(command, fixture_test::DELEGATED_ENV);
+        let command = fixture_test::private_paths(command, root, &root.join("run"))
+            .env(ROOT, root)
+            .env("CODEX_HOME", root.join("default-codex"))
+            .timeout(Duration::from_secs(35));
+        fixture_test::run(&command);
+        None
+    }
+
+    /// Codex accounts signed in here, the first of them the reader's
+    /// default, and what each last reported of its usage.
+    struct Accounts {
+        now: u64,
+        default: Account,
+        other: Account,
+    }
+
+    impl Accounts {
+        const PROVIDER: Provider = Provider::Codex;
+
+        fn new() -> Self {
+            let now = super::super::now();
+            let homes = Homes::installation().unwrap();
+            let register = || {
+                let key = uuid::Uuid::new_v4();
+                let path = homes.path(Self::PROVIDER, key);
+                std::fs::create_dir_all(&path).unwrap();
+                Store::installation()
+                    .unwrap()
+                    .update(|registry| {
+                        registry
+                            .register(
+                                Registered {
+                                    key,
+                                    provider: Self::PROVIDER,
+                                    linked_home: None,
+                                    label: None,
+                                    email: Some(format!("{key}@example.invalid")),
+                                    organization: None,
+                                    added_at: now,
+                                },
+                                &[],
+                            )
+                            .unwrap();
+                    })
+                    .unwrap();
+                Account::managed(Self::PROVIDER, key, path)
+            };
+            let accounts = Self {
+                now,
+                default: register(),
+                other: register(),
+            };
+            accounts.edit(|registry| registry.set_default(&accounts.default));
+            accounts
+        }
+
+        fn edit(&self, change: impl FnOnce(&mut Registry)) {
+            Store::installation().unwrap().update(change).unwrap();
+        }
+
+        /// `account` reported `status` at `at`, a day before its allowance is
+        /// back, with `used` of it spent and `spark` of what that model has.
+        fn reported(&self, account: &Account, status: UsageStatus, used: f32, spark: f32, at: u64) {
+            use crate::account::{UsageWindow, WindowKind};
+            let weekly = |key: &str, kind, used| UsageWindow {
+                key: key.into(),
+                kind,
+                label: "Weekly".into(),
+                used,
+                resets_at: Some((at / 1_000 + 24 * 3_600) as i64),
+                span_secs: Some(7 * 24 * 3_600),
+                binding: false,
+            };
+            let key = account.registry_key().unwrap();
+            Cache::installation()
+                .unwrap()
+                .store_account(
+                    account,
+                    Entry {
+                        identity: Some(crate::account::Identity {
+                            email: Some(format!("{key}@example.invalid")),
+                            ..Default::default()
+                        }),
+                        snapshot: UsageSnapshot {
+                            windows: vec![
+                                weekly("codex:secondary", WindowKind::Weekly, used),
+                                weekly("spark:secondary", WindowKind::Scoped, spark),
+                            ],
+                            ..UsageSnapshot::state(status, "", at)
+                        },
+                        inventory_observed_at: Some(at),
+                    },
+                )
+                .unwrap();
+        }
+
+        fn keep(&self, account: &Account, status: UsageStatus, used: f32) {
+            self.reported(account, status, used, 0.0, self.now);
+        }
+
+        fn spec(request: Submit) -> Spec {
+            let Destination::New(spec) = request.destination else {
+                unreachable!()
+            };
+            Spec {
+                provider: Self::PROVIDER,
+                ..spec
+            }
+        }
+    }
+
+    /// The reader's default takes new work for as long as it can, whatever
+    /// the others have left, and takes it again once it is back. An account
+    /// chosen for a project is never left, and an automation, which runs for
+    /// longer than any account is out, is saved with the default.
+    #[test]
+    fn new_work_leaves_a_default_only_while_it_is_out() {
+        let Some(root) = isolated("new_work_leaves_a_default_only_while_it_is_out") else {
+            return;
+        };
+        let (host, request, _) = fixture();
+        let provider = Accounts::PROVIDER;
+        let project = root.join("project");
+        let spec = Accounts::spec(request);
+        let accounts = Accounts::new();
+        let Accounts { default, other, .. } = &accounts;
+        // Where an agent starts, and a chat whose draft shows `shown`.
+        let started = |shown: &Account| {
+            let agent = AccountSelection::installation().unwrap().select(&spec);
+            let chat = route_chat(
+                &host,
+                &ChatAccountRoute {
+                    chat: TerminalId::new(),
+                    provider,
+                    repository: Some(project.clone()),
+                    preferred: shown.id(),
+                    model: None,
+                    reasoning_effort: None,
+                },
+                || false,
+                |_| Ok(()),
+            );
+            (agent.unwrap().id(), chat.unwrap().account)
+        };
+        let on = |account: &Account| (account.id(), account.id());
+
+        accounts.keep(other, UsageStatus::Ok, 0.0);
+        for out in [UsageStatus::Limited, UsageStatus::NeedsLogin] {
+            accounts.keep(default, UsageStatus::Ok, 0.9);
+            assert_eq!(started(default), on(default));
+            accounts.keep(default, out, 1.0);
+            assert_eq!(started(default), on(other), "{out:?}");
+            // A draft opened meanwhile shows the account it found.
+            assert_eq!(started(other), on(other), "{out:?}");
+            assert_eq!(lasting_account(&spec).unwrap().id(), default.id());
+            accounts.keep(default, UsageStatus::Ok, 0.9);
+            assert_eq!(started(other), on(default), "back after {out:?}");
+        }
+
+        accounts.keep(default, UsageStatus::Limited, 1.0);
+        accounts.edit(|registry| registry.set_project_default(&project, default));
+        assert_eq!(started(default), on(default));
+    }
+
+    /// A model can have an allowance of its own. Work with a model that has
+    /// none left on the default starts elsewhere, and other work stays.
+    #[test]
+    fn work_leaves_a_default_whose_allowance_for_its_model_is_spent() {
+        if isolated("work_leaves_a_default_whose_allowance_for_its_model_is_spent").is_none() {
+            return;
+        }
+        let (_, request, _) = fixture();
+        let spec = Accounts::spec(request);
+        let accounts = Accounts::new();
+        let Accounts { default, other, .. } = &accounts;
+        let started = |model: &str| {
+            let spec = Spec {
+                model: Some(model.into()),
+                ..spec.clone()
+            };
+            let selection = AccountSelection::installation().unwrap();
+            selection.select(&spec).unwrap().id()
+        };
+        accounts.keep(other, UsageStatus::Ok, 0.0);
+        accounts.reported(default, UsageStatus::Ok, 0.5, 1.0, accounts.now);
+        assert_eq!(started("gpt-5.3-codex-spark"), other.id());
+        assert_eq!(started("gpt-5.5"), default.id());
+    }
+
+    /// A default that was out when it was last read, too long ago to go by,
+    /// is read again before work starts there. One that had allowance, or is
+    /// due back since, is not waited for.
+    #[test]
+    fn a_default_last_seen_out_is_read_again_before_it_takes_work() {
+        if isolated("a_default_last_seen_out_is_read_again_before_it_takes_work").is_none() {
+            return;
+        }
+        let (host, request, _) = fixture();
+        let spec = Accounts::spec(request);
+        let accounts = Accounts::new();
+        let Accounts { default, other, .. } = &accounts;
+        // The provider's own sign-in, which was never read.
+        let system = Account::system(Accounts::PROVIDER).id();
+        let stale = accounts.now - crate::account::schedule::DISPLAY_STALE_AFTER - 1;
+        let read_first = || {
+            let selection = AccountSelection::installation().unwrap();
+            let selected = selection.select(&spec).unwrap();
+            assert_eq!(selected.id(), default.id());
+            selection
+                .prepare_routing_refresh(&host, &spec, &selected)
+                .map(|refresh| {
+                    let accounts = refresh.candidates.iter().map(Account::id);
+                    accounts.collect::<BTreeSet<_>>()
+                })
+        };
+        let yesterday = accounts.now - 25 * 3_600_000;
+        accounts.reported(default, UsageStatus::Limited, 1.0, 0.0, yesterday);
+        assert_eq!(read_first(), None, "back an hour ago");
+        for out in [UsageStatus::Limited, UsageStatus::NeedsLogin] {
+            accounts.reported(default, out, 1.0, 0.0, stale);
+            assert_eq!(
+                read_first(),
+                Some(BTreeSet::from([default.id(), other.id(), system.clone()]))
+            );
+        }
+        accounts.reported(default, UsageStatus::Ok, 0.9, 0.0, stale);
+        assert_eq!(read_first(), None, "nothing says it is out");
+        accounts.reported(default, UsageStatus::Limited, 1.0, 0.0, stale);
+        accounts.keep(other, UsageStatus::Ok, 0.0);
+        assert_eq!(read_first(), Some(BTreeSet::from([default.id(), system])));
+    }
+
     /// Chats sent together spread across equally measured accounts: each
     /// route sees the accounts reserved for the ones before it, and routing
     /// the same chat again replaces its reservation rather than adding one.
     #[test]
     fn routed_chats_reserve_their_accounts_and_spread_out() {
-        const ROOT: &str = "CAGENTS_EXECUTION_FIXTURE";
-        let Some(root) = std::env::var_os(ROOT).map(PathBuf::from) else {
-            let directory = fixture_test::root("chat-route-", &std::env::temp_dir());
-            let root = directory.path();
-            let name = format!(
-                "{}::routed_chats_reserve_their_accounts_and_spread_out",
-                module_path!()
-            );
-            let command = fixture_test::exact(
-                CommandSpec::new(std::env::current_exe().unwrap()),
-                fixture_test::libtest_name(&name),
-            );
-            let command = fixture_test::retain_env(command, fixture_test::DELEGATED_ENV);
-            let command = fixture_test::private_paths(command, root, &root.join("run"))
-                .env(ROOT, root)
-                .env("CODEX_HOME", root.join("default-codex"))
-                .timeout(Duration::from_secs(35));
-            fixture_test::run(&command);
+        let Some(root) = isolated("routed_chats_reserve_their_accounts_and_spread_out") else {
             return;
         };
-        std::fs::create_dir(root.join("project")).unwrap();
         let (host, _, _) = fixture();
         let provider = Provider::Codex;
         let store = Store::installation().unwrap();
@@ -1487,26 +1836,11 @@ done
     /// when every account is blocked.
     #[test]
     fn route_chat_handles_antigravity_without_model_and_all_blocked_refusal() {
-        const ROOT: &str = "CAGENTS_EXECUTION_FIXTURE";
-        let Some(root) = std::env::var_os(ROOT).map(PathBuf::from) else {
-            let directory = fixture_test::root("chat-route-ag-", &std::env::temp_dir());
-            let root = directory.path();
-            let name = format!(
-                "{}::route_chat_handles_antigravity_without_model_and_all_blocked_refusal",
-                module_path!()
-            );
-            let command = fixture_test::exact(
-                CommandSpec::new(std::env::current_exe().unwrap()),
-                fixture_test::libtest_name(&name),
-            );
-            let command = fixture_test::retain_env(command, fixture_test::DELEGATED_ENV);
-            let command = fixture_test::private_paths(command, root, &root.join("run"))
-                .env(ROOT, root)
-                .timeout(Duration::from_secs(35));
-            fixture_test::run(&command);
+        let Some(root) =
+            isolated("route_chat_handles_antigravity_without_model_and_all_blocked_refusal")
+        else {
             return;
         };
-        std::fs::create_dir(root.join("project")).unwrap();
         let (host, _, _) = fixture();
         let provider = Provider::Antigravity;
         let store = Store::installation().unwrap();
@@ -1608,7 +1942,7 @@ done
     fn spawn_refreshes_stale_alternates_without_holding_control_admission() {
         exercise_spawn_routing(
             "spawn_refreshes_stale_alternates_without_holding_control_admission",
-            false,
+            Exercise::Spawn,
         );
     }
 
@@ -1616,11 +1950,84 @@ done
     fn a_shutdown_committed_during_the_usage_probe_refuses_the_spawn() {
         exercise_spawn_routing(
             "a_shutdown_committed_during_the_usage_probe_refuses_the_spawn",
-            true,
+            Exercise::Shutdown,
         );
     }
 
-    fn exercise_spawn_routing(test: &str, shutdown: bool) {
+    /// A command nobody named an account for starts where an agent would, not
+    /// where usage read long ago says: here on an account that was out then and
+    /// still is.
+    #[test]
+    fn a_command_reads_stale_usage_again_before_it_starts() {
+        exercise_spawn_routing(
+            "a_command_reads_stale_usage_again_before_it_starts",
+            Exercise::Command,
+        );
+    }
+
+    #[derive(PartialEq)]
+    enum Exercise {
+        Spawn,
+        Shutdown,
+        Command,
+    }
+
+    fn run_command(host: &SharedHost, project: PathBuf) -> crate::commands::Response {
+        use crate::commands::{
+            Accepts, Accounts as Choice, Definition, Request, Response, RunRequest,
+            Session as Shown, Variant,
+        };
+        const CLIENT: u64 = 4;
+        host.lock().unwrap().register_client(CLIENT);
+        let request = |operation| {
+            let (response, _, _) = process_request(
+                host,
+                CLIENT,
+                ClientRequest::Command {
+                    authority: Authority::default(),
+                    operation,
+                },
+            )
+            .unwrap();
+            let ServerResponse::Command(response) = response else {
+                panic!("expected a command response");
+            };
+            response
+        };
+        let command = uuid::Uuid::new_v4();
+        let created = request(Request::Create {
+            request: command,
+            definition: Definition {
+                name: "Summarize".into(),
+                description: String::new(),
+                accepts: Accepts::Nothing,
+                prompt: "Summarize the project".into(),
+                input_label: None,
+                variants: vec![Variant {
+                    provider: Provider::Codex,
+                    model: None,
+                    reasoning_effort: None,
+                    permission_mode: None,
+                }],
+                accounts: Choice::Auto,
+                session: Shown::Background,
+            },
+        });
+        assert!(matches!(created, Response::Command(_)), "{created:?}");
+        request(Request::Run(RunRequest {
+            command,
+            revision: 1,
+            subject: None,
+            input: None,
+            project: Some(project),
+            agent: None,
+            idempotency_key: uuid::Uuid::new_v4(),
+            account: None,
+        }))
+    }
+
+    fn exercise_spawn_routing(test: &str, exercise: Exercise) {
+        let shutdown = exercise == Exercise::Shutdown;
         const ROOT: &str = "CAGENTS_EXECUTION_FIXTURE";
         let Some(root) = std::env::var_os(ROOT).map(PathBuf::from) else {
             let directory = fixture_test::root("routing-usage-", &std::env::temp_dir());
@@ -1714,7 +2121,14 @@ done
                 )
                 .unwrap();
         };
-        keep(&source, UsageStatus::Limited, now);
+        let stale = now - crate::account::schedule::DISPLAY_STALE_AFTER - 1;
+        let source_read = if exercise == Exercise::Command {
+            std::fs::write(source.resolved_home().unwrap().join("signed-out"), "").unwrap();
+            stale
+        } else {
+            now
+        };
+        keep(&source, UsageStatus::Limited, source_read);
         let register = |key| {
             let account = Account::managed(provider, key, homes.path(provider, key));
             let home = account.resolved_home().unwrap();
@@ -1739,7 +2153,6 @@ done
                         .unwrap();
                 })
                 .unwrap();
-            let stale = now - crate::account::schedule::DISPLAY_STALE_AFTER - 1;
             keep(&account, UsageStatus::Ok, stale);
             (account, home)
         };
@@ -1756,6 +2169,24 @@ done
         );
         assert!(!home.join("reads").exists());
         spec.account = None;
+
+        if exercise == Exercise::Command {
+            use crate::commands::{Response, RunOutcome};
+            let started = run_command(&host, root.join("project"));
+            let Response::Run(outcome) = started else {
+                panic!("the command did not start: {started:?}");
+            };
+            let RunOutcome::Started(run) = *outcome else {
+                panic!("the command did not start: {outcome:?}");
+            };
+            let agent = {
+                let registry = registry(&host).unwrap();
+                registry.lock().unwrap().agent(run.agent).unwrap()
+            };
+            assert_eq!(agent.spec.account, Some(alternate.id()));
+            settled(&host, run.id);
+            return;
+        }
 
         let fifo = home.join("release");
         let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();

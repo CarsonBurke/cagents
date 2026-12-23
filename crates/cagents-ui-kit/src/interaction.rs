@@ -1072,6 +1072,19 @@ pub fn continue_tab_from(control: Id) {
     TAB_START.set(Some(control));
 }
 
+/// Leaves the keyboard on `control`, which the person's press acted on or
+/// moved to. After a key, that focuses it. After the pointer, which draws
+/// no ring, nothing holds focus any more, and the next Tab goes on from it
+/// as with [`continue_tab_from`].
+pub fn leave_keyboard_on<T: Send + 'static>(control: Id) -> cosmic::iced::Task<T> {
+    if pointer_pressed_last() {
+        continue_tab_from(control);
+        cosmic::iced::advanced::widget::operate(operation::focusable::unfocus())
+    } else {
+        cosmic::iced::widget::operation::focus(control)
+    }
+}
+
 /// Counts the stops Tab visits, as [`operation::focusable::focus_next`]
 /// does, and how many come before `start`.
 struct TabStart {

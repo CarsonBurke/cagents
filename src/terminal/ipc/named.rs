@@ -114,6 +114,13 @@ impl Operation for crate::workspace_model::arrange::Arrangement {
     type Reply = crate::workspace_model::arrange::Arranged;
 }
 
+/// Plans one landed worktree of the many that `cagents work rm --landed`
+/// clears. It only reads, as `work::Request::RemovalPlan` does.
+impl Operation for crate::work::PlanClearing {
+    const CAPABILITY: Capability = Capability::WorktreeClearing;
+    type Reply = crate::work::ClearingPlan;
+}
+
 /// Recheck one reviewed conversation immediately before an update stops work.
 #[derive(Serialize, Deserialize)]
 pub struct UpdateInterruptionImpact {
@@ -943,6 +950,13 @@ pub struct PhoneWatchingReply;
 impl Operation for PhoneWatching {
     const CAPABILITY: Capability = Capability::PhoneWatching;
     type Reply = PhoneWatchingReply;
+}
+
+/// Reads and changes which phones the person allowed, and answers a phone's
+/// bridge: see [`crate::mobile::access`].
+impl Operation for crate::mobile::access::Request {
+    const CAPABILITY: Capability = Capability::PhoneAccess;
+    type Reply = crate::mobile::access::Reply;
 }
 
 /// How long a [`PhoneWatching`] report that the phone is watching holds
@@ -2058,7 +2072,7 @@ mod tests {
                 }),
             }],
         }));
-        exchange_matches_its_recording(320, &request, &reply);
+        exchange_matches_its_recording(322, &request, &reply);
     }
 
     /// Frames an exchange under protocol `version` and compares it with the
@@ -3504,6 +3518,67 @@ mod tests {
     }
 
     #[test]
+    fn phone_access_frames_match_the_recording() {
+        use crate::mobile::access::{Allowed, AllowedPhone, Claim, Reply, Request};
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/mobile.phone_access.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = Request::CAPABILITY;
+        // Fixed at the baseline this feature was introduced beside.
+        let version = 319;
+        let frame = |envelope: NamedEnvelope| {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            hex(&bytes)
+        };
+        let phone = || "SHA256:lbmsoA0yIEcEiVDRnMWuzm+nV+3ZEEpVIURqFoeSspg".to_owned();
+        let requests = [
+            Request::List,
+            Request::Allow {
+                phone: phone(),
+                allowed: Allowed::asked(),
+            },
+            Request::Remove { phone: phone() },
+            Request::Connect {
+                claim: Claim::Phone(phone()),
+            },
+            Request::Connect {
+                claim: Claim::Unnamed(Allowed::follow()),
+            },
+        ];
+        let replies = [
+            Reply::Phones(vec![AllowedPhone {
+                phone: phone(),
+                allowed: Allowed::follow(),
+            }]),
+            Reply::Recorded,
+            Reply::Connected(Allowed::asked()),
+        ];
+        let recording = serde_json::json!({
+            "feature": feature.name(),
+            "requests": requests.iter().map(|request| {
+                frame(NamedEnvelope::new(version, 42, proof.clone(), feature, request).unwrap())
+            }).collect::<Vec<_>>(),
+            "responses": replies.iter().map(|reply| {
+                frame(NamedEnvelope::new(version, 42, proof.clone(), feature, reply).unwrap())
+            }).collect::<Vec<_>>(),
+        });
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&recording).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(recording, recorded);
+    }
+
+    #[test]
     fn device_worktree_removal_frames_match_the_recording() {
         use crate::device_service::worktree_removal::{
             CheckOutcome, CheckoutIdentity, Reply, Request,
@@ -3690,5 +3765,61 @@ mod tests {
         let recorded: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn worktree_clearing_frames_match_the_recording() {
+        use crate::work::{ClearingPlan, PlanClearing, RemovalPlan, Scope};
+
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/worktree.clearing.v1.json"
+        ))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let request = PlanClearing {
+            scope: Scope::Project("/project".into()),
+            item: "/project/.worktrees/feature".into(),
+        };
+        let reply = ClearingPlan {
+            plan: RemovalPlan {
+                project: "/project".into(),
+                project_name: "project".into(),
+                item: "feature".into(),
+                inspection: crate::worktree_content::Inspection {
+                    path: "/project/.worktrees/feature".into(),
+                    branch: Some("feature".into()),
+                    head: Some("1".repeat(40)),
+                    verdict: crate::worktree_content::Verdict::Landed,
+                    landed_in: Some("main".into()),
+                    staged: 0,
+                    modified: 0,
+                    untracked: 0,
+                    untracked_bytes: 0,
+                    filtered: Vec::new(),
+                    nested: Vec::new(),
+                    ignored: vec![crate::worktree_content::IgnoredEntry {
+                        path: ".env".into(),
+                        directory: false,
+                    }],
+                    ignored_total: 1,
+                    token: Some("token".into()),
+                },
+                merged_pull_request: Some(12),
+            },
+            stays: Some("kept".into()),
+        };
+        let feature = PlanClearing::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        let request = NamedEnvelope::new(319, 47, proof.clone(), feature, request).unwrap();
+        let response = NamedEnvelope::new(319, 47, proof, feature, reply).unwrap();
+        for (name, envelope) in [("request", request), ("response", response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            assert_eq!(hex(&bytes), fixture[name].as_str().unwrap(), "{name}");
+        }
     }
 }

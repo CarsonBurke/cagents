@@ -193,8 +193,8 @@ pub enum PartState {
     NeedsYou,
     /// No allowance is left. The part goes on by itself once there is some.
     OutOfUsage {
-        /// The account that ran out. Absent when none has any left to start
-        /// with.
+        /// The account that ran out, if the project starts only on that one.
+        /// Absent when none has any left to start with.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account: Option<AccountId>,
         /// When there will be some, as far as the provider says.
