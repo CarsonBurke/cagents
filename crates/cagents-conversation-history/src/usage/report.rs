@@ -421,6 +421,11 @@ impl Sum {
             share: part_of(self.weight, all),
             helpers_share: part_of(self.helpers_weight, self.weight),
             conversations: self.conversations.len() as u64,
+            outside: self
+                .conversations
+                .iter()
+                .filter(|id| !hosted(recorded, **id))
+                .count() as u64,
             helpers: self
                 .conversations
                 .iter()

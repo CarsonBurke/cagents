@@ -9,6 +9,7 @@ use cagents::{
     control::grammar::UsageArgs,
     usage::{
         Account, Breakdown, Figures, Group, Missing, MissingReason, Query, Report, Split, Week,
+        dollars, percent,
     },
 };
 
@@ -185,24 +186,6 @@ fn row(name: String, figures: &Figures) -> [String; 8] {
         cost(figures.reported_microusd),
         cost(figures.estimated_microusd),
     ]
-}
-
-fn percent(share: f64) -> String {
-    let percent = share * 100.0;
-    if percent > 0.0 && percent < 1.0 {
-        "<1%".into()
-    } else {
-        format!("{percent:.0}%")
-    }
-}
-
-fn dollars(microusd: u64) -> String {
-    let dollars = microusd as f64 / 1e6;
-    match dollars {
-        ..0.01 => "<$0.01".into(),
-        ..100.0 => format!("${dollars:.2}"),
-        _ => format!("${dollars:.0}"),
-    }
 }
 
 /// A count to three digits, such as `1.42B`.
@@ -478,14 +461,10 @@ mod tests {
     }
 
     #[test]
-    fn counts_and_costs_are_short() {
+    fn counts_are_short() {
         assert_eq!(
             [0, 999, 1_420, 38_400, 912_000_000, 4_200_000_000].map(short),
             ["0", "999", "1.42K", "38.4K", "912M", "4.20B"]
-        );
-        assert_eq!(
-            [1, 420_000, 1_234_000_000].map(dollars),
-            ["<$0.01", "$0.42", "$1234"]
         );
     }
 }

@@ -118,6 +118,9 @@ pub struct Figures {
     /// The part of this that helpers used, from 0 to 1.
     pub helpers_share: f64,
     pub conversations: u64,
+    /// The part of them that something other than cagents ran.
+    #[serde(default)]
+    pub outside: u64,
     /// The helpers those conversations started.
     pub helpers: u64,
     pub responses: u64,
@@ -272,6 +275,55 @@ pub enum MissingReason {
     NoRecord,
 }
 
+/// A share as it is read beside others, such as `42%`.
+pub fn percent(share: f64) -> String {
+    let percent = share * 100.0;
+    if percent > 0.0 && percent < 1.0 {
+        "<1%".into()
+    } else {
+        format!("{percent:.0}%")
+    }
+}
+
+/// An amount as it is read beside others: to the cent below $100.
+pub fn dollars(microusd: u64) -> String {
+    let dollars = microusd as f64 / 1e6;
+    match dollars {
+        ..0.01 => "<$0.01".into(),
+        ..100.0 => format!("${dollars:.2}"),
+        _ => format!("${dollars:.0}"),
+    }
+}
+
+/// A model as people say it: `Opus 5.6` for `claude-opus-5-6`. One named in
+/// another way is left as it is.
+pub fn model_name(id: &str) -> String {
+    let dated = |part: &str| part.len() == 8 && part.bytes().all(|byte| byte.is_ascii_digit());
+    let plain = match id.rsplit_once('-') {
+        Some((plain, date)) if dated(date) => plain,
+        _ => id,
+    };
+    let (mut name, rest) = if let Some(rest) = plain.strip_prefix("claude-") {
+        (String::new(), rest)
+    } else if let Some(rest) = plain.strip_prefix("gpt-") {
+        ("GPT-".to_owned(), rest)
+    } else {
+        return id.to_owned();
+    };
+    let mut after_number = false;
+    for (index, part) in rest.split('-').enumerate() {
+        let number = part.starts_with(|first: char| first.is_ascii_digit());
+        if index > 0 {
+            name.push(if number && after_number { '.' } else { ' ' });
+        }
+        let mut letters = part.chars();
+        name.extend(letters.next().map(|first| first.to_ascii_uppercase()));
+        name.push_str(letters.as_str());
+        after_number = number;
+    }
+    name
+}
+
 /// Where each of the last `days` days began, the one `now` is in being the
 /// last of them, and where that one ends: in Unix milliseconds, for `now` in
 /// seconds. Days are not all as long where clocks change.
@@ -303,6 +355,33 @@ fn day_starts(days: usize, now: i64) -> Option<Vec<i64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn models_are_named_as_people_say_them() {
+        for (id, name) in [
+            ("claude-opus-5-6", "Opus 5.6"),
+            ("claude-haiku-4-5-20251001", "Haiku 4.5"),
+            ("claude-3-5-sonnet-20241022", "3.5 Sonnet"),
+            ("gpt-6.3-astra", "GPT-6.3 Astra"),
+            ("gpt-5.4", "GPT-5.4"),
+            ("gemini-3-pro", "gemini-3-pro"),
+            ("", ""),
+        ] {
+            assert_eq!(model_name(id), name);
+        }
+    }
+
+    #[test]
+    fn figures_are_as_exact_as_they_are_read() {
+        assert_eq!(
+            [0.0, 0.004, 0.0149, 0.742, 1.0].map(percent),
+            ["0%", "<1%", "1%", "74%", "100%"]
+        );
+        assert_eq!(
+            [900, 1_230_000, 99_990_000, 388_400_000].map(dollars),
+            ["<$0.01", "$1.23", "$99.99", "$388"]
+        );
+    }
 
     #[test]
     fn the_last_days_are_whole_and_end_with_today() {
