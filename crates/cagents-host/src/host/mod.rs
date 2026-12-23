@@ -17,6 +17,7 @@ mod browser_cdp;
 mod candidates;
 mod chat;
 mod chat_activity;
+mod checkout_watch;
 mod claude_trust;
 mod client;
 mod commands;

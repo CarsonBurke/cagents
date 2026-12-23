@@ -11,9 +11,9 @@ use crate::terminal_ipc::named::{
     ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply, MobileSessions,
     NamedEnvelope, Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply,
     PrepareTerminalTranscript, RecoverTerminal, RemoveAgentName, ReopenObservedProject,
-    ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage, SessionListing,
-    TerminalHookActivity, UpdateInterruptionImpact, WorkspaceSequence, WorkspaceSequenceReply,
-    WorktreeCreation,
+    ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage, SearchFiles, SessionListing,
+    TerminalHookActivity, UpdateInterruptionImpact, WatchFiles, WorkspaceSequence,
+    WorkspaceSequenceReply, WorktreeCreation,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -988,6 +988,16 @@ fn dispatch(
             let WorktreeCreation(request) = payload::<WorktreeCreation>(frame)?;
             let answer = worktree_creation::answer(host, client_id, stream, &request)?;
             reply::<WorktreeCreation>(frame, proof, answer, Vec::new())
+        }
+        Some(WatchFiles::CAPABILITY) => {
+            let WatchFiles(request) = payload::<WatchFiles>(frame)?;
+            let answer = device_files::watch(host, client_id, stream, &request)?;
+            reply::<WatchFiles>(frame, proof, answer, Vec::new())
+        }
+        Some(SearchFiles::CAPABILITY) => {
+            let SearchFiles(request) = payload::<SearchFiles>(frame)?;
+            let answer = device_files::search(host, client_id, stream, &request)?;
+            reply::<SearchFiles>(frame, proof, answer, Vec::new())
         }
         Some(crate::work::PlanClearing::CAPABILITY) => {
             let request = payload::<crate::work::PlanClearing>(frame)?;

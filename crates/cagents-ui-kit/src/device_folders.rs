@@ -3,14 +3,14 @@
 //! computer's: the Files panel of a device folder project, the device files
 //! dialog, and a device repository pane's folder tab all read them here.
 
-use crate::device_service::{Entry, Operation, ReadConnection, ReadFailure, Reply};
+use crate::device_service::{Entry, Operation, ReadConnection, ReadFailure, Reply, Unanswered};
 use crate::repository::{RepositoryReply, RepositoryRequest};
 use crate::repository_widget::RepositoryFile;
 use std::path::{Path, PathBuf};
 
-/// The most folders a device folder search lists. Each is a request to the
-/// device, so a filter over a large tree says it searched only part of it
-/// rather than walking all of it.
+/// The most folders a search lists on a device whose cagents can't search by
+/// itself. Each is a request to the device, so a filter over a large tree
+/// says it searched only part of it rather than walking all of it.
 pub const DEVICE_FOLDER_SEARCH_FOLDERS: usize = 500;
 
 /// As many entries as [`crate::repository_widget::load_directory_listing`]
@@ -88,17 +88,26 @@ pub trait DeviceSession {
         query: &str,
         cancellation: &crate::repository::CancellationToken,
     ) -> Result<crate::repository_widget::FileMatches, String> {
-        crate::repository_widget::search_listed_files(
-            query,
-            cancellation,
-            DEVICE_FOLDER_SEARCH_FOLDERS,
-            |relative| match self.listing(root, relative, false) {
-                Ok(files) => Ok(Some(files)),
-                Err(error) if self.lost() || relative.as_os_str().is_empty() => Err(error),
-                Err(_) => Ok(None),
-            },
-        )
+        search_folder_by_folder(self, root, query, cancellation)
     }
+}
+
+fn search_folder_by_folder<Session: DeviceSession + ?Sized>(
+    session: &mut Session,
+    root: &Path,
+    query: &str,
+    cancellation: &crate::repository::CancellationToken,
+) -> Result<crate::repository_widget::FileMatches, String> {
+    crate::repository_widget::search_listed_files(
+        query,
+        cancellation,
+        DEVICE_FOLDER_SEARCH_FOLDERS,
+        |relative| match session.listing(root, relative, false) {
+            Ok(files) => Ok(Some(files)),
+            Err(error) if session.lost() || relative.as_os_str().is_empty() => Err(error),
+            Err(_) => Ok(None),
+        },
+    )
 }
 
 impl DeviceSession for DeviceFolders {
@@ -120,6 +129,29 @@ impl DeviceSession for DeviceFolders {
 
     fn lost(&self) -> bool {
         self.lost
+    }
+
+    /// The device walks the tree itself, honoring its ignore files as this
+    /// computer does. An older one is walked from here.
+    fn search(
+        &mut self,
+        root: &Path,
+        query: &str,
+        cancellation: &crate::repository::CancellationToken,
+    ) -> Result<crate::repository_widget::FileMatches, String> {
+        let found = crate::file_search::names_on_device(
+            root,
+            query,
+            crate::sidebar::MAX_VISIBLE_FILE_ROWS,
+            cancellation,
+        );
+        match found {
+            Ok(found) => Ok(found.into()),
+            Err(Unanswered::Outdated(_)) => {
+                search_folder_by_folder(self, root, query, cancellation)
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 }
 

@@ -22,6 +22,7 @@ use crate::{
     device_folders::DeviceSession,
     diff_view::{RenderedDiff, load_repository_diff_with},
     editor::{FileIoError, FileRead, PdfTone},
+    file_watch::FileWatch,
     repository::{
         CancellationToken, DiffBasis, FileInventoryDigest, PullRequestGit, ValidatedRefName,
     },
@@ -55,10 +56,18 @@ impl FileHost {
     }
 
     /// Whether the pane's files are on this computer, so that what only this
-    /// computer has (a directory lease, a filesystem watch, crash-recovery
-    /// custody, language servers, an external editor) applies to them.
+    /// computer has (a directory lease, crash-recovery custody, language
+    /// servers, an external editor) applies to them.
     pub fn is_local(&self) -> bool {
         matches!(self, Self::Local)
+    }
+
+    /// Reports changes to the pane's files, unless this host can't.
+    pub(super) fn watch(&self) -> Option<FileWatch> {
+        match self {
+            Self::Local => Some(FileWatch::here()),
+            Self::Device(device) => device.watch(),
+        }
     }
 
     /// Reads and classifies one file of `worktree`. `original` is the
@@ -74,12 +83,17 @@ impl FileHost {
         match self {
             Self::Local => crate::editor::read_file_at(worktree, path, tone, original),
             Self::Device(device) => {
-                let result =
-                    Self::connect(device)
-                        .map_err(FileIoError::Device)
-                        .and_then(|mut session| {
-                            device_host::read(session.as_mut(), worktree, path, tone)
-                        });
+                let result = Self::connect(device)
+                    .map_err(FileIoError::DeviceLost)
+                    .and_then(|mut session| {
+                        let read = device_host::read(session.as_mut(), worktree, path, tone);
+                        match read {
+                            Err(FileIoError::Device(message)) if session.lost() => {
+                                Err(FileIoError::DeviceLost(message))
+                            }
+                            read => read,
+                        }
+                    });
                 Ok(FileRead::from_device(worktree, result))
             }
         }

@@ -1,7 +1,7 @@
 //! Contract tests use the real native backend and actual asynchronous reader.
-#[cfg(target_os = "linux")]
-use super::document_watch::native_watch_count;
 use super::*;
+#[cfg(target_os = "linux")]
+use crate::file_watch::{Target, paths::native_watch_count};
 use iced::futures::StreamExt;
 
 async fn settle(runtime: &mut RepositoryRuntime, task: Task<RepositoryAction>) {
@@ -841,7 +841,7 @@ async fn native_alias_parent_deduplicates_and_survives_other_owner_close() {
     drop(second);
     // An empty registration acknowledges preceding removals without
     // rearming either owner's watch.
-    let barrier = DocumentWatch::new();
+    let barrier = FileWatch::here();
     barrier.arm(Vec::new());
     #[cfg(target_os = "linux")]
     assert_eq!(
@@ -866,13 +866,13 @@ async fn native_alias_parent_deduplicates_and_survives_other_owner_close() {
 fn native_watch_count_observes_acknowledged_removal() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("live.txt");
-    let watch = DocumentWatch::new();
-    watch.arm(vec![path]);
+    let watch = FileWatch::here();
+    watch.arm(vec![Target::File(path)]);
     assert_eq!(native_watch_count(root.path()), 1);
     drop(watch);
     // The coordinator can briefly own the last reference during another
     // registration. Its next acknowledgment prunes that expired entry.
-    let barrier = DocumentWatch::new();
+    let barrier = FileWatch::here();
     barrier.arm(Vec::new());
     assert_eq!(native_watch_count(root.path()), 0);
 }
@@ -897,12 +897,12 @@ async fn losing_a_native_descendant_watch_keeps_a_sibling_document_armed() {
         std::fs::write(directory.join("live.txt"), "before").unwrap();
     }
 
-    let affected = DocumentWatch::new();
-    affected.arm(vec![nested.join("live.txt")]);
+    let affected = FileWatch::here();
+    affected.arm(vec![Target::File(nested.join("live.txt"))]);
     assert_eq!(affected.error(), None);
-    let healthy = DocumentWatch::new();
+    let healthy = FileWatch::here();
     let healthy_file = sibling.join("live.txt");
-    healthy.arm(vec![healthy_file.clone()]);
+    healthy.arm(vec![Target::File(healthy_file.clone())]);
     let healthy_revision = healthy.revision();
     assert_eq!(healthy.error(), None);
     assert_eq!(native_watch_count(&sibling), 1);
@@ -1063,7 +1063,7 @@ fn native_registration_failure_is_visible_and_explicit_retry_restores_delivery()
         .enable_all()
         .build()
         .unwrap();
-    let watch = DocumentWatch::new();
+    let watch = FileWatch::here();
     // Only this disposable child changes its own limit. Exhaust real native
     // descriptors, then release them and explicitly rearm the same watch.
     let mut limit = libc::rlimit {
@@ -1080,13 +1080,13 @@ fn native_registration_failure_is_visible_and_explicit_retry_restores_delivery()
     while let Ok(file) = std::fs::File::open("/dev/null") {
         held.push(file);
     }
-    watch.arm(vec![path.clone()]);
+    watch.arm(vec![Target::File(path.clone())]);
     assert!(
         watch.error().is_some(),
         "native registration failure was hidden"
     );
     drop(held);
-    watch.arm(vec![path.clone()]);
+    watch.arm(vec![Target::File(path.clone())]);
     assert!(
         watch.error().is_none(),
         "explicit native rearm failed: {:?}",

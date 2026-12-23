@@ -507,8 +507,7 @@ impl RepositoryRuntime {
         }
         self.document_tone = pdf_tone(&cosmic::theme::active());
         let identity = self.next_identity(card, path);
-        // A watch is on this computer's files; a device's are not here.
-        let watch = self.host.is_local().then(DocumentWatch::new);
+        let watch = self.host.watch();
         self.document_watch = watch.clone();
         self.document_reading = true;
         self.document_reload_pending = false;

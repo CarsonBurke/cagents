@@ -150,7 +150,7 @@ pub async fn finish(runtime: &mut RepositoryRuntime, task: Task<RepositoryAction
                                     "DocumentReloaded"
                                 };
                                 let accepted = runtime.accepts_selected(identity);
-                                let revision = runtime.document_watch.as_ref().map(DocumentWatch::revision);
+                                let revision = runtime.document_watch.as_ref().map(FileWatch::revision);
                                 let read_revision = result.as_ref().ok().and_then(|read| read.watch_revision);
                                 let stale = read_revision.zip(revision).is_some_and(|(read, now)| read != now);
                                 // These fixtures read their own synthetic files.

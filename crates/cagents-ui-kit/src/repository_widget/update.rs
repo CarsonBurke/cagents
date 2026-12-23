@@ -306,10 +306,19 @@ impl RepositoryRuntime {
                     self.document_reload_pending = true;
                     return Task::none();
                 }
-                // A device pane has no watch, and reads in the background
-                // only to learn what a conflicting save found.
+                // A device that can't be watched is still read in the
+                // background, to learn what a conflicting save found.
                 let background = (self.document_watch.is_some() || !self.host.is_local())
                     && !matches!(self.document, DocumentState::Loading { .. });
+                // The link went down under the read, which says nothing of
+                // the file. The watch reads it once the device answers again.
+                if background
+                    && let Some(watch) = &self.document_watch
+                    && matches!(&result, Err(FileIoError::DeviceLost(_)))
+                {
+                    watch.missed();
+                    return Task::none();
+                }
                 // A save's events are reconciled against its final disk hash.
                 if background && (self.is_saving() || self.has_editor_recovery()) {
                     self.document_reload_pending = true;

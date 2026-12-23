@@ -59,6 +59,8 @@ pub enum Capability {
     WorktreeClearing,
     PhoneAccess,
     WorktreeCreation,
+    WatchFiles,
+    SearchFiles,
 }
 
 impl Capability {
@@ -109,6 +111,8 @@ impl Capability {
         Self::WorktreeClearing,
         Self::PhoneAccess,
         Self::WorktreeCreation,
+        Self::WatchFiles,
+        Self::SearchFiles,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -159,6 +163,8 @@ impl Capability {
             Self::WorktreeClearing => "worktree.clearing.v1",
             Self::PhoneAccess => "mobile.phone_access.v1",
             Self::WorktreeCreation => "device.worktree.creation.v1",
+            Self::WatchFiles => "device.files.watch.v1",
+            Self::SearchFiles => "device.files.search.v1",
         }
     }
 
