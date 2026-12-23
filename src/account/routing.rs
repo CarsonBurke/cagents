@@ -121,27 +121,19 @@ pub struct CapacityScore {
     /// What the model expects of each window that binds the account, for
     /// scoring against what follows.
     pub forecasts: Vec<super::forecasts::WindowForecast>,
-    /// When the work already on the account uses up its session or week at
-    /// its present pace, where that is before the reset.
-    pub runs_out: Option<RunsOut>,
+    /// Whether the work already on the account uses up its session or week
+    /// before the reset, at its present pace.
+    pub runs_out: bool,
     /// Whether every window lasts that work and the conversation, at that
     /// pace, for as long as its reading can be gone by.
     pub has_room: bool,
-}
-
-/// When an account's present work uses up one of its windows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RunsOut {
-    pub window: ScoredWindow,
-    /// Unix milliseconds.
-    pub at_ms: u64,
 }
 
 impl CapacityScore {
     fn new(
         windows: &[ScoredCapacity],
         outlook: &capacity::Outlook,
-        runs_out: Option<RunsOut>,
+        runs_out: bool,
         has_room: bool,
     ) -> Option<Self> {
         let fraction =
@@ -248,7 +240,7 @@ fn rank(
     match basis {
         RoutingBasis::Capacity(score) => {
             let group = match (score.safe(), proposal.autonomous) {
-                (true, true) if score.runs_out.is_some() => 4,
+                (true, true) if score.runs_out => 4,
                 (true, _) => 5,
                 (false, true) if score.has_room => 2,
                 (false, _) => 0,
@@ -495,22 +487,6 @@ pub fn route_command(
     }
 }
 
-/// When the work on `account` now, subagents included, uses up its session
-/// or week at its present pace, whichever is first, if that is before the
-/// reset. `None` also without a current reading, and for Antigravity, whose
-/// allowances belong to models rather than to the account.
-pub fn runs_out(account: &CommandAccount<'_>, now: u64) -> Option<RunsOut> {
-    let variant = CommandVariant {
-        provider: account.provider,
-        model: None,
-        effort: None,
-    };
-    match command_basis(&variant, account, Proposal { autonomous: true }, now) {
-        Ok(RoutingBasis::Capacity(score)) => score.runs_out,
-        _ => None,
-    }
-}
-
 fn command_basis(
     variant: &CommandVariant<'_>,
     account: &CommandAccount<'_>,
@@ -683,17 +659,10 @@ fn command_basis(
         if proposal.autonomous {
             proposed.subagents = account.expected_subagents;
         }
-        let runs_out = scored
-            .iter()
-            .zip(&modeled)
-            .filter(|(window, _)| window.kind != ScoredWindow::Other)
-            .filter_map(|(window, model)| {
-                Some(RunsOut {
-                    window: window.kind,
-                    at_ms: model.used_up_at(account.sessions, &behavior, now)?,
-                })
-            })
-            .min_by_key(|runs_out| runs_out.at_ms);
+        let runs_out = scored.iter().zip(&modeled).any(|(window, model)| {
+            window.kind != ScoredWindow::Other
+                && model.used_up_at(account.sessions, &behavior, now).is_some()
+        });
         let mut sessions = account.sessions.to_vec();
         sessions.push(proposed);
         // The next reading can send later work elsewhere.

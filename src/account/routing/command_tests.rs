@@ -1285,13 +1285,13 @@ fn ten_agents_use_first_what_is_lost_first_and_do_not_pile_up() {
         let decision = route(&[variant(Provider::Codex)], &accounts, None, NOW);
         let score = capacity(&decision);
         assert!(score.safe(), "{order:?}: {score:?}");
-        if score.runs_out.is_some() {
+        if score.runs_out {
             for (other, _) in decision.alternatives() {
                 let Ok(RoutingBasis::Capacity(other)) = &other.outcome else {
                     panic!("{other:?}");
                 };
                 assert!(
-                    !other.safe() || other.runs_out.is_some(),
+                    !other.safe() || other.runs_out,
                     "{order:?}: piled up while another had room"
                 );
             }
@@ -1334,15 +1334,13 @@ fn an_agent_goes_elsewhere_once_the_work_on_an_account_uses_it_up() {
         (
             decision.chosen().unwrap().account.clone(),
             reason == RoutingAlternative::InUse,
-            runs_out(&accounts[0], NOW).map(|runs_out| runs_out.window),
         )
     };
-    assert_eq!(choose(&agent(0), true), (soon.clone(), false, None));
+    assert_eq!(choose(&agent(0), true), (soon.clone(), false));
     // Its helper spends too, and together they would run out.
-    let weekly = Some(ScoredWindow::Weekly);
-    assert_eq!(choose(&agent(1), true), (later.clone(), true, weekly));
+    assert_eq!(choose(&agent(1), true), (later.clone(), true));
     // A chat someone starts goes where it always did.
-    assert_eq!(choose(&agent(1), false), (soon, false, weekly));
+    assert_eq!(choose(&agent(1), false), (soon, false));
 }
 
 #[test]
