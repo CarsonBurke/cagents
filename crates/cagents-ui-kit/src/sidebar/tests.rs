@@ -2764,7 +2764,8 @@ fn hidden_checkouts_leave_folders_and_unowned_news_alone() {
         assert!(!names.iter().any(|name| name == "1"), "{names:?}");
         let badges = names
             .iter()
-            .filter(|name| name.starts_with("Open ") && name.ends_with(", 1 unread conversation"))
+            .filter(|name| name.starts_with("Open ") || name.starts_with("Project "))
+            .filter(|name| name.ends_with(", 1 unread conversation"))
             .count();
         (badges, names)
     };
