@@ -674,6 +674,89 @@ fn a_run_cut_off_reports_all_of_its_work() {
     assert_eq!((usage.input_tokens, usage.output_tokens), (1000, 100));
 }
 
+/// An update stops `run`, whose provider reports what it did as `result`, or
+/// is lost with the daemon before it can.
+fn update(registry: &mut Registry, run: RunId, now_ms: u64, result: Option<ResultSummary>) {
+    let agent = registry.agent_run(run).unwrap().agent;
+    let marked = registry.mark_update_suspension(agent, now_ms).unwrap();
+    assert_eq!(marked, Some(run));
+    match result {
+        Some(result) => report(registry, run, State::Cancelled, result, now_ms),
+        None => registry.interrupt_unproven_agent_runs(now_ms).unwrap(),
+    }
+    // It goes on as after any update, not as one a limit stopped or cut off.
+    assert_eq!(registry.agent_run(run).unwrap().state, State::Accepted);
+    assert!(registry.agent_run_resumes_after_update(run).unwrap());
+    assert!(!registry.agent_run_is_held(run).unwrap());
+    assert!(!registry.agent_run_was_cut_off(run).unwrap());
+    assert_eq!(registry.held_run_prompt(run).unwrap(), None);
+    assert_eq!(registry.held_run_goes_on_in(run).unwrap(), None);
+    assert_eq!(registry.uncounted_cut_turn(run).unwrap(), None);
+}
+
+/// What a run did before an update is reported with what it did after, also
+/// where a limit or a cut had stopped it before, or does after.
+#[test]
+fn a_run_an_update_stopped_reports_all_of_its_work() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, _queued) = at_work(&mut registry, &spawn);
+    cut_and_read(&mut registry, run, 5, Some(said("One.", 100, 10)));
+    assert!(claim(&mut registry, run, 6));
+    start(&mut registry, run, 7);
+    update(&mut registry, run, 8, Some(said("Two.", 200, 20)));
+
+    // The next daemon is lost as it sends the run on, which adds nothing.
+    assert!(claim(&mut registry, run, 9));
+    registry.interrupt_unproven_agent_runs(10).unwrap();
+    assert!(!registry.agent_run_was_cut_off(run).unwrap());
+    assert!(claim(&mut registry, run, 11));
+    start(&mut registry, run, 12);
+    update(&mut registry, run, 13, None);
+
+    assert!(claim(&mut registry, run, 14));
+    start(&mut registry, run, 15);
+    let limited = ResultSummary {
+        diagnostic: Some(LIMIT.into()),
+        ..said("Three.", 300, 30)
+    };
+    report(&mut registry, run, State::Failed, limited, 16);
+    assert!(registry.agent_run_is_held(run).unwrap());
+    go_on(&mut registry, run, 17);
+    update(&mut registry, run, 18, Some(said("Four.", 400, 40)));
+
+    assert!(claim(&mut registry, run, 19));
+    start(&mut registry, run, 20);
+    cut_and_read(&mut registry, run, 21, Some(said("Five.", 500, 50)));
+    assert!(claim(&mut registry, run, 22));
+    start(&mut registry, run, 23);
+    let last = said("Six.", 600, 60);
+    report(&mut registry, run, State::Succeeded, last, 24);
+
+    let result = registry.agent_run(run).unwrap().result;
+    assert_eq!(
+        result.text,
+        "One.\n\nTwo.\n\nThree.\n\nFour.\n\nFive.\n\nSix."
+    );
+    assert_eq!(result.diagnostic, None);
+    let usage = &result.usage;
+    assert_eq!((usage.input_tokens, usage.output_tokens), (2100, 210));
+    assert!(left(&registry.db, run).unwrap().is_none());
+}
+
+/// It ends as the update stopped it, with what it did, where it can't go on.
+#[test]
+fn a_run_that_cannot_go_on_after_an_update_reports_its_work() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, _queued) = at_work(&mut registry, &spawn);
+    update(&mut registry, run, 5, Some(said("Half of it.", 1, 1)));
+    let agent = registry.agent_run(run).unwrap().agent;
+    registry.forgo_update_continuations(agent, 6).unwrap();
+    let ended = registry.agent_run(run).unwrap();
+    assert_eq!(ended.state, State::Cancelled);
+    assert_eq!(ended.result.text, "Half of it.");
+    assert!(ended.result.diagnostic.is_some());
+}
+
 /// One whose prompt its provider never saved reports what is known, as does
 /// one that did nothing before the cut.
 #[test]
@@ -842,6 +925,13 @@ fn downgrading_interrupts_a_cut_off_run_and_keeps_a_held_one() {
         registry.agent_chosen_mode(held.agent.id).unwrap(),
         Some("plan".into())
     );
+    let other = Submit {
+        idempotency_key: "a third".into(),
+        ..other
+    };
+    let (updated, _source) = agent_in_a_turn(&mut registry, &other);
+    let updated = updated.run.id;
+    update(&mut registry, updated, 8, Some(said("Some.", 1, 1)));
     let before = registry.agent_run(cut).unwrap();
     drop(registry);
     let path = directory.path().join("model.sqlite3");
@@ -857,6 +947,9 @@ fn downgrading_interrupts_a_cut_off_run_and_keeps_a_held_one() {
     assert_eq!(ended.result.text, "Half of it.");
     assert!(registry.agent_run_is_held(held.run.id).unwrap());
     assert_eq!(registry.agent_chosen_mode(held.agent.id).unwrap(), None);
+    let state = registry.agent_run(updated).unwrap().state;
+    assert_eq!(state, State::Accepted);
+    assert!(!registry.agent_run_is_held(updated).unwrap());
 }
 
 #[test]
