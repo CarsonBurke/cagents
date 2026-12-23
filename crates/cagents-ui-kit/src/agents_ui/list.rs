@@ -31,6 +31,8 @@ pub struct Pane {
     /// A chat nobody and nothing has named. The listing titles it after its
     /// channel, which it may share with others.
     pub untitled: bool,
+    /// A chat that is ready and that nobody has asked anything of.
+    pub unused: bool,
     /// It has news the person has not read.
     pub unread: bool,
 }
@@ -349,22 +351,22 @@ fn order(a: &Row, b: &Row) -> std::cmp::Ordering {
 /// The agent `member` is, unless it is a shell where none has been seen or a
 /// chat nobody has asked anything of.
 ///
-/// A chat is named for its first request, or by its provider soon after, so
-/// one with no name of its own and nothing read or spent has had none.
+/// Only the window can tell that of a chat, from its messages: the listing
+/// has a context reading for an empty chat someone has looked at, and none
+/// for a used one that has just resumed. One the window has not loaded is
+/// listed, as an agent left out is worse than one too many. So is a helper,
+/// which was started with a request.
 fn listed(member: &Member, window: &Window) -> Option<Provider> {
-    let provider = member.session.provider?;
-    let pane = window.panes.get(&member.session.id);
-    let unasked = member.session.surface == Surface::Chat
-        && (pane.is_some_and(|pane| pane.untitled && !pane.unread)
-            || member.session.title.as_deref().is_none_or(str::is_empty))
-        && member.context.is_none()
-        && member.cache.is_none()
+    let session = &member.session;
+    let provider = session.provider?;
+    let unused = window
+        .panes
+        .get(&session.id)
+        .is_some_and(|pane| pane.unused)
+        && session.delegation.is_none()
         && member.failure.is_none()
-        && matches!(
-            member.session.state,
-            ActivityState::Idle | ActivityState::Unknown
-        );
-    (!unasked).then_some(provider)
+        && matches!(session.state, ActivityState::Idle | ActivityState::Unknown);
+    (!unused).then_some(provider)
 }
 
 /// What an agent is called: as its tab, or as the listing has it. A helper

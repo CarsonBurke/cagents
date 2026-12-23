@@ -2684,6 +2684,21 @@ impl Runtime {
         matches!(self.connection, Connection::Draft)
     }
 
+    /// Whether nobody has asked the running conversation anything, as far as
+    /// can be told: a hidden chat keeps none of its messages, so it goes by
+    /// what outlives them. False while its history may still arrive.
+    pub(in crate::app) fn never_asked(&self) -> bool {
+        self.handle()
+            .is_some_and(|handle| !handle.has_accepted_user_input())
+            && (self.snapshot.ready || self.snapshot.provider_parked)
+            && !self.snapshot.busy
+            && !self.snapshot.history_loading
+            && !self.snapshot.has_earlier
+            && self.snapshot.items.is_empty()
+            && self.snapshot.turn_generation == 0
+            && self.queued.is_none()
+    }
+
     pub(in crate::app) fn bump_global_label_revision() {
         CHAT_LABEL_REVISION.with(|rev| rev.set(rev.get().wrapping_add(1)));
     }

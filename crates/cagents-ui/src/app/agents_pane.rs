@@ -91,6 +91,10 @@ impl Cagents {
                         .to_owned()
                     }),
                     untitled,
+                    unused: matches!(
+                        self.cards.get(&card.id),
+                        Some(CardRuntime::Chat(runtime)) if runtime.never_asked()
+                    ),
                     unread: self.sidebar_state.has_card_update(card.id),
                 };
                 (pane != Pane::default()).then_some((session, pane))

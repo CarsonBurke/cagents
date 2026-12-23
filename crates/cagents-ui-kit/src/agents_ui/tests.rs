@@ -304,40 +304,42 @@ fn a_shell_and_a_chat_nobody_used_are_not_agents() {
     let mut shell = chat(1, "vim", ActivityState::Unknown, 1);
     shell.session.surface = Surface::Terminal;
     shell.session.provider = None;
-    let unused = |id, title: Option<&str>| {
-        let mut unused = chat(id, "", ActivityState::Idle, 1);
-        unused.session.title = title.map(str::to_owned);
-        unused.context = None;
-        unused.cache = None;
-        unused
+    let untitled = |id, state, title: Option<&str>| {
+        let mut chat = chat(id, "", state, 1);
+        chat.session.title = title.map(str::to_owned);
+        chat
     };
-    let mut terminal = unused(3, None);
+    let mut terminal = untitled(3, ActivityState::Idle, None);
     terminal.session.surface = Surface::Terminal;
+    let mut resumed = untitled(6, ActivityState::Idle, Some(""));
+    resumed.context = None;
+    resumed.cache = None;
     let mut state = listing(vec![
         shell,
-        unused(2, None),
-        // The listing titles a chat with no name after its channel, which may
-        // have none either.
-        unused(4, Some("")),
-        unused(5, Some("Search chores")),
+        // Looking at an empty chat gives it a context reading.
+        untitled(2, ActivityState::Idle, Some("Search chores")),
         terminal,
+        // It was asked something since the window last heard from it.
+        untitled(4, ActivityState::Working, None),
+        helper_of(4, untitled(5, ActivityState::Idle, None)),
+        // The window has not loaded this one, so it may well have been used.
+        resumed,
     ]);
-    let untitled = || Pane {
+    let unused = || Pane {
         untitled: true,
+        unused: true,
         ..Pane::default()
     };
-    state.set_window(window([(5, untitled())]));
-    assert_eq!(lines(&state), ["Done 1", "Claude Code in a terminal"]);
-
-    // One that was asked something is an agent whatever it is called.
-    let mut state = listing(vec![
-        chat(1, "", ActivityState::Working, 0),
-        chat(5, "Search chores", ActivityState::Idle, 1),
-    ]);
-    state.set_window(window([(5, untitled())]));
+    state.set_window(window([2, 4, 5].map(|id| (id, unused()))));
     assert_eq!(
         lines(&state),
-        ["Working 1", "Claude chat", "Done 1", "Search chores"]
+        [
+            "Working 1",
+            "Claude chat +1",
+            "Done 2",
+            "Claude Code in a terminal",
+            "Claude chat"
+        ]
     );
 }
 

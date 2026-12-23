@@ -2990,6 +2990,43 @@ pub(super) fn text(body: &str) -> ItemContent {
 }
 
 #[test]
+fn a_chat_was_asked_something_even_once_it_drops_its_messages() {
+    let (mut app, card, _) = live_app(None);
+    let handle = chat_runtime(&app, card).handle().unwrap().clone();
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
+        unreachable!()
+    };
+    let mut never_asked = |snapshot: &Snapshot| {
+        handle.publish_snapshot_for_test(snapshot.clone());
+        runtime.snapshot = Arc::new(snapshot.clone());
+        runtime.never_asked()
+    };
+    let empty = Snapshot {
+        ready: true,
+        ..Snapshot::default()
+    };
+    assert!(never_asked(&empty));
+    let unsure = |change: fn(&mut Snapshot)| {
+        let mut snapshot = empty.clone();
+        change(&mut snapshot);
+        snapshot
+    };
+    for snapshot in [
+        unsure(|snapshot| snapshot.ready = false),
+        unsure(|snapshot| snapshot.history_loading = true),
+        unsure(|snapshot| snapshot.has_earlier = true),
+        unsure(|snapshot| snapshot.turn_generation = 1),
+    ] {
+        assert!(!never_asked(&snapshot));
+    }
+    let mut asked = empty.clone();
+    asked.items = vec![item("1", chat::Role::User, text("hello"))];
+    assert!(!never_asked(&asked));
+    // Hidden, it keeps none of its messages.
+    assert!(!never_asked(&empty));
+}
+
+#[test]
 fn a_new_transcript_window_prunes_parent_and_child_caches_independently() {
     let (mut app, card, target) = live_app(Some("cache-window"));
     let handle = chat_runtime(&app, card).handle().unwrap().clone();
