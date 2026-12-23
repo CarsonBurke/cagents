@@ -84,7 +84,11 @@ impl Cagents {
                     .cloned()
                     .unwrap_or_default()
             },
-            |runtime| runtime.commands.unconfirmed_to_save(),
+            |runtime| {
+                runtime
+                    .commands
+                    .unconfirmed_to_save(commands::Leaving::Chat)
+            },
         );
         if loss == Some(ConfirmedLoss::Draft) {
             return KeptChatDraft {

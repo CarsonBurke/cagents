@@ -129,9 +129,11 @@ impl Runtime {
         holds: bool,
     ) -> (String, Vec<Attachment>) {
         let holds = holds && !self.followups_stopped;
-        self.unsent_with(self.queued.as_ref(), |followup| {
-            !holds && followup.restored.is_none()
-        })
+        self.unsent_with(
+            self.queued.as_ref(),
+            commands::Leaving::Window,
+            |followup| !holds && followup.restored.is_none(),
+        )
     }
 
     /// Queues prompts an earlier window saved while an update held them.

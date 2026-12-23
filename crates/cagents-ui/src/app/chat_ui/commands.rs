@@ -354,6 +354,18 @@ pub(super) struct Outgoing {
     sent: SentFrom,
 }
 
+/// What is about to let go of a chat's messages, which are saved first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Leaving {
+    /// The whole window. The next one starts from what is saved, with nothing
+    /// to say whether a message on its way arrived.
+    Window,
+    /// The chat, or its pane. Its draft is saved with what the conversation
+    /// said last, which tells once it is shown again whether a message on its
+    /// way arrived: see [`SentAfter`].
+    Chat,
+}
+
 /// Where a message was sent from. Only over the connection it went can the
 /// transcript say that it arrived: a provider can number its messages anew
 /// when it reopens a conversation, and an older one may read the same.
@@ -460,10 +472,12 @@ impl Outgoing {
         self.sent = SentFrom::ThisConnection;
     }
 
-    /// Whether the conversation may have this message already, though it
-    /// doesn't show it: it is with the daemon, or a copy of one that was.
-    fn may_have_arrived(&self) -> bool {
-        !self.arrived && (self.service.is_some() || !self.again.is_empty())
+    /// Whether this message, not yet answered for, is saved as not confirmed:
+    /// it is a copy of one that may have arrived, or it is with the daemon
+    /// and nothing else will tell.
+    fn leaves_unconfirmed(&self, leaving: Leaving) -> bool {
+        !self.arrived
+            && (!self.again.is_empty() || (leaving == Leaving::Window && self.service.is_some()))
     }
 
     /// Whether the transcript shows this message as its own: a message sent
@@ -1392,11 +1406,11 @@ impl Commands {
         &mut self.unconfirmed
     }
 
-    /// The messages the conversation may already have, to save with the
-    /// window: those not confirmed, and those on their way or being sent
-    /// again, which are not confirmed if this window never hears of them. A
-    /// draft's first message and held follow-ups are saved where they wait.
-    pub(super) fn unconfirmed_to_save(&self) -> Vec<UnconfirmedMessage> {
+    /// The messages the conversation may already have, to save as `leaving`
+    /// lets go of them: those not confirmed, and those on their way that
+    /// [`Outgoing::leaves_unconfirmed`] says. A draft's first message and held
+    /// follow-ups are saved where they wait.
+    pub(super) fn unconfirmed_to_save(&self, leaving: Leaving) -> Vec<UnconfirmedMessage> {
         let mut messages: Vec<_> = self
             .unconfirmed
             .iter()
@@ -1404,7 +1418,7 @@ impl Commands {
             .chain(
                 self.iter()
                     .filter_map(|pending| pending.outgoing.as_ref())
-                    .filter(|outgoing| outgoing.may_have_arrived()),
+                    .filter(|outgoing| outgoing.leaves_unconfirmed(leaving)),
             )
             .collect();
         messages.sort_by_key(|outgoing| outgoing.written);
@@ -1487,11 +1501,11 @@ impl Commands {
     }
 
     /// The messages to put back in the composer where nobody can wait for
-    /// them any longer: [`Self::unsent`] without those that may have arrived,
-    /// which are saved as not confirmed.
-    pub(super) fn unsent_to_save(&self) -> impl Iterator<Item = &Outgoing> {
+    /// them any longer: [`Self::unsent`] without those
+    /// [`Self::unconfirmed_to_save`] saves.
+    pub(super) fn unsent_to_save(&self, leaving: Leaving) -> impl Iterator<Item = &Outgoing> {
         self.unsent()
-            .filter(|outgoing| !outgoing.may_have_arrived())
+            .filter(move |outgoing| !outgoing.leaves_unconfirmed(leaving))
     }
 
     /// The messages the provider has not accepted yet, nor the conversation
@@ -2822,27 +2836,25 @@ mod tests {
         assert!(commands.unconfirmed().is_empty());
     }
 
-    /// A message with the daemon may arrive after this window is gone, so it
-    /// is saved as not confirmed. One still waiting here is saved unsent.
+    /// A message with the daemon may arrive after this window is gone, so the
+    /// window saves it as not confirmed. Closing its chat keeps it as a draft
+    /// to check against the conversation. One still waiting here is unsent.
     #[test]
     fn a_message_with_the_daemon_is_saved_as_not_confirmed() {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let card = live_chat(&mut app, Some(KNOWN_THREAD));
         let target = sending(&mut app, card, "Only once");
-        let runtime = app.chat_runtime_mut(target).unwrap();
-        assert!(runtime.commands.unconfirmed_to_save().is_empty());
-        assert_eq!(runtime.commands.unsent_to_save().count(), 1);
-
-        let id = runtime.commands.in_flight().unwrap().id;
-        runtime.commands.goes_to(
-            id,
-            HostSessionProof {
-                host_session_id: crate::model::HostSessionId::new("host"),
-                boot_id: crate::model::BootId::new("boot"),
-                host_incarnation: crate::model::HostIncarnation::new("incarnation"),
-            },
-        );
-        assert_eq!(runtime.commands.unsent_to_save().count(), 0);
+        let commands = &mut app.chat_runtime_mut(target).unwrap().commands;
+        assert!(commands.unconfirmed_to_save(Leaving::Chat).is_empty());
+        assert_eq!(commands.unsent_to_save(Leaving::Chat).count(), 1);
+        assert_eq!(commands.unconfirmed_to_save(Leaving::Window).len(), 1);
+        assert_eq!(commands.unsent_to_save(Leaving::Window).count(), 0);
+        let sent = commands.in_flight.as_mut().unwrap();
+        let service = sent.outgoing.as_mut().unwrap().service.take();
+        assert!(commands.unconfirmed_to_save(Leaving::Window).is_empty());
+        assert_eq!(commands.unsent_to_save(Leaving::Window).count(), 1);
+        let sent = commands.in_flight.as_mut().unwrap();
+        sent.outgoing.as_mut().unwrap().service = service;
         let saved = app.persistent_workspace();
         assert_eq!(saved.chat_unconfirmed[&card][0].text, "Only once");
         assert!(!saved.chat_drafts.contains_key(&card));

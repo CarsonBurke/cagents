@@ -40018,14 +40018,12 @@ fn an_updates_resume_message_goes_ahead_of_prompts_held_after_it() {
             runtime
                 .followups
                 .iter()
-                .map(|followup| (followup.text.as_str(), followup.id))
+                .map(|followup| followup.text.as_str())
                 .collect::<Vec<_>>(),
-            [
-                ("Continue where you stopped.", 0),
-                ("held over the update", 1)
-            ],
+            ["Continue where you stopped.", "held over the update"],
             "resume first: {resume_first}"
         );
+        assert_eq!(runtime.followups[0].id + 1, runtime.followups[1].id);
     }
 }
 

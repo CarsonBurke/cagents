@@ -677,7 +677,9 @@ impl Cagents {
             if !held.is_empty() {
                 chat_update_held.entry(*card).or_default().extend(held);
             }
-            let unconfirmed = runtime.commands.unconfirmed_to_save();
+            let unconfirmed = runtime
+                .commands
+                .unconfirmed_to_save(commands::Leaving::Window);
             if !unconfirmed.is_empty() {
                 chat_unconfirmed.insert(*card, unconfirmed);
             }
@@ -2114,7 +2116,9 @@ impl Cagents {
             {
                 self.chat_ui.draft_models.remove(&card);
             }
-            let unconfirmed = runtime.commands.unconfirmed_to_save();
+            let unconfirmed = runtime
+                .commands
+                .unconfirmed_to_save(commands::Leaving::Chat);
             if unconfirmed.is_empty() {
                 self.chat_ui.unconfirmed.remove(&card);
             } else {
