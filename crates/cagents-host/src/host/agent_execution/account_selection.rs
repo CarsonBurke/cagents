@@ -1191,7 +1191,15 @@ pub(super) mod tests {
                 })
         };
         let other = Some(vec![accounts.other.id()]);
-        assert_eq!(reads(None), other);
+        // The first look also reads the account of the CLI's own home, which
+        // nothing has read. A reset can't bring that one back.
+        assert_eq!(
+            reads(None),
+            Some(vec![
+                Account::system(Accounts::PROVIDER).id(),
+                accounts.other.id()
+            ])
+        );
         assert_eq!(reads(Some(accounts.now - 2 * hour)), other);
         assert_eq!(reads(Some(accounts.now - hour / 2)), None);
     }
