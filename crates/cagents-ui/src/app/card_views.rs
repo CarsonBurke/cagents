@@ -654,8 +654,8 @@ impl Cagents {
             Some(CardRuntime::Work) if self.work_ui.shows_candidates() => self
                 .candidates_ui
                 .view(
+                    &self.work_ui,
                     self.modal_is_open(),
-                    &self.settings.keyboard_shortcuts,
                     &self.daemon_health_ui.health,
                 )
                 .map(Message::CandidatesUi),
