@@ -22,6 +22,7 @@ import dev.cagents.mobile.android.push.AgentNotifications
 import dev.cagents.mobile.android.push.LockScreenContent
 import dev.cagents.mobile.android.push.PushRegistrar
 import dev.cagents.mobile.android.push.PushStore
+import dev.cagents.mobile.android.push.UploadWorker
 import dev.cagents.mobile.android.ssh.HostKeyStore
 import dev.cagents.mobile.android.ssh.Pairing
 import dev.cagents.mobile.android.ssh.PhoneKey
@@ -33,6 +34,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import org.bouncycastle.jce.provider.BouncyCastleProvider
@@ -165,6 +167,10 @@ class AppGraph(private val app: Application) {
 
         agentNotifications.createChannels()
         push.start()
+        // A long upload outlives a while in the background.
+        scope.launch {
+            controller.uploads.map { it > 0 }.distinctUntilChanged().filter { it }.collect { UploadWorker.enqueue(app) }
+        }
         // What shows on the lock screen follows the app lock, for what is already posted too.
         scope.launch {
             lock.enabled.drop(1).collect {
