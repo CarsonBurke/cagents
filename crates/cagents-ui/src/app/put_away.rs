@@ -157,7 +157,15 @@ impl Cagents {
                     && !self.chat_awaiting_admission(card) =>
             {
                 known
-                    .or_else(|| self.chat_working_session(card).map(|_| Keeps::Working))
+                    .or_else(|| {
+                        self.chat_working_session(card).map(|(_, certain)| {
+                            if certain {
+                                Keeps::Working
+                            } else {
+                                Keeps::Unknown
+                            }
+                        })
+                    })
                     .or_else(|| {
                         // The one in front is being looked at.
                         (self.sidebar_state.has_card_update(card)
