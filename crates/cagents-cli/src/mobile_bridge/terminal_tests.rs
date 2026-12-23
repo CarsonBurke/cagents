@@ -415,6 +415,10 @@ fn labels(prompt: &api::TerminalPrompt) -> Vec<(u8, &str)> {
         .collect()
 }
 
+fn prompt(lines: &[String], columns: u16) -> Option<api::TerminalPrompt> {
+    Question::of(lines, columns).map(|question| question.prompt)
+}
+
 #[test]
 fn a_question_on_screen_offers_its_answers() {
     let claude = prompt(&rows(PERMISSION), 60).unwrap();
@@ -513,6 +517,29 @@ fn another_question_with_the_same_answers_is_another_prompt() {
     moved[11] = " ❯ 3. No".into();
     *moved.last_mut().unwrap() = " Esc to cancel".into();
     assert_eq!(prompt(&moved, 60).unwrap().id, first);
+}
+
+#[test]
+fn a_question_is_the_same_as_its_answers_change_and_unlike_a_list_someone_typed() {
+    let question = |text: &[String]| Question::of(text, 60).unwrap();
+    let asked = question(&rows(PERMISSION));
+    // Typing into an answer pushed the top row off.
+    let typed = PERMISSION[1..]
+        .iter()
+        .map(|row| row.replace("3. No", "3. No, run it with --release"))
+        .collect::<Vec<_>>();
+    assert!(asked.is(&question(&typed)) && question(&typed).is(&asked));
+    let other = PERMISSION
+        .iter()
+        .map(|row| row.replace("cargo test", "rm -rf target"))
+        .collect::<Vec<_>>();
+    assert!(!asked.is(&question(&other)));
+    // With nothing above it there is nothing to know it by.
+    assert!(!asked.is(&question(&rows(&["❯ 1. Yes", "  2. No"]))));
+
+    let list = question(&rows(&["❯ 1. Fix the export", "  2. Run the tests"]));
+    assert!(list.is_in("1. Fix the export\n2. Run the tests\n"));
+    assert!(!asked.is_in("Yes, and No"));
 }
 
 #[test]
@@ -622,10 +649,21 @@ impl Watched {
         }
     }
 
+    /// What the phone asks of the daemon, besides more frames.
+    fn receive(&mut self) -> ClientEnvelope {
+        loop {
+            let sent = self.daemon.receive();
+            if !matches!(sent.request, ClientRequest::AcknowledgeRedraw { .. }) {
+                return sent;
+            }
+            self.daemon.reply(sent.request_id, ServerResponse::Accepted);
+        }
+    }
+
     /// The daemon takes a press of `expected` and its release.
     fn takes_key(&mut self, expected: TerminalKey) {
         for action in [KeyAction::Press, KeyAction::Release] {
-            let sent = self.daemon.receive();
+            let sent = self.receive();
             assert!(
                 matches!(&sent.request, ClientRequest::Key { terminal_id, input }
                     if *terminal_id == self.session
@@ -640,7 +678,7 @@ impl Watched {
 
     /// The daemon is given `expected` to paste, as the request this returns.
     fn is_given(&mut self, expected: &str) -> u64 {
-        let sent = self.daemon.receive();
+        let sent = self.receive();
         assert!(
             matches!(&sent.request, ClientRequest::Paste { terminal_id, text, .. }
                 if *terminal_id == self.session && text == expected),
@@ -731,6 +769,38 @@ fn what_is_typed_is_taken_only_once_the_daemon_says_so() {
     assert_eq!(ok_id(next_line(&phone.lines)), 3);
     phone.takes_key(TerminalKey::Escape);
     assert_eq!(ok_id(next_line(&phone.lines)), 4);
+}
+
+#[test]
+fn nothing_typed_answers_a_question_the_phone_was_not_shown() {
+    let mut phone = Watched::showing(&["❯"], ActivityState::Working);
+    phone
+        .watch
+        .input(2, Input::paste("and then?".into(), true).unwrap());
+    let given = phone.is_given("and then?");
+    // The question comes up as the text goes in.
+    let mut asks = frame(2, PERMISSION);
+    asks.columns = 60;
+    phone.daemon.send(
+        None,
+        ServerMessage::Snapshot {
+            terminal_id: phone.session,
+            snapshot: TerminalSnapshot::full(&asks),
+        },
+    );
+    next_screen(&phone.lines);
+    phone.daemon.reply(given, ServerResponse::Accepted);
+    let api::ServerLine::Error { id, error } = next_line(&phone.lines) else {
+        panic!("expected a refusal");
+    };
+    assert_eq!((id, error.code), (Some(2), api::ErrorCode::Unavailable));
+    assert!(error.message.contains("isn't entered"), "{}", error.message);
+
+    // Enter wasn't pressed: the next key is the one the person chose, now
+    // that they were shown the question.
+    phone.watch.input(3, escape());
+    phone.takes_key(TerminalKey::Escape);
+    assert_eq!(ok_id(next_line(&phone.lines)), 3);
 }
 
 #[test]

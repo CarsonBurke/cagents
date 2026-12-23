@@ -15,8 +15,8 @@ use std::{
 use cagents_mobile_api as api;
 use cagents_terminal_client::{HostedTerminalHandle, InputOutcome};
 use crossbeam_channel::{
-    Receiver, RecvError, RecvTimeoutError, Sender, TryRecvError, TrySendError, after, at, bounded,
-    never, select_biased,
+    Receiver, RecvError, RecvTimeoutError, Sender, TryRecvError, after, at, bounded, never,
+    select_biased, unbounded,
 };
 use sha2::{Digest, Sha256};
 use unicode_width::UnicodeWidthStr;
@@ -53,6 +53,10 @@ const BRIDGE_ENDS: Duration = Duration::from_secs(1);
 /// How many inputs may wait for the terminal to take the one before them.
 const MAX_INPUTS: usize = 64;
 
+/// How long Enter waits for the terminal to show what came of the text before
+/// it. A program that draws nothing new is taken to ask nothing new.
+const TEXT_SHOWS: Duration = Duration::from_millis(250);
+
 pub(super) struct Watch {
     pub session: TerminalId,
     // Dropping the sender wakes the watch even when the terminal is quiet.
@@ -77,7 +81,7 @@ impl Watch {
         outbox: Outbox,
     ) -> std::io::Result<Self> {
         let (stop, stopped) = bounded(0);
-        let (inputs, typed) = bounded(MAX_INPUTS);
+        let (inputs, typed) = unbounded();
         let lookup = WatchSocket::default();
         let worker_lookup = lookup.clone();
         let publisher = Publisher {
@@ -148,13 +152,15 @@ impl Watch {
     /// Types `input` for the phone's request `id`, which this answers.
     pub fn input(&self, id: u64, input: Input) {
         let answer = Answer::new(id, self.publisher.outbox.clone());
-        match self.inputs.try_send(Typed { input, answer }) {
-            // A watch that has ended drops what it is sent, which answers it.
-            Ok(()) | Err(TrySendError::Disconnected(_)) => {}
-            Err(TrySendError::Full(typed)) => typed.answer.refuse(unavailable(
+        if self.inputs.len() >= MAX_INPUTS {
+            answer.refuse(unavailable(
                 "The terminal hasn't taken what you typed before this yet. Try again.",
-            )),
+            ));
+            return;
         }
+        // A watch that has ended drops what it is sent, which answers it. A
+        // bounded channel would keep what waits in it until this one goes too.
+        let _ = self.inputs.send(Typed { input, answer });
     }
 }
 
@@ -225,14 +231,37 @@ impl Input {
         Ok(Self::Paste { text, submit })
     }
 
-    /// Gives it to `terminal`, whose agent is doing `activity` on `frame`.
+    /// Whether it could answer a question. Escape, and what Ctrl is held with,
+    /// only stop things.
+    fn can_answer(&self) -> bool {
+        match self {
+            Self::Key(key) => key.key != TerminalKey::Escape && !key.modifiers.control,
+            Self::Paste { .. } => true,
+            // It names the question.
+            Self::Choose { .. } => false,
+        }
+    }
+
+    /// Gives it to `terminal`, whose agent is doing `activity` on `frame`. The
+    /// phone was last shown `shown`.
     fn give(
         self,
         terminal: &HostedTerminalHandle,
         frame: &RenderSnapshot,
+        shown: Option<&RenderSnapshot>,
         activity: api::Activity,
-    ) -> Result<Given, api::Error> {
-        let (outcome, then) = match self {
+    ) -> Result<Typing, api::Error> {
+        let asked = self.can_answer().then(|| Question::on(frame)).flatten();
+        if let Some(asked) = &asked
+            && !shown
+                .and_then(Question::on)
+                .is_some_and(|shown| shown.is(asked))
+        {
+            return Err(super::bad_request(
+                "The terminal asks something new. Look at it before you type this.",
+            ));
+        }
+        let (outcome, enter) = match self {
             Self::Key(key) => (press(terminal, key)?, None),
             Self::Paste { text, submit } => {
                 if !frame.scroll.bracketed_paste && text.contains(['\n', '\r']) {
@@ -240,19 +269,24 @@ impl Input {
                         "This program enters each line on its own. Send one line at a time.",
                     ));
                 }
+                let enter = submit.then(|| Enter {
+                    text: text.clone(),
+                    asked,
+                    generation: frame.generation,
+                });
                 let outcome = terminal
                     .paste_once(text, PasteOrigin::Clipboard)
                     .map_err(refused)?;
-                let enter = named(TerminalKey::Enter, KeyModifiers::default());
-                (outcome, submit.then_some(enter))
+                (outcome, enter)
             }
             Self::Choose {
                 prompt: asked,
                 number,
             } => {
                 let shown = (activity == api::Activity::Waiting)
-                    .then(|| prompt(&visible(frame).0, frame.columns))
+                    .then(|| Question::on(frame))
                     .flatten()
+                    .map(|question| question.prompt)
                     .filter(|shown| shown.id == asked)
                     .ok_or_else(|| {
                         super::bad_request("The terminal no longer asks this. Look at it again.")
@@ -269,7 +303,7 @@ impl Input {
                 )
             }
         };
-        Ok(Given { outcome, then })
+        Ok(Typing::new(outcome, enter))
     }
 }
 
@@ -353,6 +387,13 @@ impl Answer {
         }
     }
 
+    /// Its input was given to the daemon, which may take it even if nothing is
+    /// heard of it again.
+    fn given(mut self) -> Self {
+        self.dropped = unknown;
+        self
+    }
+
     fn ok(mut self) {
         if let Some(id) = self.id.take() {
             self.outbox.ok(id);
@@ -374,84 +415,125 @@ impl Drop for Answer {
     }
 }
 
-/// What the daemon was given of an [`Input`].
-struct Given {
-    outcome: Receiver<InputOutcome>,
-    /// What to press once it took the text.
-    then: Option<KeyInput>,
+/// Enter, to press once the terminal took `text`.
+struct Enter {
+    text: String,
+    /// What the terminal asked as the text was given to it.
+    asked: Option<Question>,
+    generation: u64,
 }
 
-/// The [`Input`] the daemon is taking. The next one waits for it, so that they
+impl Enter {
+    /// Whether `frame` asks something that didn't show when the text was
+    /// typed, which Enter would answer. The text may look like a question
+    /// itself, once it shows.
+    fn would_answer_another(&self, frame: &RenderSnapshot) -> bool {
+        Question::on(frame).is_some_and(|now| {
+            !self.asked.as_ref().is_some_and(|asked| asked.is(&now)) && !now.is_in(&self.text)
+        })
+    }
+}
+
+/// How far the daemon is with an [`Input`].
+enum Step {
+    /// It has all of it.
+    Whole,
+    /// It has the text, and not yet Enter.
+    Text(Enter),
+    /// It took the text, whose Enter waits until `by` for the terminal to show
+    /// what came of it.
+    Pasted { enter: Enter, by: Instant },
+    /// It took the text, and has Enter.
+    Entered,
+}
+
+/// An [`Input`] the daemon is taking. The next one waits for it, so that they
 /// arrive in order and nothing comes between a text and its Enter.
 struct Typing {
-    answer: Answer,
-    given: Given,
-    /// The daemon took the text, and [`Given::then`] is up.
-    pasted: bool,
+    step: Step,
+    /// The daemon's answer to what it was last given.
+    outcome: Receiver<InputOutcome>,
+    /// Fires when [`Step::Pasted`] has waited long enough.
+    due: Receiver<Instant>,
 }
 
 impl Typing {
-    fn new(mut answer: Answer, given: Given) -> Self {
-        answer.dropped = unknown;
+    fn new(outcome: Receiver<InputOutcome>, enter: Option<Enter>) -> Self {
         Self {
-            answer,
-            given,
-            pasted: false,
+            step: enter.map_or(Step::Whole, Step::Text),
+            outcome,
+            due: never(),
         }
     }
 
     /// What is left to do now that the daemon said `outcome`, or the
-    /// connection was lost before it did. Answers the phone if that is nothing.
-    fn settle(mut self, outcome: Result<InputOutcome, RecvError>) -> Option<Self> {
-        let error = match outcome {
-            Ok(InputOutcome::Taken) if self.given.then.is_some() => {
-                self.pasted = true;
-                self.given.outcome = never();
-                return Some(self);
+    /// connection was lost before it did.
+    fn settle(self, outcome: Result<InputOutcome, RecvError>) -> Result<Option<Self>, api::Error> {
+        let error = match (outcome, self.step) {
+            (Ok(InputOutcome::Taken), Step::Text(enter)) => {
+                let by = Instant::now() + TEXT_SHOWS;
+                return Ok(Some(Self {
+                    step: Step::Pasted { enter, by },
+                    outcome: never(),
+                    due: at(by),
+                }));
             }
-            Ok(InputOutcome::Taken) => {
-                self.answer.ok();
-                return None;
+            (Ok(InputOutcome::Taken), _) => return Ok(None),
+            (outcome, step) => {
+                let error = match outcome {
+                    Ok(InputOutcome::Refused(why)) => not_taken(why),
+                    Err(RecvError) => unknown(),
+                    Ok(InputOutcome::Unsent | InputOutcome::Taken) => unavailable(
+                        "The connection to the terminal was lost before this reached it.",
+                    ),
+                };
+                match step {
+                    Step::Entered => not_entered(error),
+                    _ => error,
+                }
             }
-            Ok(InputOutcome::Refused(why)) => not_taken(why),
-            Ok(InputOutcome::Unsent) => {
-                unavailable("The connection to the terminal was lost before this reached it.")
-            }
-            Err(RecvError) => unknown(),
         };
-        self.fail(error);
-        None
+        Err(error)
     }
 
-    /// Presses what follows the text, if the daemon took it.
-    fn go_on(mut self, terminal: &HostedTerminalHandle) -> Option<Self> {
-        if !self.pasted {
-            return Some(self);
-        }
-        let Some(key) = self.given.then.take() else {
-            return Some(self);
+    /// Presses the Enter that waits, once `frame` shows what came of its text
+    /// or it has waited long enough.
+    fn go_on(
+        self,
+        terminal: &HostedTerminalHandle,
+        frame: &RenderSnapshot,
+    ) -> Result<Self, api::Error> {
+        let Step::Pasted { enter, by } = &self.step else {
+            return Ok(self);
         };
-        match press(terminal, key) {
-            Ok(outcome) => {
-                self.given.outcome = outcome;
-                Some(self)
-            }
-            Err(error) => {
-                self.fail(error);
-                None
-            }
+        if frame.generation <= enter.generation && Instant::now() < *by {
+            return Ok(self);
         }
+        if enter.would_answer_another(frame) {
+            return Err(not_entered(unavailable(
+                "The terminal asks something new, which Enter would answer.",
+            )));
+        }
+        let key = named(TerminalKey::Enter, KeyModifiers::default());
+        Ok(Self {
+            step: Step::Entered,
+            outcome: press(terminal, key).map_err(not_entered)?,
+            due: never(),
+        })
     }
+}
 
-    fn fail(self, mut error: api::Error) {
-        if self.pasted {
-            error.message = format!(
-                "The text is in the terminal, but it may not be entered. {}",
-                error.message
-            );
-        }
-        self.answer.refuse(error);
-    }
+/// `error` came between a text and its Enter.
+fn not_entered(mut error: api::Error) -> api::Error {
+    let what = match error.code {
+        api::ErrorCode::OutcomeUnknown => "may not be",
+        _ => "isn't",
+    };
+    error.message = format!(
+        "The text is in the terminal, but it {what} entered. {}",
+        error.message
+    );
+    error
 }
 
 /// The watch ended before the daemon said what became of an input it was
@@ -620,14 +702,16 @@ fn follow(
     let mut previous = None;
     let mut last_generation = None;
     let mut acknowledgement = Acknowledgement::default();
-    let mut typing: Option<Typing> = None;
-    let (nothing_given, no_more) = (never(), never());
+    // What the phone was last shown.
+    let mut shown: Option<Arc<RenderSnapshot>> = None;
+    let mut typing: Option<(Typing, Answer)> = None;
+    let (no_outcome, no_more, not_due) = (never(), never(), never());
     loop {
         let mut input = None;
         let mut outcome = None;
-        let (given, next) = match &typing {
-            Some(typing) => (&typing.given.outcome, &no_more),
-            None => (&nothing_given, &typed),
+        let (said, enter_due, next) = match &typing {
+            Some((typing, _)) => (&typing.outcome, &typing.due, &no_more),
+            None => (&no_outcome, &not_due, &typed),
         };
         select_biased! {
             recv(stopped) -> _ => return None,
@@ -642,10 +726,17 @@ fn follow(
             // What the checks below say of the terminal applies to it too:
             // each return and `continue` drops it, which refuses it.
             recv(next) -> next => input = next.ok(),
-            recv(given) -> said => outcome = Some(said),
+            recv(said) -> said => outcome = Some(said),
+            recv(enter_due) -> _ => {}
         }
-        if let Some(outcome) = outcome {
-            typing = typing.and_then(|typing| typing.settle(outcome));
+        if let Some(outcome) = outcome
+            && let Some((given, answer)) = typing.take()
+        {
+            match given.settle(outcome) {
+                Ok(Some(given)) => typing = Some((given, answer)),
+                Ok(None) => answer.ok(),
+                Err(error) => answer.refuse(error),
+            }
         }
 
         // The renderer also wakes for semantic events. Drain those so the
@@ -696,12 +787,17 @@ fn follow(
         let activity = translate::activity(activity.state);
         // The phone has seen this agent's screen, so what it types is for it.
         if let Some(Typed { input, answer }) = input.filter(|_| previous.is_some()) {
-            match input.give(&handle, &frame, activity) {
-                Ok(given) => typing = Some(Typing::new(answer, given)),
+            match input.give(&handle, &frame, shown.as_deref(), activity) {
+                Ok(given) => typing = Some((given, answer.given())),
                 Err(error) => answer.refuse(error),
             }
         }
-        typing = typing.and_then(|typing| typing.go_on(&handle));
+        if let Some((given, answer)) = typing.take() {
+            match given.go_on(&handle, &frame) {
+                Ok(given) => typing = Some((given, answer)),
+                Err(error) => answer.refuse(error),
+            }
+        }
         let last_output_at = handle
             .activity()
             .and_then(|output| output.last_output_at_unix_ms.try_into().ok());
@@ -721,6 +817,7 @@ fn follow(
         last_generation = Some(frame.generation);
         if previous.as_ref() != Some(&screen) {
             publisher.screen(screen.clone());
+            shown = Some(frame);
             previous = Some(screen);
             deadline = never();
         }
@@ -822,8 +919,9 @@ fn screen(
 ) -> api::TerminalScreen {
     let (lines, clipped) = visible(frame);
     let prompt = (activity == api::Activity::Waiting)
-        .then(|| prompt(&lines, frame.columns))
-        .flatten();
+        .then(|| Question::of(&lines, frame.columns))
+        .flatten()
+        .map(|question| question.prompt);
     api::TerminalScreen {
         session: session.to_string(),
         activity,
@@ -843,76 +941,118 @@ const MAX_CHOICES: usize = 9;
 /// The question an agent waits on, as Claude Code and Codex draw one: answers
 /// counting from 1, a pointer at one of them, maybe in a box. A list in the
 /// agent's own words has no pointer, so it isn't taken for one.
-fn prompt(lines: &[String], columns: u16) -> Option<api::TerminalPrompt> {
-    let mut found: Vec<String> = Vec::new();
-    let mut pointed = false;
-    // The columns left beside a label whose words may go on in the next row.
-    let mut room = None;
-    // The rows without their box and pointer, and where in them the list ends.
-    let mut texts: Vec<&str> = Vec::with_capacity(lines.len());
-    let mut end = 0;
-    for line in lines {
-        let line = line.trim_end();
-        let (content, limit) = match line.strip_suffix('│') {
-            Some(content) => (content.trim_end(), content.width()),
-            None => (line, usize::from(columns)),
-        };
-        let left = limit.saturating_sub(content.width());
-        let text = content.trim_start().trim_start_matches('│').trim_start();
-        let (pointer, text) = match text.strip_prefix(['❯', '›', '>']) {
-            Some(text) => (true, text.trim_start()),
-            None => (false, text),
-        };
-        texts.push(text);
-        if is_rule(line) {
-            room = None;
-            continue;
-        }
-        if let Some((number, label)) = numbered(text) {
-            if number == 1 {
-                found.clear();
-                pointed = false;
-            }
-            if number == found.len() + 1 {
-                pointed |= pointer;
-                found.push(label.to_owned());
-                end = texts.len();
-                room = Some(left);
+struct Question {
+    /// The rows above its answers.
+    above: Vec<String>,
+    prompt: api::TerminalPrompt,
+}
+
+impl Question {
+    /// Whether this is `other`, drawn again. Its answers may have changed, as
+    /// one does that is typed into, and pushed rows off the top.
+    fn is(&self, other: &Self) -> bool {
+        let (above, below) = (&self.above, &other.above);
+        above == below
+            || !above.is_empty()
+                && !below.is_empty()
+                && (above.ends_with(below) || below.ends_with(above))
+    }
+
+    /// Whether `text` lists these answers itself, so that this is only the
+    /// text as the terminal shows it.
+    fn is_in(&self, text: &str) -> bool {
+        let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let text = words(text);
+        self.prompt.choices.iter().all(|choice| {
+            let label = words(&choice.label);
+            ['.', ')']
+                .iter()
+                .any(|mark| text.contains(&format!("{}{mark} {label}", choice.number)))
+        })
+    }
+
+    fn on(frame: &RenderSnapshot) -> Option<Self> {
+        Self::of(&visible(frame).0, frame.columns)
+    }
+
+    fn of(lines: &[String], columns: u16) -> Option<Self> {
+        let mut found: Vec<String> = Vec::new();
+        let mut pointed = false;
+        // The columns left beside a label whose words may go on in the next row.
+        let mut room = None;
+        // The rows without their box and pointer, and where in them the list is.
+        let mut texts: Vec<&str> = Vec::with_capacity(lines.len());
+        let (mut start, mut end) = (0, 0);
+        for line in lines {
+            let line = line.trim_end();
+            let (content, limit) = match line.strip_suffix('│') {
+                Some(content) => (content.trim_end(), content.width()),
+                None => (line, usize::from(columns)),
+            };
+            let left = limit.saturating_sub(content.width());
+            let text = content.trim_start().trim_start_matches('│').trim_start();
+            let (pointer, text) = match text.strip_prefix(['❯', '›', '>']) {
+                Some(text) => (true, text.trim_start()),
+                None => (false, text),
+            };
+            texts.push(text);
+            if is_rule(line) {
+                room = None;
                 continue;
             }
-        }
-        // A row that had room for the next word ended where it meant to, and
-        // what follows describes the entry rather than finishing its name.
-        let word = text.split_whitespace().next().map(UnicodeWidthStr::width);
-        room = match (room, word, found.last_mut()) {
-            (Some(room), Some(word), Some(label)) if room <= word + WRAP_MARGIN => {
-                label.push(' ');
-                label.push_str(text);
-                end = texts.len();
-                Some(left)
+            if let Some((number, label)) = numbered(text) {
+                if number == 1 {
+                    found.clear();
+                    pointed = false;
+                    start = texts.len() - 1;
+                }
+                if number == found.len() + 1 {
+                    pointed |= pointer;
+                    found.push(label.to_owned());
+                    end = texts.len();
+                    room = Some(left);
+                    continue;
+                }
             }
-            _ => None,
-        };
+            // A row that had room for the next word ended where it meant to, and
+            // what follows describes the entry rather than finishing its name.
+            let word = text.split_whitespace().next().map(UnicodeWidthStr::width);
+            room = match (room, word, found.last_mut()) {
+                (Some(room), Some(word), Some(label)) if room <= word + WRAP_MARGIN => {
+                    label.push(' ');
+                    label.push_str(text);
+                    end = texts.len();
+                    Some(left)
+                }
+                _ => None,
+            };
+        }
+        if !pointed || !(2..=MAX_CHOICES).contains(&found.len()) {
+            return None;
+        }
+        // What it asks about is above its answers, such as a change to a file or
+        // the lines of a command, and rules can divide that. So it is all that
+        // shows above them: an answer is refused rather than given to another
+        // question. Moving the pointer makes no difference.
+        let mut question = Sha256::new();
+        for text in &texts[..end] {
+            question.update(text);
+            question.update("\n");
+        }
+        Some(Self {
+            above: texts[..start]
+                .iter()
+                .map(|text| (*text).to_owned())
+                .collect(),
+            prompt: api::TerminalPrompt {
+                id: digest::hex(&question.finalize()[..8]),
+                choices: (1..)
+                    .zip(found)
+                    .map(|(number, label)| api::TerminalChoice { number, label })
+                    .collect(),
+            },
+        })
     }
-    if !pointed || !(2..=MAX_CHOICES).contains(&found.len()) {
-        return None;
-    }
-    // What it asks about is above its answers, such as a change to a file or
-    // the lines of a command, and rules can divide that. So it is all that
-    // shows above them: an answer is refused rather than given to another
-    // question. Moving the pointer makes no difference.
-    let mut question = Sha256::new();
-    for text in &texts[..end] {
-        question.update(text);
-        question.update("\n");
-    }
-    Some(api::TerminalPrompt {
-        id: digest::hex(&question.finalize()[..8]),
-        choices: (1..)
-            .zip(found)
-            .map(|(number, label)| api::TerminalChoice { number, label })
-            .collect(),
-    })
 }
 
 /// Whether `line` only draws: the edge of a box, or a rule across the screen.

@@ -339,7 +339,10 @@ fn input_given_once_says_what_became_of_it_and_never_reaches_a_later_connection(
     mock.request();
     let before_it_was_lost = Instant::now();
     mock.stream.shutdown(std::net::Shutdown::Both).unwrap();
-    assert!(outcome(on_its_way).is_err());
+    assert_eq!(
+        outcome(on_its_way),
+        Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+    );
 
     // What a window types meanwhile waits for the next connection, and this
     // doesn't.

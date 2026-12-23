@@ -923,16 +923,23 @@ connection it was typed on: what the terminal didn't take before the connection
 was lost isn't sent again. If it was lost with an input on its way, the request
 fails with `outcome_unknown`; look at the terminal before typing it again.
 
+Nothing typed answers a question the terminal began to ask after the screen the
+phone was last sent. Such an input is refused with `bad_request`, except for
+Escape and keys held with Ctrl.
+
 - `terminal.key` presses one key: `enter`, `escape`, `tab`, `backspace`,
   `delete`, `up`, `down`, `left`, `right`, `home`, `end`, `page_up`,
   `page_down`, or `{"character":"c"}` for what types a character. `ctrl`, `alt`
   and `shift` hold those keys with it, so `{"character":"c"}` with `ctrl` is
   Ctrl+C. A control character by itself is refused.
 - `terminal.paste` pastes `text`, up to 1 MiB of UTF-8, as the desktop does.
-  With `submit`, Enter follows it once the terminal took it. Line ends at the end
-  of the text are left out, since only `submit` enters it. A program that
-  doesn't mark pastes would enter each line on its own, so text of several lines
-  is refused there with `bad_request`; Claude Code and Codex mark them.
+  With `submit`, Enter follows once the terminal took the text and showed what
+  came of it, or a moment later if it shows nothing new. If it asks something
+  new by then, Enter isn't pressed and the request fails, saying that the text
+  isn't entered. Line ends at the end of the text are left out, since only
+  `submit` enters it. A program that doesn't mark pastes would enter each line
+  on its own, so text of several lines is refused there with `bad_request`;
+  Claude Code and Codex mark them.
 - While the agent waits and the screen shows a numbered list of answers with a
   pointer at one, `terminal_screen` has a `prompt`: its `id` and `choices`,
   each with its `number` and `label`. `terminal.choose` answers it by that `id`

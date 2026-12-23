@@ -2661,11 +2661,13 @@ fn serve_connection(
         Ok(connection) => connection,
         Err(_) => return ConnectionEnd::Retry,
     };
+    // Dropped after the guard below: who waits for an outcome that is lost with
+    // the connection must find it no longer current.
+    let mut pending = BTreeMap::new();
     // This inner guard is dropped before ConnectionIo, whose destructor joins
     // its reader. EOF/retry must retire currentness before that join can wait.
     let _connected_attachment = CurrentAttachment(published);
 
-    let mut pending = BTreeMap::new();
     let mut snapshot_pending = false;
     let mut last_acknowledgement = 0;
 
