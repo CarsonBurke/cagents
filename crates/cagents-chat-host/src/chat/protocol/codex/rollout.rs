@@ -100,6 +100,35 @@ impl Rollout {
         (items, finished)
     }
 
+    /// What came after the message its sender gave the ID `message`
+    /// (`clientUserMessageId`), oldest first, or `None` if it isn't there.
+    pub fn after_message(&self, message: &str) -> std::io::Result<Option<Vec<Item>>> {
+        let length = self.metadata.len();
+        let mut reader = BufReader::with_capacity(64 * 1024, self.span(0, length));
+        let mut record = Vec::new();
+        let mut end = 0;
+        for line in 1.. {
+            record.clear();
+            let bytes = reader.read_until(b'\n', &mut record)?;
+            if bytes == 0 {
+                break;
+            }
+            end += bytes as u64;
+            if std::str::from_utf8(&record).is_ok_and(|record| record.contains(message))
+                && serde_json::from_slice::<Value>(&record).is_ok_and(|record| {
+                    let item = &record["payload"]["item"];
+                    record["payload"]["type"] == "item_completed"
+                        && item["type"] == "UserMessage"
+                        && item["client_id"] == message
+                })
+            {
+                let rest = self.span(end, length.saturating_sub(end));
+                return Ok(Some(parse_from(rest, line)));
+            }
+        }
+        Ok(None)
+    }
+
     /// Index whole turns and physical line numbers. Cold cursor reads also
     /// capture potential explicit IDs without decoding ordinary records.
     pub fn batches(&self, target_bytes: u64, capture_ids: bool) -> std::io::Result<Vec<Batch>> {

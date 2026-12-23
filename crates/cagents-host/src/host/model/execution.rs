@@ -636,15 +636,16 @@ fn continues_after_update(db: &Connection, run: &Run) -> Result<bool, ExecutionE
 /// Takes `run`, whose turn a confirmed update stopped, back into its agent's
 /// queue under the same ID, ahead of everything queued behind it, to carry
 /// on with that turn once the update ends. It keeps its start and provider
-/// key, as the provider had its prompt; what the stopped turn produced gives
-/// way to what carrying on produces. The update's mark ends here, so a daemon
-/// lost while the run carries on leaves it as any run under way.
-fn take_back_for_continuation_in(tx: &Transaction<'_>, run: Run) -> Result<Run, ExecutionError> {
-    // One already past a usage limit now carries on from the update instead.
-    tx.execute(
-        "DELETE FROM agent_run_limits WHERE run = ?1",
-        [run.id.to_string()],
-    )?;
+/// key, as the provider had its prompt. What it reported of the stopped turn,
+/// `result`, joins what carrying on produces once the run ends. The update's
+/// mark ends here, so a daemon lost while the run carries on leaves it as any
+/// run under way.
+fn take_back_for_continuation_in(
+    tx: &Transaction<'_>,
+    run: Run,
+    result: ResultSummary,
+) -> Result<Run, ExecutionError> {
+    limits::keep_over_update(tx, &run, result)?;
     take_back_in(tx, run, true)
 }
 
@@ -3506,7 +3507,7 @@ impl Registry {
                         && suspended == Some(UpdateSuspension::Stopped)
                         && continues_after_update(&tx, &run)?
                     {
-                        take_back_for_continuation_in(&tx, run)?;
+                        take_back_for_continuation_in(&tx, run, ResultSummary::default())?;
                         changed = true;
                         continue;
                     }
@@ -4415,8 +4416,9 @@ fn apply_run_update(
             let suspension = update_suspension(tx, id)?;
             // A run that was to go on past a usage limit ends as that stopped
             // it, not as an update did.
-            let mut left = limits::stopped(tx, id)?;
-            let limited = run.state == State::Accepted && left.is_some();
+            let mut left = limits::left(tx, id)?;
+            let limited = run.state == State::Accepted
+                && left.as_ref().is_some_and(limits::Stopped::is_limited);
             let carrying_on =
                 run.state == State::Accepted && !limited && resumes_after_update(tx, id)?;
             let forgone = continuation_forgone(tx, id)?;
@@ -4429,7 +4431,7 @@ fn apply_run_update(
                     && continues_after_update(tx, &run)?
                     || state == State::Interrupted && carrying_on && !forgone)
             {
-                return take_back_for_continuation_in(tx, run);
+                return take_back_for_continuation_in(tx, run, result);
             }
             // One an update stopped after its dispatcher claimed it but
             // before its provider started it, whose daemon was lost before

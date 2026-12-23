@@ -1685,7 +1685,14 @@ impl Cagents {
                         });
                         if matches!(command, ProjectCommand::PullRequest) {
                             if let Some(pr) = row.and_then(|row| row.pull_request()) {
-                                return self.open_clicked_link(pr.url.clone());
+                                let (number, url) = (pr.number, pr.url.clone());
+                                return self.dispatch(Message::Sidebar(
+                                    SidebarAction::OpenPullRequest {
+                                        project_id,
+                                        number,
+                                        url,
+                                    },
+                                ));
                             }
                             return self.dispatch(Message::Sidebar(
                                 SidebarAction::CreatePullRequest {
@@ -2199,6 +2206,9 @@ impl Cagents {
                         if capture.device == removal_device_key() {
                             let closed = self.lsp_ui.manager.remove_captured_worktree(capture.lsp);
                             self.clear_removed_lsp_documents(&closed);
+                            // What it was to commit went with it.
+                            self.sidebar_state.forget_unsent_commit(&target.path);
+                            self.device_ui.forget_saved_commits(&target.path);
                         }
                         if let Some(id) = target.worktree {
                             self.project_ui.deletions.remove(&id);

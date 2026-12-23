@@ -3,6 +3,7 @@
 //! Only counts leave a transcript: tokens, model, time, directory and
 //! conversation. Prompts and replies are never kept.
 use crate::agent::Provider;
+use crate::chat::Usage;
 use crate::chat::pricing::{Context, Response, Speed};
 use crate::scan::{self, Reader};
 use memchr::memmem;
@@ -379,6 +380,76 @@ fn claude(state: &mut State, record: ClaudeRecord, helper: bool) -> Option<Used>
         helper: helper || record.is_sidechain,
         tokens,
         reported: None,
+    })
+}
+
+/// What the turn that the message `prompt` began used, by the Claude
+/// transcript `path`, which must end with that turn. The counts are those
+/// Claude reports of a whole turn: every response's, without its helpers' and
+/// without what the cache served. `None` where nothing answered the message.
+pub fn claude_turn(path: &Path, prompt: &str, cancel: &AtomicBool) -> Option<Usage> {
+    struct Turn<'a> {
+        prompt: &'a str,
+        finder: memmem::Finder<'a>,
+        parser: Parser,
+        began: bool,
+        state: State,
+        /// The latest count of each response, in order.
+        used: Vec<(u64, Response)>,
+    }
+    impl Reader for Turn<'_> {
+        fn record(&mut self, line: &[u8]) {
+            if !self.began {
+                #[derive(Deserialize)]
+                struct Message {
+                    #[serde(rename = "type")]
+                    kind: String,
+                    uuid: String,
+                }
+                self.began = self.finder.find(line).is_some()
+                    && parse::<Message>(line).is_some_and(|message| {
+                        message.kind == "user" && message.uuid == self.prompt
+                    });
+                return;
+            }
+            let Some(used) = self.parser.record(&mut self.state, line) else {
+                return;
+            };
+            if used.helper {
+                return;
+            }
+            match self.used.iter_mut().rfind(|(id, _)| *id == used.id) {
+                Some((_, tokens)) => *tokens = used.tokens,
+                None => self.used.push((used.id, used.tokens)),
+            }
+        }
+
+        fn reached(&mut self, _offset: u64) {}
+    }
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let mut turn = Turn {
+        prompt,
+        finder: memmem::Finder::new(prompt),
+        parser: Parser::new(Provider::Claude, path)?,
+        began: false,
+        state: State::default(),
+        used: Vec::new(),
+    };
+    scan::read_records(
+        &mut file,
+        &mut turn,
+        (0, len),
+        (CHUNK, LONGEST),
+        cancel,
+        |_| false,
+    )?;
+    let (_, last) = turn.used.last()?;
+    Some(Usage {
+        input_tokens: turn.used.iter().map(|(_, tokens)| tokens.input).sum(),
+        output_tokens: turn.used.iter().map(|(_, tokens)| tokens.output).sum(),
+        context_tokens: last.prompt(),
+        ..Usage::default()
     })
 }
 

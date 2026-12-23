@@ -58,6 +58,16 @@ pub fn before_work_descriptions<T>(_: &T) -> bool {
     encoding_before(WORK_DESCRIPTIONS)
 }
 
+/// The first protocol whose reads of GitHub say when the checks were read. A
+/// client before it is sent them without, and one that reads an older daemon
+/// takes no pull request's checks for current.
+pub const CHECK_READS: u16 = 327;
+
+/// Omit the trailing time of the checks from older wire layouts.
+pub fn before_check_reads<T>(_: &T) -> bool {
+    encoding_before(CHECK_READS)
+}
+
 thread_local! {
     /// The older protocol this thread is encoding a message for.
     static ENCODING_FOR: Cell<Option<u16>> = const { Cell::new(None) };

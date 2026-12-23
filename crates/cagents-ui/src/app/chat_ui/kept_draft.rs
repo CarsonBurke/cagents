@@ -1498,6 +1498,26 @@ mod tests {
         assert!(app.persistent_workspace().chat_drafts_sending.is_empty());
     }
 
+    /// A message of one word isn't still there because another word has it in
+    /// it. Written on from, it is.
+    #[test]
+    fn a_short_message_is_not_found_inside_another_word() {
+        let project = tempfile::tempdir().unwrap();
+        let (mut app, card) = reopen_in_doubt(project.path());
+        let target = chat_runtime(&app, card).target;
+        let mut doubt = |after: &str| {
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            runtime.replace_draft(text_editor::Content::with_text("yes"));
+            runtime.note_may_have_arrived(true);
+            runtime.replace_draft(text_editor::Content::with_text(after));
+            (runtime.may_have_arrived(), runtime.begins_with_maybe_sent())
+        };
+        assert_eq!(doubt("yesterday it passed"), (false, false));
+        assert_eq!(doubt("the eyes"), (false, false));
+        assert_eq!(doubt("yesterday I said yes."), (true, false));
+        assert_eq!(doubt("yes, and the seed too"), (true, true));
+    }
+
     /// Writing more below a message that may have arrived neither ends its
     /// note nor stops the check for it in the conversation.
     #[test]
