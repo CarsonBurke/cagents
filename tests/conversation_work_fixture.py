@@ -268,6 +268,8 @@ class ConversationWork(unittest.TestCase):
         found = body["data"]["repository"]
         self.assertEqual((found["p1"]["__typename"], found["p1"]["state"], found["p99"]), ("PullRequest", "OPEN", None))
         self.assertEqual([would_close(found[f"p{number}"]) for number in (10, 11, 12)], [[1], [1], []])
+        self.assertEqual((found["p1"]["baseRefName"], found["p1"]["repository"]["defaultBranchRef"]),
+                         ("main", {"name": "main"}))
         self.assertEqual(found["p10"]["timelineItems"]["nodes"], [])
         self.assertIsNone(closer(found["p13"]))
         self.assertEqual(closer(found["p14"])["oid"], "b" * 40)

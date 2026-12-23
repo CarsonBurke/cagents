@@ -2,9 +2,9 @@
 //!
 //! An issue's state alone doesn't say that its work landed: people also close
 //! issues by hand, and reopen them. GitHub records what closed one on each
-//! `ClosedEvent`, whose `closer` is the pull request or the commit whose
-//! closing keyword took effect as it reached the default branch, or nothing
-//! when a person closed it. The last such event is the one that counts.
+//! `ClosedEvent`, whose `closer` is the pull request or the commit that did,
+//! or nothing. The last such event is the one that counts. Nothing doesn't mean
+//! that no work landed: whoever closed the issue may have seen that it did.
 //!
 //! [`read`] is shared by every process of this user through a private file per
 //! repository, as [`pr_status`](crate::github_status) shares pull requests: one
@@ -45,12 +45,14 @@ pub enum Kind {
 pub enum Status {
     Open,
     /// A merged pull request, or an issue whose last closing was by one or by
-    /// a commit on the default branch.
+    /// a commit on the default branch. A pull request counts whatever branch it
+    /// was merged into: [`PullRequestReference::base`].
     Finished {
         finished_by: FinishedBy,
     },
-    /// Closed with no merged change that GitHub names. `closed_as` is the
-    /// reason given for an issue.
+    /// Closed, and GitHub names no merged change that did it. The work may have
+    /// landed all the same: [`Answer::linked_merged_pull_requests`] can hint at
+    /// it. `closed_as` is the reason given for an issue.
     Closed {
         closed_as: Option<IssueState>,
     },
@@ -81,6 +83,10 @@ pub struct PullRequestReference {
     pub repository: String,
     pub number: u64,
     pub url: Url,
+    /// The branch it is, or was, to be merged into.
+    pub base: String,
+    /// Whether that is its repository's default branch, as far as GitHub says.
+    pub base_is_default: bool,
 }
 
 /// What GitHub said of one number.
@@ -94,7 +100,10 @@ pub struct Answer {
     pub url: Option<Url>,
     /// For an issue, the open pull requests that would close it by merging.
     pub open_pull_requests: Vec<PullRequestReference>,
-    /// Whether that lists all of them.
+    /// For an issue, the merged pull requests linked to it. GitHub doesn't say
+    /// that they closed it; only [`Status::Finished`] does.
+    pub linked_merged_pull_requests: Vec<PullRequestReference>,
+    /// Whether these two list all of them.
     pub open_pull_requests_complete: bool,
 }
 
@@ -107,6 +116,7 @@ impl Answer {
             title: None,
             url: None,
             open_pull_requests: Vec::new(),
+            linked_merged_pull_requests: Vec::new(),
         }
     }
 }
@@ -544,6 +554,7 @@ fn decode(node: &serde_json::Value, identity: &str, number: u64) -> Option<Answe
         title: Some(node["title"].as_str()?.to_owned()),
         url: Some(node["url"].as_str()?.parse().ok()?),
         open_pull_requests: Vec::new(),
+        linked_merged_pull_requests: Vec::new(),
         open_pull_requests_complete: true,
     };
     match node["__typename"].as_str()? {
@@ -564,9 +575,12 @@ fn decode(node: &serde_json::Value, identity: &str, number: u64) -> Option<Answe
             let linked = &node["closedByPullRequestsReferences"];
             for pull_request in linked["nodes"].as_array()? {
                 // GitHub lists merged ones too, though asked for no closed ones.
-                if pull_request["state"].as_str()? == "OPEN" {
-                    answer.open_pull_requests.push(reference(pull_request)?);
-                }
+                let list = match pull_request["state"].as_str()? {
+                    "OPEN" => &mut answer.open_pull_requests,
+                    "MERGED" => &mut answer.linked_merged_pull_requests,
+                    _ => continue,
+                };
+                list.push(reference(pull_request)?);
             }
             answer.open_pull_requests_complete = !linked["pageInfo"]["hasNextPage"].as_bool()?;
         }
@@ -616,7 +630,10 @@ fn issue_status(node: &serde_json::Value) -> Option<Status> {
 }
 
 fn reference(node: &serde_json::Value) -> Option<PullRequestReference> {
+    let base = node["baseRefName"].as_str()?;
     Some(PullRequestReference {
+        base: base.to_owned(),
+        base_is_default: node["repository"]["defaultBranchRef"]["name"] == base,
         repository: node["repository"]["nameWithOwner"].as_str()?.to_owned(),
         number: node["number"].as_u64()?,
         url: node["url"].as_str()?.parse().ok()?,
@@ -625,7 +642,8 @@ fn reference(node: &serde_json::Value) -> Option<PullRequestReference> {
 
 /// One aliased `issueOrPullRequest` per number, each named by a variable.
 fn query(numbers: usize) -> String {
-    const LINK: &str = "number url state repository{nameWithOwner}";
+    const LINK: &str =
+        "number url state baseRefName repository{nameWithOwner defaultBranchRef{name}}";
     let mut parameters = String::new();
     let mut objects = String::new();
     for index in 0..numbers {
@@ -637,7 +655,7 @@ fn query(numbers: usize) -> String {
     format!(
         "query CagentsIssueStatus($owner:String!,$name:String!{parameters}){{repository(owner:$owner,name:$name){{nameWithOwner{objects}}}}} \
          fragment PullRequestStanding on PullRequest{{title {LINK}}} \
-         fragment IssueStanding on Issue{{title stateReason {LINK} \
+         fragment IssueStanding on Issue{{title stateReason number url state repository{{nameWithOwner}} \
          timelineItems(last:1,itemTypes:[CLOSED_EVENT,REOPENED_EVENT]){{nodes{{__typename ...on ClosedEvent{{closer{{__typename ...on PullRequest{{{LINK}}} ...on Commit{{oid url repository{{nameWithOwner}}}}}}}}}}}} \
          closedByPullRequestsReferences(first:{LINKED},includeClosedPrs:false){{nodes{{{LINK}}} pageInfo{{hasNextPage}}}}}}"
     )

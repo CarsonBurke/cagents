@@ -11,7 +11,8 @@ fn repository() -> GitHubRepoKey {
 fn change(repository: &str, number: u64, state: &str) -> Value {
     json!({"__typename": "PullRequest", "number": number, "state": state,
         "url": format!("https://github.com/{repository}/pull/{number}"),
-        "repository": {"nameWithOwner": repository}})
+        "baseRefName": "main",
+        "repository": {"nameWithOwner": repository, "defaultBranchRef": {"name": "main"}}})
 }
 
 fn issue(number: u64, events: Value, linked: Value) -> Value {
@@ -121,6 +122,8 @@ fn finished_by(repository: &str, number: u64) -> Status {
             url: format!("https://github.com/{repository}/pull/{number}")
                 .parse()
                 .unwrap(),
+            base: "main".into(),
+            base_is_default: true,
         }),
     }
 }
@@ -212,8 +215,37 @@ fn pull_requests_answer_for_themselves_and_open_ones_are_listed_with_their_issue
             .collect::<Vec<_>>(),
         [("owner/repo", 21), ("other/fork", 22)]
     );
+    // Linked, which isn't to say that it closed anything.
+    assert_eq!(found[3].linked_merged_pull_requests.len(), 1);
+    assert_eq!(found[3].linked_merged_pull_requests[0].number, 20);
     assert!(found[3].open_pull_requests_complete);
     assert!(!found[4].open_pull_requests_complete);
+}
+
+#[test]
+fn a_merged_pull_request_says_which_branch_it_reached() {
+    let mut release = change("owner/repo", 1, "MERGED");
+    release["title"] = "Change".into();
+    release["baseRefName"] = "release".into();
+    let closed = issue(2, closed_by(release.clone()), json!([]));
+    let mut unsaid = change("owner/repo", 3, "MERGED");
+    unsaid["title"] = "Change".into();
+    unsaid["repository"]["defaultBranchRef"] = Value::Null;
+    for (status, reached) in statuses("issue-status-base", &[release, closed, unsaid])
+        .into_iter()
+        .zip(["release", "release", "main"])
+    {
+        let Status::Finished {
+            finished_by: FinishedBy::PullRequest(merged),
+        } = &status
+        else {
+            panic!("{status:?}");
+        };
+        assert_eq!(
+            (merged.base.as_str(), merged.base_is_default),
+            (reached, false)
+        );
+    }
 }
 
 #[test]
@@ -278,6 +310,7 @@ fn an_answer_missing_any_part_it_needs_is_unknown() {
             json!("SomethingNew"),
         ),
         spoiled("/timelineItems/nodes/0/closer/state", json!("SOMETHING")),
+        spoiled("/timelineItems/nodes/0/closer/baseRefName", Value::Null),
         spoiled("/closedByPullRequestsReferences", Value::Null),
         spoiled("/closedByPullRequestsReferences/nodes", json!([null])),
         spoiled("/closedByPullRequestsReferences/pageInfo", Value::Null),
@@ -416,6 +449,7 @@ fn open(number: u64) -> Answer {
                 .unwrap(),
         ),
         open_pull_requests: Vec::new(),
+        linked_merged_pull_requests: Vec::new(),
         open_pull_requests_complete: true,
     }
 }

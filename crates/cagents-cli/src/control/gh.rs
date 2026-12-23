@@ -74,7 +74,7 @@ fn issues_human(report: &issue_status::Report) -> String {
     let mut counts = [
         (0, "finished"),
         (0, "open"),
-        (0, "closed without a merged change"),
+        (0, "closed, no merged change named"),
         (0, "not found"),
         (0, "unknown"),
     ];
@@ -141,28 +141,43 @@ fn issues_human(report: &issue_status::Report) -> String {
 fn standing(answer: &Answer, home: &GitHubRepoKey) -> String {
     let change = |change: &PullRequestReference| {
         let repository = elsewhere(&change.repository, home).unwrap_or_default();
-        format!("pull request {repository}#{}", change.number)
+        let base = if change.base_is_default {
+            String::new()
+        } else {
+            format!(" into {}", printable(&change.base))
+        };
+        format!("pull request {repository}#{}{base}", change.number)
+    };
+    let changes = |changes: &[PullRequestReference], separator: &str| {
+        changes
+            .iter()
+            .map(change)
+            .collect::<Vec<_>>()
+            .join(separator)
+    };
+    let more = if answer.open_pull_requests_complete {
+        ""
+    } else {
+        ", with more linked pull requests than were read"
     };
     let mut text: String = match (&answer.status, answer.kind) {
         (Status::Open, Some(Kind::PullRequest)) => "pull request, open".into(),
-        (Status::Finished { .. }, Some(Kind::PullRequest)) => "pull request, merged".into(),
+        (Status::Finished { finished_by }, Some(Kind::PullRequest)) => match finished_by {
+            FinishedBy::PullRequest(merged) if !merged.base_is_default => {
+                format!("pull request, merged into {}", printable(&merged.base))
+            }
+            _ => "pull request, merged".into(),
+        },
         (Status::Closed { .. }, Some(Kind::PullRequest)) => {
             "pull request, closed without merging".into()
         }
         (Status::Open, _) => {
-            let mut text = String::from("open");
-            let closing = answer
-                .open_pull_requests
-                .iter()
-                .map(change)
-                .collect::<Vec<_>>();
-            if !closing.is_empty() {
-                text.push_str(&format!(", {} would close it", closing.join(" or ")));
+            let closing = changes(&answer.open_pull_requests, " or ");
+            if closing.is_empty() {
+                format!("open{more}")
+            } else {
+                format!("open, {closing} would close it{more}")
             }
-            if !answer.open_pull_requests_complete {
-                text.push_str(", with more linked pull requests than were read");
-            }
-            text
         }
         (Status::Finished { finished_by }, _) => match finished_by {
             FinishedBy::PullRequest(merged) => format!("finished by {}", change(merged)),
@@ -177,12 +192,18 @@ fn standing(answer: &Answer, home: &GitHubRepoKey) -> String {
             }
         },
         (Status::Closed { closed_as }, _) => {
-            let reason = match closed_as {
-                Some(IssueState::NotPlanned) => ", as not planned",
-                Some(IssueState::Duplicate) => ", as a duplicate",
-                _ => "",
+            let closed = match closed_as {
+                Some(IssueState::NotPlanned) => "closed as not planned",
+                Some(IssueState::Duplicate) => "closed as a duplicate",
+                // The work may have landed all the same.
+                _ => "closed, but GitHub names no merged change that closed it; check the issue",
             };
-            format!("closed without a merged change{reason}")
+            let linked = changes(&answer.linked_merged_pull_requests, " and ");
+            if linked.is_empty() {
+                format!("{closed}{more}")
+            } else {
+                format!("{closed}; linked to it and merged: {linked}{more}")
+            }
         }
         (Status::NotFound, _) => "not found".into(),
         (Status::Unknown { .. }, _) => "unknown".into(),
@@ -353,7 +374,8 @@ mod tests {
 
     fn change(repository: &str, number: u64) -> serde_json::Value {
         serde_json::json!({"repository": repository, "number": number,
-            "url": format!("https://github.com/{repository}/pull/{number}")})
+            "url": format!("https://github.com/{repository}/pull/{number}"),
+            "base": "main", "base_is_default": true})
     }
 
     fn item(number: u64, answer: serde_json::Value) -> issue_status::Item {
@@ -375,7 +397,8 @@ mod tests {
                       complete: bool| {
             let mut answer = serde_json::json!({"kind": kind, "title": title,
                 "url": "https://github.com/Owner/Repo/issues/1",
-                "open_pull_requests": open, "open_pull_requests_complete": complete});
+                "open_pull_requests": open, "linked_merged_pull_requests": [],
+                "open_pull_requests_complete": complete});
             answer
                 .as_object_mut()
                 .unwrap()
@@ -400,9 +423,22 @@ mod tests {
             ..item(
                 number,
                 serde_json::json!({"state": "unknown", "error": error, "kind": null, "title": null,
-                    "url": null, "open_pull_requests": [], "open_pull_requests_complete": false}),
+                    "url": null, "open_pull_requests": [], "linked_merged_pull_requests": [],
+                    "open_pull_requests_complete": false}),
             )
         };
+        let into_release = |mut answer: serde_json::Value| {
+            answer["finished_by"]["base"] = "release\u{1b}".into();
+            answer["finished_by"]["base_is_default"] = false.into();
+            answer
+        };
+        let linked = |mut answer: serde_json::Value| {
+            answer["linked_merged_pull_requests"] =
+                vec![change("Owner/Repo", 44), change("other/fork", 45)].into();
+            answer
+        };
+        let closed =
+            |closed_as: &str| serde_json::json!({"state": "closed", "closed_as": closed_as});
         let mut before = unknown(9, "GitHub is away");
         before.last_read = Some(issue_status::Read {
             answer: serde_json::from_value(answer(open.clone(), "issue", "Ninth", &[], true))
@@ -443,21 +479,48 @@ mod tests {
                 ),
                 item(
                     6,
-                    answer(
-                        serde_json::json!({"state": "closed", "closed_as": "not_planned"}),
-                        "issue",
-                        "Sixth",
-                        &[],
-                        true,
-                    ),
+                    answer(closed("not_planned"), "issue", "Sixth", &[], true),
                 ),
                 item(
                     7,
                     serde_json::json!({"state": "not_found", "kind": null, "title": null,
-                    "url": null, "open_pull_requests": [], "open_pull_requests_complete": true}),
+                    "url": null, "open_pull_requests": [], "linked_merged_pull_requests": [],
+                    "open_pull_requests_complete": true}),
                 ),
                 unknown(8, "Something\u{1b} of its own"),
                 before,
+                item(
+                    10,
+                    linked(answer(closed("completed"), "issue", "Tenth", &[], true)),
+                ),
+                item(
+                    11,
+                    answer(closed("completed"), "issue", "Eleventh", &[], true),
+                ),
+                item(
+                    12,
+                    linked(answer(closed("duplicate"), "issue", "Twelfth", &[], false)),
+                ),
+                item(
+                    13,
+                    into_release(answer(
+                        merged("Owner/Repo", 46),
+                        "issue",
+                        "Thirteenth",
+                        &[],
+                        true,
+                    )),
+                ),
+                item(
+                    14,
+                    into_release(answer(
+                        merged("Owner/Repo", 14),
+                        "pull_request",
+                        "Fourteenth",
+                        &[],
+                        true,
+                    )),
+                ),
             ],
             source: "network",
             outcome: "failed",
@@ -469,15 +532,15 @@ mod tests {
         assert_eq!(
             lines[..9],
             [
-                "github.com/Owner/Repo: 4 finished · 1 open · 1 closed without a merged change · \
-                 1 not found · 2 unknown (network, read up to 7s ago)",
+                "github.com/Owner/Repo: 6 finished · 1 open · 4 closed, no merged change named · \
+                 1 not found · 2 unknown (network, read up to 14s ago)",
                 "#1 finished by pull request #40: First [31m",
                 "#2 finished by pull request other/fork#41: Second",
                 "#3 finished by commit 0123456789ab: Third",
                 "#4 pull request, merged: Fourth",
                 "#5 open, pull request #42 or pull request other/fork#43 would close it, \
                  with more linked pull requests than were read: Fifth",
-                "#6 closed without a merged change, as not planned: Sixth",
+                "#6 closed as not planned: Sixth",
                 "#7 not found",
                 "#8 unknown: Something\\u{1b} of its own",
             ]
@@ -491,6 +554,14 @@ mod tests {
         assert_eq!(
             lines[10..],
             [
+                "#10 closed, but GitHub names no merged change that closed it; check the issue; \
+                 linked to it and merged: pull request #44 and pull request other/fork#45: Tenth",
+                "#11 closed, but GitHub names no merged change that closed it; check the issue: \
+                 Eleventh",
+                "#12 closed as a duplicate; linked to it and merged: pull request #44 and pull \
+                 request other/fork#45, with more linked pull requests than were read: Twelfth",
+                "#13 finished by pull request #46 into release\\u{1b}: Thirteenth",
+                "#14 pull request, merged into release\\u{1b}: Fourteenth",
                 "GitHub was not read: GitHub is away",
                 "Next network attempt after Unix timestamp 500",
             ]

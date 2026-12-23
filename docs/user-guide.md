@@ -1016,11 +1016,16 @@ This reads up to 500 issues of one GitHub repository and says where each
 stands:
 
 - **finished**: a merged pull request closed it, or a commit on the default
-  branch did; the line names which. The last closing counts, so an issue that was
-  reopened and then closed by hand isn't finished.
+  branch did; the line names which. A pull request counts whatever branch it was
+  merged into, and the line names any but the default one, as in `into release`:
+  the change may not have reached the default branch yet. The last closing
+  counts, so an issue that was reopened and then closed with no change named
+  isn't finished.
 - **open**, with the open pull requests that would close it.
-- **closed without a merged change**: a person closed it, or something else that
-  GitHub doesn't tie to a merged change, even if a merged pull request mentions it.
+- **closed**, where GitHub names no merged change that closed it. The work may
+  have landed all the same, so check the issue before doing it again. The line
+  names the merged pull requests linked to the issue, which may be what finished
+  it, and says if it was closed as not planned or as a duplicate.
 - **not found**: the repository shows your account nothing by that number.
 - **unknown**: GitHub gave no whole answer. It says why, and what was last known.
 
@@ -1029,7 +1034,9 @@ A pull request's number works too: it is finished once merged.
 The command needs a signed-in `gh` and no running daemon. Agents that ask about
 the same issues share one answer for two minutes. In `--json`, `data.items` has
 each number's `state` (`finished`, `open`, `closed`, `not_found` or `unknown`),
-`finished_by`, `open_pull_requests` and `age_seconds`. A `last_read` beside an
+`finished_by`, `open_pull_requests`, `linked_merged_pull_requests` and
+`age_seconds`. Each pull request in them has its `base` branch, and
+`base_is_default` says whether that is the default one. A `last_read` beside an
 `unknown` state is out of date; ask again after `data.retry_at`. If
 `open_pull_requests_complete` is false, more pull requests are linked to the
 issue than were read. The exit status is 0 when every number was answered,

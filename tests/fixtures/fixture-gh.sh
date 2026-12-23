@@ -901,8 +901,8 @@ api() {
                 answer=$(seeded "$owner/$name" | jq -c --arg numbers "$numbers" \
                     --arg repository "$owner/$name" --argjson issues "$found_issues" "$closes_jq"'
                     . as $seeds
-                    | def pull_request: {__typename: "PullRequest", number, url, state,
-                        repository: {nameWithOwner: $repository}};
+                    | def pull_request: {__typename: "PullRequest", number, url, state, baseRefName,
+                        repository: {nameWithOwner: $repository, defaultBranchRef: {name: "main"}}};
                     def closer:
                         if . == null then null
                         elif type == "number" then . as $number
