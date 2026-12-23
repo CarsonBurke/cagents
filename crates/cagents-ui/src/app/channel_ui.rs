@@ -178,48 +178,107 @@ pub(in crate::app) fn close_followed(
     crate::chat::Session,
     Result<(), crate::control::ControlError>,
 ) {
-    let closed = client.close_chat(session.clone());
-    if closed.is_ok() {
-        return (session, closed);
-    }
+    let mut closed = client.close_chat(session.clone());
+    // A conversation about to move is refused for now, before its next
+    // process shows.
+    let may_leave = match &closed {
+        Ok(()) => return (session, closed),
+        Err(error) => matches!(
+            error,
+            crate::control::ControlError::Remote {
+                retryable: true,
+                ..
+            }
+        ),
+    };
     // On a fresh connection: a failed request can leave this one out of step
     // with the daemon.
-    let moved = connect(socket).ok().flatten().and_then(|fresh| {
-        *client = fresh;
-        let live = client.list_chats().ok()?;
-        close_where_it_moved(client, &session, &live)
-    });
-    moved.unwrap_or((session, closed))
+    let Some(fresh) = connect(socket).ok().flatten() else {
+        return (session, closed);
+    };
+    *client = fresh;
+    let Ok(live) = client.list_chats() else {
+        return (session, closed);
+    };
+    match close_where_it_moved(client, &session, &live, may_leave) {
+        Followed::There(next, closed) => return (next, closed),
+        // This close took the move back.
+        Followed::Stayed => closed = client.close_chat(session.clone()),
+        Followed::No => {}
+    }
+    (session, closed)
+}
+
+/// What a close found where a conversation can have gone by itself.
+enum Followed {
+    /// The process it went to, and how closing that one ended.
+    There(
+        crate::chat::Session,
+        Result<(), crate::control::ControlError>,
+    ),
+    /// It was on its way, and runs where it did after all.
+    Stayed,
+    /// It went nowhere, so nothing was closed.
+    No,
 }
 
 /// Closes the process the conversation of `session` went to when it changed
-/// accounts by itself, or goes to now. None where it did not, so nothing was
-/// closed here.
+/// accounts by itself, or goes to now.
 ///
-/// `live` only tells whether to ask. A process of the same conversation can
-/// also be one the reader opened elsewhere, or the original of a switch that
-/// failed, which nobody closed: the daemon knows the moves it made.
+/// `live` and `may_leave` only tell whether to ask. A process of the same
+/// conversation can also be one the reader opened elsewhere, or the original
+/// of a switch that failed, which nobody closed: the daemon knows the moves it
+/// made.
 fn close_where_it_moved(
     client: &mut crate::control::ControlClient,
     session: &crate::chat::Session,
     live: &[crate::chat::Session],
-) -> Option<(
-    crate::chat::Session,
-    Result<(), crate::control::ControlError>,
-)> {
-    let next = crate::chat::runs_elsewhere(session, live)?.clone();
+    may_leave: bool,
+) -> Followed {
+    let next = crate::chat::runs_elsewhere(session, live).cloned();
+    if next.is_none() && !may_leave {
+        return Followed::No;
+    }
+    let listed = live.iter().any(|live| live.id == session.id);
     match client.close_moved_chat(session.id) {
         // It runs where it did, or nowhere.
-        Err(crate::control::ControlError::Remote {
-            code, ref message, ..
-        }) if code != crate::terminal::ipc::ProtocolErrorCode::DaemonBusy
-            && (live.iter().any(|live| live.id == session.id)
-                || is_already_gone_close_error(message)) =>
+        (
+            Err(crate::control::ControlError::Remote {
+                code, ref message, ..
+            }),
+            waited,
+        ) if code != crate::terminal::ipc::ProtocolErrorCode::DaemonBusy
+            && (listed || is_already_gone_close_error(message)) =>
         {
-            None
+            if waited && listed {
+                Followed::Stayed
+            } else {
+                Followed::No
+            }
         }
-        closed => Some((next, closed)),
+        (closed, _) => {
+            let next = next.or_else(|| agents_process_of(session, client));
+            Followed::There(next.unwrap_or_else(|| session.clone()), closed)
+        }
     }
+}
+
+/// The process of `session`'s conversation that an open agent is bound to. It
+/// tells where a conversation went whose next process came and ended unseen.
+fn agents_process_of(
+    session: &crate::chat::Session,
+    client: &mut crate::control::ControlClient,
+) -> Option<crate::chat::Session> {
+    let mut agents = None;
+    let agents = read_open_agents(&mut agents, client).ok()?;
+    let bound: Vec<_> = agents
+        .iter()
+        .filter_map(|agent| match &agent.session {
+            Some(crate::agent_execution::HostedSession::Chat(bound)) => Some(bound.clone()),
+            _ => None,
+        })
+        .collect();
+    crate::chat::runs_elsewhere(session, &bound).cloned()
 }
 
 /// [`close_sessions_with`] on a connected `client`; `socket` reconnects when a
@@ -241,7 +300,10 @@ fn close_sessions_through(
         if let CardKind::Chat(session) = kind {
             let closing = match chats.iter().find(|live| live.id == session.id) {
                 Some(live) => Some(close_followed(&mut client, socket, live.clone())),
-                None => close_where_it_moved(&mut client, session, &chats),
+                None => match close_where_it_moved(&mut client, session, &chats, false) {
+                    Followed::There(next, closed) => Some((next, closed)),
+                    Followed::Stayed | Followed::No => None,
+                },
             };
             let Some((live, closed)) = closing else {
                 if closes_unhosted(session, open_agents, &mut agents, &mut client)?

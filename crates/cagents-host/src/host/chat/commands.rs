@@ -1782,20 +1782,27 @@ pub(super) fn process_inner(
             // closes it. One that has just arrived is closed there first.
             use super::super::agent_execution::continuation::{self, Elsewhere};
             let elsewhere = continuation::closed_wherever(host, chat_id)?;
-            let closed =
-                close_attached(host, client, chat_id).or_else(|error| match elsewhere {
-                    Elsewhere::No => Err(error),
-                    // It still runs, until the move ends.
-                    Elsewhere::ClosesThere => Err(ProtocolError::new(
+            // One that ended before this close left the conversation to its
+            // next process. One still there takes the whole of it along.
+            let left = host
+                .chat_presentation()
+                .handle(chat_id)
+                .is_none_or(|handle| handle.is_completed() || handle.is_read_only_history());
+            let closed = match (close_attached(host, client, chat_id), elsewhere) {
+                // It still runs, until the move ends.
+                (closed, Elsewhere::ClosesThere) if left || closed.is_err() => {
+                    Err(ProtocolError::new(
                         ProtocolErrorCode::DaemonBusy,
                         "This conversation is changing accounts, and closes once it has.",
                         true,
-                    )),
-                    Elsewhere::Closed => Ok(ServerResponse::ChatClosed {
-                        chat_id,
-                        snapshot: Default::default(),
-                    }),
-                })?;
+                    ))
+                }
+                (Err(_), Elsewhere::Closed) => Ok(ServerResponse::ChatClosed {
+                    chat_id,
+                    snapshot: Default::default(),
+                }),
+                (closed, _) => closed,
+            }?;
             // What the reader closes for good takes its schedule with it.
             super::super::schedules::closed(host, chat_id);
             Ok(closed)

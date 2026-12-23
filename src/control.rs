@@ -2189,27 +2189,30 @@ impl ControlClient {
 
     /// Closes the conversation that ran as `chat_id` where it went when it
     /// changed accounts by itself, waiting for a move that is under way. One
-    /// the daemon moved nowhere is refused, and stays as it is. So is one the
-    /// move closed itself.
+    /// the daemon moved nowhere is refused, and stays as it is. Also returns
+    /// whether it was on its way: refused after that, it runs where it did.
     pub fn close_moved_chat(
         &mut self,
         chat_id: crate::model::TerminalId,
-    ) -> Result<(), ControlError> {
+    ) -> (Result<(), ControlError>, bool) {
+        let mut waited = false;
         let until = Instant::now() + RETAINED_CHAT_CLOSE_TIMEOUT;
         loop {
             let closed = self.request_with_deadline(
                 ClientRequest::ChatClose { chat_id },
                 Instant::now() + CHAT_CLOSE_TIMEOUT,
             );
-            return match closed {
+            let closed = match closed {
                 Ok(ServerResponse::ChatClosed { .. }) => Ok(()),
                 Ok(response) => Err(unexpected_response("a native chat close", &response)),
                 Err(error) if error.is_daemon_busy() && Instant::now() < until => {
+                    waited = true;
                     std::thread::sleep(MOVE_POLL);
                     continue;
                 }
                 Err(error) => Err(error),
             };
+            return (closed, waited);
         }
     }
 

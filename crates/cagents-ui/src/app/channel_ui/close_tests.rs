@@ -296,6 +296,94 @@ fn a_close_follows_a_conversation_that_changed_accounts() {
     fresh.join().unwrap();
 }
 
+/// A conversation about to change accounts is refused before its next process
+/// shows. The close waits for the move, whichever way that ends.
+#[test]
+fn a_close_waits_for_a_conversation_that_is_about_to_change_accounts() {
+    use crate::terminal::ipc::{
+        ClientRequest, ProtocolError, ProtocolErrorCode, ServerMessage, ServerResponse,
+    };
+    let source = captured_source();
+    let attach = ClientRequest::ChatAttach {
+        session: source.clone(),
+    };
+    let close = ClientRequest::ChatClose { chat_id: source.id };
+    let answer = |response| ServerMessage::Response { response };
+    let closed = || {
+        answer(ServerResponse::ChatClosed {
+            chat_id: source.id,
+            snapshot: Default::default(),
+        })
+    };
+    let unavailable = |message: &str, retryable| {
+        ServerMessage::Error(ProtocolError::new(
+            ProtocolErrorCode::TerminalUnavailable,
+            message,
+            retryable,
+        ))
+    };
+    let run = |after| {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("daemon.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut steps = vec![
+            (
+                ClientRequest::ChatList,
+                answer(listed(vec![source.clone()])),
+            ),
+            (
+                close.clone(),
+                ServerMessage::Error(ProtocolError::daemon_busy()),
+            ),
+        ];
+        steps.extend(after);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let first = vec![
+                    (
+                        ClientRequest::ChatList,
+                        answer(listed(vec![source.clone()])),
+                    ),
+                    (
+                        attach.clone(),
+                        unavailable("Native chat ownership is changing", true),
+                    ),
+                ];
+                answer_with(peer, &source, first);
+            });
+            scope.spawn(|| answer_with(listener.accept().unwrap().0, &source, steps));
+            close_sessions_through(
+                crate::control::ControlClient::from_stream(stream).unwrap(),
+                &socket,
+                &[CardKind::Chat(source.clone())],
+                OpenAgents::Keep,
+            )
+        })
+        .unwrap();
+    };
+    // The move ended the process the conversation arrived in, unseen.
+    run(vec![
+        (close.clone(), closed()),
+        (read_agents(), answer(model(Vec::new()))),
+    ]);
+    // The close took the move back, so the conversation closes where it was.
+    run(vec![
+        (
+            close.clone(),
+            unavailable("Client is not attached to this chat", false),
+        ),
+        (
+            attach.clone(),
+            answer(ServerResponse::ChatAttached {
+                session: source.clone(),
+                snapshot: Default::default(),
+            }),
+        ),
+        (close.clone(), closed()),
+    ]);
+}
+
 /// A saved conversation that no process runs under its old ID is closed where
 /// the daemon moved it. Another process of the same conversation is one the
 /// reader opened, or the original of a switch the daemon refused: giving that

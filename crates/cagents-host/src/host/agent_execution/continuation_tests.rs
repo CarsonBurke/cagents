@@ -853,6 +853,65 @@ fn a_close_that_does_not_wait_for_the_move_leaves_nothing_running() {
     assert_eq!(chat.prompts().len(), 1);
 }
 
+/// A close that asks again and again is told that the conversation is closed
+/// only once nothing of it runs, whatever the move is at: while the next
+/// process starts, while that is given its settings, and while the move ends
+/// it.
+#[test]
+fn a_conversation_on_its_way_is_never_closed_while_it_still_runs() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_on_its_way_is_never_closed_while_it_still_runs").is_some() {
+        return;
+    }
+    // Giving the next process its mode takes as long as the move allows.
+    let chat = Limited::held("1", |accounts, _| {
+        let home = accounts.other.resolved_home().unwrap();
+        std::fs::write(home.join("refuse-setting"), "set_permission_mode").unwrap();
+    });
+    chat.choose_mode(chat.chat.id, "plan");
+    let listed = chat.session(chat.chat.id);
+    chat.run_out();
+    let courier = chat.continuations();
+    eventually("the next process being ready", || {
+        chat.scan_unless_moving();
+        let successor = courier
+            .continuations()
+            .state()
+            .moving
+            .as_ref()
+            .and_then(|moving| moving.successor);
+        successor
+            .and_then(|successor| chat.host.chat_presentation().handle(successor))
+            .is_some_and(|handle| handle.is_ready())
+    });
+    let mut refused = 0;
+    eventually("the conversation closing", || {
+        // As the window does that lists it in its old process.
+        let _ = process_request(
+            &chat.host,
+            WINDOW,
+            ClientRequest::ChatAttach {
+                session: listed.clone(),
+            },
+        );
+        let close = ClientRequest::ChatClose {
+            chat_id: chat.chat.id,
+        };
+        match process_request(&chat.host, WINDOW, close) {
+            Ok(_) => {
+                assert_eq!(chat.running(), [], "closed after {refused} refusals");
+                true
+            }
+            Err(error) => {
+                assert_eq!(error.code, ProtocolErrorCode::DaemonBusy, "{error:?}");
+                refused += 1;
+                false
+            }
+        }
+    });
+    assert!(refused > 0, "the move was still under way");
+    assert_eq!(chat.prompts().len(), 1);
+}
+
 /// The window shows the next process before it is asked anything. An interrupt
 /// there stops the work just as one of the original does.
 #[test]

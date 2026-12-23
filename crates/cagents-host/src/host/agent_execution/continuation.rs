@@ -104,6 +104,9 @@ struct State {
     /// The process each moved conversation runs in, by the ones it had
     /// before. A close can still name one of those.
     arrived: BTreeMap<TerminalId, TerminalId>,
+    /// The processes moves arrived in and closed there, and when. Whoever
+    /// asked for that asks again how it went.
+    gone: BTreeMap<TerminalId, u64>,
 }
 
 impl State {
@@ -305,6 +308,15 @@ impl Continuations {
     /// Where a move that has ended took `chat`.
     fn arrived(&self, chat: TerminalId) -> Option<TerminalId> {
         self.state().arrived.get(&chat).copied()
+    }
+
+    /// Whether a move closed the process it took `chat` to.
+    fn closed_there(&self, chat: TerminalId) -> bool {
+        let state = self.state();
+        state
+            .arrived
+            .get(&chat)
+            .is_some_and(|arrived| state.gone.contains_key(arrived))
     }
 
     /// The person writes to `chat`. Returns whether it is on its way to
@@ -531,9 +543,9 @@ impl Continuations {
         state
             .written
             .retain(|id, _| presentation.handle(*id).is_some());
-        state
-            .arrived
-            .retain(|_, id| presentation.handle(*id).is_some());
+        state.gone.retain(|_, at| now < after(*at, 2 * CLOSE_WAIT));
+        let State { arrived, gone, .. } = &mut *state;
+        arrived.retain(|_, id| gone.contains_key(id) || presentation.handle(*id).is_some());
         for accounts in state.left.values_mut() {
             accounts.retain(|_, back| *back > now);
         }
@@ -730,9 +742,11 @@ impl Continuations {
                     courier.continuations().leave(chat, stop.turn);
                     give_up(&host, run);
                 }
-                let closes = courier.continuations().finish(chat, stop, &outcome);
-                if closes && let Some(successor) = &outcome.successor {
-                    close_arrived(&host, successor);
+                let mut closed = None;
+                while let Some(successor) =
+                    courier.continuations().finish(chat, stop, &outcome, closed)
+                {
+                    closed = Some(close_arrived(&host, successor));
                 }
                 ended.end(outcome.successor);
                 courier.wake();
@@ -746,17 +760,31 @@ impl Continuations {
         true
     }
 
-    /// Ends the move. Returns whether a close left the conversation's next
-    /// process to it. One that comes later is told of that process.
-    fn finish(&self, chat: TerminalId, stop: Stop, outcome: &Outcome) -> bool {
+    /// Ends the move, unless a close left it the conversation's next process
+    /// to end first, which this returns. `closed` says whether that worked.
+    /// Until then the conversation is still moving to whoever asks. A close
+    /// that comes later is told of that process.
+    fn finish<'a>(
+        &self,
+        chat: TerminalId,
+        stop: Stop,
+        outcome: &'a Outcome,
+        closed: Option<bool>,
+    ) -> Option<&'a chat::Session> {
         let mut state = self.state();
-        if let Some(successor) = &outcome.successor
-            && successor.id != chat
-        {
-            state.went_on(chat, successor.id);
-            state.arrived.insert(chat, successor.id);
+        if let Some(successor) = &outcome.successor {
+            if closed.is_none() && state.moving.as_ref().is_some_and(|moving| moving.ends) {
+                return Some(successor);
+            }
+            if successor.id != chat {
+                state.went_on(chat, successor.id);
+                state.arrived.insert(chat, successor.id);
+            }
+            if closed == Some(true) {
+                state.gone.insert(successor.id, now());
+            }
         }
-        let closes = state.moving.take().is_some_and(|moving| moving.ends);
+        state.moving = None;
         if let Some(followed) = state
             .stops
             .get_mut(&chat)
@@ -769,7 +797,7 @@ impl Continuations {
                 followed.next = Next::Settled;
             }
         }
-        closes
+        None
     }
 }
 
@@ -1420,7 +1448,7 @@ fn close(host: &SharedHost, chat: TerminalId, how: Ending) -> Option<Whereabouts
     let presentation = host.chat_presentation();
     if presentation
         .handle(chat)
-        .is_some_and(|handle| !handle.is_completed())
+        .is_some_and(|handle| !handle.is_completed() && !handle.is_read_only_history())
     {
         return None;
     }
@@ -1456,7 +1484,17 @@ pub(in crate::host) fn closed_wherever(
     chat: TerminalId,
 ) -> Result<Elsewhere, ProtocolError> {
     match close(host, chat, Ending::CloseThere) {
-        None => Ok(Elsewhere::No),
+        None => Ok(
+            if host
+                .services()
+                .mailbox()
+                .is_some_and(|courier| courier.continuations().closed_there(chat))
+            {
+                Elsewhere::Closed
+            } else {
+                Elsewhere::No
+            },
+        ),
         Some(Whereabouts {
             arrived: Some(session),
             moving: None,
@@ -1474,14 +1512,16 @@ pub(in crate::host) fn switched(host: &SharedHost, chat: TerminalId, successor: 
 }
 
 /// Closes `session`, where a conversation arrived that was closed on its way.
-fn close_arrived(host: &SharedHost, session: &chat::Session) {
+/// Returns whether it is closed.
+fn close_arrived(host: &SharedHost, session: &chat::Session) -> bool {
     let closed = mailbox::with_open_control(host, || {
         close_there(host, session).map_err(|error| error.message)
     })
     .unwrap_or_else(|| Err("the daemon is closing".into()));
-    if let Err(error) = closed {
+    if let Err(error) = &closed {
         tracing::warn!(successor = %session.id, %error, "a conversation closed on its way to another account still runs there");
     }
+    closed.is_ok()
 }
 
 fn close_there(host: &SharedHost, session: &chat::Session) -> Result<(), ProtocolError> {
