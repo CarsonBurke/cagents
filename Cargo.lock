@@ -1466,6 +1466,7 @@ dependencies = [
  "cagents-ui-kit",
  "libcosmic",
  "serde",
+ "tempfile",
  "tokio",
 ]
 

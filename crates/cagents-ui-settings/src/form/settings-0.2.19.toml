@@ -1,0 +1,94 @@
+schema_version = 3
+palette_recents = []
+max_hot_cards = 72
+hibernation_delay_ms = 12345
+focus_follows_mouse = false
+app_theme = "nord"
+ui_scale = 1.125
+terminal_line_height = 1.4
+terminal_scroll_speed = 1.1
+terminal_padding = 5.0
+terminal_scroll_size = 4
+terminal_cursor_style = "block"
+terminal_theme = "light"
+terminal_minimum_contrast = "high"
+terminal_font_size = 15.5
+terminal_font_family = "Fira Code"
+sidebar_width = 320.0
+inspector_width = 405.0
+default_column_fraction = 0.55
+terminal_scrollback_mib = 77
+link_open_destination = "system_default"
+link_open_gesture = "control_shift_click"
+pull_request_open_target = "link"
+managed_worktree_directory = "../worktrees/"
+notify_merged_worktrees = true
+worktree_sort = "alphabetical"
+sidebar_worktrees = "expanded"
+sidebar_worktrees_when_shown = "expanded"
+default_worktree_pane = "terminal"
+default_channel_pane = "terminal"
+editor_auto_save = false
+editor_font_family = "Iosevka"
+editor_font_size = 13.5
+confirm_multiline_paste = false
+browser_search_url = "https://example.com/search?q={query}"
+editor_wrap_lines = true
+editor_wrap_prose = false
+diff_hide_unchanged = false
+editor_syntax_theme = "ocean"
+confirm_terminal_close = false
+chat_enter_sends = false
+dictation_model = "parakeet-tdt-0.6b-v2"
+dictation_sends = true
+chat_expand_tool_groups = true
+chat_content_fraction = 0.8
+panes_side_by_side = 3
+show_status_bar = false
+account_usage_display = "used"
+context_usage_display = "left"
+show_worktree_changes_icons = false
+show_mentioned_pull_requests = true
+pull_request_copy_format = "markdown"
+inspector_open_by_default = false
+inspector_show_activity = true
+inspector_show_work = false
+relaunch_agents_on_upgrade = false
+resume_sessions_after_reboot = true
+credit_cagents_in_commits = true
+check_for_updates = false
+work_stale_after_days = 21
+candidates_enabled = false
+shortcut_defaults_revision = 10
+preference_defaults_revision = 4
+
+[composer_status_bar]
+branch = true
+account = false
+model = false
+permissions = false
+context = false
+cost = true
+schedule = true
+
+[keyboard_shortcuts]
+rename_pane = ["Ctrl+Alt+F8"]
+
+[notifications]
+enabled = false
+success = false
+failure = false
+waiting = false
+while_focused = true
+review_requests = false
+message_previews = true
+
+[confirmations]
+stop_working_chat = false
+
+[providers]
+codex = false
+
+[experiments]
+sidebar_checkouts = true
+workspace_view = true

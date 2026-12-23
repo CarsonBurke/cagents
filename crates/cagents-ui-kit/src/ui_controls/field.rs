@@ -142,8 +142,9 @@ fn appearance(status: Status, theme: &cosmic::Theme) -> cosmic::widget::text_inp
         border_color: match status {
             Status::Focused => design::accent_color(theme),
             Status::Error => design::destructive_color(theme),
-            Status::Hovered => design::mix(surface, on, 0.24),
-            Status::Active | Status::Disabled => design::hairline(theme),
+            Status::Hovered => design::field_edge_hovered(theme),
+            Status::Active => design::field_edge(theme),
+            Status::Disabled => design::hairline(theme),
         },
         label_color: on,
         placeholder_color: design::field_placeholder_color(theme),

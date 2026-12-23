@@ -81,6 +81,20 @@ class Repository(unittest.TestCase):
 
 
 class Exceptions(unittest.TestCase):
+    def test_install_exception_allows_only_the_published_page_and_command(self):
+        host = "".join(("chat", "gpt.com"))
+        accounts = Path("crates/cagents-ui/src/app/account_ui.rs")
+        command = f'"curl -fsSL https://{host}/codex/install.sh | sh"'
+        self.assertNotIn(host, guard.permitted(accounts, command, []))
+        for file, source in [
+            (Path("crates/cagents-ui/src/app/start_ui.rs"), command),
+            (accounts, f'"https://{host}/codex/install.sh"'),
+            (accounts, command.replace("install.sh", "usage")),
+            (accounts, command.replace("| sh", "| sh -s -- --token")),
+        ]:
+            with self.subTest(file=file, source=source):
+                self.assertIn(host, guard.permitted(file, source, []))
+
     def test_muse_sign_in_exception_allows_only_its_named_mentions(self):
         probe = Path("src/account/probe/inputs.rs")
         fixture = Path("tests/fixtures/fixture-acp.sh")

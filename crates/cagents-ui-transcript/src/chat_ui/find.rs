@@ -3,9 +3,9 @@
 use super::revised::Revised;
 use std::collections::{HashMap, HashSet};
 
-pub use crate::chat::find::{HIGHLIGHT_LIMIT, Pattern, matched_pattern_checked};
+pub use crate::chat::find::{HIGHLIGHT_LIMIT, Pattern, highlights, matched_pattern_checked};
 #[cfg(any(test, feature = "test-support"))]
-pub use crate::chat::find::{contains, first, highlights, ranges};
+pub use crate::chat::find::{contains, first, ranges};
 
 /// Save only choices changed by search. A manual toggle relinquishes search
 /// ownership before editing the visible choice, so closing search preserves it.

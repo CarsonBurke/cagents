@@ -7,7 +7,9 @@
 #
 # The first account is the provider's default. Its chat finishes one turn, and
 # the account runs out during the second. The second account has room, so the
-# chat goes on there.
+# chat goes on there. Then:
+#   waiting  the second account runs out as well, so the chat waits.
+#   kept     the person has it stay stopped.
 set -euo pipefail
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
 require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
@@ -101,3 +103,13 @@ send 'Now list the open questions.'
 # The turn, the move, and the turn it goes on with.
 sleep 20
 shot moved
+
+limits "$alternate" 100 1
+refresh
+send 'Then draft the first answer.'
+"$ne" drive wait 'Continues by itself' --timeout 45 >/dev/null
+shot waiting
+
+"$ne" drive click 'Don’t continue' >/dev/null
+"$ne" drive wait 'Continue by itself again' --timeout 20 >/dev/null
+shot kept

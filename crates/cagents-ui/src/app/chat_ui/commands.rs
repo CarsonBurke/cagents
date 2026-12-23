@@ -1691,6 +1691,11 @@ impl Runtime {
     /// and everything written after it, which cannot be sent ahead of it.
     /// Whether anything shown changed.
     pub(super) fn settle_commands(&mut self, snapshot: &Snapshot, items: bool) -> bool {
+        // A saved conversation can't say what became of a message the lost
+        // connection carried. The chat itself does once it is back.
+        if self.reads_saved_view() {
+            return false;
+        }
         let settled = self.commands.settle(snapshot, items);
         if settled.failed.is_empty() {
             return settled.changed;

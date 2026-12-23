@@ -192,7 +192,7 @@ JOBS = (
         Suite("lock holders", "tests/lock_holders.py", sources=("scripts/lock-holders", "scripts/script_loader.py")),
         Suite("native slots", "tests/native_slots.py", sources=("scripts/native_slots.py",)),
         Suite("memory limit", "tests/memory_capped.py", sources=("scripts/memory-capped", "scripts/script_loader.py")),
-        Suite("workload time limit", "tests/bounded.py", sources=("scripts/bounded",)),
+        Suite("workload time limit", "tests/bounded.py", sources=("scripts/bounded", "scripts/script_loader.py")),
         Suite("focused lib tests", "tests/test_lib.py",
               sources=("scripts/test-lib", "scripts/rust_modules.py", "scripts/cargo_build_layout.py",
                        "scripts/lane_manifest.py", "mise.toml", "scripts/build-disk-guard", "scripts/build-host",

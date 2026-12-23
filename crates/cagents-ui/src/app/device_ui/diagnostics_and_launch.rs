@@ -9,7 +9,7 @@ impl Cagents {
         let state = &self.device_ui;
         let device = crate::device::selected()
             .map(|device| device.name.as_str())
-            .unwrap_or("this device");
+            .unwrap_or("this computer");
         let enabled = !state.busy;
         let browse = state.can_browse();
         let visit = |path: PathBuf| enabled.then_some(Message::Device(Action::Visit(path)));

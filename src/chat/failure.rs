@@ -467,6 +467,9 @@ impl<'a> Failure<'a> {
         let reset = (kind == FailureKind::AccountLimit)
             .then(|| reported_reset(&signal))
             .flatten();
+        let retry = (kind == FailureKind::Capacity)
+            .then(|| reported_retry(&signal))
+            .flatten();
         let (mut summary, action) = match (kind, claude_login) {
             (FailureKind::Authentication, Some(login)) => {
                 (login.summary().to_owned(), login.action())
@@ -495,7 +498,8 @@ impl<'a> Failure<'a> {
             ),
             (FailureKind::Capacity, _) => (
                 format!("{name} is temporarily at capacity"),
-                "Try again in a few minutes.",
+                // How long it lasts is said only when the provider does.
+                "",
             ),
             (FailureKind::Connection, _) => (
                 format!("{name} connection was interrupted"),
@@ -537,6 +541,10 @@ impl<'a> Failure<'a> {
         if let Some(reset) = &reset {
             summary.push_str(" · resets ");
             summary.push_str(reset);
+        }
+        if let Some(retry) = &retry {
+            summary.push_str(" · try again ");
+            summary.push_str(retry);
         }
         let key = match &reset {
             // Distinct limits that happen to reset together stay distinct.
@@ -665,6 +673,51 @@ pub fn headline(message: &str) -> Cow<'_, str> {
         Some(said) => Cow::Owned(first_sentence(said)),
         None => Cow::Borrowed(first),
     }
+}
+
+/// Why a chat isn't connected, in a reader's words. What reports it is written
+/// for whoever fixes cagents, and stays under Details.
+pub fn connection_cause(provider: Provider, message: &str) -> Cow<'_, str> {
+    let program = provider.label();
+    let says = |part: &str| message.contains(part);
+    if says("Saved Claude history could not be opened without starting")
+        || says("Exact native chat not found")
+        || says("isn't running this conversation any more")
+    {
+        return format!(
+            "{program} stopped running for this chat. Send a message or press Reconnect to continue."
+        )
+        .into();
+    }
+    if says("The saved native conversation could not be reattached") {
+        return format!("{program} couldn't be rejoined. Nothing it was doing was started again.")
+            .into();
+    }
+    if says("Cannot join existing Codex daemon") {
+        return "Codex can't be reached for this chat.".into();
+    }
+    if let Some(failure) = Failure::parse(provider, message) {
+        return format!("{}.", failure.summary).into();
+    }
+    const OURS: &[&str] = &[
+        "actor",
+        "admission",
+        "attach",
+        "daemon",
+        "fixture",
+        "handshake",
+        "native",
+        "proof",
+        "protocol",
+        "provider",
+        "socket",
+    ];
+    let said = headline(message);
+    let lower = said.to_ascii_lowercase();
+    if said.is_empty() || OURS.iter().any(|word| lower.contains(word)) {
+        return format!("{program} couldn't be reached.").into();
+    }
+    said
 }
 
 /// The first sentence of a provider's prose, without a parenthesis that
@@ -844,6 +897,23 @@ pub fn account_wide_limit(summary: &str) -> bool {
         .split_once(' ')
         .and_then(|(_, text)| text.strip_suffix(" limit reached"))
         .is_some_and(|name| !name.is_empty() && !model_limit(name))
+}
+
+/// When a provider at capacity says to try again, in its words: "in 30
+/// seconds", "at 11:11 AM".
+fn reported_retry(message: &str) -> Option<String> {
+    const MARKER: &str = "try again ";
+    let lower = message.to_ascii_lowercase();
+    let at = ["try again in ", "try again at "]
+        .into_iter()
+        .filter_map(|marker| lower.find(marker))
+        .min()?;
+    let said = first_sentence(&message[at + MARKER.len()..]);
+    let said = said.trim_end_matches(['.', '!', '?']);
+    (said.chars().count() <= 64
+        && said.chars().any(|c| c.is_ascii_digit())
+        && !said.chars().any(char::is_control))
+    .then(|| said.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 /// Keep the actual provider message's reported clock/date/zone rather than
@@ -1374,6 +1444,61 @@ mod tests {
     }
 
     #[test]
+    fn capacity_gives_a_time_only_when_the_provider_does() {
+        for (message, summary) in [
+            (
+                "API Error: 529 overloaded_error",
+                "Claude is temporarily at capacity",
+            ),
+            (
+                "Server is overloaded. Please try again later.",
+                "Claude is temporarily at capacity",
+            ),
+            (
+                "Server is overloaded. Try again in 30 seconds.",
+                "Claude is temporarily at capacity · try again in 30 seconds",
+            ),
+            (
+                "Server is overloaded. Try again at 11:11 AM. Request 4.",
+                "Claude is temporarily at capacity · try again at 11:11 AM",
+            ),
+        ] {
+            let failure = Failure::parse(Provider::Claude, message).unwrap();
+            assert_eq!(failure.kind, FailureKind::Capacity);
+            assert_eq!(failure.summary, summary);
+            assert_eq!(failure.action, "");
+        }
+    }
+
+    #[test]
+    fn why_a_chat_is_not_connected_is_said_in_plain_words() {
+        for (provider, message, cause) in [
+            (
+                Provider::Claude,
+                "Saved Claude history could not be opened without starting a provider. Its exact conversation and draft are retained.",
+                "Claude Code stopped running for this chat. Send a message or press Reconnect to continue.",
+            ),
+            (
+                Provider::Codex,
+                "Cannot join existing Codex daemon at /run/example.socket: gone",
+                "Codex can't be reached for this chat.",
+            ),
+            (
+                Provider::Claude,
+                "The daemon returned an invalid retired input queue",
+                "Claude Code couldn't be reached.",
+            ),
+            (
+                Provider::Claude,
+                "The project folder no longer exists.",
+                "The project folder no longer exists.",
+            ),
+        ] {
+            assert_eq!(connection_cause(provider, message), cause);
+        }
+    }
+
+    #[test]
     fn equivalent_limits_share_reset_identity_without_losing_raw_diagnostics() {
         let a = "You've hit your limit · resets 1:30pm (America/Los_Angeles)\nrequest-id: first";
         let b = "API Error: rate_limit_error; resets at 1:30pm (America/Los_Angeles)\nrequest-id: second";
@@ -1679,7 +1804,8 @@ mod tests {
                 assert_eq!(failure.reset.as_deref(), reset);
                 assert_eq!(failure.details, raw);
                 assert_eq!(failure.details.as_ptr(), raw.as_ptr());
-                assert!(!failure.action.is_empty());
+                // A provider at capacity gives no time, so none is made up.
+                assert_eq!(failure.action.is_empty(), kind == FailureKind::Capacity);
                 if let Some(reset) = reset {
                     let plain = format!("You've hit your limit · resets {reset}");
                     assert_eq!(

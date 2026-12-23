@@ -53,17 +53,17 @@ pub(super) fn launch_description<'a>(
             .agent
             .model
             .as_deref()
-            .unwrap_or("Provider default"),
+            .unwrap_or("The agent's default"),
         definition
             .agent
             .reasoning_effort
             .as_deref()
-            .unwrap_or("Provider default"),
+            .unwrap_or("The agent's default"),
         definition
             .agent
             .permission_mode
             .as_deref()
-            .unwrap_or("Provider default"),
+            .unwrap_or("The agent's default"),
         match (definition.session_mode, definition.reuse_minutes) {
             (SessionMode::Fresh, _) => "Fresh".to_owned(),
             (SessionMode::Reuse, None) => "Reuse this automation's agent".to_owned(),
@@ -96,7 +96,7 @@ pub(super) fn launch_description<'a>(
     .spacing(space::S);
     if let Some(precheck) = &definition.precheck {
         column = column.push(crate::design::body(format!(
-            "Shell precheck ({} seconds):\n{}",
+            "Command to run first (up to {} seconds):\n{}",
             precheck.timeout_seconds, precheck.command
         )));
     }
@@ -322,17 +322,20 @@ pub fn draft_dialog_keep_id() -> widget::Id {
 pub fn draft_dialog_discard_id() -> widget::Id {
     widget::Id::new("dialog.automation-draft.discard")
 }
+/// The editor's first field: what the agent should do.
 pub fn draft_editor_focus_id() -> widget::Id {
-    widget::Id::new("automation-draft.name")
+    widget::Id::new("automation-draft.instructions")
 }
-pub(super) fn input<'a>(label: &'static str, value: &'a str, field: Field) -> Element<'a, Action> {
-    let input = crate::ui_controls::field::text(label, value)
+/// A field under its `label`, showing `example` while it is empty.
+pub(super) fn input<'a>(
+    label: &'static str,
+    example: impl Into<std::borrow::Cow<'a, str>>,
+    value: &'a str,
+    field: Field,
+) -> Element<'a, Action> {
+    let input = crate::ui_controls::field::text(example, value)
+        .name(label)
         .on_input(move |value| Action::Field(field, value));
-    let input = if matches!(field, Field::Name) {
-        input.id(draft_editor_focus_id())
-    } else {
-        input
-    };
     widget::column::with_children(vec![crate::design::caption(label).into(), input.into()])
         .spacing(space::XS)
         .into()
@@ -382,6 +385,77 @@ pub(super) fn span(calendar: &Calendar, first: u64, last: u64) -> String {
         (Some(first), Some(last)) => calendar.span(first, last),
         _ => "Unavailable time".into(),
     }
+}
+
+/// A time of day as the app writes one, and as [`parse_time`] reads it.
+pub(super) fn clock_time(hour: u8, minute: u8) -> String {
+    format!("{hour:02}:{minute:02}")
+}
+
+/// The hour and minute of a time of day as people type one: `9`, `9:30`,
+/// `09:30`, `9.30`, `21:30`, `9 pm` or `9:30 PM`.
+pub(super) fn parse_time(text: &str) -> Option<(u8, u8)> {
+    let text = text.trim().to_ascii_lowercase();
+    let half = |marks: [&str; 2]| marks.into_iter().find_map(|mark| text.strip_suffix(mark));
+    let (clock, afternoon) = if let Some(clock) = half(["am", "a.m."]) {
+        (clock, Some(false))
+    } else if let Some(clock) = half(["pm", "p.m."]) {
+        (clock, Some(true))
+    } else {
+        (text.as_str(), None)
+    };
+    let clock = clock.trim_end();
+    let (hour, minute) = clock.split_once([':', '.']).unwrap_or((clock, "00"));
+    let number = |digits: &str| {
+        digits
+            .bytes()
+            .all(|byte| byte.is_ascii_digit())
+            .then(|| digits.parse::<u8>().ok())
+            .flatten()
+    };
+    // "9:3" could be 9:03 or 9:30.
+    let minute = number(minute).filter(|value| minute.len() == 2 && *value < 60)?;
+    let hour = number(hour)?;
+    let hour = match afternoon {
+        None => Some(hour).filter(|hour| *hour < 24),
+        Some(afternoon) => (1..=12)
+            .contains(&hour)
+            .then_some(hour % 12 + if afternoon { 12 } else { 0 }),
+    }?;
+    Some((hour, minute))
+}
+
+/// The longest name suggested from instructions, in characters: about what a
+/// row of the automation list shows, and within
+/// [`crate::automations::MAX_NAME_BYTES`] whatever they are.
+const SUGGESTED_NAME: usize = 40;
+
+/// A name made of `line`, one line of an automation's instructions: its first
+/// sentence, without the marks of a Markdown heading or list, cut at a word
+/// when it is long. Empty for a line without words.
+pub(super) fn name_from(line: &str) -> String {
+    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = line.trim_start_matches(|mark: char| !mark.is_alphanumeric());
+    let sentence = [". ", "? ", "! "]
+        .into_iter()
+        .filter_map(|end| line.find(end))
+        .min()
+        .map_or(line, |end| &line[..end]);
+    let mut name = String::new();
+    for word in sentence.split(' ') {
+        if name.chars().count() + word.chars().count() >= SUGGESTED_NAME {
+            break;
+        }
+        if !name.is_empty() {
+            name.push(' ');
+        }
+        name.push_str(word);
+    }
+    if name.is_empty() {
+        name = sentence.chars().take(SUGGESTED_NAME).collect();
+    }
+    name.retain(|character| !character.is_control());
+    name.trim_end_matches(['.', ',', ':', ';', '!']).to_owned()
 }
 
 /// A schedule in words, as `Weekdays at 08:30`, naming its zone when that

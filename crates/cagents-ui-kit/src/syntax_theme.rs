@@ -2,9 +2,10 @@
 //!
 //! Every surface that colours code (the editor, diffs, chat code blocks,
 //! previews) takes its palette from [`syntect_theme`]. A built-in choice is
-//! one of syntect's bundled themes; Match app under a named app theme is
-//! generated from that theme's terminal palette, so code shares the colours
-//! the app and its terminals are drawn in.
+//! one of syntect's bundled themes. Match app under a named app theme is
+//! generated from that theme's terminal palette, and on any other light one
+//! from the Light terminal palette, so code shares the colours the app and
+//! its terminals are drawn in.
 
 use std::sync::{LazyLock, OnceLock};
 
@@ -17,7 +18,7 @@ use two_face::re_exports::syntect::{
 };
 
 use crate::settings::{AppTheme, SyntaxTheme};
-use crate::terminal::{TerminalPalette, ThemeColor};
+use crate::terminal::{TerminalPalette, TerminalTheme, ThemeColor};
 
 /// The syntect palette `theme` draws code in when the appearance is `dark`
 /// or light. Only Match app under System, Dark or Light differs between the
@@ -27,9 +28,10 @@ pub(crate) fn syntect_theme(theme: SyntaxTheme, dark: bool) -> &'static Theme {
     let name = match theme {
         SyntaxTheme::App(app) => match generated(app) {
             Some(theme) => return theme,
-            None => tone(dark),
+            None => return syntect_theme(SyntaxTheme::Auto, dark),
         },
-        SyntaxTheme::Auto => tone(dark),
+        SyntaxTheme::Auto if dark => "base16-ocean.dark",
+        SyntaxTheme::Auto => return light(),
         SyntaxTheme::SolarizedDark => "Solarized (dark)",
         SyntaxTheme::Mocha => "base16-mocha.dark",
         SyntaxTheme::Ocean => "base16-ocean.dark",
@@ -39,14 +41,12 @@ pub(crate) fn syntect_theme(theme: SyntaxTheme, dark: bool) -> &'static Theme {
     &BUNDLED.themes[name]
 }
 
-/// The bundled palette Match app takes for a tone when the app theme has no
-/// palette of its own.
-fn tone(dark: bool) -> &'static str {
-    if dark {
-        "base16-ocean.dark"
-    } else {
-        "InspiredGitHub"
-    }
+/// The palette Match app takes on a light appearance without a palette of its
+/// own. The bundled light one draws comments at 2.9:1 on white and calls at
+/// 3.1:1; a generated palette holds every colour to [`TEXT_CONTRAST`].
+fn light() -> &'static Theme {
+    static LIGHT: LazyLock<Theme> = LazyLock::new(|| from_palette(&TerminalTheme::Light.palette()));
+    &LIGHT
 }
 
 /// `app`'s generated palette, built the first time it is asked for. `None`
@@ -411,7 +411,6 @@ mod tests {
     use two_face::re_exports::syntect::{highlighting::Highlighter, parsing};
 
     use super::*;
-    use crate::terminal::TerminalTheme;
 
     /// The role a generated palette gives ANSI colour `index`.
     fn ansi_role(palette: &TerminalPalette, index: usize) -> Color {
@@ -435,11 +434,14 @@ mod tests {
         let iced = |color: Color| cosmic::iced::Color::from_rgb8(color.r, color.g, color.b);
         let mut checked = 0;
         for app in AppTheme::ALL {
-            let Some(terminal) = app.terminal_theme() else {
-                continue;
+            // Light has no palette of its own and takes the Light terminal's.
+            let terminal = match (app, app.terminal_theme()) {
+                (_, Some(terminal)) => terminal,
+                (AppTheme::Light, None) => TerminalTheme::Light,
+                (_, None) => continue,
             };
             let palette = terminal.palette();
-            let theme = syntect_theme(SyntaxTheme::App(app), palette.light);
+            let theme = syntect_theme(SyntaxTheme::App(app), !palette.light);
             let colours = theme
                 .scopes
                 .iter()
@@ -582,8 +584,8 @@ mod tests {
             bundled("base16-ocean.dark")
         );
         assert_eq!(
-            syntect_theme(SyntaxTheme::Auto, false).scopes.len(),
-            bundled("InspiredGitHub")
+            syntect_theme(SyntaxTheme::Auto, false).settings.background,
+            Some(color(TerminalTheme::Light.palette().background))
         );
         assert!(std::ptr::eq(
             syntect_theme(SyntaxTheme::Mocha, false),

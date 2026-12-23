@@ -3013,6 +3013,31 @@ fn a_hidden_pane_leaves_at_once_and_comes_back_as_it_was() {
     workspace.check_invariants().unwrap();
 }
 
+/// Wherever it stands, a pane that comes back has a slot to be drawn in from
+/// the first frame, laid out as wide as it will be, and no frame overlaps.
+#[test]
+fn a_pane_that_comes_back_is_drawn_from_the_first_frame() {
+    for place in 0..3 {
+        let mut workspace = workspace_with_widths(&[CardWidth::Fraction(0.5); 3], 1000.0);
+        let ids: Vec<_> = workspace.order().collect();
+        let back = ids[place];
+        workspace.focus(back).unwrap();
+        workspace.hide_card(back).unwrap();
+        while workspace.is_animating() {
+            workspace.tick(Duration::from_millis(16));
+        }
+        workspace.show_card(back).unwrap();
+        let settled = workspace.geometry().card(back).unwrap().width();
+        let first = workspace.projection(1000.0);
+        let pane = first.mounted.iter().find(|card| card.id == back).unwrap();
+        assert!(pane.width > 0.0 && pane.content_width >= settled - 1.0);
+        while workspace.is_animating() {
+            assert!(workspace.projection(1000.0).mounted_are_disjoint());
+            workspace.tick(Duration::from_millis(16));
+        }
+    }
+}
+
 /// A hidden pane reserves nothing: another pane's removal is requested
 /// and committed around it, and the hidden pane's own removal commits
 /// without bringing it back.

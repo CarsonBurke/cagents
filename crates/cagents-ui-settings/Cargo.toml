@@ -24,4 +24,5 @@ tokio = { workspace = true, features = ["signal"] }
 
 [dev-dependencies]
 cagents-ui-kit = { path = "../cagents-ui-kit", features = ["test-support"] }
+tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

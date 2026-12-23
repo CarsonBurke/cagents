@@ -85,6 +85,7 @@ impl Cagents {
     pub(super) fn accounts_surface_visible(&self) -> bool {
         self.settings.show_status_bar
             || self.accounts_pane_on_screen()
+            || self.start_page_lists_agents()
             || [Provider::Claude, Provider::Codex]
                 .into_iter()
                 .any(|provider| self.account_ui.chooses_account(provider))
@@ -134,6 +135,7 @@ impl Cagents {
             return false;
         }
         self.settings.show_status_bar
+            || self.start_page_lists_agents()
             || self
                 .workspace
                 .mounted_visibility()
@@ -196,7 +198,12 @@ impl Cagents {
         } else {
             Subscription::none()
         };
-        Subscription::batch([usage, logins])
+        let clock = if self.start_page_checking() {
+            cosmic::iced::time::every(CLOCK_TICK).map(|_| Message::AccountUi(Action::Clock))
+        } else {
+            Subscription::none()
+        };
+        Subscription::batch([usage, logins, clock])
     }
 
     /// Reads the registry - finishing, under its lock, any removal an earlier
@@ -214,8 +221,7 @@ impl Cagents {
         if crate::device::is_remote() {
             return self.load_device_accounts(crate::device_service::Operation::AccountsRead);
         }
-        self.account_ui.discovery_generation = self.account_ui.discovery_generation.wrapping_add(1);
-        let generation = self.account_ui.discovery_generation;
+        let generation = self.account_ui.begin_discovery();
         let store = self.account_ui.store.clone();
         let homes = self.account_ui.homes.clone();
         let cache = self.account_ui.cache.clone();
@@ -296,8 +302,20 @@ impl Cagents {
 
     /// Judges again, on the shell's `PATH`, which accounts have a CLI to ask,
     /// restoring what the cache has for any found only there.
-    pub(super) fn locate_accounts(&mut self) -> Task<Message> {
+    pub(in crate::app) fn locate_accounts(&mut self) -> Task<Message> {
         self.locate_accounts_for(None)
+    }
+
+    /// Looks whether an agent the person is installing is there yet, unless a
+    /// look is already under way: one begun over another would drop its
+    /// answer, and a slow device would never give one.
+    pub(in crate::app) fn watch_for_installed(&mut self) -> Task<Message> {
+        if self.account_ui.discovery_running.is_some() {
+            return Task::none();
+        }
+        let look = self.locate_accounts();
+        self.account_ui.discovery_running = Some(Discovery::Watching);
+        look
     }
 
     pub(super) fn locate_accounts_for(
@@ -312,8 +330,7 @@ impl Cagents {
         if crate::device::is_remote() {
             return self.load_device_accounts(crate::device_service::Operation::AccountsRefresh);
         }
-        self.account_ui.discovery_generation = self.account_ui.discovery_generation.wrapping_add(1);
-        let generation = self.account_ui.discovery_generation;
+        let generation = self.account_ui.begin_discovery();
         let owners = self.account_ui.discovery_owners();
         let accounts: Vec<Account> = self
             .account_ui
@@ -348,8 +365,7 @@ impl Cagents {
         &mut self,
         operation: crate::device_service::Operation,
     ) -> Task<Message> {
-        self.account_ui.discovery_generation = self.account_ui.discovery_generation.wrapping_add(1);
-        let generation = self.account_ui.discovery_generation;
+        let generation = self.account_ui.begin_discovery();
         cosmic::task::future(async move {
             let result =
                 tokio::task::spawn_blocking(move || {
@@ -542,6 +558,7 @@ impl Cagents {
     /// becoming unoccluded).
     pub(in crate::app) fn accounts_watching_regained(&mut self) -> Task<Message> {
         self.account_ui.focus_discovery_pending = true;
+        self.account_ui.look_again();
         let discovery = if crate::device::is_remote() {
             Task::none() // reload_registry already refreshes remote CLI presence.
         } else {
@@ -1504,12 +1521,18 @@ impl Cagents {
                 if generation != self.account_ui.discovery_generation {
                     return Task::none();
                 }
+                let watching =
+                    self.account_ui.discovery_running.take() == Some(Discovery::Watching);
                 let snapshot = match result {
                     Ok(snapshot) => *snapshot,
                     Err(error) => {
                         let requested = !self.account_ui.discovery_manual.is_empty();
                         self.account_ui.discovery_manual.clear();
                         self.account_ui.focus_discovery_pending = false;
+                        if watching && !requested {
+                            tracing::debug!(%error, "couldn't look for an agent on the device");
+                            return Task::none();
+                        }
                         self.status = Some(TransientNotice::failure(
                             Raised::asked_if(requested),
                             "Couldn't read the device's accounts. Try again.",
@@ -1596,6 +1619,10 @@ impl Cagents {
                 }
                 self.open_account_sign_in(&id, recipe)
             }
+            Action::Clock => {
+                self.account_ui.now_ms = now_ms();
+                Task::none()
+            }
             Action::SignInWorked(card) => self.sign_in_worked(card),
             Action::LeaveSignIn(card) => self.leave_sign_in(card),
             Action::SendAgainShown(card) => self.send_again_shown(card),
@@ -1618,6 +1645,7 @@ impl Cagents {
                 let now = now_ms();
                 let current_discovery = loaded.generation == self.account_ui.discovery_generation;
                 if current_discovery {
+                    self.account_ui.discovery_running = None;
                     self.account_ui.installed = loaded.installed;
                     self.account_ui.installed_provisional = loaded.provisional;
                 }
@@ -1667,7 +1695,7 @@ impl Cagents {
                     }
                 }
                 self.refresh_chat_drafts();
-                let drafts = self.move_drafts_off_missing_providers();
+                let drafts = self.move_drafts_off_unusable_providers();
                 let changed = owners_before != self.account_ui.discovery_owners();
                 let follow_up = if (current_discovery && loaded.provisional) || changed {
                     self.locate_accounts()
@@ -1692,6 +1720,7 @@ impl Cagents {
                     // A newer discovery is in flight and drains manual intent.
                     return Task::none();
                 }
+                self.account_ui.discovery_running = None;
                 if owners != self.account_ui.discovery_owners() {
                     // Accounts changed while this ran, so its result may
                     // describe a removed or replaced row. Ask again rather than
@@ -1705,7 +1734,7 @@ impl Cagents {
                 self.account_ui.restore(restored);
                 // With presence settled, so a moved draft picks its account
                 // as a new one would.
-                let drafts = self.move_drafts_off_missing_providers();
+                let drafts = self.move_drafts_off_unusable_providers();
                 Task::batch([self.probe_after_discovery(), drafts])
             }
             Action::ModelsRead(id, provider, listed) => {
@@ -1726,7 +1755,10 @@ impl Cagents {
             }
             Action::ProbeFinished(reply) => {
                 let probed = self.account_probed(reply);
-                Task::batch([probed, self.refresh_forecasts()])
+                // An answer can say that a new conversation's agent is signed
+                // out, or that another is ready.
+                let drafts = self.move_drafts_off_unusable_providers();
+                Task::batch([probed, drafts, self.refresh_forecasts()])
             }
             Action::OmpRead(history) => {
                 let now = now_ms();
@@ -2339,12 +2371,9 @@ impl Cagents {
                 }
                 Task::none()
             }
-            Action::Install(provider) => match install_url(provider) {
-                Some(link) => {
-                    self.open_clicked_link(url::Url::parse(link).expect("fixed install URL"))
-                }
-                None => Task::none(),
-            },
+            Action::Install(provider) => self.open_clicked_link(
+                url::Url::parse(install_url(provider)).expect("fixed install URL"),
+            ),
             Action::RenameCommit => {
                 let Some((id, draft)) = self.account_ui.table.rename.take() else {
                     return Task::none();
@@ -2930,6 +2959,13 @@ impl Cagents {
             .account(&account.id())
             .and_then(|state| state.reading_sign_in)
             .is_some_and(|since| now_ms().saturating_sub(since) < WAIT_MS)
+    }
+
+    /// Whether a sign-in to the account `id` is open.
+    pub(in crate::app) fn signing_in(&self, id: &AccountId) -> bool {
+        self.account_ui
+            .account(id)
+            .is_some_and(|state| self.account_sign_in_running(&state.account))
     }
 
     pub(in crate::app) fn account_sign_in_running(&self, account: &Account) -> bool {

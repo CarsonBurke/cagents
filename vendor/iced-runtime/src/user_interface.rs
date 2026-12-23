@@ -14,6 +14,8 @@ use crate::core::{
     Clipboard, Element, InputMethod, Layout, Rectangle, Shell, Size, Vector,
 };
 
+use std::panic::Location;
+
 /// A set of interactive graphical elements with a specific [`Layout`].
 ///
 /// It can be updated and drawn.
@@ -275,7 +277,7 @@ where
         let mut redraw_request = window::RedrawRequest::Wait;
         let mut animation_request = window::AnimationRequest::None;
         let mut input_method = InputMethod::Disabled;
-        let mut has_layout_changed = false;
+        let mut layout_invalidation = None;
         let viewport = Rectangle::with_size(self.bounds);
 
         let mut maybe_overlay = self
@@ -354,9 +356,10 @@ where
 
                         overlay = maybe_overlay.as_mut().unwrap();
 
+                        layout_invalidation = layout_invalidation
+                            .or(shell.layout_invalidation());
                         shell.revalidate_layout(|| {
                             layout = overlay.layout(renderer, bounds);
-                            has_layout_changed = true;
                         });
                     }
 
@@ -434,9 +437,9 @@ where
                     animation_request.min(shell.animation_request());
                 input_method.merge(shell.input_method());
 
+                layout_invalidation =
+                    layout_invalidation.or(shell.layout_invalidation());
                 shell.revalidate_layout(|| {
-                    has_layout_changed = true;
-
                     self.base = self.root.as_widget_mut().layout(
                         &mut self.state,
                         renderer,
@@ -499,7 +502,7 @@ where
                     redraw_request,
                     animation_request,
                     input_method,
-                    has_layout_changed,
+                    layout_invalidation,
                 }
             },
             event_statuses,
@@ -796,8 +799,9 @@ pub enum State {
         animation_request: window::AnimationRequest,
         /// The current [`InputMethod`] strategy of the user interface.
         input_method: InputMethod,
-        /// Whether the layout of the [`UserInterface`] has changed.
-        has_layout_changed: bool,
+        /// Where the layout of the [`UserInterface`] was first invalidated, if
+        /// it has changed.
+        layout_invalidation: Option<&'static Location<'static>>,
     },
 }
 
@@ -807,8 +811,22 @@ impl State {
         match self {
             State::Outdated => true,
             State::Updated {
-                has_layout_changed, ..
-            } => *has_layout_changed,
+                layout_invalidation,
+                ..
+            } => layout_invalidation.is_some(),
+        }
+    }
+
+    /// Returns where the layout of the [`UserInterface`] was first
+    /// invalidated, which names the widget that made the shell lay it out
+    /// again.
+    pub fn layout_invalidation(&self) -> Option<&'static Location<'static>> {
+        match self {
+            State::Outdated => None,
+            State::Updated {
+                layout_invalidation,
+                ..
+            } => *layout_invalidation,
         }
     }
 }

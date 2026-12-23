@@ -10,13 +10,13 @@ use crate::terminal_ipc::named::{
     ChatAutomations, ChatChildren, ChatFind, ChatFindReply, ChatLatest, ChatLatestReply,
     ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply,
     ChatRunningCommands, ChatRunningCommandsReply, ChatSent, ChatSentReply, ChatUnfinished,
-    ChatUnfinishedReply, MobileSession, MobileSessions, MobileSessionsV2, NamedEnvelope, Operation,
-    PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript, Recorded,
-    RecoverTerminal, RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply,
-    ResolveExistingChat, RoutingUsage, SessionListing, SessionListingV2, StartAgent,
-    StartAgentReply, TerminalHookActivity, UpdateInterruptionImpact, UsageReport, UsageReportReply,
-    WorkHolders, WorkHoldersReply, WorkShow, WorkShowReply, WorkspaceSequence,
-    WorkspaceSequenceReply,
+    ChatUnfinishedReply, LimitWaits, MobileSession, MobileSessions, MobileSessionsV2,
+    NamedEnvelope, Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply,
+    PrepareTerminalTranscript, Recorded, RecoverTerminal, RemoveAgentName, ReopenObservedProject,
+    ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage, SessionListing,
+    SessionListingV2, StartAgent, StartAgentReply, TerminalHookActivity, UpdateInterruptionImpact,
+    UsageReport, UsageReportReply, WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply,
+    WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 mod accounts;
@@ -191,6 +191,7 @@ fn dispatch(
         Some(ChatAccountRoute::CAPABILITY) => {
             accounts::route_chat(host, client_id, stream, frame, proof)
         }
+        Some(LimitWaits::CAPABILITY) => chats::limit_waits(host, client_id, frame, proof),
         Some(ChatChildren::CAPABILITY) => agents::chat_children(host, client_id, frame, proof),
         Some(crate::device_trust::Relay::CAPABILITY) => {
             device::relay(host, client_id, frame, proof)
@@ -208,6 +209,7 @@ fn dispatch(
         Some(CandidateList::CAPABILITY) => candidates::list(host, client_id, frame, proof),
         Some(CandidateItems::CAPABILITY) => candidates::items(host, client_id, frame, proof),
         Some(WorkHolders::CAPABILITY) => work::holders(host, client_id, frame, proof),
+        Some(WorkSentBack::CAPABILITY) => work::sent_back(host, client_id, frame, proof),
         Some(WorkShow::CAPABILITY) => work::show(host, client_id, frame, proof),
         Some(TerminalHookActivity::CAPABILITY) => {
             agents::hook_activity(host, client_id, frame, proof)

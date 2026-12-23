@@ -23,7 +23,7 @@ impl Runtime {
         }
         if self.warm.is_some()
             && self
-                .handle()
+                .reader()
                 .is_some_and(|handle| handle.resident_snapshot_with_clock().is_none())
         {
             // The client gave up the body it was keeping (a resync, or the
@@ -32,7 +32,7 @@ impl Runtime {
         }
         if self.warm.is_some()
             && !self.visible.load(Ordering::Relaxed)
-            && self.handle().is_some_and(|handle| {
+            && self.reader().is_some_and(|handle| {
                 handle
                     .resident_snapshot_with_clock()
                     .is_some_and(|(snapshot, _)| snapshot.generation != self.snapshot.generation)
@@ -49,14 +49,14 @@ impl Runtime {
         }
         if !self.presents() {
             if let Some((snapshot, clock)) = self
-                .handle()
+                .reader()
                 .and_then(|handle| handle.hidden_snapshot_with_clock())
             {
                 self.install_snapshot(snapshot, clock);
             }
             return;
         }
-        let Some(handle) = self.handle() else {
+        let Some(handle) = self.reader() else {
             return;
         };
         if let Some((snapshot, source_clock)) = handle.resident_snapshot_with_clock() {
@@ -75,6 +75,7 @@ impl Runtime {
         mut snapshot: Arc<Snapshot>,
         source_clock: Option<chat::client::SourceClock>,
     ) {
+        snapshot = self.over_saved_view(snapshot);
         // Hidden publications number new children too, so a child keeps the
         // number it first appeared with for as long as it stays listed.
         self.child_ordinals.observe(&snapshot.subagents);
@@ -382,7 +383,7 @@ impl Runtime {
             if let Some((same_order, old, next, old_sources, next_sources)) = rows
                 && (same_order || follows_latest && row_owners::is_tail_extension(old, next))
             {
-                let handle = self.handle().cloned();
+                let handle = self.reader().cloned();
                 self.row_owners.observe(
                     old,
                     next,

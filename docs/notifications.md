@@ -20,7 +20,7 @@ attention and report which conversation is being viewed; opening a notice uses
 its exact session, review or automation identity.
 
 By default, desktop notifications show the provider and folder with a concise
-outcome. In Settings → Notifications, **Show message previews** opts in to the
+outcome. In Settings → Notifications, **Show what was said** opts in to the
 conversation name and a short response, question, approval request or error
 excerpt. These details may be visible on a shared or locked screen. Disabling
 previews hides excerpts in the app, withdraws rich desktop notices and attempts to
@@ -119,7 +119,7 @@ server uses its own logging, retention and forwarding configuration.
 
 Use `cagents mobile notify set --detail titles` to send the available
 conversation title above the generic text. This uses titles from the
-attention ledger when **Show message previews** is enabled for desktop
+attention ledger when **Show what was said** is enabled for desktop
 notifications. A title can come from a bounded label based on the first
 message. Alerts use generic text when a title is unavailable. The relay receives
 no separate message excerpts, request contents or workspace paths.

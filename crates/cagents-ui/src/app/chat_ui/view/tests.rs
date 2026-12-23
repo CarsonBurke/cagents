@@ -3888,11 +3888,15 @@ fn selected_child_find_navigation_resolves_real_scoped_widget_anchors() {
         .into_iter()
         .map(|(child, id)| chat::Subagent {
             id: child.into(),
-            // What follows it moves it off the screen, so Find scrolls.
-            items: std::iter::once(item(id, "child needle"))
-                .chain((0..3).map(|index| {
-                    item(&format!("after-{index}"), &"More words follow. ".repeat(55))
-                }))
+            // Long messages on both sides keep it off the screen, so Find scrolls.
+            items: (0..12)
+                .map(|index| {
+                    if index == 6 {
+                        item(id, "child needle")
+                    } else {
+                        item(&format!("other-{index}"), &"Other words. ".repeat(80))
+                    }
+                })
                 .map(Arc::new)
                 .collect(),
             ..native_child_fixture()
@@ -3935,6 +3939,7 @@ fn selected_child_find_navigation_resolves_real_scoped_widget_anchors() {
             ) {
                 if let Some(policy) = state.downcast_mut::<virtualized::PlaceholderPolicy>() {
                     policy.visit = false;
+                    policy.wanted = Some(self.expected.clone());
                 }
             }
             fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
@@ -3953,7 +3958,7 @@ fn selected_child_find_navigation_resolves_real_scoped_widget_anchors() {
         );
         assert_eq!(
             anchors.count, 1,
-            "actual selected child widget owns its Find anchor"
+            "the selected child's row owns its Find anchor"
         );
         executor.block_on(async {
             let mut stream = iced::runtime::task::into_stream(task)
@@ -5125,6 +5130,71 @@ fn native_app_reader_survives_cold_source_placeholder_until_actual_preparation_c
         (actual - expected).abs() <= 1.0,
         "actual App/native Tree restored {actual} instead of {expected}"
     );
+}
+
+/// Everything the frame's accessibility tree says.
+fn reader_says(frame: &ReaderFrame<'_>) -> String {
+    let tree = frame.element.as_widget().a11y_nodes(
+        iced::advanced::Layout::new(&frame.node),
+        frame.tree,
+        iced::mouse::Cursor::Unavailable,
+    );
+    a11y_nodes(&tree)
+        .filter_map(|node| node.node().value().or(node.node().label()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn redraw_at(frame: &mut ReaderFrame<'_>, now: std::time::Instant) {
+    drop(frame.update(
+        iced::Event::Window(iced::window::Event::RedrawRequested(now)),
+        iced::mouse::Cursor::Unavailable,
+    ));
+}
+
+#[test]
+fn a_conversation_opened_for_the_first_time_shows_its_messages_together() {
+    let mut reader = NativeReader::new(&[]);
+    // The pane is on screen before any of the conversation arrives.
+    drop(reader.fresh_frame());
+    reader.publish(|snapshot| {
+        snapshot.items = vec![
+            Arc::new(said("asked", chat::Role::User, "Read it to me")),
+            Arc::new(cold_rich()),
+        ];
+    });
+    assert!(reader.runtime().cache["cold-rich"].placeholder);
+
+    let opened = std::time::Instant::now();
+    let mut frame = reader.frame();
+    redraw_at(&mut frame, opened);
+    let blank = reader_says(&frame);
+    assert!(!blank.contains("Loading"), "{blank}");
+    assert!(!blank.contains("Read it to me"), "{blank}");
+    redraw_at(&mut frame, opened + scroll::LOADING_LABEL_DELAY);
+    let waiting = reader_says(&frame);
+    assert_eq!(waiting.matches("Loading").count(), 1, "{waiting}");
+    assert!(waiting.contains(scroll::LOADING_LABEL), "{waiting}");
+    drop(frame);
+
+    reader.drain();
+    let mut frame = reader.frame();
+    redraw_at(&mut frame, opened + 2 * scroll::LOADING_LABEL_DELAY);
+    let shown = reader_says(&frame);
+    assert!(!shown.contains("Loading"), "{shown}");
+    assert!(shown.contains("Reading paragraph 0079"), "{shown}");
+}
+
+#[test]
+fn an_answer_that_arrives_while_read_hides_nothing() {
+    let mut reader = NativeReader::new(&[said("asked", chat::Role::User, "Read it to me")]);
+    reader.drain();
+    drop(reader.fresh_frame());
+    reader.publish(|snapshot| snapshot.items.push(Arc::new(cold_rich())));
+    assert!(reader.runtime().cache["cold-rich"].placeholder);
+    let frame = reader.frame();
+    let shown = reader_says(&frame);
+    assert!(shown.contains("Read it to me"), "{shown}");
 }
 
 // Task::batch wraps even zero effects in Some(empty stream). Observe the
@@ -7184,6 +7254,7 @@ fn lay_out_with_status_bar(
         true,
         None,
         Vec::new(),
+        None,
         1.0,
     );
     let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 700.0));

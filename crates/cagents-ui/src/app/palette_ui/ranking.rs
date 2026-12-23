@@ -214,6 +214,7 @@ fn command_names(command: Command) -> &'static [&'static str] {
         Command::OpenSettings => &["settings", "preferences", "options", "configuration"],
         Command::OpenWorktrees => &["worktrees"],
         Command::OpenCandidates => &["candidates"],
+        Command::EndChat => &["stop agent", "kill", "quit chat", "terminate"],
         Command::ReopenPane => &["reopen", "undo close", "restore pane"],
         Command::NewTerminal => &["terminal", "shell", "console", "command line"],
         Command::NewEditor => &["editor", "open editor"],
@@ -251,6 +252,7 @@ fn page_names(page: SettingsCategory) -> &'static [&'static str] {
             &["settings", "shortcuts", "keyboard shortcuts", "keybindings"]
         }
         SettingsCategory::Accounts => &["settings", "default account"],
+        SettingsCategory::Projects => &["settings", "worktrees", "source control"],
         SettingsCategory::Experimental => &["settings", "experiments"],
         SettingsCategory::About => &["settings", "version", "updates", "release notes"],
     }

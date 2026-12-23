@@ -1147,6 +1147,7 @@ fn automation_list_reads_views_then_search_then_rows_at_every_width() {
     // With nothing to filter, the pane offers no field and says so.
     let empty = Outline::of(
         &State {
+            has_targets: true,
             list_status: ListStatus::Loaded,
             ..Default::default()
         },
@@ -2020,11 +2021,15 @@ fn an_empty_list_is_not_claimed_while_reading_or_after_a_failed_read() {
             result: std::sync::Arc::new(Err(error.into())),
         });
     };
-    let loaded = State {
+    let mut loaded = State {
+        has_targets: true,
         list_status: ListStatus::Loaded,
         ..Default::default()
     };
     assert!(says(&loaded, "No automations yet"));
+    // The built-in ones arrive with the first project.
+    loaded.has_targets = false;
+    assert!(says(&loaded, "Open a project to use automations"));
     // An alert opening its run before any list has been read.
     let mut state = State {
         pending: Some((1, Pending::ViewRun)),
@@ -2785,6 +2790,128 @@ fn a_new_automation_saves_with_its_agent_visible_by_default() {
     assert_eq!(definition.visibility, Some(Visibility::Headfull));
 }
 
+/// One field takes a time the ways people type one, and refuses one that
+/// could mean two times.
+#[test]
+fn a_time_is_read_as_people_type_it() {
+    for (typed, time) in [
+        ("9", (9, 0)),
+        ("9:30", (9, 30)),
+        (" 09:30 ", (9, 30)),
+        ("9.30", (9, 30)),
+        ("21:30", (21, 30)),
+        ("0:05", (0, 5)),
+        ("9 pm", (21, 0)),
+        ("9:30PM", (21, 30)),
+        ("9:30 a.m.", (9, 30)),
+        ("12 am", (0, 0)),
+        ("12:15 pm", (12, 15)),
+    ] {
+        assert_eq!(parse_time(typed), Some(time), "{typed:?}");
+    }
+    for typed in [
+        "", "pm", ":30", "9:", "9:3", "9:60", "24:00", "13 pm", "0 am", "+9", "nine", "9:30:00",
+    ] {
+        assert_eq!(parse_time(typed), None, "{typed:?}");
+    }
+    for (hour, minute) in [(0, 0), (9, 5), (23, 59)] {
+        assert_eq!(parse_time(&clock_time(hour, minute)), Some((hour, minute)));
+    }
+}
+
+#[test]
+fn a_typed_time_is_saved_for_every_schedule_that_has_one() {
+    let (mut state, _) = editing(None, None);
+    state.update(Action::Field(Field::Time, "6:45 pm".into()));
+    let pattern = |state: &State| {
+        let schedule = state.draft.as_ref().unwrap().schedule();
+        schedule.map(|schedule| schedule.pattern)
+    };
+    let (hour, minute) = (18, 45);
+    for (index, expected) in [
+        (1, SchedulePattern::Daily { hour, minute }),
+        (2, SchedulePattern::Weekdays { hour, minute }),
+        (
+            3,
+            SchedulePattern::Weekly {
+                weekday: 1,
+                hour,
+                minute,
+            },
+        ),
+    ] {
+        state.update(Action::Schedule(index));
+        assert_eq!(pattern(&state), Ok(expected));
+    }
+    state.update(Action::Field(Field::Time, "later".into()));
+    assert_eq!(
+        pattern(&state),
+        Err("Enter a time, such as 9:30 or 21:30".into())
+    );
+    // An hourly schedule has a minute and no time of day.
+    state.update(Action::Schedule(0));
+    state.update(Action::Field(Field::Minute, "15".into()));
+    assert_eq!(pattern(&state), Ok(SchedulePattern::Hourly { minute: 15 }));
+}
+
+#[test]
+fn a_name_is_suggested_from_how_the_instructions_begin() {
+    for (line, name) in [
+        (
+            "Summarize what changed overnight.",
+            "Summarize what changed overnight",
+        ),
+        ("## Check the build. Then report.", "Check the build"),
+        ("- Is main green? If not, say why.", "Is main green"),
+        ("Bump  1.2 to 1.3", "Bump 1.2 to 1.3"),
+        ("***", ""),
+        ("", ""),
+        (
+            "Read every open pull request and tell me which of them can merge",
+            "Read every open pull request and tell me",
+        ),
+    ] {
+        assert_eq!(name_from(line), name, "{line:?}");
+    }
+    let unbroken = "\u{1f980}a\u{1f980}".repeat(200);
+    assert!(name_from(&unbroken).len() <= crate::automations::MAX_NAME_BYTES);
+}
+
+/// The name can be left alone; a typed one is kept.
+#[test]
+fn a_new_automation_is_named_from_its_instructions_unless_one_is_typed() {
+    let (mut state, _) = editing(None, None);
+    state.update(Action::CancelEdit);
+    state.update(Action::New);
+    state.update(Action::Provider(1));
+    state.update(Action::Field(Field::Timezone, "UTC".into()));
+    let save = |state: &State| {
+        let draft = state.draft.as_ref().unwrap();
+        draft.definition(&state.models).map(|saved| saved.name)
+    };
+    assert_eq!(save(&state), Err("Say what the agent should do".into()));
+    state.update(Action::Prompt(text_editor::Action::Edit(
+        text_editor::Edit::Paste(std::sync::Arc::new(
+            "\nTriage new issues. Label each.".into(),
+        )),
+    )));
+    assert_eq!(save(&state).as_deref(), Ok("Triage new issues"));
+    state.update(Action::Field(Field::Name, " Triage ".into()));
+    assert_eq!(save(&state).as_deref(), Ok("Triage"));
+}
+
+/// What the agent should do comes first, then when, then where, at any width.
+#[test]
+fn the_form_asks_what_then_when_then_where() {
+    let (state, _) = editing(None, None);
+    for width in [560.0, 1200.0] {
+        let outline = Outline::of(&state, width, 2400.0);
+        let [what, when, place] = ["What", "When", "Where"].map(|title| outline.text(title));
+        assert!(what.y < when.y && what.x == when.x, "{width}");
+        assert!(when.y < place.y || when.x < place.x, "{width}");
+    }
+}
+
 #[test]
 fn editing_visibility_tracks_unsaved_changes_and_saves_the_selected_mode() {
     for (saved, show, expected) in [
@@ -3139,7 +3266,7 @@ fn absent_saved_account_cannot_silently_switch_to_a_default() {
         draft
             .definition(&Models::new())
             .unwrap_err()
-            .contains("explicit provider account")
+            .contains("Choose an account")
     );
 }
 

@@ -1,5 +1,8 @@
 use super::*;
-use crate::work_ui::{Action, BoardVersion, Effect, Watch};
+use crate::{
+    work::{Scope, holders::SentBack},
+    work_ui::{Action, BoardVersion, Effect, Watch},
+};
 use cagents_work_client as work_client;
 use cosmic::iced::futures::SinkExt;
 use std::sync::Condvar;
@@ -166,10 +169,18 @@ impl Cagents {
                 Ok(url) if matches!(url.scheme(), "https" | "http") => self.open_clicked_link(url),
                 _ => Task::none(),
             },
+            Effect::OpenFolder => {
+                self.dispatch(Message::Sidebar(SidebarAction::OpenRepositoryPicker))
+            }
             // Session links find the session in whichever window shows it.
             Effect::FocusSession(session) => {
                 self.handle_chat_ui(chat_ui::Action::OpenSession(session.to_string()))
             }
+            Effect::StartAgent {
+                project,
+                number,
+                worktree,
+            } => self.draft_agent_for(&project, number, worktree),
             Effect::Copy(text) => {
                 chat_ui::invalidate_copy_intent();
                 self.status = Some(TransientNotice::success(
@@ -179,6 +190,55 @@ impl Cagents {
                 iced::clipboard::write(text).map(cosmic::Action::App)
             }
         }
+    }
+
+    /// Drafts a chat to take over pull request `number` of `project` from an
+    /// agent the person closed: in its worktree's channel, or else in a new
+    /// channel of the project. Nothing starts until the person sends it.
+    pub(super) fn draft_agent_for(
+        &mut self,
+        project: &Path,
+        number: u64,
+        worktree: Option<PathBuf>,
+    ) -> Task<Message> {
+        let mut text = format!(
+            "Pull request #{number} needs work and its agent is closed. Read its conflicts, failed checks and reviews on GitHub, put them right and push."
+        );
+        let (directory, shown) = if let Some(path) = worktree {
+            let (opened, shown) = self.open_checkout(path, false, DurableChange::Content);
+            if !opened {
+                return shown;
+            }
+            let directory = self.active_workspace.clone().expect("opened checkout");
+            (directory, shown)
+        } else {
+            let Some((id, checkout)) = self
+                .sidebar_model
+                .projects
+                .iter()
+                .find(|candidate| candidate.repository == project)
+                .map(|project| (project.id, worktree_ui::project_main_checkout(project)))
+            else {
+                self.status = Some(TransientNotice::warning(
+                    Raised::Asked,
+                    "Open the pull request's project here to start an agent for it.",
+                ));
+                return Task::none();
+            };
+            let Some(channel) = self.create_channel(id, String::new(), Default::default(), None)
+            else {
+                return Task::none();
+            };
+            let shown = self.show_channel(channel, DurableChange::Navigation);
+            if self.durable.active_channel != Some(channel) {
+                return shown;
+            }
+            // The project's own checkout is the person's.
+            text.push_str(" Work in a worktree of its own.");
+            (checkout, shown)
+        };
+        let drafted = self.draft_native_thread_at(directory, &text);
+        Task::batch([shown, drafted])
     }
 }
 
@@ -339,32 +399,49 @@ fn watch(
         state.hangup = Some(handle);
     }
     let daemon = Arc::new(client.proof().clone());
-    let (mut revision, board) = work_client::watch_work(&mut client).map_err(format_error)?;
+    let send = |watch| {
+        sender
+            .send_blocking(watch)
+            .map_err(|_| "the Work pane closed".to_owned())
+    };
+    let (mut revision, mut board) = work_client::watch_work(&mut client).map_err(format_error)?;
     *delivered = true;
-    sender
-        .send_blocking(Watch::Board {
+    let mut first = true;
+    let mut told = None;
+    loop {
+        send(Watch::Board {
             version: BoardVersion {
                 daemon: daemon.clone(),
                 revision,
             },
             board: Arc::new(board),
-            first: true,
-        })
-        .map_err(|_| "the Work pane closed".to_owned())?;
-    loop {
-        let (next, board) =
+            first,
+        })?;
+        first = false;
+        // The daemon sends the board again when this changes.
+        let sent_back = read_sent_back(&mut client).map_err(format_error)?;
+        if told.as_ref() != Some(&sent_back) {
+            send(Watch::SentBack(sent_back.clone()))?;
+            told = Some(sent_back);
+        }
+        (revision, board) =
             work_client::next_work_board(&mut client, revision).map_err(format_error)?;
-        revision = next;
-        sender
-            .send_blocking(Watch::Board {
-                version: BoardVersion {
-                    daemon: daemon.clone(),
-                    revision,
-                },
-                board: Arc::new(board),
-                first: false,
-            })
-            .map_err(|_| "the Work pane closed".to_owned())?;
+    }
+}
+
+/// What became of the problems of the board's pull requests. A daemon that
+/// predates sending them back, or refuses to say, takes only this from the
+/// board, not the board itself.
+fn read_sent_back(
+    client: &mut crate::control::ControlClient,
+) -> Result<Vec<SentBack>, crate::control::ControlError> {
+    match client.work_sent_back(Scope::All) {
+        Ok(sent_back) => Ok(sent_back.unwrap_or_default()),
+        Err(error @ crate::control::ControlError::Remote { .. }) => {
+            tracing::debug!(%error, "what became of pull requests' problems can't be read");
+            Ok(Vec::new())
+        }
+        Err(error) => Err(error),
     }
 }
 

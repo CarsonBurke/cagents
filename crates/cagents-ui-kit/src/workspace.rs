@@ -22,6 +22,8 @@ const SETTLE_DISTANCE: f32 = 0.5;
 const SETTLE_SPEED: f32 = 30.0;
 const SCROLL_SYNC_EPSILON: f32 = 0.5;
 const LAYOUT_DURATION: Duration = Duration::from_millis(220);
+/// How far in the slide of a pane that comes back starts.
+const FIRST_FRAME: Duration = Duration::from_millis(16);
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
@@ -1849,14 +1851,14 @@ impl Workspace {
             self.pending_widget_focus = None;
         }
         self.rebuild_geometry();
-        self.slide_from(previous, previous_camera);
+        self.slide_from(previous, previous_camera, Duration::ZERO);
         self.reveal_focused();
         Ok(self.refresh_visibility(false))
     }
 
     /// Animates the strip from `previous` to its current geometry, each pane
     /// moving from where it was drawn. `camera` is where the camera stood.
-    fn slide_from(&mut self, previous: StripGeometry, camera: Camera) {
+    fn slide_from(&mut self, previous: StripGeometry, camera: Camera, elapsed: Duration) {
         if self.cards.is_empty() || self.viewport_width <= 0.0 {
             return;
         }
@@ -1883,7 +1885,7 @@ impl Workspace {
                     .collect(),
             ),
             geometry: self.geometry.clone(),
-            elapsed: Duration::ZERO,
+            elapsed,
         };
         Self::interpolate_layout(
             &mut transition,
@@ -1939,7 +1941,7 @@ impl Workspace {
             self.pending_widget_focus = successor;
         }
         self.rebuild_geometry();
-        self.slide_from(previous, camera);
+        self.slide_from(previous, camera, Duration::ZERO);
         self.reveal_focused();
         // Its slot may still meet the viewport; what is mounted changes anyway.
         self.visibility_bands = None;
@@ -1959,7 +1961,11 @@ impl Workspace {
             self.pending_widget_focus = Some(id);
         }
         self.rebuild_geometry();
-        self.slide_from(previous, camera);
+        // It had no width while hidden, and a pane is mounted only with some:
+        // its slide starts a frame in. Like a new pane's, its contents are
+        // laid out at their full width meanwhile.
+        self.slide_from(previous, camera, FIRST_FRAME);
+        self.opening.insert(id);
         self.reveal_focused();
         self.visibility_bands = None;
         Some(self.refresh_visibility(false))

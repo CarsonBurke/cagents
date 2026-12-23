@@ -1928,6 +1928,7 @@ impl Cagents {
                 session: replacement.clone(),
                 disconnect: None,
                 upgrade_committed: false,
+                upgrade_unsaved: false,
                 resume_committed: false,
                 shared_attachment: None,
                 reopening_admission: None,

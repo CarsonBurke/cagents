@@ -34,6 +34,10 @@ forms. Arbitrary local/remote file-document editors remain a separate gap: they
 need a document projection that avoids serializing large files on each tree
 update and does not truncate offsets silently.
 
+A comparison is a read-only document with one Tab stop. Its drawn lines are its
+children and the caret's line is its active descendant, so moving the caret
+reads the line. The caret's column and the selection are not published yet.
+
 ## Qualification
 
 Source fixtures exercise mounted Unicode fields, secret/private non-disclosure,

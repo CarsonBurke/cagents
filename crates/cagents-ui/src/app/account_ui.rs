@@ -30,15 +30,26 @@ static NEXT_ACCOUNT_OWNER: AtomicU64 = AtomicU64::new(1);
 
 use super::*;
 
-/// Where to install a provider's CLI, for one that publishes it.
-pub(super) fn install_url(provider: Provider) -> Option<&'static str> {
+/// Where a provider says how to install its CLI.
+pub(super) fn install_url(provider: Provider) -> &'static str {
     match provider {
-        Provider::Claude => Some("https://code.claude.com/docs/en/setup"),
-        Provider::Codex => Some("https://developers.openai.com/codex/cli/"),
-        Provider::Omp => Some("https://github.com/can1357/oh-my-pi"),
-        Provider::Antigravity => Some("https://antigravity.google/"),
-        // Meta distributes Muse only to its employees.
-        Provider::Muse => None,
+        Provider::Claude => "https://code.claude.com/docs/en/setup",
+        Provider::Codex => "https://developers.openai.com/codex/cli/",
+        Provider::Omp => "https://github.com/can1357/oh-my-pi",
+        Provider::Antigravity => "https://antigravity.google/docs/cli/install",
+        Provider::Muse => "https://dev.meta.ai/docs/muse-code",
+    }
+}
+
+/// The command each provider publishes for installing its CLI on Linux and
+/// macOS, for the person to run themselves.
+pub(super) fn install_command(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Claude => "curl -fsSL https://claude.ai/install.sh | bash",
+        Provider::Codex => "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+        Provider::Omp => "curl -fsSL https://omp.sh/install | sh",
+        Provider::Antigravity => "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+        Provider::Muse => "curl -fsSL https://dev.meta.ai/install.sh | bash",
     }
 }
 #[cfg(test)]
@@ -66,6 +77,7 @@ use crate::settings::AccountUsageDisplay;
 mod actions;
 mod address_display;
 mod forecast;
+mod readiness;
 pub(super) mod resets;
 mod sign_in_return;
 pub(super) use sign_in_return::{SignInEnd, sign_in_name};
@@ -73,6 +85,7 @@ mod status_bar;
 mod table;
 mod views;
 use address_display::AddressDisplay;
+pub(super) use readiness::Readiness;
 #[cfg(test)]
 pub(super) use table::tests as table_tests;
 #[cfg(test)]
@@ -112,6 +125,9 @@ const TICK: Duration = Duration::from_secs(60);
 /// ended. The check reads only this window's own state; the CLI is asked
 /// who it signed in as once, when the terminal ends.
 const LOGIN_TICK: Duration = Duration::from_secs(1);
+/// How often the clock moves while the start page shows an agent being
+/// checked.
+const CLOCK_TICK: Duration = Duration::from_secs(1);
 /// How long live figures wait before they are written to the cache, so a
 /// conversation reporting on every response rewrites the file at most this
 /// often.
@@ -138,6 +154,15 @@ pub(super) fn account_popover_width() -> f32 {
     crate::ui_controls::scrolling_width(POPOVER_WIDTH)
 }
 
+/// Whom a read of the accounts and their CLIs answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Discovery {
+    Asked,
+    /// The start page looks for an agent being installed again and again. A
+    /// look that fails is followed by another, so it says nothing.
+    Watching,
+}
+
 pub(super) struct State {
     address_display: AddressDisplay,
     accounts: Vec<AccountState>,
@@ -147,6 +172,8 @@ pub(super) struct State {
     installed_provisional: bool,
     /// Local metadata reads are superseded independently of usage probes.
     discovery_generation: u64,
+    /// The read `discovery_generation` counts, until it answers.
+    discovery_running: Option<Discovery>,
     /// Ordinary probes wait for the refocused window to read shared usage.
     focus_discovery_pending: bool,
     /// Explicit refresh intent survives coalesced discovery; the owner still
@@ -155,7 +182,7 @@ pub(super) struct State {
     registry: Registry,
     /// A successful authoritative result has admitted the registry's policy.
     /// The constructor's default is only a placeholder until then.
-    registry_ready: bool,
+    pub(super) registry_ready: bool,
     store: Option<Store>,
     homes: Option<Homes>,
     remote_system_homes: BTreeMap<Provider, PathBuf>,
@@ -168,6 +195,9 @@ pub(super) struct State {
     /// this rather than reading the clock themselves, so a frame is a pure
     /// function of the state and a test can state the time.
     now_ms: Millis,
+    /// When this window last set out to learn which agents are ready, which
+    /// bounds how long one it knows nothing of reads as being checked.
+    looking_since: Millis,
     /// The account whose details the status bar's accounts popup shows, or
     /// None while it lists every account or is closed.
     popover: Option<AccountId>,
@@ -297,6 +327,28 @@ impl State {
         }
     }
 
+    /// Records that `provider`'s own account answered a check just now, as
+    /// signed in to `email` where it names one.
+    #[cfg(test)]
+    pub(in crate::app) fn set_answer_for_test(
+        &mut self,
+        provider: Provider,
+        status: UsageStatus,
+        email: Option<&str>,
+    ) {
+        let now = self.now_ms;
+        let account = self
+            .account_mut(&Account::system(provider).id())
+            .expect("the CLI's own account");
+        let usage = account.usage_for_test();
+        usage.absent_since = None;
+        usage.snapshot = Some(UsageSnapshot::state(status, "", now));
+        usage.identity = email.map(|email| Identity {
+            email: Some(email.into()),
+            ..Identity::default()
+        });
+    }
+
     /// Marks what discovery found as waiting for the shell's `PATH`.
     #[cfg(test)]
     pub(in crate::app) fn set_provisional_for_test(&mut self) {
@@ -364,31 +416,9 @@ impl State {
     }
 
     pub(super) fn provider_status(&self, provider: Provider) -> &'static str {
-        match self.installed.get(&provider) {
-            None => "Checking provider…",
-            Some(false) => "CLI not found on PATH",
-            Some(true)
-                if self.of(provider).any(|account| {
-                    account.usage().identity.is_some()
-                        && !account
-                            .usage()
-                            .snapshot
-                            .as_ref()
-                            .is_some_and(|snapshot| snapshot.status == UsageStatus::NeedsLogin)
-                }) =>
-            {
-                "Account available"
-            }
-            Some(true)
-                if self
-                    .of(provider)
-                    .any(|account| account.usage().identity.is_some()) =>
-            {
-                "Sign in again"
-            }
-            Some(true) => "Installed · sign in to get started",
-        }
+        self.readiness(provider).label()
     }
+
     /// The state of a real window, sharing figures with every other window
     /// of this installation through the cache in its state directory, and
     /// accounts through the registry in its configuration directory.
@@ -430,6 +460,7 @@ impl State {
             installed: BTreeMap::new(),
             installed_provisional: false,
             discovery_generation: 0,
+            discovery_running: None,
             focus_discovery_pending: false,
             discovery_manual: BTreeMap::new(),
             registry,
@@ -440,6 +471,7 @@ impl State {
             device_new_agents: None,
             remote_cache_keys: BTreeMap::new(),
             now_ms: now_ms(),
+            looking_since: now_ms(),
             popover: None,
             cache,
             logins: Vec::new(),
@@ -1972,6 +2004,9 @@ pub enum Action {
     SendAgainShown(Option<CardId>),
     Install(Provider),
     Tick,
+    /// Moves the clock while an agent on the start page is being checked, so
+    /// a check that takes too long stops reading as one.
+    Clock,
     /// Forecasts were computed from the usage history.
     Forecasted(Arc<forecast::Forecasts>),
     Loaded(Box<Loaded>),

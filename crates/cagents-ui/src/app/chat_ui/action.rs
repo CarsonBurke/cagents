@@ -168,6 +168,9 @@ pub enum Action {
     /// a terminal can take its place.
     ReturnedLocally(Target, Result<(), ReturnRefused>),
     Wake(Target, Wake),
+    /// The reader of an unconnected chat's saved conversation opened, or
+    /// could not.
+    SavedViewOpened(Target, Ready),
     /// What the opening of a pane's conversation names its channel, read
     /// once because the chat's loaded window starts after it.
     OpeningName(
@@ -469,6 +472,15 @@ pub enum Action {
     DismissRestoredWaiting(Target),
     /// Puts away the composer's note of something that didn't happen.
     DismissComposerNote(Target),
+    /// What the person decides about a conversation that waits for usage.
+    ChangeLimitWait(Target, crate::terminal_ipc::named::LimitWaitChange),
+    /// What the daemon says such a conversation waits for, by the question it
+    /// answers.
+    LimitWaitRead(
+        Target,
+        Arc<()>,
+        Result<Option<crate::terminal_ipc::named::LimitWaitsReply>, String>,
+    ),
     /// The provider took a side question, by its identifier, or refused it.
     SideQuestionSent(Target, String, Result<(), String>),
     SideQuestionExpired(Target, String),
@@ -656,6 +668,8 @@ pub enum Action {
     /// Sends the reader's last message again, after the sign-in that kept it
     /// from being answered was renewed.
     SendUnanswered(Target),
+    /// Asks the agent to carry on after an error ended its reply.
+    TryAgain(Target),
     /// Moves the completion highlight down, or up when `false`.
     CompletionMove(Target, bool),
     /// Sends the completion list away until the reader types again.
@@ -773,6 +787,7 @@ impl Action {
         match self {
             Self::Wake(_, Wake::AccountUsage) => None,
             Self::Wake(target, _)
+            | Self::SavedViewOpened(target, _)
             | Self::FlowRequest(target, ..)
             | Self::FlowReady(target, ..)
             | Self::LogicalProseRead(target, ..)
@@ -878,6 +893,7 @@ impl Action {
             Self::RetryRefusedView(..) => "RetryRefusedView",
             Self::Switch(..) => "Switch",
             Self::Ready(..) => "Ready",
+            Self::SavedViewOpened(..) => "SavedViewOpened",
             Self::ReopeningReady(..) => "ReopeningReady",
             Self::ReadyAfterExitedQueue(..) => "ReadyAfterExitedQueue",
             Self::AccountCommitted(..) => "AccountCommitted",
@@ -1030,6 +1046,8 @@ impl Action {
             Self::SendQueuedNow(..) => "SendQueuedNow",
             Self::DismissRestoredWaiting(..) => "DismissRestoredWaiting",
             Self::DismissComposerNote(..) => "DismissComposerNote",
+            Self::ChangeLimitWait(..) => "ChangeLimitWait",
+            Self::LimitWaitRead(..) => "LimitWaitRead",
             Self::SideQuestionSent(..) => "SideQuestionSent",
             Self::SideQuestionExpired(..) => "SideQuestionExpired",
             Self::DismissSideQuestion(..) => "DismissSideQuestion",
@@ -1108,6 +1126,7 @@ impl Action {
             Self::AcceptSuggestion(..) => "AcceptSuggestion",
             Self::CheckAndContinue(..) => "CheckAndContinue",
             Self::SendUnanswered(..) => "SendUnanswered",
+            Self::TryAgain(..) => "TryAgain",
             Self::CompletionMove(..) => "CompletionMove",
             Self::CompletionDismiss(..) => "CompletionDismiss",
             Self::HandoffFinished(..) => "HandoffFinished",
@@ -1141,6 +1160,7 @@ impl Action {
         matches!(
             self,
             Self::Ready(..)
+                | Self::SavedViewOpened(..)
                 | Self::ReopeningReady(..)
                 | Self::ReadyAfterExitedQueue(..)
                 | Self::DraftStartCheckpointed(..)
@@ -1313,12 +1333,14 @@ impl Action {
             | Self::AcceptSuggestion(target, _)
             | Self::CheckAndContinue(target)
             | Self::SendUnanswered(target)
+            | Self::TryAgain(target)
             | Self::RetryRefusedView(target)
             | Self::DiscardClosedDraft(target, _)
             | Self::AppendProviderDraft(target)
             | Self::Command(target, _)
             | Self::RetryEarlierHistory(target)
             | Self::Interrupt(target)
+            | Self::ChangeLimitWait(target, _)
             | Self::Attach(target)
             | Self::Paste(target)
             | Self::Dropped(target, _)

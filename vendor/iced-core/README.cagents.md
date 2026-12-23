@@ -244,3 +244,13 @@ invalidated layout without losing any earlier invalidation on the shell.
 implementations signal layout-affecting mutations during `operate()` to any
 enclosing retained subtree or row without custom `Operation::custom` sentinels.
 `isolated_subtree_primitives` in `crates/iced-contracts` covers these contracts.
+
+## What invalidated a layout (#8946)
+
+`Shell::invalidate_layout` records its caller (`#[track_caller]`), and
+`Shell::layout_invalidation` returns the first one since the layout was last
+valid. The shell only knew that some widget had asked for another layout of the
+whole window, which said nothing about which. `iced_runtime` carries it in
+`user_interface::State`, the shell names it in its warning about repeated
+invalidation, and the application's UI trace counts relayouts by it. Remove this
+when the pinned dependency reports the same.

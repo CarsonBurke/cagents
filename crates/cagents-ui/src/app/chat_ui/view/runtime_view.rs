@@ -119,7 +119,7 @@ impl Runtime {
     }
 
     pub(in crate::app::chat_ui) fn can_retry_history_seek(&self) -> bool {
-        !self.disconnected
+        self.can_page()
             && self.queued.is_none()
             && self.commands.is_idle()
             && self.paging().is_none()
@@ -593,7 +593,7 @@ impl Runtime {
                 .height(LATEST_JUMP_HEIGHT)
                 .padding([0.0, space::M])
                 .class(crate::ui_controls::floating_control_style())
-                .on_press_maybe((!self.disconnected).then(|| action(Action::Latest(target)))),
+                .on_press_maybe(self.can_page().then(|| action(Action::Latest(target)))),
             )
             .width(Length::Fill)
             .height(Length::Fill)
@@ -1180,6 +1180,10 @@ impl Runtime {
         let caption = self.finished_outcome().caption(&stamp.when);
         // A chat the provider will run again by itself is not done.
         let again = schedule::again(&self.snapshot.schedule, chat::now_ms().unwrap_or_default());
+        // What failed it is drawn right above, and says so.
+        if again.is_none() && self.failure_closes() {
+            return None;
+        }
         Some((caption, stamp.full.clone(), again))
     }
 
@@ -1344,8 +1348,11 @@ impl Runtime {
 
     /// The errors this conversation reports as its state: its own and its
     /// provider's, leaving out notices of things the agent carried on past.
+    /// A chat that isn't connected says so itself; the last turn did not
+    /// fail for it.
     pub(in crate::app::chat_ui) fn reported_errors(&self) -> impl Iterator<Item = &str> {
         self.own_error()
+            .filter(|_| !self.connection_offer_stands())
             .into_iter()
             .chain(self.snapshot.error.as_deref())
             .filter(|message| !chat::failure::is_notice(message))
@@ -1938,6 +1945,49 @@ impl Runtime {
         revision.finish()
     }
 
+    /// Whether messages a reader opening this conversation would see first,
+    /// those filling a pane from its newest up, are still being prepared.
+    ///
+    /// They are shown together rather than as a column of rows saying each is
+    /// loading, which moves under the reader as every one arrives. The newest
+    /// message of an agent at work is left out: it grows as it is read.
+    fn opening_pending(&self, selected: Option<&chat::Subagent>, content_width: f32) -> bool {
+        /// Taller than a pane, by estimates that leave out what makes prose
+        /// taller than its length: its headings, lists and code.
+        const REACH: f32 = 2_000.0;
+
+        if self.preparation.error().is_some() {
+            return false;
+        }
+        let (items, busy) = selected.map_or(
+            (self.snapshot.items.as_slice(), self.snapshot.busy),
+            |agent| (agent.items.as_slice(), agent.is_running()),
+        );
+        let cache = self.presentation_cache();
+        let mut covered = 0.0;
+        for item in items.iter().rev().skip(usize::from(busy)) {
+            if covered >= REACH {
+                break;
+            }
+            // A prompt is drawn from its own text, ready or not.
+            let prompt = item.role == chat::Role::User
+                && !matches!(item.content, ItemContent::Delivery { .. });
+            if !prompt
+                && cache
+                    .get(self.cache_key(item))
+                    .is_some_and(|cached| cached.placeholder)
+            {
+                return true;
+            }
+            // Finished steps fold into one line, so they may fill nothing.
+            let rhythm = Rhythm::of(item, turn::slot_of(item), false);
+            if rhythm != Rhythm::Line {
+                covered += row_estimate(item, rhythm, 0.0, content_width);
+            }
+        }
+        false
+    }
+
     pub(super) fn child_find_revision(&self) -> Option<(u64, u64)> {
         self.find.as_ref().map(|_| {
             (
@@ -1986,6 +2036,7 @@ impl Runtime {
             true,
             None,
             Vec::new(),
+            None,
             1.0,
         )
     }
@@ -2018,6 +2069,8 @@ impl Runtime {
         // provider's prompts, such as for scheduled work, drawn by the
         // application beside the provider's own.
         app_requests: Vec<Element<'a, Message>>,
+        // What the conversation waits for since a usage limit stopped it.
+        limit_wait: Option<Element<'a, Message>>,
         surface_scale: f32,
     ) -> Element<'a, Message> {
         let transition = transition.into();
@@ -2386,12 +2439,20 @@ impl Runtime {
                                     .is_none_or(|cached| cached.placeholder)
                             })
                         }
+                } else if !self.presentation_evicted
+                    && self.scroll_memory.unread(self.selected_subagent.as_deref())
+                {
+                    self.opening_pending(selected, content_width)
                 } else {
+                    // A message that failed to load doesn't come by itself,
+                    // and must not hide the ones beside it.
+                    let failed = self.preparation.error().is_some();
                     self.scroll_memory.restoration_pending(
                         self.selected_subagent.as_deref(),
                         self.presentation_evicted,
                         |id| {
-                            self.active_item(id).is_some()
+                            !failed
+                                && self.active_item(id).is_some()
                                 && self
                                     .presentation_cache()
                                     .get(id)
@@ -2931,6 +2992,9 @@ impl Runtime {
                 .into()
             })
         };
+        if self.parent_transcript_selected() {
+            content.extend(limit_wait);
+        }
         if let Some(panel) = completion_panel {
             content.push(
                 widget::container(panel)

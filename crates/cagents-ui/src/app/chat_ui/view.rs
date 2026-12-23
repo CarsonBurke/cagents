@@ -3391,6 +3391,7 @@ impl Cagents {
                     self.chat_provider_available(current),
                     self.prompt_answering_for(runtime.session.id),
                     self.automation_request_cards(card),
+                    runtime.limit_wait_view(),
                     effective_surface_scale(
                         self.window_geometry.scale_factor,
                         self.settings.ui_scale,

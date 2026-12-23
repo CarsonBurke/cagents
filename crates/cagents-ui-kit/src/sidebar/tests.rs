@@ -62,7 +62,7 @@ fn worktree_group_row(
 }
 
 fn empty(state: &SidebarState, compact: bool, modal_open: bool) -> Element<'static, SidebarAction> {
-    super::empty(&state.nav, compact, modal_open)
+    super::empty(&state.nav, compact, modal_open, false)
 }
 
 #[test]
@@ -3772,17 +3772,51 @@ fn a_channels_member_count_is_a_badge_on_its_mark() {
     }
 }
 
-/// What a row says of a stopped chat that `words` say was left unfinished.
-fn left_words(words: &str, detail: Option<&str>) -> Option<Unfinished> {
-    let fact = crate::chat::unfinished::Fact {
+fn left_fact(words: &str, detail: Option<&str>) -> crate::chat::unfinished::Fact {
+    crate::chat::unfinished::Fact {
         kind: String::new(),
         words: words.into(),
         unfinished: true,
         at_ms: None,
         detail: detail.map(str::to_owned),
         pull_request: None,
+    }
+}
+
+/// What a row says of a stopped chat that `words` say was left unfinished.
+fn left_words(words: &str, detail: Option<&str>) -> Option<Unfinished> {
+    Unfinished::of([&left_fact(words, detail)])
+}
+
+/// An agent out of usage goes on by itself or waits for the person, so its
+/// row says until when, counts it once and offers nothing to settle.
+#[test]
+fn a_row_says_until_when_its_agent_is_out_of_usage() {
+    let limit = crate::agent_execution::directory::UsageLimit {
+        summary: "Claude weekly limit reached".into(),
+        reset: None,
+        resets_at: Some(1_800_003_600),
     };
-    Unfinished::of([&fact])
+    let now = 1_800_000_000_000;
+    let provider = crate::agent::Provider::Claude;
+    let fact = crate::agents_ui::limit_fact(&limit, provider, now).unwrap();
+    assert_eq!(
+        Some(&fact.words),
+        crate::agents_ui::out_of_usage(&limit, provider, now).as_ref()
+    );
+    let left = Unfinished::of([&fact]).unwrap();
+    let attention = AttentionSummary::card(Some(crate::agent::ActivityState::Working), false, None)
+        .limited(true);
+    assert_eq!(
+        Unfinished::shown(Some(&left), attention),
+        Some(fact.words.as_str())
+    );
+    assert_eq!(Unfinished::news(Some(&left), attention), "");
+    assert!(!left.settles);
+    let both = [fact, left_fact("cut off", None)];
+    let both = Unfinished::of(&both).unwrap();
+    assert!(both.settles);
+    assert_eq!(Unfinished::shown(Some(&both), attention), None);
 }
 
 /// `channel` with a stopped chat that `words` say was left unfinished.
@@ -10475,6 +10509,7 @@ fn no_two_controls_in_one_frame_share_an_identity() {
                     external_editors: SharedRevisioned::default(),
                     file_management: false,
                     device: None,
+                    beside_start_page: false,
                 };
                 for selection in &selections {
                     for controls_expanded in [false, true] {
@@ -15762,6 +15797,12 @@ fn every_pane_state_offers_its_action_under_an_accessible_name() {
                 .any(|label| label == expected || label.starts_with(&format!("{expected} · "))),
             "the empty state's action must be named {expected:?}"
         );
+    }
+
+    // The start page has the button, so the list beside it has only words.
+    for compact in [false, true] {
+        let beside = super::empty(&SidebarState::default().nav, compact, false, true);
+        assert_eq!(button_labels(beside), Vec::<String>::new());
     }
 }
 

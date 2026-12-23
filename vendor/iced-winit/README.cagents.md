@@ -317,3 +317,24 @@ drawable's acquire block the UI thread for most of a refresh.
 `window::State::update` returns whether a theme change must redraw the
 window instead of asking winit directly. Remove this backport when the
 pinned dependency paces frames itself.
+
+## One interface per frame
+
+The pinned shell built and laid out every window's interface after every batch
+of messages, and then asked for a frame. Messages arrive on their own time, so
+a window following several agents built its interface several times for a frame
+that showed only the last. An update now parks the `user_interface::Cache` of a
+window that has presented, as #8171 does for one that cannot be seen, and the
+interface is built by whatever needs it first: the window's redraw, which the
+update still asks for at once, input, a widget operation, an accessibility
+request or a screenshot. Nothing waits for a timer, so an update is on screen
+in the same frame as before. Two kinds of window are still rebuilt with the
+update (`visibility::Visibility::defers_interface`): one that has yet to
+present, and one whose surface takes its size from its content, which has to
+lay out before the surface can be resized. On Wayland, a compositor that
+withholds frame callbacks from a window it does not show now also spares it the
+rebuilds. The `window_visibility` contract covers the rules. Remove this
+backport when the pinned dependency builds interfaces per frame.
+
+The warning about repeated layout invalidation names the code that asked for the
+last one; see "What invalidated a layout" in `vendor/iced-core/README.cagents.md`.

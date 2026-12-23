@@ -408,7 +408,7 @@ impl Cagents {
             Ok(None) => return Task::none(),
             Err(error) => return runtime.tell_copy(CopyKey::Failure(key), Some(error)),
         };
-        let Some(handle) = runtime.handle().cloned() else {
+        let Some(handle) = runtime.reader().cloned() else {
             return runtime.tell_copy(
                 CopyKey::Failure(key),
                 Some(
@@ -448,7 +448,7 @@ impl Cagents {
         };
         if runtime.selected_subagent != request.scope
             || !runtime
-                .handle()
+                .reader()
                 .is_some_and(|handle| Arc::ptr_eq(handle, &request.handle))
         {
             return Task::none();
@@ -521,7 +521,7 @@ impl Cagents {
             },
             None => String::new(),
         };
-        let Some(handle) = runtime.handle().cloned() else {
+        let Some(handle) = runtime.reader().cloned() else {
             return runtime.tell_copy(
                 key,
                 Some("Reconnect this conversation before copying all of this text.".into()),
@@ -553,7 +553,7 @@ impl Cagents {
             return Task::none();
         };
         let Some(handle) = runtime
-            .handle()
+            .reader()
             .filter(|handle| Arc::ptr_eq(handle, &request.handle))
         else {
             return Task::none();
