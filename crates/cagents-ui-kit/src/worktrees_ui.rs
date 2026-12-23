@@ -730,7 +730,15 @@ fn row_name(
     let mut name = match &worktree.deletion {
         // Pressing a row being deleted goes nowhere.
         Some(RowDeletion::Deleting) => format!("{}, deleting", worktree.label()),
-        Some(RowDeletion::Failed { .. }) => format!("Open {}, delete failed", worktree.label()),
+        Some(RowDeletion::Failed { review, .. }) => format!(
+            "Open {}, {}",
+            worktree.label(),
+            if *review {
+                "not deleted"
+            } else {
+                "delete failed"
+            }
+        ),
         None => format!("Open {}", worktree.label()),
     };
     if primary {
@@ -1533,13 +1541,32 @@ impl<'a> View<'a> {
                     .class(cosmic::theme::Text::Custom(design::muted_text))
                     .into(),
             ),
-            Some(RowDeletion::Failed { reason, can_keep }) => {
+            Some(RowDeletion::Failed {
+                reason,
+                can_keep,
+                review,
+            }) => {
+                let (said, tone, again, keep) = if *review {
+                    (
+                        "Not deleted",
+                        design::warning_color as fn(&_) -> _,
+                        "Review again",
+                        "Keep the worktree",
+                    )
+                } else {
+                    (
+                        "Delete failed",
+                        design::destructive_color as fn(&_) -> _,
+                        "Retry delete",
+                        "Keep the worktree and dismiss the failed deletion",
+                    )
+                };
                 second.push(crate::interaction::tooltip(
-                    badge("Delete failed", Tone::Themed(design::destructive_color)),
+                    badge(said, Tone::Themed(tone)),
                     reason.to_string(),
                 ));
                 second.push(
-                    crate::ui_controls::button::secondary("Retry delete")
+                    crate::ui_controls::button::secondary(again)
                         .on_press_maybe(self.sidebar(SidebarAction::RetryWorktreeDeletion {
                             project_id: project.id,
                             worktree_id: worktree.id,
@@ -1548,15 +1575,12 @@ impl<'a> View<'a> {
                 );
                 if *can_keep {
                     second.push(
-                        icon_button(
-                            Icon::Close,
-                            "Keep the worktree and dismiss the failed deletion",
-                        )
-                        .on_press_maybe(self.sidebar(SidebarAction::DismissWorktreeDeletion {
-                            project_id: project.id,
-                            worktree_id: worktree.id,
-                        }))
-                        .into(),
+                        icon_button(Icon::Close, keep)
+                            .on_press_maybe(self.sidebar(SidebarAction::DismissWorktreeDeletion {
+                                project_id: project.id,
+                                worktree_id: worktree.id,
+                            }))
+                            .into(),
                     );
                 }
             }
@@ -1568,6 +1592,20 @@ impl<'a> View<'a> {
                 .align_y(Alignment::Center)
                 .into(),
         ];
+        // Nothing failed, so what stopped it is worth reading without a hover.
+        if let Some(RowDeletion::Failed {
+            reason,
+            review: true,
+            ..
+        }) = deletion
+        {
+            details.push(
+                design::caption(reason.to_string())
+                    .class(cosmic::theme::Text::Custom(design::warning_text))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
         // The panes get a line of their own, so a busy checkout's path keeps
         // its width instead of shrinking to its first characters.
         let agents = self

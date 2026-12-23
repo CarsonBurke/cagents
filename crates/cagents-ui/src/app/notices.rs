@@ -87,6 +87,9 @@ pub(super) enum NoticeKey {
     GitCommit(ActiveWorktreeKey),
     /// Pushing from this exact worktree identity.
     GitPush(ActiveWorktreeKey),
+    /// Deleting this worktree, which is still there. Deleting it again, and
+    /// keeping it, withdraw this.
+    WorktreeDelete(crate::model::WorktreeId),
     /// Fetching into this exact worktree identity.
     GitFetch(ActiveWorktreeKey),
     /// Pulling into this exact worktree identity.
@@ -979,6 +982,7 @@ pub(super) fn notice_body<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a,
 /// What a confirmation would lose, in the warning color.
 pub(super) fn notice_warning<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Message> {
     widget::text::body(text)
+        .size(design::TEXT_BODY)
         .class(cosmic::theme::Text::Custom(design::warning_text))
         .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
         .width(Length::Fill)
