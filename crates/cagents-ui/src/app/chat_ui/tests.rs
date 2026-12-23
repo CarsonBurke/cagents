@@ -16272,12 +16272,15 @@ pub(in crate::app) fn starting_chat_in(
     let card = draft_chat_in(app, provider, directory);
     write(app, card, "hello");
     submit(app, card);
-    let target = app
-        .chat_ui
-        .attempt(card)
-        .expect("the first message starts the conversation")
-        .target;
-    (card, target)
+    let Some(attempt) = app.chat_ui.attempt(card) else {
+        panic!(
+            "the first message starts the conversation, rather than wait ({}) or fail: {:?} {:?}",
+            chat_runtime(app, card).queued.is_some(),
+            chat_runtime(app, card).composer_note(),
+            chat_runtime(app, card).error,
+        );
+    };
+    (card, attempt.target)
 }
 
 #[test]
@@ -28289,11 +28292,278 @@ fn a_draft_regains_the_remembered_model_when_its_account_lists_it() {
     }
 }
 
+/// A model chosen for a draft stays when the draft moves to an account that
+/// doesn't list it, and the composer says so until that ends.
+#[test]
+fn a_draft_says_its_account_does_not_list_the_chosen_model() {
+    let provider = Provider::Claude;
+    let (mut app, card, target) = draft_app_for(provider);
+    let [first, second] = [1, 2].map(|key| {
+        let id = app.account_ui.add_managed_fixture(provider, key);
+        app.known_account(&id).unwrap()
+    });
+    let now = crate::chat::now_ms().unwrap();
+    let list = |ids: &[&str]| crate::account::cache::CatalogObservation {
+        probed: true,
+        ..crate::account::cache::Catalog {
+            models: ids.iter().map(|id| fixture_model(id, &[])).collect(),
+            observed_at: now,
+            default_model: None,
+            reasoning_defaults: Default::default(),
+        }
+        .into()
+    };
+    let read = |app: &mut Cagents, account: &Account, ids: &[&str]| {
+        drop(app.update(Message::AccountUi(
+            crate::app::account_ui::Action::ModelsRead(account.id(), provider, Some(list(ids))),
+        )));
+    };
+    let state = |app: &Cagents| {
+        let runtime = chat_runtime(app, card);
+        (
+            runtime.snapshot.selected_model.clone(),
+            runtime.composer_note().map(str::to_owned),
+        )
+    };
+    let pick = |app: &mut Cagents, model: &str| {
+        drop(app.choose_draft_model(target, provider, Some(model.into())));
+    };
+    read(&mut app, &first, &["both", "early"]);
+    drop(app.choose_chat_account(target, first.id()));
+    pick(&mut app, "early");
+    assert_eq!(state(&app), (Some("early".into()), None));
+
+    // The second account's list arrives after the draft moved to it.
+    drop(app.choose_chat_account(target, second.id()));
+    assert_eq!(state(&app).0.as_deref(), Some("early"));
+    read(&mut app, &second, &["both"]);
+    let (model, note) = state(&app);
+    assert_eq!(model.as_deref(), Some("early"), "never changed silently");
+    let note = note.expect("the composer says so");
+    let label = app.account_label(&second.id()).unwrap();
+    assert!(
+        note.starts_with(&format!("{label} doesn't list ")),
+        "{note}"
+    );
+    assert_eq!(
+        chat_runtime(&app, card)
+            .snapshot
+            .models
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect::<Vec<_>>(),
+        ["both"],
+        "the picker offers this account's models"
+    );
+
+    // Put away, it stays away while nothing changes.
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .dismiss_composer_note();
+    app.refresh_chat_drafts();
+    assert_eq!(state(&app).1, None);
+
+    // An account that lists the model, or a listed model, ends it; the
+    // next move there tells it afresh.
+    drop(app.choose_chat_account(target, first.id()));
+    assert_eq!(state(&app), (Some("early".into()), None));
+    drop(app.choose_chat_account(target, second.id()));
+    assert_eq!(state(&app).1.as_ref(), Some(&note));
+    pick(&mut app, "both");
+    assert_eq!(state(&app), (Some("both".into()), None));
+
+    // A model only remembered gives way to the account's default, and the
+    // composer says so, whether the account's list was read before the move
+    // or arrives after it.
+    app.settings
+        .set_chat_model_preference(provider, Some("early".into()), None);
+    let late = app.account_ui.add_managed_fixture(provider, 3);
+    let late = app.known_account(&late).unwrap();
+    let card = draft_chat_for_provider(&mut app, provider);
+    let target = chat_runtime(&app, card).target;
+    let state = |app: &Cagents| {
+        let runtime = chat_runtime(app, card);
+        (
+            runtime.snapshot.selected_model.clone(),
+            runtime.composer_note().map(str::to_owned),
+        )
+    };
+    let replaced = |app: &Cagents, account: &Account| {
+        let (model, note) = state(app);
+        let label = app.account_label(&account.id()).unwrap();
+        assert_eq!(model, None);
+        assert!(
+            note.as_ref().is_some_and(|note| note.starts_with(&label)
+                && note.ends_with("so this chat uses its default model.")),
+            "{note:?}"
+        );
+    };
+    drop(app.choose_chat_account(target, first.id()));
+    assert_eq!(state(&app), (Some("early".into()), None));
+    drop(app.choose_chat_account(target, second.id()));
+    replaced(&app, &second);
+    drop(app.choose_chat_account(target, late.id()));
+    read(&mut app, &late, &["both"]);
+    replaced(&app, &late);
+
+    // A newer list that has the model brings it back, and nothing is left to
+    // say.
+    read(&mut app, &late, &["both", "early"]);
+    assert_eq!(state(&app), (Some("early".into()), None));
+}
+
+/// `account`'s CLI answers that it offers only `model`.
+fn list_only_model(app: &mut Cagents, account: &AccountId, provider: Provider, model: &str) {
+    let catalog = crate::account::cache::CatalogObservation {
+        probed: true,
+        ..crate::account::cache::Catalog {
+            models: vec![fixture_model(model, &[])],
+            observed_at: crate::chat::now_ms().unwrap(),
+            default_model: None,
+            reasoning_defaults: Default::default(),
+        }
+        .into()
+    };
+    drop(app.update(Message::AccountUi(
+        crate::app::account_ui::Action::ModelsRead(account.clone(), provider, Some(catalog)),
+    )));
+}
+
+/// The composer doesn't warn about a model that sending will find an account
+/// for, and does once the draft stays on the one without it.
+#[test]
+fn an_automatic_draft_says_its_model_is_unlisted_only_where_it_stays() {
+    let provider = Provider::Codex;
+    let (mut app, card, target) = draft_app_for(provider);
+    let shown = Account::system(provider).id();
+    let other = app.account_ui.add_managed_fixture(provider, 1);
+    let says = |app: &Cagents| {
+        chat_runtime(app, card)
+            .composer_note()
+            .is_some_and(|note| note.contains(" doesn't list "))
+    };
+    assert!(app.draft_routes_through_daemon(target));
+    drop(app.choose_draft_model(target, provider, Some("wanted".into())));
+    list_only_model(&mut app, &shown, provider, "plain");
+    list_only_model(&mut app, &other, provider, "plain");
+    assert!(says(&app), "no account lists it");
+    list_only_model(&mut app, &other, provider, "wanted");
+    assert!(says(&app), "nothing says that one has usage left");
+    report_codex_quota(&mut app, &other, true);
+    assert!(!says(&app));
+
+    // The one that lists it runs out, and is back.
+    report_codex_quota(&mut app, &other, false);
+    assert!(says(&app));
+    report_codex_quota(&mut app, &other, true);
+    assert!(!says(&app));
+
+    // Picking the account already shown pins the draft to it.
+    drop(app.handle_chat_ui(Action::ChooseAccount(target, shown)));
+    assert!(says(&app));
+
+    // The provider's own default is no model to say anything about.
+    drop(app.handle_chat_ui(Action::DraftModel(target, provider, None)));
+    assert!(!says(&app));
+}
+
+/// The daemon tries the reader's default first, whatever account the draft
+/// was opened on, so the composer speaks of that one.
+#[test]
+fn a_draft_opened_while_the_default_was_out_warns_of_the_defaults_models() {
+    let provider = Provider::Codex;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let default = Account::system(provider);
+    let [shown, third] = [1, 2].map(|key| app.account_ui.add_managed_fixture(provider, key));
+    app.account_ui.set_default_fixture(&default);
+    report_codex_quota(&mut app, &shown, true);
+    report_codex_quota(&mut app, &default.id(), false);
+    list_only_model(&mut app, &default.id(), provider, "plain");
+    list_only_model(&mut app, &shown, provider, "wanted");
+    let card = draft_chat_for_provider(&mut app, provider);
+    let target = chat_runtime(&app, card).target;
+    let launch = &chat_runtime(&app, card).session.launch;
+    assert_eq!(
+        app.chat_account(provider, &launch.recipe),
+        Some(shown.clone())
+    );
+    drop(app.handle_chat_ui(Action::DraftModel(target, provider, Some("wanted".into()))));
+    let note = |app: &Cagents| chat_runtime(app, card).composer_note().map(str::to_owned);
+    assert_eq!(note(&app), None, "it starts where the model is listed");
+
+    // The default is back, and starts the chat although it lacks the model.
+    report_codex_quota(&mut app, &default.id(), true);
+    let label = app.account_label(&default.id()).unwrap();
+    let warns = |app: &Cagents| {
+        note(app).is_some_and(|note| note.starts_with(&format!("{label} doesn't list ")))
+    };
+    assert!(warns(&app), "{:?}", note(&app));
+    // Others listing it change nothing while the default can take the chat.
+    list_only_model(&mut app, &shown, provider, "plain");
+    list_only_model(&mut app, &third, provider, "wanted");
+    assert!(warns(&app), "{:?}", note(&app));
+}
+
+/// A limited account's conversation moves to one that lists its model while
+/// any does.
+#[test]
+fn automatic_switching_passes_over_an_account_without_the_model() {
+    let provider = Provider::Codex;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let now = crate::chat::now_ms().unwrap();
+    let alternates = [1, 2].map(|key| app.account_ui.add_managed_fixture(provider, key));
+    for (id, used) in alternates.iter().zip([10, 60]) {
+        let ticket =
+            app.account_ui
+                .begin_probe_for_test(id, crate::account::schedule::Trigger::Focus, now);
+        drop(app.update(Message::AccountUi(
+            crate::app::account_ui::Action::ProbeFinished(ticket.answered(
+                account::probe::Outcome::Answered {
+                    identity: None,
+                    catalog: None,
+                    snapshot: Box::new(account::codex::parse_rate_limits(
+                        &serde_json::json!({"rateLimits": {
+                            "primary": {"usedPercent": used, "windowDurationMins": 300}
+                        }}),
+                        now,
+                    )),
+                },
+                false,
+            )),
+        )));
+    }
+    let current = Account::system(provider);
+    let chosen = |app: &Cagents, model| {
+        app.available_routing_account(&current, model)
+            .map(|account| account.id())
+    };
+    let [roomy, tight] = &alternates;
+    assert_eq!(chosen(&app, Some("new")).as_ref(), Some(roomy));
+    for (id, models) in [(roomy, vec!["old"]), (tight, vec!["old", "new"])] {
+        let listed = crate::account::cache::CatalogObservation {
+            probed: true,
+            ..crate::account::cache::Catalog {
+                models: models.iter().map(|id| fixture_model(id, &[])).collect(),
+                observed_at: now,
+                default_model: None,
+                reasoning_defaults: Default::default(),
+            }
+            .into()
+        };
+        app.account_ui
+            .take_account_catalog(id, provider, listed, now);
+    }
+    assert_eq!(chosen(&app, Some("new")).as_ref(), Some(tight));
+    assert_eq!(chosen(&app, Some("old")).as_ref(), Some(roomy));
+    assert_eq!(chosen(&app, Some("nobody's")).as_ref(), Some(roomy));
+    assert_eq!(chosen(&app, None).as_ref(), Some(roomy));
+}
+
 /// Opening the picker looks each offered account up once, however often it
 /// is opened before the answer.
 #[test]
 fn an_open_model_picker_reads_each_account_once_at_a_time() {
-    for provider in [Provider::Claude, Provider::Muse] {
+    for provider in [Provider::Claude, Provider::Muse, Provider::Omp] {
         let (mut app, _card, target) = draft_app_for(provider);
         let directory = tempfile::tempdir().unwrap();
         app.account_ui.cache = Some(crate::account::cache::Cache::at(directory.path()));
@@ -37609,12 +37879,84 @@ fn a_turn_waiting_on_background_commands_says_so() {
         runtime.timeline_activity(false, None),
         Some((Icon::AgentBackground, waiting))
     );
+    // Named, it says which.
+    let build = crate::agent::background::Task::new(None, "cargo build", true);
+    Arc::make_mut(&mut runtime.snapshot).left_running =
+        crate::agent::background::Tasks::new([build]);
+    let named = "Waiting for a background command: cargo build".to_owned();
+    assert_eq!(
+        runtime.conversation_status(false),
+        (Some(Icon::AgentBackground), named.clone())
+    );
     // Back at work, it reads as working again.
     Arc::make_mut(&mut runtime.snapshot).detail = "Working".into();
     assert_eq!(
         runtime.conversation_status(false).0,
         Some(Icon::AgentWorking)
     );
+    // Its turn over, the build still goes on.
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = false;
+    snapshot.ready = true;
+    snapshot.detail = "Ready".into();
+    snapshot.finished_at = Some(1);
+    let running = "A background command is still running: cargo build".to_owned();
+    let goes_on = Some((Icon::AgentBackground, running.clone()));
+    assert_eq!(
+        runtime.conversation_status(false),
+        (Some(Icon::AgentBackground), running.clone())
+    );
+    assert_eq!(runtime.timeline_activity(false, None), goes_on);
+    // Neither a subagent's failure nor the turn's own hides the build.
+    let mut failed = subagent("soak", chat::ToolStatus::Failed, Vec::new());
+    failed.description = "Run the soak test".into();
+    Arc::make_mut(&mut runtime.snapshot).subagents.push(failed);
+    assert_eq!(
+        runtime.timeline_activity(false, None),
+        Some((
+            Icon::Error,
+            format!("{running} · 1 failed: Run the soak test")
+        ))
+    );
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.subagents.clear();
+    snapshot.error = Some("The provider refused the request".into());
+    assert_eq!(runtime.timeline_activity(false, None), goes_on);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.error = None;
+    snapshot.left_running = Default::default();
+    assert_ne!(
+        runtime.conversation_status(false).0,
+        Some(Icon::AgentBackground)
+    );
+}
+
+/// A chat held open by its background work is news once that ends, not when
+/// it begins to wait; one that finished and left a server up is news then.
+#[test]
+fn a_chat_is_news_once_it_finished_whatever_it_left_running() {
+    use crate::agent::{
+        Activity, ActivityState,
+        background::{Background, Task, Tasks},
+    };
+    for (state, news) in [
+        (ActivityState::Background, false),
+        (ActivityState::LeftRunning, true),
+    ] {
+        let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
+        let observe = |app: &mut Cagents, state, background| {
+            let activity = Activity::new(Provider::Claude, state);
+            app.observe_agent_status_for_card(card, Some(activity), background);
+            app.sidebar_state.has_card_update(card)
+        };
+        let left = Background {
+            tasks: Tasks::new([Task::new(None, "cargo build", true)]),
+            ..Default::default()
+        };
+        assert!(!observe(&mut app, ActivityState::Working, None));
+        assert_eq!(observe(&mut app, state, Some(left)), news);
+        assert!(observe(&mut app, ActivityState::Idle, None));
+    }
 }
 
 #[test]

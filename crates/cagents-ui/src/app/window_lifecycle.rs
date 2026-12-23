@@ -693,11 +693,16 @@ impl Cagents {
         action: InspectorAction,
     ) -> Task<Message> {
         match action {
-            InspectorAction::Resize { width } => {
-                self.settings.inspector_width = inspector_width(width);
+            InspectorAction::Resize { card, width } => {
+                self.resize_pane_inspector(card, width);
                 Task::none()
             }
+            InspectorAction::SetOpen { card, open: false } => self.close_pane_inspector(card),
+            InspectorAction::SetOpen { card, open: true } => {
+                self.set_pane_inspector_open(card, true)
+            }
             InspectorAction::ResizeFinished => {
+                self.pane_inspectors.finish_drag();
                 // Settings, if open, steps from the dragged width.
                 self.settings_ui.draft.set(
                     SettingsField::InspectorWidth,

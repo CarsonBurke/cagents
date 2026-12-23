@@ -80,6 +80,7 @@ impl Cagents {
                 ) => return ControlFlow::Break(Task::none()),
                 Message::ProjectUi(action) if project_ui::runs_in_device_window(action) => {}
                 Message::OpenRepository => {
+                    self.chat_ui.awaiting_folder = None;
                     return ControlFlow::Break(
                         self.update_device(device_ui::Action::ChooseProject),
                     );
@@ -572,7 +573,9 @@ impl Cagents {
                 });
                 Task::none()
             }
-            Message::OpenRepository => cosmic::task::future(async {
+            Message::OpenRepository => {
+                self.chat_ui.awaiting_folder = None;
+                cosmic::task::future(async {
                 let dialog = file_chooser::open::Dialog::new().title("Open project folder");
                 let result = match dialog.open_folder().await {
                     Ok(response) => response
@@ -584,11 +587,16 @@ impl Cagents {
                     Err(error) => Err(error.to_string()),
                 };
                 Message::RepositorySelected(result)
-            }),
+            })
+            }
             Message::RepositorySelected(result) => match result {
                 Ok(Some(path)) => self.repository_load_task(path, None, true),
-                Ok(None) => Task::none(),
+                Ok(None) => {
+                    self.chat_ui.awaiting_folder = None;
+                    Task::none()
+                }
                 Err(error) => {
+                    self.chat_ui.awaiting_folder = None;
                     self.status = Some(TransientNotice::error(error));
                     Task::none()
                 }
@@ -2039,7 +2047,11 @@ impl Cagents {
                 ]);
                 filled
             }
-            Message::ActivateUi { token } => self.activate_main_window(token),
+            Message::ActivateUi { token } => Task::batch([
+                self.activate_main_window(token),
+                // The window that activated this one may have left it a chat.
+                self.receive_new_chat(),
+            ]),
             Message::ActivateSession { session, token } => {
                 let activation = match token {
                     Some(token) => self.activate_main_window(Some(token)),
@@ -2691,18 +2703,23 @@ impl Cagents {
             Message::ContextSection(_) if self.modal_is_open() => Task::none(),
             Message::ContextSection(action) => self.handle_context_section(action),
             Message::InspectorToolbar(action) => self.handle_inspector_toolbar(action),
-            Message::ContextInspector(_) if self.modal_is_open() => Task::none(),
-            Message::ContextInspector(action) => {
-                // A splitter drag reports every pointer move, most of which
-                // round to the width the inspector already has.
-                if matches!(action, InspectorAction::Resize { width }
-                    if inspector_width(width) == self.settings.inspector_width)
+            // A dialog that opens during a drag still lets it end.
+            Message::ContextInspector(action)
+                if self.modal_is_open() && action != InspectorAction::ResizeFinished =>
+            {
+                Task::none()
+            }
+            // A splitter drag reports every pointer move, most of which
+            // round to the width the inspector already has.
+            Message::ContextInspector(InspectorAction::Resize { card, width }) => {
+                if !self.resize_pane_inspector(card, width)
                     && !self.update_tail_may_close_or_commit()
                 {
                     projection = Projection::Unchanged;
                 }
-                self.handle_context_inspector_action(action)
+                Task::none()
             }
+            Message::ContextInspector(action) => self.handle_context_inspector_action(action),
             Message::SelectSettingsCategory(category) => {
                 self.palette.clear_pressed_key_filter();
                 self.settings_ui.search.clear();
@@ -2807,7 +2824,11 @@ impl Cagents {
             Message::SidebarSelection(action) => self.update_sidebar_selection(action),
             Message::CandidatesSelection(action) => self.update_candidates_selection(action),
             Message::BranchUi(action) => self.update_branch_ui(action),
-            Message::AccountUi(action) => self.update_account_ui(action),
+            Message::AccountUi(action) => {
+                let task = self.update_account_ui(action);
+                self.note_unlisted_models(None);
+                task
+            }
             Message::ResumeConversation(action) => {
                 // The picker's search, its scope, the row under the pointer
                 // and how far its list is scrolled are its own: the pointer

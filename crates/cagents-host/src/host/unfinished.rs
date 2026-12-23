@@ -614,7 +614,7 @@ fn coordinators(
 pub(super) fn activity(host: &HostLock, session: &Session, state: ActivityState) {
     if state != ActivityState::Unknown
         && let Some(unfinished) = host.services().unfinished()
-        && unfinished.observe(session, Some(state != ActivityState::Idle), None)
+        && unfinished.observe(session, Some(state.is_unfinished()), None)
     {
         host.watchers().notifications_changed();
     }
@@ -673,7 +673,7 @@ pub(super) fn hosted(state: &HostState, id: TerminalId) {
     // A provider that is still being reached has reported what it runs.
     let working = match handle.activity() {
         ActivityState::Unknown => None,
-        activity => Some(activity != ActivityState::Idle),
+        activity => Some(activity.is_unfinished()),
     };
     let commands = handle.background_commands();
     if working.is_none() && commands.is_empty() {

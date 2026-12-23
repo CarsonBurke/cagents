@@ -1901,10 +1901,10 @@ impl Cagents {
         scored.into_iter().map(|(_, index)| index).collect()
     }
 
-    fn palette_detail<'a>(&self, detail: &'a Detail) -> &'a str {
+    fn palette_detail<'a>(&self, detail: &'a Detail) -> Cow<'a, str> {
         match detail {
-            Detail::Text(text) | Detail::Shortcut { text, .. } => text,
-            Detail::PaneStatus(card) => self.palette_pane_status(*card),
+            Detail::Text(text) | Detail::Shortcut { text, .. } => text.into(),
+            Detail::PaneStatus(card) => self.palette_pane_status(*card).into(),
         }
     }
 
@@ -2119,33 +2119,30 @@ impl Cagents {
             .collect()
     }
 
-    fn palette_pane_status(&self, card: CardId) -> &'static str {
+    /// What `card`'s agent does, in the words every other view says it, and
+    /// whether it has news. An idle pane says nothing, so the panes doing
+    /// something, or waiting on the reader, stand out among the rest.
+    fn palette_pane_status(&self, card: CardId) -> String {
+        use crate::agent::ActivityState;
         let unread = self.sidebar_state.has_card_update(card);
-        match self
+        let state = self
             .sidebar_state
             .card_activity(card)
             .map(|activity| activity.state)
-        {
-            Some(crate::agent::ActivityState::Working) if unread => "● Working · Unread",
-            Some(crate::agent::ActivityState::Working) => "● Working",
-            Some(crate::agent::ActivityState::Approval) if unread => {
-                "◌ Waiting for permission · Unread"
+            // One that only runs again later is idle until then.
+            .filter(|state| *state != ActivityState::Scheduled);
+        match state.and_then(|state| Some((state, state.words()?))) {
+            Some((state, words)) => {
+                let mark = if state == ActivityState::Working {
+                    '●'
+                } else {
+                    '◌'
+                };
+                let news = if unread { " · Unread" } else { "" };
+                format!("{mark} {words}{news}")
             }
-            Some(crate::agent::ActivityState::Approval) => "◌ Waiting for permission",
-            Some(crate::agent::ActivityState::Plan) if unread => {
-                "◌ Waiting for you to review a plan · Unread"
-            }
-            Some(crate::agent::ActivityState::Plan) => "◌ Waiting for you to review a plan",
-            Some(crate::agent::ActivityState::Question) if unread => {
-                "◌ Waiting for an answer · Unread"
-            }
-            Some(crate::agent::ActivityState::Question) => "◌ Waiting for an answer",
-            Some(crate::agent::ActivityState::Waiting) if unread => "◌ Waiting · Unread",
-            Some(crate::agent::ActivityState::Waiting) => "◌ Waiting",
-            _ if unread => "• Unread",
-            // An idle pane says nothing, so the panes doing something, or
-            // waiting on the reader, stand out among the rest.
-            _ => "",
+            None if unread => "• Unread".into(),
+            None => String::new(),
         }
     }
 
@@ -2432,7 +2429,7 @@ impl Cagents {
             .into_iter()
             .filter_map(|index| entries[index].take())
             .map(|entry| {
-                let detail = self.palette_detail(&entry.detail).to_owned();
+                let detail = self.palette_detail(&entry.detail).into_owned();
                 (entry.label, detail, entry.message)
             })
             .collect()

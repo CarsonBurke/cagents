@@ -81,6 +81,11 @@ window to a first finished piece of work.
   Channels have their own sidebar rows and panes. A channel holds the chats
   opened while it was selected, and its row shows how many when there is more
   than one.
+- A new chat names its **project** and **device** above the message, and either
+  can change until the first message is sent. Choosing a project moves the chat
+  to a channel there with its message, model and permission mode; **Open
+  folder…** adds a project and moves the chat to it. Choosing a device opens the
+  chat in [that device's window](devices.md#starting-a-chat-on-another-device).
 
 ### Move and reorder panes
 
@@ -300,12 +305,21 @@ or **Alt+I**, shows or hides it. Each header counts what its section holds, so
 a collapsed one still reads at a glance, and every header keeps its chevron.
 Point at a header, or tab to its grip, to show the grip: drag the grip, or press
 **Alt+Up** or **Alt+Down** while it has focus, to move the section. The window
-remembers the order and which sections are expanded.
+remembers the order and which sections are expanded. A header short of room in a
+narrow inspector has no grip; widen the inspector to move its section.
+
+An inspector takes about 30% of its pane, and less of a wide one. In a pane
+too narrow to show both, it floats over the side instead. Drag its edge to
+change its width: panes of about that size keep what you chose. Drag it well
+past its narrowest to close it, and back out in the same movement to bring it
+back; double-click the edge for the default width. While the edge has focus, the
+left and right arrow keys move it. The sidebar's edge works the same way, and
+closes to its rail.
 
 - **Environment** always heads the inspector. Its header names the device the
-  pane works on and ends with the pane's controls: a new terminal in its
-  folder, open in your editor, show in the file manager, and the inspector
-  toggle. Expand it for the project, its folder and the branch with its
+  pane works on, or shows only its icon in a narrow inspector, and ends with
+  the pane's controls: a new terminal in its folder, open in your editor, show
+  in the file manager, and the inspector toggle. Expand it for the project, its folder and the branch with its
   upstream.
 - **Source control** and **Files** share one section, titled for the view shown,
   behind a switch in its header. In a chat it shows a worktree of the chat's work
@@ -779,7 +793,7 @@ is the first of these that applies:
 
 | Column | When |
 | --- | --- |
-| **Active** | An agent there is working or waiting |
+| **Active** | An agent there is working or waiting, has something running in the background, or is scheduled to run again |
 | **Landed** | Its pull request merged and nothing local remains beyond it: its status read clean, and it is at the merged head, behind it, or already in the default branch. A candidate for removal |
 | **Active** | The last local activity was within three hours |
 | **Stale** | No activity, and no change to its pull request, for `work_stale_after_days` days (default 7) |
@@ -987,9 +1001,10 @@ left behind, go with a worktree, as they do when Git removes one.
 ### Restore what a removal kept
 
 A snapshot is a stash-shaped commit under `refs/cagents/snapshots/`. Restore
-one with `git stash apply --index REF` in any worktree of the project. The
-plan is bound to the content it judged. `--dry-run --json` returns its token,
-and `--token` makes the removal refuse if anything changed since that plan.
+one with `git stash apply --index REF` in any worktree of the project, on the
+device it was taken on. The plan is bound to the content it judged.
+`--dry-run --json` returns its token, and `--token` makes the removal refuse if
+anything changed since that plan.
 
 While a removal runs, no session can start inside the worktree. It is refused
 when a terminal, chat or agent works there, an automation run is in progress
@@ -1813,8 +1828,8 @@ an arbitrary external directory cannot safely be inferred to be a managed login.
 For Claude, the removed variables are `ANTHROPIC_API_KEY`,
 `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`,
 `CLAUDE_CODE_OAUTH_REFRESH_TOKEN`, `CLAUDE_CODE_OAUTH_SCOPES`,
-`CLAUDE_CODE_USE_ANTHROPIC_AWS`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_MANTLE`,
-`CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `ANTHROPIC_PROFILE`,
+`CLAUDE_CODE_USE_ANTHROPIC_AWS`, `CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD`,
+`CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_MANTLE`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `ANTHROPIC_PROFILE`,
 `ANTHROPIC_FEDERATION_RULE_ID`, and `ANTHROPIC_ORGANIZATION_ID`. These select
 credentials ahead of a stored `/login` according to Claude's
 [authentication precedence](https://code.claude.com/docs/en/iam#authentication-precedence)
@@ -2231,6 +2246,14 @@ preserving the original line wrapping and column coordinates.
 - Worktree rows distinguish unread updates from **working** and **waiting**
   agents. Attention is tracked per pane: activating a pane acknowledges only
   that pane, not every session in the worktree.
+- An agent that ended its turn with something still running says so wherever
+  it is shown, and names it: **Waiting for a background command: cargo build**
+  while its answer waits for that, and **A background command is still
+  running: npm run dev** once it has finished what you asked. One waiting for its subagents'
+  commands, or set to run again by itself, says that instead. Claude Code and
+  Codex report their running commands, so one that ends or is lost is
+  no longer shown. A Claude Code agent in a terminal says only that something
+  runs in the background.
 - A channel, worktree or pane row says **cut off** when a chat in it lost work
   nobody asked to stop: its daemon crashed, was ended by the system or lost
   power while the agent, or a command it had started, was running. It says

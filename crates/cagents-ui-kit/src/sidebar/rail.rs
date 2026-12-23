@@ -63,7 +63,8 @@ pub(super) enum News {
     /// warning triangle.
     Warning,
     /// An agent's state that needs the user: waiting on them, a failed
-    /// update, a usage limit. The expanded sidebar's mark for the state.
+    /// update, a usage limit. Or, on a cell with nothing else to show, that
+    /// something an agent left running goes on. The expanded sidebar's mark for the state.
     Agent(AttentionState),
     /// How many rows a folded section holds: a neutral pill, since counting
     /// them is not news the user has to act on.

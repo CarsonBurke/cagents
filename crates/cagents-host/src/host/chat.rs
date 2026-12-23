@@ -866,10 +866,8 @@ fn changed_for_instance(
             && !host.services().sandbox_approvals().has_pending(id)
             && matches!(
                 &update,
-                Update::Activity {
-                    state: crate::agent::ActivityState::Working | crate::agent::ActivityState::Idle,
-                    ..
-                }
+                Update::Activity { state, .. }
+                    if state.at_rest() || *state == crate::agent::ActivityState::Working
             )
         {
             notifications.clear_session_waiting(id);
@@ -913,18 +911,23 @@ fn changed_for_instance(
         }
         let presentation = matches!(update, Update::Presentation);
         let message = match &update {
-            &Update::Activity { state, generation } => {
+            Update::Activity {
+                state,
+                generation,
+                background,
+            } => {
                 let (overlay_gen, has_pending) =
                     host.services().sandbox_approvals().activity_overlay(id);
-                let state = if has_pending {
-                    crate::agent::ActivityState::Approval
+                let (state, background) = if has_pending {
+                    (crate::agent::ActivityState::Approval, None)
                 } else {
-                    state
+                    (*state, background.clone())
                 };
                 Some(ServerMessage::ChatActivity {
                     chat_id: id,
                     state,
                     generation: generation.saturating_add(overlay_gen),
+                    background,
                 })
             }
             Update::Presentation => Some(ServerMessage::ChatChanged { chat_id: id }),

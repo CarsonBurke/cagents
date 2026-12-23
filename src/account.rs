@@ -293,6 +293,7 @@ pub fn credential_overrides(provider: Provider) -> &'static [&'static str] {
             "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
             "CLAUDE_CODE_OAUTH_SCOPES",
             "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+            "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
             "CLAUDE_CODE_USE_BEDROCK",
             "CLAUDE_CODE_USE_MANTLE",
             "CLAUDE_CODE_USE_VERTEX",
@@ -893,13 +894,34 @@ impl Account {
     /// A brokered account has no home, and needs no cache: the record it is
     /// read from is one every window reads alike.
     pub fn cache_key(&self) -> Option<String> {
-        let home = self.resolved_home()?;
-        let canonical = std::fs::canonicalize(&home).unwrap_or(home);
-        Some(format!(
-            "{}:{}",
-            self.provider.executable(),
-            canonical.display()
-        ))
+        Some(self.key_for(&self.resolved_home()?))
+    }
+
+    /// Where the CLI keeps what decides which models this account offers:
+    /// its home, or for Omp, which signs in to its providers itself, the
+    /// directory it keeps those sign-ins in.
+    #[cfg(any(feature = "ui", feature = "host"))]
+    pub fn models_home(&self) -> Option<PathBuf> {
+        if self.provider == Provider::Omp && self.is_system() {
+            omp::database(&|name| std::env::var(name).ok())?
+                .parent()
+                .map(Path::to_path_buf)
+        } else {
+            self.resolved_home()
+        }
+    }
+
+    /// The key the cache files this account's models under, as
+    /// [`Self::cache_key`] is its figures'.
+    #[cfg(any(feature = "ui", feature = "host"))]
+    pub fn models_key(&self) -> Option<String> {
+        let home = self.models_home()?;
+        Some(self.key_for(&home))
+    }
+
+    fn key_for(&self, home: &Path) -> String {
+        let canonical = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+        format!("{}:{}", self.provider.executable(), canonical.display())
     }
 }
 
@@ -1819,8 +1841,21 @@ mod tests {
         recipe
             .environment
             .insert("CLAUDE_CONFIG_DIR".into(), home.to_string_lossy().into());
-        assert!(launch_credential_overrides(&recipe).contains("ANTHROPIC_API_KEY"));
-        assert!(!launch_credential_overrides(&recipe).contains("CODEX_API_KEY"));
+        let overrides = launch_credential_overrides(&recipe);
+        assert!(overrides.contains("ANTHROPIC_API_KEY"));
+        // Each of Claude's cloud providers outranks the account's login.
+        for provider in [
+            "ANTHROPIC_AWS",
+            "ANTHROPIC_GOOGLE_CLOUD",
+            "BEDROCK",
+            "FOUNDRY",
+            "MANTLE",
+            "VERTEX",
+        ] {
+            let selector = format!("CLAUDE_CODE_USE_{provider}");
+            assert!(overrides.contains(selector.as_str()), "{selector}");
+        }
+        assert!(!overrides.contains("CODEX_API_KEY"));
     }
 
     fn window(key: &str, kind: WindowKind, used: f32, resets_at: Option<i64>) -> UsageWindow {

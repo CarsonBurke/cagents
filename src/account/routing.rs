@@ -1106,6 +1106,33 @@ pub fn available(snapshot: &UsageSnapshot, now: u64) -> bool {
         }
 }
 
+/// Why a message stays unsent on an account that can take no more work.
+pub const NO_ALTERNATE: &str =
+    "No other account has confirmed usage available. Your message is kept.";
+/// [`NO_ALTERNATE`] where others have usage, but not for the chosen model.
+pub const NO_ALTERNATE_LISTS_MODEL: &str = "Your other accounts with usage available don't list this model. Your message is kept. Choose another model to use one of them.";
+
+/// Whether an account other than `current` could take work, had its own list
+/// not left out `model`.
+#[cfg(any(feature = "ui", feature = "host"))]
+pub fn passed_over_for_model(
+    registry: &super::registry::Registry,
+    homes: Option<&super::home::Homes>,
+    current: &super::Account,
+    entries: &std::collections::BTreeMap<String, super::cache::RoutingEntry>,
+    now: u64,
+    model: &str,
+) -> bool {
+    registry
+        .accounts(homes)
+        .iter()
+        .filter(|other| other.provider == current.provider && other.id() != current.id())
+        .filter_map(|other| entries.get(&other.cache_key()?))
+        .any(|reading| {
+            available(&reading.entry.snapshot, now) && reading.offers(model, now) == Some(false)
+        })
+}
+
 /// Daemon-side automatic choice for new work, by the capacity of each of the
 /// provider's accounts given the conversations already on it (`load`).
 /// An explicit CLI `--account` and a project's own choice bypass this
@@ -1115,7 +1142,9 @@ pub fn available(snapshot: &UsageSnapshot, now: u64) -> bool {
 /// `preferred` is the account new work would use without routing. It stays
 /// the choice wherever evidence is lacking: another login is chosen only on
 /// positive, current provider evidence that it is signed in, is the login
-/// the registry names, and has allowance for the requested model.
+/// the registry names, and has allowance for the requested model. An account
+/// whose own list leaves the requested model out gives way to those that
+/// list it, `preferred` included.
 #[cfg(any(feature = "ui", feature = "host"))]
 #[allow(clippy::too_many_arguments)]
 pub fn select_cached<'e>(
@@ -1178,10 +1207,21 @@ pub fn select_cached<'e>(
                             .is_some_and(|identity| !registered.conflicts_with(identity))
                     })
         });
-    let candidates: Vec<super::Account> = std::iter::once(preferred.clone())
+    let mut candidates: Vec<super::Account> = std::iter::once(preferred.clone())
         .chain(alternates)
         .collect();
     if candidates.len() < 2 {
+        return unrouted(preferred);
+    }
+    if let Some(model) = model {
+        let offers: Vec<_> = candidates
+            .iter()
+            .map(|candidate| entry(candidate)?.offers(model, now))
+            .collect();
+        let mut passed_over = super::observations::passed_over(&offers).into_iter();
+        candidates.retain(|_| !passed_over.next().unwrap_or_default());
+    }
+    if candidates == [preferred.clone()] {
         return unrouted(preferred);
     }
     if provider == crate::agent::Provider::Antigravity && model.is_none() {
@@ -1242,9 +1282,10 @@ pub fn select_cached<'e>(
         effort: reasoning_effort,
     };
     let evaluation = route_command(&[variant], &accounts, None, proposal, now);
-    // Refused everywhere: the preferred account's own launch path reports why.
+    // Refused everywhere: the launch path of the first, which is the preferred
+    // account unless it was passed over, reports why.
     let Some(chosen) = evaluation.chosen() else {
-        return unrouted(preferred);
+        return unrouted(candidates[0].clone());
     };
     let Some(index) = ids.iter().position(|id| *id == chosen.account) else {
         return unrouted(preferred);
@@ -1662,6 +1703,147 @@ mod tests {
                     "routing must not rewrite cache evidence"
                 );
             }
+        }
+    }
+
+    #[cfg(any(feature = "ui", feature = "host"))]
+    #[test]
+    fn an_account_that_lists_the_chosen_model_is_preferred() {
+        use crate::{
+            account::{Account, cache, registry},
+            agent::Provider,
+        };
+        const HOUR: u64 = 60 * 60 * 1_000;
+        let fixture = tempfile::tempdir().unwrap();
+        let now = crate::chat::now_ms().unwrap();
+        let provider = Provider::Codex;
+        let mut registry = registry::Registry::default();
+        let mut linked = |name: &str, key| {
+            let home = fixture.path().join(name);
+            std::fs::create_dir(&home).unwrap();
+            let key = uuid::Uuid::from_u128(key);
+            registry
+                .register(
+                    registry::Registered {
+                        key,
+                        provider,
+                        linked_home: Some(home.clone()),
+                        label: None,
+                        email: None,
+                        organization: None,
+                        added_at: now,
+                    },
+                    &[],
+                )
+                .unwrap();
+            Account::linked(provider, key, home)
+        };
+        let preferred = linked("preferred", 1);
+        let alternate = linked("alternate", 2);
+        // Each account's use of its window, and how old its list is and
+        // what it names.
+        let choose = |[own, other]: [(u32, u64, &[&str]); 2], model| {
+            let directory = tempfile::tempdir().unwrap();
+            let cache = cache::Cache::at(directory.path());
+            for (account, (used, age, models)) in [(&preferred, own), (&alternate, other)] {
+                let listed = cache::CatalogObservation {
+                    probed: true,
+                    ..cache::Catalog {
+                        models: models
+                            .iter()
+                            .map(|id| crate::chat::Model {
+                                id: (*id).into(),
+                                label: (*id).into(),
+                                reasoning: Vec::new(),
+                            })
+                            .collect(),
+                        observed_at: now - age,
+                        default_model: None,
+                        reasoning_defaults: Default::default(),
+                    }
+                    .into()
+                };
+                cache.store_probe(
+                    &account.cache_key().unwrap(),
+                    cache::Entry {
+                        identity: Some(Default::default()),
+                        snapshot: crate::account::codex::parse_rate_limits(
+                            &serde_json::json!({"rateLimits": {
+                                "primary": {"usedPercent": used, "windowDurationMins": 300}
+                            }}),
+                            now,
+                        ),
+                        inventory_observed_at: Some(now),
+                    },
+                    None,
+                    None,
+                    account,
+                    Some(listed),
+                    None,
+                );
+            }
+            let selected = select_cached(
+                &registry,
+                None,
+                preferred.clone(),
+                &cache.load_for_routing(now),
+                &|_| Vec::new(),
+                &|_| None,
+                Proposal { autonomous: false },
+                now,
+                model,
+                None,
+            );
+            selected.account == alternate
+        };
+        let old: &[&str] = &["old"];
+        let new: &[&str] = &["old", "new"];
+        for (own, other, model, moved, why) in [
+            (
+                (100, 0, new),
+                (5, 0, new),
+                Some("new"),
+                true,
+                "both list it",
+            ),
+            (
+                (5, 0, old),
+                (90, 0, new),
+                Some("new"),
+                true,
+                "only the other lists it",
+            ),
+            (
+                (100, 0, new),
+                (5, 0, old),
+                Some("new"),
+                false,
+                "only this one lists it",
+            ),
+            (
+                (100, 0, old),
+                (5, 0, old),
+                Some("new"),
+                true,
+                "nobody lists it",
+            ),
+            (
+                (100, 0, new),
+                (5, 30 * HOUR, old),
+                Some("new"),
+                true,
+                "an old list",
+            ),
+            (
+                (100, 0, new),
+                (5, 0, &[]),
+                Some("new"),
+                true,
+                "an unknown list",
+            ),
+            ((100, 0, new), (5, 0, old), None, true, "the default model"),
+        ] {
+            assert_eq!(choose([own, other], model), moved, "{why}");
         }
     }
 
