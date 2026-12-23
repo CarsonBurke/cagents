@@ -6274,10 +6274,10 @@ async fn entering_diff_holds_the_editor_line_until_stale_rows_rebuild() {
 }
 
 /// Colours arrive under a reader who has already scrolled, and only for the
-/// comparison that asked for them. The live comparison waits for them, then
-/// finds that the saved file is what it would compare.
-#[tokio::test]
-async fn colors_arriving_later_leave_a_shown_comparison_in_place() {
+/// comparison that asked for them. Plain or not, those rows are the saved
+/// file's, so they are the live comparison until it is edited.
+#[test]
+fn colors_arriving_later_leave_a_shown_comparison_in_place() {
     let card = CardId::new();
     let before = (0..200)
         .map(|line| format!("let line_{line} = {line};\n"))
@@ -6309,7 +6309,10 @@ async fn colors_arriving_later_leave_a_shown_comparison_in_place() {
         .folded(DiffMode::Inline)
         .clone();
     drop(runtime.working_diff_task(card));
-    assert_eq!(runtime.working_diff.timer, None);
+    assert_eq!(runtime.working_diff.timer, None, "nothing to compare again");
+    assert!(runtime.working_model_current());
+    assert!(runtime.can_navigate_diff());
+    assert_eq!(runtime.working_diff.additions, vec![150]);
 
     arrive(&mut runtime, 3);
     assert!(runtime.diff_model().unwrap().awaits_colors());
@@ -6325,13 +6328,16 @@ async fn colors_arriving_later_leave_a_shown_comparison_in_place() {
     assert!(token.is_cancelled(), "nothing shows the plain rows");
 
     drop(runtime.working_diff_task(card));
-    let ticket = runtime.working_diff.timer.expect("the live comparison");
-    runtime.working_diff.deadline = Some(Instant::now());
-    let task = runtime.start_working_diff(card, ticket);
-    finish_navigation_task(&mut runtime, task).await;
+    assert_eq!(runtime.working_diff.timer, None);
     assert!(runtime.working_model_current());
-    assert!(runtime.diff_model().unwrap().syntax == shown.syntax);
-    assert_eq!(runtime.diff_viewport.offset, 90.0);
+    runtime.source_surface = SourceSurface::Editor;
+    drop(runtime.update(RepositoryAction::EditorAction {
+        card,
+        action: text_editor::Action::Edit(text_editor::Edit::Insert('x')),
+    }));
+    drop(runtime.working_diff_task(card));
+    assert!(runtime.working_diff.timer.is_some());
+    assert!(!runtime.working_model_current());
 }
 
 #[test]

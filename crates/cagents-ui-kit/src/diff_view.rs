@@ -2220,6 +2220,7 @@ impl DiffModel {
     }
 
     /// Whether a worker is still colouring these rows.
+    #[cfg(test)]
     pub(crate) fn awaits_colors(&self) -> bool {
         self.syntax.awaited.is_some()
     }

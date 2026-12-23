@@ -3397,6 +3397,7 @@ fn diff_task(
     pathspec: PathBuf,
     syntax_theme: crate::settings::SyntaxTheme,
     font: Font,
+    plain_first: bool,
     cancellation: CancellationToken,
 ) -> Task<RepositoryAction> {
     use cosmic::iced::futures::{SinkExt, channel::mpsc};
@@ -3406,6 +3407,7 @@ fn diff_task(
             let worktree = identity.worktree.clone();
             let requested = basis.clone();
             let path = pathspec.clone();
+            let replaced = cancellation.clone();
             let plain = tokio::task::spawn_blocking(move || {
                 match host.diff(
                     git.as_ref(),
@@ -3431,13 +3433,22 @@ fn diff_task(
                 let _ = output.send(loaded(plain)).await;
                 return;
             }
-            let unwanted = CancellationToken::new();
+            let unwanted = if plain_first {
+                CancellationToken::new()
+            } else {
+                replaced
+            };
             let mut coloring = tokio::task::spawn_blocking({
                 let (plain, unwanted) = (plain.clone(), unwanted.clone());
                 move || plain.colored(&path, font, &unwanted)
             });
             // An ordinary file is coloured before anyone could see it plain.
-            if let Ok(colored) = tokio::time::timeout(DIFF_COLOR_GRACE, &mut coloring).await {
+            let colored = if plain_first {
+                tokio::time::timeout(DIFF_COLOR_GRACE, &mut coloring).await
+            } else {
+                Ok((&mut coloring).await)
+            };
+            if let Ok(colored) = colored {
                 let content = colored.ok().flatten().unwrap_or(plain);
                 let _ = output.send(loaded(content)).await;
                 return;
