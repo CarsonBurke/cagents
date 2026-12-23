@@ -15141,7 +15141,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         device_update_ui: device_update_ui::State::default(),
         device_github: device_github::State::default(),
         phone_ui: phone_ui::State::default(),
-        start_ui: start_ui::State::default(),
+        start_ui: start_ui::State::seen(),
         account_ui: account_ui::Accounts::default(),
         sign_ins: account_ui::SignIns::default(),
         automation_ui: crate::automation_ui::State::default(),

@@ -67,6 +67,16 @@ struct SigningIn {
 }
 
 impl State {
+    /// The page as it is once it has been in view, when an update no longer
+    /// has it look at the agents for the first time.
+    #[cfg(test)]
+    pub(super) fn seen() -> Self {
+        Self {
+            lists_agents: true,
+            ..Self::default()
+        }
+    }
+
     /// Whether the sign-in that runs in `terminal` was started here.
     pub(super) fn signs_in_through(&self, terminal: TerminalId) -> bool {
         self.signing_in
