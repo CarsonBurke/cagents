@@ -2761,10 +2761,13 @@ guard, gives it as `scans`, which select the suite but don't count as declaring
 the file. A pull request runs every suite when it changes what runs them (the
 script, the workflow or its setup action), or a file that no suite declares and
 that isn't in `UNREAD`: the Rust, mobile and website trees, `tests/fixtures/`
-and Markdown, which suites read only where they say so. The source checks run
-whenever the first workflow does, among them the planner's own suite,
-`tests/script_contracts.py`, which the selection could skip. A pull request whose change Git cannot say is
-refused, since each of its jobs has to plan the same suites.
+and Markdown, which suites read only where they say so, and `UNTESTED`, the
+scripts no suite runs. When only suites' entries change in the script, a pull
+request runs the suites with a new or edited entry, and those that read the
+script, instead. The source checks run whenever the first workflow does, among
+them the planner's own suite, `tests/script_contracts.py`, which the selection
+could skip. A pull request whose change Git cannot say is refused, since each of
+its jobs has to plan the same suites.
 
 Declarations stay complete because a suite fails when it opens, imports, links
 to or starts a tracked file that it doesn't declare, wherever it runs, and names
