@@ -37341,6 +37341,23 @@ fn a_provisional_discovery_moves_no_draft() {
     assert!(app.draft_provider_note(card).is_none());
 }
 
+/// Permissions picked for an empty draft are the person's choice, so its agent
+/// going missing doesn't restart it on another agent's defaults.
+#[test]
+fn a_draft_with_chosen_permissions_stays_on_an_agent_that_goes_missing() {
+    let (mut app, card, target) = draft_app_for(Provider::Codex);
+    drop(app.handle_chat_ui(Action::PermissionPicker(target, true)));
+    drop(app.handle_chat_ui(Action::PermissionMode(target, "readOnly".into())));
+    assert!(chat_runtime(&app, card).draft_mode_chosen);
+    app.account_ui.set_cli_for_test(Provider::Codex, false);
+    app.account_ui.set_cli_for_test(Provider::Claude, true);
+    drop(app.move_drafts_off_unusable_providers());
+    assert_eq!(
+        chat_runtime(&app, card).session.launch.provider,
+        Provider::Codex
+    );
+}
+
 /// An ACP conversation's current sign-in or no-allowance failure, or for
 /// Antigravity a reached quota, has the account's status chip read again, as
 /// a usage limit does for Claude and Codex; a notice from history alone does

@@ -239,6 +239,7 @@ impl Cagents {
         let provider = runtime.session.launch.provider;
         if !runtime.is_draft()
             || draft_choice::get(&runtime.session).is_some()
+            || runtime.draft_mode_chosen
             || !self.account_ui.readiness(provider).is_unusable()
             || !self.chat_is_unused(card)
             || self.pane_is_shared(card)
