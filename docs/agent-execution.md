@@ -202,7 +202,7 @@ reports that descriptor. Inspect or close it before deciding how to proceed.
 
 ### Concurrent runs
 
-A run holds an agent slot while it is accepted, running or waiting. An interrupted run keeps its slot until its owner acknowledges it with a new prompt or closes the agent. Runs queued behind their agent's current run hold none until it finishes. Each caller may hold 8 slots at once, and all callers together 32. A caller is a session lineage, the user's shells together, or one automation. These are the daemon's own limits, separate from a provider's limit on its subagents.
+A run holds an agent slot while it is accepted, running or waiting. An interrupted run keeps its slot until its owner acknowledges it with a new prompt or closes the agent. Runs queued behind their agent's current run hold none until it finishes. Each caller may hold 8 slots at once, and all callers together 32. A caller is a session lineage, the user's shells together, or one automation. These are the daemon's own limits, separate from a provider's limit on its subagents. An automation started by permission prompts, such as the Permission reviewer, starts past the total: the agents holding those slots may be stopped on the prompts it answers. It still runs once at a time.
 
 A submission past either limit is refused before anything is accepted, so the same command succeeds once a slot frees. The CLI reports it as `limit_reached`, retryable, listing the caller's own runs that hold slots; other callers' runs are only counted:
 

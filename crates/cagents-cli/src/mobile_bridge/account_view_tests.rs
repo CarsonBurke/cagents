@@ -1,0 +1,158 @@
+use std::path::PathBuf;
+
+use cagents::{
+    account::{Identity, UsageSnapshot, UsageWindow, WindowKind},
+    agent::Provider,
+};
+
+use super::*;
+
+const NOW: u64 = 1_700_000_000_000;
+
+/// Claude's own login and two linked homes.
+fn accounts(registry: &mut Registry) -> Vec<Account> {
+    std::iter::once(Account::system(Provider::Claude))
+        .chain(["/work/.claude", "/side/home"].map(|path| {
+            let key = uuid::Uuid::new_v4();
+            registry
+                .link(Provider::Claude, key, path.into(), None, None, 1)
+                .unwrap();
+            Account::linked(Provider::Claude, key, PathBuf::from(path))
+        }))
+        .collect()
+}
+
+fn signed_in(address: &str, disputed_by: Option<&str>) -> Entry {
+    Entry {
+        identity: Some(Identity {
+            email: Some(address.into()),
+            disputed_by: disputed_by.map(str::to_owned),
+            ..Identity::default()
+        }),
+        snapshot: UsageSnapshot::state(UsageStatus::Ok, "", NOW),
+        inventory_observed_at: None,
+    }
+}
+
+fn window(kind: WindowKind, label: &str, used: f32, resets_in: i64) -> UsageWindow {
+    UsageWindow {
+        key: label.into(),
+        kind,
+        label: label.into(),
+        used,
+        resets_at: Some((NOW / 1_000) as i64 + resets_in),
+        span_secs: None,
+        binding: false,
+    }
+}
+
+#[test]
+fn accounts_are_called_what_the_desktop_calls_them() {
+    let mut registry = Registry::default();
+    let accounts = accounts(&mut registry);
+    let mut entries = BTreeMap::new();
+    let names = |registry: &Registry, entries: &BTreeMap<AccountId, Entry>| {
+        AccountView {
+            registry,
+            entries,
+            now: NOW,
+        }
+        .names(&accounts)
+    };
+    assert_eq!(
+        names(&registry, &entries),
+        [
+            "Claude Code's own login",
+            "Claude Code · .claude",
+            "Claude Code · side"
+        ]
+    );
+    // One address at two homes says which folder the linked one is in.
+    entries.insert(accounts[0].id(), signed_in("a@example.com", None));
+    entries.insert(accounts[1].id(), signed_in("a@example.com", None));
+    entries.insert(
+        accounts[2].id(),
+        signed_in("b@example.com", Some("c@example.com")),
+    );
+    assert_eq!(
+        names(&registry, &entries),
+        [
+            "a@example.com",
+            ".claude · a@example.com",
+            "b@example.com or c@example.com"
+        ]
+    );
+    registry.set_label(&accounts[1], Some("Work".into()));
+    assert_eq!(
+        names(&registry, &entries),
+        ["a@example.com", "Work", "b@example.com or c@example.com"]
+    );
+    // Two that would read alike are told apart by number.
+    registry.set_label(&accounts[2], Some("Work".into()));
+    assert_eq!(
+        names(&registry, &entries),
+        ["a@example.com", "Work 1", "Work 2"]
+    );
+}
+
+#[test]
+fn an_account_says_what_it_has_left_as_the_desktops_summaries_do() {
+    let registry = Registry::default();
+    let account = Account::system(Provider::Claude);
+    let standing = |change: &dyn Fn(&mut UsageSnapshot)| {
+        let mut entry = signed_in("a@example.com", None);
+        change(&mut entry.snapshot);
+        AccountView {
+            registry: &registry,
+            entries: &BTreeMap::from([(account.id(), entry)]),
+            now: NOW + 60_000,
+        }
+        .standing(&account)
+    };
+    // The account-wide window with the least left, not one model's, and not
+    // one that has refilled since.
+    let read = standing(&|usage| {
+        usage.windows = vec![
+            window(WindowKind::Scoped, "Opus", 0.95, 3_600),
+            window(WindowKind::Session, "5-hour", 1.0, 30),
+            window(WindowKind::Weekly, "Weekly", 0.424, 7_200),
+        ];
+    });
+    assert_eq!(
+        read,
+        Standing {
+            allowance: Some(api::Allowance {
+                label: "Weekly".into(),
+                left_percent: 57,
+                resets_at: Some(NOW + 7_200_000),
+            }),
+            ..Standing::default()
+        }
+    );
+    // The provider's word that it has run out stands over the figures.
+    let read = standing(&|usage| {
+        usage.windows = vec![window(WindowKind::Weekly, "Weekly", 0.4, 7_200)];
+        usage.ordinary_usage_allowed = Some(false);
+    });
+    assert_eq!(
+        read,
+        Standing {
+            limited: true,
+            ..Standing::default()
+        }
+    );
+    let read = standing(&|usage| {
+        usage.status = UsageStatus::Limited;
+        usage.windows = vec![window(WindowKind::Weekly, "Weekly", 1.2, 7_200)];
+    });
+    assert!(read.limited);
+    assert_eq!(read.allowance.unwrap().left_percent, 0);
+    let read = standing(&|usage| usage.status = UsageStatus::NeedsLogin);
+    assert_eq!(
+        read,
+        Standing {
+            signed_out: true,
+            ..Standing::default()
+        }
+    );
+}

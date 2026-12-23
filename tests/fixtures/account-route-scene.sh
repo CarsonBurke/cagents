@@ -119,18 +119,19 @@ send 'Summarize the project layout.'
 sleep 3
 shot first-started
 if [ -n "${SPENT_DEFAULT:-}" ]; then
-    # The button names the account's status, which the sides may word apart.
-    button=$("$ne" drive observe 2>/dev/null |
-        rg -o -m1 'Codex · [^·"]+ · Manage accounts' || :)
-    "$ne" drive click "${button:-Codex · Account available · Manage accounts}" >/dev/null
-    "$ne" drive wait 'Add account' --timeout 15 >/dev/null || :
-    sleep 2
-    shot accounts-pane
     "$ne" drive key ctrl+comma >/dev/null
     "$ne" drive wait Accounts --timeout 15 >/dev/null
     "$ne" drive click Accounts >/dev/null
+    "$ne" drive wait 'Open Accounts' --timeout 15 >/dev/null
     sleep 2
     shot settings
+    # Its button is below the fold of the settings.
+    "$ne" drive scroll --at "$((width / 2)),500" v -- 40 >/dev/null
+    sleep 1
+    "$ne" drive click 'Open Accounts' >/dev/null
+    "$ne" drive wait 'Add account' --timeout 15 >/dev/null
+    sleep 2
+    shot accounts-pane
     exit 0
 fi
 draft 'Second routed chat'

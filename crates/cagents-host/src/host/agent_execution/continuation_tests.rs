@@ -731,6 +731,31 @@ fn a_close_that_waits_for_no_move_also_finds_where_the_conversation_went() {
     assert_eq!(chat.running(), []);
 }
 
+/// A conversation can run in its first process again after it was closed where
+/// it went. A close that fails there closed nothing.
+#[test]
+fn a_failed_close_is_not_taken_for_an_earlier_one_elsewhere() {
+    if isolated("host::agent_execution::continuation::tests::a_failed_close_is_not_taken_for_an_earlier_one_elsewhere").is_some() {
+        return;
+    }
+    let chat = Limited::new();
+    let went = TerminalId::new();
+    {
+        let courier = chat.continuations();
+        let mut state = courier.continuations().state();
+        state.arrived.insert(chat.chat.id, went);
+        state.gone.insert(went, now());
+    }
+    // Another window, which isn't attached to it, is refused.
+    let request = ClientRequest::ChatClose {
+        chat_id: chat.chat.id,
+    };
+    let error = process_request(&chat.host, WINDOW + 1, request).unwrap_err();
+    assert_eq!(error.code, ProtocolErrorCode::PermissionDenied, "{error:?}");
+    let running: Vec<_> = chat.running().into_iter().map(|(id, _)| id).collect();
+    assert_eq!(running, [chat.chat.id]);
+}
+
 /// The person can move it on themselves after that. A close that still names
 /// its first process ends the one it has now.
 #[test]

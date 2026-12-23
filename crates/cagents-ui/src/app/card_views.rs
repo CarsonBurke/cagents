@@ -149,6 +149,8 @@ impl Cagents {
                 )
                 .map(Message::Repository),
             );
+        } else if let Some(opening) = review.opening_page(collapsed, modal_open) {
+            main.push(opening.map(move |action| Message::PullRequestReview { card: id, action }));
         } else {
             let explain = self.review_explained_in_main_area(id, collapsed);
             let (prompt, link) = review_placeholder(review, explain);
@@ -336,7 +338,11 @@ impl Cagents {
                 browser.lifecycle == BrowserLifecycle::Restoring || browser.load_state.is_some()
             });
             let address = browser_runtime
-                .map(|browser| browser.address.editable_str(browser.address_focused))
+                .map(|browser| {
+                    browser
+                        .address
+                        .editable_str(browser.typing == Some(ChromeControl::Address))
+                })
                 .or_else(|| chrome.map(|chrome| chrome.caption.as_str()))
                 .unwrap_or(SanitizedLocation::INVALID);
             let active = browser_runtime.is_some();
@@ -352,14 +358,6 @@ impl Cagents {
                 .width(Length::Fill);
             if active {
                 address_input = address_input
-                    .on_focus(Message::BrowserAddressFocus {
-                        card: id,
-                        focused: true,
-                    })
-                    .on_unfocus(Message::BrowserAddressFocus {
-                        card: id,
-                        focused: false,
-                    })
                     .on_input(move |value| Message::BrowserAddressChanged { card: id, value })
                     .on_submit(move |_| Message::BrowserNavigate(id));
             }
@@ -424,6 +422,11 @@ impl Cagents {
                         address_input.into(),
                     ]
                     .into_iter()
+                    .chain(
+                        browser_runtime
+                            .filter(|browser| browser.document.is_none())
+                            .and_then(|browser| browser_view::zoom_reset(id, browser.zoom)),
+                    )
                     .chain(agent_indicator)
                     .chain([{
                         let system =
@@ -472,13 +475,24 @@ impl Cagents {
                 Some(CardRuntime::Loading) | None => true,
                 _ => false,
             };
+            let mut toolbar = vec![toolbar.into(), crate::design::horizontal_rule()];
+            if let Some(find) = browser_runtime.and_then(|browser| browser.find.as_ref()) {
+                toolbar.push(browser_view::find_bar(id, find));
+                toolbar.push(crate::design::horizontal_rule());
+            }
             // Its tips open over the page, which draws over what the window
             // draws.
-            let toolbar = self.chrome_tips(chrome_tip::TipSource::Toolbar(id), toolbar.into());
-            let mut rows: Vec<Element<'a, Message>> =
-                vec![toolbar, crate::design::horizontal_rule()];
+            let mut rows: Vec<Element<'a, Message>> = vec![self.chrome_tips(
+                chrome_tip::TipSource::Toolbar(id),
+                browser_view::reports_typing(
+                    id,
+                    browser_runtime.map(|browser| &**browser),
+                    widget::column::with_children(toolbar).into(),
+                ),
+            )];
             rows.extend(self.browser_agent_notices(id, session.id));
             rows.extend(self.browser_clipboard_question(id));
+            rows.extend(self.browser_dialog(id));
             if browser_runtime.is_some_and(|browser| browser.address_error) {
                 rows.push(
                     crate::design::caption("Invalid URL — edit the address and try again.").into(),
@@ -567,9 +581,13 @@ impl Cagents {
                 // page's meanwhile.
                 .inert(self.pane_content_inputs_blocked(id) || self.browser_input_waits_for_workspace(id))
                 .on_shortcut(move |event| browser_shortcut(id, &event))
-                // Typing in the address bar is not typing in the page, but
-                // the pane's shortcuts, such as reload, still answer there.
-                .model_focused(card_focused && !browser.address_focused)
+                // Keys on a control of the toolbar or find bar aren't the
+                // page's, but the pane's shortcuts, such as reload, still
+                // answer there. A page that waits on a dialog takes none
+                // either.
+                .model_focused(
+                    card_focused && browser.typing.is_none() && browser.dialog.is_none(),
+                )
                 .shortcuts_focused(card_focused)
                 .on_focus(Message::PaneWidgetFocused(id))
                 .on_direct_input(self.browser_take_over_on_input(id))
@@ -638,8 +656,8 @@ impl Cagents {
             Some(CardRuntime::Work) if self.work_ui.shows_candidates() => self
                 .candidates_ui
                 .view(
+                    &self.work_ui,
                     self.modal_is_open(),
-                    &self.settings.keyboard_shortcuts,
                     &self.daemon_health_ui.health,
                 )
                 .map(Message::CandidatesUi),

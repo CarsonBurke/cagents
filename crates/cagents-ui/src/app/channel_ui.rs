@@ -167,22 +167,45 @@ fn close_sessions_with(
     close_sessions_through(client, &socket, &sessions, open_agents)
 }
 
+/// The process that the close of a conversation is about.
+pub(in crate::app) struct Closing {
+    session: crate::chat::Session,
+    /// The process it was closed as, where the daemon had moved it on from
+    /// there.
+    moved_from: Option<crate::chat::Session>,
+}
+
+impl Closing {
+    /// Whether it still runs, going by `live`. The daemon may have moved it to
+    /// a process that nobody had seen when the close was asked for.
+    pub(in crate::app) fn still_runs(&self, live: &[crate::chat::Session]) -> bool {
+        live.iter().any(|live| live.id == self.session.id)
+            || self
+                .moved_from
+                .as_ref()
+                .is_some_and(|from| crate::chat::runs_elsewhere(from, live).is_some())
+    }
+}
+
 /// Closes `session` on `client`, or the process its conversation went to where
-/// it changed accounts by itself since the caller listed it. Returns the one
-/// the result is about.
+/// it changed accounts by itself since the caller listed it.
 pub(in crate::app) fn close_followed(
     client: &mut crate::control::ControlClient,
     socket: &std::path::Path,
     session: crate::chat::Session,
-) -> (
-    crate::chat::Session,
-    Result<(), crate::control::ControlError>,
-) {
+) -> (Closing, Result<(), crate::control::ControlError>) {
+    let here = |session, closed| {
+        let closing = Closing {
+            session,
+            moved_from: None,
+        };
+        (closing, closed)
+    };
     let mut closed = client.close_chat(session.clone());
     // A conversation about to move is refused for now, before its next
     // process shows.
     let may_leave = match &closed {
-        Ok(()) => return (session, closed),
+        Ok(()) => return here(session, closed),
         Err(error) => matches!(
             error,
             crate::control::ControlError::Remote {
@@ -194,28 +217,25 @@ pub(in crate::app) fn close_followed(
     // On a fresh connection: a failed request can leave this one out of step
     // with the daemon.
     let Some(fresh) = connect(socket).ok().flatten() else {
-        return (session, closed);
+        return here(session, closed);
     };
     *client = fresh;
     let Ok(live) = client.list_chats() else {
-        return (session, closed);
+        return here(session, closed);
     };
     match close_where_it_moved(client, &session, &live, may_leave) {
-        Followed::There(next, closed) => return (next, closed),
+        Followed::There(closing, closed) => return (closing, closed),
         // This close took the move back.
         Followed::Stayed => closed = client.close_chat(session.clone()),
         Followed::No => {}
     }
-    (session, closed)
+    here(session, closed)
 }
 
 /// What a close found where a conversation can have gone by itself.
 enum Followed {
     /// The process it went to, and how closing that one ended.
-    There(
-        crate::chat::Session,
-        Result<(), crate::control::ControlError>,
-    ),
+    There(Closing, Result<(), crate::control::ControlError>),
     /// It was on its way, and runs where it did after all.
     Stayed,
     /// It went nowhere, so nothing was closed.
@@ -241,14 +261,15 @@ fn close_where_it_moved(
     }
     let listed = live.iter().any(|live| live.id == session.id);
     match client.close_moved_chat(session.id) {
-        // It runs where it did, or nowhere.
+        // It runs where it did, which this connection isn't attached to, or
+        // nowhere. Any other refusal is about the process it went to.
         (
             Err(crate::control::ControlError::Remote {
                 code, ref message, ..
             }),
             waited,
-        ) if code != crate::terminal::ipc::ProtocolErrorCode::DaemonBusy
-            && (listed || is_already_gone_close_error(message)) =>
+        ) if code == crate::terminal::ipc::ProtocolErrorCode::PermissionDenied
+            || is_already_gone_close_error(message) =>
         {
             if waited && listed {
                 Followed::Stayed
@@ -258,7 +279,11 @@ fn close_where_it_moved(
         }
         (closed, _) => {
             let next = next.or_else(|| agents_process_of(session, client));
-            Followed::There(next.unwrap_or_else(|| session.clone()), closed)
+            let closing = Closing {
+                session: next.unwrap_or_else(|| session.clone()),
+                moved_from: Some(session.clone()),
+            };
+            Followed::There(closing, closed)
         }
     }
 }
@@ -301,11 +326,11 @@ fn close_sessions_through(
             let closing = match chats.iter().find(|live| live.id == session.id) {
                 Some(live) => Some(close_followed(&mut client, socket, live.clone())),
                 None => match close_where_it_moved(&mut client, session, &chats, false) {
-                    Followed::There(next, closed) => Some((next, closed)),
+                    Followed::There(closing, closed) => Some((closing, closed)),
                     Followed::Stayed | Followed::No => None,
                 },
             };
-            let Some((live, closed)) = closing else {
+            let Some((closing, closed)) = closing else {
                 if closes_unhosted(session, open_agents, &mut agents, &mut client)?
                     && let Err(error) = client.close_retained_chat(session.clone())
                 {
@@ -323,7 +348,7 @@ fn close_sessions_through(
                 }
                 continue;
             };
-            let live = &live;
+            let live = &closing.session;
             if closed.is_ok() && open_agents == OpenAgents::Retire {
                 // A reopened conversation that was given no work yet leaves
                 // its agent stopped when it closes, for a later reopening to
@@ -359,12 +384,7 @@ fn close_sessions_through(
                     };
                 };
                 client = fresh;
-                if client
-                    .list_chats()
-                    .map_err(|error| error.to_string())?
-                    .iter()
-                    .any(|chat| chat.id == live.id)
-                {
+                if closing.still_runs(&client.list_chats().map_err(|error| error.to_string())?) {
                     return Err(error.reason());
                 }
                 if closes_unhosted(live, open_agents, &mut agents, &mut client)?
@@ -1005,6 +1025,22 @@ pub(super) struct Consent {
 impl Consent {
     pub(super) fn conversations(&self) -> usize {
         self.conversations
+    }
+
+    /// The agents among its panes that `state` shows in the middle of a turn,
+    /// working or waiting for the person. Read as the confirmation is drawn:
+    /// one can start or finish while it is open.
+    pub(super) fn working_agents(&self, state: &crate::sidebar::SidebarState) -> Vec<CardId> {
+        self.panes
+            .iter()
+            .map(|(card, _)| *card)
+            .filter(|card| {
+                state.card_activity(*card).is_some_and(|activity| {
+                    activity.state == crate::agent::ActivityState::Working
+                        || activity.state.waits_on_user()
+                })
+            })
+            .collect()
     }
 
     /// The conversations and terminals deleting closes, as the confirmation
@@ -3523,17 +3559,13 @@ impl Cagents {
                 Some(closes) => format!("Delete \"{}\" and close {closes}?", dialog.title),
             }),
         ];
+        let working = dialog.consent.working_agents(&self.sidebar_state);
+        rows.extend(self.stopped_cards(&working).map(super::notice_warning));
         if let Some(kept) = &dialog.kept {
             rows.push(design::caption(kept.as_str()).into());
         }
         if let Some(unsaved) = unsaved_editors_notice(&dialog.consent.unsaved) {
-            rows.push(
-                widget::text::body(unsaved)
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
-                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                    .width(Length::Fill)
-                    .into(),
-            );
+            rows.push(super::notice_warning(unsaved));
         }
         if dialog.changed {
             rows.push(

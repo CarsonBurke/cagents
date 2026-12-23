@@ -34,6 +34,7 @@ transcript_right=810
 if [ "$scene" = narrow ]; then transcript_right=535; fi
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 evidence() { "${CAGENTS_EVIDENCE_TOOL:-$here/../../scripts/native-evidence}" "$@"; }
+. "$here/lib/palette.sh"
 : "${CAGENTS_EVIDENCE_TASK:?name a ready native-evidence task}"
 fixture=$CAGENTS_EVIDENCE_TASK/fixture
 config=$fixture/home/.claude
@@ -231,24 +232,7 @@ spawn_scene() {
     channel=$(printf '%s' "$channel_json" | /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["channel"]["id"])')
     evidence cli --json agent spawn --provider "$provider" --model "$model" --surface chat \
         --repository "$fixture/home/project" --channel "$channel" --prompt "$prompt" >"$receipt"
-    # A session that has only just started can miss the first shortcut.
-    local opened=false
-    for _ in 1 2 3; do
-        evidence drive key ctrl+shift+p >/dev/null
-        # The palette's field no longer names commands, and its placeholder
-        # is no accessible name; its commands are listed beneath it.
-        if evidence drive wait 'Open settings' --timeout 5 >/dev/null 2>&1 ||
-            evidence drive wait 'Search commands' --timeout 1 >/dev/null 2>&1; then
-            opened=true
-            break
-        fi
-        # Close a palette that opened too late to be seen before trying again.
-        evidence drive key Escape >/dev/null
-        sleep 1
-    done
-    [ "$opened" = true ] || { printf '%s\n' 'reasoning-row-scene: command palette did not open' >&2; exit 1; }
-    evidence drive type "# $title" >/dev/null
-    evidence drive key Return >/dev/null
+    palette "# $title"
 }
 
 scroll_bottom() {

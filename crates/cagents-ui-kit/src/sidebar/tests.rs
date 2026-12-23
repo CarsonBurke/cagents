@@ -6457,6 +6457,29 @@ fn a_device_file_menu_offers_neither_this_computers_editors_nor_its_file_manager
     );
 }
 
+/// The main checkout can't be deleted, alone; a selection says why instead.
+#[test]
+fn the_main_checkout_offers_no_deletion() {
+    let deletes = |primary, selected| {
+        project_menu_commands(
+            project_id(1),
+            Some(WorktreeId::from_uuid(Uuid::from_u128(2))),
+            true,
+            true,
+            ProjectMenus {
+                primary,
+                ..ProjectMenus::default()
+            },
+            Some(selected),
+        )
+        .iter()
+        .any(|(_, _, command)| *command == ProjectCommand::Delete)
+    };
+    assert!(deletes(false, 1));
+    assert!(!deletes(true, 1));
+    assert!(deletes(true, 2));
+}
+
 #[test]
 fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
     let editors = [SidebarEditor {
@@ -6474,6 +6497,7 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
             ProjectMenus {
                 editors: &editors,
                 device,
+                primary: false,
             },
             Some(1),
         )
@@ -14108,7 +14132,7 @@ fn opening_entities_updates_only_the_selected_navigation_identity() {
 #[test]
 fn folder_git_status_prioritizes_mixed_descendants_in_either_order() {
     use ChangeArea::{Conflict, Staged, Unstaged, Untracked};
-    use FolderGitStatus::{Conflicted, Modified};
+    use TreeGitStatus::{Conflicted, Modified};
 
     let entries = [
         ("mixed/new/file", Untracked, ChangeKind::Untracked),
@@ -14142,7 +14166,7 @@ fn folder_git_status_prioritizes_mixed_descendants_in_either_order() {
             .files
             .iter()
             .filter(|row| row.directory)
-            .map(|row| (row.path.as_path(), row.folder_git_status))
+            .map(|row| (row.path.as_path(), row.git_status))
             .collect();
         assert_eq!(
             statuses,
@@ -14150,18 +14174,29 @@ fn folder_git_status_prioritizes_mixed_descendants_in_either_order() {
                 (Path::new("mixed"), Some(Conflicted)),
                 (Path::new("mixed/nested"), Some(Conflicted)),
                 (Path::new("mixed/nested/conflict"), Some(Conflicted)),
-                (Path::new("mixed/new"), Some(FolderGitStatus::Untracked)),
+                (Path::new("mixed/new"), Some(TreeGitStatus::Untracked)),
                 (Path::new("mixed/staged"), Some(Modified)),
                 (Path::new("mixed/unstaged"), Some(Modified)),
                 (Path::new("mixed-clean"), None),
             ],
         );
-        assert!(
-            model
-                .files
-                .iter()
-                .filter(|row| !row.directory)
-                .all(|row| row.folder_git_status.is_none())
+        let files: Vec<_> = model
+            .files
+            .iter()
+            .filter(|row| !row.directory)
+            .map(|row| row.git_status)
+            .collect();
+        assert_eq!(
+            files,
+            [
+                Some(Conflicted),
+                Some(TreeGitStatus::Untracked),
+                Some(TreeGitStatus::Added),
+                Some(TreeGitStatus::Untracked),
+                Some(Modified),
+                Some(TreeGitStatus::Untracked),
+                None,
+            ],
         );
         snapshot.status.entries.reverse();
     }
@@ -14213,9 +14248,9 @@ fn folder_git_status_counts_removed_paths_and_preserves_path_bytes() {
         .files
         .iter()
         .filter(|row| row.directory)
-        .map(|row| (row.path.as_bytes(), row.folder_git_status))
+        .map(|row| (row.path.as_bytes(), row.git_status))
         .collect();
-    let modified = Some(FolderGitStatus::Modified);
+    let modified = Some(TreeGitStatus::Modified);
     assert_eq!(
         statuses,
         [
@@ -14225,6 +14260,129 @@ fn folder_git_status_counts_removed_paths_and_preserves_path_bytes() {
             (b"old\xff", modified),
             (b"rename-source", modified),
         ],
+    );
+}
+
+#[test]
+fn a_file_changed_in_several_ways_shows_the_most_telling_one() {
+    use ChangeArea::{Conflict, Staged, Unstaged, Untracked};
+    let cases: [(&str, &[(ChangeArea, ChangeKind)], TreeGitStatus); 6] = [
+        (
+            "conflict",
+            &[
+                (Staged, ChangeKind::Added),
+                (Conflict, ChangeKind::Unmerged),
+            ],
+            TreeGitStatus::Conflicted,
+        ),
+        (
+            "copied",
+            &[(Staged, ChangeKind::Copied)],
+            TreeGitStatus::Copied,
+        ),
+        (
+            "deleted",
+            &[
+                (Staged, ChangeKind::Modified),
+                (Unstaged, ChangeKind::Deleted),
+            ],
+            TreeGitStatus::Deleted,
+        ),
+        // `git rm --cached` keeps the file.
+        (
+            "forgotten",
+            &[
+                (Staged, ChangeKind::Deleted),
+                (Untracked, ChangeKind::Untracked),
+            ],
+            TreeGitStatus::Untracked,
+        ),
+        (
+            "renamed",
+            &[
+                (Staged, ChangeKind::Renamed),
+                (Unstaged, ChangeKind::Modified),
+            ],
+            TreeGitStatus::Renamed,
+        ),
+        (
+            "typed",
+            &[(Unstaged, ChangeKind::TypeChanged)],
+            TreeGitStatus::TypeChanged,
+        ),
+    ];
+    let mut snapshot = snapshot();
+    snapshot.files.paths = cases.map(|(path, ..)| repo_path(path)).to_vec();
+    snapshot.status.entries = cases
+        .iter()
+        .flat_map(|(path, changes, _)| {
+            changes
+                .iter()
+                .map(|(area, kind)| changed(repo_path(path), *area, *kind, None))
+        })
+        .collect();
+    for _ in 0..2 {
+        let model = SourceControlModel::ready(main_key(), &snapshot);
+        let statuses: Vec<_> = model.files.iter().map(|row| row.git_status).collect();
+        assert_eq!(statuses, cases.map(|(.., status)| Some(status)));
+        snapshot.status.entries.reverse();
+    }
+
+    // Forgotten and then ignored, the file is still there.
+    let ignored = repo_path("deleted");
+    snapshot.files.paths.retain(|path| *path != ignored);
+    snapshot.files.ignored = vec![ignored.clone()];
+    let model = SourceControlModel::ready(main_key(), &snapshot);
+    let row = model.files.iter().find(|row| row.path == ignored).unwrap();
+    assert_eq!((row.ignored, row.git_status), (true, None));
+}
+
+#[test]
+fn the_files_tree_marks_untracked_files_a_collapsed_section_left_out() {
+    let mut snapshot = snapshot();
+    snapshot.status.entries = vec![
+        changed(
+            repo_path("src/new.rs"),
+            ChangeArea::Staged,
+            ChangeKind::Added,
+            None,
+        ),
+        changed(
+            repo_path("src/new.rs"),
+            ChangeArea::Unstaged,
+            ChangeKind::Modified,
+            None,
+        ),
+    ];
+    snapshot.status.untracked_omitted = true;
+    snapshot.files.paths = ["docs/draft.md", "src/lib.rs", "src/new.rs"]
+        .map(repo_path)
+        .to_vec();
+    snapshot.files.untracked = vec![0];
+    let model = SourceControlModel::ready(main_key(), &snapshot);
+    let rows: Vec<_> = model
+        .files
+        .iter()
+        .map(|row| (&*row.chrome.accessible_name, row.git_status))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                "Open folder docs, contains untracked files",
+                Some(TreeGitStatus::Untracked)
+            ),
+            (
+                "Open file docs/draft.md, untracked",
+                Some(TreeGitStatus::Untracked)
+            ),
+            (
+                "Open folder src, contains changes",
+                Some(TreeGitStatus::Modified)
+            ),
+            ("Open file src/lib.rs", None),
+            ("Open file src/new.rs, added", Some(TreeGitStatus::Added)),
+        ]
     );
 }
 

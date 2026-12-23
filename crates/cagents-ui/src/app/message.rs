@@ -171,6 +171,12 @@ pub enum Message {
         project_id: ProjectId,
         result: Result<crate::repository::GitHubRead, String>,
     },
+    /// The GitHub repository an opening project's remotes name, ahead of
+    /// what gh says of it.
+    RepositoryIdentified {
+        project_id: ProjectId,
+        repository: crate::github::GitHubRepoKey,
+    },
     RepositoryLoaded {
         open_cards: bool,
         project_id: ProjectId,
@@ -507,6 +513,12 @@ pub enum Message {
     BrowserStop(CardId),
     #[cfg(target_os = "linux")]
     FocusBrowserAddress(CardId),
+    /// Finds text in the page, or zooms it.
+    #[cfg(target_os = "linux")]
+    BrowserView(CardId, browser_view::Action),
+    /// Answers the dialog the page waits on.
+    #[cfg(target_os = "linux")]
+    BrowserDialog(CardId, browser_dialog::Action),
     #[cfg(target_os = "linux")]
     BrowserImport(browser_import_ui::Action),
     #[cfg(target_os = "linux")]
@@ -543,9 +555,10 @@ pub enum Message {
     #[cfg(target_os = "linux")]
     BrowserDocumentOpened(Result<(), String>),
     #[cfg(target_os = "linux")]
-    BrowserAddressFocus {
+    /// Which of the pane's own controls has the keyboard now.
+    BrowserTyping {
         card: CardId,
-        focused: bool,
+        control: Option<ChromeControl>,
     },
     #[cfg(target_os = "linux")]
     BrowserEvent {

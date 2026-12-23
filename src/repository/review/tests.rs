@@ -94,6 +94,16 @@ fn oid(seed: char) -> Oid {
     Oid::parse(seed.to_string().repeat(40)).unwrap()
 }
 
+fn fetch_range(remote: &str, number: u64) -> PullRequestFetch {
+    PullRequestFetch {
+        remote: remote.into(),
+        number,
+        base_branch: ValidatedBranchName::parse("main").unwrap(),
+        base: Some(oid('b')),
+        head: oid('a'),
+    }
+}
+
 fn arguments(spec: &CommandSpec) -> Vec<String> {
     spec.arguments
         .iter()
@@ -140,12 +150,7 @@ fn each_operation_runs_the_services_own_commands() {
     };
     let operations = [
         ReviewOperation::Remotes,
-        ReviewOperation::FetchRange {
-            remote: "origin".into(),
-            number: 7,
-            base_branch: ValidatedBranchName::parse("main").unwrap(),
-            head: oid('a'),
-        },
+        ReviewOperation::FetchRange(fetch_range("origin", 7)),
         ReviewOperation::RangeEntries {
             old: oid('a'),
             new: oid('b'),
@@ -316,12 +321,8 @@ fn values_a_review_never_sends_are_refused() {
         path: path.into(),
         viewed: true,
     };
-    let fetch = |remote: &str, number: u64| ReviewOperation::FetchRange {
-        remote: remote.into(),
-        number,
-        base_branch: ValidatedBranchName::parse("main").unwrap(),
-        head: oid('a'),
-    };
+    let fetch =
+        |remote: &str, number: u64| ReviewOperation::FetchRange(fetch_range(remote, number));
     let unchecked = [
         ReviewOperation::Context(key(0)),
         ReviewOperation::MergeBase {

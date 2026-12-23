@@ -95,6 +95,19 @@ pub use work_hold::{BackgroundStops, Held, HeldSubagent, WorkHold};
 pub const ACP_ALLOW_ONCE_DESCRIPTION: &str = "Allow this time";
 pub const ACP_REJECT_ONCE_DESCRIPTION: &str = "Refuse this time";
 
+/// How a label starts for an answer that keeps a rule past its request. What
+/// the rule covers follows, in words of the provider's choosing, so what such
+/// an answer does is read from its start and never from the rest.
+pub const ALLOW_AND_REMEMBER: &str = "Allow and remember";
+pub const DENY_AND_REMEMBER: &str = "Deny and remember";
+
+/// Whether `choice` is a decision Codex offers with terms, so it does more
+/// than answer its request. Codex's decisions are numbered, and only one with
+/// terms is described; one this version can't read has no other sign of it.
+pub fn decides_with_terms(choice: &Choice) -> bool {
+    choice.id.starts_with("decision-") && !choice.description.is_empty()
+}
+
 /// Reserved prefix for daemon-originated sandbox-escape approval request IDs.
 /// Prompt-answering automations and `cagents agent answer` never see these
 /// requests; only a person's desktop or mobile answer can admit them.

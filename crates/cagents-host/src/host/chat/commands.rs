@@ -1797,7 +1797,8 @@ pub(super) fn process_inner(
                         true,
                     ))
                 }
-                (Err(_), Elsewhere::Closed) => Ok(ServerResponse::ChatClosed {
+                // One that runs here again is closed only by closing it here.
+                (Err(_), Elsewhere::Closed) if left => Ok(ServerResponse::ChatClosed {
                     chat_id,
                     snapshot: Default::default(),
                 }),
