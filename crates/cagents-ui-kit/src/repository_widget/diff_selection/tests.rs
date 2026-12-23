@@ -367,11 +367,7 @@ fn the_menus_commands_take_the_selected_lines() {
     pane.send(Event::Mouse(mouse::Event::ButtonPressed(
         mouse::Button::Right,
     )));
-    assert_eq!(pane.copied(), None, "the keyboard isn't here");
-    assert_eq!(
-        pane.runtime.selected_text_or_line().as_deref(),
-        Some("fn main() {")
-    );
+    assert_eq!(pane.copied().as_deref(), Some("fn main() {"));
     assert_eq!(pane.runtime.diff_patch(), None);
     assert!(pane.runtime.diff_reference().unwrap().ends_with(":1"));
 }
