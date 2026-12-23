@@ -4,8 +4,8 @@
 Writes a Firefox and a LibreWolf profile under $HOME, which must be a fixture's
 (it needs a .cagents-fixture-root above it). Between them they hold 82 sites,
 more than one page of the dialog's list, with expired cookies that an import
-skips. --unreadable adds a Zen profile from a schema newer than the importer
-reads; --clear removes every profile written here.
+skips. --unreadable writes only a Zen profile instead, from a schema newer than
+the importer reads; --clear only removes every profile written here.
 
     scripts/native-evidence env /usr/bin/python3 tests/fixtures/browser-import-profiles.py
 """
@@ -61,10 +61,11 @@ def main() -> None:
         shutil.rmtree(root, ignore_errors=True)
     if options.clear:
         return
-    write_profile(firefox, "Personal", [f"site-{n:02}.example.test" for n in range(1, 71)])
-    write_profile(librewolf, "Work", [f"work-{n:02}.example.test" for n in range(1, 13)])
     if options.unreadable:
         write_profile(zen, "Zen", ["zen.example.test"], version=99)
+        return
+    write_profile(firefox, "Personal", [f"site-{n:02}.example.test" for n in range(1, 71)])
+    write_profile(librewolf, "Work", [f"work-{n:02}.example.test" for n in range(1, 13)])
 
 
 if __name__ == "__main__":
