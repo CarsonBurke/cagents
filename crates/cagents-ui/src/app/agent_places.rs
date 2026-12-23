@@ -270,8 +270,10 @@ mod tests {
             per_caller: None,
             total: Some(total),
         };
-        let mut state = State::default();
-        state.places = Some(places(32));
+        let mut state = State {
+            places: Some(places(32)),
+            ..State::default()
+        };
         assert_eq!(state.begin(total(16)), Some(total(16)));
         assert_eq!(state.begin(total(64)), None);
         assert_eq!(state.shown().chosen, Some(places(64).limits));
