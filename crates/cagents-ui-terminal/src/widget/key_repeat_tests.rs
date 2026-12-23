@@ -28,7 +28,7 @@ fn dispatch(widget: &mut TerminalWidget<()>, tree: &mut Tree, renderer: &Rendere
     );
 }
 
-fn down(
+pub(super) fn down(
     key: keyboard::Key,
     code: keyboard::key::Code,
     modifiers: keyboard::Modifiers,
@@ -45,7 +45,7 @@ fn down(
     })
 }
 
-fn up(key: keyboard::Key, code: keyboard::key::Code) -> Event {
+pub(super) fn up(key: keyboard::Key, code: keyboard::key::Code) -> Event {
     Event::Keyboard(keyboard::Event::KeyReleased {
         modified_key: key.clone(),
         key,
@@ -56,7 +56,7 @@ fn up(key: keyboard::Key, code: keyboard::key::Code) -> Event {
 }
 
 /// The keys the peer received since the last fence.
-fn keys(peer: &Peer) -> Vec<(KeyAction, TerminalKey)> {
+pub(super) fn keys(peer: &Peer) -> Vec<(KeyAction, TerminalKey)> {
     peer.fence()
         .into_iter()
         .filter_map(|request| match request {
@@ -67,15 +67,15 @@ fn keys(peer: &Peer) -> Vec<(KeyAction, TerminalKey)> {
 }
 
 /// A mounted, focused widget and the peer its keys go to.
-struct Mounted {
-    peer: Peer,
+pub(super) struct Mounted {
+    pub(super) peer: Peer,
     renderer: Renderer,
-    widget: TerminalWidget<()>,
-    tree: Tree,
+    pub(super) widget: TerminalWidget<()>,
+    pub(super) tree: Tree,
 }
 
 impl Mounted {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let peer = Peer::new();
         let widget = widget(&peer);
         let tree = Tree::new(&widget as &dyn Widget<(), Theme, Renderer>);
@@ -92,11 +92,11 @@ impl Mounted {
         mounted
     }
 
-    fn send(&mut self, event: Event) {
+    pub(super) fn send(&mut self, event: Event) {
         dispatch(&mut self.widget, &mut self.tree, &self.renderer, event);
     }
 
-    fn state(&mut self) -> &mut WidgetState {
+    pub(super) fn state(&mut self) -> &mut WidgetState {
         self.tree.state.downcast_mut::<WidgetState>()
     }
 }

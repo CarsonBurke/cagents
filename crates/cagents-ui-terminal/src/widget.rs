@@ -1,11 +1,15 @@
 mod accessibility;
 #[cfg(test)]
 mod accessibility_tests;
+mod held_input;
+#[cfg(test)]
+mod held_input_tests;
 #[cfg(test)]
 mod key_repeat_tests;
 mod links;
 mod preview;
 pub use accessibility::ReviewInputBarrier;
+use held_input::{HeldInput, KeyOwner};
 pub use preview::SnapshotPreview;
 
 use std::{
@@ -1121,7 +1125,6 @@ struct WidgetState {
     observed_review_identity: Option<cagents::model::TerminalId>,
     history_total: u64,
     completed_read_only: bool,
-    shortcut_keys: Vec<keyboard::key::Physical>,
     select_all_request: u64,
     selection_reset: u64,
     pty_size: PtySize,
@@ -1129,7 +1132,11 @@ struct WidgetState {
     focused: bool,
     focus_requested: bool,
     pending_paste: Option<PendingPaste>,
-    pressed_buttons: u8,
+    /// The keys and buttons still down, and who took each press.
+    held: HeldInput,
+    /// Whether the last event found this terminal holding the keyboard.
+    /// Unlike `focused`, this is so whether or not the child is told.
+    had_keyboard: bool,
     modifiers: KeyModifiers,
     last_cursor: Option<Point>,
     scrollbar_drag: Option<f32>,
@@ -1167,16 +1174,6 @@ struct WidgetState {
     /// The previous left press, so that a second and third one in the same
     /// place count as a double and triple click.
     last_click: Option<mouse::Click>,
-    /// Whether the last `Escape` press was spent clearing a selection, so that
-    /// its release is withheld from the child too.
-    escape_cleared: bool,
-    /// Keys still down whose press this widget sent the child, which are the
-    /// ones whose repeats are the child's too.
-    child_keys: Vec<keyboard::key::Physical>,
-    /// Ctrl+V presses held back for an image paste. Their owner sends one on
-    /// as a whole keystroke when there is no image, so the release is
-    /// swallowed here rather than reaching the child ahead of its press.
-    image_keys: Vec<keyboard::key::Physical>,
     /// The screen the selection was made against, so that switching to or from
     /// the alternate screen drops it.
     alternate_screen: bool,
@@ -2078,7 +2075,6 @@ impl<Message> TerminalWidget<Message> {
             Ok(()) => {
                 state.focused = self.model_focused;
                 if !state.focused {
-                    state.pressed_buttons = 0;
                     state.scrollbar_drag = None;
                     // A composition belongs to whoever holds the keyboard, and
                     // the input method reopens on the next focus: keeping the
@@ -2145,19 +2141,46 @@ impl<Message> TerminalWidget<Message> {
         }
     }
 
-    fn send_mouse(
+    /// Releases what is held down in this terminal once its presses are no
+    /// longer this widget's to follow: the keyboard went to another pane or
+    /// window, the process ended, a screen reader took over, or the widget now
+    /// shows another terminal. No release for them may arrive here again, and a
+    /// child told only of the press acts on it as though it were still down.
+    fn synchronize_held_input(
+        &self,
+        state: &mut WidgetState,
+        event: &Event,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        let had_keyboard = std::mem::replace(&mut state.had_keyboard, self.model_focused);
+        if had_keyboard && !self.model_focused || self.read_only || state.a11y.borrow().review {
+            state.held.release_all();
+        } else if matches!(event, Event::Window(window::Event::Unfocused)) {
+            // A drag out of the window still ends here.
+            state.held.release_keys();
+        }
+        state.held.retarget(self.paste_target());
+        self.settle_held_input(state, shell);
+    }
+
+    /// Sends the releases the child is owed, asking for a frame to send the
+    /// rest in when its command queue is full.
+    fn settle_held_input(&self, state: &mut WidgetState, shell: &mut Shell<'_, Message>) {
+        if state.held.settle() {
+            shell.request_redraw();
+        }
+    }
+
+    fn mouse_input(
         &self,
         state: &WidgetState,
         geometry: TerminalGeometry,
         position: Point,
         action: MouseAction,
         button: Option<MouseButton>,
-        shell: &mut Shell<'_, Message>,
-    ) -> bool {
-        if self.read_only {
-            return true;
-        }
-        let input = MouseInput {
+    ) -> MouseInput {
+        let wheel = matches!(button, Some(MouseButton::WheelUp | MouseButton::WheelDown));
+        MouseInput {
             action,
             button,
             modifiers: state.modifiers,
@@ -2167,8 +2190,29 @@ impl<Message> TerminalWidget<Message> {
             screen_height: geometry.screen_height_px(),
             cell_width: geometry.cell_width_px,
             cell_height: geometry.cell_height_px,
-            any_button_pressed: state.pressed_buttons != 0,
-        };
+            any_button_pressed: state.held.any_button() || action == MouseAction::Press && !wheel,
+        }
+    }
+
+    fn send_mouse(
+        &self,
+        state: &WidgetState,
+        geometry: TerminalGeometry,
+        position: Point,
+        action: MouseAction,
+        button: Option<MouseButton>,
+        shell: &mut Shell<'_, Message>,
+    ) -> bool {
+        let input = self.mouse_input(state, geometry, position, action, button);
+        self.report_mouse(input, shell)
+    }
+
+    /// Reports `input` to the child. Returns whether it was taken.
+    fn report_mouse(&self, input: MouseInput, shell: &mut Shell<'_, Message>) -> bool {
+        if self.read_only {
+            return true;
+        }
+        let MouseInput { action, button, .. } = input;
         if let Err(error) = self.handle.mouse(input) {
             // Pointer motion fires continuously across cells; don't flood
             // notices when the terminal is momentarily busy.
@@ -2575,6 +2619,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
         {
             shell.request_redraw_at(due);
         }
+        self.synchronize_held_input(state, event, shell);
         // This boundary has no TerminalSurface command calls. Unknown actions
         // addressed to our terminal are consumed as well, never reinterpreted
         // as paste, typing, pointer events, or terminal scrolling.
@@ -2764,15 +2809,29 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 repeat,
             }) if self.model_focused => {
                 let key = named_key(key, modified_key, *location);
-                if let Some(message) = self.on_shortcut.as_ref().and_then(|callback| {
-                    let Event::Keyboard(event) = event else {
-                        return None;
-                    };
-                    callback(event.clone())
-                }) {
-                    if !state.shortcut_keys.contains(physical_key) {
-                        state.shortcut_keys.push(*physical_key);
-                    }
+                // A press of a key already held means its release went
+                // elsewhere, as to the compositor.
+                if !*repeat
+                    && state
+                        .held
+                        .release_key(*physical_key, map_iced_modifiers(*modifiers))
+                {
+                    self.settle_held_input(state, shell);
+                }
+                // A repeat belongs to whoever took its press. A key the child
+                // holds stays the child's when Ctrl or Shift is added to it, and
+                // does not become a chord that closes the pane.
+                let child_press = state.held.child_press(*physical_key);
+                let childs = child_press.is_some();
+                if !childs
+                    && let Some(message) = self.on_shortcut.as_ref().and_then(|callback| {
+                        let Event::Keyboard(event) = event else {
+                            return None;
+                        };
+                        callback(event.clone())
+                    })
+                {
+                    state.held.press_key(*physical_key, KeyOwner::Cagents);
                     shell.publish(message);
                     shell.capture_event();
                     return;
@@ -2781,7 +2840,8 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 // Copy, paste and dropping a selection are this widget's
                 // chords, never the child's, and each is captured even when it
                 // does nothing so that no half of one reaches the child.
-                if let Some(chord) = clipboard_chord(key, *physical_key, *modifiers) {
+                if !childs && let Some(chord) = clipboard_chord(key, *physical_key, *modifiers) {
+                    state.held.press_key(*physical_key, KeyOwner::Cagents);
                     match chord {
                         ClipboardChord::Copy => {
                             if let Some(callback) = &self.on_copy
@@ -2825,7 +2885,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     state.selection = None;
                     state.selecting = false;
                     state.selection_click = None;
-                    state.escape_cleared = true;
+                    state.held.press_key(*physical_key, KeyOwner::Cagents);
                     shell.capture_event();
                     shell.request_redraw();
                     return;
@@ -2835,9 +2895,11 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 // it. Scrollback exists only on the primary screen, so an
                 // alternate-screen application still receives the shifted key
                 // and can bind it itself.
-                if snapshot.scroll.scrollable()
+                if !childs
+                    && snapshot.scroll.scrollable()
                     && let Some(scroll) = viewport_scroll(key, *modifiers, geometry.rows)
                 {
+                    state.held.press_key(*physical_key, KeyOwner::Cagents);
                     self.defer_scroll(state, scroll, shell);
                     shell.capture_event();
                     return;
@@ -2855,15 +2917,15 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 if !reaches_the_child(*modifiers) {
                     return;
                 }
-                // A repeat belongs to whoever took its press. When that was
-                // an overlay that has since closed, as Escape closes the
-                // context menu, or a chord or a selection here, the child
-                // holds no press for it and would take the repeat as one.
-                if *repeat && !state.child_keys.contains(physical_key) {
+                // When whoever took its press was an overlay that has since
+                // closed, as Escape closes the context menu, or a chord or a
+                // selection here, the child holds no press for a repeat and
+                // would take it as one.
+                if *repeat && !childs {
                     shell.capture_event();
                     return;
                 }
-                let input = key_press(
+                let mut input = key_press(
                     key,
                     modified_key,
                     *physical_key,
@@ -2872,15 +2934,21 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     text.as_deref(),
                     *repeat,
                 );
+                // The child knows the key by its press, and Num Lock or Shift
+                // may have changed what it is called since.
+                if let Some(press) = child_press {
+                    input.key = press.key;
+                    input.unshifted_codepoint = press.unshifted_codepoint;
+                }
                 if self.key_pastes_images
                     && holds_for_an_image(key, *physical_key, *modifiers, *repeat, snapshot.scroll)
                     && let Some(callback) = &self.on_clipboard_paste
                 {
                     tracing::debug!(target: "cagents::terminal_input", terminal_id = %self.terminal_identity,
                         stage = "image_paste_key", outcome = "held");
-                    if !state.image_keys.contains(physical_key) {
-                        state.image_keys.push(*physical_key);
-                    }
+                    // Its owner sends the child the whole keystroke when there
+                    // is no image, so its release stays here.
+                    state.held.press_key(*physical_key, KeyOwner::Cagents);
                     match self.handle.reserve_input() {
                         Ok(reservation) => {
                             shell.publish(callback(ClipboardPaste::Requested {
@@ -2907,16 +2975,14 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     shell.publish(callback(ClipboardPaste::Interrupted));
                 }
                 let typed = is_typing(&input);
-                match self.handle.key(input) {
+                match self.handle.key(input.clone()) {
                     Ok(()) => {
                         if typed {
                             self.scroll_to_input(state, snapshot.scroll, shell);
                         }
-                        // A hold whose release went elsewhere, as when the
-                        // pane lost focus, ends when the child gets the key.
-                        state.image_keys.retain(|held| held != physical_key);
-                        if !state.child_keys.contains(physical_key) {
-                            state.child_keys.push(*physical_key);
+                        if !childs {
+                            state.held.attach(self.paste_target(), &self.handle);
+                            state.held.press_key(*physical_key, KeyOwner::Child(input));
                         }
                         if state.restart_blink() {
                             shell.request_redraw();
@@ -2935,14 +3001,11 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
             }) if self.model_focused => {
                 let key = named_key(key, modified_key, *location);
                 state.modifiers = map_iced_modifiers(*modifiers);
-                // A release whose press never went to the child is still
-                // sent below: the worker drops it, and knows better than this
-                // state which presses it wrote.
-                state.child_keys.retain(|held| held != physical_key);
-                // Kept before any other early return, so a hold can't
-                // outlive its own release and swallow a later one.
-                if let Some(index) = state.image_keys.iter().position(|key| key == physical_key) {
-                    state.image_keys.swap_remove(index);
+                // Whoever took the press takes the release, whatever is held
+                // with it by now: a child reading key releases may not see one
+                // half of a chord, nor miss the end of a key it was sent.
+                if state.held.release_key(*physical_key, state.modifiers) {
+                    self.settle_held_input(state, shell);
                     shell.capture_event();
                     return;
                 }
@@ -2950,35 +3013,12 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     shell.capture_event();
                     return;
                 }
-                // The press was consumed here, so its release must be too: a
-                // child reading key releases may not see one half of a chord.
-                if state.escape_cleared && is_escape(key) {
-                    state.escape_cleared = false;
-                    shell.capture_event();
-                    return;
-                }
-                if clipboard_chord(key, *physical_key, *modifiers).is_some() {
-                    shell.capture_event();
-                    return;
-                }
-                if let Some(index) = state
-                    .shortcut_keys
-                    .iter()
-                    .position(|key| key == physical_key)
-                {
-                    state.shortcut_keys.swap_remove(index);
-                    shell.capture_event();
-                    return;
-                }
-                if snapshot.scroll.scrollable()
-                    && viewport_scroll(key, *modifiers, geometry.rows).is_some()
-                {
-                    shell.capture_event();
-                    return;
-                }
                 if !reaches_the_child(*modifiers) {
                     return;
                 }
+                // A release whose press never went to the child is still
+                // sent: the worker drops it, and knows better than this state
+                // which presses it wrote.
                 let input = key_release(key, *physical_key, *location, *modifiers);
                 match self.handle.key(input) {
                     Ok(()) => shell.capture_event(),
@@ -3053,15 +3093,17 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                             self.request_paste(state, clipboard, clipboard::Kind::Primary);
                         }
                         button => {
-                            state.pressed_buttons = state.pressed_buttons.saturating_add(1);
-                            self.send_mouse(
+                            let press = self.mouse_input(
                                 state,
                                 geometry,
                                 position,
                                 MouseAction::Press,
                                 Some(map_iced_button(*button)),
-                                shell,
                             );
+                            if !self.read_only && self.report_mouse(press, shell) {
+                                state.held.attach(self.paste_target(), &self.handle);
+                                state.held.press_button(press);
+                            }
                         }
                     }
                 }
@@ -3086,7 +3128,6 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     state.selection = None;
                 }
                 if let Some(position) = state.selection_click.take() {
-                    state.pressed_buttons = state.pressed_buttons.saturating_add(1);
                     self.send_mouse(
                         state,
                         geometry,
@@ -3095,7 +3136,6 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                         Some(MouseButton::Left),
                         shell,
                     );
-                    state.pressed_buttons = state.pressed_buttons.saturating_sub(1);
                     self.send_mouse(
                         state,
                         geometry,
@@ -3108,20 +3148,25 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 shell.request_redraw();
                 shell.capture_event();
             }
-            Event::Mouse(mouse::Event::ButtonReleased(button)) if state.pressed_buttons != 0 => {
-                state.pressed_buttons = state.pressed_buttons.saturating_sub(1);
-                if let Some(position) = geometry.cursor_position(cursor).or(state.last_cursor) {
-                    state.last_cursor = Some(position);
-                    self.send_mouse(
-                        state,
-                        geometry,
-                        position,
-                        MouseAction::Release,
-                        Some(map_iced_button(*button)),
-                        shell,
-                    );
-                    shell.capture_event();
+            Event::Mouse(mouse::Event::ButtonReleased(button))
+                if state.held.holds_button(map_iced_button(*button)) =>
+            {
+                let position = geometry.cursor_position(cursor).or(state.last_cursor);
+                if position.is_some() {
+                    state.last_cursor = position;
                 }
+                state.held.release_button(
+                    map_iced_button(*button),
+                    state.modifiers,
+                    position.map(|position| {
+                        (
+                            position.x * geometry.scale_factor,
+                            position.y * geometry.scale_factor,
+                        )
+                    }),
+                );
+                self.settle_held_input(state, shell);
+                shell.capture_event();
             }
             Event::Mouse(mouse::Event::CursorMoved { position }) if state.selecting => {
                 // Ancestor containers translate the cursor into this layout's
@@ -3185,7 +3230,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                         }
                         state.link_hover_cell = Some(cell);
                     }
-                    if (snapshot.scroll.mouse_tracking || state.pressed_buttons != 0)
+                    if (snapshot.scroll.mouse_tracking || state.held.any_button())
                         && state.last_motion_cell != Some(cell)
                     {
                         state.last_motion_cell = Some(cell);
@@ -3196,6 +3241,10 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                             MouseAction::Motion,
                             None,
                             shell,
+                        );
+                        state.held.move_buttons(
+                            position.x * geometry.scale_factor,
+                            position.y * geometry.scale_factor,
                         );
                     }
                 } else {
@@ -4023,24 +4072,6 @@ fn map_iced_modifiers(modifiers: keyboard::Modifiers) -> KeyModifiers {
     }
 }
 
-/// `modifiers` as they stand once the modifier key an event is about has gone
-/// down or come up. Iced reports the event with them as they stood before it,
-/// where the kitty protocol tells a child of Shift going down with Shift held,
-/// and of it coming up without.
-fn after_own_event(modifiers: KeyModifiers, key: &keyboard::Key, down: bool) -> KeyModifiers {
-    let mut after = modifiers;
-    if let keyboard::Key::Named(named) = key {
-        match named {
-            keyboard::key::Named::Shift => after.shift = down,
-            keyboard::key::Named::Control => after.control = down,
-            keyboard::key::Named::Alt => after.alt = down,
-            keyboard::key::Named::Super | keyboard::key::Named::Meta => after.super_key = down,
-            _ => {}
-        }
-    }
-    after
-}
-
 /// The key an event is about: on the numeric keypad, the one Num Lock and
 /// Shift make of it. Iced's `key` leaves both out, so it calls the keypad's 7
 /// Home while its text says 7.
@@ -4066,14 +4097,22 @@ fn key_press(
     text: Option<&str>,
     repeat: bool,
 ) -> KeyInput {
+    let named = map_iced_key(key, physical_key, location);
+    let mut held = map_iced_modifiers(modifiers);
+    // Iced reports a modifier key with the modifiers as they stood before it,
+    // where the kitty protocol tells of Shift going down with Shift held.
+    // AltGr picks characters, and is no Alt to the child.
+    if *key != keyboard::Key::Named(keyboard::key::Named::AltGraph) {
+        held_input::set_modifier(&mut held, named, true);
+    }
     KeyInput {
         action: if repeat {
             KeyAction::Repeat
         } else {
             KeyAction::Press
         },
-        key: map_iced_key(key, physical_key, location),
-        modifiers: after_own_event(map_iced_modifiers(modifiers), key, true),
+        key: named,
+        modifiers: held,
         text: key_text(text, modified_key),
         unshifted_codepoint: character_from_key(key),
     }
@@ -4089,17 +4128,20 @@ fn is_typing(press: &KeyInput) -> bool {
     }
 }
 
-/// The release iced reported, naming the key its press named.
+/// The release iced reported of a key whose press this widget did not send.
 fn key_release(
     key: &keyboard::Key,
     physical_key: keyboard::key::Physical,
     location: keyboard::Location,
     modifiers: keyboard::Modifiers,
 ) -> KeyInput {
+    let named = map_iced_key(key, physical_key, location);
+    let mut held = map_iced_modifiers(modifiers);
+    held_input::set_modifier(&mut held, named, false);
     KeyInput {
         action: KeyAction::Release,
-        key: map_iced_key(key, physical_key, location),
-        modifiers: after_own_event(map_iced_modifiers(modifiers), key, false),
+        key: named,
+        modifiers: held,
         text: None,
         unshifted_codepoint: character_from_key(key),
     }
