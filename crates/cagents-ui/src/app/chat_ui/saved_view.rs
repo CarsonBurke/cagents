@@ -521,8 +521,8 @@ mod tests {
         chat_runtime_mut(&mut app, card).connection = Connection::Connecting;
         let said = shown(&app, card);
         assert!(!said.contains("Send a message to begin"), "{said}");
-        assert!(!said.contains("Connecting to this conversation"), "{said}");
-        let opening = said.matches("Opening the saved conversation").count();
+        assert!(!said.contains("Connecting to this chat"), "{said}");
+        let opening = said.matches("Opening the saved chat").count();
         assert_eq!(opening, 1, "{said}");
     }
 
