@@ -1466,6 +1466,107 @@ mod tests {
         }
     }
 
+    /// Closes a chat still sending `run the migration`, and reopens it before
+    /// its conversation shows.
+    fn reopen_in_doubt(project: &Path) -> (Cagents, CardId) {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_in(&mut app, Provider::Claude, project, Some("kept"));
+        write(&mut app, card, "run the migration");
+        submit(&mut app, card);
+        close(&mut app, card);
+        let reopened = reopen_with(&mut app, card, Vec::new());
+        assert!(chat_runtime(&app, reopened).may_have_arrived());
+        (app, reopened)
+    }
+
+    fn edit(app: &mut Cagents, card: CardId, action: text_editor::Action) {
+        let target = chat_runtime(app, card).target;
+        drop(app.update(Message::ChatUi(Action::Composer(target, action))));
+    }
+
+    /// Pasting something else over a message that may have arrived never
+    /// empties the composer, but what is there now was never sent.
+    #[test]
+    fn what_replaces_a_message_that_may_have_arrived_was_never_sent() {
+        let project = tempfile::tempdir().unwrap();
+        let (mut app, card) = reopen_in_doubt(project.path());
+        edit(&mut app, card, text_editor::Action::SelectAll);
+        write(&mut app, card, "an unrelated question");
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer_note(), None);
+        assert!(!runtime.may_have_arrived());
+        assert!(app.persistent_workspace().chat_drafts_sending.is_empty());
+    }
+
+    /// Writing more below a message that may have arrived neither ends its
+    /// note nor stops the check for it in the conversation.
+    #[test]
+    fn a_message_that_may_have_arrived_is_still_looked_for_after_an_edit() {
+        let project = tempfile::tempdir().unwrap();
+        let (mut app, card) = reopen_in_doubt(project.path());
+        let end = text_editor::Action::Move(text_editor::Motion::DocumentEnd);
+        edit(&mut app, card, end);
+        write(&mut app, card, "\nthen the seed");
+        assert_eq!(
+            chat_runtime(&app, card).composer_note(),
+            Some(composer_note::MAY_HAVE_ARRIVED)
+        );
+        assert_eq!(
+            app.persistent_workspace().chat_drafts_sending[&card],
+            SentAfter::Different
+        );
+
+        let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
+        snapshot.items = vec![user_said("u-1", "run the migration")];
+        super::super::show_chat_snapshot_for_test(&mut app, card, snapshot);
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text().trim_end(), "then the seed");
+        assert_eq!(runtime.composer_note(), None);
+    }
+
+    /// Something else said of the pane neither hides nor forgets that the
+    /// message may have arrived.
+    #[test]
+    fn another_note_does_not_replace_that_a_message_may_have_arrived() {
+        let project = tempfile::tempdir().unwrap();
+        let (mut app, card) = reopen_in_doubt(project.path());
+        let target = chat_runtime(&app, card).target;
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.note_standing(composer_note::Standing::Unshared, "It stays here.");
+        assert_eq!(
+            runtime.composer_note(),
+            Some(composer_note::MAY_HAVE_ARRIVED)
+        );
+        assert_eq!(app.persistent_workspace().chat_drafts_sending.len(), 1);
+
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.dismiss_composer_note();
+        assert_eq!(runtime.composer_note(), Some("It stays here."));
+        assert!(!runtime.may_have_arrived());
+    }
+
+    /// Looking through sent prompts sets the message aside, with what is said
+    /// of it.
+    #[test]
+    fn a_sent_prompt_shown_instead_is_not_the_message_that_may_have_arrived() {
+        let project = tempfile::tempdir().unwrap();
+        let (mut app, card) = reopen_in_doubt(project.path());
+        let target = chat_runtime(&app, card).target;
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.remember("an older prompt".into());
+        runtime.recall(true);
+        runtime.settle_composer_note();
+        assert_eq!(runtime.composer.text().trim(), "an older prompt");
+        assert_eq!(runtime.composer_note(), None);
+        assert!(runtime.may_have_arrived());
+        runtime.recall(false);
+        assert_eq!(runtime.composer.text().trim(), "run the migration");
+        assert_eq!(
+            runtime.composer_note(),
+            Some(composer_note::MAY_HAVE_ARRIVED)
+        );
+    }
+
     /// A message with a file can't be found in the conversation by its words,
     /// so it comes back saying it may have arrived. That holds through
     /// another restart, and ends with the draft.

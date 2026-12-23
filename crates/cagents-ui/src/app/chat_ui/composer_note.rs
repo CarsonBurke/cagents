@@ -16,7 +16,8 @@ use super::*;
 pub(super) const MAY_HAVE_ARRIVED: &str = "This was being sent when it was last open, so it may have arrived. Check the conversation before you send it again.";
 
 /// The composer's notes: one about the last try, which is shown while it
-/// lasts, and one about a lasting state of the pane, shown otherwise.
+/// lasts, that the draft may have been sent already, and one about a lasting
+/// state of the pane, each shown when those before it have nothing to say.
 #[derive(Debug, Default)]
 pub(super) struct Notes {
     /// Why the last thing tried here didn't happen, and the draft it
@@ -25,10 +26,26 @@ pub(super) struct Notes {
     /// The attachment insert the try started, which the note outlasts:
     /// what lands answers the same try (see [`Runtime::completing`]).
     insert: Option<draft_input::InputId>,
+    /// The message in the draft that the conversation may have. Kept apart
+    /// from `standing`, so that nothing else said of the pane forgets it.
+    sent: Option<MaybeSent>,
     /// A state of the pane that outlasts any one try.
     standing: Option<(Standing, String)>,
     /// The states whose notes the reader put away, one of each kind.
     dismissed: Vec<Standing>,
+}
+
+/// A message in the draft that was being sent as its chat or window closed,
+/// which the conversation may have. It lasts until the conversation shows the
+/// message, or the draft no longer holds it.
+#[derive(Debug)]
+struct MaybeSent {
+    /// Lines the message may consist of: its first, where the draft is known
+    /// to begin with it, or else every line put back. None where only its
+    /// attachments were.
+    lines: Vec<String>,
+    /// The draft it was last found in.
+    revision: u64,
 }
 
 /// The draft a refusal answers.
@@ -57,10 +74,6 @@ pub(super) enum Standing {
     /// changed under it. The message stays for the reader to send again,
     /// which ends it, as taking the draft away does.
     SendAgain,
-    /// The draft holds a message that was being sent as its chat or window
-    /// closed, which the conversation may have. It ends once the conversation
-    /// shows the message, or the draft is sent or taken away.
-    MayHaveArrived,
     /// What this new chat starts with in place of the person's choices for
     /// new chats. Picking the agent, model or permissions for it ends what
     /// that settles, as does the choice being offered again.
@@ -80,6 +93,9 @@ impl Runtime {
     pub(super) fn composer_note(&self) -> Option<&str> {
         if let Some(note) = self.attempt_note() {
             return Some(note);
+        }
+        if self.shows_maybe_sent() {
+            return Some(MAY_HAVE_ARRIVED);
         }
         self.composer_notes
             .standing
@@ -159,13 +175,11 @@ impl Runtime {
             }
             _ => {}
         }
-        // What is written once that draft is gone was never sent.
-        if matches!(
-            self.composer_notes.standing,
-            Some((Standing::MayHaveArrived, _))
-        ) && !self.composer_has_draft()
-        {
-            self.end_standing(&Standing::MayHaveArrived);
+        // What is written once that message is gone was never sent.
+        if !self.may_have_arrived() {
+            self.composer_notes.sent = None;
+        } else if let Some(sent) = &mut self.composer_notes.sent {
+            sent.revision = self.revision;
         }
     }
 
@@ -214,17 +228,55 @@ impl Runtime {
         notes.dismissed.retain(|dismissed| dismissed != state);
     }
 
-    /// Says that the draft put back here may have been sent already.
-    pub(super) fn note_may_have_arrived(&mut self) {
-        self.note_standing(Standing::MayHaveArrived, MAY_HAVE_ARRIVED);
+    /// Says that the draft just put back here may have been sent already:
+    /// what it begins with where it `leads`, or else some part of it.
+    pub(super) fn note_may_have_arrived(&mut self, leads: bool) {
+        let text = self.unsent_text();
+        let lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+        let lines = lines
+            .take(if leads { 1 } else { usize::MAX })
+            .map(str::to_owned)
+            .collect();
+        self.composer_notes.sent = Some(MaybeSent {
+            lines,
+            revision: self.revision,
+        });
     }
 
-    /// Whether the draft is still said to have been sent already, perhaps.
+    /// Whether the draft still holds a message that may have been sent
+    /// already. Looking through sent prompts sets the draft aside, with that.
     pub(super) fn may_have_arrived(&self) -> bool {
+        self.composer_notes.sent.as_ref().is_some_and(|sent| {
+            if sent.lines.is_empty() {
+                !self.unsent_attachments().is_empty()
+            } else if sent.revision == self.revision {
+                true
+            } else {
+                let text = self.unsent_text();
+                sent.lines.iter().any(|line| text.contains(line.as_str()))
+            }
+        })
+    }
+
+    /// Whether the draft still begins with the message that may have been
+    /// sent already.
+    pub(super) fn begins_with_maybe_sent(&self) -> bool {
         self.composer_notes
-            .standing
+            .sent
             .as_ref()
-            .is_some_and(|(state, _)| *state == Standing::MayHaveArrived && self.still(state))
+            .and_then(|sent| sent.lines.first())
+            .is_some_and(|line| self.unsent_text().trim_start().starts_with(line.as_str()))
+    }
+
+    /// The conversation shows the message, which has left the draft.
+    pub(super) fn end_may_have_arrived(&mut self) {
+        self.composer_notes.sent = None;
+    }
+
+    /// Whether the composer says that its draft may have been sent already.
+    /// A sent prompt shown in its place is another message.
+    fn shows_maybe_sent(&self) -> bool {
+        self.history.draft().is_none() && self.may_have_arrived()
     }
 
     /// Says what stands in here for the person's choices for new chats, or
@@ -248,15 +300,16 @@ impl Runtime {
                 .retain(|state| !is_replaced(state));
             return;
         }
-        let told_first = self
-            .composer_notes
-            .standing
-            .as_ref()
-            .is_some_and(|(state, _)| {
-                !is_replaced(state)
-                    && !matches!(state, Standing::Unlisted { .. })
-                    && self.still(state)
-            });
+        let told_first = self.may_have_arrived()
+            || self
+                .composer_notes
+                .standing
+                .as_ref()
+                .is_some_and(|(state, _)| {
+                    !is_replaced(state)
+                        && !matches!(state, Standing::Unlisted { .. })
+                        && self.still(state)
+                });
         if told_first || !shown && self.composer_has_draft() {
             return;
         }
@@ -273,7 +326,7 @@ impl Runtime {
     /// choice that has to be made before it can start first.
     pub(super) fn noted_replacement(&self) -> Option<&crate::new_agents::Replaced> {
         use crate::new_agents::Replaced;
-        if self.attempt_note().is_some() {
+        if self.attempt_note().is_some() || self.shows_maybe_sent() {
             return None;
         }
         let (Standing::Replaced(replaced), _) = self.composer_notes.standing.as_ref()? else {
@@ -335,6 +388,8 @@ impl Runtime {
     pub(super) fn dismiss_composer_note(&mut self) {
         if self.attempt_note().is_some() {
             self.composer_notes.attempt = None;
+        } else if self.shows_maybe_sent() {
+            self.composer_notes.sent = None;
         } else if self.composer_note().is_some()
             && let Some((state, _)) = self.composer_notes.standing.take()
         {
@@ -346,9 +401,15 @@ impl Runtime {
         }
     }
 
-    /// The draft left as a message, and what the composer said with it.
+    /// The draft left as a message, and what the composer said with it. A
+    /// draft set aside while a sent prompt goes again stays, as does what may
+    /// have been sent of it.
     pub(super) fn clear_composer_notes(&mut self) {
-        self.composer_notes = Notes::default();
+        let sent = self.composer_notes.sent.take();
+        self.composer_notes = Notes {
+            sent: sent.filter(|_| self.history.draft().is_some()),
+            ..Notes::default()
+        };
     }
 
     /// Puts away a refusal that answered something since replaced, such as
@@ -371,7 +432,7 @@ impl Runtime {
             }
             // A draft taken away, such as by a side question asked from it,
             // leaves nothing to send again.
-            Standing::SendAgain | Standing::MayHaveArrived => self.composer_has_draft(),
+            Standing::SendAgain => self.composer_has_draft(),
             Standing::Replaced(_) => self.is_draft(),
             Standing::Unlisted {
                 account,

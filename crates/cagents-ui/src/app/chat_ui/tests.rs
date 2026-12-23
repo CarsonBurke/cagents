@@ -39853,13 +39853,33 @@ fn held_prompts_the_conversation_lacks_are_sent_once() {
     );
 }
 
+/// The answer to the command `sending` sends.
+fn command_finished(sending: Task<Message>) -> Message {
+    use iced::futures::StreamExt as _;
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut actions = iced::runtime::task::into_stream(sending).unwrap();
+            while let Some(action) = actions.next().await {
+                if let iced::runtime::Action::Output(cosmic::Action::App(
+                    message @ Message::ChatUi(Action::CommandFinished(..)),
+                )) = action
+                {
+                    return message;
+                }
+            }
+            panic!("the send is answered")
+        })
+}
+
 /// Storage has the held prompts to send on their own until it has them down as
 /// on their way, so they go only after that: a window that stopped in between
 /// would send them again. Where it can't be saved, they come back instead.
 #[test]
 fn held_prompts_go_only_once_they_are_saved_as_on_their_way() {
-    use iced::futures::StreamExt as _;
-
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("window.sqlite3");
     let boot = crate::model::BootId::new("held-prompts");
@@ -39878,22 +39898,7 @@ fn held_prompts_go_only_once_they_are_saved_as_on_their_way() {
 
     let sending = app.dispatch_queued(target);
     assert!(chat_runtime(&app, card).commands.in_flight().is_some());
-    let finished = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let mut actions = iced::runtime::task::into_stream(sending).unwrap();
-            while let Some(action) = actions.next().await {
-                if let iced::runtime::Action::Output(cosmic::Action::App(
-                    message @ Message::ChatUi(Action::CommandFinished(..)),
-                )) = action
-                {
-                    return message;
-                }
-            }
-            panic!("the send is answered")
-        });
+    let finished = command_finished(sending);
     assert!(
         matches!(
             &finished,
@@ -39910,6 +39915,33 @@ fn held_prompts_go_only_once_they_are_saved_as_on_their_way() {
     assert_eq!(runtime.composer.text().trim(), "first\nsecond");
     assert!(!app.durable.chat_update_held.contains_key(&card));
     assert_eq!(app.durable.chat_drafts[&card].trim(), "first\nsecond");
+
+    // Storage may still have them to send on their own, so sending what came
+    // back waits for a save too, as does each try after it.
+    for _ in 0..2 {
+        let sending = app.handle_chat_ui(Action::Submit(target, PromptMode::Send));
+        assert!(chat_runtime(&app, card).commands.in_flight().is_some());
+        let finished = command_finished(sending);
+        assert!(
+            matches!(
+                &finished,
+                Message::ChatUi(Action::CommandFinished(_, _, Err(error)))
+                    if error == HELD_NOT_SAVED
+            ),
+            "nothing goes before it is saved: {finished:?}"
+        );
+        drop(app.update(finished));
+        assert_eq!(
+            chat_runtime(&app, card).composer.text().trim(),
+            "first\nsecond"
+        );
+    }
+
+    // Once one has gone, its save has landed, and the rest go as usual.
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    let id = chat_runtime(&app, card).commands.in_flight().unwrap().id;
+    drop(app.update(Message::ChatUi(Action::CommandFinished(target, id, Ok(())))));
+    assert!(app.chat_ui.held_until_saved.is_empty());
 }
 
 /// Held prompts the provider already holds in its own queue were sent.

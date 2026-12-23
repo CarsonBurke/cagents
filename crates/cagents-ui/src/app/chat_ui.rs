@@ -1239,6 +1239,11 @@ pub(super) struct State {
     /// Prompts a confirmed update held, saved by an earlier window, for each
     /// chat to send once it can: see [`crate::model::UpdateHeldPrompt`].
     held_for_update: HashMap<CardId, Vec<crate::model::UpdateHeldPrompt>>,
+    /// Chats whose storage may still have held follow-ups to send on their
+    /// own, though they went or came back to the composer: no save made since
+    /// is known to have landed. With each, the command that last waited for
+    /// one. The next window would send them again.
+    held_until_saved: HashMap<CardId, (Target, u64)>,
     /// Messages a chat without a runtime may already have, for the one it
     /// opens with next: see [`crate::model::UnconfirmedMessage`].
     unconfirmed: HashMap<CardId, Vec<crate::model::UnconfirmedMessage>>,
@@ -1329,6 +1334,7 @@ impl Default for State {
             deferred_pane_resumes: HashMap::new(),
             held_for_start: HashMap::new(),
             held_for_update: HashMap::new(),
+            held_until_saved: HashMap::new(),
             unconfirmed: HashMap::new(),
             resuming_on_attach: HashMap::new(),
             update_recovery: update_recovery::Watch::default(),
@@ -1394,6 +1400,7 @@ impl State {
             draft_models,
             held_for_start,
             held_for_update,
+            held_until_saved,
             unconfirmed,
             resuming_on_attach,
             waiting,
@@ -1468,6 +1475,7 @@ impl State {
         draft_models.remove(&card);
         held_for_start.remove(&card);
         held_for_update.remove(&card);
+        held_until_saved.remove(&card);
         unconfirmed.remove(&card);
         resuming_on_attach.remove(&card);
         waiting.remove(&card);
@@ -3388,7 +3396,8 @@ fn commands_due(target: Target) -> Task<Message> {
     })
 }
 
-/// The save that has held follow-ups down as on their way, before they go.
+/// The save that has held follow-ups down as on their way, or as the draft
+/// they came back to, before they go.
 struct GoingSave(
     Result<
         std::sync::mpsc::Receiver<Result<(), crate::session::PaneSaveRefusal>>,

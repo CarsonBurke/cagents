@@ -3265,8 +3265,8 @@ impl Cagents {
             .commands
             .in_flight()
             .is_some_and(|pending| !pending.followups.is_empty());
-        let saved = (carries_held && handle.is_some())
-            .then(|| self.save_held_as_going(target.card))
+        let saved = (handle.is_some() && (carries_held || dispatch.delivery.is_some()))
+            .then(|| self.save_held_as_going(target, dispatch.id, carries_held))
             .flatten();
         // A save made while it was written has the message as a draft. The
         // next window only offers that, so nothing waits for it to be put
@@ -3285,17 +3285,30 @@ impl Cagents {
         run_chat_command(target, dispatch, handle, saved)
     }
 
-    /// Saves follow-ups on their way from `card` as such, where storage has
+    /// Saves follow-ups on their way from `target` as such, where storage has
     /// them to send on their own: the next window would send them again, were
     /// this one to stop before that is replaced. They go once this has landed.
-    fn save_held_as_going(&mut self, card: CardId) -> Option<GoingSave> {
-        if !self.durable.chat_update_held.contains_key(&card) {
+    /// Where an earlier such save is not known to have landed, any message
+    /// waits for this one, as it may be what came back then. `command` is the
+    /// one to go, and `held` whether it carries follow-ups.
+    fn save_held_as_going(
+        &mut self,
+        target: Target,
+        command: u64,
+        held: bool,
+    ) -> Option<GoingSave> {
+        let card = target.card;
+        if !(held && self.durable.chat_update_held.contains_key(&card)
+            || self.chat_ui.held_until_saved.contains_key(&card))
+        {
             return None;
         }
         self.persist();
-        self.session
-            .as_ref()
-            .map(|writer| GoingSave(writer.request_pane_flush(card)))
+        let saved = self.session.as_ref()?.request_pane_flush(card);
+        self.chat_ui
+            .held_until_saved
+            .insert(card, (target, command));
+        Some(GoingSave(saved))
     }
 
     /// Asks the daemon what became of `target`'s messages that it has yet to
