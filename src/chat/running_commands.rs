@@ -22,16 +22,18 @@ pub fn will_stop<S: AsRef<str>>(commands: &[S]) -> Option<String> {
 }
 
 /// Counts `commands` followed by `one` or `many`, then names the first few.
+/// An agent wrote the names, and a terminal may print them just above a
+/// question, so what would steer one is left out.
 pub(super) fn counted<S: AsRef<str>>(commands: &[S], one: &str, many: &str) -> Option<String> {
     let count = match commands.len() {
         0 => return None,
         1 => format!("1 command {one}"),
         count => format!("{count} commands {many}"),
     };
-    let named: Vec<&str> = commands
+    let named: Vec<String> = commands
         .iter()
-        .map(AsRef::as_ref)
-        .filter(|command| !command.is_empty())
+        .map(|command| command.as_ref().replace(char::is_control, " "))
+        .filter(|command| !command.trim().is_empty())
         .take(NAMED)
         .collect();
     if named.is_empty() {
@@ -63,6 +65,10 @@ mod tests {
         assert_eq!(
             will_stop(&["A", "B", "C", "D", "E"]).as_deref(),
             Some("5 commands will stop: A, B, C, and 2 more")
+        );
+        assert_eq!(
+            will_stop(&["Build\u{1b}[2K\rall"]).as_deref(),
+            Some("1 command will stop: Build [2K all")
         );
     }
 }

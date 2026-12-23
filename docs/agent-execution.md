@@ -120,8 +120,9 @@ confirmation is accepted, refresh the preview and confirm again. It also names
 the commands agents are running in the background, which end with the daemon, as
 an update's review names those of the conversations it restarts. Those names only
 inform: a command that starts or ends does not ask for confirmation again. Only
-Claude reports its commands, and one it marks as a watcher is left out. An update with
-**When idle** waits for background work to finish. A subagent waiting on its own
+Claude Code's commands are named, except those it marks as watchers; Codex's
+aren't, because whether they end with it hasn't been checked. An update with
+**When idle** waits for turns and subagents to finish, not for commands. A subagent waiting on its own
 background work, such as a dev server it started, may never finish, and its
 conversation keeps reading as working until it does, so the preview names it:
 stop it from the inspector's Agents section, or choose **Interrupt**, which previews which background
