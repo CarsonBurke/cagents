@@ -458,6 +458,9 @@ pub fn stock<'a, Message: Clone + 'a>(
             alternatives.into_iter().map(text),
             iced::alignment::Horizontal::Center,
         ))
+        // As in a shell button: the label takes the button's ink in each
+        // state, not the container's own.
+        .class(design::transparent())
         .padding([0, spacing.space_s()])
         .center_y(height),
     )
@@ -552,6 +555,100 @@ mod tests {
             .fold(primary(labels[0]), |button, label| {
                 button.instead(*label, *label == current)
             })
+    }
+
+    /// The contrast of the strongest ink in `button`'s label with the fill it
+    /// is drawn on, as the renderer paints it over a notice's surface.
+    fn drawn_contrast(button: widget::Button<'_, ()>, theme: &cosmic::Theme) -> f32 {
+        use cosmic::iced::advanced::renderer::Headless as _;
+        use cosmic::iced::advanced::{
+            Layout, Renderer as _, layout, mouse, renderer, widget::Tree,
+        };
+        use cosmic::iced::{Color, Rectangle, Size};
+
+        const SCALE: f32 = 3.0;
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut element: Element<'_, ()> = button.into();
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(300.0, 60.0)),
+        );
+        let size = node.bounds().size();
+        let extent = Rectangle::with_size(size);
+        renderer.reset(extent);
+        element.as_widget().draw(
+            &tree,
+            &mut renderer,
+            theme,
+            &renderer::Style::default(),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &extent,
+        );
+        let drawn = Size::new((size.width * SCALE) as u32, (size.height * SCALE) as u32);
+        let pixels = renderer.screenshot(drawn, SCALE, design::raised(theme));
+        let at =
+            |index: usize| Color::from_rgb8(pixels[index], pixels[index + 1], pixels[index + 2]);
+        // Inside the button, left of its label.
+        let fill = at((drawn.height / 2 * drawn.width) as usize * 4 + 4 * 12);
+        (0..pixels.len() / 4)
+            // Its rounded corners show the surface around it.
+            .filter(|pixel| {
+                let x = (pixel % drawn.width as usize) as u32;
+                (24..drawn.width - 24).contains(&x)
+            })
+            .map(|pixel| design::contrast(at(pixel * 4), fill))
+            .fold(1.0, f32::max)
+    }
+
+    /// A notice's own actions, such as "Retry save" on the terminal-save
+    /// notice, read in both themes, and say by their ink when they are busy
+    /// (#6201).
+    #[test]
+    fn a_notices_actions_read_in_either_theme() {
+        use crate::settings::AppTheme;
+
+        for (name, theme) in [
+            (
+                "dark",
+                crate::theme::resolve_theme(AppTheme::Dark, &cosmic::Theme::dark()),
+            ),
+            (
+                "light",
+                crate::theme::resolve_theme(AppTheme::Light, &cosmic::Theme::light()),
+            ),
+        ] {
+            for weight in [Weight::Soft, Weight::Quiet] {
+                for (status, least) in [
+                    (Status::Active, 4.5),
+                    (Status::Hovered, 4.5),
+                    (Status::Pressed, 4.5),
+                    (Status::Disabled, 3.0),
+                ] {
+                    let Paint { fill, ink, .. } = paint(weight, status, &theme);
+                    let ground = fill.unwrap_or_else(|| design::raised(&theme));
+                    let ratio = design::contrast(ink, ground);
+                    assert!(ratio >= least, "{name}: {ratio:.2} < {least}");
+                }
+            }
+            let shown = |busy: bool| {
+                drawn_contrast(
+                    stock_instead("Retry save", "Saving…", busy)
+                        .class(soft_class())
+                        .on_press_maybe((!busy).then_some(())),
+                    &theme,
+                )
+            };
+            let (enabled, busy) = (shown(false), shown(true));
+            assert!(enabled >= 4.5, "{name}: enabled {enabled:.2}");
+            assert!(busy >= 3.0, "{name}: busy {busy:.2}");
+            assert!(
+                busy < 0.8 * enabled,
+                "{name}: busy {busy:.2} looks pressable beside {enabled:.2}"
+            );
+        }
     }
 
     /// The bounds of a row's children, and the names it announces.
