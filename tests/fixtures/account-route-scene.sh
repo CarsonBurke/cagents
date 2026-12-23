@@ -15,6 +15,10 @@
 # would expire unused. The scene sends a Codex draft from each of two
 # channels, the second while the first's turn still runs, and shots each
 # conversation's account once it has started.
+#
+# With SPENT_DEFAULT=1 the first account is the provider's default instead of
+# Automatic, and has no allowance left for five days. The scene then shots the
+# draft, the chat it starts, the Accounts pane and the Accounts settings.
 set -euo pipefail
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
 require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
@@ -29,7 +33,9 @@ require_fixture_home CODEX_HOME "$CAGENTS_EVIDENCE_TASK/fixture/home/$alternate"
 
 limits() { # HOME-relative Codex home, weekly % used, days to its reset
     "$ne" env sh -c 'now=$(date +%s)
-        printf "{\"ordinaryUsageAllowed\":true,\"rateLimits\":{\"limitId\":\"codex\",\"planType\":\"plus\",\"primary\":{\"usedPercent\":5,\"windowDurationMins\":300,\"resetsAt\":%s},\"secondary\":{\"usedPercent\":%s,\"windowDurationMins\":10080,\"resetsAt\":%s}}}\n" \
+        allowed=true
+        [ "$2" -lt 100 ] || allowed=false
+        printf "{\"ordinaryUsageAllowed\":$allowed,\"rateLimits\":{\"limitId\":\"codex\",\"planType\":\"plus\",\"primary\":{\"usedPercent\":5,\"windowDurationMins\":300,\"resetsAt\":%s},\"secondary\":{\"usedPercent\":%s,\"windowDurationMins\":10080,\"resetsAt\":%s}}}\n" \
             "$((now + 4 * 3600))" "$2" "$((now + $3 * 86400))" >"$HOME/$1/fixture-rate-limits.json"' sh "$1" "$2" "$3"
 }
 refresh() { # Record each login and its allowance in the daemon's cache.
@@ -43,14 +49,18 @@ prepare() {
         "$ne" env sh -c 'set -e; mkdir -p "$HOME/$1"; chmod 700 "$HOME/$1"
             echo 4 >"$HOME/$1/fixture-turn-pause"' sh "$home"
     done
-    limits .codex 10 5
+    limits .codex "$([ -n "${SPENT_DEFAULT:-}" ] && echo 100 || echo 10)" 5
     limits "$alternate" 40 1
     "$ne" env sh -c 'echo first@invalid >"$HOME/.codex/fixture-account-email"
         echo second@invalid >"$HOME/$1/fixture-account-email"' sh "$alternate"
     if [ "$("$ne" cli --json account list | jq -r '.data.accounts[] | select(.provider == "codex") | .id' | wc -l)" -lt 2 ]; then
         "$ne" cli account link codex "~/$alternate" >/dev/null
     fi
-    "$ne" cli account default codex automatic >/dev/null
+    if [ -n "${SPENT_DEFAULT:-}" ]; then
+        "$ne" cli account default codex codex/system >/dev/null
+    else
+        "$ne" cli account default codex automatic >/dev/null
+    fi
     refresh
 }
 prepare
@@ -108,6 +118,21 @@ shot first-draft
 send 'Summarize the project layout.'
 sleep 3
 shot first-started
+if [ -n "${SPENT_DEFAULT:-}" ]; then
+    # The button names the account's status, which the sides may word apart.
+    button=$("$ne" drive observe 2>/dev/null |
+        rg -o -m1 'Codex · [^·"]+ · Manage accounts' || :)
+    "$ne" drive click "${button:-Codex · Account available · Manage accounts}" >/dev/null
+    "$ne" drive wait 'Add account' --timeout 15 >/dev/null || :
+    sleep 2
+    shot accounts-pane
+    "$ne" drive key ctrl+comma >/dev/null
+    "$ne" drive wait Accounts --timeout 15 >/dev/null
+    "$ne" drive click Accounts >/dev/null
+    sleep 2
+    shot settings
+    exit 0
+fi
 draft 'Second routed chat'
 send 'List the open questions.'
 sleep 3

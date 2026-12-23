@@ -12,7 +12,7 @@ pub(super) fn automatic_row<'a>(provider: Provider, chosen: bool) -> Element<'a,
             format!("Choose the {} account automatically", provider.label()),
             Some(Message::AccountUi(Action::SetAutomatic(provider))),
         ),
-        "New chats move to another account when one runs out",
+        "cagents picks the account for each new chat by what every account has left",
     );
     line(
         radio,
@@ -26,7 +26,7 @@ pub(super) fn automatic_row<'a>(provider: Provider, chosen: bool) -> Element<'a,
 
 /// Where the reader set `provider`'s new chats to start on an account that
 /// is running out while another has more to spare: that account, and the
-/// one with more.
+/// one with more. Once it is out they start on another by themselves.
 pub(super) fn suggestion(
     app: &Cagents,
     provider: Provider,
@@ -38,6 +38,9 @@ pub(super) fn suggestion(
     let pinned = state
         .of(provider)
         .find(|account| state.registry.is_default(&account.account))?;
+    if state.new_work_account(provider, state.now_ms).id() != pinned.id {
+        return None;
+    }
     let next = state.forecasts.next_up.get(&provider)?;
     let alternative = state.account(&next.account)?;
     if next.account == pinned.id
@@ -531,7 +534,11 @@ pub(super) fn row<'a>(
             match choice {
                 crate::ui_controls::Choice::InUse => crate::interaction::tooltip(
                     radio,
-                    "Automatic is starting new chats here. When it runs out, they move to another account.",
+                    if state.registry.automatic(account.account.provider) {
+                        "Terminals start here until this account runs out. cagents picks the account for each new chat by what every account has left."
+                    } else {
+                        "New chats start here while your chosen account can't take them, then return to it."
+                    },
                 ),
                 _ => radio,
             }
@@ -1319,7 +1326,7 @@ pub(super) fn menu<'a>(
         let mut manage: Vec<Element<'a, Message>> = Vec::new();
         let mut leave: Vec<Element<'a, Message>> = Vec::new();
         // While cagents chooses the account, the one it starts on can still
-        // be chosen, to stay on it.
+        // be chosen, to start on it first.
         let chosen_default = state.registry.is_default(&account.account)
             && !state.registry.automatic(account.account.provider);
         if state.login_conflict(account).is_none() && !chosen_default {
