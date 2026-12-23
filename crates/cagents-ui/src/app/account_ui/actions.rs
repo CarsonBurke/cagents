@@ -591,9 +591,14 @@ impl Cagents {
         }
     }
 
+    /// Whether an account's card is open over the sidebar.
+    pub(in crate::app) fn account_popover_is_open(&self) -> bool {
+        self.account_popover().is_some()
+    }
+
     /// The account the open status bar popover shows: a chrome popup, open
     /// from its provider's chip.
-    pub(in crate::app) fn account_popover(&self) -> Option<&AccountState> {
+    fn account_popover(&self) -> Option<&AccountState> {
         let Some(chrome_ui::Popup::Account(provider)) = self.chrome_ui.open_popup() else {
             return None;
         };
