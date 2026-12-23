@@ -240,7 +240,7 @@ class Requests:
         try:
             while all(run["html_url"] != address for run in self.runs(head_sha=sha)) and time.time() < deadline:
                 time.sleep(2)
-        except Unread:
+        except (Unread, ValueError, KeyError):
             pass  # It has started, and that is what was asked.
 
     def landing_waits(self):
@@ -375,7 +375,7 @@ def request(root, target, names):
     shown = ask.github("workflow", "run", "rust.yml", "-R", REPOSITORY, "--ref", branch, "-f", f"lanes={chosen}", "-f", f"sha={sha}")
     # gh may follow the address with advice.
     run = next((line for line in shown.splitlines() if line.startswith("https://")), None)
-    print(f"{chosen} at {sha} ({branch}): {run or f'started; see gh run list -R {REPOSITORY} --commit {sha}'}")
+    print(f"{chosen} at {sha} ({branch}): {run or f'started; see gh run list -R {REPOSITORY} --commit {sha}'}", flush=True)
     for old in older:
         what = f"{old['html_url']}, this branch's request at {old['head_sha'][:12]}"
         try:
