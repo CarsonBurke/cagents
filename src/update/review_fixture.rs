@@ -21,7 +21,7 @@ pub(super) fn read(root: &Path) -> Result<Option<UpdateJob>, UpdateError> {
         && job.confirmation.is_none();
     if job.id != "fixture-update-review" || !(review || status) {
         return Err(invalid(
-            "update fixture must show terminal service review, an idle wait, installation or completion, and be read-only",
+            "update fixture must show background service review, an idle wait, installation or completion, and be read-only",
         ));
     }
     Ok(Some(job))

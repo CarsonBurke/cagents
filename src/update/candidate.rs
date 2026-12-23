@@ -272,7 +272,7 @@ impl Staged {
         };
         if daemon_present && !running {
             return Err(invalid(
-                "The terminal service is starting or stopping; wait before updating",
+                "The background service is starting or stopping; wait before updating",
             ));
         }
         if running
@@ -282,7 +282,7 @@ impl Staged {
                 .is_none()
         {
             return Err(invalid(
-                "The terminal service is starting; wait for its compatibility handshake before updating",
+                "The background service is starting; wait for its compatibility handshake before updating",
             ));
         }
         Ok(running)

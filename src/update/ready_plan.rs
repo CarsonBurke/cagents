@@ -1471,7 +1471,7 @@ fn acquire_unserved_runtime() -> Result<crate::daemon::lease_handoff::LeaseHando
         crate::daemon::RuntimePaths::discover().map_err(|error| invalid(error.to_string()))?;
     let handoff = crate::daemon::lease_handoff::LeaseHandoff::try_acquire(&paths)
         .map_err(|error| invalid(error.to_string()))?
-        .ok_or_else(|| invalid("The terminal service already has an owner"))?;
+        .ok_or_else(|| invalid("The background service already has an owner"))?;
     match crate::descriptor::connect_settled(&paths.socket) {
         Err(error)
             if matches!(
@@ -1479,7 +1479,7 @@ fn acquire_unserved_runtime() -> Result<crate::daemon::lease_handoff::LeaseHando
                 io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
             ) => {}
         Err(error) => return Err(error.into()),
-        Ok(_) => return Err(invalid("The terminal service is already serving")),
+        Ok(_) => return Err(invalid("The background service is already serving")),
     }
     Ok(handoff)
 }

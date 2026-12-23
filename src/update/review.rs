@@ -407,9 +407,9 @@ pub(super) fn render_review_changes(previous: &Preview, current: &Preview) -> St
             output,
             "  {}",
             if current.replaces_daemon {
-                "The terminal service will be replaced."
+                "The background service will be replaced."
             } else {
-                "The running terminal service stays in place."
+                "The running background service stays in place."
             }
         )
         .unwrap();
@@ -526,7 +526,7 @@ pub(super) fn render_review_changes(previous: &Preview, current: &Preview) -> St
                 .map(|daemon| daemon.capability.proof.clone())
         };
         output.push_str(if proof(previous) != proof(current) {
-            "  The terminal service restarted; review the update again before continuing.\n"
+            "  The background service restarted; review the update again before continuing.\n"
         } else {
             "  Running work changed while you reviewed; review the update again before continuing.\n"
         });
@@ -551,6 +551,7 @@ fn clause(reason: &str) -> String {
     if [
         "Its ",
         "The ",
+        "This ",
         "Could ",
         "Ended ",
         "Keeps ",
@@ -792,7 +793,7 @@ mod tests {
         let output = render_review(&preview);
         assert!(output.contains("Keep running (1)"), "{output}");
         assert!(
-            output.contains("Running conversation: its conversation keeps running"),
+            output.contains("Running conversation: the chat keeps running"),
             "{output}"
         );
         assert!(
@@ -894,7 +895,7 @@ mod tests {
                 }
                 "service" => {
                     current.replaces_daemon = false;
-                    "The running terminal service stays in place."
+                    "The running background service stays in place."
                 }
                 _ => unreachable!(),
             };
@@ -1491,7 +1492,7 @@ mod tests {
         ));
         let review = render_review(&preview);
         assert!(
-            review.contains("Close this conversation before updating"),
+            review.contains("Close this chat before updating"),
             "{review}"
         );
     }
@@ -1592,7 +1593,7 @@ mod tests {
             unchanged.contains("Running work changed while you reviewed"),
             "{unchanged}"
         );
-        assert!(!unchanged.contains("terminal service"), "{unchanged}");
+        assert!(!unchanged.contains("background service"), "{unchanged}");
 
         let mut restarted = previous.clone();
         restarted
@@ -1604,7 +1605,7 @@ mod tests {
             .host_incarnation = crate::model::HostIncarnation::new("replacement");
         let output = render_review_changes(&previous, &restarted);
         assert!(
-            output.contains("The terminal service restarted"),
+            output.contains("The background service restarted"),
             "{output}"
         );
     }

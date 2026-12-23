@@ -150,7 +150,7 @@ fn prepare_retrying_busy(
 pub(crate) const STILL_BUSY_TO_CHECK: &str = "The daemon was busy finishing other operations, so the inventory check could not finish in time; the check itself changed nothing";
 /// What a service stop's preflight or confirmation still refused as busy when
 /// its patience ended says. Neither changed anything.
-pub(crate) const STILL_BUSY_TO_STOP: &str = "The terminal service was busy finishing other operations and refused the stop, so nothing was stopped. Retry the update once it finishes.";
+pub(crate) const STILL_BUSY_TO_STOP: &str = "The background service was busy finishing other operations and refused the stop, so nothing was stopped. Retry the update once it finishes.";
 
 /// One attempt of a request asked again while the source is busy.
 enum Asked {
@@ -216,7 +216,7 @@ impl Peer {
         peer.verify(proof)?;
         if peer.executable()? != executable {
             return Err(invalid(
-                "The terminal service does not belong to the confirmed installation",
+                "The background service does not belong to the confirmed installation",
             ));
         }
         peer.verify(proof)

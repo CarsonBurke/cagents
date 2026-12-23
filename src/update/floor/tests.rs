@@ -1160,7 +1160,7 @@ fn recovered_paused_conversations_name_the_manual_resume_action() {
     );
     assert!(!report.contains("resumes after the update"), "{report}");
     assert!(
-        report.contains("Unrecorded chat · alpha: start a new conversation to continue"),
+        report.contains("Unrecorded chat · alpha: start a new chat to continue"),
         "{report}"
     );
     assert!(
@@ -1655,7 +1655,7 @@ fn a_confirmed_stop_list_interrupts_only_the_turns_the_service_keeps() {
             assert!(!listed.contains(&interrupted), "{rendered}");
             assert!(
                 rendered.contains(
-                    "Updating also interrupts the current turn in these conversations, which stay open:\n  Offline tool rows · alpha\n"
+                    "Updating also interrupts the current turn in these chats, which stay open:\n  Offline tool rows · alpha\n"
                 ),
                 "{rendered}"
             );
@@ -1990,7 +1990,7 @@ fn partial_interruption_effects_are_reported_without_claiming_daemon_preparation
     assert!(!survivors.needs_daemon_recovery());
     assert!(!survivors.source_prepared);
     assert!(
-        report.contains("These conversations are still open; send one a message to continue it."),
+        report.contains("These chats are still open; send one a message to continue it."),
         "the service they run in still serves them: {report}"
     );
     // Nor once the service was asked to end and never said it refused.
@@ -2347,7 +2347,7 @@ fn daemon_ancestry_does_not_claim_its_inherited_session_scope() {
                         start: 10,
                     },
                     TerminalId::from_uuid(uuid::Uuid::nil()),
-                    "terminal service".into(),
+                    "background service".into(),
                 ),
             )]),
         )
@@ -2368,7 +2368,7 @@ fn daemon_ancestry_does_not_claim_its_inherited_session_scope() {
             .collect::<Vec<_>>(),
         [202]
     );
-    assert!(live[0].description.contains("terminal service"));
+    assert!(live[0].description.contains("background service"));
 }
 
 fn pending_source() -> (FakeSource, TerminalId) {
@@ -2498,7 +2498,7 @@ fn pending_launch_is_retained_only_after_the_service_accepts_one_confirmation() 
     assert_eq!(chat.running, "Claude chat, starting (can't be resumed)");
     assert_eq!(
         chat.recovery,
-        "the transcript stays visible; start a new conversation"
+        "the transcript stays visible; start a new chat"
     );
     assert!(
         records.lock().unwrap().is_empty(),
@@ -3098,10 +3098,7 @@ fn close_or_retain_failure_mid_loop_never_marks_the_chats_that_are_still_running
         }
         if failure != "first-close" {
             assert!(error.contains("Ended or stopped:"), "{failure}: {error}");
-            assert!(
-                error.contains("start a new conversation"),
-                "{failure}: {error}"
-            );
+            assert!(error.contains("start a new chat"), "{failure}: {error}");
         }
         assert!(
             !source
@@ -3125,7 +3122,7 @@ fn late_prepare_failure_reports_ended_chats_without_a_second_confirmation() {
     let (result, source) = finish(worker);
     let error = result.unwrap_err().to_string();
     assert!(error.contains("Ended or stopped:"), "{error}");
-    assert!(error.contains("start a new conversation"), "{error}");
+    assert!(error.contains("start a new chat"), "{error}");
     assert_eq!(source.ledger().records[0].chats[0].id, ended);
     assert!(
         !source
@@ -3217,7 +3214,7 @@ fn accepted_shutdown_archives_checkpoint_even_if_retaining_or_waiting_fails() {
             assert!(!error.contains("screen and directory kept"), "{error}");
         }
         assert!(
-            error.contains("The terminal service accepted the stop"),
+            error.contains("The background service accepted the stop"),
             "{error}"
         );
         if failure == "wait" {
@@ -3233,7 +3230,7 @@ fn accepted_shutdown_archives_checkpoint_even_if_retaining_or_waiting_fails() {
                 "retention is attempted even when archive fails"
             );
         }
-        assert!(error.contains("start a new conversation"), "{error}");
+        assert!(error.contains("start a new chat"), "{error}");
         let events = source.events.lock().unwrap();
         let archive = events
             .iter()
@@ -3398,7 +3395,7 @@ fn recovery_report_keeps_completed_floor_actions_for_failures_after_quiescence()
     survivors.service_stopped = true;
     let report = survivors.recovery_report();
     assert!(
-        report.contains("The terminal service accepted the stop"),
+        report.contains("The background service accepted the stop"),
         "{report}"
     );
     for item in &stopped.items {
@@ -3407,7 +3404,7 @@ fn recovery_report_keeps_completed_floor_actions_for_failures_after_quiescence()
     }
     assert!(report.contains("press Restart in the pane"), "{report}");
     assert!(
-        report.contains("the transcript stays visible; start a new conversation"),
+        report.contains("the transcript stays visible; start a new chat"),
         "{report}"
     );
     // Later survivor census and destination work must not erase completed-action
@@ -4449,7 +4446,7 @@ fn accepted_prepare_reports_interrupted_turns_without_forecasting_recovery() {
     assert!(!report.contains("Unchanged conversation"), "{report}");
     assert!(!report.contains("build"), "{report}");
     assert!(!report.contains("Ended or stopped"), "{report}");
-    assert!(!report.contains("terminal service accepted"), "{report}");
+    assert!(!report.contains("background service accepted"), "{report}");
     assert!(survivors.needs_daemon_recovery());
     assert!(!survivors.service_stopped);
     assert!(survivors.recovery_report().is_empty());

@@ -1,10 +1,10 @@
 //! Daemon ownership transfer and recovery, independent of window reopening.
 use super::*;
 
-const SOURCE_RESUMED: &str = "The terminal service is running again, so the update was stopped. Your windows will reopen with their saved panes; retry the update when you are ready.";
-const ANOTHER_SERVICE: &str = "Another cagents service started during the update; nothing was lost. Run `cagents daemon status`, then retry.";
-const SERVICE_BUSY: &str = "Another cagents service started during the update and has running sessions. It was kept running; nothing was lost. Run `cagents daemon status`, then retry.";
-pub(super) const SERVICE_NOT_STOPPED: &str = "The terminal service could not finish stopping. Your saved panes were kept. Run `cagents daemon status`, then retry.";
+const SOURCE_RESUMED: &str = "The background service is running again, so the update was stopped. Your windows will reopen with their saved panes; retry the update when you are ready.";
+const ANOTHER_SERVICE: &str = "Another background service started during the update; nothing was lost. Run `cagents daemon status`, then retry.";
+const SERVICE_BUSY: &str = "Another background service started during the update and has running chats or terminals. It was kept running; nothing was lost. Run `cagents daemon status`, then retry.";
+pub(super) const SERVICE_NOT_STOPPED: &str = "The background service could not finish stopping. Your saved panes were kept. Run `cagents daemon status`, then retry.";
 
 pub(super) fn wait_daemon_stopped(
     paths: crate::daemon::RuntimePaths,
@@ -69,7 +69,7 @@ fn wait_with_observers(
 ) -> Result<crate::daemon::lease_handoff::LeaseHandoff, UpdateError> {
     use crate::daemon::lease_handoff::{LeaseHandoff, holder_pid};
     use std::sync::mpsc::{self, RecvTimeoutError};
-    const WAITING: &str = "Waiting for the terminal service to save its panes";
+    const WAITING: &str = "Waiting for the background service to save its panes";
     let (sender, receiver) = mpsc::sync_channel(1);
     let waiting_paths = paths.clone();
     let pid = source.pid;
@@ -226,7 +226,7 @@ fn empty_inventory(cli: &Path, timeout: Duration) -> Result<bool, UpdateError> {
     unsafe { command.pre_exec(crate::daemon::seal_inherited_descriptors) };
     let output = bounded_command(
         &mut command,
-        "Checking the other terminal service",
+        "Checking the other background service",
         SMALL_ASSET_LIMIT,
         timeout,
         &CancellationToken::new(),
@@ -234,12 +234,14 @@ fn empty_inventory(cli: &Path, timeout: Duration) -> Result<bool, UpdateError> {
     let reply: serde_json::Value = read_json(output)?;
     if reply["ok"] != true || reply["command"] != "daemon.preflight" {
         return Err(invalid(
-            "The other service did not provide its session inventory",
+            "The other service did not say which chats and terminals it runs",
         ));
     }
     let live = reply["data"]["capability"]["live_terminals"]
         .as_u64()
-        .ok_or_else(|| invalid("The other service did not report its running sessions"))?;
+        .ok_or_else(|| {
+            invalid("The other service did not say which chats and terminals it runs")
+        })?;
     Ok(live == 0)
 }
 
@@ -250,7 +252,7 @@ fn stop_empty_service(cli: &Path, timeout: Duration) -> Result<(), UpdateError> 
     unsafe { command.pre_exec(crate::daemon::seal_inherited_descriptors) };
     let output = bounded_command(
         &mut command,
-        "Checking and stopping the other terminal service",
+        "Checking and stopping the other background service",
         SMALL_ASSET_LIMIT,
         timeout,
         &CancellationToken::new(),

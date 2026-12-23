@@ -78,7 +78,7 @@ impl StopList {
     /// A preview is also shown where typing cannot authorize destruction.
     pub fn render_preview(&self) -> String {
         let mut output = format!(
-            "The running terminal service ({}) cannot hand these over.\nUpdating stops them:\n\n",
+            "The running background service ({}) cannot hand these over.\nUpdating stops them:\n\n",
             inline(&self.from_version)
         );
         if self.background_tasks > 0 {
@@ -100,7 +100,9 @@ impl StopList {
             writeln!(output, "      after the update: {}", inline(&item.recovery)).unwrap();
         }
         if !self.interrupted_turns.is_empty() {
-            output.push_str("\nUpdating also interrupts the current turn in these conversations, which stay open:\n");
+            output.push_str(
+                "\nUpdating also interrupts the current turn in these chats, which stay open:\n",
+            );
             for label in &self.interrupted_turns {
                 writeln!(output, "  {}", inline(label)).unwrap();
             }
@@ -153,7 +155,7 @@ pub(super) fn chat_item_with_state(
         recovery: if recorded {
             "press Resume in the pane"
         } else {
-            "the transcript stays visible; start a new conversation"
+            "the transcript stays visible; start a new chat"
         }
         .into(),
     }
@@ -476,7 +478,7 @@ mod tests {
                     impact::SessionKind::NativeChat,
                     "New chat in beta, started 9 Nov 14:02",
                     "Claude chat, working (can't be resumed)",
-                    "the transcript stays visible; start a new conversation",
+                    "the transcript stays visible; start a new chat",
                 ),
                 item(
                     impact::SessionKind::NativeChat,
@@ -494,7 +496,7 @@ mod tests {
         assert_eq!(
             representative().render(),
             concat!(
-                "The running terminal service (0.1.3+local.991daa43e) cannot hand these over.\n",
+                "The running background service (0.1.3+local.991daa43e) cannot hand these over.\n",
                 "Updating stops them:\n\n",
                 "  build · Release Details: rollout · alpha\n",
                 "      shell running `cargo test` (since 13:40)\n",
@@ -504,7 +506,7 @@ mod tests {
                 "      after the update: screen and directory kept; press Restart in the pane\n",
                 "  New chat in beta, started 9 Nov 14:02\n",
                 "      Claude chat, working (can't be resumed)\n",
-                "      after the update: the transcript stays visible; start a new conversation\n",
+                "      after the update: the transcript stays visible; start a new chat\n",
                 "  review · General · alpha\n",
                 "      Claude chat, idle\n",
                 "      after the update: press Resume in the pane\n\n",
@@ -605,7 +607,7 @@ mod tests {
         );
         assert_eq!(
             unrecorded.recovery,
-            "the transcript stays visible; start a new conversation"
+            "the transcript stays visible; start a new chat"
         );
         let (source, impact) = chat(true);
         let running = chat_item_with_state(
