@@ -10384,8 +10384,16 @@ mod repository_clone_navigation {
         assert_eq!(app.workspace.focused(), Some(first));
         assert!(!runtime(&app, first).shows_diff());
         assert!(runtime(&app, first).is_dirty());
+        // Told where the person looks for an answer to the click, not in
+        // Notices alone (#9024).
+        let refusal = app.status.take().unwrap();
         assert_eq!(
-            app.status.as_ref().map(|notice| notice.message.as_str()),
+            refusal.message,
+            "Save or discard your changes to current.txt to open this comparison"
+        );
+        app.notices.record(refusal);
+        assert_eq!(
+            app.notice_row_says().map(|(words, ..)| words).as_deref(),
             Some("Save or discard your changes to current.txt to open this comparison")
         );
         assert_eq!(app.repository_browsers(&fixture.root).count(), 2);
