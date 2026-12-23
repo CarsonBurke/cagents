@@ -823,9 +823,10 @@ Commits only its own reflog still reaches, such as those a `git reset --hard`
 left behind, go with a worktree, as they do when Git removes one.
 
 A snapshot is a stash-shaped commit under `refs/cagents/snapshots/`. Restore
-one with `git stash apply --index REF` in any worktree of the project. The
-plan is bound to the content it judged. `--dry-run --json` returns its token,
-and `--token` makes the removal refuse if anything changed since that plan.
+one with `git stash apply --index REF` in any worktree of the project, on the
+device it was taken on. The plan is bound to the content it judged.
+`--dry-run --json` returns its token, and `--token` makes the removal refuse if
+anything changed since that plan.
 
 While a removal runs, no session can start inside the worktree. It is refused
 when a terminal, chat or agent works there, an automation run is in progress
