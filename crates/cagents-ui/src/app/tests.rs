@@ -15539,8 +15539,7 @@ fn revealing_a_pane_under_attention_targets_its_row() {
         app.sidebar_state
             .apply(&SidebarAction::ToggleProject(project));
     }
-    app.sidebar_state.apply(&SidebarAction::ToggleInProgress);
-    assert!(!attention_lists(&app, card_row), "In progress is folded");
+    assert!(!attention_lists(&app, card_row), "Working starts folded");
     assert_eq!(app.reveal_card_row(card), Some(card_row));
     assert!(!app.sidebar_state.in_progress_collapsed());
     assert!(!app.sidebar_state.project_expanded(project));
@@ -15767,7 +15766,7 @@ fn folding_in_progress_moves_focus_from_its_rows_to_its_header() {
     add_attention_worktree(&mut app, card, channel);
     app.observe_agent_activity_for_card(card, agent_activity(crate::agent::ActivityState::Working));
     app.refresh_sidebar_channels();
-    assert!(!app.sidebar_state.in_progress_collapsed());
+    drop(app.update(Message::Sidebar(SidebarAction::ToggleInProgress)));
     assert!(
         attention_lists(&app, card_row),
         "the working pane is in progress"

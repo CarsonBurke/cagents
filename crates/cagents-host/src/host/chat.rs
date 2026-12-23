@@ -822,10 +822,8 @@ fn changed_for_instance(
             }
             return;
         }
-        if matches!(update, Update::TurnStarted { .. }) {
-            if let Some(unfinished) = host.services().unfinished() {
-                unfinished.not_stopping(id);
-            }
+        if let Update::TurnStarted { generation } = &update {
+            super::unfinished::turn_started(&host, id, *generation);
             if let Some(notifications) = host.services().notifications() {
                 notifications.session_started_turn(id, predecessors);
             }
@@ -873,6 +871,9 @@ fn changed_for_instance(
             notifications.clear_session_waiting(id);
         }
         if let Update::Attention(evidence) | Update::AttentionContext { evidence, .. } = &update {
+            if evidence.kind == crate::notifications::Kind::Failed {
+                super::unfinished::failed(&host, &stream.current_session());
+            }
             if let Some(notifications) = host.services().notifications() {
                 let mut event = crate::notifications::Event::session(
                     id,

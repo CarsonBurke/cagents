@@ -118,9 +118,9 @@ window to a first finished piece of work.
   or name.
 - Worktree labels prefer the matching pull request title and fall back to a
   readable branch basename; tooltips and search keep the full branch name.
-  Rows show matching pull requests and their CI status. Unread updates stay
-  emphasized until acknowledged. **Waiting for input** stays visible until the
-  agent resumes or finishes. The All and Attention views keep separate scroll
+  Rows show matching pull requests and their CI status. See
+  [what needs you](#sidebar-marks) for how a row says what its agents are doing.
+  The All and Attention views keep separate scroll
   positions.
 - Right-click project or worktree rows for their actions. Icon tooltips appear
   after 300 milliseconds.
@@ -2257,9 +2257,29 @@ preserving the original line wrapping and column coordinates.
 
 ### See which agents are working or waiting
 
-- Worktree rows distinguish unread updates from **working** and **waiting**
-  agents. Attention is tracked per pane: activating a pane acknowledges only
-  that pane, not every session in the worktree.
+- <a id="sidebar-marks"></a>A row's mark says the most pressing thing about the
+  agents in it, and tabs, the workspace switcher and the narrow sidebar use the
+  same marks:
+  - A **filled yellow box**: an agent waits for you, with a question, an
+    approval or a plan.
+  - A **red mark** with **failed**, **crashed** or **cut off**: a chat's last
+    turn went wrong. A row with both shows both. A turn you stopped yourself is
+    never marked.
+  - A **bold name** and a small dot: something finished, and you haven't looked
+    at it. The row's tooltip says how much is new. Unread work isn't listed
+    under **Show projects needing attention**, which is for the first two.
+- A failed mark outlasts looking at the chat, closing the window and restarting,
+  and every window shows it. It goes once you retry or continue the chat, or
+  choose **Mark as done** in the row's menu.
+- **Next decision**, above the list, opens the next agent waiting for you, in a
+  chat or a terminal; the red button beside it opens the next chat that failed.
+  Both are in the command palette too. While the pointer is over the list they
+  hold still, so no row moves as you press it, and the bell counts what arrived
+  meanwhile.
+- **Show projects needing attention** also lists agents at work, folded under
+  **Working** at the end of the list until you open it.
+- Attention is tracked per pane: activating a pane reads only that pane, not
+  every session in the worktree.
 - An agent that ended its turn with something still running says so wherever
   it is shown, and names it: **Waiting for a background command: cargo build**
   while its answer waits for that, and **A background command is still
@@ -2268,16 +2288,16 @@ preserving the original line wrapping and column coordinates.
   Codex report their running commands, so one that ends or is lost is
   no longer shown. A Claude Code agent in a terminal says only that something
   runs in the background.
-- A channel, worktree or pane row says **cut off** when a chat in it lost work
-  nobody asked to stop: its daemon crashed, was ended by the system or lost
-  power while the agent, or a command it had started, was running. It says
+- A chat is marked **failed** when its turn ended in an error, and **cut off**
+  when it lost work nobody asked to stop: its daemon crashed, was ended by the system or lost
+  power while the agent, or a command it had started, was running. It is
   **crashed** when the agent's own program ended in the middle of its work.
   The row's tooltip names the commands that were running, which only Claude
-  Code reports. A folded project or **Worktrees** row says it for the rows it
-  hides, and a folder project's header for the chats outside its channels.
+  Code reports. A folded project or **Worktrees** row shows the mark for the
+  rows it hides, and a folder project's header for the chats outside its
+  channels.
   Stopping or closing the chat, or confirming an update or a stop of the
-  daemon, leaves no mark. Reading the chat doesn't clear the mark: its next
-  turn does, or **Mark as done** in the row's menu. A command meant to run
+  daemon, leaves no mark. A command meant to run
   until stopped, such as a development server, is marked too, since cagents
   can't tell it from one that would have finished.
 - OMP status comes from its terminal-title lifecycle, Codex from its local
