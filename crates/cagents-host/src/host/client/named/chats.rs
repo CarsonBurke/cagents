@@ -32,6 +32,31 @@ pub(super) fn unfinished(
     reply::<ChatUnfinished>(frame, proof, ChatUnfinishedReply(answer), Vec::new())
 }
 
+pub(super) fn limit_waits(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let request = payload::<LimitWaits>(frame)?;
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // Read as the window's notifications are, and decided as the person
+    // acknowledging one.
+    admit_shared_request(
+        host,
+        client_id,
+        &match request.change {
+            None => ClientRequest::ReadNotifications,
+            Some(_) => ClientRequest::AcknowledgeNotification {
+                id: uuid::Uuid::nil(),
+            },
+        },
+    )?;
+    let waits = crate::host::agent_execution::continuation::plan(host, &request)?;
+    reply::<LimitWaits>(frame, proof, waits, Vec::new())
+}
+
 pub(super) fn latest(
     host: &SharedHost,
     client_id: ClientId,

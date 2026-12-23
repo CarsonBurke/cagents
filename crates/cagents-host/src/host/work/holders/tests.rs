@@ -26,23 +26,23 @@ use std::{
     sync::Arc,
 };
 
-pub(super) const FIRST: &str = "1f000000-0000-4000-8000-000000000001";
-pub(super) const SECOND: &str = "2f000000-0000-4000-8000-000000000002";
+pub(in crate::host::work) const FIRST: &str = "1f000000-0000-4000-8000-000000000001";
+pub(in crate::host::work) const SECOND: &str = "2f000000-0000-4000-8000-000000000002";
 const THIRD: &str = "3f000000-0000-4000-8000-000000000003";
 
 /// A daemon with one project open: `app`, whose branch `fix/login` has a
 /// worktree and the open pull request #7. Its chats' transcripts are in a
 /// home of their own.
-pub(super) struct Daemon {
-    pub(super) root: PathBuf,
-    pub(super) host: SharedHost,
-    pub(super) work: Handle,
+pub(in crate::host::work) struct Daemon {
+    pub(in crate::host::work) root: PathBuf,
+    pub(in crate::host::work) host: SharedHost,
+    pub(in crate::host::work) work: Handle,
     observer: Observer,
     _directory: tempfile::TempDir,
 }
 
 impl Daemon {
-    pub(super) fn new() -> Self {
+    pub(in crate::host::work) fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
         let app = root.join("app");
@@ -113,26 +113,26 @@ impl Daemon {
     }
 
     /// Another daemon takes over with what this one saved.
-    pub(super) fn restart(&mut self) {
+    pub(in crate::host::work) fn restart(&mut self) {
         self.work = Self::started(&self.root, &self.host);
         self.observer = Observer::new();
     }
 
-    pub(super) fn repository(&self) -> PathBuf {
+    pub(in crate::host::work) fn repository(&self) -> PathBuf {
         self.root.join("app/.git")
     }
 
-    pub(super) fn login(&self) -> PathBuf {
+    pub(in crate::host::work) fn login(&self) -> PathBuf {
         self.root.join("login")
     }
 
     /// Opens a chat in the project whose conversation is `conversation`.
-    pub(super) fn open(&self, provider: Provider, conversation: &str) -> TerminalId {
+    pub(in crate::host::work) fn open(&self, provider: Provider, conversation: &str) -> TerminalId {
         self.open_in(provider, conversation, &self.root.join("app"))
     }
 
     /// Opens it in `directory`.
-    pub(super) fn open_in(
+    pub(in crate::host::work) fn open_in(
         &self,
         provider: Provider,
         conversation: &str,
@@ -146,7 +146,7 @@ impl Daemon {
         )
     }
 
-    fn host_chat(
+    pub(in crate::host::work) fn host_chat(
         &self,
         provider: Provider,
         conversation: &str,
@@ -191,7 +191,7 @@ impl Daemon {
         id
     }
 
-    fn close(&self, session: TerminalId) {
+    pub(in crate::host::work) fn close(&self, session: TerminalId) {
         self.host.lock().unwrap().chats.remove(&session).unwrap();
     }
 
@@ -200,12 +200,12 @@ impl Daemon {
     }
 
     /// Where Claude keeps `conversation`.
-    pub(super) fn claude(&self, conversation: &str) -> PathBuf {
+    pub(in crate::host::work) fn claude(&self, conversation: &str) -> PathBuf {
         self.claude_in(&self.root.join("app"), conversation)
     }
 
     /// Where Claude keeps `conversation`, started in `directory`.
-    pub(super) fn claude_in(&self, directory: &Path, conversation: &str) -> PathBuf {
+    pub(in crate::host::work) fn claude_in(&self, directory: &Path, conversation: &str) -> PathBuf {
         let project = directory
             .to_str()
             .unwrap()
@@ -233,7 +233,7 @@ impl Daemon {
     }
 
     /// `session` ends a turn, and what it wrote is read.
-    pub(super) fn turn(&mut self, session: TerminalId) {
+    pub(in crate::host::work) fn turn(&mut self, session: TerminalId) {
         self.work.activity_changed(session);
         self.settle();
     }
@@ -294,7 +294,7 @@ impl Daemon {
 }
 
 /// GitHub lists `pull_requests` for the project at `repository`.
-pub(super) fn list(
+pub(in crate::host::work) fn list(
     work: &Handle,
     repository: &Path,
     pull_requests: Vec<crate::github::PullRequest>,
@@ -313,11 +313,15 @@ pub(super) fn list(
 }
 
 /// An open pull request from `branch` of `owner`'s repository.
-pub(super) fn unmerged(number: u64, owner: &str, branch: &str) -> crate::github::PullRequest {
+pub(in crate::host::work) fn unmerged(
+    number: u64,
+    owner: &str,
+    branch: &str,
+) -> crate::github::PullRequest {
     pull_request(number, owner, branch, json!({"state": "OPEN"}))
 }
 
-pub(super) fn pull_request(
+pub(in crate::host::work) fn pull_request(
     number: u64,
     owner: &str,
     branch: &str,
@@ -327,7 +331,7 @@ pub(super) fn pull_request(
 }
 
 /// A pull request as `gh` prints it.
-pub(super) fn printed(number: u64, owner: &str, branch: &str, more: Value) -> Value {
+pub(in crate::host::work) fn printed(number: u64, owner: &str, branch: &str, more: Value) -> Value {
     let mut fields = json!({
         "number": number,
         "title": format!("Pull request {number}"),
@@ -365,7 +369,7 @@ fn git(directory: &Path, arguments: &[&str]) {
     assert!(output.status.success(), "git {arguments:?}: {output:?}");
 }
 
-pub(super) fn append(path: &Path, text: &str) {
+pub(in crate::host::work) fn append(path: &Path, text: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::File::options()
         .create(true)
@@ -377,11 +381,11 @@ pub(super) fn append(path: &Path, text: &str) {
 }
 
 /// A minute of the day on which all of this happens.
-pub(super) fn at(minute: u64) -> u64 {
+pub(in crate::host::work) fn at(minute: u64) -> u64 {
     1_793_491_200_000 + minute * 60_000
 }
 
-pub(super) fn stamp(minute: u64) -> String {
+pub(in crate::host::work) fn stamp(minute: u64) -> String {
     jiff::Timestamp::from_millisecond(i64::try_from(at(minute)).unwrap())
         .unwrap()
         .to_string()
@@ -401,7 +405,12 @@ fn said(minute: u64) -> String {
 }
 
 /// Claude runs `script` in `directory`, which prints `printed`.
-pub(super) fn ran(minute: u64, directory: &Path, script: &str, printed: &str) -> String {
+pub(in crate::host::work) fn ran(
+    minute: u64,
+    directory: &Path,
+    script: &str,
+    printed: &str,
+) -> String {
     called(
         minute,
         directory,
@@ -431,12 +440,12 @@ fn called(minute: u64, directory: &Path, tool: &str, input: Value, mut result: V
 }
 
 /// What Git prints when `branch` is pushed to `owner`'s repository.
-pub(super) fn sent(owner: &str, branch: &str) -> String {
+pub(in crate::host::work) fn sent(owner: &str, branch: &str) -> String {
     format!("To github.com:{owner}/repo.git\n   1111111..2222222  {branch} -> {branch}\n")
 }
 
 /// Claude pushes `fix/login`.
-pub(super) fn pushed(minute: u64) -> String {
+pub(in crate::host::work) fn pushed(minute: u64) -> String {
     ran(
         minute,
         Path::new("/gone"),

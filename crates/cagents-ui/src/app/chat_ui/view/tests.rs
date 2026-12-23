@@ -7149,6 +7149,7 @@ fn lay_out_with_status_bar(
         true,
         None,
         Vec::new(),
+        None,
         1.0,
     );
     let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 700.0));

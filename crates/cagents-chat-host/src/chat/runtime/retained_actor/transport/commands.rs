@@ -843,6 +843,16 @@ impl RemoteActor {
             )
     }
 
+    /// As [`Self::accepts_mailbox_evidence`], for a helper that also opens
+    /// the frame of what cagents itself sends.
+    pub(in crate::chat::runtime) fn accepts_cagents_frames(&self) -> bool {
+        self.accepts_mailbox_evidence()
+            && has_frame_capability(
+                &self.0.identity.record,
+                crate::agent_execution::mailbox::CAGENTS_FRAMES_CAPABILITY,
+            )
+    }
+
     pub(in crate::chat::runtime) fn deliver_mailbox(
         &self,
         run: crate::model::RunId,

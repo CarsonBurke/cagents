@@ -963,7 +963,7 @@ impl Cagents {
 
 /// A labelled input with the one line under it that is about it, shown
 /// together when the keyboard focuses the input.
-fn field<'a>(
+pub(super) fn field<'a>(
     label: &'a str,
     input: impl Into<Element<'a, Message>>,
     note: Option<Element<'a, Message>>,
@@ -977,7 +977,7 @@ fn field<'a>(
     )
 }
 
-fn error_note(message: &str) -> Element<'_, Message> {
+pub(super) fn error_note(message: &str) -> Element<'_, Message> {
     widget::text::caption(message)
         .size(design::TEXT_CAPTION)
         .wrapping(iced::widget::text::Wrapping::WordOrGlyph)

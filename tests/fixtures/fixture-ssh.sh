@@ -40,6 +40,12 @@ if [ -e "$device/unreachable" ] || [ -e "$device/drop" ]; then
     echo "ssh: connect to host $host port 22: Connection refused" >&2
     exit 255
 fi
+# What a `refuses` file beside the home says is all SSH gets to say, as when it
+# would have to ask for a password or about a host key.
+if [ -f "$device/refuses" ]; then
+    cat -- "$device/refuses" >&2
+    exit 255
+fi
 # Multiplexing has nothing to share or stop: every stream runs on its own.
 if [ -n "$control" ]; then
     exit 0

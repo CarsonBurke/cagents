@@ -741,6 +741,26 @@ fn with_requested_settings(mut output: CommandOutput) -> CommandOutput {
     output
 }
 
+/// Says, to the person who handed a new chat agent its task, that problems with
+/// its pull request go back to it, where that is `on`.
+fn with_problems_sent_back(mut output: CommandOutput, on: bool) -> CommandOutput {
+    use cagents::agent_execution::Origin;
+    let agent = &output.data["agent"];
+    let is_theirs = serde_json::from_value::<Origin>(agent["origin"].clone())
+        .is_ok_and(|origin| origin == Origin::User);
+    let surface = serde_json::from_value::<Surface>(agent["spec"]["surface"].clone());
+    if !on || !is_theirs || !matches!(surface, Ok(Surface::Chat)) {
+        return output;
+    }
+    const LINE: &str =
+        "If its pull request conflicts or a check fails, the agent is told and carries on.";
+    output.human = match output.human.split_once('\n') {
+        Some((head, tail)) => format!("{head}\n{LINE}\n{tail}"),
+        None => format!("{}\n{LINE}", output.human),
+    };
+    output
+}
+
 fn with_warnings(mut output: CommandOutput, warnings: &[String]) -> CommandOutput {
     if warnings.is_empty() {
         return output;
@@ -1268,10 +1288,13 @@ pub(super) fn execute_with_context(
                 .chain(replaced)
                 .collect();
             let placed = placed_in(&mut session, &output, caller_view.as_ref());
-            Ok(with_requested_settings(with_placed_in(
-                with_warnings(output, &warnings),
-                placed,
-            )))
+            Ok(with_problems_sent_back(
+                with_requested_settings(with_placed_in(with_warnings(output, &warnings), placed)),
+                cagents::device::selected().is_none()
+                    && cagents::instance::settings_path().is_some_and(|path| {
+                        cagents::settings::send_problems_back(&path).unwrap_or_default()
+                    }),
+            ))
         }
         AgentCommand::Set { agent, settings } => {
             let Some(settings) = settings.settings() else {
@@ -1345,7 +1368,7 @@ pub(super) fn execute_with_context(
             .map_err(|error| limited_refusal(error, limit.as_ref(), now))?;
             if let Some(limit) = limit {
                 let notice = format!(
-                    "Its provider last stopped at a usage limit ({}); the run fails the same way unless the limit has lifted, as when the conversation's account changed.",
+                    "Its provider last stopped at a usage limit ({}); if it still holds, a Claude or Codex run waits until there is usage again, and any other fails.",
                     super::sessions::limit_phrase(&limit, now)
                 );
                 output.human = format!("{}\n{notice}", output.human);
@@ -2166,6 +2189,16 @@ fn with_standing_once(
             "\nStopped by a usage limit: {}",
             super::sessions::limit_phrase(limit, now)
         ));
+        // Its daemon holds such a run rather than end it.
+        if member
+            .session
+            .delegation
+            .as_ref()
+            .and_then(|delegation| delegation.run_state)
+            .is_some_and(|state| !state.wait_ready())
+        {
+            standing.push_str("\nThe run goes on by itself once there is usage again");
+        }
     }
     if let Some(account) = member
         .account

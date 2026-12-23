@@ -2367,7 +2367,7 @@ fn a_usage_limit_the_daemon_judges_reads_limited_until_it_lifts_even_unseen() {
         chat_runtime(&app, card).conversation_status(false),
         (
             Some(Icon::UsageLimit),
-            "Stopped by a usage limit · resets Nov 8, 8am (America/Vancouver)".to_owned()
+            "Out of usage · resets Nov 8, 8am (America/Vancouver)".to_owned()
         )
     );
     // Once the reset passes, the failure is still the last outcome, but
@@ -2661,7 +2661,7 @@ fn a_read_usage_limited_channel_stays_visible_after_selecting_another_channel() 
         assert!(
             // Said once, by the member it stops.
             names.iter().any(|name| name.contains("Limited channel")
-                && name.matches("stopped by a usage limit").count() == 1),
+                && name.matches("out of usage").count() == 1),
             "{mode:?}: the read channel still needs its Limited badge in the compact view: {names:?}"
         );
         assert!(
@@ -8252,7 +8252,7 @@ pub(super) fn report_codex_quota(app: &mut Cagents, id: &account::AccountId, all
 
 /// A live Codex conversation on automatic routing whose own account has
 /// run out while another has quota, so sending `draft` would move it.
-fn limited_automatic_chat(app: &mut Cagents, draft: &str) -> (CardId, Target) {
+pub(super) fn limited_automatic_chat(app: &mut Cagents, draft: &str) -> (CardId, Target) {
     let alternate = app.account_ui.add_managed_fixture(Provider::Codex, 105);
     let card = live_chat(app, Some(KNOWN_THREAD));
     let target = chat_runtime(app, card).target;
@@ -37115,34 +37115,27 @@ fn a_new_thread_skips_a_provider_whose_cli_is_missing() {
     app.account_ui.set_cli_for_test(Provider::Codex, false);
     app.account_ui.set_cli_for_test(Provider::Claude, true);
     assert_eq!(app.preferred_chat_provider(), Provider::Claude);
-    assert!(app.no_chat_provider_note().is_none());
+    assert!(!app.no_agent_usable());
     // Nor does a conversation still open on the missing one choose it.
     let _ = live_chat_for_provider(&mut app, Provider::Codex, Some(KNOWN_THREAD));
     assert_eq!(app.available_chat_provider(), Some(Provider::Claude));
     // Not knowing yet is not absence.
     let mut unknown = crate::app::tests::context_inspector_test_app(false);
     assert_eq!(unknown.available_chat_provider(), Some(Provider::Codex));
+    assert!(!unknown.no_agent_usable());
     // With nothing installed, the start page says so.
     for provider in Provider::ALL {
         unknown.account_ui.set_cli_for_test(provider, false);
     }
     assert_eq!(unknown.available_chat_provider(), None);
-    assert_eq!(
-        unknown.no_chat_provider_note().as_deref(),
-        Some(
-            "No agent you use is installed on this computer. Install one there, such as Claude Code or Codex, then open Accounts to check again."
-        )
-    );
-    // Turned off rather than missing, they are turned on in Settings.
+    assert!(unknown.no_agent_usable());
+    // Turned off rather than missing, none can answer either.
     let mut off = crate::app::tests::context_inspector_test_app(false);
     for provider in Provider::ALL {
         off.settings.set_uses_provider(provider, false);
     }
     off.account_ui.set_turned_off(&off.settings);
-    assert_eq!(
-        off.no_chat_provider_note().as_deref(),
-        Some("Every agent is turned off. Turn one on in Settings to start a conversation.")
-    );
+    assert!(off.no_agent_usable());
 }
 
 /// The daemon's report of a missing provider CLI names, in a draft, where
@@ -37340,12 +37333,29 @@ fn a_provisional_discovery_moves_no_draft() {
     app.account_ui.set_cli_for_test(Provider::Codex, false);
     app.account_ui.set_cli_for_test(Provider::Claude, true);
     app.account_ui.set_provisional_for_test();
-    drop(app.move_drafts_off_missing_providers());
+    drop(app.move_drafts_off_unusable_providers());
     assert_eq!(
         chat_runtime(&app, card).session.launch.provider,
         Provider::Codex
     );
     assert!(app.draft_provider_note(card).is_none());
+}
+
+/// Permissions picked for an empty draft are the person's choice, so its agent
+/// going missing doesn't restart it on another agent's defaults.
+#[test]
+fn a_draft_with_chosen_permissions_stays_on_an_agent_that_goes_missing() {
+    let (mut app, card, target) = draft_app_for(Provider::Codex);
+    drop(app.handle_chat_ui(Action::PermissionPicker(target, true)));
+    drop(app.handle_chat_ui(Action::PermissionMode(target, "readOnly".into())));
+    assert!(chat_runtime(&app, card).draft_mode_chosen);
+    app.account_ui.set_cli_for_test(Provider::Codex, false);
+    app.account_ui.set_cli_for_test(Provider::Claude, true);
+    drop(app.move_drafts_off_unusable_providers());
+    assert_eq!(
+        chat_runtime(&app, card).session.launch.provider,
+        Provider::Codex
+    );
 }
 
 /// An ACP conversation's current sign-in or no-allowance failure, or for

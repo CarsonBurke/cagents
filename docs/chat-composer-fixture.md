@@ -483,6 +483,10 @@ For multiple synthetic accounts, put an `auth status --json` response in each
 account's `fixture-auth-status.json`, such as
 `{"loggedIn":true,"email":"account-one@example.test","subscriptionType":"pro"}`.
 The fixture reads it from the marked home named by `CLAUDE_CONFIG_DIR`.
+Signing in from the app leaves that answer as it is, unless
+`fixture-auth-after-login.json` is beside it: `claude auth login` then puts
+that one in its place. So `{"loggedIn":false}` in the first and an account in
+the second shows an agent that isn't signed in until someone signs in.
 Give each account a distinct email so the app treats
 the homes as separate sign-ins, and put its usage response in that home's
 `fixture-usage.json`. Without an auth file, the fixture keeps its default

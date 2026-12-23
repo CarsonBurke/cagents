@@ -4,6 +4,7 @@ use std::{fmt, io};
 
 use serde::{Deserialize, Serialize};
 
+use super::ssh_diagnostics::ssh_remedy;
 use super::{Device, Reached, answer_wait, ssh_command_hint};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,10 +225,10 @@ impl fmt::Display for Unreachable {
             connection,
         } = self;
         match recovery {
-            Recovery::Ssh { host, .. } => write!(
-                f,
-                "{device}{SSH_UNREACHABLE}{reason}. Check that `ssh {host}` connects without asking for a password, then try again."
-            ),
+            Recovery::Ssh { host, .. } => {
+                let remedy = ssh_remedy(&reason.to_string(), host);
+                write!(f, "{device}{SSH_UNREACHABLE}{reason}. {remedy}")
+            }
             Recovery::Retry => {
                 write!(f, "{device}{UNREACHABLE}{reason}")?;
                 if let Some(connection) = connection {

@@ -461,7 +461,7 @@ fn a_usage_limited_main_conversation_marks_its_tab() {
     runtime.refresh();
     assert_eq!(
         runtime.parent_tab_state(),
-        Some((Icon::UsageLimit, "Stopped by a usage limit".to_owned()))
+        Some((Icon::UsageLimit, "Out of usage".to_owned()))
     );
 }
 
@@ -543,7 +543,7 @@ fn one_working_child_remains_in_the_footer_while_the_parent_waits_or_is_blocked(
         publish(&mut snapshot),
         (
             Some(Icon::UsageLimit),
-            "Stopped by a usage limit · 1 subagent working".into(),
+            "Out of usage · 1 subagent working".into(),
         )
     );
     snapshot.subagents[0].waiting = true;
@@ -551,14 +551,14 @@ fn one_working_child_remains_in_the_footer_while_the_parent_waits_or_is_blocked(
         publish(&mut snapshot),
         (
             Some(Icon::UsageLimit),
-            "Stopped by a usage limit · 1 subagent waiting".into(),
+            "Out of usage · 1 subagent waiting".into(),
         )
     );
     snapshot.subagents[0].status = ToolStatus::Succeeded;
     snapshot.subagents[0].waiting = false;
     assert_eq!(
         publish(&mut snapshot),
-        (Some(Icon::UsageLimit), "Stopped by a usage limit".into())
+        (Some(Icon::UsageLimit), "Out of usage".into())
     );
     // A question outranks the limit, as on the tab.
     snapshot.requests.push(question);
@@ -613,7 +613,7 @@ fn mixed_blocked_waiting_and_working_children_do_not_hide_real_work_or_clear_par
     let (icon, status) = runtime.conversation_status(false);
     assert_eq!(icon, Some(Icon::UsageLimit), "as its tab marks it");
     for text in [
-        "Stopped by a usage limit",
+        "Out of usage",
         "1 subagent working",
         "1 waiting",
         "1 failed:",
@@ -631,7 +631,7 @@ fn mixed_blocked_waiting_and_working_children_do_not_hide_real_work_or_clear_par
     runtime.refresh();
     let (icon, status) = runtime.conversation_status(false);
     assert_ne!(icon, Some(Icon::AgentWorking));
-    assert!(status.contains("Stopped by a usage limit"));
+    assert!(status.contains("Out of usage"));
     assert!(!status.contains("working"));
 }
 
@@ -643,11 +643,7 @@ fn generic_local_error_does_not_mask_an_active_provider_failure_in_the_footer() 
     // A usage limit the daemon judges is said as its tab says it, ahead of
     // any local failure; the others keep their precedence.
     for (provider_error, label, limited) in [
-        (
-            quota("1:30pm", "snapshot-quota"),
-            "Stopped by a usage limit",
-            true,
-        ),
+        (quota("1:30pm", "snapshot-quota"), "Out of usage", true),
         (
             "authentication_error: invalid credentials".into(),
             "Sign-in required",

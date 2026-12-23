@@ -51,14 +51,14 @@ pub(super) fn said(id: &str, role: chat::Role, text: impl Into<String>) -> chat:
 }
 
 /// Every node of `tree`, its roots first.
-pub(super) fn a11y_nodes(
+pub(in crate::app) fn a11y_nodes(
     tree: &iced_accessibility::A11yTree,
 ) -> impl Iterator<Item = &iced_accessibility::A11yNode> {
     tree.root().iter().chain(tree.children())
 }
 
 /// Where the button labelled `label` in `tree` is.
-pub(super) fn button_bounds(
+pub(in crate::app) fn button_bounds(
     tree: &iced_accessibility::A11yTree,
     label: &str,
 ) -> Option<iced_accessibility::accesskit::Rect> {
@@ -201,7 +201,7 @@ impl iced::advanced::widget::Operation for PlacedProse {
 }
 
 /// Lays `element` out within `size` on a new tree.
-pub(super) fn laid_out(
+pub(in crate::app) fn laid_out(
     element: &mut Element<'_, Message>,
     renderer: &cosmic::Renderer,
     size: iced::Size,

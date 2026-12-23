@@ -1031,6 +1031,30 @@ pub fn admission_block(
     })
 }
 
+/// When every allowance `model` draws on that `account` has spent is back,
+/// where its usage says so. However old that usage is, the reset it named
+/// still holds.
+#[cfg(feature = "host")]
+pub fn refusal_ends(
+    account: &super::Account,
+    reading: &super::cache::RoutingEntry,
+    now: u64,
+    model: Option<&str>,
+    reasoning_effort: Option<&str>,
+) -> Option<u64> {
+    let variant = CommandVariant {
+        provider: account.provider,
+        model,
+        effort: reasoning_effort,
+    };
+    let windows = reading.entry.snapshot.windows.iter().filter(|window| {
+        window.kind != WindowKind::Scoped
+            || model_scope(account.provider, window).is_some()
+                && command_window_kind(&variant, None, window).is_some()
+    });
+    resets_after_exhaustion(windows, now)
+}
+
 /// Whether what `account`'s provider last reported says it refuses `model`
 /// now: the account is spent or signed out, or that model's own allowance is
 /// spent.

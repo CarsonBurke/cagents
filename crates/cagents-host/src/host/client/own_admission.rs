@@ -262,16 +262,19 @@ pub(super) fn spawn_agent<'gate>(
     unnamed: crate::host::agent_execution::Unnamed,
     stream: Option<&UnixStream>,
 ) -> Result<crate::host::agent_execution::Started, WireFailure> {
-    crate::host::agent_execution::spawn(host, authority, submit, spec, unnamed, |refresh| {
-        drop(shared.take());
-        refresh.run(host)?;
-        *shared = Some(gate.shared());
-        if stream.is_some_and(|stream| request_abandoned(stream, false)) {
-            return Err(WireFailure::Abandoned);
-        }
-        admit_shared_request(host, client_id, request)?;
-        Ok(())
-    })
+    let started =
+        crate::host::agent_execution::spawn(host, authority, submit, spec, unnamed, |refresh| {
+            drop(shared.take());
+            refresh.run(host)?;
+            *shared = Some(gate.shared());
+            if stream.is_some_and(|stream| request_abandoned(stream, false)) {
+                return Err(WireFailure::Abandoned);
+            }
+            admit_shared_request(host, client_id, request)?;
+            Ok(())
+        })?;
+    crate::host::agent_execution::handed_over(host, authority, submit, &started.accepted);
+    Ok(started)
 }
 
 /// A reply to mail a linked device relayed here goes back to that device,

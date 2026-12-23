@@ -469,6 +469,15 @@ pub enum Action {
     DismissRestoredWaiting(Target),
     /// Puts away the composer's note of something that didn't happen.
     DismissComposerNote(Target),
+    /// What the person decides about a conversation that waits for usage.
+    ChangeLimitWait(Target, crate::terminal_ipc::named::LimitWaitChange),
+    /// What the daemon says such a conversation waits for, by the question it
+    /// answers.
+    LimitWaitRead(
+        Target,
+        Arc<()>,
+        Result<Option<crate::terminal_ipc::named::LimitWaitsReply>, String>,
+    ),
     /// The provider took a side question, by its identifier, or refused it.
     SideQuestionSent(Target, String, Result<(), String>),
     SideQuestionExpired(Target, String),
@@ -1030,6 +1039,8 @@ impl Action {
             Self::SendQueuedNow(..) => "SendQueuedNow",
             Self::DismissRestoredWaiting(..) => "DismissRestoredWaiting",
             Self::DismissComposerNote(..) => "DismissComposerNote",
+            Self::ChangeLimitWait(..) => "ChangeLimitWait",
+            Self::LimitWaitRead(..) => "LimitWaitRead",
             Self::SideQuestionSent(..) => "SideQuestionSent",
             Self::SideQuestionExpired(..) => "SideQuestionExpired",
             Self::DismissSideQuestion(..) => "DismissSideQuestion",
@@ -1320,6 +1331,7 @@ impl Action {
             | Self::Command(target, _)
             | Self::RetryEarlierHistory(target)
             | Self::Interrupt(target)
+            | Self::ChangeLimitWait(target, _)
             | Self::Attach(target)
             | Self::Paste(target)
             | Self::Dropped(target, _)

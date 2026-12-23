@@ -113,6 +113,34 @@ fn span(row: &Row<'_>, first: usize) -> rusqlite::Result<Span> {
     })
 }
 
+/// A row of [`Store::work_on`], or `None` for a relation this version does
+/// not know.
+fn worked(row: &Row<'_>) -> rusqlite::Result<Option<Worked>> {
+    let provider = row.get::<_, String>(4)?;
+    let relation = row.get::<_, String>(8)?;
+    let Some(relation) = Relation::ALL
+        .into_iter()
+        .find(|known| known.as_str() == relation)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(Worked {
+        id: row.get(12)?,
+        row: row.get(0)?,
+        conversation: row.get(1)?,
+        session: parsed(row, 2)?,
+        lineage: Lineage(parsed(row, 3)?),
+        provider: Provider::ALL
+            .into_iter()
+            .find(|known| known.executable() == provider),
+        title: row.get(5).unwrap_or_default(),
+        left: row.get(6)?,
+        target: row.get(7)?,
+        relation,
+        span: span(row, 9)?,
+    }))
+}
+
 impl Store {
     /// The row that keeps `conversation`, whose work now belongs to its
     /// session, and whether another session had it: one that isn't `running`
@@ -338,34 +366,9 @@ impl Store {
                 .map_err(failed)?;
             let rows = statement
                 .query_map(params_from_iter(targets), |row| {
-                    let provider = row.get::<_, String>(4)?;
-                    let relation = row.get::<_, String>(8)?;
                     // A relation a newer version added means nothing here,
                     // and one damaged row must not hide the others.
-                    let (Some(relation), Ok(session), Ok(lineage)) = (
-                        Relation::ALL
-                            .into_iter()
-                            .find(|known| known.as_str() == relation),
-                        parsed(row, 2),
-                        parsed(row, 3),
-                    ) else {
-                        return Ok(None);
-                    };
-                    Ok(Some(Worked {
-                        id: row.get(12)?,
-                        row: row.get(0)?,
-                        conversation: row.get(1)?,
-                        session,
-                        lineage: Lineage(lineage),
-                        provider: Provider::ALL
-                            .into_iter()
-                            .find(|known| known.executable() == provider),
-                        title: row.get(5).unwrap_or_default(),
-                        left: row.get(6)?,
-                        target: row.get(7)?,
-                        relation,
-                        span: span(row, 9)?,
-                    }))
+                    Ok(worked(row).ok().flatten())
                 })
                 .map_err(failed)?;
             for row in rows {
@@ -393,10 +396,12 @@ impl Store {
             .map_err(failed)?
             .query_row(
                 params![id, stored(since_unix_ms), stored(until_unix_ms)],
-                |row| span(row, 0),
+                // A damaged time is none.
+                |row| Ok(span(row, 0).ok()),
             )
             .optional()
             .map_err(failed)
+            .map(Option::flatten)
     }
 
     /// Forgets the conversations last written before `before_unix_ms`.
@@ -552,6 +557,42 @@ mod tests {
             assert_eq!(
                 store.keep_conversation(&kept, false).unwrap(),
                 (row, false),
+                "{damage}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_damaged_row_hides_no_other_work() {
+        for damage in [
+            "first_at_unix_ms = 'long ago'",
+            "last_at_unix_ms = x'00'",
+            "by_subagent = 'nobody'",
+            "relation = x'00'",
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut store = Store::open(&directory.path().join("work.sqlite3")).unwrap();
+            let mut kept = |id, relation| {
+                let conversation = conversation(id, TerminalId::new(), 1);
+                let (row, _) = store.keep_conversation(&conversation, true).unwrap();
+                store
+                    .save_work(row, &BTreeMap::new(), &[touch(relation, 1)])
+                    .unwrap();
+                row
+            };
+            kept("a", Relation::Pushed);
+            let damaged = kept("b", Relation::Edited);
+            store
+                .0
+                .execute(
+                    &format!("UPDATE conversation_work SET {damage} WHERE conversation = ?1"),
+                    [damaged],
+                )
+                .unwrap();
+            let work = store.work_on(&["github.com/me/repo#7".to_owned()]).unwrap();
+            assert_eq!(
+                work.iter().map(|work| work.relation).collect::<Vec<_>>(),
+                [Relation::Pushed],
                 "{damage}"
             );
         }
