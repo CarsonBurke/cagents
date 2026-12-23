@@ -8,10 +8,7 @@
 use std::{collections::VecDeque, sync::Arc};
 
 use crate::{
-    automations::{
-        Request, Response,
-        prompts::{Coverage, Status},
-    },
+    automations::{Request, Response, prompts::Status},
     model::TerminalId,
 };
 
@@ -44,6 +41,10 @@ pub struct SessionReview {
     pub on: bool,
     /// The IDs of the session's prompts it won't answer.
     left: Vec<String>,
+    /// The IDs of the session's prompts a run of it is deciding.
+    deciding: Vec<String>,
+    /// The IDs of the session's prompts it will try again after a while.
+    retrying: Vec<String>,
     /// Why the session's own switch didn't change, shown by its prompt.
     pub error: Option<String>,
 }
@@ -51,10 +52,14 @@ pub struct SessionReview {
 /// What a prompt says about the automation that answers it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptReview {
-    /// It answers the prompt unless the person does first.
-    Answers,
-    /// It won't answer this prompt: it left it for the person, didn't decide
-    /// it in time, or found it waiting when it was turned on.
+    /// A run of it is deciding the prompt now; the person can answer first.
+    Deciding,
+    /// Its next run will decide the prompt, as when others arrived before it.
+    Queued,
+    /// Its run failed before deciding the prompt, and another will try.
+    Retrying,
+    /// It won't answer this prompt: it left it for the person, its runs
+    /// kept failing, or it found it waiting when it was turned on.
     Left,
     /// Answering is turned off for the session.
     Off,
@@ -100,8 +105,12 @@ impl SessionReview {
             PromptReview::Off
         } else if self.left.iter().any(|left| left == request_id) {
             PromptReview::Left
+        } else if self.deciding.iter().any(|deciding| deciding == request_id) {
+            PromptReview::Deciding
+        } else if self.retrying.iter().any(|retrying| retrying == request_id) {
+            PromptReview::Retrying
         } else {
-            PromptReview::Answers
+            PromptReview::Queued
         }
     }
 }
@@ -219,24 +228,18 @@ impl State {
         self.pending_effect()
     }
 
-    fn coverage(&self, session: TerminalId) -> Option<&Coverage> {
-        self.status.as_ref()?.coverage(session)
-    }
-
     /// Which automation answers `session`'s prompts, and whether it is off
     /// for it: `None` while none would, or that isn't yet known, so the
     /// prompt says nothing about it.
     pub fn reviews(&self, session: TerminalId) -> Option<SessionReview> {
-        let coverage = self.coverage(session)?;
+        let status = self.status.as_ref()?;
+        let coverage = status.coverage(session)?;
         Some(SessionReview {
             name: coverage.name.clone(),
             on: coverage.on,
-            left: self
-                .status
-                .as_ref()?
-                .left_in(session)
-                .map(str::to_owned)
-                .collect(),
+            left: status.left_in(session).map(str::to_owned).collect(),
+            deciding: status.deciding_in(session).map(str::to_owned).collect(),
+            retrying: status.retrying_in(session).map(str::to_owned).collect(),
             error: self.session_errors.get(&session).cloned(),
         })
     }
@@ -244,7 +247,7 @@ impl State {
     /// Whether a prompt an automation may still answer is waiting in one of
     /// `sessions`, given as each session and its prompts' IDs. The status is
     /// read again while one is, so the prompt says when it was left.
-    pub fn deciding<'a>(
+    pub fn undecided<'a>(
         &self,
         sessions: impl IntoIterator<Item = (TerminalId, impl IntoIterator<Item = &'a str>)>,
     ) -> bool {
@@ -264,7 +267,7 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::automations::prompts::Left;
+    use crate::automations::prompts::{Coverage, PromptRef};
 
     /// Every session in `covered` answered by the Permission reviewer, except
     /// those in `off`.
@@ -280,6 +283,8 @@ mod tests {
                 })
                 .collect(),
             left: Vec::new(),
+            deciding: Vec::new(),
+            retrying: Vec::new(),
         }
     }
 
@@ -312,7 +317,7 @@ mod tests {
         receive(&mut state, &read, status(&[session], &[]));
         let review = state.reviews(session).unwrap();
         assert_eq!(review.name, "Permission reviewer", "named as its notes are");
-        assert_eq!(review.prompt("P1"), PromptReview::Answers);
+        assert_eq!(review.prompt("P1"), PromptReview::Queued);
         assert_eq!(state.reviews(other), None, "no automation answers it");
     }
 
@@ -337,7 +342,7 @@ mod tests {
                 })
                 .is_none()
         );
-        assert_eq!(answers(&state, session), Some(PromptReview::Answers));
+        assert_eq!(answers(&state, session), Some(PromptReview::Queued));
         // A duplicate of the earlier read's reply leaves the queue alone.
         assert!(receive(&mut state, &first, status(&[session], &[])).is_none());
         let on = receive(&mut state, &off, status(&[session], &[session])).unwrap();
@@ -348,9 +353,9 @@ mod tests {
                 answered: true,
             }
         );
-        assert_eq!(answers(&state, session), Some(PromptReview::Answers));
+        assert_eq!(answers(&state, session), Some(PromptReview::Queued));
         assert!(receive(&mut state, &on, status(&[session], &[])).is_none());
-        assert_eq!(answers(&state, session), Some(PromptReview::Answers));
+        assert_eq!(answers(&state, session), Some(PromptReview::Queued));
     }
 
     #[test]
@@ -368,7 +373,7 @@ mod tests {
                 session,
                 enabled: true,
             }));
-            assert_eq!(answers(&state, session), Some(PromptReview::Answers));
+            assert_eq!(answers(&state, session), Some(PromptReview::Queued));
         }
         assert!(state.update(Action::Refresh).is_none());
 
@@ -388,8 +393,8 @@ mod tests {
             requests.extend(receive(&mut state, &effect, status(&both, &off)));
         }
 
-        assert_eq!(answers(&state, first), Some(PromptReview::Answers));
-        assert_eq!(answers(&state, second), Some(PromptReview::Answers));
+        assert_eq!(answers(&state, first), Some(PromptReview::Queued));
+        assert_eq!(answers(&state, second), Some(PromptReview::Queued));
         assert!(off.is_empty());
         assert!(requests.is_empty());
         assert!(state.update(Action::Refresh).is_some());
@@ -401,24 +406,36 @@ mod tests {
         let mut state = State::default();
         let read = state.update(Action::Refresh).unwrap();
         let mut on = status(&[session, other], &[]);
-        on.left.push(Left {
+        on.left.push(PromptRef {
             session,
             request_id: "P1".into(),
+        });
+        on.deciding.push(PromptRef {
+            session: other,
+            request_id: "P1".into(),
+        });
+        on.retrying.push(PromptRef {
+            session: other,
+            request_id: "P2".into(),
         });
         receive(&mut state, &read, on);
         let review = state.reviews(session).unwrap();
         assert_eq!(review.prompt("P1"), PromptReview::Left);
-        assert_eq!(review.prompt("P2"), PromptReview::Answers);
+        assert_eq!(review.prompt("P2"), PromptReview::Queued);
         assert_eq!(
             state.reviews(other).unwrap().prompt("P1"),
-            PromptReview::Answers
+            PromptReview::Deciding
+        );
+        assert_eq!(
+            state.reviews(other).unwrap().prompt("P2"),
+            PromptReview::Retrying
         );
         // Only a prompt an automation may still answer keeps the status read.
-        assert!(!state.deciding([(session, ["P1"])]));
-        assert!(state.deciding([(session, ["P1", "P2"])]));
-        assert!(state.deciding([(other, ["P1"])]));
+        assert!(!state.undecided([(session, ["P1"])]));
+        assert!(state.undecided([(session, ["P1", "P2"])]));
+        assert!(state.undecided([(other, ["P1"])]));
         assert!(
-            !state.deciding([(TerminalId::new(), ["P1"])]),
+            !state.undecided([(TerminalId::new(), ["P1"])]),
             "none answers it"
         );
         let off = state
@@ -428,7 +445,7 @@ mod tests {
             })
             .unwrap();
         receive(&mut state, &off, status(&[session, other], &[other]));
-        assert!(!state.deciding([(other, ["P1"])]));
+        assert!(!state.undecided([(other, ["P1"])]));
     }
 
     #[test]
@@ -444,7 +461,7 @@ mod tests {
                 enabled: true,
             })
             .unwrap();
-        assert_eq!(answers(&state, session), Some(PromptReview::Answers));
+        assert_eq!(answers(&state, session), Some(PromptReview::Queued));
         assert!(fail(&mut state, &on, "The daemon refused").is_none());
         let review = state.reviews(session).unwrap();
         assert_eq!(review.prompt("P1"), PromptReview::Off, "restored");
@@ -467,7 +484,7 @@ mod tests {
             .unwrap();
         assert_eq!(state.reviews(session).unwrap().error, None);
         receive(&mut state, &on, status(&both, &[]));
-        assert_eq!(answers(&state, session), Some(PromptReview::Answers));
+        assert_eq!(answers(&state, session), Some(PromptReview::Queued));
     }
 
     #[test]
@@ -496,7 +513,7 @@ mod tests {
         assert_eq!(answers(&state, second), Some(PromptReview::Off));
         fail(&mut state, &other, "refused");
         assert_eq!(answers(&state, first), Some(PromptReview::Off));
-        assert_eq!(answers(&state, second), Some(PromptReview::Answers));
+        assert_eq!(answers(&state, second), Some(PromptReview::Queued));
         assert_eq!(
             state.reviews(second).unwrap().error.as_deref(),
             Some("refused")
@@ -511,7 +528,7 @@ mod tests {
         receive(&mut state, &read, status(&[session], &[]));
         let read = state.update(Action::Refresh).unwrap();
         assert!(fail(&mut state, &read, "unreachable").is_none());
-        assert_eq!(answers(&state, session), Some(PromptReview::Answers));
+        assert_eq!(answers(&state, session), Some(PromptReview::Queued));
         assert_eq!(state.reviews(session).unwrap().error, None);
     }
 
@@ -541,7 +558,7 @@ mod tests {
 
         // Polling stops when only sandbox prompts are waiting, and stays active
         // if a provider prompt is also waiting.
-        assert!(!state.deciding([(on_session, [sandbox_id.as_str()])]));
-        assert!(state.deciding([(on_session, [sandbox_id.as_str(), "P1"])]));
+        assert!(!state.undecided([(on_session, [sandbox_id.as_str()])]));
+        assert!(state.undecided([(on_session, [sandbox_id.as_str(), "P1"])]));
     }
 }

@@ -1167,6 +1167,12 @@ fn the_browser_answers_the_chords_its_toolbar_shows() {
         browser_shortcut(card, &press(keyboard::Key::Character("l".into()), primary)),
         Some(Message::FocusBrowserAddress(_))
     ));
+    for (typed, step) in [("=", 1), ("+", 1), ("-", -1), ("0", 0)] {
+        assert!(matches!(
+            browser_shortcut(card, &press(keyboard::Key::Character(typed.into()), primary)),
+            Some(Message::BrowserView(_, browser_view::Action::Zoom(zoomed))) if zoomed == step
+        ));
+    }
     // Shift selects by word in the address field and is not a browser chord.
     assert!(browser_shortcut(card, &press(left, alt | keyboard::Modifiers::SHIFT)).is_none());
 }
@@ -2315,9 +2321,9 @@ fn a_checkouts_filter_beneath_the_palette_neither_opens_nor_takes_focus() {
     );
 }
 
+/// An app whose focused pane is a browser, laid out in the window's frame.
 #[cfg(target_os = "linux")]
-#[test]
-fn the_browser_address_beneath_the_palette_takes_no_focus() {
+pub(super) fn app_showing_a_page() -> (Cagents, CardId) {
     let (mut app, card) = super::browser_menu::tests::app_with_page();
     let page = Url::parse("https://example.test/").unwrap();
     app.card_state_mut(card).unwrap().kind = CardKind::Browser(crate::model::BrowserSession {
@@ -2330,14 +2336,59 @@ fn the_browser_address_beneath_the_palette_takes_no_focus() {
         fidelity: crate::model::BrowserRestoreFidelity::HistoryAndScroll,
     });
     drop(app.workspace.resize_viewport(1600.0));
+    (app, card)
+}
+
+/// Draws the window's frame with the keyboard in `control`, as a focus
+/// operation leaves it, and applies what the frame's widgets report.
+#[cfg(target_os = "linux")]
+pub(super) fn draw_focused(app: &mut Cagents, control: Option<&widget::Id>) {
+    use cosmic::iced::advanced::{clipboard, widget::operation::focusable};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, mouse, window};
+    let mut renderer = headless_renderer();
+    let mut published = Vec::new();
+    let mut ui = UserInterface::build(frame(app), CLICK_WINDOW, Cache::new(), &mut renderer);
+    if let Some(control) = control {
+        ui.operate(&renderer, &mut focusable::focus::<()>(control.clone()));
+    }
+    let _ = ui.update(
+        &[Event::Window(window::Event::RedrawRequested(
+            std::time::Instant::now(),
+        ))],
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut published,
+    );
+    drop(ui);
+    for message in published {
+        if let cosmic::Action::App(message @ Message::BrowserTyping { .. }) = message {
+            drop(app.update(message));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_browser_address_beneath_the_palette_takes_no_focus() {
+    let (mut app, card) = app_showing_a_page();
     click_field_beneath_the_palette(
         &mut app,
         &card_control_id(card, "browser.address"),
-        |message| matches!(message, Message::BrowserAddressFocus { focused: true, .. }),
+        |message| {
+            matches!(
+                message,
+                Message::BrowserTyping {
+                    control: Some(ChromeControl::Address),
+                    ..
+                }
+            )
+        },
         |app| {
             assert!(matches!(
                 app.cards.get(&card),
-                Some(CardRuntime::Browser(browser)) if !browser.address_focused
+                Some(CardRuntime::Browser(browser)) if browser.typing.is_none()
             ));
         },
     );

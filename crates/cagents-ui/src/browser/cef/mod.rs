@@ -1298,6 +1298,20 @@ impl Client {
                 self.send(index, |pane| Request::Reload { pane, fresh })
             }
             Command::Stop => self.send(index, |pane| Request::Stop { pane }),
+            Command::Find {
+                text,
+                match_case,
+                forward,
+                next,
+            } => self.send(index, |pane| Request::Find {
+                pane,
+                text,
+                match_case,
+                forward,
+                next,
+            }),
+            Command::StopFinding => self.send(index, |pane| Request::StopFinding { pane }),
+            Command::Zoom(step) => self.send(index, |pane| Request::Zoom { pane, step }),
             Command::Hibernate => self.hibernate(index),
             Command::Restore => self.restore(index),
             Command::Import(request) => self.import(index, request),
@@ -2171,6 +2185,12 @@ impl Client {
             }
             Event::Title { title, .. } => {
                 card.events.semantic(BrowserEvent::TitleChanged(title));
+            }
+            Event::Found { current, total, .. } => {
+                card.events.semantic(BrowserEvent::Found { current, total });
+            }
+            Event::Zoomed { percent, .. } => {
+                card.events.semantic(BrowserEvent::Zoomed(percent));
             }
             Event::Document { arrival, .. } => {
                 let arrival = match arrival {

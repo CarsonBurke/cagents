@@ -101,6 +101,9 @@ pub(super) fn stage(tx: &Transaction<'_>, run: &Run) -> Result<(), ExecutionErro
         [run.id.to_string()],
     )?;
     let Some(kind) = kind else { return Ok(()) };
+    if repeats_failure(tx, *id, run, firing.revision)? {
+        return Ok(());
+    }
     let event = Event {
         target: Target::AgentRun(run.id),
         source_session: agent.session.as_ref().map(|source| match source {
@@ -130,6 +133,45 @@ pub(super) fn stage(tx: &Transaction<'_>, run: &Run) -> Result<(), ExecutionErro
         ],
     )?;
     Ok(())
+}
+
+/// Whether `run` only says again what the last alert of an automation that
+/// answers prompts did. One keeps trying for as long as its runs fail, as
+/// through an outage overnight, and is reported once until a run works or the
+/// automation is edited. A run that was stopped, because it hung or the person
+/// answered first, neither starts nor ends a streak of failures.
+fn repeats_failure(
+    tx: &Transaction<'_>,
+    automation: uuid::Uuid,
+    run: &Run,
+    revision: u64,
+) -> Result<bool, ExecutionError> {
+    let stopped = run.state == State::Cancelled;
+    if !stopped && !matches!(run.state, State::Failed | State::Interrupted)
+        || !super::automation_prompts::answers_prompts(tx, automation)
+            .map_err(ExecutionError::Reject)?
+    {
+        return Ok(false);
+    }
+    let last: Option<String> = tx
+        .query_row(
+            "SELECT r.state FROM automation_firings f JOIN agent_runs r ON r.id=f.run_id
+             WHERE f.automation=?1 AND f.revision=?2 AND r.id<>?3
+               AND (?4 OR r.state<>'cancelled')
+             ORDER BY f.created_ms DESC, f.id DESC LIMIT 1",
+            params![
+                automation.to_string(),
+                revision,
+                run.id.to_string(),
+                stopped
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(matches!(
+        last.as_deref().and_then(State::from_key),
+        Some(State::Failed | State::Interrupted | State::Cancelled)
+    ))
 }
 
 impl Registry {
@@ -474,6 +516,93 @@ mod tests {
         assert_ne!(old.revision, first_waiting.revision);
         assert!(!registry.ack_automation_attention(old).unwrap());
         assert_eq!(registry.pending_automation_attention(100).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn an_automation_answering_prompts_reports_a_streak_of_failures_once() {
+        use crate::automations::{PromptScope, Trigger, When};
+        let (mut registry, _directory, other) = fixture();
+        let Origin::Automation { id } = other.agent.origin else {
+            unreachable!()
+        };
+        let mut definition = registry.automation(id).unwrap().definition;
+        definition.when = When::PermissionPrompt {
+            scope: PromptScope::Everywhere,
+        };
+        definition.agent.provider = crate::agent::Provider::Codex;
+        definition.agent.permission_mode =
+            crate::automations::prompts::read_only_mode(crate::agent::Provider::Codex)
+                .map(str::to_owned);
+        let identity = crate::automations::DirectoryIdentity {
+            device: 1,
+            inode: 1,
+        };
+        let answering = registry
+            .create_automation(definition, 100, identity)
+            .unwrap();
+        let answering = registry
+            .set_event_automation_enabled(answering.id, answering.revision, true, true, 150)
+            .unwrap();
+        let mut now = 200;
+        let mut end = |state| {
+            now += 100;
+            let claim = registry
+                .claim_automation(
+                    answering.id,
+                    answering.execution_revision,
+                    None,
+                    Trigger::PermissionPrompts {
+                        request: Uuid::new_v4(),
+                        prompts: 1,
+                    },
+                    None,
+                    false,
+                    Some("## Prompt P1"),
+                    now,
+                )
+                .unwrap();
+            let accepted = claim.accepted.unwrap();
+            let running = start(&mut registry, &accepted.run);
+            registry
+                .update_agent_run(
+                    running.id,
+                    running.revision,
+                    Update::Finished {
+                        state,
+                        result: ResultSummary::default(),
+                    },
+                    now + 10,
+                )
+                .unwrap();
+            registry
+                .reconcile_automation_run(running.id, now + 20)
+                .unwrap();
+            let closed = registry
+                .close_agent(&accepted.agent.origin, accepted.agent.id)
+                .unwrap();
+            registry
+                .finish_automation_release(claim.firing.id, &closed, now + 30)
+                .unwrap();
+            let pending = registry.pending_automation_attention(100).unwrap();
+            for item in &pending {
+                registry.ack_automation_attention(item.receipt).unwrap();
+            }
+            pending
+                .into_iter()
+                .map(|item| item.event.evidence.kind)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(end(State::Failed), [Kind::Failed]);
+        assert!(end(State::Failed).is_empty());
+        assert!(end(State::Interrupted).is_empty());
+        // One stopped, as for hanging, is no news and ends no streak.
+        assert!(end(State::Cancelled).is_empty());
+        assert!(end(State::Failed).is_empty());
+        assert_eq!(end(State::Succeeded), [Kind::Succeeded]);
+        assert_eq!(end(State::Cancelled), [Kind::Cancelled]);
+        assert!(end(State::Cancelled).is_empty());
+        // Nor does one start a streak.
+        assert_eq!(end(State::Failed), [Kind::Failed]);
     }
 
     #[test]
