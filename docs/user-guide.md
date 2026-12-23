@@ -1990,7 +1990,7 @@ it, and provider session storage remains the source for resumed history.
   focused; Cancel or Escape keeps the pane. The close button and
   `Ctrl+W` follow the same rule. The decision uses the process tree, not prompt
   instrumentation, so a shell builtin with no child process closes without
-  asking. **Don't ask me again** turns confirmation off; Settings → General →
+  asking. **Don't ask again** turns confirmation off; Settings → General →
   **Closing a terminal that is running something** turns it back on.
 - Every close, confirmed or not, first rechecks the terminal's identity with
   the daemon. A finished pane closes at once even when the daemon can't be

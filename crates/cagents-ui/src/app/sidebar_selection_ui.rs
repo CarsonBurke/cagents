@@ -1210,7 +1210,7 @@ impl Cagents {
 
     /// The consequences of the whole group, in the terms each kind's own
     /// confirmation uses: what else closes, and what stays on disk.
-    fn group_cascade(&self, dialog: &Dialog) -> (Option<String>, Cow<'static, str>) {
+    fn group_cascade(&self, dialog: &Dialog) -> (Option<String>, Option<String>) {
         match dialog.kind() {
             SelectionRow::Project(_) => {
                 let internal = self.internal_channels();
@@ -1232,41 +1232,33 @@ impl Cagents {
                     })
                     .sum::<usize>();
                 (
-                    (channels > 0).then(|| {
-                        format!(
-                            "Their {channels} channel{} will be removed from every window.",
-                            if channels == 1 { "" } else { "s" }
-                        )
-                    }),
-                    format!(
-                        "Terminals and chats in these projects, including detached sessions, \
-                         will close. Repositories, folders, worktrees, and branches stay {}.",
+                    Some(project_ui::removal_note(dialog.targets.len(), channels)),
+                    Some(format!(
+                        "Repositories, folders, worktrees, and branches stay {}.",
                         project_ui::files_stay()
-                    )
-                    .into(),
+                    )),
                 )
             }
             SelectionRow::Channel(_) => {
-                let conversations = dialog
-                    .targets
-                    .iter()
-                    .filter_map(|target| target.consent.as_ref())
-                    .map(channel_ui::Consent::conversations)
-                    .sum::<usize>();
+                let total = |count: fn(&channel_ui::Consent) -> usize| {
+                    dialog
+                        .targets
+                        .iter()
+                        .filter_map(|target| target.consent.as_ref())
+                        .map(count)
+                        .sum::<usize>()
+                };
                 (
-                    (conversations > 0).then(|| {
-                        format!(
-                            "Deleting them closes the {conversations} conversation{} inside them.",
-                            if conversations == 1 { "" } else { "s" }
-                        )
-                    }),
-                    "The channels and the conversations they hold are removed from this \
-                     workspace. Nothing outside them is touched."
-                        .into(),
+                    Some(channel_ui::closing_note(
+                        dialog.targets.len(),
+                        total(channel_ui::Consent::chats),
+                        total(channel_ui::Consent::terminals),
+                    )),
+                    None,
                 )
             }
             // Worktrees say theirs from their reviews; panes are never selected.
-            SelectionRow::Worktree(..) | SelectionRow::Card(_) => (None, "".into()),
+            SelectionRow::Worktree(..) | SelectionRow::Card(_) => (None, None),
         }
     }
 
@@ -1355,15 +1347,16 @@ impl Cagents {
             rows.extend(self.stopped_cards(&working).map(super::notice_warning));
             let (cascade, note) = self.group_cascade(dialog);
             rows.extend(cascade.map(super::notice_body));
-            rows.push(super::notice_detail(note));
+            rows.extend(note.map(super::notice_detail));
         }
         let question = dialog.question();
-        if let Some(confirmation) = question.skippable().filter(|kind| self.asks(*kind)) {
-            rows.push(self.dont_ask_again_control(confirmation, true));
-        }
         let checking =
             self.worktree_deletion_checking(dialog.worktrees().map(|(_, worktree, _)| worktree));
-        let actions = super::dialog_ui::confirmation_actions(
+        let actions = super::dialog_ui::confirmation_actions_beside(
+            question
+                .skippable()
+                .filter(|kind| self.asks(*kind))
+                .map(|confirmation| self.dont_ask_again_control(confirmation, true)),
             crate::ui_controls::button::secondary("Cancel")
                 .id(close_focus_id())
                 .on_press(Message::SidebarSelection(Action::Dismiss)),

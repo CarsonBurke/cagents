@@ -126,6 +126,33 @@ fn deletion_answers_stay_in_reach_beside_a_long_failure() {
     );
 }
 
+/// "Don't ask again" sits across the dialog from the answers, on their line,
+/// so a press meant for one of them can't turn the question off.
+#[test]
+fn dont_ask_again_sits_across_the_dialog_from_the_answers() {
+    use super::super::dialog_ui::{
+        dont_ask_again_id,
+        tests::{SCALED_MINIMUM_WINDOW, action_geometry},
+    };
+    let (mut app, channel, _survivor, _card) = channel_with_a_conversation();
+    drop(app.handle_channel_ui(Action::Delete(channel)));
+    let bounds = |id| {
+        action_geometry(
+            super::super::dialog_ui::overlay(app.channel_dialog_view().unwrap(), None, 1.0),
+            SCALED_MINIMUM_WINDOW,
+            &id,
+        )
+        .3
+    };
+    let (aside, cancel) = (bounds(dont_ask_again_id(CONFIRMATION)), bounds(cancel_id()));
+    assert!(aside.width > 0.0 && cancel.width > 0.0);
+    assert!(
+        aside.x + aside.width + space::XL <= cancel.x,
+        "{aside:?} is clear of {cancel:?}"
+    );
+    assert!((aside.center_y() - cancel.center_y()).abs() < 1.0);
+}
+
 /// Deleting is what the person asked for, so Enter does it.
 #[test]
 fn deletion_opens_on_delete_and_enter_deletes_the_channel() {
@@ -2613,9 +2640,10 @@ fn deleting_the_active_channel_under_a_search_lands_on_a_drawn_neighbour() {
     }
 }
 
-/// The confirmation names what deleting closes by what it is.
+/// The confirmation says what deleting closes, what can be opened again and
+/// where, and what is gone.
 #[test]
-fn a_deletion_names_the_conversations_and_terminals_it_closes() {
+fn a_deletion_says_what_closes_and_what_can_be_opened_again() {
     let consent = |chats: usize, terminals: usize| Consent {
         panes: (0..chats)
             .map(|_| {
@@ -2634,16 +2662,28 @@ fn a_deletion_names_the_conversations_and_terminals_it_closes() {
         conversations: chats + terminals,
         unsaved: Vec::new(),
     };
-    assert_eq!(consent(0, 0).closes(), None);
-    assert_eq!(consent(1, 0).closes().as_deref(), Some("its conversation"));
-    assert_eq!(consent(0, 2).closes().as_deref(), Some("its 2 terminals"));
+    let note = |chats, terminals| {
+        let consent = consent(chats, terminals);
+        closing_note(1, consent.chats(), consent.terminals())
+    };
+    assert_eq!(note(0, 0), "No chats or terminals are open in it.");
     assert_eq!(
-        consent(1, 2).closes().as_deref(),
-        Some("its conversation and 2 terminals")
+        note(1, 0),
+        "This stops and closes a chat. You can open the chat again from Resume conversation in the new tab (+) menu. \
+         The channel can't be brought back."
     );
     assert_eq!(
-        consent(3, 1).closes().as_deref(),
-        Some("its 3 conversations and a terminal")
+        note(0, 2),
+        "This stops and closes 2 terminals. The channel and its terminals can't be brought back."
+    );
+    assert_eq!(
+        note(3, 1),
+        "This stops and closes 3 chats and a terminal. You can open the chats again from Resume conversation in the new tab (+) menu. \
+         The channel and its terminal can't be brought back."
+    );
+    assert_eq!(
+        closing_note(2, 0, 1),
+        "This stops and closes a terminal. The channels and their terminal can't be brought back."
     );
 }
 

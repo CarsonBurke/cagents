@@ -119,7 +119,7 @@ impl CloseIntent {
         } else if self.active || (self.leave.is_empty() && !self.abandon_exited) {
             // Close anyway can meet a terminal the daemon hosts after all,
             // which asks about its active processes as any Close does.
-            "Close active processes?".into()
+            "Close a terminal that is running something?".into()
         } else {
             "Closing pane".into()
         }
@@ -128,7 +128,7 @@ impl CloseIntent {
     /// What the dialog's body says beneath its title.
     fn body(&self) -> &str {
         self.detail.as_deref().unwrap_or(if self.pending {
-            "Checking terminal identity and closing…"
+            "Closing…"
         } else if self.unconfirmed && self.leaves_running {
             UNCONFIRMED_SHARED_CLOSE
         } else if self.unconfirmed && !self.leave.is_empty() {
@@ -136,7 +136,7 @@ impl CloseIntent {
         } else if self.unconfirmed {
             UNCONFIRMED_CLOSE
         } else {
-            "This terminal or its paired conversation still owns running processes. Closing stops them."
+            "Closing stops what this terminal, or the chat it belongs to, is still running."
         })
     }
 
@@ -2103,9 +2103,6 @@ impl Cagents {
             .into(),
             crate::design::body(intent.body()).into(),
         ];
-        if intent.offers_dont_ask_again() {
-            rows.push(self.dont_ask_again_control(QUESTION, !intent.pending));
-        }
         // A detail is an outcome the dialog is reporting, not a question it is
         // asking: it offers one way out rather than a refusal beside a
         // destructive button that can never be pressed. The dismissal keeps
@@ -2129,7 +2126,10 @@ impl Cagents {
                     .into(),
             ]
         } else {
-            vec![super::dialog_ui::confirmation_actions(
+            vec![super::dialog_ui::confirmation_actions_beside(
+                intent
+                    .offers_dont_ask_again()
+                    .then(|| self.dont_ask_again_control(QUESTION, !intent.pending)),
                 crate::ui_controls::button::secondary("Cancel")
                     .id(cancel_id())
                     .on_press_maybe((!intent.pending).then_some(Message::CancelTerminalClose)),
