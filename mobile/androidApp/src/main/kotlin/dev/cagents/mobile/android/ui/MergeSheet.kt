@@ -1,0 +1,197 @@
+package dev.cagents.mobile.android.ui
+
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material3.BottomSheetDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SheetValue
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.unit.dp
+import dev.cagents.mobile.client.MergeQuestion
+import dev.cagents.mobile.client.MergeQuestion.Doing
+import dev.cagents.mobile.protocol.MergeOffer
+
+/** What [question] asks about pull request [number], or why there is nothing to ask. */
+internal fun mergeHeading(question: MergeQuestion, number: Long): String {
+    val offer = question.offer
+    return when {
+        offer?.merged == true -> "#$number is merged"
+        question.doing == Doing.Unanswered || offer?.held != null -> "#$number can't be merged now"
+        offer == null -> "Merge #$number?"
+        else -> "${offer.verb} into ${offer.base}?"
+    }
+}
+
+/**
+ * Asks before a pull request is merged, as the desktop does: which commit goes
+ * where, what stands against that, and what the commit will say. The computer
+ * merges what was confirmed here and nothing else.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun MergeSheet(model: WorkItemModel, question: MergeQuestion, number: Long, live: Boolean) {
+    val busy = question.doing == Doing.Merging
+    val latestBusy by rememberUpdatedState(busy)
+    // Back after a lost answer, whether it merged is known again.
+    LaunchedEffect(live) { if (live && question.doing == Doing.Unanswered) model.askMerge() }
+    // While it is under way the sheet stays, to say how it went.
+    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true, confirmValueChange = { it != SheetValue.Hidden || !latestBusy })
+    ModalBottomSheet(
+        onDismissRequest = { if (!latestBusy) model.merging = false },
+        sheetState = sheet,
+        contentWindowInsets = { WindowInsets.safeDrawing.only(WindowInsetsSides.Top) },
+    ) {
+        Column(
+            Modifier
+                .keepSheetInView(sheet)
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
+                .clearOfSidesCentred(BottomSheetDefaults.SheetMaxWidth)
+                .padding(bottom = 16.dp),
+        ) {
+            val offer = question.offer
+            Heading(mergeHeading(question, number))
+            offer?.let { Subject(it) }
+            question.problem?.let { SheetProblem(it) }
+            Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+                when {
+                    offer == null -> if (question.doing == Doing.Asking) {
+                        SheetNote("Asking GitHub…")
+                        LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp))
+                    }
+                    offer.held != null -> {
+                        Text(offer.held.orEmpty(), style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+                        // What was typed isn't lost to a merge that has to wait.
+                        if (question.edited && !offer.merged) MergeMessage(question, model::editMerge)
+                    }
+                    else -> {
+                        // Before the message, so that none of it is out of sight below.
+                        if (offer.against.isNotEmpty()) Against(offer.against, question.anyway, enabled = question.editable) { model.editMerge { copy(anyway = it) } }
+                        if (offer.message != null) {
+                            MergeMessage(question, model::editMerge)
+                        } else {
+                            Spacer(Modifier.padding(top = 8.dp))
+                            SheetNote("Its commits go in as they are and keep their messages.")
+                        }
+                    }
+                }
+            }
+            when {
+                question.mergeable -> GoOnButton(
+                    label = if (question.doing == Doing.Asking) "Checking…" else offer?.verb.orEmpty(),
+                    busyLabel = "Merging…",
+                    busy = busy,
+                    enabled = live && question.confirmed("") != null,
+                    onClick = model::confirmMerge,
+                )
+                question.mayAskAgain -> GoOnButton("Try again", "", busy = false, enabled = live, onClick = model::askMerge)
+                question.doing != Doing.Asking -> GoOnButton("Close", "", busy = false, enabled = true) { model.merging = false }
+            }
+        }
+    }
+}
+
+/** The pull request, and the one commit of it that this is about. */
+@Composable
+private fun Subject(offer: MergeOffer) = Column(Modifier.padding(horizontal = 16.dp).padding(top = 4.dp).semantics(mergeDescendants = true) {}) {
+    Text("${offer.title} #${offer.number}", style = MaterialTheme.typography.bodyLarge)
+    Text(
+        "${offer.repository} · ${offer.head} at ${offer.commit.take(COMMIT_SHOWN)}",
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+/** What stands against it, and the choice to merge all the same. */
+@Composable
+private fun Against(against: List<String>, anyway: Boolean, enabled: Boolean, onAnyway: (Boolean) -> Unit) {
+    val color = LocalStatusColors.current.attention
+    Column(Modifier.padding(top = 8.dp).semantics { liveRegion = LiveRegionMode.Polite }) {
+        for (line in against) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
+                Icon(Icons.Outlined.ErrorOutline, null, Modifier.size(20.dp), tint = color)
+                Spacer(Modifier.width(12.dp))
+                Text(line, style = MaterialTheme.typography.bodyMedium, color = color, modifier = Modifier.weight(1f))
+            }
+        }
+    }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .toggleable(anyway, enabled = enabled, role = Role.Checkbox, onValueChange = onAnyway)
+            .heightIn(min = 48.dp)
+            .padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Checkbox(anyway, onCheckedChange = null, enabled = enabled, modifier = Modifier.size(20.dp))
+        Spacer(Modifier.width(12.dp))
+        Text("Merge anyway", style = MaterialTheme.typography.bodyLarge)
+    }
+}
+
+/** What the commit it makes will say, to edit. */
+@Composable
+private fun ColumnScope.MergeMessage(question: MergeQuestion, edit: (MergeQuestion.() -> MergeQuestion) -> Unit) {
+    val enabled = question.editable
+    val sentences = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences)
+    val field = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(top = 8.dp)
+    OutlinedTextField(
+        question.title,
+        { title -> edit { copy(title = title.replace('\n', ' '), edited = true) } },
+        field, enabled = enabled, label = { Text("Commit title") }, keyboardOptions = sentences, maxLines = 3,
+    )
+    OutlinedTextField(
+        question.body,
+        { body -> edit { copy(body = body, edited = true) } },
+        field, enabled = enabled, label = { Text("Commit description") }, keyboardOptions = sentences, minLines = 2, maxLines = 8,
+    )
+    if (question.leftOut.isNotEmpty()) {
+        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f).semantics(mergeDescendants = true) {}) {
+                val lines = question.leftOut.size
+                Text(if (lines == 1) "Left out a line crediting an AI" else "Left out $lines lines crediting an AI", style = MaterialTheme.typography.bodyMedium)
+                Text(question.leftOut.joinToString("\n"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            TextButton(onClick = { edit { withPutBack() } }, enabled = enabled) { Text("Put back") }
+        }
+    }
+}
+
+/** How much of a commit's name is shown, as on the computer. */
+private const val COMMIT_SHOWN = 12

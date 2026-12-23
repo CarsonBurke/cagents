@@ -352,6 +352,10 @@ fun pairAgainToStartWork(computer: String): String =
 fun pairAgainToPublish(computer: String): String =
     "To commit and push from this phone, allow it from the phone menu in cagents on ${computer.ifBlank { "the computer" }}."
 
+/** What a phone that isn't allowed to merge is told, where it would. */
+fun allowToMerge(computer: String): String =
+    "To merge from this phone, allow it from the phone menu in cagents on ${computer.ifBlank { "the computer" }}."
+
 /**
  * What went wrong with a start, for the person, on [computer]. [withheld]
  * says the computer withholds starting work from this phone, so its refusal
