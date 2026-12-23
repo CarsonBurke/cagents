@@ -12,6 +12,7 @@ import dev.cagents.mobile.protocol.encodeRequest
 import dev.cagents.mobile.protocol.WireJson
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
@@ -20,6 +21,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.SerializationException
 import kotlin.time.Duration
@@ -73,6 +75,7 @@ class BridgeSession(
     private var nextId = 1L
     private val pending = HashMap<Long, CompletableDeferred<ServerLine.Ok>>()
     private var ended: String? = null
+    private val over = CompletableDeferred<Unit>()
 
     /** Sends `hello` and reads `welcome`, or throws [ConnectFailure.Refused] or [ConnectFailure.Network]. */
     suspend fun handshake(): Welcome {
@@ -202,6 +205,13 @@ class BridgeSession(
             pending.values.toList().also { pending.clear() }
         }
         waiting.forEach { it.completeExceptionally(ConnectionLost(reason)) }
+        over.complete(Unit)
+    }
+
+    /** Waits for [settled], or throws [ConnectionLost] once the connection has ended without it. */
+    suspend fun awaitUnlessOver(settled: Deferred<Unit>) = select {
+        settled.onAwait { }
+        over.onAwait { throw ConnectionLost("The connection was lost.", unsent = true) }
     }
 
     /** How long nothing has arrived from the computer: no line, and no part of one. */

@@ -39,6 +39,7 @@ class FileUploadTest {
     private val bridge = FakeBridge()
 
     private class Bytes(override val name: String, val bytes: ByteArray) : OutgoingFile {
+        override val id = "id of $name"
         override val size get() = bytes.size.toLong()
         override val sha256 = "0".repeat(64)
         override suspend fun read(offset: Long, count: Int) = bytes.copyOfRange(offset.toInt(), offset.toInt() + count)
@@ -57,6 +58,9 @@ class FileUploadTest {
         runCurrent()
         return connection
     }
+
+    private fun FakeConnection.received(request: JsonObject, bytes: Long) =
+        send("""{"type":"ok","id":${request.id},"received":$bytes}""")
 
     private fun JsonObject.text(name: String) = params[name]!!.jsonPrimitive.content
 
@@ -152,6 +156,94 @@ class FileUploadTest {
     @Test
     fun aConnectionLostBeforeTheMessagesAnswerSaysItMayHaveGone() = runTest {
         assertFalse(lost(whole = true).unsent)
+    }
+
+    @Test
+    fun aDroppedConnectionCarriesOnFromWhatTheComputerHas() = runTest {
+        val controller = controller()
+        val serves = arrayOf("conversation_details", "attach_files", "resume_uploads")
+        val first = opened(controller, *serves)
+        val file = file("build.log", 100_000)
+        val progress = mutableListOf<Float?>()
+        val sending = async { controller.sendFiles(S, "Look", SendMode.Send, emptyList(), listOf(file), progress::add) }
+
+        val asked = first.nextRequest()
+        assertEquals("file.resume", asked.op)
+        assertEquals(file.id, asked.text("upload"))
+        first.received(asked, 0)
+        first.ok(first.nextRequest())
+        assertEquals("file.stage", first.nextRequest().op)
+        // The computer has that part, though its answer is lost, and the person has put the app away.
+        controller.setForeground(false)
+        first.hangUp()
+
+        val second = bridge.acceptWelcomed(*serves)
+        val again = second.expect("file.resume")
+        assertEquals(file.id, again.text("upload"))
+        second.received(again, 98_304)
+        val rest = second.nextRequest()
+        assertEquals("file.stage", rest.op)
+        assertEquals(98_304, rest.params["offset"]!!.jsonPrimitive.long)
+        assertContentEquals(file.bytes.copyOfRange(98_304, 100_000), Base64.decode(rest.text("base64")))
+        second.ok(rest)
+        val message = second.nextRequest()
+        assertEquals("conversation.send_files", message.op)
+        second.ok(message)
+        sending.await()
+        assertTrue(0.98304f in progress)
+    }
+
+    /** The computer refuses a message to a conversation nobody follows, also one closed since. */
+    @Test
+    fun theNextConnectionFollowsTheConversationBeforeTheMessageGoes() = runTest {
+        val controller = controller()
+        val serves = arrayOf("conversation_details", "attach_files", "resume_uploads")
+        val first = opened(controller, *serves)
+        val sending = async { controller.sendFiles(S, "Look", SendMode.Send, emptyList(), listOf(file("a.txt", 3)), {}) }
+        first.expect("file.resume")
+        controller.close(S)
+        first.hangUp()
+
+        val second = bridge.acceptWelcomed(*serves)
+        val watch = second.expect("conversation.watch")
+        runCurrent()
+        assertTrue(second.isQuiet())
+        second.ok(watch)
+        second.received(second.nextRequest(), 3)
+        val message = second.nextRequest()
+        assertEquals("conversation.send_files", message.op)
+        second.ok(message)
+        sending.await()
+        assertEquals("conversation.unwatch", second.nextRequest().op)
+    }
+
+    /** Only the files are carried on with: the message may be there already. */
+    @Test
+    fun aMessageWhoseAnswerIsLostIsNeverSentOverTheNextConnection() = runTest {
+        val controller = controller()
+        val serves = arrayOf("conversation_details", "attach_files", "resume_uploads")
+        val first = opened(controller, *serves)
+        val sending = async { runCatching { controller.sendFiles(S, "Look", SendMode.Send, emptyList(), listOf(file("a.txt", 3)), {}) } }
+        first.received(first.expect("file.resume"), 3)
+        first.expect("conversation.send_files")
+        first.hangUp()
+        assertFalse(assertIs<ConnectionLost>(sending.await().exceptionOrNull()).unsent)
+        val second = bridge.acceptWelcomed(*serves)
+        second.ok(second.expect("conversation.watch"))
+        runCurrent()
+        assertTrue(second.isQuiet())
+    }
+
+    @Test
+    fun filesNeverCarryOnToAnotherComputer() = runTest {
+        val controller = controller()
+        val serves = arrayOf("conversation_details", "attach_files", "resume_uploads")
+        val first = opened(controller, *serves)
+        val sending = async { runCatching { controller.sendFiles(S, "Look", SendMode.Send, emptyList(), listOf(file("a.txt", 3)), {}) } }
+        first.expect("file.resume")
+        controller.restart(computerChanged = true)
+        bridge.acceptWelcomed(*serves)
+        assertTrue(assertIs<ConnectionLost>(sending.await().exceptionOrNull()).unsent)
     }
 
     /** What sending fails with when the connection ends, once the file is [whole] or before. */

@@ -275,6 +275,13 @@ pub enum Call {
     /// Under [`Feature::AttachFiles`].
     #[serde(rename = "file.stage")]
     StageFile(FilePart),
+    /// Ask how much of a file the computer still has from a connection that
+    /// ended, before sending its first part on this one. Answers with
+    /// [`Reply::received`], from where `file.stage` goes on: 0 to start over,
+    /// or the whole size when nothing is missing. The file is then staged on
+    /// this connection as far as that. Under [`Feature::ResumeUploads`].
+    #[serde(rename = "file.resume")]
+    ResumeFile(FileToResume),
     /// Drop files staged on this connection that no message will carry,
     /// whole or in part. One it doesn't know is already gone. Under
     /// [`Feature::AttachFiles`].
@@ -628,6 +635,7 @@ impl Call {
         "conversation.send_image",
         "conversation.send_images",
         "file.stage",
+        "file.resume",
         "file.discard",
         "conversation.send_files",
         "conversation.send",
@@ -699,6 +707,7 @@ impl Call {
             | Self::SendImage { .. }
             | Self::SendImages { .. }
             | Self::StageFile(_)
+            | Self::ResumeFile(_)
             | Self::DiscardFiles { .. }
             | Self::SendFiles { .. }
             | Self::Interrupt { .. }
@@ -783,7 +792,9 @@ pub struct ImageUpload {
 /// One part of a file, for `file.stage`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilePart {
-    /// Names the file on this connection: a fresh UUID for each.
+    /// Names the file on this connection: a fresh UUID for each. Under
+    /// [`Feature::ResumeUploads`] the client keeps it for as long as it tries
+    /// to send the same file, so the computer knows it again.
     pub upload: String,
     /// What the file is called, up to [`MAX_FILE_NAME_BYTES`]. Shown to the
     /// person and the agent; never a path.
@@ -796,6 +807,15 @@ pub struct FilePart {
     pub offset: u64,
     /// 1 to [`MAX_FILE_PART_BYTES`] in standard padded base64.
     pub base64: String,
+}
+
+/// A file `file.resume` asks after, as each [`FilePart`] of it says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileToResume {
+    pub upload: String,
+    pub name: String,
+    pub total: u64,
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -881,6 +901,9 @@ pub struct Reply {
     /// The `limit.read` or `limit.change` result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<Box<LimitWait>>,
+    /// How many bytes of a file `file.resume` found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1024,6 +1047,9 @@ pub enum Feature {
     /// The `file.stage`, `file.discard` and `conversation.send_files` ops: a
     /// message with files that aren't images, such as a log or a PDF.
     AttachFiles,
+    /// The `file.resume` op: a file whose connection ended before it was
+    /// whole goes on from what the computer has, for a day.
+    ResumeUploads,
     /// A feature from a newer server.
     #[serde(other)]
     Unknown,

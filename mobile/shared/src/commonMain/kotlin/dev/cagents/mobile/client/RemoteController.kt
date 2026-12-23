@@ -33,6 +33,7 @@ import dev.cagents.mobile.protocol.WorkNext
 import dev.cagents.mobile.protocol.WorkOptions
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -271,7 +272,12 @@ class RemoteController(
     private var syncs: Channel<Sync>? = null
 
     /** A conversation to bring in line, and why. */
-    private data class Sync(val session: String, val kind: SyncKind)
+    private data class Sync(
+        val session: String,
+        val kind: SyncKind,
+        /** Completes once the computer has answered for it. */
+        val settled: CompletableDeferred<Unit>? = null,
+    )
 
     private enum class SyncKind {
         /**
@@ -535,8 +541,10 @@ class RemoteController(
      * Sends [text] with [files], and [images], in one message. The files go
      * first, in parts, which [progress] follows from 0 to 1; until it is null
      * nothing has been said to the agent, and cancelling leaves nothing on
-     * the computer. The message itself goes once, over the connection that
-     * took the files: when that ends first, it isn't tried again here.
+     * the computer. When the connection drops while they go, they carry on
+     * over the next one from where they were, if the computer serves
+     * [Feature.ResumeUploads]. The message itself goes once: when its answer
+     * is lost, it isn't tried again here.
      */
     @OptIn(ExperimentalUuidApi::class)
     suspend fun sendFiles(
@@ -547,34 +555,77 @@ class RemoteController(
         files: List<OutgoingFile>,
         progress: (Float?) -> Unit,
     ) {
-        val bridge = current
-        if (bridge == null || _state.value.welcome == null) {
+        val first = current
+        if (first == null || _state.value.welcome == null) {
             throw ConnectionLost("Not connected to the computer.", unsent = true)
         }
+        val computer = _state.value.computerChanges
         if (!_state.value.supports(Feature.AttachFiles)) {
             throw RequestFailed(RemoteError(ErrorCode.UnknownOp, "This computer's cagents takes no files. Update it to send them."))
         }
         if (images.size > MAX_UPLOAD_IMAGES || files.size > MAX_UPLOAD_FILES || files.sumOf { it.size } > MAX_STAGED_BYTES) {
             throw RequestFailed(RemoteError(ErrorCode.BadRequest, "That is more than goes with one message. Remove a photo or file."))
         }
-        // Fresh each time: what an earlier try left on the computer is dropped there.
-        val uploads = files.map { Uuid.random().toString() }
+        val resumes = _state.value.supports(Feature.ResumeUploads)
+        // Fresh each time where the computer drops what an earlier try left.
+        val uploads = files.map { if (resumes) it.id else Uuid.random().toString() }
         holding(session) {
+            var bridge: BridgeSession = first
             uploading.update { it + 1 }
             try {
-                try {
-                    stageFiles(files, uploads, timeSource, { bridge.call(it) }, progress)
-                } catch (e: ConnectionLost) {
-                    throw ConnectionLost(e.message.orEmpty(), unsent = true)
+                while (true) {
+                    val over = bridge
+                    try {
+                        stageFiles(files, uploads, timeSource, resumes, over::call, progress)
+                        break
+                    } catch (e: ConnectionLost) {
+                        if (!resumes) throw ConnectionLost(e.message.orEmpty(), unsent = true)
+                        bridge = reconnected(over, session, computer) ?: throw ConnectionLost(e.message.orEmpty(), unsent = true)
+                    }
                 }
                 progress(null)
                 bridge.call(Call.SendFiles(session, text, mode, images, uploads))
             } catch (e: Exception) {
-                // Those the message took are no longer the computer's to drop.
-                scope.launch { runCatching { bridge.call(Call.DiscardFiles(uploads)) } }
+                val last = bridge
+                // Those the message took are no longer the computer's to drop,
+                // and those a lost connection left can still be carried on with.
+                if (e !is ConnectionLost) scope.launch { runCatching { last.call(Call.DiscardFiles(uploads)) } }
                 throw e
             } finally {
                 uploading.update { it - 1 }
+            }
+        }
+    }
+
+    /**
+     * The next connection to the same [computer] after [lost] ended, once it
+     * follows [session], whose message needs that. Null when there won't be
+     * one without the person, or not for a long time.
+     */
+    private suspend fun reconnected(lost: BridgeSession, session: String, computer: Int): BridgeSession? =
+        withTimeoutOrNull(config.uploadGrace) { following(lost, session, computer) }
+
+    private suspend fun following(lost: BridgeSession, session: String, computer: Int): BridgeSession? {
+        var last = lost
+        while (true) {
+            val state = _state.first { state ->
+                state.computerChanges != computer || when (state.connection) {
+                    ConnectionState.Offline, is ConnectionState.NeedsAction -> true
+                    ConnectionState.Connected -> current.let { it != null && it !== last }
+                    else -> false
+                }
+            }
+            val carriesOn = state.computerChanges == computer &&
+                state.connection == ConnectionState.Connected && state.supports(Feature.ResumeUploads)
+            if (!carriesOn) return null
+            last = current ?: continue
+            val followed = CompletableDeferred<Unit>()
+            syncs?.trySend(Sync(session, SyncKind.Settle, followed)) ?: continue
+            try {
+                last.awaitUnlessOver(followed)
+                return last
+            } catch (_: ConnectionLost) {
+                // The one after it, then.
             }
         }
     }
@@ -739,13 +790,16 @@ class RemoteController(
 
     // -----------------------------------------------------------------------
 
+    /** Whether to connect: the person may be looking, or files are on their way and can carry on. */
+    private fun wanted() = foreground.value || uploading.value > 0
+
     private suspend fun connectLoop() {
         var attempt = 0
         var lastFailure: String? = null
         while (true) {
-            if (!foreground.value) {
+            if (!wanted()) {
                 _state.update { it.copy(connection = ConnectionState.Offline) }
-                foreground.first { it }
+                combine(foreground, uploading) { _, _ -> wanted() }.first { it }
                 attempt = 0
                 lastFailure = null
             }
@@ -769,7 +823,7 @@ class RemoteController(
                 continue
             }
             // If the OS takes the network away, retry when the app is visible again.
-            if (!foreground.value) continue
+            if (!wanted()) continue
 
             val reason = sentence(failure.message)
             lastFailure = reason
@@ -817,6 +871,9 @@ class RemoteController(
                     resyncing.clear()
                     recoveries.clear()
                     syncs = syncQueue
+                    // Opened before this connection, or while it was being
+                    // made; and those closed with a message still on its way.
+                    (_state.value.conversations.keys + inFlight.keys).forEach { syncQueue.trySend(Sync(it, SyncKind.Watch)) }
                     current = bridge
                     resumeChecks = resumes
                 }
@@ -843,11 +900,7 @@ class RemoteController(
                         )
                     }
                 }
-                launch {
-                    // Opened before this connection, or while it was being made.
-                    _state.value.conversations.keys.forEach { syncQueue.trySend(Sync(it, SyncKind.Watch)) }
-                    reconcile(bridge, syncQueue)
-                }
+                launch { reconcile(bridge, syncQueue) }
                 launch(start = CoroutineStart.UNDISPATCHED) { followTerminal(bridge) }
                 launch { keepalive(bridge, resumes) }
                 try {
@@ -967,7 +1020,7 @@ class RemoteController(
         val replies = HashMap<String, Job>()
         // Asked for again in the background, to be watched on return.
         val deferred = HashSet<String>()
-        for ((session, kind) in queue) {
+        for ((session, kind, settled) in queue) {
             // A recovery given up on, or closed, since it was queued.
             if (kind == SyncKind.Resync && locked { session !in resyncing }) continue
             val held = _state.value.conversations[session]
@@ -987,7 +1040,7 @@ class RemoteController(
             // let go unless asked for again; in the background or closed, every
             // one is once its requests are answered, which need its watch.
             val wanted = when (held) {
-                null -> session in watched && locked { session in inFlight }
+                null -> (session in watched || kind == SyncKind.Watch) && locked { session in inFlight }
                 else -> looking && (force || held.ended == null)
             }
             val call = when {
@@ -1000,7 +1053,11 @@ class RemoteController(
                     if (held != null) markStale(session)
                     Call.UnwatchConversation(session)
                 }
-                else -> continue
+                else -> null
+            }
+            if (call == null) {
+                settled?.let { answered -> replies[session].let { reply -> launch { reply?.join(); answered.complete(Unit) } } }
+                continue
             }
             replies.entries.removeAll { it.value.isCompleted }
             replies.remove(session)?.cancelAndJoin()
@@ -1018,13 +1075,15 @@ class RemoteController(
                 } catch (_: ConnectionLost) {
                     // Every held conversation is watched again after reconnect.
                 }
+                settled?.complete(Unit)
             }
         }
     }
 
     private suspend fun keepalive(bridge: BridgeSession, resumes: ReceiveChannel<Unit>) {
         while (true) {
-            val checkingOnReturn = if (foreground.value) {
+            // Also while files go in the background: a connection that hangs would hold them up.
+            val checkingOnReturn = if (wanted()) {
                 // Once the connection has been quiet a while, since what the
                 // computer sends shows it is there; and once the phone itself
                 // has said nothing for as long, since what it sends tells the
@@ -1040,7 +1099,7 @@ class RemoteController(
                 resumes.receive()
                 true
             }
-            if (foreground.value && !ping(bridge, resumes, checkingOnReturn)) return
+            if (wanted() && !ping(bridge, resumes, checkingOnReturn)) return
         }
     }
 

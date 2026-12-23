@@ -84,6 +84,7 @@ fn a_phone_from_before_features_still_connects_and_keeps_its_details() {
             "history",
             "limit_waits",
             "attach_files",
+            "resume_uploads",
         ])
     );
 }
@@ -112,6 +113,7 @@ fn every_advertised_feature_is_named_and_the_legacy_flag_agrees() {
     // Nor is a file offered to one that wouldn't store it.
     assert!(welcome.features.contains(&api::Feature::AttachFiles));
     assert!(!bare.features.contains(&api::Feature::AttachFiles));
+    assert!(!bare.features.contains(&api::Feature::ResumeUploads));
     assert!(!welcome.features.contains(&api::Feature::Unknown));
     let mut unique = welcome.features.clone();
     unique.sort();
@@ -1172,7 +1174,7 @@ fn try_answer_unwatched(
         .recv_timeout(Duration::from_secs(10))
         .unwrap()
     {
-        Outgoing::Line(line) => line,
+        Outgoing::Line(line) => *line,
         _ => panic!("expected a line for the phone"),
     };
     (asked, told)
@@ -1556,7 +1558,7 @@ fn send_images_is_refused_while_another_upload_holds_the_slot() {
 
     assert_eq!(bridge.handle(&request(2)), None);
     let refused = match lines.outgoing.recv_timeout(Duration::from_secs(5)).unwrap() {
-        Outgoing::Line(line) => line,
+        Outgoing::Line(line) => *line,
         _ => panic!("expected an error line for the second upload"),
     };
     assert!(

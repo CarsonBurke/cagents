@@ -253,6 +253,7 @@ Decide by features, never by comparing `server_version`.
 | `work` | The `work` event, and `work.watch`, `work.unwatch`, `work.pull_request`, `work.changes` and `work.file`: the branches and pull requests in progress, and what each says and changes. See [Work in progress](#work-in-progress). |
 | `publish` | `work.next`, `work.commit`, `work.push` and `work.open_pull_request`: committing a branch's changes, pushing them and opening its pull request, each shown before it is done. Only for a phone paired to allow it. See [Committing, pushing and pull requests](#committing-pushing-and-pull-requests). |
 | `attach_files` | `file.stage`, `file.discard` and `conversation.send_files`: up to 5 files that aren't images, such as a log or a PDF, with one message. See [Files](#files). |
+| `resume_uploads` | `file.resume`: a file whose connection dropped goes on from what the computer has. See [Files](#files). |
 | `history` | `history.search`, and, for a phone paired to start work, `history.reopen` and `history.resume`: finding the conversations the computer's providers keep and going on with one. See [Saved conversations](#saved-conversations). |
 | `usage` | `accounts.read`, for a phone paired to start work, and each session's `limit`: what the computer's accounts have left and when it resets, and which agents ran out. See [Accounts and usage limits](#accounts-and-usage-limits). |
 | `limit_waits` | `limit.read`, and, for a phone paired to start work, `limit.change`: how a conversation that ran out of usage goes on. See [Accounts and usage limits](#accounts-and-usage-limits). |
@@ -352,6 +353,7 @@ Detail requests return one page in the request's `ok` reply.
 | `conversation.set_permission_mode` | `session`, `mode` | Switches to a catalog permission mode. |
 | `conversation.set_fast_mode` | `session`, `enabled` | Turns fast mode on or off. |
 | `file.stage` | `upload`, `name`, `total`, `sha256`, `offset`, `base64` | Sends the computer one part of a file to go with a message. Needs `attach_files`. See [Files](#files). |
+| `file.resume` | `upload`, `name`, `total`, `sha256` | Asks how much of a file the computer has from an earlier connection, answered as `received`. Needs `resume_uploads`. |
 | `file.discard` | `uploads` | Drops files staged on this connection that no message will carry. |
 | `conversation.send_files` | `session`, `text`, `mode`, `images`, `files` | Sends 1 to 5 staged files, and up to 5 PNGs as `conversation.send_images` takes them, with a message when the conversation has `can_attach_image` set. |
 | `conversation.compact` | `session` | Summarises the history to free context. |
@@ -908,7 +910,8 @@ answers between them:
   and `sha256` (lowercase hex) are the same with every part.
 - A part carries up to 256 KiB before base64. Send the next once the last was
   answered; parts go in order, with none left out. An `error` ends the file,
-  and it starts over under a new `upload`.
+  and it starts over under a new `upload`, or, with `resume_uploads`, from
+  what `file.resume` then answers.
 - A file is 1 byte to 32 MiB, and a connection holds at most 5 files, and 64
   MiB, that it hasn't sent. The computer also refuses one its disk has no room
   for. The message of each refusal says why.
@@ -926,6 +929,22 @@ than sending it twice. A message refused before it reached the agent, such as
 one to a conversation that has ended, leaves them staged. The computer removes
 those dropped with `file.discard` or still staged when the connection ends, so
 a client keeps its own copy until the message is sent.
+
+With `resume_uploads`, a client keeps one `upload` for a file for as long as it
+tries to send it, and asks for it with `file.resume` on each connection before
+its first part:
+
+```json
+{"type":"request","id":93,"op":"file.resume","params":{"upload":"5b1c…","name":"build.log","total":300000,"sha256":"7ba4…"}}
+{"type":"ok","id":93,"received":262144}
+```
+
+`received` is the `offset` of the next part: 0 to start from the beginning, or
+`total` when the file is already whole and staged. After it the file is staged
+on this connection as far as that, and counts toward what the connection holds.
+A file whose bytes don't match its `sha256` at the end is refused and forgotten,
+so asking again answers 0. The computer keeps what arrived for a day, until a
+message has taken the file or until `file.discard`.
 
 ### Terminal screens
 

@@ -330,6 +330,7 @@ class Drafts(
 
     /** [file] as a message sends it. */
     fun outgoing(file: DraftFile): OutgoingFile = object : OutgoingFile {
+        override val id = file.id
         override val name get() = file.name
         override val size get() = file.size
         override val sha256 get() = file.sha256

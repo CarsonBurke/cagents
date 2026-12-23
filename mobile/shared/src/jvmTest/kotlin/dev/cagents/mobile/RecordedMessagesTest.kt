@@ -507,6 +507,8 @@ class RecordedMessagesTest {
     @Test
     fun filesNeedTheirOwnFeature() {
         assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome attach files")).welcome.supports(Feature.AttachFiles))
+        assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome resume uploads")).welcome.supports(Feature.ResumeUploads))
+        assertEquals(6, assertIs<ServerLine.Ok>(server("ok received")).received)
         assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome multiple images")).welcome.supports(Feature.AttachFiles))
     }
 
@@ -757,6 +759,10 @@ class RecordedMessagesTest {
             "file.stage" to Call.StageFile(
                 "5b1c7d52-3f0e-4c1a-9a55-0d6f4b7f2f10", "build.log", 11,
                 "7ba4c6a4bc4d2b0cb0b1f5b2a62ae0ff6b8e0f3ab8e1f3bb1c1e1c1b7e3f9a55", 6, "ZXJyb3I=",
+            ),
+            "file.resume" to Call.ResumeFile(
+                "5b1c7d52-3f0e-4c1a-9a55-0d6f4b7f2f10", "build.log", 11,
+                "7ba4c6a4bc4d2b0cb0b1f5b2a62ae0ff6b8e0f3ab8e1f3bb1c1e1c1b7e3f9a55",
             ),
             "file.discard" to Call.DiscardFiles(listOf("5b1c7d52-3f0e-4c1a-9a55-0d6f4b7f2f10")),
             "conversation.send_files" to Call.SendFiles(

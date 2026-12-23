@@ -29,6 +29,7 @@ mod details;
 mod files;
 mod history;
 mod overview;
+mod partials;
 mod presence;
 mod publish;
 mod push;
@@ -453,8 +454,8 @@ impl Daemon {
 /// The welcome, offering [`api::Feature::PushWake`] only with this
 /// computer's VAPID key to name, without which a phone couldn't subscribe,
 /// and [`api::Feature::AnswerUnwatched`], [`api::Feature::History`],
-/// [`api::Feature::LimitWaits`] and [`api::Feature::AttachFiles`] only when
-/// the daemon serves them. What `scope` doesn't allow is withheld.
+/// [`api::Feature::LimitWaits`], [`api::Feature::AttachFiles`] and
+/// [`api::Feature::ResumeUploads`] only when the daemon serves them. What `scope` doesn't allow is withheld.
 fn welcome(
     api_version: u32,
     scope: Scope,
@@ -475,6 +476,7 @@ fn welcome(
     }
     if daemon.stages_files {
         features.push(api::Feature::AttachFiles);
+        features.push(api::Feature::ResumeUploads);
     }
     if push.is_some() {
         features.push(api::Feature::PushWake);
@@ -539,7 +541,7 @@ fn read_line(input: &mut impl BufRead) -> Result<Option<Vec<u8>>, TooLong> {
 type PendingScreen = Arc<Mutex<Option<api::TerminalScreen>>>;
 
 enum Outgoing {
-    Line(api::ServerLine),
+    Line(Box<api::ServerLine>),
     /// The screen can be replaced while this slot waits for the phone.
     TerminalScreen(PendingScreen),
     /// Flush what came before and end the process.
@@ -557,7 +559,7 @@ struct Lines {
 fn write_lines(lines: Lines, mut output: impl Write) {
     for outgoing in lines.outgoing {
         let line = match outgoing {
-            Outgoing::Line(line) => line,
+            Outgoing::Line(line) => *line,
             Outgoing::TerminalScreen(pending) => {
                 let screen = pending
                     .lock()
@@ -619,7 +621,7 @@ impl Outbox {
     fn send(&self, line: api::ServerLine) {
         self.enqueue(
             &mut self.backlog.count.lock().unwrap(),
-            Outgoing::Line(line),
+            Outgoing::Line(Box::new(line)),
         );
     }
 
@@ -658,7 +660,7 @@ impl Outbox {
     fn send_while_watched(&self, active: &AtomicBool, line: api::ServerLine) {
         let mut count = self.backlog.count.lock().unwrap();
         if active.load(Ordering::Relaxed) {
-            self.enqueue(&mut count, Outgoing::Line(line));
+            self.enqueue(&mut count, Outgoing::Line(Box::new(line)));
         }
     }
 
@@ -667,7 +669,9 @@ impl Outbox {
         if active.load(Ordering::Relaxed) {
             self.enqueue(
                 &mut count,
-                Outgoing::Line(api::ServerLine::Event(api::Event::Closing { message })),
+                Outgoing::Line(Box::new(api::ServerLine::Event(api::Event::Closing {
+                    message,
+                }))),
             );
             self.exit();
         }
@@ -1140,6 +1144,13 @@ impl Bridge {
                 let daemon = self.welcomed();
                 self.files
                     .stage(id, part, daemon, &self.outbox)
+                    .map_err(Failure::Refused)?;
+                Ok(Answered::Later)
+            }
+            api::Call::ResumeFile(file) => {
+                let daemon = self.welcomed();
+                self.files
+                    .resume(id, file, daemon, &self.outbox)
                     .map_err(Failure::Refused)?;
                 Ok(Answered::Later)
             }
