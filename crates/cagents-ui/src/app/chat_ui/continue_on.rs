@@ -5,7 +5,11 @@
 //! for a chat its account keeps from going on.
 
 use super::*;
-use crate::terminal_ipc::named::{ChatContinueOn, ChatContinueOnReply};
+use crate::{
+    control::ControlError,
+    terminal_ipc::named::{ChatContinueOn, ChatContinueOnReply, LastMessage},
+};
+use cagents_ui_composer::history::Prompt;
 
 /// The person's choice of another account for a stopped chat, until the daemon
 /// answers.
@@ -13,7 +17,67 @@ pub(super) struct Continuing {
     pub(super) account: AccountId,
     /// The message its account refused, for a chat that turns out not to have
     /// it.
-    pub(super) message: Option<cagents_ui_composer::history::Prompt>,
+    pub(super) message: Option<Prompt>,
+}
+
+/// Why the daemon didn't say how the person's choice went.
+#[derive(Debug, Clone)]
+pub struct NoAnswer {
+    pub(super) why: String,
+    /// Whether the chat may have moved all the same: the daemon was asked, and
+    /// its answer never came.
+    pub(super) may_have_moved: bool,
+}
+
+/// A message its account refused, which the chat may not have where it is
+/// now. It is kept until it is in the composer again, or known not to be
+/// needed there.
+pub(super) struct Kept {
+    message: Prompt,
+    /// What the chat says once the message is back.
+    note: String,
+    /// Whether it goes back at once. Otherwise only the chat's transcript
+    /// tells whether it is needed.
+    lost: bool,
+}
+
+/// What becomes of a [`Kept`] message now.
+#[derive(Debug, PartialEq, Eq)]
+enum Fate {
+    Returns,
+    /// The transcript still ends with it, or can't be read yet.
+    Waits,
+    /// The chat has it, and went on from there.
+    Settled,
+}
+
+impl Kept {
+    fn fate(&self, runtime: &Runtime) -> Fate {
+        if self.lost {
+            return Fate::Returns;
+        }
+        let snapshot = &runtime.snapshot;
+        let shows_all = !runtime.disconnected
+            && !runtime.presentation_evicted
+            && runtime.presents()
+            && !runtime.retains_source_body()
+            && !snapshot.history_loading
+            && !snapshot.has_later
+            && (snapshot.ready || runtime.is_saved_history_snapshot(snapshot));
+        // A move that is still under way can yet take it away.
+        if !shows_all || runtime.last_message().as_ref() == Some(&self.message) {
+            return Fate::Waits;
+        }
+        let words = self.message.text.trim();
+        match user_messages(snapshot)
+            .rev()
+            .position(|(_, said)| said.trim() == words)
+        {
+            Some(0) => Fate::Waits,
+            Some(_) => Fate::Settled,
+            None => Fate::Returns,
+        }
+    }
 }
 
 /// The accounts a chat can continue on, where there is one, and how far the
@@ -178,29 +242,50 @@ impl Cagents {
         };
         let message = runtime.refused_message();
         self.chat_ui.choosing_continue.remove(&card);
+        self.chat_ui.kept_messages.remove(&card);
         self.chat_ui
             .continuing_on
             .insert(card, Continuing { account, message });
         let context = transport::Context::capture();
         cosmic::task::future(async move {
             let activity = Activity::MoveChat;
+            let refused = |why| NoAnswer {
+                why,
+                may_have_moved: false,
+            };
             let result = tokio::task::spawn_blocking(move || {
-                let mut client =
-                    context.connect_for(false, transport::Purpose::Mutation, activity)?;
+                let mut client = context
+                    .connect_for(false, transport::Purpose::Mutation, activity)
+                    .map_err(refused)?;
                 client
                     .chat_continue_on(request)
-                    .map_err(|error| {
-                        crate::app::request_failure::message(error, activity, context.is_scoped())
+                    .map_err(|error| NoAnswer {
+                        may_have_moved: !matches!(
+                            error,
+                            ControlError::Remote { .. }
+                                | ControlError::ConnectionRejected { .. }
+                                | ControlError::NotSent(_)
+                        ),
+                        why: crate::app::request_failure::message(
+                            error,
+                            activity,
+                            context.is_scoped(),
+                        ),
                     })?
                     .ok_or_else(|| {
-                        "cagents was updated but still runs its older version in the background. \
-                         Restart cagents, then try again."
-                            .into()
+                        refused(
+                            "cagents was updated but still runs its older version in the background. \
+                             Restart cagents, then try again."
+                                .into(),
+                        )
                     })
             })
             .await
             .unwrap_or_else(|error| {
-                Err(crate::app::request_failure::Failure::of(activity, error).into_text())
+                Err(NoAnswer {
+                    why: crate::app::request_failure::Failure::of(activity, error).into_text(),
+                    may_have_moved: true,
+                })
             });
             Message::ChatUi(Action::ContinuedOn(card, result))
         })
@@ -214,11 +299,11 @@ impl Cagents {
     }
 
     /// Says how the person's move of `card`'s chat ended, where the chat
-    /// itself doesn't.
+    /// itself doesn't, and gives them back the message it lost on the way.
     pub(super) fn chat_continued_on(
         &mut self,
         card: CardId,
-        result: Result<ChatContinueOnReply, String>,
+        result: Result<ChatContinueOnReply, NoAnswer>,
     ) {
         let (account, message) = self
             .chat_ui
@@ -227,46 +312,90 @@ impl Cagents {
             .map_or((None, None), |continuing| {
                 (Some(continuing.account), continuing.message)
             });
-        let note = match result {
+        let (now, last) = match result {
             // Its transcript says it moved, or does what the person asked for
             // instead.
             Ok(ChatContinueOnReply::Continued | ChatContinueOnReply::Withdrawn) => return,
-            Ok(ChatContinueOnReply::Moved) => {
+            Ok(ChatContinueOnReply::Moved(last)) => {
                 let label = account
                     .and_then(|account| self.account_label(&account))
                     .unwrap_or_else(|| "the other account".into());
-                if self.return_refused_message(card, message) {
-                    format!(
-                        "This chat is on {label} now. It doesn't have your last message, which is back here to send."
-                    )
-                } else {
-                    format!("This chat is on {label} now. Send your message again to go on.")
-                }
+                (format!("This chat is on {label} now."), last)
             }
-            Err(failure) => failure,
+            Ok(ChatContinueOnReply::Stayed { message, why }) => (
+                why.unwrap_or_else(|| "This chat stays on the account it had.".into()),
+                message,
+            ),
+            Err(unanswered) => {
+                self.say_in_chat(card, unanswered.why);
+                if unanswered.may_have_moved {
+                    let note = "This chat may not have your last message, which is back here. \
+                                Check before you send it again.";
+                    self.keep_message(card, message, note.into(), false);
+                }
+                return;
+            }
         };
-        self.say_in_chat(card, note);
+        if message.is_none() {
+            self.say_in_chat(card, format!("{now} Send your message again to go on."));
+            return;
+        }
+        let note = match last {
+            LastMessage::Missing => {
+                format!("{now} It doesn't have your last message, which is back here to send.")
+            }
+            LastMessage::Unknown => format!(
+                "{now} It may not have your last message, which is back here. \
+                 Check before you send it again."
+            ),
+        };
+        self.keep_message(card, message, note, true);
     }
 
-    /// Puts the message a moved chat doesn't have back in its composer. False
-    /// where there is none, or where it would set a draft aside.
-    fn return_refused_message(
-        &mut self,
-        card: CardId,
-        message: Option<cagents_ui_composer::history::Prompt>,
-    ) -> bool {
-        let Some(message) = message else {
-            return false;
-        };
-        let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
-            return false;
-        };
-        if !runtime.composer_is_untouched() {
-            return false;
+    /// Keeps the message `card`'s chat may have lost until it is back in the
+    /// composer.
+    fn keep_message(&mut self, card: CardId, message: Option<Prompt>, note: String, lost: bool) {
+        if let Some(message) = message
+            && self
+                .card_state(card)
+                .is_some_and(|state| state.existence.is_open())
+        {
+            let kept = Kept {
+                message,
+                note,
+                lost,
+            };
+            self.chat_ui.kept_messages.insert(card, kept);
+            self.return_kept_messages();
         }
-        runtime.replace_attachments(message.attachments);
-        runtime.replace_edited_draft(text_editor::Content::with_text(&message.text));
-        true
+    }
+
+    /// Puts each message a chat turned out not to have back in its composer,
+    /// ahead of what was typed there since.
+    pub(super) fn return_kept_messages(&mut self) {
+        if self.chat_ui.kept_messages.is_empty() {
+            return;
+        }
+        for (card, kept) in std::mem::take(&mut self.chat_ui.kept_messages) {
+            let runtime = match self.cards.get_mut(&card) {
+                Some(CardRuntime::Chat(runtime)) => Some(runtime.as_mut()),
+                _ => self.chat_ui.parked.get_mut(&card).map(Box::as_mut),
+            };
+            // A pane between two processes has none for a moment.
+            let fate = runtime
+                .as_deref()
+                .map_or(Fate::Waits, |runtime| kept.fate(runtime));
+            match (fate, runtime) {
+                (Fate::Returns, Some(runtime)) => {
+                    runtime.prepend_to_draft(&kept.message.text, kept.message.attachments);
+                    runtime.note_attempt(kept.note);
+                }
+                (Fate::Settled, _) => {}
+                (Fate::Waits | Fate::Returns, _) => {
+                    self.chat_ui.kept_messages.insert(card, kept);
+                }
+            }
+        }
     }
 }
 

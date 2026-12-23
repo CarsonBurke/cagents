@@ -1126,6 +1126,9 @@ pub(super) struct State {
     /// The account each stopped chat is being continued on, as the person
     /// asked, until the daemon answers.
     continuing_on: HashMap<CardId, continue_on::Continuing>,
+    /// The messages chats may have lost on such a move, until each is back in
+    /// its composer.
+    kept_messages: HashMap<CardId, continue_on::Kept>,
     /// The stopped chats whose list of accounts to continue on is open.
     choosing_continue: HashSet<CardId>,
     /// Drafts whose Send waits for the daemon to choose their account.
@@ -1302,6 +1305,7 @@ impl Default for State {
             draft_checkpoints: HashMap::new(),
             routing_sends: HashMap::new(),
             continuing_on: HashMap::new(),
+            kept_messages: HashMap::new(),
             choosing_continue: HashSet::new(),
             capacity_routes: HashMap::new(),
             admission_holds: HashSet::new(),
@@ -1431,6 +1435,7 @@ impl State {
             folded_queues,
             removed_accounts,
             restorable_accounts,
+            kept_messages,
             choosing_continue,
             // Handled by `chat_forget`, `forget_saved_chat_draft`, and the
             // phase/abandonment transition in `chat_discard`:
@@ -1508,6 +1513,7 @@ impl State {
         blocked_details.remove(&card);
         removed_accounts.remove(&card);
         restorable_accounts.remove(&card);
+        kept_messages.remove(&card);
         choosing_continue.remove(&card);
     }
 

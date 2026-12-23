@@ -345,7 +345,7 @@ pub enum Action {
     ContinueOn(Target, crate::account::AccountId),
     ContinuedOn(
         CardId,
-        Result<crate::terminal_ipc::named::ChatContinueOnReply, String>,
+        Result<crate::terminal_ipc::named::ChatContinueOnReply, continue_on::NoAnswer>,
     ),
     /// Opens or closes the list of accounts such a chat can continue on.
     ToggleContinueOn(Target),

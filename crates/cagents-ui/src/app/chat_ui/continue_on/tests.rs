@@ -9,6 +9,14 @@ fn keep_account(app: &mut Cagents, target: Target) {
     Hold::Pinned.record(recipe);
 }
 
+/// The daemon's refusal, which leaves the chat as it was.
+fn refused(why: &str) -> NoAnswer {
+    NoAnswer {
+        why: why.into(),
+        may_have_moved: false,
+    }
+}
+
 /// What the control and its open list say.
 fn labels(app: &Cagents, target: Target) -> Vec<String> {
     let Some(offer) = app.accounts_to_continue_on(chat_runtime(app, target.card)) else {
@@ -56,7 +64,7 @@ fn a_chat_that_keeps_its_account_can_continue_on_another() {
     assert_eq!(labels(&app, target), [format!("Continuing on {label}…")]);
 
     let refusal = "That account has no usage left right now.";
-    drop(app.handle_chat_ui(Action::ContinuedOn(card, Err(refusal.into()))));
+    drop(app.handle_chat_ui(Action::ContinuedOn(card, Err(refused(refusal)))));
     assert_eq!(chat_runtime(&app, card).composer_note(), Some(refusal));
     assert_eq!(labels(&app, target), offered, "it can be asked for again");
 
@@ -67,7 +75,8 @@ fn a_chat_that_keeps_its_account_can_continue_on_another() {
             message: None,
         },
     );
-    drop(app.handle_chat_ui(Action::ContinuedOn(card, Ok(ChatContinueOnReply::Moved))));
+    let reply = ChatContinueOnReply::Moved(LastMessage::Missing);
+    drop(app.handle_chat_ui(Action::ContinuedOn(card, Ok(reply))));
     let moved = format!("This chat is on {label} now. Send your message again to go on.");
     assert_eq!(
         chat_runtime(&app, card).composer_note(),

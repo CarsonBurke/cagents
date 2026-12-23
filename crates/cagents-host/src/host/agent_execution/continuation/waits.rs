@@ -1245,8 +1245,15 @@ fn decide(
 ) -> Result<(), String> {
     let lineage = lineage_of(host, chat)?;
     let continuations = courier.continuations();
-    let wait = with_registry(host, |registry| registry.limit_wait(lineage))?
-        .ok_or("This conversation no longer waits for usage.")?;
+    // Also where the person asked for it to go on elsewhere, which can have
+    // ended the wait already.
+    let withdrew = change == LimitWaitChange::Stop && continuations.state().withdraw(chat);
+    let Some(wait) = with_registry(host, |registry| registry.limit_wait(lineage))? else {
+        if withdrew {
+            return Ok(());
+        }
+        return Err("This conversation no longer waits for usage.".into());
+    };
     if change == LimitWaitChange::Stop {
         if wait.run.is_some() {
             return continuations.over(courier, host, lineage, None);

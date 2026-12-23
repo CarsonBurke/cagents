@@ -32,7 +32,7 @@
 
 use super::{
     ClientId, EXECUTION_CLIENT, SharedHost,
-    account_selection::{self, AccountSelection},
+    account_selection::{self, AccountSelection, Lack},
     announce, consoles, mailbox, now, owed_modes, registry, resume,
 };
 use crate::{
@@ -51,7 +51,10 @@ use crate::{
     },
     model::{AgentId, RunId, TerminalId},
     moment::{Calendar, timestamp_ms},
-    terminal_ipc::{ProtocolError, ProtocolErrorCode, ServerResponse, named::ChatContinueOnReply},
+    terminal_ipc::{
+        ProtocolError, ProtocolErrorCode, ServerResponse,
+        named::{ChatContinueOnReply, LastMessage},
+    },
     update::in_flight::ResumePoint,
 };
 use std::{
@@ -100,6 +103,12 @@ const TURN_TO_MOVE: Duration = Duration::from_secs(30);
 /// changed while it was carried out, as one just opened again does.
 const TRIES: u8 = 3;
 
+/// What the person is told where they chose an account for a conversation.
+const NOT_OPEN: &str = "This chat isn't open any more. Open it again, then try again.";
+const WORKS_AGAIN: &str = "The account this chat is on works again. Send a message to go on.";
+const COULD_NOT_MOVE: &str =
+    "The chat couldn't move to that account now, so it stays where it was. Try again in a moment.";
+
 /// Why a conversation takes no message in a mode it wasn't in before.
 const MODE_NOT_RESTORED: &str = "This conversation's permission mode could not be set after it changed accounts. Choose a permission mode, then send again.";
 /// Why a conversation takes no settings while it is about to be given the ones
@@ -126,6 +135,10 @@ struct State {
     /// own.
     written: BTreeMap<TerminalId, Vec<(Turn, u64)>>,
     moving: Option<Moving>,
+    /// The conversations the person asks to have go on under an account they
+    /// chose, by the process they asked it of, until that is done. Whether
+    /// they stopped, closed or wrote to it since.
+    pressed: BTreeMap<TerminalId, bool>,
     /// The process each moved conversation runs in, by the ones it had
     /// before. A close can still name one of those.
     arrived: BTreeMap<TerminalId, TerminalId>,
@@ -164,6 +177,30 @@ impl State {
                 *arrived = successor;
             }
         }
+    }
+
+    /// The person did something else about `chat`, which comes instead of
+    /// what they asked for before, also while that waits for its turn or is
+    /// tried again. Returns whether they had asked for something.
+    fn withdraw(&mut self, chat: TerminalId) -> bool {
+        let Self {
+            pressed,
+            arrived,
+            moving,
+            ..
+        } = self;
+        let moving = moving.as_ref().filter(|moving| moving.carries(chat));
+        let mut asked = false;
+        for (source, withdrawn) in pressed {
+            let now = arrived.get(source).copied().unwrap_or(*source);
+            if [*source, now].contains(&chat)
+                || moving.is_some_and(|moving| moving.carries(*source) || moving.carries(now))
+            {
+                *withdrawn = true;
+                asked = true;
+            }
+        }
+        asked
     }
 
     fn wrote_since(&self, chat: TerminalId, stop: &Stop) -> bool {
@@ -362,6 +399,7 @@ impl Continuations {
     /// the conversation is on its way with, if it is.
     fn end(&self, chat: TerminalId, turn: Option<Turn>, how: Ending) -> Option<Arc<Done>> {
         let mut state = self.state();
+        state.withdraw(chat);
         let moving = state
             .moving
             .as_mut()
@@ -419,6 +457,7 @@ impl Continuations {
             written.retain(|(_, at)| now <= after(*at, RECENT));
             written.push((turn, now));
         }
+        state.withdraw(chat);
         state
             .moving
             .as_mut()
@@ -879,24 +918,48 @@ impl Continuations {
         true
     }
 
+    /// Notes that the person asks for `chat` to go on, until what this returns
+    /// is dropped. What they do about it from now on comes instead.
+    fn press(&self, chat: TerminalId) -> Result<Press<'_>, String> {
+        let mut state = self.state();
+        if state.pressed.contains_key(&chat)
+            || state
+                .moving
+                .as_ref()
+                .is_some_and(|moving| moving.carries(chat))
+        {
+            return Err("This chat is already changing accounts.".into());
+        }
+        state.pressed.insert(chat, false);
+        Ok(Press {
+            continuations: self,
+            chat,
+        })
+    }
+
     /// Reserves the move of `chat`, stopped in `turn`, that the person asks
-    /// for, once no other conversation is moving. What they ended of it before
-    /// they asked for this no longer counts.
+    /// for with `press`, once no other conversation is moving. False where
+    /// they did something else about it since. What they ended of it before
+    /// no longer counts, nor what its owner was told of a run they took over.
     fn reserve(
         &self,
+        press: &Press<'_>,
         chat: TerminalId,
         turn: Option<Turn>,
         done: &Arc<Done>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let until = Instant::now() + TURN_TO_MOVE;
         loop {
             {
                 let mut state = self.state();
+                if state.pressed.get(&press.chat) != Some(&false) {
+                    return Ok(false);
+                }
                 match &state.moving {
                     None => {
                         state.ended.remove(&chat);
                         state.moving = Some(Moving::of(chat, turn, done));
-                        return Ok(());
+                        return Ok(true);
                     }
                     Some(moving) if moving.carries(chat) => {
                         return Err("This chat is already changing accounts.".into());
@@ -940,6 +1003,26 @@ impl Continuations {
         }
         state.moving = None;
         None
+    }
+}
+
+/// The person's own choice of where a conversation goes on, while it is
+/// carried out.
+struct Press<'a> {
+    continuations: &'a Continuations,
+    chat: TerminalId,
+}
+
+impl Press<'_> {
+    /// Whether they did something else about the conversation since.
+    fn withdrawn(&self) -> bool {
+        self.continuations.state().pressed.get(&self.chat) != Some(&false)
+    }
+}
+
+impl Drop for Press<'_> {
+    fn drop(&mut self) {
+        self.continuations.state().pressed.remove(&self.chat);
     }
 }
 
@@ -1049,9 +1132,9 @@ struct Pick {
     /// The process that said so, which must still say it. One opened since may
     /// have yet to find out.
     said_by: uuid::Uuid,
-    /// Whether the conversation doesn't have the message that was refused, so
-    /// there is nothing in it to go on with.
-    unsent: bool,
+    /// Set where the conversation may not have the message that was refused,
+    /// so there may be nothing in it to go on with.
+    unsent: Option<LastMessage>,
 }
 
 impl Pick {
@@ -1409,73 +1492,45 @@ impl<'a> Attempt<'a> {
         source: &chat::Session,
         kept: &Kept,
     ) -> Result<Option<Choice>, String> {
-        let provider = source.launch.provider;
-        let model = super::settings::normalize_recorded_model(provider, kept.model.clone());
-        let (model, effort) = (model.as_deref(), kept.reasoning.as_deref());
-        let mut refreshed = false;
-        loop {
-            let accounts = AccountSelection::current(self.host)?.for_conversation();
-            let current = accounts
-                .running(self.host, source)
-                .or_else(|| accounts.bound(&source.launch))
-                .ok_or("cagents doesn't know the account it has")?;
-            let account = accounts
-                .account(provider, &pick.account)
-                .ok_or("the account chosen for it is gone")?;
-            let mut left = accounts.but(&pick.account);
-            left.insert(current.id());
-            {
-                let reservations = Arc::clone(self.host.account_reservations());
-                let mut routing = account_selection::Routing::lock(&reservations);
-                let accounts = AccountSelection::current(self.host)?
-                    .for_conversation()
-                    .with_load(self.host, &mut routing);
-                if let Some(Selected {
-                    account, decision, ..
-                }) = accounts.select_elsewhere(provider, &left, model, effort)
-                {
-                    let (to, from) = (accounts.label(&account), accounts.label(&current));
-                    let limit = self.begin.limit.as_ref();
-                    let back = limit
-                        .and_then(|limit| limit.resets_at)
-                        .and_then(|at| u64::try_from(at).ok())
-                        .map(|at| at.saturating_mul(1000))
-                        .or_else(|| accounts.back(&current, model, effort))
-                        .filter(|at| *at > accounts.now());
-                    let notice = match pick.left {
-                        LeftAccount::SignedOut => signed_out_notice(to, from),
-                        LeftAccount::OutOfUsage => notice(
-                            to,
-                            from,
-                            back.and_then(|at| i64::try_from(at / 1000).ok()),
-                            &Calendar::now(),
-                        ),
-                    };
-                    let reservation = routing.reserve(
-                        &account,
-                        accounts.proposal().autonomous,
-                        accounts.now(),
-                        decision,
-                    );
-                    return Ok(Some(Choice {
-                        account,
-                        left: current.id(),
-                        back,
-                        notice,
-                        reservation,
-                    }));
-                }
-            }
-            if std::mem::replace(&mut refreshed, true) {
-                return Ok(None);
-            }
-            let Some(refresh) = accounts.prepare_refresh_of(self.host, &account) else {
-                return Ok(None);
+        let found = find_room(self.host, source, &pick.account, kept, |routing, room| {
+            let Room {
+                accounts, current, ..
+            } = room;
+            let Selected {
+                account, decision, ..
+            } = room.selected;
+            let (to, from) = (accounts.label(&account), accounts.label(current));
+            let limit = self.begin.limit.as_ref();
+            let back = limit
+                .and_then(|limit| limit.resets_at)
+                .and_then(|at| u64::try_from(at).ok())
+                .map(|at| at.saturating_mul(1000))
+                .or_else(|| accounts.back(current, room.model, room.effort))
+                .filter(|at| *at > accounts.now());
+            let notice = match pick.left {
+                LeftAccount::SignedOut => signed_out_notice(to, from),
+                LeftAccount::OutOfUsage => notice(
+                    to,
+                    from,
+                    back.and_then(|at| i64::try_from(at / 1000).ok()),
+                    &Calendar::now(),
+                ),
             };
-            if let Err(error) = refresh.run(self.host) {
-                tracing::info!(chat = %self.chat, error = %error.message, "cannot read the usage of the account chosen for a conversation");
+            let reservation = routing.reserve(
+                &account,
+                accounts.proposal().autonomous,
+                accounts.now(),
+                decision,
+            );
+            Choice {
+                account,
+                left: current.id(),
+                back,
+                notice,
+                reservation,
             }
-        }
+        })?;
+        Ok(found.ok())
     }
 
     /// Ends the subagents of a conversation whose account is signed out. They
@@ -1635,7 +1690,7 @@ impl<'a> Attempt<'a> {
                 ..Outcome::after(After::Over)
             };
         }
-        if pick.is_some_and(|pick| pick.unsent) {
+        if pick.is_some_and(|pick| pick.unsent.is_some()) {
             // The person still has the message, and sends it themselves.
             if let Err(error) = self
                 .handle(&started)
@@ -2025,6 +2080,109 @@ fn signed_out(provider: Provider, handle: &runtime::Handle) -> bool {
         .is_some_and(|failure| chat::requires_sign_in(provider, &failure))
 }
 
+/// Room for a conversation on the account the person chose for it.
+struct Room<'a> {
+    accounts: &'a AccountSelection,
+    /// The account it has now.
+    current: &'a Account,
+    /// What it works with there.
+    model: Option<&'a str>,
+    effort: Option<&'a str>,
+    selected: Selected,
+}
+
+/// Finds room for `source`, with the settings `kept`, on the account
+/// `chosen`, and gives that to `take` while nothing else can reserve it.
+/// Reads that account's usage once where what is known of it shows none, and
+/// then says what it lacks.
+fn find_room<T>(
+    host: &SharedHost,
+    source: &chat::Session,
+    chosen: &AccountId,
+    kept: &Kept,
+    take: impl FnOnce(&mut account_selection::Routing<'_>, Room<'_>) -> T,
+) -> Result<Result<T, Lack>, String> {
+    let provider = source.launch.provider;
+    let model = super::settings::normalize_recorded_model(provider, kept.model.clone());
+    let (model, effort) = (model.as_deref(), kept.reasoning.as_deref());
+    let mut refreshed = false;
+    loop {
+        let accounts = AccountSelection::current(host)?.for_conversation();
+        let current = accounts
+            .running(host, source)
+            .or_else(|| accounts.bound(&source.launch))
+            .ok_or("cagents doesn't know which account this chat is on.")?;
+        let account = accounts
+            .account(provider, chosen)
+            .ok_or("That account isn't in cagents any more.")?;
+        let mut left = accounts.but(chosen);
+        left.insert(current.id());
+        {
+            let reservations = Arc::clone(host.account_reservations());
+            let mut routing = account_selection::Routing::lock(&reservations);
+            let accounts = AccountSelection::current(host)?
+                .for_conversation()
+                .with_load(host, &mut routing);
+            if let Some(selected) = accounts.select_elsewhere(provider, &left, model, effort) {
+                let room = Room {
+                    accounts: &accounts,
+                    current: &current,
+                    model,
+                    effort,
+                    selected,
+                };
+                return Ok(Ok(take(&mut routing, room)));
+            }
+        }
+        let refresh = (!std::mem::replace(&mut refreshed, true))
+            .then(|| accounts.prepare_refresh_of(host, &account))
+            .flatten();
+        let Some(refresh) = refresh else {
+            return Ok(Err(accounts.lacks(&account, model, effort)));
+        };
+        if let Err(error) = refresh.run(host) {
+            tracing::info!(chat = %source.id, error = %error.message, "cannot read the usage of the account chosen for a conversation");
+        }
+    }
+}
+
+/// Why the conversation in `chat` can't go on under the account the person
+/// chose, where that is so.
+fn no_room(
+    host: &SharedHost,
+    chat: TerminalId,
+    chosen: &AccountId,
+) -> Result<Option<String>, String> {
+    let (session, handle) = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let record = state.chats.get(&chat).ok_or(NOT_OPEN)?;
+        (record.current_session(), record.handle())
+    };
+    // One that waits keeps the settings it had, whatever its process shows.
+    let waits = with_registry(host, |registry| registry.limit_wait_of(chat))?;
+    let kept = match waits {
+        Some(wait) => wait.kept,
+        None => Kept::of(&handle.snapshot(None).ok_or(NOT_OPEN)?),
+    };
+    let Err(lack) = find_room(host, &session, chosen, &kept, |_, _| ())? else {
+        return Ok(None);
+    };
+    let why = match lack {
+        Lack::Usage => "That account has no usage left now, so the chat stays where it is.",
+        Lack::ModelUsage => {
+            "That account has no usage left for this chat's model, so the chat stays where it is."
+        }
+        Lack::Model => {
+            "That account doesn't offer this chat's model, so the chat stays where it is. Choose another model, then try again."
+        }
+        Lack::SignIn => "That account has to be signed in again, so the chat stays where it is.",
+        Lack::Reading => {
+            "cagents couldn't read that account's usage, so the chat stays where it is. Try again in a moment."
+        }
+    };
+    Ok(Some(why.into()))
+}
+
 /// Moves `chat`, which its account stopped, to `account`, as the person asked,
 /// and has it go on with its turn there. Returns once it was asked to, or says
 /// why it stays where it is.
@@ -2038,21 +2196,66 @@ pub(in crate::host) fn continue_on(
         .services()
         .mailbox()
         .ok_or("cagents can't move chats now. Restart cagents, then try again.")?;
+    let press = courier.continuations().press(chat)?;
     let pick = picked(host, &courier, chat, account)?;
+    // Before anything changes, which taking it over from an agent's owner
+    // does.
+    if let Some(why) = no_room(host, chat, account)? {
+        return Err(why);
+    }
+    if press.withdrawn() {
+        return Ok(ChatContinueOnReply::Withdrawn);
+    }
     mailbox::with_control(host, || {
         super::take_over(host, client, chat).map_err(|error| error.message)
     })
     .unwrap_or_else(|| Err("cagents is closing or updating. Try again in a moment.".into()))?;
-    let mut chat = chat;
+    let mut replaced = false;
+    let end = carry_picked(host, &courier, chat, &pick, &press, &mut replaced);
+    let Some(message) = pick.unsent.filter(|_| replaced) else {
+        return end;
+    };
+    // The process that showed the refused message is gone, and the one that
+    // took its place may not have it.
+    match end {
+        Ok(ChatContinueOnReply::Withdrawn) => {
+            Ok(ChatContinueOnReply::Stayed { message, why: None })
+        }
+        Err(why) => Ok(ChatContinueOnReply::Stayed {
+            message,
+            why: Some(why),
+        }),
+        end => end,
+    }
+}
+
+/// Carries out what the person picked for `chat`, and tries again where it
+/// changed meanwhile. `replaced` says whether its process ended on the way.
+fn carry_picked(
+    host: &SharedHost,
+    courier: &mailbox::Handle,
+    mut chat: TerminalId,
+    pick: &Pick,
+    press: &Press<'_>,
+    replaced: &mut bool,
+) -> Result<ChatContinueOnReply, String> {
     let mut tries = 0;
     loop {
         tries += 1;
-        let (outcome, yielded) = attempt_picked(host, &courier, chat, &pick)?;
+        let Some((outcome, yielded)) = attempt_picked(host, courier, chat, pick, press, replaced)?
+        else {
+            return Ok(ChatContinueOnReply::Withdrawn);
+        };
+        if outcome.moved
+            && let Some(message) = pick.unsent
+        {
+            // Whatever else the person did meanwhile, they need it back.
+            return Ok(ChatContinueOnReply::Moved(message));
+        }
         return match outcome.after {
             // Whether it was asked may not be known, and it is asked once.
             After::Asked | After::Unsure => Ok(ChatContinueOnReply::Continued),
-            _ if yielded => Ok(ChatContinueOnReply::Withdrawn),
-            _ if outcome.moved && pick.unsent => Ok(ChatContinueOnReply::Moved),
+            _ if yielded || press.withdrawn() => Ok(ChatContinueOnReply::Withdrawn),
             _ if outcome.moved => Err(
                 "The chat is on that account now, but it couldn't be asked to go on. Send it a message to continue.".into(),
             ),
@@ -2063,17 +2266,15 @@ pub(in crate::host) fn continue_on(
                 std::thread::sleep(SETTLING);
                 continue;
             }
-            After::Waits => {
-                Err("That account has no usage left now, so the chat stays where it is.".into())
-            }
+            After::Waits => Err(no_room(host, chat, &pick.account)?.unwrap_or_else(|| {
+                "That account had no usage left a moment ago, so the chat stays where it is. Try again.".into()
+            })),
             After::Closed => {
                 Err("This chat is paused and couldn't be opened again. Resume it, then try again.".into())
             }
             // Someone went on with it, or it was put away.
             After::Over => Ok(ChatContinueOnReply::Withdrawn),
-            After::Look | After::Refused | After::Stays => Err(
-                "The chat couldn't move to that account now, so it stays where it was. Try again in a moment.".into(),
-            ),
+            After::Look | After::Refused | After::Stays => Err(COULD_NOT_MOVE.into()),
         };
     }
 }
@@ -2086,18 +2287,17 @@ fn picked(
     chat: TerminalId,
     account: &AccountId,
 ) -> Result<Pick, String> {
-    let gone = "This chat isn't open any more. Open it again, then try again.";
     let (session, handle) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let record = state.chats.get(&chat).ok_or(gone)?;
+        let record = state.chats.get(&chat).ok_or(NOT_OPEN)?;
         (record.current_session(), record.handle())
     };
     if courier.continuations().arrived(chat).is_some() {
         // The process it left has the same failure. Only where it went can
         // move.
-        return Err(gone.into());
+        return Err(NOT_OPEN.into());
     }
-    let turn = Turn::of(host, chat).ok_or(gone)?;
+    let turn = Turn::of(host, chat).ok_or(NOT_OPEN)?;
     let provider = session.launch.provider;
     let failure = handle.failure();
     let left = if signed_out(provider, &handle) {
@@ -2108,7 +2308,7 @@ fn picked(
     {
         LeftAccount::OutOfUsage
     } else {
-        return Err("The account this chat is on works again. Send a message to go on.".into());
+        return Err(WORKS_AGAIN.into());
     };
     let accounts = AccountSelection::installation()?;
     let other = accounts
@@ -2117,12 +2317,29 @@ fn picked(
     let current = accounts
         .running(host, &session)
         .or_else(|| accounts.bound(&session.launch));
-    if current.is_some_and(|current| current.id() == other.id()) {
+    if current
+        .as_ref()
+        .is_some_and(|current| current.id() == other.id())
+    {
         return Err("This chat is already on that account.".into());
     }
+    if left == LeftAccount::SignedOut
+        && (handle.provider_parked() || handle.is_completed())
+        && let Some(current) = &current
+        && let Some(failed) = handle.finished_at()
+        && accounts.has_room(current, failed, None, None)
+    {
+        // A paused one can't tell that its account was signed in elsewhere.
+        return Err(WORKS_AGAIN.into());
+    }
     stays_for(host, chat, &handle, left)?;
-    let unsent = refused_before_it_began(failure.as_deref())
-        || left == LeftAccount::SignedOut && !has_last_message(&session, &handle);
+    let unsent = if refused_before_it_began(failure.as_deref()) {
+        Some(LastMessage::Missing)
+    } else if left == LeftAccount::SignedOut {
+        last_message(&session, &handle)
+    } else {
+        None
+    };
     Ok(Pick {
         account: account.clone(),
         left,
@@ -2131,14 +2348,18 @@ fn picked(
     })
 }
 
-/// Whether the last message in `handle` is in the conversation its provider
-/// saved, so that another process of it has the message too. False where
-/// neither tells.
-fn has_last_message(session: &chat::Session, handle: &runtime::Handle) -> bool {
-    handle
+/// What is known of the last message in `handle`, where the conversation its
+/// provider saved, which another process of it opens, may not have it.
+fn last_message(session: &chat::Session, handle: &runtime::Handle) -> Option<LastMessage> {
+    let saved = handle
         .snapshot(None)
         .and_then(|snapshot| ResumePoint::capture(session.launch.provider, &snapshot))
-        .is_some_and(|last| ResumePoint::saved(&session.launch) == Some(last))
+        .and_then(|last| last.is_saved(&session.launch));
+    match saved {
+        Some(true) => None,
+        Some(false) => Some(LastMessage::Missing),
+        None => Some(LastMessage::Unknown),
+    }
 }
 
 /// Refuses the person's move of `chat` where it would end or lose work, and
@@ -2151,10 +2372,7 @@ fn stays_for(
 ) -> Result<(), String> {
     let refusal = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let record = state
-            .chats
-            .get(&chat)
-            .ok_or("This chat isn't open any more. Open it again, then try again.")?;
+        let record = state.chats.get(&chat).ok_or(NOT_OPEN)?;
         let launch = record.current_session().launch;
         if !matches!(launch.provider, Provider::Claude | Provider::Codex) {
             Some("This provider's chats can't change accounts.")
@@ -2197,32 +2415,41 @@ fn stays_for(
 }
 
 /// One attempt at the move the person chose. Returns how it went, and whether
-/// they did something else about the conversation meanwhile.
+/// they did something else about the conversation meanwhile, or `None` where
+/// they did before it began. `replaced` is set once its process has ended.
 fn attempt_picked(
     host: &SharedHost,
     courier: &mailbox::Handle,
     chat: TerminalId,
     pick: &Pick,
-) -> Result<(Outcome, bool), String> {
-    let gone = "This chat isn't open any more. Open it again, then try again.";
+    press: &Press<'_>,
+    replaced: &mut bool,
+) -> Result<Option<(Outcome, bool)>, String> {
     let continuations = courier.continuations();
     let (availability, handle) = host
         .chat_presentation()
         .availability_and_handle(chat)
-        .ok_or(gone)?;
-    let turn = Turn::of(host, chat).ok_or(gone)?;
+        .ok_or(NOT_OPEN)?;
+    let turn = Turn::of(host, chat).ok_or(NOT_OPEN)?;
     let live = (availability != Availability::Exited).then(|| (chat, turn, handle.clone()));
     let done = Arc::new(Done::default());
-    continuations.reserve(chat, live.as_ref().map(|_| turn), &done)?;
+    if !continuations.reserve(press, chat, live.as_ref().map(|_| turn), &done)? {
+        return Ok(None);
+    }
+    let ran = !handle.is_completed();
     let begin = begin_picked(host, courier, chat, turn, &handle, live, availability, pick);
     match begin {
-        Ok(begin) => Ok(carry(courier, host, chat, &begin, &done)),
+        Ok(begin) => {
+            let (outcome, yielded) = carry(courier, host, chat, &begin, &done);
+            *replaced |= outcome.successor.is_some() || ran && handle.is_completed();
+            Ok(Some((outcome, yielded)))
+        }
         Err(error) => {
             continuations.state().moving = None;
             done.end(None);
             courier.wake();
             tracing::warn!(%chat, %error, "cannot tell how the person's move of a conversation is to go");
-            Err("The chat couldn't move to that account now, so it stays where it was. Try again in a moment.".into())
+            Err(COULD_NOT_MOVE.into())
         }
     }
 }

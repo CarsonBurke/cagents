@@ -1114,6 +1114,34 @@ impl AccountSelection {
         )
     }
 
+    /// What `account` lacks to take this work, where
+    /// [`Self::select_elsewhere`] doesn't choose it.
+    pub(in crate::host) fn lacks(
+        &self,
+        account: &Account,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+    ) -> Lack {
+        let Some(reading) = self.reading(account) else {
+            return Lack::Reading;
+        };
+        match self.block_for(account, model, reasoning_effort) {
+            Some(AdmissionBlock::LoginNeeded) => return Lack::SignIn,
+            Some(AdmissionBlock::Exhausted { .. }) => return Lack::Usage,
+            Some(AdmissionBlock::ModelNotOffered) => return Lack::Model,
+            None => {}
+        }
+        if !routing::available(reading.snapshot(), self.now) {
+            Lack::Reading
+        } else if self.refuses(account, model, reasoning_effort) {
+            Lack::ModelUsage
+        } else if model.is_some_and(|model| reading.offers(model, self.now) == Some(false)) {
+            Lack::Model
+        } else {
+            Lack::Reading
+        }
+    }
+
     fn block_for(
         &self,
         account: &Account,
@@ -1131,6 +1159,19 @@ impl AccountSelection {
         }
         readings.get(&account.cache_key()?)
     }
+}
+
+/// What keeps an account from taking a conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::host) enum Lack {
+    /// Its sign-in.
+    SignIn,
+    Usage,
+    /// Usage for the model, though it has some for others.
+    ModelUsage,
+    Model,
+    /// A current reading of its usage.
+    Reading,
 }
 
 /// Only the provider reads. The caller rechecks admission and reloads the

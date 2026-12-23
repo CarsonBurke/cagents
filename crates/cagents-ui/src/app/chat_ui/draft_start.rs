@@ -3627,6 +3627,7 @@ impl Cagents {
         }
         let changed = action.mutation_target();
         let task = self.apply_chat_ui_action(action);
+        self.return_kept_messages();
         self.unfold_emptied_queues();
         // Its account may be pinned now, or what it says keep it there.
         if let Some(target) = changed {

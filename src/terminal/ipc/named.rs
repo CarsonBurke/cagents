@@ -171,16 +171,33 @@ pub struct ChatContinueOn {
     pub account: crate::account::AccountId,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChatContinueOnReply {
     /// It moved and goes on.
     Continued,
-    /// It moved, but was not asked to go on: it doesn't have the message its
+    /// It moved, but was not asked to go on: it may not have the message its
     /// account refused, which the person sends again.
-    Moved,
+    Moved(LastMessage),
     /// The person stopped it, closed it or wrote to it meanwhile, and that
     /// was done instead.
     Withdrawn,
+    /// It is on the account it had, but in another process, which may not
+    /// have the message its account refused.
+    Stayed {
+        message: LastMessage,
+        /// Why it didn't move. None where the person did something else
+        /// about it meanwhile.
+        why: Option<String>,
+    },
+}
+
+/// What is known of a message that a conversation may not have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LastMessage {
+    /// The conversation doesn't have it.
+    Missing,
+    /// What its provider saved doesn't tell.
+    Unknown,
 }
 
 impl Operation for ChatContinueOn {
@@ -1994,12 +2011,17 @@ mod tests {
             write_frame(&mut bytes, &envelope.wire()).unwrap();
             bytes
         };
-        // The recording holds the first answer. The others differ in the
-        // last byte, which names which it is.
+        // The recording holds the first answer. The others differ in how
+        // they end, which names which it is.
         let answers = [
             ChatContinueOnReply::Continued,
-            ChatContinueOnReply::Moved,
+            ChatContinueOnReply::Moved(LastMessage::Missing),
+            ChatContinueOnReply::Moved(LastMessage::Unknown),
             ChatContinueOnReply::Withdrawn,
+            ChatContinueOnReply::Stayed {
+                message: LastMessage::Unknown,
+                why: None,
+            },
         ]
         .map(|reply| {
             let response = NamedEnvelope::new(319, 41, proof.clone(), feature, &reply).unwrap();
@@ -2009,10 +2031,10 @@ mod tests {
             );
             bytes(response)
         });
-        assert_eq!(
-            answers.each_ref().map(|answer| *answer.last().unwrap()),
-            [0, 1, 2]
-        );
+        let ends: [&[u8]; 5] = [&[0], &[1, 0], &[1, 1], &[2], &[3, 1, 0]];
+        for (answer, end) in answers.iter().zip(ends) {
+            assert!(answer.ends_with(end), "{answer:?} ends with {end:?}");
+        }
         let current = serde_json::json!({
             "feature": feature.name(),
             "request": hex(&bytes(request)),
