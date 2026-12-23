@@ -45,6 +45,7 @@ scene=${1:?usage: transcript-rhythm-scene.sh wide|narrow [LABEL] | theme dark|li
 label=${2:+$2-}
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 evidence() { "${CAGENTS_EVIDENCE_TOOL:-$here/../../scripts/native-evidence}" "$@"; }
+. "$here/lib/palette.sh"
 : "${CAGENTS_EVIDENCE_TASK:?name a native-evidence task}"
 fixture=$CAGENTS_EVIDENCE_TASK/fixture
 config=$fixture/home/.claude
@@ -93,24 +94,8 @@ wait_recorded() {
     return 1
 }
 
-# A session that has only just started can miss the first shortcut. The
-# palette is recognised by its placeholder or an entry, as text recognition
-# reads one or the other depending on the theme.
 open_channel() {
-    local opened=false
-    for _ in 1 2 3; do
-        evidence drive key ctrl+shift+p >/dev/null
-        for words in 'Search commands' 'Open settings'; do
-            if evidence drive wait "$words" --timeout 3 >/dev/null 2>&1; then opened=true; fi
-        done
-        [ "$opened" = true ] && break
-        # Close a palette that opened too late to be seen before trying again.
-        evidence drive key Escape >/dev/null
-        sleep 1
-    done
-    [ "$opened" = true ] || { printf '%s\n' 'transcript-rhythm-scene: command palette did not open' >&2; exit 1; }
-    evidence drive type "# $title" >/dev/null
-    evidence drive key Return >/dev/null
+    palette "# $title"
     sleep 2
 }
 

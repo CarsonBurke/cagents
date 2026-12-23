@@ -1,9 +1,14 @@
 use super::*;
 use crate::terminal_ipc::{
-    ClientRequest, PROTOCOL_VERSION, ServerMessage, ServerResponse, decoding_from, encoding_for,
+    ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ServerEnvelope, ServerMessage, ServerResponse,
+    decoding_from, encoding_for,
 };
 
 const RECORD: &str = "CAGENTS_RECORD_WIRE_FORMAT";
+
+fn traced() -> Shapes {
+    Shapes::trace::<ClientEnvelope, ServerEnvelope>().unwrap_or_else(|error| panic!("{error}"))
+}
 
 #[test]
 fn candidate_steward_trigger_downgrades_to_manual_before_protocol_318() {
@@ -315,6 +320,19 @@ fn this_protocols_wire_format_is_recorded() {
          positional, so bump PROTOCOL_VERSION, record the new protocol with {RECORD}=1, and \
          prove or retire each OlderClient:\n{}",
         changed.join("\n")
+    );
+    // `differences` ignores type names, but the exceptions made for older
+    // clients are looked up by them, and the daemon's proof reads this
+    // recording rather than the types.
+    let names = |shapes: &Shapes| shapes.containers.keys().cloned().collect::<BTreeSet<_>>();
+    assert!(
+        recorded == current,
+        "the wire format is unchanged, but protocol {PROTOCOL_VERSION}'s recording names its \
+         types differently. Record it again with {RECORD}=1; PROTOCOL_VERSION stays. Only one \
+         of the two has: {:?}",
+        names(&recorded)
+            .symmetric_difference(&names(&current))
+            .collect::<Vec<_>>()
     );
 }
 

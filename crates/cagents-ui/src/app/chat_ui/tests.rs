@@ -22868,12 +22868,29 @@ fn an_ended_terminal_switched_to_chat_continues_its_conversation_in_its_place() 
         directory.path(),
         Some("neighbour"),
     );
+    app.chrome_ui.agent_names.insert(card, "Lead".into());
     let _ = app.update(Message::FocusCard(card));
+    let inspector = |app: &Cagents, card| {
+        let choices = app.pane_inspectors.choices(|_| true);
+        (
+            choices.opened.contains(&card),
+            choices.closed.contains(&card),
+        )
+    };
+    let _ = app.update(Message::ToggleContextInspector);
+    let chosen = inspector(&app, card);
+    assert_ne!(chosen, (false, false), "the reader chose");
 
     let _ = app.update(Message::ChatUi(Action::Switch(card)));
     assert!(errors(&app).is_empty(), "{:?}", errors(&app));
     let chat = app.workspace.focused().unwrap();
     assert_ne!(chat, card);
+    assert_eq!(inspector(&app, chat), chosen);
+    assert_eq!(
+        app.chrome_ui.agent_names.get(&chat).map(String::as_str),
+        Some("Lead"),
+        "below the reader's own name"
+    );
     let state = app.card_state(chat).unwrap();
     assert!((state.width_fraction - 0.7).abs() < f32::EPSILON);
     let CardKind::Chat(session) = &state.kind else {

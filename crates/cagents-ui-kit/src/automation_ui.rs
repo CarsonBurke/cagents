@@ -3925,7 +3925,7 @@ impl State {
                         )
                     } else if answers {
                         format!(
-                            "{}. Its agent reads each waiting prompt and the session's recent conversation, then approves, denies or answers it as you would, or leaves it for you. It runs read-only. A prompt it hasn't answered within a minute stays yours, and you can turn it off for any session from its prompt.",
+                            "{}. Its agent reads each waiting prompt and the session's recent conversation, then approves, denies or answers it as you would, or leaves it for you. It runs read-only. You can answer any prompt first, and turn it off for any session from its prompt.",
                             confirmation
                                 .automation
                                 .definition

@@ -545,7 +545,10 @@ impl Handle {
             Err(error) => {
                 let now = service::now()?;
                 let mut registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
-                registry.fail_automation_start(claim.firing.id, error, now, true)?;
+                // One answering prompts tries again later instead: the cause
+                // may pass, and off it would leave every later prompt waiting.
+                let pause = !claim.definition.when.answers_prompts();
+                registry.fail_automation_start(claim.firing.id, error, now, pause)?;
                 if claim.definition.precheck.is_some() {
                     // Target/account refusal happened before Worker::launch.
                     registry.confirm_unlaunched_automation_precheck(
@@ -1083,12 +1086,15 @@ impl Handle {
                 agent_execution::dispatch_accepted_in_directory(host, accepted, directory),
                 now,
             ),
-            Err(error) => self
-                .0
-                .registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .fail_automation_start(firing.id, error, now, true),
+            Err(error) => {
+                // As in `launch`, one answering prompts tries again later.
+                let pause = !automation.definition.when.answers_prompts();
+                self.0
+                    .registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .fail_automation_start(firing.id, error, now, pause)
+            }
         }
     }
 
@@ -1138,10 +1144,31 @@ impl Handle {
             SessionMode::Reuse => AutomationRelease::Reuse,
             SessionMode::Fresh => AutomationRelease::Fresh,
         };
+        // One answering prompts only reads, so a run of it that lost its
+        // provider leaves nothing to look into. Its agent is closed, and the
+        // next prompt starts a new conversation.
+        let replaces = detail.definition.when.answers_prompts()
+            && match run.state {
+                crate::agent_execution::State::Interrupted => true,
+                crate::agent_execution::State::Failed => release == AutomationRelease::Reuse,
+                _ => false,
+            };
         // Explicit user close is valid cleanup evidence even when the earlier
         // provider outcome was interrupted. It must never authorize a resend.
         let disposition = if agent.closed {
             Ok(agent_execution::Reconciliation::Closed)
+        } else if replaces {
+            let taken_over = {
+                let registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
+                registry.automation_chat_detached(agent.id)?
+                    || registry.agent_is_interactive(agent.id)?
+            };
+            if taken_over {
+                Ok(agent_execution::Reconciliation::UserOwned)
+            } else {
+                agent_execution::close_owned(host, &agent.origin, agent.id, None)
+                    .map(|_| agent_execution::Reconciliation::Closed)
+            }
         } else {
             agent_execution::reconcile_agent_run_under_control(host, &run, release)
         };
@@ -1193,7 +1220,7 @@ impl Handle {
             // output and becomes idle. Keep the slot while allowing that brief
             // settling period, then surface a bounded cleanup failure.
             Err(_)
-                if run.state != crate::agent_execution::State::Interrupted
+                if (replaces || run.state != crate::agent_execution::State::Interrupted)
                     && run
                         .finished_ms
                         .is_some_and(|finished| now >= finished && now - finished < 5_000) =>
