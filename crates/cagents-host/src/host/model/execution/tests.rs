@@ -70,7 +70,10 @@ fn a_saved_conversation_tried_again_after_it_failed_to_start_goes_in_the_same_ch
         };
         Submit {
             destination: Destination::Saved(
-                spec.clone(),
+                Spec {
+                    account: Some(Account::system(spec.provider).id()),
+                    ..spec.clone()
+                },
                 crate::agent_execution::Saved {
                     conversation: conversation.into(),
                     transcript: "/fixture/conversation.jsonl".into(),
