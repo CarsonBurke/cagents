@@ -416,7 +416,7 @@ impl Cagents {
                     hydrated,
                 );
                 self.observe_agent_status_for_card(target.card, Some(activity), background);
-                self.sync_decision_inbox_summary();
+                self.sync_decision_inbox_for(target.card, session.id);
                 self.sidebar_state.set_card_limited(target.card, limited);
                 if limit_changed {
                     self.refresh_limit_rows();
@@ -512,10 +512,11 @@ impl Cagents {
                 let activity = runtime.observed_activity(state);
                 runtime.follow_waiting(activity.state);
                 let session = runtime.session.clone();
-                self.decision_inbox.clear_disconnected(session.id);
+                let session_id = session.id;
+                self.decision_inbox.clear_disconnected(session_id);
                 self.commit_chat_session(target.card, session);
                 self.observe_agent_status_for_card(target.card, Some(activity), background);
-                self.sync_decision_inbox_summary();
+                self.sync_decision_inbox_for(target.card, session_id);
                 self.trim_warm_chats();
                 Task::none()
             }
