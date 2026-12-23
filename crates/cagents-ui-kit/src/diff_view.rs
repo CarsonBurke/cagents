@@ -411,6 +411,22 @@ pub struct DiffSyntax {
     /// from the same text under different themes are genuinely different
     /// models, so this belongs in the identity the cache compares.
     theme: crate::settings::SyntaxTheme,
+    /// The colours these plain rows are shown without until they arrive.
+    awaited: Option<Arc<AwaitedColors>>,
+}
+
+/// Colouring that a worker still does for rows already shown. Nobody waits for
+/// it once the last copy of those rows is gone, so that stops it.
+#[derive(Debug)]
+struct AwaitedColors {
+    request: u64,
+    cancellation: CancellationToken,
+}
+
+impl Drop for AwaitedColors {
+    fn drop(&mut self) {
+        self.cancellation.cancel();
+    }
 }
 
 impl PartialEq for DiffSyntax {
@@ -1272,6 +1288,7 @@ fn highlight_comparison_inner(
             old: Some(baseline),
             new: DiffSyntaxNew::SameAsOld,
             theme,
+            awaited: None,
         });
     }
     let old_lines: Vec<_> = before.split_inclusive('\n').collect();
@@ -1369,6 +1386,7 @@ fn highlight_comparison_inner(
             suffix_old_start,
         },
         theme,
+        awaited: None,
     })
 }
 
@@ -1409,6 +1427,48 @@ fn check_cancelled(cancellation: &CancellationToken) -> Result<(), Cancelled> {
     } else {
         Ok(())
     }
+}
+
+/// The rows of a comparison, measured and ready to show, without its colours:
+/// highlighting a long file takes many times longer than everything else.
+/// [`color_diff`] adds them.
+fn build_plain_diff(
+    before: Arc<str>,
+    after: Arc<str>,
+    theme: crate::settings::SyntaxTheme,
+    font: cosmic::iced::Font,
+    cancellation: &CancellationToken,
+) -> Option<DiffModel> {
+    let mut model = build_diff_rows(&before, &after, cancellation).ok()?;
+    model.syntax.theme = theme;
+    measure_diff(&mut model, font, cancellation).ok()?;
+    check_cancelled(cancellation).ok()?;
+    Some(model)
+}
+
+/// The same rows as `plain`, highlighted, and measured in the styles that
+/// highlighting gives them. `None` means cancellation.
+fn color_diff(
+    plain: &DiffModel,
+    path: &Path,
+    font: cosmic::iced::Font,
+    cancellation: &CancellationToken,
+) -> Option<DiffModel> {
+    let syntax = highlight_comparison_inner(
+        Some(&plain.before),
+        &plain.before,
+        &plain.after,
+        path,
+        plain.syntax.theme,
+        cancellation,
+    )
+    .ok()?;
+    let mut model = DiffModel {
+        syntax,
+        ..plain.clone()
+    };
+    measure_diff(&mut model, font, cancellation).ok()?;
+    Some(model)
 }
 
 /// Builds a highlighted comparison against an exact in-memory document.
@@ -2145,6 +2205,25 @@ impl DiffModel {
     pub fn syntax_theme(&self) -> crate::settings::SyntaxTheme {
         self.syntax.theme
     }
+
+    /// Whether these rows are shown plain while `request` colours them.
+    pub(crate) fn awaits_colors_of(&self, request: u64) -> bool {
+        self.syntax
+            .awaited
+            .as_ref()
+            .is_some_and(|awaited| awaited.request == request)
+    }
+
+    /// Leaves these rows plain.
+    pub(crate) fn stop_awaiting_colors(&mut self) {
+        self.syntax.awaited = None;
+    }
+
+    /// Whether a worker is still colouring these rows.
+    #[cfg(test)]
+    pub(crate) fn awaits_colors(&self) -> bool {
+        self.syntax.awaited.is_some()
+    }
 }
 
 /// What the diff surface draws for one path and one comparison basis.
@@ -2192,6 +2271,63 @@ impl RenderedDiff {
         font: cosmic::iced::Font,
         cancellation: &CancellationToken,
     ) -> Self {
+        Self::build(content, cancellation, |before, after| {
+            build_document_diff(before, after, path, theme, font, cancellation)
+        })
+    }
+
+    /// [`Self::from_content`] without the colours, which
+    /// [`Self::colored`] adds.
+    pub(crate) fn plain(
+        content: DiffContent,
+        theme: crate::settings::SyntaxTheme,
+        font: cosmic::iced::Font,
+        cancellation: &CancellationToken,
+    ) -> Self {
+        Self::build(content, cancellation, |before, after| {
+            build_plain_diff(before.into(), after.into(), theme, font, cancellation)
+        })
+    }
+
+    /// This comparison with its text highlighted. `None` means cancellation.
+    pub(crate) fn colored(
+        &self,
+        path: &Path,
+        font: cosmic::iced::Font,
+        cancellation: &CancellationToken,
+    ) -> Option<Self> {
+        let Self::Text {
+            model,
+            old_label,
+            new_label,
+        } = self
+        else {
+            return Some(self.clone());
+        };
+        Some(Self::Text {
+            model: Arc::new(color_diff(model, path, font, cancellation)?),
+            old_label: old_label.clone(),
+            new_label: new_label.clone(),
+        })
+    }
+
+    /// This plain comparison, to be shown until `request` has coloured it.
+    /// `cancellation` is cancelled once nothing shows it any more.
+    pub(crate) fn awaiting_colors(mut self, request: u64, cancellation: CancellationToken) -> Self {
+        if let Self::Text { model, .. } = &mut self {
+            Arc::make_mut(model).syntax.awaited = Some(Arc::new(AwaitedColors {
+                request,
+                cancellation,
+            }));
+        }
+        self
+    }
+
+    fn build(
+        content: DiffContent,
+        cancellation: &CancellationToken,
+        rows: impl FnOnce(&str, &str) -> Option<DiffModel>,
+    ) -> Self {
         if cancellation.is_cancelled() {
             return Self::Error("repository operation cancelled".into());
         }
@@ -2210,16 +2346,11 @@ impl RenderedDiff {
                         new_label,
                     });
                 }
-                let mut model = match build_document_diff(
+                let Some(mut model) = rows(
                     old.text().unwrap_or_default(),
                     new.text().unwrap_or_default(),
-                    path,
-                    theme,
-                    font,
-                    cancellation,
-                ) {
-                    Some(model) => model,
-                    None => return Self::Error("repository operation cancelled".into()),
+                ) else {
+                    return Self::Error("repository operation cancelled".into());
                 };
                 model.absent = [
                     matches!(old, crate::repository::DiffSide::Absent),
@@ -2256,40 +2387,33 @@ pub fn load_repository_diff(
     font: cosmic::iced::Font,
     cancellation: &CancellationToken,
 ) -> RenderedDiff {
-    load_repository_diff_with(
+    match read_repository_diff(
         &RepositoryService::system("git"),
         worktree,
         relative_path,
         basis,
         previous_path,
-        theme,
-        font,
         cancellation,
-    )
+    ) {
+        Ok(content) => {
+            RenderedDiff::from_content(content, relative_path, theme, font, cancellation)
+        }
+        Err(error) => RenderedDiff::Error(error),
+    }
 }
 
-/// [`load_repository_diff`] read by `git`, such as a device's.
-#[allow(clippy::too_many_arguments)]
-pub fn load_repository_diff_with(
+/// Both sides of one path's comparison, read by `git`, such as a device's.
+pub(crate) fn read_repository_diff(
     git: &dyn crate::repository::PullRequestGit,
     worktree: &Path,
     relative_path: &Path,
     basis: &DiffBasis,
     previous_path: Option<&Path>,
-    theme: crate::settings::SyntaxTheme,
-    font: cosmic::iced::Font,
     cancellation: &CancellationToken,
-) -> RenderedDiff {
-    let request = match diff_request(worktree, relative_path, basis, previous_path) {
-        Ok(request) => request,
-        Err(error) => return RenderedDiff::Error(error),
-    };
-    match git.diff(&request, cancellation) {
-        Ok(content) => {
-            RenderedDiff::from_content(content, relative_path, theme, font, cancellation)
-        }
-        Err(error) => RenderedDiff::Error(error.to_string()),
-    }
+) -> Result<DiffContent, String> {
+    let request = diff_request(worktree, relative_path, basis, previous_path)?;
+    git.diff(&request, cancellation)
+        .map_err(|error| error.to_string())
 }
 
 /// The request for one path's comparison. `RepoPath` *is* the path

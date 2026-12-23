@@ -458,6 +458,7 @@ impl RepositoryRuntime {
     fn show_diff_row(&mut self, row: usize) -> Task<RepositoryAction> {
         // Finding a line supersedes a position still waiting to be placed.
         self.pending_diff_anchor = None;
+        self.pending_diff_source = None;
         let anchor = self.current_diff_viewport();
         self.reveal_diff_row(row);
         self.apply_diff_viewport(anchor);

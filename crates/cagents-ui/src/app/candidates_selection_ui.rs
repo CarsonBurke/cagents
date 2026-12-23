@@ -385,7 +385,7 @@ impl Cagents {
                     .worktrees()
                     .map(|(_, worktree, path)| (worktree, path))
                     .collect::<Vec<_>>();
-                rows.extend(self.worktree_deletion_rows(&worktrees, false));
+                rows.extend(self.listed_worktree_deletion_rows(&worktrees, count));
             }
         }
         let confirm = match (dialog.delete_worktrees && deletable > 0, count) {

@@ -308,11 +308,9 @@ async fn restored_editor_marks_uncommitted_lines_without_visiting_the_diff() {
         "the index baseline is read for the restored editor"
     );
     // The application drives the live-buffer comparison after every action.
+    // Git has just compared this very text.
     drop(runtime.working_diff_task(card));
-    runtime.working_diff.deadline = Some(Instant::now());
-    let ticket = runtime.working_diff.timer.expect("a comparison is due");
-    let task = runtime.start_working_diff(card, ticket);
-    settle(&mut runtime, task).await;
+    assert_eq!(runtime.working_diff.timer, None);
     assert!(runtime.working_annotations_current());
     assert_eq!(runtime.working_diff.additions, vec![1, 3]);
 }
@@ -1074,8 +1072,9 @@ fn equal_baseline_bytes_from_a_new_basis_request_cannot_accept_an_old_worker() {
             crate::diff_view::build_diff("old\n", "obsolete\n"),
         )))),
     ));
-    assert!(runtime.working_diff.applied.is_none());
     let current = runtime.diff_model().unwrap();
+    let (_, _, applied) = runtime.working_diff.applied.as_ref().unwrap();
+    assert!(Arc::ptr_eq(applied, &current.before));
     assert_eq!(
         current.inline_text(current.inline_rows.last().unwrap()),
         "new"
@@ -6271,6 +6270,73 @@ async fn entering_diff_holds_the_editor_line_until_stale_rows_rebuild() {
         assert!((runtime.viewports.editor.vertical - 2.0).abs() < 0.01);
         assert_eq!(runtime.viewports.editor.horizontal, 9.0);
     }
+}
+
+/// Colours arrive under a reader who has already scrolled, and only for the
+/// comparison that asked for them. Plain or not, those rows are the saved
+/// file's, so they are the live comparison until it is edited.
+#[test]
+fn colors_arriving_later_leave_a_shown_comparison_in_place() {
+    let card = CardId::new();
+    let before = (0..200)
+        .map(|line| format!("let line_{line} = {line};\n"))
+        .collect::<String>();
+    let after = before.replace("line_150 = 150", "line_150 = 151");
+    let (mut runtime, identity) = RepositoryRuntime::lsp_open_fixture(card, &after);
+    runtime.source_surface = SourceSurface::Diff;
+    let token = CancellationToken::new();
+    let plain = staged_text_diff(crate::diff_view::build_diff(&before, &after));
+    let colored = plain
+        .colored(Path::new("sample.rs"), Font::MONOSPACE, &token)
+        .expect("not cancelled");
+    let arrive = |runtime: &mut RepositoryRuntime, request| {
+        drop(runtime.update(RepositoryAction::DiffColored {
+            identity: identity.clone(),
+            basis: DiffBasis::IndexToWorktree,
+            request,
+            content: Some(Box::new(colored.clone())),
+        }));
+    };
+    runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(plain.awaiting_colors(4, token.clone())),
+    );
+    runtime.diff_viewport.offset = 90.0;
+    let rows = runtime
+        .diff_layout()
+        .unwrap()
+        .folded(DiffMode::Inline)
+        .clone();
+    drop(runtime.working_diff_task(card));
+    assert_eq!(runtime.working_diff.timer, None, "nothing to compare again");
+    assert!(runtime.working_model_current());
+    assert!(runtime.can_navigate_diff());
+    assert_eq!(runtime.working_diff.additions, vec![150]);
+
+    arrive(&mut runtime, 3);
+    assert!(runtime.diff_model().unwrap().awaits_colors());
+    arrive(&mut runtime, 4);
+    let shown = Arc::clone(runtime.shared_diff_model().unwrap());
+    assert!(!shown.awaits_colors());
+    assert!(!shown.syntax.line(false, Some(151), true).is_empty());
+    assert_eq!(runtime.diff_viewport.offset, 90.0);
+    assert_eq!(
+        runtime.diff_layout().unwrap().folded(DiffMode::Inline),
+        &rows
+    );
+    assert!(token.is_cancelled(), "nothing shows the plain rows");
+
+    drop(runtime.working_diff_task(card));
+    assert_eq!(runtime.working_diff.timer, None);
+    assert!(runtime.working_model_current());
+    runtime.source_surface = SourceSurface::Editor;
+    drop(runtime.update(RepositoryAction::EditorAction {
+        card,
+        action: text_editor::Action::Edit(text_editor::Edit::Insert('x')),
+    }));
+    drop(runtime.working_diff_task(card));
+    assert!(runtime.working_diff.timer.is_some());
+    assert!(!runtime.working_model_current());
 }
 
 #[test]
