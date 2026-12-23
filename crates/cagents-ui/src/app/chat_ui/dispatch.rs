@@ -3629,6 +3629,12 @@ impl Cagents {
                     runtime.dismiss_composer_note();
                 }
             }
+            Action::ChangeLimitWait(target, change) => {
+                return self.change_limit_wait(target, change);
+            }
+            Action::LimitWaitRead(target, asked, answer) => {
+                return self.limit_wait_read(target, &asked, answer);
+            }
             Action::SideQuestionSent(target, id, result) => {
                 return self.side_question_sent(target, id, result);
             }

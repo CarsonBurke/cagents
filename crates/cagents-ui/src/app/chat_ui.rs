@@ -183,6 +183,7 @@ mod flow_layout;
 mod frozen_source_tests;
 pub(super) mod images;
 mod kept_draft;
+mod limit_wait;
 use kept_draft::ConfirmedLoss;
 use revised::Revised;
 mod held_first_send;
@@ -4107,6 +4108,8 @@ pub(super) struct Runtime {
     pub(super) files_elsewhere: Option<String>,
     /// The usage limit stopping the conversation, as the daemon judges it.
     usage_limit: Option<crate::agent_execution::directory::UsageLimit>,
+    /// What the conversation waits for since one stopped it.
+    limit_wait: limit_wait::Waits,
     pub(super) limit_refresh_pending: bool,
     visible_limit_episode: Option<failure::LimitEpisode>,
     sign_in_check: Option<auth_recovery::Check>,

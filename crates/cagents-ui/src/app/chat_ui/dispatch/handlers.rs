@@ -394,8 +394,8 @@ impl Cagents {
                 let activity = runtime.observed_activity(state);
                 runtime.follow_snapshot(activity.state);
                 let previous = std::mem::replace(&mut runtime.usage_limit, handle.limit());
-                let reported_limit =
-                    previous != runtime.usage_limit && runtime.usage_limit.is_some();
+                let limit_moved = previous != runtime.usage_limit;
+                let reported_limit = limit_moved && runtime.usage_limit.is_some();
                 runtime.set_agent_addresses(handle.agent_addresses());
                 let limited = runtime.usage_limit.is_some();
                 let session = runtime.session.clone();
@@ -442,6 +442,11 @@ impl Cagents {
                     } else {
                         Task::none()
                     },
+                    if limit_moved {
+                        self.ask_limit_wait(target)
+                    } else {
+                        Task::none()
+                    },
                     self.list_chat_models(target.card),
                     self.resume_current_find(target, true),
                     // A command waiting for the turn a message
@@ -471,11 +476,16 @@ impl Cagents {
                 let reported_limit = limited && previous != runtime.usage_limit;
                 runtime.release_refused_send();
                 self.sidebar_state.set_card_limited(target.card, limited);
-                if reported_limit {
-                    self.refresh_alternates_for_limit(target)
-                } else {
-                    Task::none()
-                }
+                // The daemon tells of the same limit again when what the
+                // conversation waits for changes.
+                Task::batch([
+                    if reported_limit {
+                        self.refresh_alternates_for_limit(target)
+                    } else {
+                        Task::none()
+                    },
+                    self.ask_limit_wait(target),
+                ])
             }
             // A hidden conversation's row learns this way that it
             // will run again by itself, without its transcript.
