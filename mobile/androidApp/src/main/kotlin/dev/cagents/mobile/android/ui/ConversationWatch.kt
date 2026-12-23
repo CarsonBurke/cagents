@@ -231,6 +231,9 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
         }
     }
 
+    /** Whether the draft is to show although a decision waits, since something was just added to it. */
+    var showDraft by mutableStateOf(false)
+
     /**
      * Adds what other apps shared for this chat to the draft: the words after
      * any there, and the files as [attachFiles] does. A message on its way
@@ -240,7 +243,10 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
     fun addShared(context: Context, photoLimit: Int) {
         viewModelScope.launch {
             snapshotFlow { restored && !sending }.first { it }
-            vm.takeShared(session).forEach { add(context, it, photoLimit) }
+            vm.takeShared(session).forEach {
+                add(context, it, photoLimit)
+                showDraft = true
+            }
         }
     }
 

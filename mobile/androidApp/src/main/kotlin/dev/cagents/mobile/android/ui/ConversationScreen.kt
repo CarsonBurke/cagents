@@ -505,6 +505,12 @@ private fun BottomPanel(
     // Answered or withdrawn: the next decision opens as a sheet again.
     LaunchedEffect(requests.isEmpty()) { if (requests.isEmpty()) decisions.replying = false }
     val waiting by watch.limitWaits.state.collectAsStateWithLifecycle()
+    LaunchedEffect(watch.showDraft) {
+        if (watch.showDraft) {
+            decisions.replying = requests.isNotEmpty()
+            watch.showDraft = false
+        }
+    }
     val blocked = state.readOnly ?: when {
         conversation.ended != null -> "This conversation can't be followed right now."
         // A chat waits for usage without its agent, which the computer starts again.
