@@ -2096,6 +2096,11 @@ fn dispatch(
             .map_err(before)?;
         }
     }
+    if carry_on.is_none()
+        && mailbox::run_stays_unsaid(host, &registry, &request, session.id).map_err(before)?
+    {
+        return Err((State::Cancelled, UNDELIVERED_CANCELLATION.into()));
+    }
     // Once command submission begins an absent acknowledgement is ambiguous.
     // Only the adapter's exact correlated result may declare success.
     #[cfg(test)]

@@ -13,7 +13,7 @@ fn commit(digit: char) -> String {
 fn comment(id: &str, head: char, body: &str) -> Value {
     json!({
         "id": id, "body": body, "commit": {"oid": commit(head)},
-        "authorCanPushToRepository": true, "viewerDidAuthor": false,
+        "authorCanPushToRepository": true,
     })
 }
 
@@ -159,8 +159,10 @@ fn a_later_review_settles_one_that_asked_for_changes() {
 
 #[test]
 fn what_anyone_could_write_is_not_heeded() {
+    // Being the person's own makes no difference.
     let mut from_outside = record("outside", 'a', "changes needed", "Ann");
     from_outside["authorCanPushToRepository"] = json!(false);
+    from_outside["viewerDidAuthor"] = json!(true);
     let mut elsewhere = record("elsewhere", 'a', "changes needed", "Ann");
     elsewhere["commit"]["oid"] = json!(commit('b'));
     let quoted = format!(
@@ -168,14 +170,12 @@ fn what_anyone_could_write_is_not_heeded() {
         commit('a')
     );
     let ignored = [
-        from_outside.clone(),
+        from_outside,
         elsewhere,
         comment("quoted", 'a', &quoted),
         comment("prose", 'a', "Changes needed, I think."),
     ];
     assert!(stand(&ignored).is_empty());
-    from_outside["viewerDidAuthor"] = json!(true);
-    assert_eq!(stand(&[from_outside]), ["outside"]);
 }
 
 #[test]

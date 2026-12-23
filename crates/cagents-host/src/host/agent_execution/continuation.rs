@@ -1430,9 +1430,11 @@ fn refused_before_it_began(failure: Option<&str>) -> bool {
     failure.is_some_and(|failure| failure.starts_with(chat::CODEX_REFUSED_PREFIX))
 }
 
-/// The person interrupts `chat`, so what it was doing stays stopped.
+/// The person interrupts `chat`, so what it was doing stays stopped, and what
+/// cagents itself wrote to it stays unsaid.
 pub(in crate::host) fn interrupted(host: &SharedHost, chat: TerminalId) {
     super::super::unfinished::interrupted(host, chat);
+    mailbox::interrupted(host, chat);
     if let Some(courier) = host.services().mailbox() {
         courier
             .continuations()

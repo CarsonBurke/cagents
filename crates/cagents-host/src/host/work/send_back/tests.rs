@@ -497,6 +497,109 @@ fn an_agent_the_person_stopped_is_left_alone_after_a_restart_too() {
     assert!(fixture.message(7, Problem::Conflict).is_some());
 }
 
+/// What cagents wrote to it before the stop is not said later either, and
+/// stays the one time it was told.
+#[test]
+fn a_message_the_person_stopped_the_agent_before_is_never_given() {
+    let mut fixture = Fixture::new(conflicting());
+    let agent = fixture.handed_over();
+    fixture.look(61);
+    let state = |fixture: &Fixture| fixture.message(7, Problem::Conflict).unwrap().state;
+    assert_eq!(state(&fixture), MessageState::Pending);
+    let session = fixture.stops(agent);
+    assert_eq!(state(&fixture), MessageState::Read);
+
+    let chats = fixture.daemon.host.services().unfinished().unwrap();
+    let _ = chats.turn_started(session, 1, &BTreeSet::new());
+    fixture.list(70);
+    fixture.look(71);
+    assert_eq!(state(&fixture), MessageState::Read);
+    let name = "github.com/me/repo#7".to_owned();
+    let told = fixture
+        .daemon
+        .work
+        .store(|store| store.told(std::slice::from_ref(&name)))
+        .unwrap();
+    assert_eq!(told[&name].len(), 1);
+}
+
+/// An agent that works again reports to the one that started it, which would
+/// set that one to work.
+#[test]
+fn an_agent_whose_lead_the_person_stopped_is_left_alone() {
+    let mut fixture = Fixture::new(conflicting());
+    let (lead, above) = fixture.finished(SECOND, &Origin::User);
+    fixture.daemon.work.handed_over(lead);
+    let origin = Origin::Child {
+        parent: Lineage(above),
+    };
+    let (_, session) = fixture.finished(FIRST, &origin);
+    fixture.pushes(session, FIRST, "me", "fix/login");
+    fixture.stops(lead);
+    fixture.look(61);
+    assert_eq!(fixture.message(7, Problem::Conflict), None);
+    assert_eq!(fixture.row(7), Some(SendBack::AgentStopped));
+
+    let chats = fixture.daemon.host.services().unfinished().unwrap();
+    let _ = chats.turn_started(above, 1, &BTreeSet::new());
+    fixture.look(63);
+    let message = fixture.message(7, Problem::Conflict).unwrap();
+    assert_eq!(message.to.lineage, Some(Lineage(session)));
+}
+
+/// One message the mailbox can't read keeps cagents from saying more of its
+/// pull request, and of no other.
+#[test]
+fn a_damaged_message_holds_back_only_its_own_pull_request() {
+    let mut fixture = Fixture::new(conflicting());
+    let agent = fixture.handed_over();
+    let recipient = Lineage(fixture.agent_record(agent).session.unwrap().id());
+    let (other, session) = fixture.finished(SECOND, &Origin::User);
+    fixture.pushes(session, SECOND, "me", "fix/other");
+    fixture.daemon.work.handed_over(other);
+    fixture.list_all(
+        START,
+        vec![
+            opened(7, "fix/login", &conflicting()),
+            opened(8, "fix/other", &conflicting()),
+        ],
+    );
+    let message = Message {
+        id: begin(&fixture, "old", 30),
+        from: Party::cagents(),
+        to: Party {
+            lineage: Some(recipient),
+            ..Party::user()
+        },
+        reply_to: None,
+        body: "Pull request #7 conflicts with main".into(),
+        wait_until_ms: None,
+        state: MessageState::Pending,
+        created_ms: at(30),
+    };
+    let registry = agent_execution::registry(&fixture.daemon.host).unwrap();
+    let path = {
+        let mut registry = registry.lock().unwrap();
+        registry.keep_relayed_message(&message).unwrap();
+        registry.path().to_owned()
+    };
+    let changed = rusqlite::Connection::open(path)
+        .unwrap()
+        .execute(
+            "UPDATE messages SET reply_to = 'damaged', state = 'delivered' WHERE id = ?1",
+            [message.id.to_string()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    assert!(registry.lock().unwrap().message(message.id).is_err());
+
+    // Far enough apart that both would have been told.
+    fixture.look(61);
+    fixture.look(65);
+    assert_eq!(fixture.message(7, Problem::Conflict), None);
+    assert!(fixture.message(8, Problem::Conflict).is_some());
+}
+
 /// Without the record of its chats the daemon can't tell which were stopped.
 #[test]
 fn nobody_is_told_while_it_is_unknown_who_was_stopped() {

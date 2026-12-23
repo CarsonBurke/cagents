@@ -19,6 +19,7 @@ use super::{
         model::Registry,
         notifications,
         state::SharedHost,
+        unfinished,
     },
     Handle, Signal,
     holders::Sessions,
@@ -212,6 +213,8 @@ struct Watcher<E> {
     bases: HashMap<(String, String), (Instant, Option<BaseChecks>)>,
     /// Sends that came to nothing.
     tried: HashMap<String, Tried>,
+    /// Messages the mailbox can't read, which the log names once.
+    unreadable: BTreeSet<MessageId>,
 }
 
 struct Tried {
@@ -231,6 +234,7 @@ impl<E: ProcessExecutor> Watcher<E> {
             reviews: HashMap::new(),
             bases: HashMap::new(),
             tried: HashMap::new(),
+            unreadable: BTreeSet::new(),
         }
     }
 
@@ -242,7 +246,7 @@ impl<E: ProcessExecutor> Watcher<E> {
         host: &SharedHost,
         now_unix_ms: u64,
     ) -> Result<Option<Duration>, String> {
-        settle_sends(work, host)?;
+        let in_doubt = self.settle_sends(work, host)?;
         let handed_over = if (self.enabled)()? {
             work.store(|store| store.handed_over())
                 .ok_or("what was handed over could not be read")?
@@ -263,7 +267,8 @@ impl<E: ProcessExecutor> Watcher<E> {
             work.store(|store| store.forget_sends(now_unix_ms.saturating_sub(KEPT)));
         }
         let registry = agent_execution::registry(host)?;
-        let candidates = candidates(work, host, &registry, &handed_over)?;
+        let mut candidates = candidates(work, host, &registry, &handed_over)?;
+        candidates.retain(|candidate| !in_doubt.contains(&candidate.name()));
         let names: BTreeSet<_> = candidates.iter().map(Candidate::name).collect();
         self.reviews.retain(|name, _| names.contains(name));
         self.bases.retain(|(name, _), _| names.contains(name));
@@ -304,6 +309,51 @@ impl<E: ProcessExecutor> Watcher<E> {
         }
         work.show(shown);
         Ok(next)
+    }
+
+    /// Finds out what became of sends that were written down and then cut
+    /// short, as by a restart. One the mailbox has was sent. Any other told
+    /// nobody, so it is taken back, and its problem decided about like any
+    /// other from there. Returns the pull requests of those the mailbox can't
+    /// say either of, about which nothing is sent.
+    fn settle_sends(
+        &mut self,
+        work: &Handle,
+        host: &SharedHost,
+    ) -> Result<BTreeSet<String>, String> {
+        let left = work
+            .store(|store| store.unposted())
+            .ok_or("what was not posted could not be read")?;
+        let mut in_doubt = BTreeSet::new();
+        if left.is_empty() {
+            return Ok(in_doubt);
+        }
+        let registry = agent_execution::registry(host)?;
+        for (message, pull_request) in left {
+            let kept = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .message(message);
+            let kept = match kept {
+                Ok(kept) => kept.is_some(),
+                Err(error) => {
+                    if self.unreadable.insert(message) {
+                        tracing::warn!(%error, %message, %pull_request, "a message can't be read, so nothing more is sent about its pull request");
+                    }
+                    in_doubt.insert(pull_request);
+                    continue;
+                }
+            };
+            work.store(|store| {
+                if kept {
+                    store.posted(message)
+                } else {
+                    store.withdraw(message)
+                }
+            })
+            .ok_or("what became of a send could not be written down")?;
+        }
+        Ok(in_doubt)
     }
 
     /// Decides about one pull request and tells its agent what it is to be
@@ -562,21 +612,25 @@ impl<E: ProcessExecutor> Watcher<E> {
             }
             None => return Ok(Readiness::Wait(None)),
         };
-        // Without that record nothing says whether the person stopped it.
-        let Some(unfinished) = host.services().unfinished() else {
-            return Ok(Readiness::Wait(None));
-        };
-        let (mut sessions_of_it, is_unverified) = {
+        let is_unverified = {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            (
-                registry.notice_predecessors(session)?,
-                registry.agent_has_unverified_run(agent.id)?,
-            )
+            // One that works again can report to those above it, and so set
+            // to work one the person stopped. A closed one stays closed.
+            for (lineage, agent) in chain {
+                let Some(session) = &agent.session else {
+                    continue;
+                };
+                if agent.closed || sessions.standing_of(*lineage) == Standing::Closed {
+                    continue;
+                }
+                match unfinished::is_halted(host, &registry, session.id())? {
+                    Some(false) => {}
+                    Some(true) => return Ok(Readiness::NeedsYou(SendBack::AgentStopped)),
+                    None => return Ok(Readiness::Wait(None)),
+                }
+            }
+            registry.agent_has_unverified_run(agent.id)?
         };
-        sessions_of_it.insert(session);
-        if unfinished.is_halted(&sessions_of_it) {
-            return Ok(Readiness::NeedsYou(SendBack::AgentStopped));
-        }
         if is_unverified {
             return Ok(Readiness::NeedsYou(SendBack::AgentCutOff));
         }
@@ -741,35 +795,6 @@ fn post(
     Ok(())
 }
 
-/// Finds out what became of sends that were written down and then cut short,
-/// as by a restart. One the mailbox has was sent. Any other told nobody, so it
-/// is taken back, and its problem decided about like any other from there.
-fn settle_sends(work: &Handle, host: &SharedHost) -> Result<(), String> {
-    let left = work
-        .store(|store| store.unposted())
-        .ok_or("what was not posted could not be read")?;
-    if left.is_empty() {
-        return Ok(());
-    }
-    let registry = agent_execution::registry(host)?;
-    for message in left {
-        let kept = registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .message(message)?
-            .is_some();
-        work.store(|store| {
-            if kept {
-                store.posted(message)
-            } else {
-                store.withdraw(message)
-            }
-        })
-        .ok_or("what became of a send could not be written down")?;
-    }
-    Ok(())
-}
-
 /// The ID of the message that tells of `problems` at `head`: the same however
 /// often it is made, so that the mailbox keeps it once.
 fn message_id(pull_request: &str, head: &str, problems: &BTreeSet<Problem>) -> MessageId {
@@ -787,8 +812,8 @@ fn message_id(pull_request: &str, head: &str, problems: &BTreeSet<Problem>) -> M
     MessageId::from_uuid(uuid::Builder::from_custom_bytes(bytes).into_uuid())
 }
 
-/// The open pull requests, without drafts, whose holder is certain and works for the person on
-/// something they handed over.
+/// The open pull requests to look after: no drafts, and only those whose
+/// holder is certain and works on something the person handed over.
 fn candidates(
     work: &Handle,
     host: &SharedHost,

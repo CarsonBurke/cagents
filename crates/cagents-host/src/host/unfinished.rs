@@ -903,6 +903,21 @@ pub(super) fn interrupted(host: &HostLock, chat: TerminalId) {
     }
 }
 
+/// Whether the person interrupted the conversation `session` carries on, and
+/// it has not gone on since. `None` without a record, which leaves it unknown.
+pub(super) fn is_halted(
+    host: &HostLock,
+    registry: &super::model::Registry,
+    session: TerminalId,
+) -> Result<Option<bool>, String> {
+    let Some(unfinished) = host.services().unfinished() else {
+        return Ok(None);
+    };
+    let mut sessions = registry.notice_predecessors(session)?;
+    sessions.insert(session);
+    Ok(Some(unfinished.is_halted(&sessions)))
+}
+
 /// Someone asks `chat`, which `handle` drives, to stop what it is doing, by
 /// `interrupt`. The chat is
 /// told of it first, since its provider may end with its turn. A stop that was
