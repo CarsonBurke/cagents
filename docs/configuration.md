@@ -346,7 +346,7 @@ floating_width = 280.0  # floating over a pane too narrow to dock it
 
 A pane between two of these sizes gets a width between theirs, and one 1900
 pixels or wider gets `inspector_width`. Double-clicking the edge removes what
-was chosen for panes of that size. Choosing a width in Settings also narrows the
+was chosen for panes of that size. Lowering the width in Settings also narrows the
 inspectors dragged wider than it, while a later drag can go past it in a
 narrower pane.
 

@@ -314,7 +314,7 @@ fn ignored_in_the_way<E: ProcessExecutor>(
     )?;
     let mut added = added.stdout;
     if how == PullHow::Merge {
-        added = changed_since_merge_bases(repository, worktree, upstream, added, cancellation)?;
+        added = changed_since_merge_base(repository, worktree, upstream, added, cancellation)?;
     }
     if how == PullHow::Rebase {
         // Its commits are applied one by one, and a file that one of them
@@ -385,9 +385,10 @@ fn ignored_in_the_way<E: ProcessExecutor>(
 }
 
 /// Those of `added`, files `upstream` has and HEAD doesn't, that a merge
-/// writes. One that is the same in every merge base is gone because this side
-/// removed or stopped tracking it, which the merge keeps.
-fn changed_since_merge_bases<E: ProcessExecutor>(
+/// writes. One that is the same in the merge base is gone because this side
+/// removed or stopped tracking it, which the merge keeps. Git merges several
+/// merge bases into one that no commit holds, so all of them count then.
+fn changed_since_merge_base<E: ProcessExecutor>(
     repository: &RepositoryService<E>,
     worktree: &Path,
     upstream: &str,
@@ -403,29 +404,31 @@ fn changed_since_merge_bases<E: ProcessExecutor>(
     if !bases.success {
         return Ok(added);
     }
-    let mut changed = BTreeSet::new();
-    for base in String::from_utf8_lossy(&bases.stdout).split_whitespace() {
-        let listed = repository.run_checked(
-            &repository.git_literal_read(
-                worktree,
-                [
-                    "diff-tree",
-                    "-r",
-                    "-z",
-                    "--name-only",
-                    "--no-renames",
-                    base,
-                    upstream,
-                ],
-            ),
-            cancellation,
-        )?;
-        changed.extend(listed.stdout.split(|byte| *byte == 0).map(<[u8]>::to_vec));
-    }
+    let bases = String::from_utf8_lossy(&bases.stdout);
+    let mut bases = bases.split_whitespace();
+    let (Some(base), None) = (bases.next(), bases.next()) else {
+        return Ok(added);
+    };
+    let listed = repository.run_checked(
+        &repository.git_literal_read(
+            worktree,
+            [
+                "diff-tree",
+                "-r",
+                "-z",
+                "--name-only",
+                "--no-renames",
+                base,
+                upstream,
+            ],
+        ),
+        cancellation,
+    )?;
+    let changed: BTreeSet<_> = listed.stdout.split(|byte| *byte == 0).collect();
     let mut written = Vec::with_capacity(added.len());
     for name in added
         .split(|byte| *byte == 0)
-        .filter(|name| changed.contains(*name))
+        .filter(|name| changed.contains(name))
     {
         written.extend_from_slice(name);
         written.push(0);

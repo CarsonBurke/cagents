@@ -1504,11 +1504,14 @@ pub fn settings_update(
         SettingsField::InspectorWidth => value
             .parse::<f32>()
             .map(|width| {
+                let before = next.inspector_width;
                 next.inspector_width =
                     width.clamp(design::INSPECTOR_MIN_WIDTH, design::INSPECTOR_MAX_WIDTH);
-                // Chosen here it is the widest anywhere, so it also narrows
-                // an inspector dragged wider in a narrower pane.
-                next.inspector_fit = next.inspector_fit.at_most(next.inspector_width);
+                // Lowered here, it also narrows an inspector dragged wider in
+                // a narrower pane.
+                if next.inspector_width < before {
+                    next.inspector_fit = next.inspector_fit.at_most(next.inspector_width);
+                }
             })
             .map_err(|_| format!("{} must be a number.", field.label())),
         SettingsField::NotifyMergedWorktrees => value
