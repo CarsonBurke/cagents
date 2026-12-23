@@ -163,7 +163,10 @@ shift
 [ -n "$host" ] || die 'name the host with --remote or CAGENTS_EVIDENCE_REMOTE' 2
 [[ $host =~ ^[A-Za-z0-9][A-Za-z0-9._@-]*$ ]] || die "unsupported host name: $host" 2
 [ -n "$task" ] || die 'name a task directory with --task or CAGENTS_EVIDENCE_TASK' 2
-[ -z "${CAGENTS_EVIDENCE_NATIVE_SLOTS:-}" ] || /usr/bin/python3 -I "$tool_root/scripts/native_slots.py" count >/dev/null || exit 2
+# Refused here before anything is built; stop and cancel work whatever it says.
+case $command in
+    start | pair | status) /usr/bin/python3 -I "$tool_root/scripts/native_slots.py" count >/dev/null || exit 2 ;;
+esac
 case $task in
     '~') task=$HOME ;;
     '~/'*) task=$HOME/${task#'~/'} ;;

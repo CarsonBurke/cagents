@@ -165,8 +165,11 @@ class NativeSlots(unittest.TestCase):
 
     def test_checkouts_with_three_and_five_slots_share_one_line(self) -> None:
         # The first three fill the slots both know, whichever they are from.
-        shared = [self.take(3), self.take(5), self.take(3)]
-        self.assertEqual({self.outcome(taker) for taker in shared}, {"slot 0", "slot 1", "slot 2"})
+        # One at a time: a newer one that met another in line would take slot 3.
+        shared = []
+        for index, slots in enumerate((3, 5, 3)):
+            shared.append(self.take(slots))
+            self.assertEqual(self.outcome(shared[-1]), f"slot {index}")
         # An older checkout at the head doesn't hide the newer slots.
         older = self.take(3)
         self.queued(1)

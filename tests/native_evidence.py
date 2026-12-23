@@ -4674,6 +4674,7 @@ class RemoteEvidence(unittest.TestCase):
         refused = self.run_tool("status", extra={name: "9"}, check=False)
         self.assertEqual(refused.returncode, 2)
         self.assertIn(f"{name} must be a whole number from 1 to 8", refused.stderr)
+        self.run_tool("stop", extra={name: "9"})
 
     def test_shots_come_back_with_their_manifest(self) -> None:
         checkout = self.checkout("after", {"src.rs": "\n"})

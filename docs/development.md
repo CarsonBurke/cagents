@@ -3663,7 +3663,9 @@ harness, it provides:
   rehearsals' desktops take the same slots, and tools from before slots wait
   for slot 0 alone. Older checkouts, which know only slots 0 to 2, wait in the
   same line, and newer ones take slots 3 and up from anywhere in it. `status`
-  shows which slots are held.
+  shows which slots are held, of those its checkout knows. Set a lower number
+  only for a private lock: at the head of the shared line, such a waiter keeps
+  the slots it won't take from those behind it.
   Sessions share the processors with each other and with builds, so a
   measurement of time should record what else was running: the slots `status`
   shows held and `uptime`, before and after. Compare sides taken under a similar load.
