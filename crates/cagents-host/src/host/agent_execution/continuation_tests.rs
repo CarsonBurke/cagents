@@ -2602,9 +2602,13 @@ impl LimitedAgent {
         let run = self.submit("USAGE_LIMIT");
         eventually("the run waiting", || {
             self.chat.scan();
-            self.chat
-                .wait()
-                .is_some_and(|wait| wait.run == Some(run) && wait.waits_for.is_some())
+            // The wait is written before the look for an account that found
+            // none is over, and until then nobody can have it start.
+            !self.chat.continuations().continuations().moving()
+                && self
+                    .chat
+                    .wait()
+                    .is_some_and(|wait| wait.run == Some(run) && wait.waits_for.is_some())
         });
         assert!(self.is_held(run));
         run
