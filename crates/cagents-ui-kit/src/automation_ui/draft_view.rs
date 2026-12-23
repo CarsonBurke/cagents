@@ -106,18 +106,15 @@ impl Draft {
         ])
         .spacing(space::S)
         .width(Length::Fill);
-        let triggers: Vec<&str> = if self.stewards_candidates() {
-            let mut options = TRIGGERS.to_vec();
-            options.push("When candidates are queued");
-            options
-        } else {
-            TRIGGERS.to_vec()
-        };
         let mut schedule = widget::column::with_children(vec![
             crate::design::caption("Starts").into(),
-            crate::ui_controls::field::select(triggers, Some(self.trigger), Action::Trigger)
-                .name("Starts")
-                .into(),
+            crate::ui_controls::field::select(
+                TRIGGERS.to_vec(),
+                Some(self.trigger),
+                Action::Trigger,
+            )
+            .name("Starts")
+            .into(),
         ])
         .spacing(space::S)
         .width(Length::Fill);
@@ -134,20 +131,6 @@ impl Draft {
                 )
                 .push(crate::design::caption(
                     "Runs once for each merged pull request that came from a worktree, unless its branch has moved since. The agent is told which pull request and worktree. With no window open, a run can start up to ten minutes after the merge.",
-                ));
-        } else if self.stewards_candidates() {
-            schedule = schedule
-                .push(crate::design::caption("Which candidates"))
-                .push(
-                    crate::ui_controls::field::select(
-                        SCOPES.iter().map(|scope| scope.label()).collect::<Vec<_>>(),
-                        SCOPES.iter().position(|scope| *scope == self.scope),
-                        Action::Scope,
-                    )
-                    .name("Which candidates"),
-                )
-                .push(crate::design::caption(
-                    "Works through queued candidates one at a time, each in a new chat in the candidate's own worktree, even with every window closed.",
                 ));
         } else if self.answers_prompts() {
             schedule = schedule
@@ -193,40 +176,36 @@ impl Draft {
             .spacing(space::S)
             .width(Length::Fill)
             .push(crate::design::horizontal_rule());
-        // A steward works in each candidate's own worktree, so it always
-        // starts anew.
-        if !self.stewards_candidates() {
-            let (same, otherwise) = match self.surface {
-                Surface::Chat => (
-                    "Continue in the same chat",
-                    "Otherwise each run starts a new chat. If you take over the chat, the next run starts a new one too.",
-                ),
-                Surface::Terminal => (
-                    "Continue in the same terminal",
-                    "Otherwise each run starts a new terminal. Runs don't continue in an agent you have taken over.",
-                ),
-            };
+        let (same, otherwise) = match self.surface {
+            Surface::Chat => (
+                "Continue in the same chat",
+                "Otherwise each run starts a new chat. If you take over the chat, the next run starts a new one too.",
+            ),
+            Surface::Terminal => (
+                "Continue in the same terminal",
+                "Otherwise each run starts a new terminal. Runs don't continue in an agent you have taken over.",
+            ),
+        };
+        runs = runs
+            .push(
+                crate::ui_controls::field::checkbox(self.reuse)
+                    .label(same)
+                    .on_toggle(Action::Reuse),
+            )
+            .push(crate::design::caption(otherwise));
+        if self.reuse {
+            let times = self.reuse_times();
+            let chosen = times.iter().position(|time| *time == self.reuse_minutes);
             runs = runs
+                .push(crate::design::caption("Start over when idle for"))
                 .push(
-                    crate::ui_controls::field::checkbox(self.reuse)
-                        .label(same)
-                        .on_toggle(Action::Reuse),
-                )
-                .push(crate::design::caption(otherwise));
-            if self.reuse {
-                let times = self.reuse_times();
-                let chosen = times.iter().position(|time| *time == self.reuse_minutes);
-                runs = runs
-                    .push(crate::design::caption("Start over when idle for"))
-                    .push(
-                        crate::ui_controls::field::select(
-                            times.into_iter().map(reuse_time_label).collect::<Vec<_>>(),
-                            chosen,
-                            Action::ReuseTime,
-                        )
-                        .name("Start over when idle for"),
-                    );
-            }
+                    crate::ui_controls::field::select(
+                        times.into_iter().map(reuse_time_label).collect::<Vec<_>>(),
+                        chosen,
+                        Action::ReuseTime,
+                    )
+                    .name("Start over when idle for"),
+                );
         }
         runs = runs
             .push(
@@ -331,9 +310,7 @@ impl Draft {
                 .into(),
             ])
             .spacing(space::S);
-            // Git checks a steward's candidates itself.
-            if !self.stewards_candidates() {
-                advanced = advanced
+            advanced = advanced
                     .push(crate::design::horizontal_rule())
                     .push(
                         crate::ui_controls::field::checkbox(self.precheck)
@@ -343,21 +320,20 @@ impl Draft {
                     .push(crate::design::caption(
                         "If the command fails, the agent isn't started. It runs in the project or worktree.",
                     ));
-                if self.precheck {
-                    advanced = advanced
-                        .push(
-                            crate::ui_controls::field::editor("Command to run first", &self.shell)
-                                .on_action(Action::Shell)
-                                .on_cursor(Action::ShellCursor)
-                                .height(120),
-                        )
-                        .push(input(
-                            "Stop the command after this many seconds",
-                            "30",
-                            &self.timeout,
-                            Field::Timeout,
-                        ));
-                }
+            if self.precheck {
+                advanced = advanced
+                    .push(
+                        crate::ui_controls::field::editor("Command to run first", &self.shell)
+                            .on_action(Action::Shell)
+                            .on_cursor(Action::ShellCursor)
+                            .height(120),
+                    )
+                    .push(input(
+                        "Stop the command after this many seconds",
+                        "30",
+                        &self.timeout,
+                        Field::Timeout,
+                    ));
             }
             fields = fields.push(form_section(
                 "More",
@@ -374,8 +350,6 @@ impl Draft {
             "Requests made during a run wait for the next."
         } else if self.runs_on_merges() {
             "A merge during a run waits for it to finish."
-        } else if self.stewards_candidates() {
-            "Candidates wait their turn, in order."
         } else {
             "A run is skipped if the one before is still going, or if it's missed by more than 15 minutes."
         };
