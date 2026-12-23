@@ -84,6 +84,11 @@ impl OwedModes {
         })
     }
 
+    /// Whether someone holds the mode of `conversation` now.
+    pub(super) fn is_held(&self, conversation: &str) -> bool {
+        self.state().held.contains(conversation)
+    }
+
     /// Takes up what an earlier daemon, or an earlier connection, saved in
     /// `registry`.
     pub(in crate::host) fn load(&self, registry: &Registry) -> Result<(), String> {

@@ -629,7 +629,7 @@ pub(in crate::host) fn notify_chat_changed(
             added_request_id,
             Some(stream.session.launch.recipe.working_directory.as_path()),
         );
-        let actor_gen = stream.handle.resident_generation();
+        let actor_gen = stream.handle.seen_generation();
         let (state, background) = if has_pending {
             (ActivityState::Approval, None)
         } else {

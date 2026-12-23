@@ -4,18 +4,25 @@ import android.app.Application
 import android.util.Log
 import dev.cagents.mobile.android.data.ConnectionSettings
 import dev.cagents.mobile.android.push.AgentNotifications
+import dev.cagents.mobile.android.push.PushComputer
 import dev.cagents.mobile.android.push.PushRegistrar
 import dev.cagents.mobile.android.push.PushStore
+import dev.cagents.mobile.android.push.UnifiedPushDistributor
 import dev.cagents.mobile.android.ssh.HostKeyStore
 import dev.cagents.mobile.android.ssh.PhoneKey
 import dev.cagents.mobile.android.ssh.SshBridgeTransport
+import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.ControllerConfig
 import dev.cagents.mobile.client.RemoteController
+import dev.cagents.mobile.protocol.Call
+import dev.cagents.mobile.protocol.Welcome
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -55,7 +62,23 @@ class ComputerLink(
     )
 
     /** Notifications' registration with the push distributor and the computer. */
-    val push = PushRegistrar(app, scope, pushStore, notifications, settings, controller)
+    val push = PushRegistrar(
+        scope,
+        pushStore,
+        settings,
+        computer = object : PushComputer {
+            override val welcome: Flow<Welcome?> =
+                controller.state.map { state -> state.welcome.takeIf { state.connection == ConnectionState.Connected } }
+
+            override suspend fun register(challenge: String, request: Call.RegisterPush) = controller.registerPush(challenge, request)
+
+            override suspend fun unregister(challenge: String, request: Call.UnregisterPush) = controller.unregisterPush(challenge, request)
+        },
+        distributor = UnifiedPushDistributor(app),
+        phoneKey = { PhoneKey.get(app) },
+        mayNotify = { notifications.allowed },
+        turnedOff = { notifications.clear(id) },
+    )
 
     /** What to call it. */
     val name: String get() = settings.value.label
@@ -97,6 +120,10 @@ class ComputerLink(
     suspend fun end() {
         try {
             withTimeoutOrNull(LEAVING) { push.leave() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: RuntimeException) {
+            Log.w("cagents-push", "Couldn't let the push registration go", e)
         } finally {
             controller.stop()
             scope.cancel()

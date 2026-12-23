@@ -9,7 +9,8 @@
 //!
 //! A copy is named by the file's upload, size and digest, which are the
 //! phone's own claims and hold no path. It goes once a message has the file,
-//! once the phone drops it, or after [`KEPT_FOR`].
+//! once the phone drops it, or, older than [`KEPT_FOR`], when a phone next
+//! connects or first sends a file on its connection ([`Partials::prune`]).
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -22,7 +23,7 @@ use std::{
 use cagents_mobile_api as api;
 use uuid::Uuid;
 
-/// How long a file may wait for its phone to come back. Its message is a
+/// How long a file may surely wait for its phone to come back. Its message is a
 /// draft there meanwhile, which can always send it whole again.
 const KEPT_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 

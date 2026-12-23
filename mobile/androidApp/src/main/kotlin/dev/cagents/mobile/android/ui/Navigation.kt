@@ -274,6 +274,7 @@ class Navigator(
         when {
             stack.size > 1 -> {
                 stack.removeAt(stack.lastIndex)
+                returnFocus.computer = (top as? ComputerKey)?.computer
                 when (top) {
                     is ConversationRoute -> returnFocus.row = top.session
                     is WorkItemRoute -> returnFocus.row = top.item

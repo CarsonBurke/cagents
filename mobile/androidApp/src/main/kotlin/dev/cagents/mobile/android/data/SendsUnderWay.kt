@@ -1,5 +1,6 @@
 package dev.cagents.mobile.android.data
 
+import dev.cagents.mobile.protocol.ImageAttachment
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -8,6 +9,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import java.security.MessageDigest
 
 /** A message the person sent, kept until what became of it is known. */
 @Serializable
@@ -19,7 +21,8 @@ data class SentMessage(
     /** What the chat was called. */
     val chat: String,
     val text: String,
-    val photos: Int = 0,
+    /** The digest of each photo that went with it, as [photoDigest] gives it. */
+    val photos: List<String> = emptyList(),
     val files: List<DraftFile> = emptyList(),
     val at: Long = 0,
     /** Set right before the message itself goes. Until then, as while its files do, it certainly hasn't been sent. */
@@ -27,9 +30,15 @@ data class SentMessage(
     /** Whether the person has been told, on opening the app, that it may not have arrived. */
     val told: Boolean = false,
 ) {
-    /** Whether [draft] is this message, unchanged since. */
-    fun isOf(draft: Draft): Boolean = draft.text == text && draft.images.size == photos && draft.files == files
+    /** Whether [draft] is this message, unchanged since. Digests its photos: call it off the main thread. */
+    fun isOf(draft: Draft): Boolean = draft.text.trim() == text.trim() && draft.files == files &&
+        draft.images.size == photos.size && draft.images.map(::photoDigest) == photos
 }
+
+/** Tells [photo] from any other. */
+fun photoDigest(photo: ImageAttachment): String = MessageDigest.getInstance("SHA-256")
+    .digest(photo.pngBase64.toByteArray())
+    .joinToString("") { "%02x".format(it) }
 
 /** A message went to [service], which can say what became of it; null when the computer can't. */
 @Serializable

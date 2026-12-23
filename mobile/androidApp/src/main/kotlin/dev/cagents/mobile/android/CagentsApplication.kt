@@ -89,6 +89,9 @@ class AppGraph(private val app: Application) {
 
     /** Conversations the app's own notifications ask to open. */
     val conversationLinks = ConversationLinks { computers.byId(it) != null }
+
+    /** What other apps shared, until it is in a chat's message. */
+    val sharedIn = SharedIn()
     val attentionPrefs = PreferencesSetStore(app.getSharedPreferences("attention", Context.MODE_PRIVATE))
     val agentNotifications: AgentNotifications = AgentNotifications(
         app,
@@ -107,7 +110,7 @@ class AppGraph(private val app: Application) {
     }
 
     private fun follow(settings: ConnectionSettings): ComputerLink {
-        val store = PushStore(app, settings.pushFile)
+        val store = PushStore(app.getSharedPreferences(settings.pushFile, Context.MODE_PRIVATE))
         return ComputerLink(app, scope, settings, hostKeys, store, agentNotifications) { name ->
             computers.update { it.naming(settings.key, name) }
         }
@@ -130,6 +133,8 @@ class AppGraph(private val app: Application) {
         hostKeys.forget(gone.hostKeyIds)
         scope.launch {
             link.end()
+            // Paired again meanwhile, it has its own of these.
+            if (computers.byId(gone.computerId) != null) return@launch
             // By now nothing that ran for it can write any of it again.
             starts.forgetAll(gone.computerId)
             for (file in listOf("attention", "agents", "settled", "started-in", "moves")) {

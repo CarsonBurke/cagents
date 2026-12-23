@@ -35,6 +35,9 @@ class EscapeKey {
 class ReturnFocus {
     /** The row's key: the session or channel place it opens. */
     var row: String? by mutableStateOf(null)
+
+    /** The computer it is on, by its ID: another's row may have the same key. */
+    var computer: String? = null
 }
 
 val LocalReturnFocus = staticCompositionLocalOf { ReturnFocus() }
@@ -42,12 +45,13 @@ val LocalReturnFocus = staticCompositionLocalOf { ReturnFocus() }
 /**
  * Focuses the row that opens [row] when Esc has just closed it, so a
  * keyboard user carries on from the item they had open. Place it before
- * the row's clickable, whose focus it requests.
+ * the row's clickable, whose focus it requests. [computer] says whose row
+ * it is in a list of several computers'.
  */
 @Composable
-internal fun returnFocusTo(row: String): Modifier {
+internal fun returnFocusTo(row: String, computer: String? = null): Modifier {
     val returning = LocalReturnFocus.current
-    if (returning.row != row) return Modifier
+    if (returning.row != row || (computer != null && returning.computer != computer)) return Modifier
     val requester = remember { FocusRequester() }
     LaunchedEffect(requester) {
         runCatching { requester.requestFocus() }

@@ -88,7 +88,7 @@ import kotlin.time.TimeSource
 data class Selected(val computer: String, val session: String)
 
 /** One of the computers in the list, with what its cards need of it. */
-private class Listed(val vm: MainViewModel, val standing: Standing, val channels: Map<String, String>, val named: Boolean) {
+private data class Listed(val vm: MainViewModel, val standing: Standing, val channels: Map<String, String>, val named: Boolean) {
     val live: Boolean get() = standing.link.live
 }
 
@@ -187,7 +187,8 @@ private fun AttentionList(
     room: Dp,
     padding: PaddingValues,
 ) {
-    val away = merged.away.mapNotNull { listed[it.id] }
+    // As the merged list has them, so no card is in it twice while the two are a moment apart.
+    val away = merged.away.mapNotNull { one -> listed[one.id]?.copy(standing = one) }
     // Of the ones that may still answer; the only computer's own page says how it stands.
     val connecting = if (several) listed.values.filter { !it.standing.away && !it.standing.link.loaded } else emptyList()
     if (merged.needsYou.isEmpty() && merged.failed.isEmpty() && merged.finished.isEmpty() && away.isEmpty() && connecting.isEmpty()) {
@@ -554,7 +555,7 @@ private fun AttentionCard(
         .fillMaxWidth()
         .clearOfSides()
         .padding(horizontal = 12.dp, vertical = 4.dp)
-        .then(target?.let { returnFocusTo(it) } ?: Modifier)
+        .then(target?.let { returnFocusTo(it, vm.id) } ?: Modifier)
         .semantics { this.selected = selected }
     // A card with nothing to open on the phone isn't a button.
     when {

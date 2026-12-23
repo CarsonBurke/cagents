@@ -247,12 +247,7 @@ fun ComputerScreen(
             title = { Text("Remove $name?") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    unsent?.takeIf { it > 0 }?.let {
-                        Text(
-                            if (it == 1) "1 message you wrote and didn’t send is deleted." else "$it messages you wrote and didn’t send are deleted.",
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    }
+                    UnsentGoes(unsent)
                     Text("This phone forgets $name and stops its notifications. Nothing changes on $name, and its agents go on.")
                     Text("$name still lets this phone in until you remove it there too: click the phone icon in the status bar.")
                 }
@@ -270,6 +265,16 @@ fun ComputerScreen(
             dismissButton = { TextButton(onClick = { removing = false }) { Text("Cancel") } },
         )
     }
+}
+
+/** That [unsent] messages, once counted, go with the computer they were written for. */
+@Composable
+internal fun UnsentGoes(unsent: Int?) {
+    if (unsent == null || unsent == 0) return
+    Text(
+        if (unsent == 1) "1 message you wrote and didn’t send is deleted." else "$unsent messages you wrote and didn’t send are deleted.",
+        color = MaterialTheme.colorScheme.error,
+    )
 }
 
 /** What to call the computer [now], on this phone alone. */
@@ -377,11 +382,37 @@ fun ConnectionScreen(app: AppViewModel, vm: MainViewModel?, snackbar: SnackbarHo
             TextButton(onClick = { edited = form.copy(advanced = true) }) { Text("Advanced") }
         }
 
+        val save = {
+            app.save(draft, vm?.id)
+            onSaved()
+        }
+        // Another account there is another computer to the phone, and what it keeps for this one goes.
+        var replacing by rememberSaveable { mutableStateOf(false) }
+        if (replacing && vm != null) {
+            val unsent by produceState<Int?>(null, vm) { value = app.unsent(vm.id) }
+            AlertDialog(
+                onDismissRequest = { replacing = false },
+                title = { Text("Start afresh with ${saved.label}?") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        UnsentGoes(unsent)
+                        Text("With another user or command, this phone takes it for another computer and forgets what it kept for this one. Turn on its notifications again if you want them.")
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            replacing = false
+                            save()
+                        },
+                        enabled = unsent != null,
+                    ) { Text("Save and reconnect") }
+                },
+                dismissButton = { TextButton(onClick = { replacing = false }) { Text("Cancel") } },
+            )
+        }
         Button(
-            onClick = {
-                app.save(draft, vm?.id)
-                onSaved()
-            },
+            onClick = { if (vm != null && app.replaces(draft, vm.id)) replacing = true else save() },
             enabled = draft.isComplete && (form.changed || vm == null),
             modifier = Modifier.fillMaxWidth().height(48.dp),
         ) { Text(if (vm == null) "Connect" else "Save and reconnect") }
@@ -693,10 +724,14 @@ private fun NotificationsSection(push: PushRegistrar) {
                     PushStatus.Blocked -> "Notifications are blocked in system settings"
                     PushStatus.Refused -> "Your computer didn't accept this phone. Pair it again to turn this on."
                     PushStatus.Failed -> "Your computer couldn't turn this on. It tries again when cagents next connects."
+                    PushStatus.Unsuitable -> "Your computer can't send to this phone's push service."
+                    PushStatus.NeedsUpdate -> "Update cagents on your computer to turn this on."
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 color = when (status) {
-                    PushStatus.Unavailable, PushStatus.Blocked, PushStatus.Refused, PushStatus.Failed -> MaterialTheme.colorScheme.error
+                    PushStatus.Unavailable, PushStatus.Blocked, PushStatus.Refused, PushStatus.Failed,
+                    PushStatus.Unsuitable, PushStatus.NeedsUpdate,
+                    -> MaterialTheme.colorScheme.error
                     else -> MaterialTheme.colorScheme.onSurfaceVariant
                 },
             )

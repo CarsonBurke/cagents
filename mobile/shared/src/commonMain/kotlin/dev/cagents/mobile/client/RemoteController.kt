@@ -716,11 +716,18 @@ class RemoteController(
         _state.update { state -> state.copy(notices = state.notices.filterNot { it.id == notice }) }
     }
 
-    /** Asks the computer to wake this phone; see [Call.RegisterPush]. */
-    suspend fun registerPush(request: Call.RegisterPush) = call(request)
+    /** Asks the computer to wake this phone, on the connection that drew [challenge]; see [Call.RegisterPush]. */
+    suspend fun registerPush(challenge: String, request: Call.RegisterPush) = callSigned(challenge, request)
 
-    /** Asks the computer to stop waking this phone; see [Call.UnregisterPush]. */
-    suspend fun unregisterPush(request: Call.UnregisterPush) = call(request)
+    /** Asks the computer to stop waking this phone, on the connection that drew [challenge]; see [Call.UnregisterPush]. */
+    suspend fun unregisterPush(challenge: String, request: Call.UnregisterPush) = callSigned(challenge, request)
+
+    /** Sends [call] only on the connection whose [challenge] it was signed for: any later one would refuse the phone. */
+    private suspend fun callSigned(challenge: String, call: Call) {
+        val bridge = current?.takeIf { it.challenge == challenge }
+            ?: throw ConnectionLost("The connection this was signed for has ended.", unsent = true)
+        bridge.call(call)
+    }
 
     /**
      * What a new agent in [project], or in its [worktree], can start on, and

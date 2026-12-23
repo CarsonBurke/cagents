@@ -54,6 +54,35 @@ impl Store {
     }
 }
 
+#[test]
+fn a_phone_that_connects_clears_what_another_left_a_day_ago() {
+    let store = Store::new();
+    let copies = store.copies.path().join("phone-uploads");
+    let digest = "a".repeat(64);
+    let [old, new] =
+        [Uuid::new_v4(), Uuid::new_v4()].map(|upload| Partial::new(upload, 6, &digest).unwrap());
+    let left = store.ledger();
+    left.partials.keep(&old, 0, b"abc");
+    for entry in std::fs::read_dir(&copies).unwrap() {
+        std::fs::File::options()
+            .write(true)
+            .open(entry.unwrap().path())
+            .unwrap()
+            .set_modified(
+                std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 60 * 60),
+            )
+            .unwrap();
+    }
+    left.partials.keep(&new, 0, b"abc");
+    drop(left);
+
+    // It sends no file.
+    let connected = store.ledger();
+    connected.forget_abandoned();
+    assert_eq!(connected.partials.held(&old), 0);
+    assert_eq!(connected.partials.held(&new), 3);
+}
+
 fn part(upload: Uuid, total: u64, offset: u64, bytes: &[u8]) -> api::FilePart {
     api::FilePart {
         upload: upload.to_string(),

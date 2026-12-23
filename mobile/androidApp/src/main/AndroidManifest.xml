@@ -79,6 +79,23 @@
             android:exported="false"
             android:noHistory="true"
             android:theme="@android:style/Theme.NoDisplay" />
+        <!-- Where other apps share words and files to cagents. Any app can
+             start it, so it only offers them: the person says in the app,
+             past its lock, which chat they go to, and sends them. -->
+        <activity
+            android:name=".ShareActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.NoDisplay">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity>
         <!-- Give a notification's answer: the receiver from the shade, the
              activity where the person may have to be asked for first, with
              nothing of its own to show. Not exported, so no other app can

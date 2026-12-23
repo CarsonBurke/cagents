@@ -36,7 +36,7 @@ pub(super) fn refresh(
         };
         let look = || -> Result<(Option<RoutingRefresh>, bool), RunError> {
             let reservations = std::sync::Arc::clone(host.account_reservations());
-            let accounts = AccountSelection::installation().map_err(RunError::Unavailable)?;
+            let accounts = AccountSelection::current(host).map_err(RunError::Unavailable)?;
             let accounts = accounts.with_load(host, &mut Routing::lock(&reservations));
             let Ok(account) = accounts.select(&spec) else {
                 return Ok((None, false));
@@ -72,7 +72,7 @@ pub(super) fn select(
     override_account: Option<&AccountId>,
 ) -> Result<(Spec, RoutingDecision, ReservationGuard), RunError> {
     let reservations = std::sync::Arc::clone(host.account_reservations());
-    let accounts = AccountSelection::installation().map_err(RunError::Unavailable)?;
+    let accounts = AccountSelection::current(host).map_err(RunError::Unavailable)?;
     let mut routing = Routing::lock(&reservations);
     let accounts = accounts.with_load(host, &mut routing);
     let Selection {

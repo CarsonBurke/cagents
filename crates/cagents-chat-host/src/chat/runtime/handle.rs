@@ -850,6 +850,15 @@ impl Handle {
             Owner::Remote(remote) => remote.state().generation,
         }
     }
+    /// [`Self::resident_generation`], or that of a newer snapshot already
+    /// handed out. A window drops what is announced at an older generation
+    /// than the snapshot it opened with.
+    pub fn seen_generation(&self) -> u64 {
+        match &self.0 {
+            Owner::Local(_) => self.resident_generation(),
+            Owner::Remote(remote) => remote.seen_generation(),
+        }
+    }
     pub fn try_close_if_idle(&self, generation: u64) -> Result<IdleCloseOutcome, String> {
         match &self.0 {
             Owner::Local(local) => local.try_close_if_idle(generation),
@@ -1499,6 +1508,18 @@ impl Handle {
                     turn: state.busy,
                 }
             }
+        }
+    }
+    /// Whether the conversation's own turn is under way, as opposed to a
+    /// subagent of it waiting for a decision. `None` from a helper that
+    /// predates reporting it.
+    pub fn parent_turn_active(&self) -> Option<bool> {
+        match &self.0 {
+            Owner::Local(local) => {
+                let state = local.0.state.lock().unwrap_or_else(|p| p.into_inner());
+                Some(super::active_parent_turn(&state).is_some())
+            }
+            Owner::Remote(remote) => remote.state().parent_turn,
         }
     }
     pub fn interrupt_subagents(&self) -> Vec<String> {

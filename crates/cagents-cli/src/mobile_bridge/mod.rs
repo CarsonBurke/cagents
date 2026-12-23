@@ -186,6 +186,7 @@ pub fn serve_bridge(claim: Claim) -> io::Result<()> {
     let socket = cagents::device::bridge_socket()?;
     let (outbox, lines) = Outbox::new();
     let files = Arc::new(files::Ledger::default());
+    files.forget_abandoned();
     let unsent = files.clone();
     let writer = thread::Builder::new()
         .name("mobile-write".into())

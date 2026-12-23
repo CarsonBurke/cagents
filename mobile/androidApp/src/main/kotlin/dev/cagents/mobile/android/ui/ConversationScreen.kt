@@ -29,6 +29,7 @@ import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -50,6 +51,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -58,6 +60,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -207,6 +210,12 @@ fun ConversationScreen(
         val changeable = conversation?.loaded == true && conversation.ended == null && !state.exited && state.readOnly == null
         LaunchedEffect(changeable) { if (!changeable) watch.sheet = null }
         val photoLimit = photoLimit(view.capabilities)
+        // Put here by the person from another app's share sheet. Until the
+        // computer has said it takes only one photo, it isn't held to that.
+        val given by vm.sharedGiven.collectAsStateWithLifecycle()
+        val context = LocalContext.current
+        val room = if (view.capabilities.updateFor(Feature.MultipleImages) == null) MAX_UPLOAD_IMAGES else photoLimit
+        LaunchedEffect(watch, given) { vm.takeShared(session).forEach { watch.add(context, it, room) } }
         val photos = rememberPhotoSources(watch, photoLimit, vm::tell)
         val chooseFiles = rememberFilePicker(watch, photoLimit, vm::tell)
         // The channel's bar asks for this tab's settings.
@@ -534,6 +543,7 @@ private fun BottomPanel(
                 if (state.readOnly == null) limited()
 
                 if (blocked == null) UnconfirmedNotice(vm, session, watch, connected)
+                SendAgainDialog(vm, watch, connected && blocked == null, onSent)
 
                 if (state.queued.isNotEmpty()) QueuedMessages(vm, session, state, caps, connected)
 
@@ -635,7 +645,8 @@ private fun QueuedMessages(vm: MainViewModel, session: String, state: Conversati
 private fun UnconfirmedNotice(vm: MainViewModel, session: String, watch: ConversationWatch, connected: Boolean) {
     val left by vm.unconfirmed.left.collectAsStateWithLifecycle()
     val unconfirmed = left.firstOrNull { it.message.session == session } ?: return
-    if (!watch.holds(unconfirmed.message) || watch.sending) return
+    val holds by produceState(false, unconfirmed.message, watch.text, watch.images, watch.files) { value = watch.holds(unconfirmed.message) }
+    if (!holds) return
     val asking = unconfirmed.askable && connected && vm.remote.value.supports(Feature.MessageKeys)
     Notice(
         when {
@@ -645,6 +656,29 @@ private fun UnconfirmedNotice(vm: MainViewModel, session: String, watch: Convers
         },
         action = "OK".takeUnless { asking },
     ) { vm.unconfirmed.dismiss(unconfirmed.message.key) }
+}
+
+/**
+ * Asks whether to send a message that may have been sent already, for as
+ * long as nobody can say: the computer's answer can still come and settle it.
+ */
+@Composable
+private fun SendAgainDialog(vm: MainViewModel, watch: ConversationWatch, enabled: Boolean, onSent: () -> Unit) {
+    val doubt = watch.doubt ?: return
+    val left by vm.unconfirmed.left.collectAsStateWithLifecycle()
+    if (left.none { it.message.key == doubt.key && it.maybeSent }) {
+        LaunchedEffect(doubt) { watch.dontSendAgain() }
+        return
+    }
+    AlertDialog(
+        onDismissRequest = watch::dontSendAgain,
+        title = { Text("Send it again?") },
+        text = { Text("This message may have been sent already. Check the chat first: if it is there, your agent would get it twice.") },
+        confirmButton = {
+            TextButton(onClick = { watch.sendAgain { delivered -> if (delivered) onSent() } }, enabled = enabled) { Text("Send again") }
+        },
+        dismissButton = { TextButton(onClick = watch::dontSendAgain) { Text("Don’t send") } },
+    )
 }
 
 @Composable
