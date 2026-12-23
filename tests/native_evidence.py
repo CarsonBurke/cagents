@@ -3437,6 +3437,7 @@ exec(compile(code, "native-evidence copy helper", "exec"))
             "-f owner=Octo-Org -f name=app").stdout)["data"]["repository"]["pullRequests"]["nodes"]
         self.assertEqual([(node["number"], node["viewerLatestReviewRequest"]["requestedReviewer"]["__typename"])
                           for node in poll], [(7, "User")])
+        self.assertEqual([(node["author"]["login"], node["isDraft"]) for node in poll], [("fixture", False)])
         history = json.loads(self.fixture_shell(
             "gh api graphql --hostname github.com -f 'query=query CagentsReviewRequestHistory"
             "($owner:String!,$name:String!,$number:Int!){viewer{id}}' "

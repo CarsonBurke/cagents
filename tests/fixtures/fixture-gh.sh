@@ -912,7 +912,8 @@ api() {
                     map(select(.state == "OPEN"))
                     | pull_request_page($from;
                         if $poll then
-                            {number, title, url, viewerLatestReviewRequest:
+                            {number, title, url, isDraft: (.isDraft // false), author,
+                             viewerLatestReviewRequest:
                                 (if (.fixtureReviewRequests // 0) > 0 then
                                     {id: ("RR_fixture" + (.number | tostring)), asCodeOwner: false,
                                      requestedReviewer: {__typename: "User", id: $reviewer}}

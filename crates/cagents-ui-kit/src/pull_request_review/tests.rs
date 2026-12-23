@@ -1648,6 +1648,12 @@ fn request_only_rows_count_toward_the_matching_caption() {
                         url: format!("https://github.com/o/r/pull/{number}")
                             .parse()
                             .unwrap(),
+                        author: Some(crate::github::GitHubActor {
+                            login: format!("writer-{number}"),
+                            name: None,
+                            is_bot: false,
+                        }),
+                        is_draft: number == 3,
                         viewer_latest_review_request: Some(current.clone()),
                     },
                     current,
@@ -1681,7 +1687,21 @@ fn request_only_rows_count_toward_the_matching_caption() {
             .iter()
             .map(|request| request.entry.number)
             .collect::<Vec<_>>(),
-        vec![2, 3]
+        vec![3, 2],
+        "newest first, as the rest of the list"
+    );
+    let texts = browser_texts(&state);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("#3 · writer-3 · Review re-requested")),
+        "{texts:?}"
+    );
+    let rows = state.request_only_rows();
+    let row = request_row(&rows[0].entry, None, false, false);
+    assert_eq!(
+        crate::ui_controls::accessibility_probe::control_bounds(row, 320.0)[0].0,
+        "Review pull request #3 Requested change 3, draft"
     );
 
     state.browser_filter = BrowserFilter::ReRequested;
@@ -1698,6 +1718,10 @@ fn request_only_rows_count_toward_the_matching_caption() {
     state.browser_query = " #3 ".into();
     assert_eq!(state.request_only_rows().len(), 1);
     assert_eq!(state.request_only_rows()[0].entry.number, 3);
+
+    state.browser_query = "@Writer-2".into();
+    assert_eq!(state.request_only_rows().len(), 1);
+    assert_eq!(state.request_only_rows()[0].entry.number, 2);
 
     state.browser_query.clear();
     state.list = ListState::Ready(vec![listed(1), listed(2)]);
@@ -2102,6 +2126,8 @@ fn browser_review_request_evidence_expires_independently_of_pr_rows() {
                 number: 20,
                 title: "Change 20".into(),
                 url: "https://github.com/o/r/pull/20".parse().unwrap(),
+                author: None,
+                is_draft: false,
                 viewer_latest_review_request: Some(current.clone()),
             },
             current,
