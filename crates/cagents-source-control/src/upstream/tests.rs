@@ -322,6 +322,17 @@ fn a_rebase_keeps_a_commit_the_remote_dropped() {
 /// cancels once it has.
 #[cfg(unix)]
 fn pull_cancelled_in_hook(fixture: &Fixture, how: PullHow, hook: &str) -> MutationOutcome {
+    pull_cancelled_after(fixture, how, hook, || {})
+}
+
+/// The same, with something done while the hook runs.
+#[cfg(unix)]
+fn pull_cancelled_after(
+    fixture: &Fixture,
+    how: PullHow,
+    hook: &str,
+    meanwhile: impl FnOnce() + Send,
+) -> MutationOutcome {
     use std::os::unix::fs::PermissionsExt as _;
     let hooks = fixture.work.join(".git/hooks");
     std::fs::create_dir_all(&hooks).unwrap();
@@ -339,6 +350,7 @@ fn pull_cancelled_in_hook(fixture: &Fixture, how: PullHow, hook: &str) -> Mutati
             while !reached.exists() {
                 std::thread::sleep(Duration::from_millis(20));
             }
+            meanwhile();
             cancellation.cancel();
         });
         let outcome = pull_with_grace(
@@ -387,6 +399,85 @@ fn a_join_cut_off_in_a_hook_is_undone() {
             git_output(&fixture.work, &["status", "--porcelain"]).is_empty(),
             "{how:?}"
         );
+    }
+}
+
+/// Undoing a rebase resets every tracked file, so one during which somebody
+/// changed a file is left for the user to abort.
+#[cfg(unix)]
+#[test]
+fn a_rebase_cut_off_keeps_what_changed_while_it_ran() {
+    for staged in [false, true] {
+        let fixture = Fixture::new();
+        fixture.advance("theirs", "theirs\n");
+        commit(&fixture.work, "ours", "ours\n");
+        let edited = fixture.work.join("file");
+        let outcome = pull_cancelled_after(&fixture, PullHow::Rebase, "post-commit", || {
+            std::fs::write(&edited, "an agent's work\n").unwrap();
+            if staged {
+                git(&fixture.work, &["add", "file"]);
+            }
+        });
+        let MutationOutcome::PartiallyApplied { failures, .. } = outcome else {
+            panic!("staged {staged}: {outcome:?}");
+        };
+        assert!(failures[0].to_string().contains("abort the rebase"));
+        assert_eq!(
+            std::fs::read_to_string(&edited).unwrap(),
+            "an agent's work\n",
+            "staged {staged}"
+        );
+        assert_eq!(fixture.operation(), Some(OperationKind::Rebase));
+    }
+}
+
+/// Git runs this hook with the merge staged but before it records that one
+/// is going on, so nothing but the message says whose changes those are.
+#[cfg(unix)]
+#[test]
+fn a_merge_cut_off_before_git_records_it_says_what_is_staged() {
+    let fixture = Fixture::new();
+    fixture.advance("theirs", "theirs\n");
+    commit(&fixture.work, "ours", "ours\n");
+    let outcome = pull_cancelled_in_hook(&fixture, PullHow::Merge, "pre-merge-commit");
+    let MutationOutcome::PartiallyApplied { failures, .. } = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(failures[0].to_string().contains("git reset --merge"));
+    git(&fixture.work, &["reset", "--merge"]);
+    assert!(git_output(&fixture.work, &["status", "--porcelain"]).is_empty());
+    assert_eq!(fixture.subjects(), "ours\nfile\n");
+}
+
+/// Git takes an ignored file to be expendable, and it may be all there is.
+#[test]
+fn a_pull_does_not_replace_an_ignored_file() {
+    for how in [PullHow::FastForward, PullHow::Merge, PullHow::Rebase] {
+        for (theirs, mine) in [(".env", ".env"), ("local/settings", "local")] {
+            let fixture = Fixture::new();
+            if how != PullHow::FastForward {
+                commit(&fixture.work, "ours", "ours\n");
+            }
+            if let Some(folder) = Path::new(theirs).parent() {
+                std::fs::create_dir_all(fixture.source.join(folder)).unwrap();
+            }
+            fixture.advance(theirs, "theirs\n");
+            std::fs::write(fixture.work.join(".git/info/exclude"), format!("{mine}\n")).unwrap();
+            std::fs::write(fixture.work.join(mine), "mine\n").unwrap();
+            let before = fixture.subjects();
+            let outcome = fixture.pull(how);
+            let MutationOutcome::NotApplied { failure } = outcome else {
+                panic!("{how:?} {theirs}: {outcome:?}");
+            };
+            assert!(failure.to_string().contains(mine), "{failure}");
+            assert_eq!(
+                std::fs::read_to_string(fixture.work.join(mine)).unwrap(),
+                "mine\n"
+            );
+            assert_eq!(fixture.subjects(), before);
+            std::fs::remove_file(fixture.work.join(mine)).unwrap();
+            assert!(matches!(fixture.pull(how), MutationOutcome::Applied { .. }));
+        }
     }
 }
 

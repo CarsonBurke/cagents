@@ -4,12 +4,15 @@ use cagents::{
     process::CommandSpec,
     repository::{
         CancellationToken, MutationFailure, MutationLocks, MutationOutcome, MutationScope,
-        ProcessExecutor, PullHow, RepositoryError, RepositoryService, ValidatedBranchName,
-        ValidationError,
+        OperationKind, ProcessExecutor, PullHow, RepoPath, RepositoryError, RepositoryService,
+        ValidatedBranchName, ValidationError,
     },
     worktree_cleanup,
 };
 use std::{
+    collections::BTreeSet,
+    ffi::OsStr,
+    os::unix::ffi::OsStrExt as _,
     path::Path,
     sync::{LazyLock, mpsc},
     time::{Duration, Instant},
@@ -124,6 +127,12 @@ fn pull_with_grace<E: ProcessExecutor>(
     if cancellation.is_cancelled() {
         return Ok(rejected("It was cancelled.".into()));
     }
+    let replaced = ignored_in_the_way(repository, worktree, &upstream, cancellation)?;
+    if let Some(path) = replaced.first() {
+        return Ok(rejected(format!(
+            "Git ignores {path} here, and the remote branch now has a file there, so pulling would replace yours. Move it away first."
+        )));
+    }
     let outcome = join(repository, &command, grace, cancellation);
     // A cancelled pull still learns how far it got.
     let observation = &CancellationToken::new();
@@ -176,13 +185,48 @@ fn pull_with_grace<E: ProcessExecutor>(
                         .into(),
                 }],
             };
+            let changed = || -> Result<bool, RepositoryError> {
+                let status = repository.run_checked(
+                    &repository.git_literal_read(
+                        worktree,
+                        [
+                            "status",
+                            "--porcelain",
+                            "--untracked-files=no",
+                            "--ignore-submodules=dirty",
+                        ],
+                    ),
+                    observation,
+                )?;
+                Ok(!status.stdout.is_empty())
+            };
+            let left = |reason: String, failure| MutationOutcome::PartiallyApplied {
+                paths: Vec::new(),
+                failures: vec![MutationFailure::Rejected { reason }, failure],
+            };
             let Some(operation) = repository.operation_kind(worktree, observation)? else {
                 return Ok(if joined()? {
                     hook_stopped()
+                } else if how == PullHow::Merge && changed()? {
+                    // Git runs one hook with the merge staged and nothing
+                    // yet that says a merge is going on. What else is staged
+                    // can't be told apart, so it isn't taken out here.
+                    left(
+                        "The merge was stopped before Git recorded it, so the remote’s changes may be staged as if they were yours. Don’t commit them: in a terminal, “git reset --merge” takes everything staged out again.".into(),
+                        failure,
+                    )
                 } else {
                     MutationOutcome::OutcomeUnknown { failure }
                 });
             };
+            // Aborting a rebase resets every tracked file. It began without
+            // changes, so any there are now may be someone's work.
+            if operation == OperationKind::Rebase && changed()? {
+                return Ok(left(
+                    "The rebase was stopped partway. It wasn’t undone, because files have changed that undoing would reset. Keep what you need of them, then abort the rebase rather than continuing it, which could lose a commit.".into(),
+                    failure,
+                ));
+            }
             let undone = repository.run_mutation(
                 &repository.git_mutation(worktree, [operation.command(), "--abort"]),
                 Vec::new(),
@@ -241,6 +285,77 @@ pub(crate) fn join_arguments(how: PullHow) -> &'static [&'static str] {
             "@{upstream}",
         ],
     }
+}
+
+/// Files Git ignores here that joining with `upstream` would replace: it
+/// guards other untracked files, but takes an ignored one to be expendable.
+fn ignored_in_the_way<E: ProcessExecutor>(
+    repository: &RepositoryService<E>,
+    worktree: &Path,
+    upstream: &str,
+    cancellation: &CancellationToken,
+) -> Result<Vec<RepoPath>, RepositoryError> {
+    let added = repository.run_checked(
+        &repository.git_literal_read(
+            worktree,
+            [
+                "diff-tree",
+                "-r",
+                "-z",
+                "--name-only",
+                "--no-renames",
+                "--diff-filter=A",
+                "HEAD",
+                upstream,
+            ],
+        ),
+        cancellation,
+    )?;
+    // What is there already, or a file where the new one needs a folder.
+    let taken: BTreeSet<&Path> = added
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+        .filter_map(|name| {
+            let path = Path::new(OsStr::from_bytes(name));
+            path.ancestors().find(|at| {
+                !at.as_os_str().is_empty()
+                    && worktree
+                        .join(at)
+                        .symlink_metadata()
+                        .is_ok_and(|found| *at == path || !found.is_dir())
+            })
+        })
+        .collect();
+    let taken: Vec<&Path> = taken.into_iter().collect();
+    let mut ignored = Vec::new();
+    for batch in taken.chunks(64) {
+        let arguments = [
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "-z",
+            "--",
+        ];
+        let listed = repository.run_checked(
+            &repository.git_literal_read(
+                worktree,
+                arguments
+                    .into_iter()
+                    .map(OsStr::new)
+                    .chain(batch.iter().map(|path| path.as_os_str())),
+            ),
+            cancellation,
+        )?;
+        ignored.extend(
+            listed
+                .stdout
+                .split(|byte| *byte == 0)
+                .filter_map(|name| RepoPath::from_bytes(name).ok()),
+        );
+    }
+    Ok(ignored)
 }
 
 fn rejected(reason: String) -> MutationOutcome {

@@ -954,7 +954,7 @@ fn panel_parts<'a>(
     let key = &source.key;
     let mut notices = source_control_notices(state, source, modal_open, scope);
     let has_notices = source.error.is_some()
-        || state.asks_how_to_pull(key)
+        || (state.asks_how_to_pull(key) && source.can_ask_how_to_pull())
         || state.discard_undo(key).is_some()
         || (source.busy() && source.mutation_wait != MutationWait::Brief)
         || matches!(source.data_state, SidebarDataState::Error(_));
@@ -3627,13 +3627,21 @@ fn pull_choice<'a>(
 ) -> Option<Element<'a, SidebarAction>> {
     let key = &source.key;
     let branch = source.branch.as_ref().filter(|_| !source.detached)?;
-    let target = source.upstream.as_ref()?;
     if source.operation.is_some() {
         return None;
     }
-    let destination = digest::destination(target);
     let caption =
         |text: String| design::caption(text).wrapping(cosmic::iced::widget::text::Wrapping::Word);
+    let Some(target) = source.upstream.as_ref() else {
+        // It was being published, to a name the remote already has.
+        return refused.then(|| {
+            caption(
+                "Publish it under another name, or merge or rebase onto those commits in a terminal first.".to_owned(),
+            )
+            .into()
+        });
+    };
+    let destination = digest::destination(target);
     if source.upstream_replaced > 0 {
         let new = match source.tracking {
             TrackingState::Compared { behind, .. } => {
@@ -3652,11 +3660,16 @@ fn pull_choice<'a>(
                 )
             } else {
                 // The lease alone is no protection once a fetch has read
-                // what someone else pushed.
-                "In a terminal, “git push --force-with-lease --force-if-includes” replaces them there too, unless someone else has pushed.".to_owned()
+                // what someone else pushed. Nor do these tell whose commits
+                // they were: a pull that was reset away counts too.
+                format!(
+                    "In a terminal, “git push --force-with-lease --force-if-includes” deletes {} there too, whoever made {}.",
+                    digest::commits(source.upstream_replaced),
+                    if source.upstream_replaced == 1 { "it" } else { "them" },
+                )
             };
             caption(format!(
-                "{} replaced commits that {destination} still has, as amending or rebasing does, and pulling would bring them back. {advice}",
+                "{} dropped commits that {destination} still has, as amending, rebasing or resetting does, and pulling would bring them back. {advice}",
                 branch.as_str()
             ))
             .into()
