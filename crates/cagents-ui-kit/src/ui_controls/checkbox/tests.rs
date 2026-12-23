@@ -391,7 +391,13 @@ fn the_tile_sits_on_the_first_line_and_alone_is_a_target_to_hit() {
             .width(150.0),
     );
     assert!(wrapped.node.size().height >= 2.0 * line, "it wraps");
-    for bench in [&one, &wrapped] {
+    let unbroken = "a_branch_named_without_a_place_to_break".repeat(3);
+    let broken = Bench::new(checkbox(false).label(unbroken).break_words().width(150.0));
+    assert!(
+        broken.node.size().height >= 2.0 * line,
+        "a word too long for a line is broken rather than cut off"
+    );
+    for bench in [&one, &wrapped, &broken] {
         let [tile, words] = bench.node.children() else {
             panic!("a tile and its words");
         };

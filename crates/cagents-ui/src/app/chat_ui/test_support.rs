@@ -231,7 +231,7 @@ pub(super) fn operated<O: iced::advanced::widget::Operation>(
 }
 
 /// Each text `element` draws when laid out within `size`.
-pub(super) fn texts(element: &mut Element<'_, Message>, size: iced::Size) -> Vec<String> {
+pub(in crate::app) fn texts(element: &mut Element<'_, Message>, size: iced::Size) -> Vec<String> {
     let renderer = crate::app::tests::headless_renderer();
     let (mut tree, node) = laid_out(element, &renderer, size);
     operated(element, &mut tree, &node, &renderer, Texts::default()).0

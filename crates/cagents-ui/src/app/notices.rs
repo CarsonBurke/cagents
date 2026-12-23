@@ -240,6 +240,9 @@ pub(super) struct TransientNotice {
     /// read the clipboard does: drawn over the status bar, and gone as a
     /// confirmation goes.
     pub(super) answers_gesture: bool,
+    /// Whether a confirmation stays until it is dismissed, because it says
+    /// something the reader may need later, such as where their work is.
+    pub(super) kept: bool,
 }
 
 /// Notices retained for review. Bounded because nothing else bounds them: the
@@ -301,7 +304,8 @@ impl NoticeLog {
         let counted_from = self.paused_at.unwrap_or(now);
         // Work under way stays until its operation resolves it, however long
         // it takes: the person is waiting on it.
-        let expires_at = (notice.severity == NoticeSeverity::Success || notice.answers_gesture)
+        let expires_at = ((notice.severity == NoticeSeverity::Success && !notice.kept)
+            || notice.answers_gesture)
             .then(|| counted_from + NOTICE_SUCCESS_LIFETIME);
         // A keyed notice takes over its key's entry, whatever either says, so
         // a key never holds more than one. An unkeyed one only collapses onto
@@ -620,6 +624,7 @@ impl TransientNotice {
             daemon_notice_id: None,
             answers_request: false,
             answers_gesture: false,
+            kept: false,
         }
     }
 
@@ -627,6 +632,12 @@ impl TransientNotice {
     /// [`Self::answers_gesture`].
     pub(super) fn answering_gesture(mut self) -> Self {
         self.answers_gesture = true;
+        self
+    }
+
+    /// Keeps the notice until it is dismissed; see [`Self::kept`].
+    pub(super) fn until_dismissed(mut self) -> Self {
+        self.kept = true;
         self
     }
 
@@ -857,6 +868,16 @@ pub(super) fn notice_body<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a,
         .width(Length::Fill)
         .into()
 }
+
+/// What a confirmation would lose, in the warning color.
+pub(super) fn notice_warning<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Message> {
+    widget::text::body(text)
+        .class(cosmic::theme::Text::Custom(design::warning_text))
+        .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+        .width(Length::Fill)
+        .into()
+}
+
 /// The command a notice ends with, on its own line across the notice's
 /// whole width, with a control, `copy_id`, that copies it (see
 /// [`command_text`]).
