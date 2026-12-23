@@ -660,6 +660,9 @@ pub const RETIRED_CHANNEL_WORK: &str =
     "Channel work was removed; the Work board (`cagents work`) tracks pull requests";
 /// The message for daemon contention before request admission.
 pub const DAEMON_BUSY: &str = "The daemon is finishing another operation. Wait for it and retry.";
+/// How a daemon that is stopping refuses every request but a status read.
+pub const DAEMON_DRAINING: &str =
+    "The daemon is already shutting down. It is waiting for its session processes to exit.";
 /// An inventory reader must drop every collected page and start again.
 pub const TERMINAL_INVENTORY_CHANGED: &str =
     "The terminal inventory changed while it was being read; start the listing again";

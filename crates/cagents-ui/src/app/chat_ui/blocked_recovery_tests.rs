@@ -1172,7 +1172,7 @@ fn a_refused_shared_fresh_reports_the_reason_and_keeps_the_composer_text() {
             _ => None,
         })
         .expect("Fresh publishes a source edit before starting");
-    let error = "A conversation is starting or running in this pane. Stop it before starting a new one, or close this pane.";
+    let error = "This pane's chat is already starting or running, perhaps from another window. Nothing was changed. Try again if it doesn't open here.";
     drop(app.apply_workspace_model_update(ModelUpdate::ViewRefused {
         scope,
         operation,

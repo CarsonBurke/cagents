@@ -2849,8 +2849,9 @@ impl Registry {
     }
 
     /// Presentation identities come from each agent's first accepted task,
-    /// even when its provider has never been attached by a window. Later runs
-    /// and provider titles do not rename the original delegated task.
+    /// even when its provider has never been attached by a window, or from the
+    /// saved conversation it went on with. Later runs and provider titles do
+    /// not rename the original delegated task.
     #[cfg(test)]
     pub(crate) fn agent_labels(&self) -> Result<Vec<(AgentId, String)>, String> {
         self.agent_labels_for_schema(super::SCHEMA_VERSION)
@@ -2878,7 +2879,7 @@ impl Registry {
                 agent.id,
                 crate::agent_execution::agent_label(
                     agent.name.as_deref().unwrap_or_default(),
-                    request.as_ref().map(|request| request.prompt.as_str()),
+                    request.as_ref().map(Submit::subject),
                 ),
             ))
         })

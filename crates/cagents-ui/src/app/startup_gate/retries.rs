@@ -339,7 +339,13 @@ impl Cagents {
     ) -> Option<Option<(&'static str, bool)>> {
         if self.startup_terminal_gave_up(card) {
             let waiting = self.startup_pane_held(card) && !self.startup_gate.retained;
-            return Some(Some((self.startup_gave_up_title(card), waiting)));
+            let label = if waiting {
+                self.startup_gave_up_title(card)
+            } else {
+                // The opened pane has the reason and what can be done.
+                "Couldn't reconnect. Open it to see why."
+            };
+            return Some(Some((label, waiting)));
         }
         if self.restored_terminal_waiting_for_registry(card) {
             return Some(Some((self.startup_gave_up_title(card), true)));
@@ -354,13 +360,14 @@ impl Cagents {
         .then_some(None)
     }
 
-    /// The tab and pane title of a terminal that gave up: one held for the
-    /// registry is still waiting, where any other needs something done.
+    /// The pane title of a terminal that gave up, and its tab's while it is
+    /// held: one held for the registry is still waiting, where any other
+    /// needs something done.
     pub(in crate::app) fn startup_gave_up_title(&self, card: CardId) -> &'static str {
         if self.startup_pane_held(card) && !self.startup_gate.retained {
             "Waiting for the shared workspace"
         } else {
-            "Reconnect unavailable"
+            "Couldn't reconnect"
         }
     }
 

@@ -967,6 +967,32 @@ fn live_activity_preserves_the_stored_result_and_status_headline() {
 }
 
 #[test]
+fn a_crashed_providers_run_says_how_it_ended() {
+    use cagents::agent_execution::ProviderExit;
+    let (_, reply) = running();
+    let mut status = status_reply(reply).unwrap();
+    let reason = ProviderExit::Status(3).diagnostic();
+    status.run.state = State::Failed;
+    status.state = State::Failed;
+    status.run.result.diagnostic = Some(reason.clone());
+    status.run.result.text = "Partial answer".into();
+    let show = ShowArgs {
+        full: false,
+        tail: 20,
+    };
+    let human = status.lines(false, show, Handles::default(), false);
+    let mut lines = human.lines();
+    assert!(lines.next().unwrap().ends_with(" Failed (exit 3)"));
+    assert_eq!(lines.next(), Some(reason.as_str()));
+    let read = read_run(&human).unwrap();
+    assert_eq!(read.state, Some(State::Failed));
+    assert_eq!(read.result, "Partial answer");
+    let data = status.data();
+    assert_eq!(data["run"]["state"], "Failed");
+    assert_eq!(data["run"]["result"]["diagnostic"], reason);
+}
+
+#[test]
 fn wait_on_agent_rechecks_a_live_turn_after_its_standing_run_settled() {
     let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
     let (_, reply) = running();

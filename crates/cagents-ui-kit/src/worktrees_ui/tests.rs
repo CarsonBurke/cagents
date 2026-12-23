@@ -953,3 +953,63 @@ fn dismissing_a_row_menu_returns_to_what_opened_it() {
         );
     }
 }
+
+/// A folder project's row has its own actions control, as a checkout's row
+/// does, so the keyboard reaches its menu from the row. Its menu and the
+/// heading's are apart: opening either opens only that one, and Escape
+/// returns to the control it was opened from.
+#[test]
+fn a_folder_projects_row_opens_its_own_actions() {
+    let projects = vec![project("notes", vec![]).with_kind(ProjectKind::Folder)];
+    let id = projects[0].id;
+    let mut state = State::default();
+    state.refresh(1, &projects);
+    let shown = |state: &State| {
+        let view = View {
+            state,
+            projects: &projects,
+            editors: &[],
+            device: None,
+            current: None,
+            modal_open: false,
+            shortcuts: &crate::settings::KeyboardShortcuts::default(),
+        };
+        (
+            names(view.project_heading(&projects[0], true)),
+            names(view.folder(&projects[0])),
+        )
+    };
+    let (heading, row) = shown(&state);
+    assert!(heading.contains(&"notes actions".to_owned()), "{heading:?}");
+    assert!(
+        row.contains(&"notes project folder actions".to_owned()),
+        "{row:?}"
+    );
+
+    for (revision, open, role) in [
+        (2, Action::Menu(Some(Menu::Folder(id))), "actions"),
+        (3, Action::RowMenu(Menu::Folder(id)), "open"),
+    ] {
+        drop(state.update(open));
+        state.refresh(revision, &projects);
+        assert_eq!(
+            state.menu,
+            Some(Menu::Folder(id)),
+            "a listed row keeps its menu"
+        );
+        assert_eq!(
+            state.menu_opener(Menu::Folder(id)),
+            Menu::Folder(id).control_id(role)
+        );
+    }
+    assert_ne!(
+        Menu::Folder(id).control_id("actions"),
+        Menu::Project(id).control_id("actions"),
+        "focus can tell the two controls apart"
+    );
+
+    let mut missing = projects.clone();
+    missing[0].unreachable = Some("Missing folder".into());
+    state.refresh(4, &missing);
+    assert_eq!(state.menu, None, "the row's menu closes with the row");
+}

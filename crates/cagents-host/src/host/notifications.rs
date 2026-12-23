@@ -341,6 +341,16 @@ impl Pending {
         }
     }
 
+    /// The next event to record. A retained request goes before a sandbox
+    /// approval of its conversation, which would otherwise lose the
+    /// conversation's one notice to it and never be announced again.
+    fn next_event(&mut self) -> Option<(Event, Option<CommitReceipt>)> {
+        if let Some((event, receipt)) = self.committed_events.pop_front() {
+            return Some((event, Some(receipt)));
+        }
+        self.events.pop_first().map(|(_, event)| (event, None))
+    }
+
     fn clear_waiting(&mut self, clear: WaitingClear) {
         if self
             .events
@@ -536,7 +546,7 @@ impl Handle {
     /// Real bounded enqueue state without a broker, portal, or worker thread.
     #[cfg(test)]
     pub(in crate::host) fn inert_for_test() -> (Self, impl Fn() -> Vec<Event>) {
-        let (wake, _receiver) = mpsc::channel(1);
+        let (wake, receiver) = mpsc::channel(1);
         let shared = Arc::new(Shared {
             pending: Mutex::default(),
             review_slots: Arc::new(Semaphore::new(MAX_REVIEW_UPDATES)),
@@ -548,6 +558,8 @@ impl Handle {
         });
         let observed = shared.clone();
         (Self(shared), move || {
+            // Held so the queue stays open, as while a broker reads it.
+            let _open = &receiver;
             observed
                 .pending
                 .lock()
@@ -627,7 +639,12 @@ impl Handle {
             return Err("Notification commit queue is full; outcome remains unacknowledged".into());
         }
         if resolved {
-            pending.clear_waiting(WaitingClear::native(event.target()));
+            // Only this request's own notice: a sandbox approval may still
+            // wait in the same conversation.
+            pending.clear_waiting(WaitingClear {
+                target: event.target(),
+                source_prefix: Some(event.evidence.key.clone()),
+            });
         }
         let mut receipt = CommitReceipt::admitted(receipt, admission);
         receipt.resolved = resolved;
@@ -2605,17 +2622,7 @@ async fn run(
             if settle_attention_at_shutdown(&shared, journal, &mut pending) {
                 return;
             }
-            let (mut event, receipt) = pending
-                .events
-                .pop_first()
-                .map(|(_, event)| (event, None))
-                .or_else(|| {
-                    pending
-                        .committed_events
-                        .pop_front()
-                        .map(|(event, receipt)| (event, Some(receipt)))
-                })
-                .expect("checked that an event remains");
+            let (mut event, receipt) = pending.next_event().expect("checked that an event remains");
             name_conversation(&host, &mut event);
             let focused = presence.values().any(|window| {
                 event

@@ -59,6 +59,12 @@ fn captured_source() -> crate::chat::Session {
     source
 }
 
+fn retained_claude() -> crate::chat::Session {
+    let mut source = captured_source();
+    source.native_continuity = crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+    source
+}
+
 fn listed(sessions: Vec<crate::chat::Session>) -> crate::terminal::ipc::ServerResponse {
     crate::terminal::ipc::ServerResponse::ChatListed { sessions }
 }
@@ -684,7 +690,7 @@ fn fresh_close_requires_receipt_for_absent_retained_owner_or_pair() {
     retained.native_continuity = crate::chat::NativeContinuity::Durable {
         provider_version: "fixture".into(),
     };
-    for source in [retained, paired_source()] {
+    for source in [retained, retained_claude(), paired_source()] {
         assert!(no_daemon_captured_close_result(&source).is_err());
         assert!(
             captured_close(
@@ -907,9 +913,7 @@ fn fresh_close_of_an_absent_unretained_conversation_asks_nothing_more() {
 }
 
 /// A conversation a stopped daemon left without a live actor still runs
-/// as its open agent, so closing it retires that agent. One no agent runs
-/// as, and that nothing retained can own, asks the daemon nothing it
-/// could only refuse.
+/// as its open agent, so closing it retires that agent.
 #[test]
 fn a_conversation_an_open_agent_runs_as_is_closed_through_the_daemon() {
     for continuity in [
@@ -917,7 +921,6 @@ fn a_conversation_an_open_agent_runs_as_is_closed_through_the_daemon() {
         crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 },
     ] {
         let session = conversation(continuity);
-        assert!(!may_have_retained_owner(&session));
         let mut bound = agent(&session);
         assert!(bound_to_open_agent(&session, &[bound.clone()]));
 
@@ -927,4 +930,83 @@ fn a_conversation_an_open_agent_runs_as_is_closed_through_the_daemon() {
         bound.closed = true;
         assert!(!bound_to_open_agent(&session, &[bound]));
     }
+}
+
+/// #1852: a retained Claude helper outlives the daemon's actor, so a channel
+/// whose conversation the daemon no longer lists is deleted only once the
+/// daemon confirms that exact conversation stopped.
+#[test]
+fn an_unlisted_retained_claude_conversation_closes_only_on_the_daemons_word() {
+    use crate::terminal::ipc::{ClientRequest, ServerResponse};
+    let source = retained_claude();
+    // Another conversation of the same kind, which nobody asked to close.
+    let other = retained_claude();
+    for (answer, closed) in [
+        (ServerResponse::Accepted, true),
+        (ServerResponse::Detached, false),
+    ] {
+        let (client, server) = scripted_daemon(
+            &source,
+            vec![
+                (ClientRequest::ChatList, listed(vec![other.clone()])),
+                (
+                    ClientRequest::ChatCloseRetained {
+                        session: source.clone(),
+                    },
+                    answer,
+                ),
+            ],
+        );
+        let result = close_sessions_through(
+            client,
+            std::path::Path::new("/nonexistent/daemon.sock"),
+            &[CardKind::Chat(source.clone())],
+            OpenAgents::Retire,
+        );
+        server.join().unwrap();
+        assert_eq!(result.is_ok(), closed, "{result:?}");
+    }
+}
+
+/// The retained close also ends an open agent that runs as the conversation,
+/// so nothing but closing the conversation for good sends it.
+#[test]
+fn giving_up_a_retained_claude_conversation_leaves_its_agent_open() {
+    use crate::terminal::ipc::{ClientRequest, ServerResponse};
+    let source = retained_claude();
+    let close = |open_agents, steps| {
+        let (client, server) = scripted_daemon(&source, steps);
+        let result = close_sessions_through(
+            client,
+            std::path::Path::new("/nonexistent/daemon.sock"),
+            &[CardKind::Chat(source.clone())],
+            open_agents,
+        );
+        server.join().unwrap();
+        result.unwrap();
+    };
+    for open_agents in [OpenAgents::Keep, OpenAgents::Spare] {
+        close(open_agents, vec![(ClientRequest::ChatList, listed(vec![]))]);
+    }
+    // Once its own close confirmed the stop, only an agent is left to end.
+    close(
+        OpenAgents::RetireStopped,
+        vec![
+            (ClientRequest::ChatList, listed(vec![])),
+            (read_agents(), model(vec![])),
+        ],
+    );
+    close(
+        OpenAgents::RetireStopped,
+        vec![
+            (ClientRequest::ChatList, listed(vec![])),
+            (read_agents(), model(vec![agent(&source)])),
+            (
+                ClientRequest::ChatCloseRetained {
+                    session: source.clone(),
+                },
+                ServerResponse::Accepted,
+            ),
+        ],
+    );
 }
