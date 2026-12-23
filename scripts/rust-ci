@@ -28,8 +28,11 @@
   scripts/rust-ci test LANE
         what `mise run test:LANE` runs, in two steps and with this machine's
         Cargo in place of the build gate: compile every target through Clippy,
-        then run the tests. A warning from the workspace's crates fails the
+        then run the tests, with several of their programs at once, where Cargo
+        runs one after another. A warning from the workspace's crates fails the
         second step, once the tests have run
+  scripts/rust-ci program FOLDER PROGRAM...
+        what Cargo runs in place of a test program, for `test`
   scripts/rust-ci verdict LANE
         write verdict.json from what the two steps left, and the same as the
         job's summary. Exits 0 whatever the verdict
@@ -56,13 +59,17 @@ Logs and the verdict go to the directory RUST_CI_OUT names. verdict.json has:
 Only the lanes in LANES run here. The rest still need the build host.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import resource
+import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -101,7 +108,10 @@ TEMPORARY = Path("/var/tmp/ct/t")
 # The daemon the `host` lane's tests start, which the build gate builds for them
 # before it runs any, and names to them in this variable.
 HOST_HELPER = "CAGENTS_TEST_RETAINED_ACTOR_HELPER"
-# The tests run in a unit of the user's own systemd manager, as the build gate
+# How many test programs run at once, and what makes Cargo run them through `program`.
+PROGRAMS = 4
+RUNNER = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"
+# Each test program runs in a unit of the user's own systemd manager, as the build gate
 # runs them. One moves a process between cgroups, which its user may do only
 # below a cgroup it holds.
 USER_SCOPE = ("systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no")
@@ -400,21 +410,87 @@ def lane_environment(lane):
             "TMPDIR": str(TEMPORARY)}
 
 
+def open_files():
+    """Lets this process open as many files as its user may."""
+    _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+
+
 def run(command, log, environment, answer=None):
     """Runs COMMAND, copying its output to LOG; returns its exit status, which
     it leaves beside LOG for the verdict. With ANSWER, that file gets what the
     command answers, and LOG, after what it holds, the rest."""
-    _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     with open(log, "ab" if answer else "wb") as copy, open(answer or os.devnull, "wb") as answered, subprocess.Popen(
             command, cwd=ROOT, env=environment, stdin=subprocess.DEVNULL, stdout=answered if answer else subprocess.PIPE,
-            stderr=subprocess.PIPE if answer else subprocess.STDOUT,
-            preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))) as process:
+            stderr=subprocess.PIPE if answer else subprocess.STDOUT, preexec_fn=open_files) as process:
         for line in process.stderr if answer else process.stdout:
             copy.write(line)
             sys.stdout.buffer.write(line)
             sys.stdout.buffer.flush()
     log.with_suffix(".exit").write_text(f"{process.returncode}\n")
     return process.returncode
+
+
+def program(folder, command):
+    """What Cargo runs in place of each test program, with COMMAND. The first
+    time it notes in FOLDER what to run, and where. Once all those have run, it
+    prints what the program printed, and ends as it did."""
+    noted = folder / hashlib.sha256(json.dumps([os.getcwd(), command]).encode()).hexdigest()
+    try:
+        status = int(noted.with_suffix(".exit").read_text())
+    except FileNotFoundError:
+        if (folder / "ran").exists():
+            print(f"rust-ci: {command[0]} was not among the programs that ran", flush=True)
+            return CARGO_FAILED
+        environment = {name: value for name, value in os.environ.items() if name != RUNNER}
+        noted.with_suffix(".json").write_text(json.dumps([command, os.getcwd(), environment]))
+        return 0
+    with open(noted.with_suffix(".log"), "rb") as log:
+        shutil.copyfileobj(log, sys.stdout.buffer)
+    sys.stdout.buffer.flush()
+    if status < 0:
+        if -status != signal.SIGKILL:
+            signal.signal(-status, signal.SIG_DFL)
+        os.kill(os.getpid(), -status)
+    return status
+
+
+def side_by_side(command, log, environment):
+    """Runs the test programs of COMMAND, a `cargo test`, PROGRAMS at a time,
+    where Cargo runs one after another. LOG and the exit status are Cargo's own:
+    it names every program to `program`, which this starts as Cargo would have,
+    and is then asked again, to report them."""
+    folder = log.with_name("programs")
+    shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir(mode=0o700)
+    noting = {**environment, RUNNER: f"{sys.executable} -B {ROOT / 'scripts/rust-ci'} program {folder}"}
+    lane, *rest = command
+    # Its own log, since an exit status beside LOG would stand for tests that have not run yet.
+    if run([lane, "--allow-warnings", *rest], folder / "noting.log", noting):
+        return run(command, log, environment)
+
+    programs = []
+    for noted in folder.glob("*.json"):
+        programs.append((noted, json.loads(noted.read_text())))
+        noted.unlink()  # It has the job's environment, and what a stopped job leaves here is uploaded.
+
+    def start(entry):
+        noted, (words, where, its_own) = entry
+        began = time.monotonic()
+        with open(noted.with_suffix(".log"), "wb") as output:
+            status = subprocess.run([*USER_SCOPE, *words], cwd=where, env=its_own, stdin=subprocess.DEVNULL, stdout=output,
+                                    stderr=subprocess.STDOUT, preexec_fn=open_files).returncode
+        noted.with_suffix(".exit").write_text(f"{status}\n")
+        print(f"{time.monotonic() - began:6.1f} s, status {status}: {Path(words[0]).name}", flush=True)
+
+    # The largest take longest, so they start first.
+    programs.sort(key=lambda entry: -os.path.getsize(entry[1][0][0]))
+    with ThreadPoolExecutor(PROGRAMS) as pool:
+        list(pool.map(start, programs))
+    (folder / "ran").touch()
+    status = run(command, log, noting)
+    shutil.rmtree(folder)
+    return status
 
 
 DIAGNOSTIC = re.compile(r"^(error|warning)(?:\[\w+\])?: (.+)\n\s*--> ([^:\n]+):(\d+)", re.MULTILINE)
@@ -545,7 +621,12 @@ def main(arguments=None):
     command = commands.add_parser("request")
     command.add_argument("target")
     command.add_argument("--lanes", default=",".join(REQUESTED_LANES))
+    command = commands.add_parser("program")
+    command.add_argument("folder", type=Path)
+    command.add_argument("words", nargs=argparse.REMAINDER)
     options = parser.parse_args(arguments)
+    if options.command == "program":
+        return program(options.folder, options.words)
     try:
         if options.command == "request":
             request(ROOT, options.target, options.lanes)
@@ -577,8 +658,8 @@ def main(arguments=None):
                 if not os.access(helper, os.X_OK):
                     raise Refused(f"no daemon for the tests to start: {helper!r}")
             # A passing test that skipped what it is for says so only in its own output.
-            command = [*USER_SCOPE, *lane_command(ROOT, options.lane), "--", "--show-output"]
-            return run(command, out / "test.log", environment)
+            command = [*lane_command(ROOT, options.lane), "--", "--show-output"]
+            return side_by_side(command, out / "test.log", environment)
         found = verdict(git(ROOT, "rev-parse", "HEAD").strip(), options.lane, out)
         (out / "verdict.json").write_text(json.dumps(found, indent=2) + "\n")
         print(json.dumps(found))
