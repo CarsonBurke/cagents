@@ -789,11 +789,15 @@ impl Claude {
             let place = unnamed_path(request)
                 .map(|path| format!("Needs access to: {path}"))
                 .unwrap_or_default();
+            // Ahead of the block, which no fence in it may open early.
+            let unknown = unknown_fields(request)
+                .map(|fields| format!("{UNKNOWN_FIELDS}\n{}", fields.replace("```", "'''")))
+                .unwrap_or_default();
             (
                 permission_description(
                     name,
                     &request["input"],
-                    &[&sentences[..], &[place.as_str()]].concat(),
+                    &[&sentences[..], &[place.as_str(), unknown.as_str()]].concat(),
                 ),
                 Some(Box::new(permission_subject(name, request, &sentences))),
             )

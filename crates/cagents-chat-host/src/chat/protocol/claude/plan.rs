@@ -14,7 +14,7 @@
 //! request. Once answered, the call is settled to show the plan it proposed
 //! and how the person answered it, as [`chat::plan`] records that.
 
-use super::{choice, string};
+use super::{UNKNOWN_FIELDS, choice, string, unknown_fields};
 use crate::chat::{self, Answer, Field, ItemContent, Request, ToolStatus, plan::Outcome};
 use serde_json::{Value, json};
 use std::{
@@ -126,11 +126,13 @@ fn approval(mode: &str, kept: Kept) -> chat::Choice {
 }
 
 /// What the call carries besides its plan, such as commands to allow with it,
-/// as a Markdown block. Approving the plan hands Claude all of its call back.
-fn beyond_plan(input: &Value) -> Option<String> {
+/// and the `unknown` fields beside the call, as a Markdown block. Approving
+/// the plan hands Claude all of its call back.
+fn beyond_plan(input: &Value, unknown: Option<&str>) -> Option<String> {
     let others: serde_json::Map<String, Value> = input
-        .as_object()?
-        .iter()
+        .as_object()
+        .into_iter()
+        .flatten()
         .filter(|(key, value)| {
             !["plan", "planFilePath"].contains(&key.as_str())
                 && !value.is_null()
@@ -138,13 +140,15 @@ fn beyond_plan(input: &Value) -> Option<String> {
         })
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
-    (!others.is_empty()).then(|| {
-        crate::chat::readable::value(&Value::Object(others))
-            .lines()
-            .map(|line| format!("    {line}"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    })
+    let others = (!others.is_empty()).then(|| crate::chat::readable::value(&Value::Object(others)));
+    let lines: Vec<String> = others
+        .as_deref()
+        .into_iter()
+        .chain(unknown)
+        .flat_map(str::lines)
+        .map(|line| format!("    {line}"))
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 /// The request a person answers for Claude's `ExitPlanMode` call, offering
@@ -168,9 +172,13 @@ pub(super) fn request(
         Some(true) => "The plan is too long to show in full.",
         None => "Claude didn\u{2019}t include its plan.",
     };
+    let unknown = unknown_fields(&raw["request"]);
+    let mut unshown = vec![unshown];
+    unshown.extend(unknown.is_some().then_some(UNKNOWN_FIELDS));
+    unshown.retain(|sentence| !sentence.is_empty());
     let subject = chat::Subject {
         heading: TITLE.into(),
-        unshown: unshown.into(),
+        unshown: unshown.join(" "),
         allows: modes
             .first()
             .map(|mode| format!("{}{mode}", chat::PLAN_APPROVAL)),
@@ -185,7 +193,7 @@ pub(super) fn request(
     let mut description = plan.unwrap_or_else(|| {
         "Claude is ready to leave plan mode but didn't include its plan. Keep planning to ask it for one.".into()
     });
-    if let Some(more) = beyond_plan(&raw["request"]["input"]) {
+    if let Some(more) = beyond_plan(&raw["request"]["input"], unknown.as_deref()) {
         // Ahead of the plan, whose own Markdown can't then swallow it.
         description =
             format!("**Claude asks for more than this plan:**\n\n{more}\n\n---\n\n{description}");

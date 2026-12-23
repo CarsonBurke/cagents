@@ -1889,7 +1889,48 @@ fn permission_subject(name: &str, request: &Value, sentences: &[&str]) -> chat::
     }
     subject.reason = reason.join("\n");
     subject.detail("Needs access to", unnamed_path(request).unwrap_or_default());
+    if let Some(unknown) = unknown_fields(request) {
+        subject.detail("Also sent", unknown);
+        if !subject.unshown.is_empty() {
+            subject.unshown.push(' ');
+        }
+        subject.unshown.push_str(UNKNOWN_FIELDS);
+    }
     subject
+}
+
+/// Said of a request that carries something [`unknown_fields`] found.
+const UNKNOWN_FIELDS: &str =
+    "Claude also sent something this version of cagents doesn\u{2019}t know.";
+
+/// What Claude Code's permission request carries beside the tool's input that
+/// this version doesn't know, one field to a line. It may widen what allowing
+/// the request does, so a card that holds any recommends no answer.
+fn unknown_fields(request: &Value) -> Option<String> {
+    const KNOWN: [&str; 14] = [
+        "subtype",
+        "tool_name",
+        "display_name",
+        "tool_use_id",
+        "input",
+        "description",
+        "permission_suggestions",
+        "blocked_path",
+        "decision_reason",
+        "decision_reason_type",
+        "decision_reason_code",
+        "agent_id",
+        "requires_user_interaction",
+        // It only narrows: no answer that lasts is offered then.
+        "suppress_always_allow_rule",
+    ];
+    let unknown: serde_json::Map<String, Value> = request
+        .as_object()?
+        .iter()
+        .filter(|(key, value)| !KNOWN.contains(&key.as_str()) && !value.is_null())
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    (!unknown.is_empty()).then(|| crate::chat::readable::value(&Value::Object(unknown)))
 }
 
 /// The path outside the project that Claude Code asks about, when the call

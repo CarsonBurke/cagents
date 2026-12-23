@@ -4804,6 +4804,38 @@ fn a_plan_that_asks_for_more_says_so_before_the_plan() {
     );
 }
 
+/// A later Claude Code may say more about a request, which can widen what
+/// allowing it does.
+#[test]
+fn a_request_with_fields_this_version_does_not_know_states_them() {
+    let asked = |mut raw: Value, field: Option<(&str, Value)>| {
+        if let Some((key, value)) = field {
+            raw["request"][key] = value;
+        }
+        requested(&Claude::default().receive(raw).unwrap()).clone()
+    };
+    let bash = || approval("p", "Bash", json!({"command":"ls"}));
+    let plan = || plan_request("p", json!({"plan":"# Plan"}));
+    for known in [bash(), plan()] {
+        assert!(asked(known.clone(), None).main_answer().is_some());
+        let reason = Some(("decision_reason_type", json!("rule")));
+        assert!(asked(known, reason).main_answer().is_some());
+    }
+    for (raw, body) in [(bash(), "```sh\nls\n```"), (plan(), "# Plan")] {
+        let request = asked(raw, Some(("runs_on", json!({"host":"prod"}))));
+        for said in ["runs_on", "host: prod", body] {
+            assert!(
+                request.description.contains(said),
+                "{}",
+                request.description
+            );
+        }
+        let subject = request.subject.as_ref().unwrap();
+        assert_eq!(subject.unshown, UNKNOWN_FIELDS);
+        assert!(request.main_answer().is_none());
+    }
+}
+
 /// Claude's plan is shown for the person to approve, in a mode they choose,
 /// or to send back with what should change, as Claude Code's dialog offers.
 #[test]
