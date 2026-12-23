@@ -3032,8 +3032,7 @@ class Rehearsal:
             if args.hold_modifier:
                 self.hold_modifier(tui=args.held_tui)
             if args.go_back:
-                _, schema = self.cli('--no-start','daemon','store-schema')
-                unfinished.write(self.root, {**unfinished.read(self.root), 'old_schema': unfinished.data(schema).get('schema')})
+                unfinished.write(self.root, {**unfinished.read(self.root), 'old_schema': unfinished.store_schema(self.root)})
             baseline_chats = self.capture_chats('before',source_version=args.old_version)
             if args.successor_fault:
                 chat = next(view['selection'] for view in baseline_chats

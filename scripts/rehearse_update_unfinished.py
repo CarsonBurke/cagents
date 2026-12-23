@@ -15,8 +15,10 @@
   installer does, and then installs NEW again. The seeded agents, chats,
   channels and unsent text must be there at the end of either.
 """
+from contextlib import closing
 import json
 import re
+import sqlite3
 import time
 
 import rehearse_update_queued as queued
@@ -52,6 +54,14 @@ ALLOWS = ('allow', 'accept', 'approve')
 
 def data(response):
     return (response.get('data') or {}) if isinstance(response, dict) else {}
+
+
+def store_schema(root):
+    """The schema OLD's daemon keeps the shared store at. `daemon store-schema`
+    answers only while no daemon runs."""
+    path = root/'home/.local/share/cagents/workspace-model.sqlite3'
+    with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=5)) as store:
+        return store.execute('PRAGMA user_version').fetchone()[0]
 
 
 def requests(rehearsal, agent):
