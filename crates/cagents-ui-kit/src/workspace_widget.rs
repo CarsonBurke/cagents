@@ -105,6 +105,7 @@ pub enum GlobalShortcut {
     OpenCandidates,
     /// Opens the next chat or terminal waiting for the user.
     NextDecision,
+    EndChat,
     MovePaneLeft,
     MovePaneRight,
     ReopenPane,
@@ -437,6 +438,12 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
         scope: ShortcutScope::Workspace,
     },
     ShortcutDescriptor {
+        action: GlobalShortcut::EndChat,
+        label: "End chat",
+        repeatable: false,
+        scope: ShortcutScope::Workspace,
+    },
+    ShortcutDescriptor {
         action: GlobalShortcut::MovePaneLeft,
         label: "Move pane left",
         repeatable: false,
@@ -720,6 +727,7 @@ pub fn shortcut_keys(action: GlobalShortcut, shortcuts: &KeyboardShortcuts) -> &
         GlobalShortcut::OpenWorktrees => &shortcuts.open_worktrees,
         GlobalShortcut::OpenCandidates => &shortcuts.open_candidates,
         GlobalShortcut::NextDecision => &shortcuts.next_decision,
+        GlobalShortcut::EndChat => &shortcuts.end_chat,
         GlobalShortcut::MovePaneLeft => &shortcuts.move_pane_left,
         GlobalShortcut::MovePaneRight => &shortcuts.move_pane_right,
         GlobalShortcut::ReopenPane => &shortcuts.reopen_pane,

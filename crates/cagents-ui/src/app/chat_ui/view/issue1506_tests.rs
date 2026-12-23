@@ -523,6 +523,7 @@ fn one_working_child_remains_in_the_footer_while_the_parent_waits_or_is_blocked(
         description: "The child is independently still working".into(),
         fields: Vec::new(),
         actions: Vec::new(),
+        subject: None,
     });
     assert_eq!(
         publish(&mut snapshot),

@@ -639,9 +639,11 @@ tests/fixtures/factory-day.py run --binaries DIR --restart killed
 `--restart` is `update` (the default), `crash` (the daemon dies), `killed` (its
 agents die too) or `reboot`, which gives the daemon a new boot ID and an empty
 runtime directory. `--limits 32,32` sets how many agents may run, for each
-caller and in all. `--patience 60` waits that many seconds for cagents to tell
-an agent about a conflict, a failed check or a "no" by itself before the person
-does. `--keep` leaves the root in place, whose `commands.log` has every command
+caller and in all. `--night 780` lets up to that many seconds pass after the
+restart for cagents to tell agents about a conflict, a failed check or a "no" by
+itself before the person looks, and `--patience 780` as long again for each that
+turns up later. With no window open cagents reads GitHub every ten minutes, so
+less says little. `--keep` leaves the root in place, whose `commands.log` has every command
 with its answer and `ledger.jsonl` what every agent did.
 
 It prints JSON. The first four numbers are the measure: how many of the ten
@@ -1114,7 +1116,7 @@ the separate option below.
 | `child-errors` | `codex-child-errors.py` | reports subagent diagnostics before a failed turn. `failed-turn`, `retry`, `disconnect`, `closed-after-finish` and `auth-required` pick the neighbouring cases. `pending-approval` leaves the child Quinn waiting on its command approval, so its transcript's bar says it waits for your permission. `delete-with-pending-approval` deletes a child after it asks for command approval. `delete-with-late-approval` sends a second approval after deletion. `request-limit` leaves 130 approvals pending, two more than cagents holds. |
 | `terminal-escape` | `terminal-escape-codex.py` | streams terminal escapes; see the script for the file that completes the stream |
 | `usage-resets` | `codex-usage-resets.py` | reports invented usage and reset credits; consumes update only its private fixture state |
-| `permission-review` | `codex-permission-review.py` | asks to run a command and waits on its approval: "clean" asks to delete old builds outside the worktree, "deploy" to deploy to production, anything else to run the tests. A run answering permission prompts, such as the Permission reviewer's, gets its verdicts instead: approve the tests, deny the deletion, leave the deploy for the person. A prompt whose words include "take your time" keeps that run deciding for 25 seconds first. One that includes "stop responding" hangs it, and "stop responding once" hangs only the first run, so cagents ends it after six minutes and the next one decides. "crash once" ends the first run's app server mid-turn |
+| `permission-review` | `codex-permission-review.py` | asks to run a command and waits on its approval: "clean" asks to delete old builds outside the worktree, "deploy" to deploy to production, "report" to run a script longer than the card, "notes" to write Markdown from the shell, "backup" to run a command sent with a field Codex doesn't have, "install" to install packages with network access, extra permissions and rules to remember, "change files" to edit, add and delete a file, "change many files" to edit forty, "change a large file" to edit one file and another whose patch is too large for the card to show, anything else to run the tests. A run answering permission prompts, such as the Permission reviewer's, gets its verdicts instead: approve the tests, deny the deletion, leave the deploy for the person. A prompt whose words include "take your time" keeps that run deciding for 25 seconds first. One that includes "stop responding" hangs it, and "stop responding once" hangs only the first run, so cagents ends it after six minutes and the next one decides. "crash once" ends the first run's app server mid-turn |
 
 `start` copies the peers and their shared helpers into
 `TASK/fixture/libexec/codex`, since the peers load their transport from beside them, creates `home/.codex`, and

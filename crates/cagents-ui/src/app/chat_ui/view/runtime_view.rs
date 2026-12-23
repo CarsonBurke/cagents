@@ -555,6 +555,42 @@ impl Runtime {
         }
     }
 
+    /// What the agent waits on the person for, where the newest row is the
+    /// call that asks for it. That row says so, in place of its spinner, and
+    /// the closing line leaves it to it: with the request itself above the
+    /// composer, the conversation says once that it waits. A plan's own row
+    /// says it already; no other coordination card does.
+    pub(super) fn wait_on_newest_row(&self) -> Option<crate::sidebar::AttentionState> {
+        let snapshot = &self.snapshot;
+        if snapshot.requests.is_empty() || snapshot.has_later {
+            return None;
+        }
+        let newest = snapshot
+            .items
+            .last()
+            .filter(|item| item.content.status() == Some(chat::ToolStatus::Running))?;
+        let state = self
+            .lead_status(false)
+            .0
+            .and_then(crate::sidebar::AttentionState::of_glyph)
+            .filter(|state| state.waits_on_user())?;
+        let says = match self
+            .cache
+            .get(&newest.id)
+            .and_then(|cached| cached.coordination.as_deref())
+            .filter(|coordinated| coordinated.is_card())
+        {
+            None => true,
+            Some(card) => {
+                state == crate::sidebar::AttentionState::Plan
+                    && card.only().is_some_and(|step| {
+                        matches!(step.reading.kind, chat::coordination::Kind::Plan(_))
+                    })
+            }
+        };
+        says.then_some(state)
+    }
+
     /// Whether `item` shows, with a spinner of its own, work still under
     /// way: a running step, or a thought still streaming while its agent
     /// works. Callers pass the newest item, the only one whose thought can be
@@ -668,7 +704,8 @@ impl Runtime {
     /// lead is idle, the group with the newest running step, such as a
     /// background command, carries it unless the closing line already
     /// spins. A strip that does not is marked as working by a still dot,
-    /// beside its counting time.
+    /// beside its counting time. The strip whose newest step waits on the
+    /// person says that instead.
     pub(in crate::app::chat_ui) fn strip_status(
         &self,
         turn: &turn::Turn,
@@ -678,6 +715,14 @@ impl Runtime {
             return status;
         }
         let snapshot = &self.snapshot;
+        if turn
+            .steps
+            .last()
+            .is_some_and(|step| step.index + 1 == snapshot.items.len())
+            && let Some(wait) = self.wait_on_newest_row()
+        {
+            return Some(disclosure::Status::Waiting(wait));
+        }
         let carries = if snapshot.busy && !snapshot.has_later {
             // A thought listed last among the steps spins on its own row
             // where the strip is open, and on the strip where it is not.
@@ -705,7 +750,8 @@ impl Runtime {
     /// failure — returns `None` so no phantom blank row or awkward gap
     /// appears above the composer. When distinct state remains, it keeps a
     /// calm working dot in the 14px leading slot so it aligns with every
-    /// other turn-state row.
+    /// other turn-state row. The same holds for a row that says the agent waits
+    /// on the person; see [`Self::wait_on_newest_row`].
     pub(super) fn closing_line(
         &self,
         glyph: Icon,
@@ -713,6 +759,30 @@ impl Runtime {
         failure: bool,
         selected: Option<&chat::Subagent>,
     ) -> Option<(TurnStateGlyph, String)> {
+        // What `label` says beyond `said`, where it opens with that.
+        let beyond = |said: &str| -> Option<&str> {
+            let rest = label.strip_prefix(said)?;
+            if rest.is_empty() {
+                Some(rest)
+            } else {
+                rest.strip_prefix(" · ")
+            }
+        };
+        if selected.is_none()
+            && let Some(rest) = self
+                .wait_on_newest_row()
+                .and_then(|wait| beyond(wait.look().label))
+        {
+            if rest.is_empty() && !failure {
+                return None;
+            }
+            let lead = if self.status_children().waiting > 0 {
+                TurnStateGlyph::Icon(Icon::AgentWaiting)
+            } else {
+                TurnStateGlyph::WorkingDot
+            };
+            return Some((lead, rest.to_owned()));
+        }
         if glyph != Icon::AgentWorking || !self.work_shown(selected) {
             let lead = if glyph == Icon::AgentWorking {
                 TurnStateGlyph::Spinner
@@ -743,17 +813,8 @@ impl Runtime {
             }
             _ => None,
         };
-        let strip = |prefix: &str| -> Option<&str> {
-            if label == prefix {
-                Some("")
-            } else {
-                label
-                    .strip_prefix(prefix)
-                    .and_then(|rest| rest.strip_prefix(" · "))
-            }
-        };
-        let rest = strip(plain)
-            .or_else(|| generic_detail.and_then(strip))
+        let rest = beyond(plain)
+            .or_else(|| generic_detail.and_then(beyond))
             .unwrap_or(&label);
         if rest.is_empty() && !failure {
             return None;
@@ -1945,6 +2006,49 @@ impl Runtime {
         revision.finish()
     }
 
+    /// Whether messages a reader opening this conversation would see first,
+    /// those filling a pane from its newest up, are still being prepared.
+    ///
+    /// They are shown together rather than as a column of rows saying each is
+    /// loading, which moves under the reader as every one arrives. The newest
+    /// message of an agent at work is left out: it grows as it is read.
+    fn opening_pending(&self, selected: Option<&chat::Subagent>, content_width: f32) -> bool {
+        /// Taller than a pane, by estimates that leave out what makes prose
+        /// taller than its length: its headings, lists and code.
+        const REACH: f32 = 2_000.0;
+
+        if self.preparation.error().is_some() {
+            return false;
+        }
+        let (items, busy) = selected.map_or(
+            (self.snapshot.items.as_slice(), self.snapshot.busy),
+            |agent| (agent.items.as_slice(), agent.is_running()),
+        );
+        let cache = self.presentation_cache();
+        let mut covered = 0.0;
+        for item in items.iter().rev().skip(usize::from(busy)) {
+            if covered >= REACH {
+                break;
+            }
+            // A prompt is drawn from its own text, ready or not.
+            let prompt = item.role == chat::Role::User
+                && !matches!(item.content, ItemContent::Delivery { .. });
+            if !prompt
+                && cache
+                    .get(self.cache_key(item))
+                    .is_some_and(|cached| cached.placeholder)
+            {
+                return true;
+            }
+            // Finished steps fold into one line, so they may fill nothing.
+            let rhythm = Rhythm::of(item, turn::slot_of(item), false);
+            if rhythm != Rhythm::Line {
+                covered += row_estimate(item, rhythm, 0.0, content_width);
+            }
+        }
+        false
+    }
+
     pub(super) fn child_find_revision(&self) -> Option<(u64, u64)> {
         self.find.as_ref().map(|_| {
             (
@@ -2473,12 +2577,20 @@ impl Runtime {
                                     .is_none_or(|cached| cached.placeholder)
                             })
                         }
+                } else if !self.presentation_evicted
+                    && self.scroll_memory.unread(self.selected_subagent.as_deref())
+                {
+                    self.opening_pending(selected, content_width)
                 } else {
+                    // A message that failed to load doesn't come by itself,
+                    // and must not hide the ones beside it.
+                    let failed = self.preparation.error().is_some();
                     self.scroll_memory.restoration_pending(
                         self.selected_subagent.as_deref(),
                         self.presentation_evicted,
                         |id| {
-                            self.active_item(id).is_some()
+                            !failed
+                                && self.active_item(id).is_some()
                                 && self
                                     .presentation_cache()
                                     .get(id)
@@ -2828,73 +2940,12 @@ impl Runtime {
         // one, so taking the composer away from a reader who could still be
         // typing would cost more than the question being missable.
         if !snapshot.requests.is_empty() {
-            let (plan_request_ceiling, plan_ceiling) = plan_ceilings(pane_height);
-            content.push(
-                widget::container(crate::interaction::overflow_fade_y(
-                    widget::scrollable(
-                        widget::column::with_children(
-                            snapshot
-                                .requests
-                                .iter()
-                                .map(|request| {
-                                    // Requests belong to the parent even while
-                                    // its child transcript is being inspected.
-                                    let document = Some(
-                                        self.session.launch.recipe.working_directory.join(".chat"),
-                                    );
-                                    let surface = if self.selected_child().is_some() {
-                                        RequestSurface::TranscriptOverSubagent
-                                    } else {
-                                        RequestSurface::Transcript
-                                    };
-                                    let answer_context = self.answer_context();
-                                    request_view(
-                                        self.target,
-                                        &answer_context,
-                                        request,
-                                        &self.answers,
-                                        self.denial_notes.contains(&request.id),
-                                        self.plans.get(&request.id).map(|plan| PlanView {
-                                            items: &plan.items,
-                                            fences: &plan.fences,
-                                            feedback: &plan.feedback,
-                                            ceiling: plan_ceiling,
-                                            enter_sends,
-                                        }),
-                                        available,
-                                        surface,
-                                        prompt_answering
-                                            .as_ref()
-                                            .and_then(|review| review.note(&request.id)),
-                                    )
-                                    .map(move |message| {
-                                        capture_document_link(message, target, &document)
-                                    })
-                                })
-                                .collect::<Vec<_>>(),
-                        )
-                        .spacing(step::GAP_M)
-                        .padding(design::with_vertical_rail(iced::Padding::ZERO)),
-                    )
-                    .direction(iced::widget::scrollable::Direction::Vertical(
-                        design::scrollbar(),
-                    ))
-                    .height(Length::Shrink),
-                    design::base,
-                ))
-                .max_height(
-                    if snapshot
-                        .requests
-                        .iter()
-                        .any(|request| request.kind == chat::RequestKind::Plan)
-                    {
-                        plan_request_ceiling
-                    } else {
-                        REQUEST_CEILING
-                    },
-                )
-                .into(),
-            );
+            content.push(self.requests_view(
+                available,
+                content_width,
+                pane_height,
+                prompt_answering.as_ref(),
+            ));
         }
         // The agent's requests of the application wait in the same place as
         // its provider's: between the conversation and the composer, and
@@ -3149,13 +3200,20 @@ impl Runtime {
                 self.start_blocked
                     .map(|reopen| reopen.unsendable(fresh_available))
             });
-        let placeholder = composer_hint(
-            transitioning,
-            unsendable,
-            selected.is_some(),
-            modes.first().copied(),
-            self.turn_running(),
-        );
+        // While a plan waits, what is written here asks for changes to it.
+        let changes_plan =
+            !transitioning && unsendable.is_none() && self.plan_to_change().is_some();
+        let placeholder = if changes_plan {
+            plan_changes::ASK_FOR_CHANGES
+        } else {
+            composer_hint(
+                transitioning,
+                unsendable,
+                selected.is_some(),
+                modes.first().copied(),
+                self.turn_running(),
+            )
+        };
         // Key bindings must remain available while the editor changes its own
         // contents. The action handler checks the current draft before sending;
         // tying the binding to a view-time draft snapshot can leave Enter
@@ -3163,7 +3221,10 @@ impl Runtime {
         // A composer that can't send now keeps the binding too: Enter then
         // says why at the composer, rather than break the line of a draft
         // that is waiting, or do nothing.
-        let key_submit = (modes.first().copied(), modes.get(1).copied());
+        let key_submit = (
+            modes.first().copied(),
+            modes.get(1).copied().filter(|_| !changes_plan),
+        );
         // The composer grows with the draft rather than holding a fixed pane:
         // a one-line message should not reserve six lines of the transcript,
         // and a long one should not be read three lines at a time through a
@@ -3498,6 +3559,13 @@ impl Runtime {
                     // composer, as Enter does; it is not then drawn as the
                     // way on, which the pane's recovery is.
                     let sends = send_refusal.is_none();
+                    if changes_plan && sends && !read_only {
+                        return Some(send_changes_control(
+                            target,
+                            enter_sends,
+                            self.submit_action(mode, true),
+                        ));
+                    }
                     let (name, tooltip) =
                         submit_control(shown, alternate, enter_sends, send_refusal.clone());
                     let control = crate::ui_controls::icon_button(name, tooltip)
@@ -3577,6 +3645,7 @@ impl Runtime {
                             // Above the draft, so the row with Stop keeps
                             // its place for the second press.
                             .chain(self.stop_confirmation())
+                            .chain(self.message_beside_plan_view(read_only))
                             .chain(attachment_tray),
                     )
                     .spacing(step::GAP_XS)
@@ -3667,10 +3736,6 @@ impl Runtime {
             status.extend(context);
             engine = controls;
         }
-        let approval_pending = snapshot
-            .requests
-            .iter()
-            .any(|request| request.kind == chat::RequestKind::Approval);
         let notice = permissions::notice(snapshot).map(|notice| {
             // A narrow footer shows the mark alone, so the tooltip says what
             // it is waiting on.
@@ -3683,16 +3748,10 @@ impl Runtime {
             };
             let control = widget::button::custom(
                 widget::row::with_children(
-                    // A pending approval is the permission wait every other
-                    // surface marks; a blocked tool stays a caution.
-                    std::iter::once(if approval_pending {
-                        crate::sidebar::attention_mark(
-                            crate::sidebar::AttentionState::Approval,
-                            design::COMPACT_ICON_SIZE,
-                        )
-                    } else {
-                        crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE)
-                    })
+                    std::iter::once(crate::ui_controls::passive_icon(
+                        Icon::Warning,
+                        design::COMPACT_ICON_SIZE,
+                    ))
                     .chain((fit == FooterFit::Wide).then(|| {
                         design::caption(notice)
                             .class(cosmic::theme::Text::Custom(design::warning_text))

@@ -346,6 +346,15 @@ pub fn before_file_opens<T>(_: &T) -> bool {
     encoding_before(FILE_OPENS)
 }
 
+/// The first protocol whose chat approvals state what they ask in parts
+/// (`chat::Subject`), and which carries `chat::Command::RevisePlan`. A client
+/// before it is sent the request without them; its description says the same.
+pub const REQUEST_SUBJECTS: u16 = 326;
+
+pub fn before_request_subjects<T>(_: &T) -> bool {
+    encoding_before(REQUEST_SUBJECTS)
+}
+
 /// Reads a struct whose last `omitted` fields a source from before the
 /// protocol that added them never encoded. Postcard reads a struct as a tuple
 /// of its fields, so the struct is read as a tuple of the fields that source
@@ -1382,6 +1391,47 @@ mod tests {
         let decoded_current_summary: (FileChangeSummary, u8) =
             postcard::from_bytes(&current_summary_bytes).unwrap();
         assert_eq!(decoded_current_summary, (summary, 4));
+    }
+
+    /// An approval crosses the protocol that gave it its parts both ways: an
+    /// older peer is sent it without them, and one read from an older peer
+    /// has none. What follows it stays in place, and an answer to what that
+    /// peer read still names the request that waits.
+    #[test]
+    fn approvals_cross_the_request_subject_protocol_in_both_directions() {
+        use crate::chat::{Choice, Request, RequestKind, Subject};
+        let older = REQUEST_SUBJECTS - 1;
+        let request = Request {
+            kind: RequestKind::Approval,
+            id: "ask".into(),
+            title: "Claude: Bash".into(),
+            description: "```sh\nls\n```".into(),
+            fields: Vec::new(),
+            actions: vec![Choice {
+                id: "allow".into(),
+                label: "Allow once".into(),
+                description: String::new(),
+            }],
+            subject: Some(Box::new(Subject {
+                heading: "Claude wants to run a command".into(),
+                literal: "ls".into(),
+                allows: Some("allow".into()),
+                ..Subject::default()
+            })),
+        };
+        let bytes = encoding_for(older, || postcard::to_stdvec(&(&request, 7u8)).unwrap());
+        let (read, after): (Request, u8) =
+            decoding_from(older, || postcard::from_bytes(&bytes)).unwrap();
+        assert_eq!(after, 7);
+        assert_eq!(read.subject, None);
+        assert_eq!(read.description, request.description);
+        assert!(request.reads_as(&read));
+        let mut other = read;
+        other.description.push_str("rm");
+        assert!(!request.reads_as(&other));
+        let bytes = postcard::to_stdvec(&(&request, 7u8)).unwrap();
+        let current: (Request, u8) = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(current, (request, 7));
     }
 
     /// A chat launch crosses the protocol that added its draft model both

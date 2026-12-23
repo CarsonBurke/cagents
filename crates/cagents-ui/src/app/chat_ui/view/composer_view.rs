@@ -232,6 +232,28 @@ impl Runtime {
         })
     }
 
+    /// Beside a plan that waits, says that what the composer already held
+    /// goes as a message, with the way to ask for changes with it instead.
+    pub(super) fn message_beside_plan_view(&self, read_only: bool) -> Option<Element<'_, Message>> {
+        (!read_only && self.message_beside_plan()).then(|| {
+            widget::container(
+                widget::row::with_children(vec![
+                    design::caption("This will be sent as a message, not as changes to the plan.")
+                        .live(Live::Polite)
+                        .into(),
+                    widget::button::link("Ask for changes with it")
+                        .on_press(action(Action::AskForChangesWithDraft(self.target)))
+                        .into(),
+                ])
+                .spacing(step::GAP_S)
+                .align_y(Alignment::Center)
+                .wrap(),
+            )
+            .padding(iced::Padding::from([space::XS, COMPOSER_PADDING]))
+            .into()
+        })
+    }
+
     /// How many times the draft's text names `attachment`, an image whose
     /// chip then stands there, or `None` for one the tray shows instead: a
     /// file, an image without a reference of cagents' own, or any image
@@ -1429,4 +1451,25 @@ impl Runtime {
         };
         Some(widget::container(body).padding(space::XXS).into())
     }
+}
+
+/// Sends what is written about a plan. It says so in words, where a message's
+/// own control is an icon: the same box sends either.
+pub(super) fn send_changes_control<'a>(
+    target: Target,
+    enter_sends: bool,
+    submit: Action,
+) -> Element<'a, Message> {
+    let chord = if enter_sends {
+        "Enter".to_owned()
+    } else {
+        format!("{}+Enter", crate::settings::ModifierNames::CURRENT.primary)
+    };
+    crate::interaction::tooltip_above(
+        crate::ui_controls::button::primary("Send changes")
+            .compact()
+            .id(card_control_id(target.card, "chat-submit-0"))
+            .on_press(action(submit)),
+        crate::interaction::RichTip::new("Ask for changes to the plan").shortcut(chord),
+    )
 }

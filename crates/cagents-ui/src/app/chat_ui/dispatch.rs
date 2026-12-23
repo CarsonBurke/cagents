@@ -3053,15 +3053,22 @@ impl Cagents {
                         // sent without it, they would arrive out of order.
                         // Held follow-ups were written after it too, or are
                         // what it carried.
-                        let unsent = pending.take_unsent();
-                        if let Some(outgoing) = unsent {
-                            let mut messages = vec![outgoing];
-                            messages.extend(runtime.commands.withdraw_messages());
-                            runtime.take_back_lined_up(messages);
-                            runtime.prepare_local_prompt();
-                        } else if !pending.followups.is_empty() {
-                            runtime.restore_followups();
-                            resave = true;
+                        match (pending.take_unsent(), &pending.request) {
+                            (Some(changes), Some(plan)) => {
+                                runtime.return_plan_changes(plan, changes);
+                                runtime.prepare_local_prompt();
+                            }
+                            (Some(outgoing), None) => {
+                                let mut messages = vec![outgoing];
+                                messages.extend(runtime.commands.withdraw_messages());
+                                runtime.take_back_lined_up(messages);
+                                runtime.prepare_local_prompt();
+                            }
+                            (None, _) if !pending.followups.is_empty() => {
+                                runtime.restore_followups();
+                                resave = true;
+                            }
+                            (None, _) => {}
                         }
                         runtime.fork_requested = false;
                         // A page that didn't come leaves a chat as
@@ -4258,21 +4265,46 @@ impl Cagents {
                     }
                 }
             }
-            Action::PlanFeedback(target, request, field, edit) => {
+            Action::RequestRead(target, serial, drawn, theme) => {
+                // One coloured in a theme since left again is read anew.
                 if let Some(runtime) = self.chat_runtime_mut(target)
-                    && let Some(plan) = runtime.plans.get_mut(&request)
+                    && theme == runtime.syntax_theme
                 {
-                    let edits = edit.is_edit();
-                    plan.feedback.perform(edit);
-                    if edits {
-                        let text = plan.feedback.text();
-                        let values = runtime.answers.entry((request, field)).or_default();
-                        values.clear();
-                        if !text.trim().is_empty() {
-                            values.push(text.trim_end().to_owned());
-                        }
-                    }
+                    runtime.request_cards.take(serial, drawn, theme);
                 }
+            }
+            Action::RequestsSettled(target) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.request_cards.settled();
+                }
+            }
+            Action::RequestFile(target, serial, file, event) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.request_cards.change_file(serial, file, event);
+                }
+            }
+            Action::RequestEndSeen(target, serial) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.request_cards.note_end(serial);
+                }
+            }
+            Action::OpenRequestWhole(target, serial) => {
+                if let Some(whole) = self
+                    .chat_runtime(target)
+                    .and_then(|runtime| runtime.request_cards.whole(serial))
+                {
+                    return self.chat_open_changed_file(target, whole);
+                }
+            }
+            Action::AskForChangesWithDraft(target) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.aim_draft_at_plan();
+                }
+                return iced::widget::operation::focus(card_control_id(
+                    target.card,
+                    "chat-composer",
+                ))
+                .map(cosmic::Action::App);
             }
             Action::DenialNote(target, request, open) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {

@@ -295,6 +295,7 @@ impl Acp {
             )),
             // ACP has no request for a question beside the conversation.
             Command::SideQuestion(_) => Err(format!("{label} doesn't support side questions.")),
+            Command::RevisePlan { .. } => Err(crate::chat::NO_PLAN.into()),
             Command::StopScheduled(_)
             | Command::RunMissed(_)
             | Command::ShowSchedule(_)

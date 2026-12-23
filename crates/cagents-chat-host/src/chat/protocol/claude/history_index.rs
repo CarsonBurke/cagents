@@ -847,6 +847,7 @@ impl Claude {
             description: string(request, "message").into(),
             fields,
             actions,
+            subject: None,
         }));
         self.pending.insert(id, raw);
         Ok(step)

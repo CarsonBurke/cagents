@@ -32,7 +32,7 @@ private val REFUSALS = listOf("deny", "decline", "reject", "cancel", "abort")
 private val BREADTH = listOf("session", "always", "every", "remember")
 
 // How a label starts for an answer that keeps a rule past its request
-// (`ALLOW_AND_REMEMBER` in src/chat.rs). What follows names the rule, and a
+// (`action_label` in the bridge's translate.rs, which writes them for the phone). What follows names the rule, and a
 // command or a host can hold any of the words above.
 private const val ALLOW_AND_REMEMBER = "Allow and remember"
 private const val DENY_AND_REMEMBER = "Deny and remember"

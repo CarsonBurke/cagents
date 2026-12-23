@@ -24,6 +24,7 @@ use cagents::{
         command_reading::{self, Reading},
         edit_preview,
         step_title::{self, Tally},
+        subject::spelled_out,
         tool_title::Title,
         turn_outcome::{self, TurnOutcome},
     },
@@ -427,12 +428,46 @@ fn request_kind(kind: chat::RequestKind) -> api::RequestKind {
     }
 }
 
+/// What an approval asks, taken apart. The patch stays in the description,
+/// the one place a phone reads it from.
+fn request_parts(request: &chat::Request) -> Option<api::RequestParts> {
+    let subject = request.subject.as_deref()?;
+    let plain = |text: &String| spelled_out(text).into_owned();
+    let unshown = if subject.is_whole() || !subject.unshown.is_empty() {
+        plain(&subject.unshown)
+    } else {
+        "Part of this change can\u{2019}t be shown here. See it on the computer before you allow it."
+            .into()
+    };
+    Some(api::RequestParts {
+        reason: plain(&subject.reason),
+        files: subject
+            .changes
+            .iter()
+            .map(|change| plain(&change.path))
+            .collect(),
+        notes: subject.notes.iter().map(plain).collect(),
+        details: subject
+            .details
+            .iter()
+            .map(|detail| api::RequestDetail {
+                label: plain(&detail.label),
+                value: plain(&detail.value),
+            })
+            .collect(),
+        unshown,
+        main: request.main_answer().map(|action| action.id.clone()),
+        refuses: subject.refuses.clone(),
+    })
+}
+
 fn request(request: &chat::Request) -> api::PendingRequest {
     api::PendingRequest {
         id: request.id.clone(),
         kind: request_kind(request.kind),
-        title: request.title.clone(),
-        description: request.description.clone(),
+        // What is being allowed holds nothing the person can't see.
+        title: spelled_out(&request.title).into_owned(),
+        description: spelled_out(&request.description).into_owned(),
         // A note to the agent rides on the action it goes with, not as a field
         // to fill in beside the answer.
         fields: request
@@ -455,9 +490,12 @@ fn request(request: &chat::Request) -> api::PendingRequest {
             .iter()
             .map(|action| api::Choice {
                 note: action.id == chat::DENY && request.takes_denial_note(),
+                label: spelled_out(&action_label(action)).into_owned(),
+                description: spelled_out(&action.description).into_owned(),
                 ..choice(action)
             })
             .collect(),
+        parts: request_parts(request),
     }
 }
 
@@ -494,6 +532,32 @@ fn choice(choice: &chat::Choice) -> api::Choice {
         description: choice.description.clone(),
         note: false,
     }
+}
+
+/// An answer's label as the phone app reads it. It tells a lasting answer by
+/// how its label starts, in the words it was released with, and shows no terms
+/// under a plan's main answer, so what approving allows goes in the label.
+fn action_label(action: &chat::Choice) -> String {
+    if action.label == "Approve"
+        && let Some(mode) = chat::plan_approval_mode(&action.id)
+    {
+        return match mode {
+            "bypassPermissions" => "Approve and bypass permissions",
+            "auto" => "Approve and use auto mode",
+            "acceptEdits" => "Approve and accept edits automatically",
+            _ => "Approve and ask before edits",
+        }
+        .into();
+    }
+    for (label, phone) in [
+        (chat::ALLOW_AND_REMEMBER, "Allow and remember"),
+        (chat::DENY_AND_REMEMBER, "Deny and remember"),
+    ] {
+        if let Some(rule) = action.label.strip_prefix(label) {
+            return format!("{phone}{rule}");
+        }
+    }
+    action.label.clone()
 }
 
 fn tool_status(status: chat::ToolStatus) -> api::ToolStatus {

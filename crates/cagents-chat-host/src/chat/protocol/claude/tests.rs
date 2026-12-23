@@ -2272,7 +2272,7 @@ fn a_permission_request_shows_what_it_asks_to_do_as_a_block() {
             json!({"file_path":"notes.md","content":"# Notes\n"}),
             ""
         ),
-        "Claude wants to use a tool\nnotes.md\n\n```diff\n@@ -0,0 +1,1 @@\n+# Notes\n```"
+        "Claude wants to use a tool\nIf the file already exists, this replaces all of it.\nnotes.md\n\n```diff\n@@ -0,0 +1,1 @@\n+# Notes\n```"
     );
     // Any other tool, and a command or an edit that is not whole.
     assert_eq!(
@@ -2284,6 +2284,111 @@ fn a_permission_request_shows_what_it_asks_to_do_as_a_block() {
         asked("Edit", json!({"file_path":"src/app.rs"}), "")
             .ends_with("\n\n```text\nfile_path: src/app.rs\n```")
     );
+}
+
+/// The card's parts come from the call itself: the patch it would apply, the
+/// command it would run, and beside them whatever those don't show.
+#[test]
+fn an_approval_states_what_it_asks_in_parts() {
+    let asked = |tool: &str, input: Value| {
+        let step = Claude::default()
+            .receive(approval("p", tool, input))
+            .unwrap();
+        let request = requested(&step).clone();
+        let main = request.main_answer().map(|action| action.id.clone());
+        (*request.subject.unwrap(), main)
+    };
+    let allow = Some("allow".to_owned());
+    let (edit, main) = asked(
+        "Edit",
+        json!({"file_path":"/w/a.rs","old_string":"let a = 1;","new_string":"let a = 2;","replace_all":true}),
+    );
+    assert_eq!(edit.heading, "Claude wants to edit a file");
+    assert_eq!(edit.changes[0].path, "/w/a.rs");
+    assert_eq!(
+        edit.changes[0].diff,
+        "@@ -1,1 +1,1 @@ every occurrence\n-let a = 1;\n+let a = 2;\n"
+    );
+    assert!(
+        edit.notes[0].contains("everywhere its text appears"),
+        "{edit:?}"
+    );
+    assert_eq!(main, allow);
+    let (write, main) = asked("Write", json!({"file_path":"/w/a.rs","content":"x\n"}));
+    assert_eq!(write.heading, "Claude wants to write a file");
+    assert_eq!(
+        write.notes,
+        ["If the file already exists, this replaces all of it."]
+    );
+    assert_eq!(main, allow);
+    let (command, main) = asked(
+        "Bash",
+        json!({"command":"cargo test","description":"Run the tests","dangerouslyDisableSandbox":true}),
+    );
+    assert_eq!(command.heading, "Claude wants to run a command");
+    assert_eq!(command.literal, "cargo test");
+    assert_eq!(command.reason, "Run the tests");
+    assert_eq!(
+        command.notes,
+        ["The command would run outside the sandbox."]
+    );
+    assert_eq!(main, allow);
+    // A call that leaves out what matters says so, and allowing it is not
+    // the card's main answer.
+    let (unsaid, main) = asked("Bash", json!({}));
+    assert!(!unsaid.is_whole());
+    assert_eq!(main, None);
+}
+
+/// What a patch can't show of an edit, an argument this version doesn't
+/// know and a path only Claude Code names are on the card and in the
+/// description alike.
+#[test]
+fn an_approval_states_what_its_patch_or_command_does_not() {
+    let asked = |tool: &str, input: Value, blocked: Option<&str>| {
+        let mut claude = Claude::default();
+        let mut raw = approval("p", tool, input);
+        raw["request"]["blocked_path"] = json!(blocked);
+        let request = requested(&claude.receive(raw).unwrap()).clone();
+        let quick = stated_summary(&claude, &request).quick.len();
+        (*request.subject.unwrap(), request.description, quick)
+    };
+    let (edit, description, _) = asked(
+        "Edit",
+        json!({"file_path":"/w/a.rs","old_string":"a\n","new_string":"b","replace_all":true,
+            "content":"other","dry_run":false}),
+        None,
+    );
+    assert_eq!(edit.notes.len(), 2, "{edit:?}");
+    assert!(edit.notes[1].contains("line breaks"));
+    assert_eq!(edit.details[0].value, "content: other\ndry_run: false");
+    for said in edit.notes.iter().chain([&edit.details[0].value]) {
+        assert!(description.contains(said.as_str()), "{description}");
+    }
+    let (edits, description, _) = asked(
+        "MultiEdit",
+        json!({"file_path":"/w/a.rs","edits":[
+            {"old_string":"a","new_string":"b"},
+            {"old_string":"c","new_string":"d","scope":"project"}]}),
+        None,
+    );
+    assert!(edits.notes.is_empty());
+    assert!(edits.details[0].value.contains("scope: project"));
+    assert!(description.contains("scope: project"), "{description}");
+    // One tap answers only a command that names all it reaches.
+    let (command, description, quick) =
+        asked("Bash", json!({"command":"cat $F"}), Some("/etc/shadow"));
+    assert_eq!(command.details[0].label, "Needs access to");
+    assert_eq!(command.details[0].value, "/etc/shadow");
+    assert!(description.starts_with("Needs access to: /etc/shadow\n"));
+    assert_eq!(quick, 0);
+    let (command, _, quick) = asked(
+        "Bash",
+        json!({"command":"cat /etc/shadow"}),
+        Some("/etc/shadow"),
+    );
+    assert!(command.details.is_empty());
+    assert_eq!(quick, 2);
 }
 
 /// The summary of a Claude approval as the conversation keeps it: the line
@@ -2533,7 +2638,28 @@ fn session_approval_only_uses_narrow_provider_rules_and_exact_input() {
     let mut request = approval("scoped", "Bash", input.clone());
     request["request"]["permission_suggestions"] = json!([{"type":"addRules","behavior":"allow","destination":"userSettings","rules":[{"toolName":"Bash","ruleContent":"git push origin feature"}]}]);
     let step = adapter.receive(request.clone()).unwrap();
-    assert!(step.events.iter().any(|event| matches!(event, Event::Request(r) if r.actions.iter().any(|a| a.id == "allow_session"))));
+    let asked = requested(&step);
+    let lasting = asked
+        .actions
+        .iter()
+        .find(|action| action.id == "allow_session")
+        .expect("a lasting answer");
+    assert_eq!(lasting.label, "Allow in this chat");
+    assert_eq!(
+        lasting.description,
+        "Allows this exact command until this chat closes."
+    );
+    // It is never the main answer, and comes after the no.
+    assert_eq!(asked.main_answer().unwrap().id, "allow");
+    assert_eq!(
+        asked
+            .answers_in_order()
+            .unwrap()
+            .iter()
+            .map(|action| action.id.as_str())
+            .collect::<Vec<_>>(),
+        ["allow", "deny", "allow_session"]
+    );
     let answer = adapter
         .answer("scoped".into(), "allow_session".into(), vec![])
         .unwrap();
@@ -2552,6 +2678,101 @@ fn session_approval_only_uses_narrow_provider_rules_and_exact_input() {
     assert!(session_permission_suggestions(&request["request"]).is_none());
     request["request"]["permission_suggestions"][0]["type"] = json!("setMode");
     assert!(session_permission_suggestions(&request["request"]).is_none());
+}
+/// The words for what a lasting answer covers follow the rule itself, and a
+/// rule this can't put in words is shown as Claude Code writes it.
+#[test]
+fn a_lasting_answer_says_which_rule_it_adds() {
+    let rule = |tool: &str, content: &str| {
+        rule_words(
+            &json!({"toolName":tool,"ruleContent":content}),
+            "npm install left-pad",
+        )
+    };
+    assert_eq!(rule("Bash", "npm install left-pad"), "this exact command");
+    assert_eq!(
+        rule("Bash", "npm install:*"),
+        "every command that starts with npm install"
+    );
+    assert_eq!(rule("Bash", "npm *"), "Bash(npm *)");
+    assert_eq!(
+        rule("WebFetch", "domain:example.com"),
+        "WebFetch(domain:example.com)"
+    );
+}
+
+/// What a person wants changed goes back as one answer. Files can go only
+/// with a message, which Claude has before the plan is declined.
+#[test]
+fn a_plan_is_revised_with_words_and_with_files() {
+    let mut adapter = Claude {
+        ready: true,
+        ..Claude::default()
+    };
+    adapter
+        .receive(plan_request("plan", json!({"plan":"Plan"})))
+        .unwrap();
+    // Nothing is sent for a request that isn't a waiting plan.
+    assert!(
+        adapter
+            .revise_plan("other".into(), "Smaller".into(), vec![])
+            .is_err()
+    );
+    let step = adapter
+        .revise_plan("plan".into(), "Smaller steps".into(), vec![])
+        .unwrap();
+    let [answer] = step.writes.as_slice() else {
+        panic!("{:?}", step.writes)
+    };
+    let response = &answer["response"]["response"];
+    assert_eq!(response["behavior"], "deny");
+    assert!(
+        response["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("What they want changed:\nSmaller steps")
+    );
+    assert!(
+        step.events
+            .contains(&Event::RequestResolved { id: "plan".into() })
+    );
+
+    let directory = tempfile::tempdir().unwrap();
+    let file = Attachment::file(directory.path().join("notes.txt"));
+    std::fs::write(&file.path, "what the notes say").unwrap();
+    let mut adapter = Claude {
+        ready: true,
+        activity: busy_activity(),
+        ..Claude::default()
+    };
+    adapter
+        .receive(plan_request("plan", json!({"plan":"Plan"})))
+        .unwrap();
+    // A message that can't go leaves the plan open, so nothing the person
+    // wrote is dropped.
+    assert!(
+        adapter
+            .revise_plan("plan".into(), "See the notes".into(), vec![file.clone()])
+            .is_err()
+    );
+    assert!(adapter.pending.contains_key("plan"));
+    adapter.async_input = true;
+    let step = adapter
+        .revise_plan("plan".into(), "See the notes".into(), vec![file])
+        .unwrap();
+    let [message, answer] = step.writes.as_slice() else {
+        panic!("{:?}", step.writes)
+    };
+    assert_eq!(message["type"], "user");
+    assert!(message.to_string().contains("See the notes"));
+    let response = &answer["response"]["response"];
+    assert_eq!(response["behavior"], "deny");
+    assert!(
+        response["message"]
+            .as_str()
+            .unwrap()
+            .ends_with(session_prompts::REVISION_FOLLOWS)
+    );
 }
 fn reply(id: &str, data: Value) -> Value {
     json!({"type":"control_response", "response":{"subtype":"success", "request_id":id, "response":data}})
@@ -4606,6 +4827,58 @@ fn requested(step: &Step) -> &Request {
         .expect("a request")
 }
 
+/// Approving a plan hands Claude its whole call back, so whatever the call
+/// carries beside the plan is said before it.
+#[test]
+fn a_plan_that_asks_for_more_says_so_before_the_plan() {
+    let asked = |input: Value| {
+        requested(&Claude::default().receive(plan_request("p", input)).unwrap())
+            .description
+            .clone()
+    };
+    assert_eq!(
+        asked(json!({"plan": "# Plan", "allowedPrompts": []})),
+        "# Plan"
+    );
+    assert_eq!(
+        asked(json!({"plan": "# Plan",
+            "allowedPrompts": [{"prompt": "push to main", "tool": "Bash"}]})),
+        "**Claude asks for more than this plan:**\n\n    allowedPrompts:\n      - prompt: push to main\n        tool: Bash\n\n---\n\n# Plan"
+    );
+}
+
+/// A later Claude Code may say more about a request, which can widen what
+/// allowing it does.
+#[test]
+fn a_request_with_fields_this_version_does_not_know_states_them() {
+    let asked = |mut raw: Value, field: Option<(&str, Value)>| {
+        if let Some((key, value)) = field {
+            raw["request"][key] = value;
+        }
+        requested(&Claude::default().receive(raw).unwrap()).clone()
+    };
+    let bash = || approval("p", "Bash", json!({"command":"ls"}));
+    let plan = || plan_request("p", json!({"plan":"# Plan"}));
+    for known in [bash(), plan()] {
+        assert!(asked(known.clone(), None).main_answer().is_some());
+        let reason = Some(("decision_reason_type", json!("rule")));
+        assert!(asked(known, reason).main_answer().is_some());
+    }
+    for (raw, body) in [(bash(), "```sh\nls\n```"), (plan(), "# Plan")] {
+        let request = asked(raw, Some(("runs_on", json!({"host":"prod"}))));
+        for said in ["runs_on", "host: prod", body] {
+            assert!(
+                request.description.contains(said),
+                "{}",
+                request.description
+            );
+        }
+        let subject = request.subject.as_ref().unwrap();
+        assert_eq!(subject.unshown, UNKNOWN_FIELDS);
+        assert!(request.main_answer().is_none());
+    }
+}
+
 /// Claude's plan is shown for the person to approve, in a mode they choose,
 /// or to send back with what should change, as Claude Code's dialog offers.
 #[test]
@@ -4627,11 +4900,16 @@ fn a_proposed_plan_is_approved_into_a_chosen_mode_or_kept_in_planning() {
             .map(|action| (action.id.as_str(), action.label.as_str()))
             .collect::<Vec<_>>(),
         [
-            ("approve:acceptEdits", "Approve and auto-accept edits"),
-            ("approve:manual", "Approve and review edits"),
+            ("approve:manual", "Approve"),
+            (
+                "approve:acceptEdits",
+                "Approve and accept edits automatically"
+            ),
             ("deny", "Keep planning"),
         ]
     );
+    // The main answer is the one that raises no setting.
+    assert_eq!(request.main_answer().unwrap().id, "approve:manual");
     assert!(
         request
             .actions
@@ -4883,10 +5161,16 @@ fn a_plan_offers_the_looser_mode_the_session_had_before_planning() {
             .map(|action| action.id.clone())
             .collect::<Vec<_>>()
     };
-    let ordinary = ["approve:acceptEdits", "approve:manual", "deny"];
+    // The mode from before the plan comes first, so the plain answer changes
+    // no setting; the others are the person's to choose.
+    let ordinary = ["approve:manual", "approve:acceptEdits", "deny"];
     assert_eq!(offered(&[]), ordinary);
     assert_eq!(offered(&["plan"]), ordinary);
     assert_eq!(offered(&["default", "plan"]), ordinary);
+    assert_eq!(
+        offered(&["acceptEdits", "plan"]),
+        ["approve:acceptEdits", "approve:manual", "deny"]
+    );
     assert_eq!(
         offered(&["bypassPermissions", "plan"]),
         [
@@ -4922,6 +5206,34 @@ fn a_plan_offers_the_looser_mode_the_session_had_before_planning() {
         approved.writes[0]["response"]["response"]["updatedPermissions"],
         json!([{"type":"setMode","mode":"bypassPermissions","destination":"session"}])
     );
+}
+
+/// A plan's plain approval is recommended, unless it goes back to a mode
+/// that never asks.
+#[test]
+fn no_approval_is_recommended_that_returns_to_never_asking() {
+    for (mode, main) in [
+        ("default", Some("approve:manual")),
+        ("acceptEdits", Some("approve:acceptEdits")),
+        ("auto", Some("approve:auto")),
+        ("bypassPermissions", None),
+    ] {
+        let mut adapter = Claude::default();
+        for mode in [mode, "plan"] {
+            adapter
+                .receive(
+                    json!({"type":"system","subtype":"status","status":null,"permissionMode":mode}),
+                )
+                .unwrap();
+        }
+        let step = adapter
+            .receive(plan_request("plan", json!({"plan":"Plan"})))
+            .unwrap();
+        let recommended = requested(&step)
+            .main_answer()
+            .map(|choice| choice.id.as_str());
+        assert_eq!(recommended, main, "{mode}");
+    }
 }
 
 /// Without the plan in its input, the plan is read from the file Claude

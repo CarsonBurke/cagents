@@ -284,7 +284,11 @@ pub enum Message {
     CyclePaneWidth,
     /// Gives the panes equal widths, as many side by side as fit.
     FitPanes,
+    /// Closes the pane's tab: a chat with something still going carries on
+    /// without one, and anything else ends.
     CloseCard(CardId),
+    /// Ends the pane, asking first when that stops its work.
+    EndCard(CardId),
     CloseCardUnasked(CardId),
     Slots(slots::Action),
     WindowCloseRequested(window::Id),
@@ -749,6 +753,7 @@ pub enum Message {
     UpdateUi(update_ui::Action),
     UpdateResume(update_resume::Action),
     MovedPane(pane_follow::Action),
+    PutAway(put_away::Action),
     NoticeRow(notice_row::Action),
     MissingCheckout(channel_ui::missing_checkout::Action),
     ChromeUi(chrome_ui::Action),
