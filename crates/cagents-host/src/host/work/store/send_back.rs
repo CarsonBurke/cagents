@@ -4,7 +4,7 @@
 //! in between the mailbox tells whether it was sent.
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::{OptionalExtension, params, params_from_iter};
+use rusqlite::{params, params_from_iter};
 
 use super::{Store, failed, millis, placeholders, stored};
 use crate::model::{AgentId, MessageId};
