@@ -14,7 +14,7 @@ use crate::{
         probe,
         registry::{Registry, Store},
         reported_limits::ReportedLimits,
-        routing::{self, AdmissionBlock, Hold, Proposal},
+        routing::{self, AdmissionBlock, Hold, Proposal, Reach},
     },
     agent::Provider,
     agent_execution::Spec,
@@ -497,8 +497,8 @@ pub(in crate::host) fn lasting_account(spec: &Spec) -> Result<Account, String> {
     accounts.select(spec)
 }
 
-/// How firmly the conversation `chat` runs as holds to its account.
-pub(in crate::host) fn hold(host: &SharedHost, chat: &chat::Session) -> Result<Hold, String> {
+/// Where the conversation `chat` runs as can go on once its account is out.
+pub(in crate::host) fn reach(host: &SharedHost, chat: &chat::Session) -> Result<Reach, String> {
     let accounts = AccountSelection::installation()?;
     let (repository, asked) = match super::registry(host) {
         Ok(registry) => {
@@ -519,11 +519,15 @@ pub(in crate::host) fn hold(host: &SharedHost, chat: &chat::Session) -> Result<H
         // the projects it shows.
         Err(_) => Default::default(),
     };
-    Ok(accounts.registry.hold(
+    Ok(accounts.registry.reach(
         repository.as_deref(),
         chat.launch.provider,
-        accounts.running(host, chat).as_ref(),
+        accounts
+            .running(host, chat)
+            .or_else(|| accounts.bound(&chat.launch))
+            .as_ref(),
         Hold::recorded(&chat.launch.recipe).or(asked),
+        accounts.homes.as_ref(),
     ))
 }
 
@@ -836,11 +840,17 @@ impl AccountSelection {
         }) && !self.refuses(account, model, reasoning_effort)
     }
 
-    /// `provider`'s accounts but `current`.
-    pub(in crate::host) fn others(&self, provider: Provider, current: &AccountId) -> Vec<Account> {
+    /// `provider`'s accounts but `current`: those a conversation with `reach`
+    /// can go to, and those it can't.
+    pub(in crate::host) fn others(
+        &self,
+        provider: Provider,
+        current: &AccountId,
+        reach: &Reach,
+    ) -> (Vec<Account>, Vec<Account>) {
         self.of(provider)
             .filter(|account| account.id() != *current)
-            .collect()
+            .partition(|account| reach.allows(account))
     }
 
     /// When `account`, which is out, takes this work again, in Unix

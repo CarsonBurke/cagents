@@ -1,4 +1,5 @@
 use super::*;
+use crate::account::routing::Reach;
 
 /// The model and effort `defaults` start `provider` on, unless a launch in
 /// this window has refused that model since.
@@ -1151,13 +1152,14 @@ impl Cagents {
         else {
             return Task::none();
         };
+        let only = self.chat_account_limited_to(runtime);
         if self
-            .available_routing_account(&current, runtime.chosen_model().id)
+            .available_routing_account(&current, only.as_ref(), runtime.chosen_model().id)
             .is_some()
         {
             return Task::none();
         }
-        self.refresh_routing_accounts(&current).1
+        self.refresh_routing_accounts(&current, only.as_ref()).1
     }
 
     pub(super) fn automatic_chat_account(
@@ -1166,7 +1168,9 @@ impl Cagents {
         mode: PromptMode,
     ) -> Option<(Account, Option<u64>, u64)> {
         let (current, runtime) = self.automatic_chat_source(target, mode)?;
-        let alternate = self.available_routing_account(&current, runtime.chosen_model().id)?;
+        let only = self.chat_account_limited_to(runtime);
+        let alternate =
+            self.available_routing_account(&current, only.as_ref(), runtime.chosen_model().id)?;
         Some((
             alternate,
             (!runtime.is_draft()).then_some(runtime.snapshot.generation),
@@ -1183,8 +1187,9 @@ impl Cagents {
             return Some(Task::none());
         }
         let (current, runtime) = self.automatic_chat_source(target, mode)?;
+        let only = self.chat_account_limited_to(runtime);
         if self
-            .available_routing_account(&current, runtime.chosen_model().id)
+            .available_routing_account(&current, only.as_ref(), runtime.chosen_model().id)
             .is_some()
         {
             return None;
@@ -1201,7 +1206,7 @@ impl Cagents {
             launch: runtime.session.launch.clone(),
             settings: SendSettings::shown(runtime),
         };
-        let (remaining, refresh) = self.refresh_routing_accounts(&current);
+        let (remaining, refresh) = self.refresh_routing_accounts(&current, only.as_ref());
         if remaining.is_empty() {
             return None;
         }
@@ -1261,8 +1266,12 @@ impl Cagents {
         }
         let now = Instant::now();
         let expired = timed_out || now >= send.deadline;
+        let only = self
+            .chat_runtime(target)
+            .and_then(|runtime| self.chat_account_limited_to(runtime));
         let alternate = self.routing_alternate_in_order(
             &send.source,
+            only.as_ref(),
             send.settings.model.as_deref(),
             &send.remaining,
             expired.then_some(&send.confirmed),
@@ -1383,7 +1392,8 @@ impl Cagents {
             );
         };
         let Some((account, _)) = alternate else {
-            let note = self.no_alternate_note(&send.source, send.settings.model.as_deref());
+            let note =
+                self.no_alternate_note(&send.source, only.as_ref(), send.settings.model.as_deref());
             return self.decline_send(target, SendRefusal::AccountUnavailable, note);
         };
         let generation = (!runtime.is_draft()).then_some(runtime.snapshot.generation);
@@ -1555,15 +1565,26 @@ impl Cagents {
         {
             return false;
         }
-        !self.chat_holds_account(runtime)
+        // Where a project has an account of its own, only that one is left to
+        // go to, which the window finds by itself.
+        self.account_held_by(provider, &launch.recipe).is_none()
     }
 
     /// Whether `runtime`'s conversation stays on its account while that
     /// account is out.
     fn chat_holds_account(&self, runtime: &Runtime) -> bool {
         let launch = &runtime.session.launch;
-        self.account_held_by(launch.provider, &launch.recipe)
-            .is_some()
+        self.account_reach(launch.provider, &launch.recipe) == Reach::Stays
+    }
+
+    /// The one account `runtime`'s conversation can go to once its own is
+    /// out, where someone chose it for the project.
+    pub(super) fn chat_account_limited_to(&self, runtime: &Runtime) -> Option<AccountId> {
+        let launch = &runtime.session.launch;
+        match self.account_reach(launch.provider, &launch.recipe) {
+            Reach::Only(account) => Some(account.id()),
+            Reach::Stays | Reach::Anywhere => None,
+        }
     }
 
     /// Whether `target`'s draft may still start on `account` after off-thread
@@ -1705,7 +1726,7 @@ impl Cagents {
                     let model = self
                         .chat_runtime(target)
                         .and_then(|runtime| runtime.chosen_model().id);
-                    let note = self.no_alternate_note(&account, model);
+                    let note = self.no_alternate_note(&account, None, model);
                     return self.decline_send(target, SendRefusal::AccountUnavailable, note);
                 }
                 None

@@ -1,4 +1,8 @@
 use super::*;
+use crate::{
+    account::routing::Reach,
+    host::agent_execution::account_selection::{self, AccountSelection},
+};
 
 /// An automatic switch of an idle conversation, rather than the recovery of
 /// one whose account is gone.
@@ -375,9 +379,15 @@ fn require_movable(
     // original's, so it is refused as any other replacement would be. The
     // actual spawn still reauthorizes it at its own boundary.
     check_launch_account(&replacement.launch)?;
-    if crate::host::agent_execution::account_selection::hold(host, source).map_err(unavailable)?
-        == crate::account::routing::Hold::Pinned
-    {
+    let movable = match account_selection::reach(host, source).map_err(unavailable)? {
+        Reach::Stays => false,
+        reach @ Reach::Only(_) => AccountSelection::installation()
+            .map_err(unavailable)?
+            .bound(&replacement.launch)
+            .is_some_and(|account| reach.allows(&account)),
+        Reach::Anywhere => true,
+    };
+    if !movable {
         return Err(error(
             "This conversation stays on the account chosen for it or its project",
         ));

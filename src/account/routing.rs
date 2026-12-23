@@ -914,8 +914,8 @@ pub enum Hold {
     /// it is the one the reader usually starts on. The conversation goes on
     /// under another account.
     Preferred,
-    /// Someone chose the account for this conversation or its project. The
-    /// conversation stays on it until they move it.
+    /// Someone chose the account for this conversation, which stays on it
+    /// until they move it.
     Pinned,
 }
 
@@ -933,7 +933,7 @@ impl Hold {
     }
 
     /// What the launch says, where it says anything;
-    /// [`Registry::hold`](super::registry::Registry::hold) answers for the
+    /// [`Registry::reach`](super::registry::Registry::reach) answers for the
     /// rest and for the project's own choice.
     pub fn recorded(recipe: &crate::model::LaunchRecipe) -> Option<Self> {
         recipe
@@ -943,6 +943,29 @@ impl Hold {
                 "1" => Self::Preferred,
                 _ => Self::Pinned,
             })
+    }
+}
+
+/// Where a conversation can go on once its account can take no more work, as
+/// the choices people made leave it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reach {
+    /// It stays on its account until someone moves it.
+    Stays,
+    /// To this account alone, which was chosen for its project.
+    Only(super::Account),
+    /// To any account with room.
+    Anywhere,
+}
+
+impl Reach {
+    /// Whether these choices let the conversation move to `account`.
+    pub fn allows(&self, account: &super::Account) -> bool {
+        match self {
+            Self::Stays => false,
+            Self::Only(only) => only.id() == account.id(),
+            Self::Anywhere => true,
+        }
     }
 }
 
@@ -1141,6 +1164,10 @@ pub const NO_ALTERNATE: &str =
     "No other account has confirmed usage available. Your message is kept.";
 /// [`NO_ALTERNATE`] where others have usage, but not for the chosen model.
 pub const NO_ALTERNATE_LISTS_MODEL: &str = "Your other accounts with usage available don't list this model. Your message is kept. Choose another model to use one of them.";
+
+/// [`NO_ALTERNATE`] where the project's own account is the only other one the
+/// conversation can go to.
+pub const NO_PROJECT_ALTERNATE: &str = "The account chosen for this project has no confirmed usage available, and this conversation can't go to another. Your message is kept.";
 
 /// Whether an account other than `current` could take work, had its own list
 /// not left out `model`.

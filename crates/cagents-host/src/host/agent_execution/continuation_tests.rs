@@ -683,6 +683,45 @@ fn a_conversation_keeps_the_account_chosen_for_its_project() {
     chat.assert_stays(1);
 }
 
+/// One that started before its project was given another account goes there
+/// once its own is out.
+#[test]
+fn a_conversation_goes_on_under_the_account_its_project_has_since() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_goes_on_under_the_account_its_project_has_since").is_some() {
+        return;
+    }
+    let chat = Limited::held("1", |accounts, root| {
+        accounts.edit(|registry| {
+            registry.set_project_default(&root.join("project"), &accounts.other);
+        });
+    });
+    chat.run_out();
+    chat.assert_moved();
+}
+
+/// So does one that already waits for its own account when the person gives
+/// the project another.
+#[test]
+fn a_waiting_conversation_goes_to_the_account_its_project_is_given() {
+    if isolated("host::agent_execution::continuation::tests::a_waiting_conversation_goes_to_the_account_its_project_is_given").is_some() {
+        return;
+    }
+    let chat = Limited::held("1", |accounts, root| {
+        accounts.edit(|registry| {
+            registry.set_project_default(&root.join("project"), &accounts.default);
+        });
+    });
+    chat.run_out();
+    chat.settled();
+    assert!(chat.wait().unwrap().waits_for.unwrap().own);
+    chat.accounts.edit(|registry| {
+        registry.set_project_default(&chat.root.join("project"), &chat.accounts.other);
+    });
+    chat.look_now();
+    chat.scan();
+    chat.assert_moved();
+}
+
 /// The person stops the work before it goes on by itself.
 #[test]
 fn an_interrupt_leaves_a_limited_conversation_stopped() {

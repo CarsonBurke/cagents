@@ -19,11 +19,12 @@
 use super::{
     Asked, Attempt, Continuations, Kept, Lineage, MODE_NOT_SAVED, Outcome, RECENT, RECHECK, RETRY,
     Registry, SETTINGS_ON_THE_WAY, SETTLING, SharedHost, State, Stop, Turn,
-    account_selection::AccountSelection, after, conversation_of, give_up, lineage_of, mailbox, now,
-    owed_modes, resume, runtime, sooner, with_registry,
+    account_selection::{self, AccountSelection},
+    after, conversation_of, give_up, lineage_of, mailbox, now, owed_modes, resume, runtime, sooner,
+    with_registry,
 };
 use crate::{
-    account::AccountId,
+    account::{Account, AccountId},
     agent::Provider,
     agent_execution::{HostedSession, directory::UsageLimit, same_chat_process},
     chat::{Launch, Session, Snapshot},
@@ -992,13 +993,21 @@ fn sooner_than_known(host: &SharedHost, wait: &LimitWait, here: bool) -> Result<
     {
         return Ok(true);
     }
-    if waits.own {
+    let Some(on) = &wait.on else {
+        return Ok(false);
+    };
+    // Asked again also where it waited for its own alone: the person may
+    // have chosen another account for its project since.
+    let reach = account_selection::reach(host, &wait.session)?;
+    let (others, barred) = accounts.others(provider, on, &reach);
+    if others.is_empty() {
         return Ok(false);
     }
     let mut left = with_registry(host, |registry| {
         registry.accounts_left(wait.lineage, accounts.now())
     })?;
-    left.extend(wait.on.clone());
+    left.insert(on.clone());
+    left.extend(barred.iter().map(Account::id));
     Ok(accounts
         .select_elsewhere(provider, &left, model, effort)
         .is_some())

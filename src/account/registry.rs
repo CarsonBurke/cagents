@@ -29,7 +29,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    Account, AccountHome, AccountId, Identity, home::Homes, remote::ListHeld, routing::Hold,
+    Account, AccountHome, AccountId, Identity,
+    home::Homes,
+    remote::ListHeld,
+    routing::{Hold, Reach},
 };
 use crate::agent::Provider;
 use crate::model::ProjectId;
@@ -495,8 +498,12 @@ impl Registry {
 
     /// The account `provider` starts new conversations on.
     pub fn default_account(&self, provider: Provider, homes: Option<&Homes>) -> Account {
-        self.chosen_account(provider, self.defaults.get(provider.executable()), homes)
-            .unwrap_or_else(|| Account::system(provider))
+        self.chosen_account(
+            provider,
+            self.defaults.get(provider.executable()).map(String::as_str),
+            homes,
+        )
+        .unwrap_or_else(|| Account::system(provider))
     }
 
     /// The account a new agent of `provider` in `repository` runs on when
@@ -515,19 +522,46 @@ impl Registry {
             .then(|| self.project_default_account(repository, provider, homes))
     }
 
-    /// How firmly a conversation of `provider` in `repository` holds to the
-    /// account it runs on, given what its launch `recorded`. `account` is
-    /// that account, if it is listed.
-    pub fn hold(
+    /// Where a conversation of `provider` in `repository` can go on once its
+    /// account is out, given what its launch `recorded`. `account` is the one
+    /// it runs on, if that is listed.
+    ///
+    /// An account chosen for the project is the only one its conversations
+    /// can go to: one that started before that choice may still be on
+    /// another.
+    pub fn reach(
         &self,
         repository: Option<&Path>,
         provider: Provider,
         account: Option<&Account>,
         recorded: Option<Hold>,
-    ) -> Hold {
-        if repository.is_some_and(|path| self.project_choice(path, provider).is_some()) {
-            return Hold::Pinned;
+        homes: Option<&Homes>,
+    ) -> Reach {
+        let project = repository.filter(|path| self.project_choice(path, provider).is_some());
+        let Some(project) = project else {
+            return match self.hold(provider, account, recorded) {
+                Hold::Preferred => Reach::Anywhere,
+                Hold::Pinned => Reach::Stays,
+            };
+        };
+        if recorded == Some(Hold::Pinned)
+            || account.is_some_and(|account| self.is_project_default(project, account))
+        {
+            return Reach::Stays;
         }
+        self.chosen_account(provider, self.project_choice(project, provider), homes)
+            .map_or(Reach::Stays, Reach::Only)
+    }
+
+    /// How firmly a conversation of `provider` outside a project with an
+    /// account of its own holds to the one it runs on, given what its launch
+    /// `recorded`. `account` is that account, if it is listed.
+    pub fn hold(
+        &self,
+        provider: Provider,
+        account: Option<&Account>,
+        recorded: Option<Hold>,
+    ) -> Hold {
         recorded.unwrap_or_else(|| {
             // Launched before cagents kept this. Only the reader's default
             // can be told from an account picked for the conversation.
@@ -548,9 +582,7 @@ impl Registry {
         provider: Provider,
         homes: Option<&Homes>,
     ) -> Account {
-        self.project_defaults
-            .get(&project_key(repository))
-            .and_then(|choices| choices.get(provider.executable()))
+        self.project_choice(repository, provider)
             .and_then(|chosen| self.chosen_account(provider, Some(chosen), homes))
             .unwrap_or_else(|| self.default_account(provider, homes))
     }
@@ -558,7 +590,7 @@ impl Registry {
     fn chosen_account(
         &self,
         provider: Provider,
-        chosen: Option<&String>,
+        chosen: Option<&str>,
         homes: Option<&Homes>,
     ) -> Option<Account> {
         let chosen = chosen?;

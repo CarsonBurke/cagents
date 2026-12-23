@@ -8429,8 +8429,7 @@ fn only_a_picked_account_keeps_a_conversation_while_it_is_out() {
     app.choose_accounts_for_test(|registry| registry.set_project_default(project, &system));
     assert_eq!(state(&app), (false, Some(HeldBy::Project)));
     assert_eq!(new_draft(&app), None);
-    // It keeps cagents from moving one on another account too, whose account
-    // is then not the project's.
+    // One on another account can go to the project's, and to no other.
     let other = app
         .automation_account_choices()
         .into_iter()
@@ -8438,7 +8437,25 @@ fn only_a_picked_account_keeps_a_conversation_while_it_is_out() {
         .and_then(|choice| app.known_account(&choice.id))
         .expect("the other account");
     app.choose_accounts_for_test(|registry| registry.set_project_default(project, &other));
-    assert_eq!(state(&app), (false, Some(HeldBy::ProjectElsewhere)));
+    let elsewhere = Some(HeldBy::ProjectElsewhere);
+    assert_eq!(state(&app), (true, elsewhere));
+    let third = app.account_ui.add_managed_fixture(Provider::Codex, 106);
+    report_codex_quota(&mut app, &third, true);
+    assert_eq!(
+        app.automatic_chat_account(target, PromptMode::Send)
+            .map(|(account, ..)| account.id()),
+        Some(other.id())
+    );
+    report_codex_quota(&mut app, &other.id(), false);
+    assert_eq!(state(&app), (false, elsewhere));
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    let runtime = app.chat_runtime(target).unwrap();
+    assert_eq!(
+        runtime.composer_note(),
+        Some(account::routing::NO_PROJECT_ALTERNATE)
+    );
+    assert_eq!(runtime.composer.text().trim(), "Carry on");
+    report_codex_quota(&mut app, &other.id(), true);
     record(&mut app, Some(Hold::Pinned));
     assert_eq!(state(&app), picked);
     record(&mut app, Some(Hold::Preferred));
@@ -29007,7 +29024,7 @@ fn automatic_switching_passes_over_an_account_without_the_model() {
     }
     let current = Account::system(provider);
     let chosen = |app: &Cagents, model| {
-        app.available_routing_account(&current, model)
+        app.available_routing_account(&current, None, model)
             .map(|account| account.id())
     };
     let [roomy, tight] = &alternates;
