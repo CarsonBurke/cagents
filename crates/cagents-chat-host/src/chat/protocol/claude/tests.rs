@@ -358,7 +358,7 @@ fn unverified_owned_claude_image_history_never_downgrades_to_a_coincident_path()
             assert_eq!(items.len(), 2, "unverified marker must remain literal");
             assert!(matches!(&items[0].content, ItemContent::Text { text, .. } if text == &marker));
             assert!(
-                matches!(&items[1].content, ItemContent::Image { path, reference:None, description } if path.is_empty() && description.contains("originating device")),
+                matches!(&items[1].content, ItemContent::Image { path, reference:None, description, .. } if path.is_empty() && description.contains("originating device")),
                 "a real coincident local PNG is not preview authority"
             );
             // The foreign claim still cannot create trusted metadata, but
@@ -461,7 +461,7 @@ fn referenced_image_payload_history_and_queue_keep_real_bytes_and_identity() {
             matches!(&items[0].content, ItemContent::Text { text: restored, .. } if restored == &text)
         );
         assert!(
-            matches!(&items[1].content, ItemContent::Image { reference: Some(restored), path, description } if restored == &reference && path.starts_with("data:image/png;base64,") && description == &reference.label())
+            matches!(&items[1].content, ItemContent::Image { reference: Some(restored), path, description, .. } if restored == &reference && path.starts_with("data:image/png;base64,") && description == &reference.label())
         );
         assert!(
             items[1].id.ends_with(":2"),
@@ -6599,10 +6599,11 @@ fn saved_meta_claude_code_never_streams_stays_hidden() {
     }
 }
 
-/// A message sent into a run Claude Code started on schedule steers it, once
-/// the agent is at work there.
+/// A message sent into a run Claude Code started on schedule begins an
+/// exchange, though the agent is at work there: the reader had not asked for
+/// that work.
 #[test]
-fn a_message_into_a_scheduled_run_steers_it() {
+fn a_message_into_a_scheduled_run_begins_an_exchange() {
     let mut adapter = Claude {
         ready: true,
         async_input: true,
@@ -6623,13 +6624,24 @@ fn a_message_into_a_scheduled_run_steers_it() {
         placed.extend(turn.place_step(&mut adapter.receive(frame).unwrap()));
     }
     assert!(placed.iter().all(|(_, steered)| !steered), "{placed:?}");
-    let mut steer = adapter
-        .send_prompt("use the other host".into(), vec![], PromptMode::Steer)
-        .unwrap();
-    let started = json!({"type":"command_lifecycle","command_uuid":steer.writes[0]["uuid"],"state":"started"});
-    let mut placed = turn.place_step(&mut steer);
-    placed.extend(turn.place_step(&mut adapter.receive(started).unwrap()));
-    assert_eq!(placed, [("use the other host".to_owned(), true)]);
+    let mut placed = Vec::new();
+    for text in ["use the other host", "and its port"] {
+        let mut sent = adapter
+            .send_prompt(text.into(), vec![], PromptMode::Steer)
+            .unwrap();
+        let started = json!({"type":"command_lifecycle","command_uuid":sent.writes[0]["uuid"],"state":"started"});
+        placed.extend(turn.place_step(&mut sent));
+        placed.extend(turn.place_step(&mut adapter.receive(started).unwrap()));
+        let answer = json!({"type":"assistant","uuid":text,"message":{"content":[{"type":"text","text":"Doing that."}]}});
+        placed.extend(turn.place_step(&mut adapter.receive(answer).unwrap()));
+    }
+    assert_eq!(
+        placed,
+        [
+            ("use the other host".to_owned(), false),
+            ("and its port".to_owned(), true)
+        ]
+    );
 }
 
 /// A run Claude Code started on schedule opens its turn with the same notice
@@ -21939,13 +21951,109 @@ fn a_reopened_steer_is_placed_from_its_turn_and_shown_once() {
         [
             vec![
                 message("steer:0", "Use this one", true),
-                message("steer:1", "", false),
+                message("steer:1", "", true),
                 message("both:0", "Next", false),
             ],
             vec![
                 message("prompt:0", "Begin", false),
                 message("early:0", "And this", false),
             ],
+        ]
+    );
+}
+
+/// Which of the reader's messages in a reopened conversation of `records`
+/// steered, by the IDs they were sent with.
+fn reopened_steers(records: Vec<Value>) -> Vec<(String, bool)> {
+    let page = correlation_history(records).page().unwrap();
+    let step = Claude::default().replay_history_page(&page).unwrap();
+    reader_messages(step.events.iter().filter_map(|event| match event {
+        Event::Item(item) => Some(item),
+        _ => None,
+    }))
+    .into_iter()
+    .map(|(id, _, steered)| (id.trim_end_matches(":0").to_owned(), steered))
+    .collect()
+}
+
+/// The first message taken into a turn the reader did not begin begins an
+/// exchange in a reopened conversation, as it does live, whatever began the
+/// turn and whether or not that is shown.
+#[test]
+fn a_reopened_message_into_a_turn_begun_otherwise_begins_an_exchange() {
+    let user = |uuid: &str, text: &str| json!({"type":"user","uuid":uuid,"message":{"role":"user","content":text}});
+    let said = |uuid: &str| {
+        json!({"type":"assistant","uuid":uuid,"message":{"id":uuid,"role":"assistant",
+            "content":[{"type":"text","text":uuid}]}})
+    };
+    let framed = "[cagents message from session 1234 \"Survey\"]\nDone.";
+    let fired = chat::schedule::Fired::Job.new_id().to_string();
+    for (begun_by, opening) in [
+        ("a report cagents delivered", user("opening", framed)),
+        (
+            "a background task",
+            user(
+                "opening",
+                "<task-notification><task-id>survey</task-id><status>completed</status><summary>Surveyed</summary></task-notification>",
+            ),
+        ),
+        ("a job cagents ran", user(&fired, "Check the build")),
+        (
+            "a prompt that is never shown",
+            json!({"type":"user","uuid":"opening","isMeta":true,"promptSource":"system",
+                "turnOrigin":"scheduled",
+                "message":{"role":"user","content":"Continue from where you left off."}}),
+        ),
+    ] {
+        let placed = reopened_steers(vec![
+            user("prompt", "Begin"),
+            said("answer"),
+            opening,
+            said("work"),
+            // Another report, taken into the turn, is not the reader's.
+            queued_reader_message("q-report", "report", json!(framed)),
+            said("work on that"),
+            queued_reader_message("q-begins", "begins", json!("Only the slow ones")),
+            said("more work"),
+            queued_reader_message("q-steer", "steer", json!("And say which")),
+            said("answer again"),
+        ]);
+        let steered = |id: &str| {
+            let (_, steered) = placed.iter().find(|(item, _)| item == id)?;
+            Some(*steered)
+        };
+        assert_eq!(steered("begins"), Some(false), "{begun_by}: {placed:?}");
+        assert_eq!(steered("steer"), Some(true), "{begun_by}: {placed:?}");
+    }
+}
+
+/// Claude Code can make room in the middle of a turn, which goes on.
+#[test]
+fn a_reopened_steer_after_a_compaction_still_steers_the_turn() {
+    let said = |uuid: &str| {
+        json!({"type":"assistant","uuid":uuid,"message":{"id":uuid,"role":"assistant",
+            "content":[{"type":"text","text":uuid}]}})
+    };
+    let placed = reopened_steers(vec![
+        json!({"type":"user","uuid":"prompt","message":{"role":"user","content":"Begin"}}),
+        said("work"),
+        json!({"type":"system","subtype":"compact_boundary","uuid":"boundary",
+            "parentUuid":null,"logicalParentUuid":"work"}),
+        json!({"type":"user","uuid":"summary","isCompactSummary":true,
+            "isVisibleInTranscriptOnly":true,
+            "message":{"role":"user","content":"What came before, in short."}}),
+        queued_reader_message("q-first", "first", json!("Use the barrier")),
+        said("more work"),
+        queued_reader_message("q-second", "second", json!("And say which")),
+        said("answer"),
+    ]);
+    let expect = |id: &str, steered| (id.to_owned(), steered);
+    assert_eq!(
+        placed,
+        [
+            expect("prompt", false),
+            expect("first", true),
+            expect("second", true)
         ]
     );
 }
