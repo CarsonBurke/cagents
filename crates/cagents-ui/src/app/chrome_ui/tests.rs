@@ -1945,6 +1945,43 @@ fn a_header_tooltip_does_not_hide_the_notices_popup() {
     }
 }
 
+/// #2203: the window controls show only icons, so each says what it does.
+#[test]
+fn the_window_controls_say_what_they_do() {
+    use iced::advanced::{Layout, layout, mouse, widget::Tree};
+    use iced_accessibility::accesskit::Role;
+
+    let renderer = crate::app::tests::headless_renderer();
+    let names = |maximized: bool| -> Vec<Option<String>> {
+        let mut header: Element<'static, Message> = widget::header_bar()
+            .maximized(maximized)
+            .on_minimize(Message::NativeWindowAction(cosmic::app::Action::Minimize))
+            .on_maximize(Message::NativeWindowAction(cosmic::app::Action::Maximize))
+            .on_close(Message::NativeWindowAction(cosmic::app::Action::Close))
+            .into();
+        let mut tree = Tree::new(header.as_widget());
+        let node = header.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(800.0, 600.0)),
+        );
+        let nodes =
+            header
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .filter(|node| node.node().role() == Role::Button)
+            .map(|node| node.node().label().map(str::to_owned))
+            .collect()
+    };
+    let named = |labels: [&str; 3]| labels.map(|label| Some(label.to_owned()));
+    assert_eq!(names(false), named(["Minimize", "Maximize", "Close"]));
+    assert_eq!(names(true), named(["Minimize", "Restore", "Close"]));
+}
+
 #[test]
 fn showing_a_switch_failure_keeps_its_explanation_open() {
     let mut app = super::super::tests::context_inspector_test_app(true);

@@ -61,11 +61,11 @@ where
     [S]: ToOwned,
 {
     id: Option<Id>,
+    name: Option<Cow<'a, str>>,
     options: Cow<'a, [S]>,
     selected: Option<usize>,
     on_select: Box<dyn Fn(usize) -> Message + 'static>,
     placeholder: Option<Cow<'a, str>>,
-    name: Option<Cow<'a, str>>,
     width: Length,
     text_size: f32,
 }
@@ -83,11 +83,11 @@ where
 {
     Select {
         id: None,
+        name: None,
         options: options.into(),
         selected,
         on_select: Box::new(on_select),
         placeholder: None,
-        name: None,
         width: Length::Shrink,
         text_size: design::TEXT_BODY,
     }
@@ -108,15 +108,15 @@ where
         self
     }
 
-    /// What the choice is for, for assistive technology. Without it the
-    /// control is announced by its current choice alone.
-    pub fn name(mut self, name: impl Into<Cow<'a, str>>) -> Self {
-        self.name = Some(name.into());
+    pub fn id(mut self, id: Id) -> Self {
+        self.id = Some(id);
         self
     }
 
-    pub fn id(mut self, id: Id) -> Self {
-        self.id = Some(id);
+    /// What is being chosen, for assistive technology, which reads the choice
+    /// after it. Give the words of the label drawn beside the control.
+    pub fn name(mut self, name: impl Into<Cow<'a, str>>) -> Self {
+        self.name = Some(name.into());
         self
     }
 
@@ -596,16 +596,15 @@ where
         let state = tree.state.downcast_ref::<State>();
         let bounds = layout.bounds() - layout.virtual_offset();
         let mut node = Node::new(Role::ComboBox);
-        if let Some(label) = self
+        let value = self
             .selected
             .and_then(|i| self.options.get(i))
             .map(AsRef::as_ref)
-            .or(self.placeholder.as_deref())
-        {
-            node.set_value(label);
-            node.set_label(label);
+            .or(self.placeholder.as_deref());
+        if let Some(value) = value {
+            node.set_value(value);
         }
-        if let Some(name) = self.name.as_deref() {
+        if let Some(name) = self.name.as_deref().or(value) {
             node.set_label(name);
         }
         node.set_expanded(state.is_open);
@@ -1152,6 +1151,44 @@ mod tests {
         );
     }
 
+    /// #1962: a dropdown says what it chooses, then what is chosen.
+    #[test]
+    fn a_named_select_announces_its_name_and_its_choice() {
+        let renderer = headless_renderer();
+        let announced = |select: Select<'static, &'static str, usize>| {
+            let mut element: Element<'_, usize> = select.into();
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(400.0, 300.0)),
+            );
+            let nodes = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            let node = nodes.root().first().expect("a11y root").node();
+            (
+                node.label().map(str::to_owned),
+                node.value().map(str::to_owned),
+            )
+        };
+        let themes = |selected| select(&["Light", "Dark"][..], selected, |index| index);
+        assert_eq!(
+            announced(themes(Some(1)).name("App theme")),
+            (Some("App theme".into()), Some("Dark".into()))
+        );
+        assert_eq!(
+            announced(themes(None).name("App theme")),
+            (Some("App theme".into()), None)
+        );
+        assert_eq!(
+            announced(themes(Some(1))),
+            (Some("Dark".into()), Some("Dark".into()))
+        );
+    }
+
     #[test]
     fn select_keeps_stable_a11y_id_across_rebuilds() {
         let renderer = headless_renderer();
@@ -1188,27 +1225,6 @@ mod tests {
             .id()
             .clone();
         assert_eq!(id_before, id_after);
-    }
-
-    #[test]
-    fn a_named_select_announces_its_purpose_and_its_choice() {
-        let renderer = headless_renderer();
-        let mut element: Element<'_, usize> = select(&["Light", "Dark"][..], Some(1), |i| i)
-            .name("Theme")
-            .into();
-        let mut tree = Tree::new(element.as_widget());
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, Size::new(400.0, 300.0)),
-        );
-        let nodes =
-            element
-                .as_widget()
-                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
-        let select = nodes.root().first().expect("a11y root").node();
-        assert_eq!(select.label(), Some("Theme"));
-        assert_eq!(select.value(), Some("Dark"));
     }
 
     #[test]
