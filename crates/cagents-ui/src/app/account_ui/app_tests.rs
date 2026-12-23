@@ -2537,6 +2537,60 @@ fn archiving_a_duplicate_keeps_existing_session_resolution() {
     let _ = app.accounts_pane();
 }
 
+/// An archived account is listed under Archived and comes back as the same
+/// account, unless that would list one login twice.
+#[test]
+fn an_archived_account_is_restored_unless_its_login_is_listed() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let accounts = linked_logins(
+        &mut app,
+        directory.path(),
+        &["same@example.com", "same@example.com"],
+    );
+    for (_, id) in &accounts {
+        let reply = signed_in_as(&mut app, id, "same@example.com");
+        let _ = app.update(reply);
+    }
+    let (key, archived) = accounts[1].clone();
+    let _ = app.update(Message::AccountUi(Action::ArchiveDuplicate(
+        archived.clone(),
+    )));
+    let listed = |app: &Cagents| {
+        app.account_ui
+            .archived()
+            .map(|account| account.id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(listed(&app), [archived.clone()]);
+
+    app.status = None;
+    let _ = app.update(Message::AccountUi(Action::Unarchive(archived.clone())));
+    assert!(app.account_ui.registry.is_archived(key));
+    let notice = &app
+        .status
+        .as_ref()
+        .expect("the refusal is explained")
+        .message;
+    assert!(
+        notice.contains("stays archived") && notice.contains("already listed"),
+        "{notice}"
+    );
+
+    // The listed account turns out to hold another login, so nothing is
+    // listed twice.
+    let reply = signed_in_as(&mut app, &accounts[0].1, "other@example.com");
+    let _ = app.update(reply);
+    let _ = app.update(Message::AccountUi(Action::Unarchive(archived.clone())));
+    assert!(!app.account_ui.registry.is_archived(key));
+    assert!(listed(&app).is_empty());
+    assert!(
+        app.account_ui
+            .of(Provider::Codex)
+            .any(|account| account.id == archived)
+    );
+}
+
 #[test]
 fn a_probe_answer_updates_the_account_and_a_failure_keeps_its_figures() {
     let mut app = context_inspector_test_app(false);

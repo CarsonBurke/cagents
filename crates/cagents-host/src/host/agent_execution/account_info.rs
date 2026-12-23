@@ -16,6 +16,7 @@ pub(super) fn read(
     host: &SharedHost,
     authority: &Authority,
     query: Query,
+    archived: bool,
 ) -> Result<Report, String> {
     if query.refresh && query.account.is_none() {
         return Err("Refreshing usage requires one explicit --account".into());
@@ -29,7 +30,11 @@ pub(super) fn read(
         return Err("Account registry needs a newer cagents version".into());
     }
     let homes = Homes::installation();
-    let mut configured = registry.accounts(homes.as_ref());
+    let mut configured = if archived {
+        registry.all_accounts(homes.as_ref())
+    } else {
+        registry.accounts(homes.as_ref())
+    };
     let all = Candidates::new(registry.all_accounts(homes.as_ref()));
     enum Resident {
         Chat(crate::agent::Provider, crate::chat::runtime::Handle),

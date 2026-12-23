@@ -948,6 +948,42 @@ impl State {
             .min_by_key(|other| !other.account.is_system())
     }
 
+    /// The archived accounts of the providers in use, in list order.
+    fn archived(&self) -> impl Iterator<Item = &AccountState> {
+        self.accounts
+            .iter()
+            .filter(|account| !self.listed(account) && self.uses(account.account.provider))
+    }
+
+    /// Who an account is signed in as: as last read, or else as recorded
+    /// when it was added.
+    fn known_login(&self, account: &AccountState) -> Option<Identity> {
+        account.usage().identity.clone().or_else(|| {
+            let key = account.account.registry_key()?;
+            Some(self.registry.find(key)?.identity())
+        })
+    }
+
+    /// The listed account that restoring the archived `account` would list
+    /// twice: one that uses its home, or is trusted to be signed in to the
+    /// same login.
+    fn restored_twin(&self, account: &AccountState) -> Option<&AccountState> {
+        let home = resolved_home(&account.account);
+        let login = self
+            .known_login(account)
+            .filter(|_| self.login_trusted(account));
+        self.of(account.account.provider)
+            .filter(|other| other.id != account.id && !other.account.is_brokered())
+            .find(|other| {
+                (home.is_some() && resolved_home(&other.account) == home)
+                    || login
+                        .as_ref()
+                        .zip(self.known_login(other))
+                        .is_some_and(|(login, known)| login.same_login(&known))
+                        && self.login_trusted(other)
+            })
+    }
+
     /// The accounts of `provider`, in list order, whether or not the
     /// provider is turned off: a conversation still open on it keeps its
     /// account, its limit handling and its login checks. What is listed or
@@ -2246,6 +2282,10 @@ pub enum Action {
     RemoveConfirm(AccountId),
     RemoveCancel,
     ArchiveDuplicate(AccountId),
+    /// Shows or hides the archived accounts.
+    ShowArchived(bool),
+    /// Lists an archived account again.
+    Unarchive(AccountId),
     /// A removal finished: the registry as it now stands and what was left
     /// behind, or why it was not removed.
     Removed {
@@ -2324,6 +2364,8 @@ impl Action {
                 | Self::Remove(_)
                 | Self::RemoveConfirm(_)
                 | Self::ArchiveDuplicate(_)
+                | Self::ShowArchived(_)
+                | Self::Unarchive(_)
                 | Self::Menu(Some(_))
                 | Self::AddMenu(true)
                 | Self::OwnCodexConfig(_)

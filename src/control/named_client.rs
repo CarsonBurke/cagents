@@ -493,12 +493,14 @@ impl ControlClient {
         Ok(reply.map(|reply| reply.0))
     }
 
-    /// Reads account usage with why each usage reset can't be used.
+    /// Reads account usage with why each usage reset can't be used, archived
+    /// accounts included when `archived`.
     /// `Ok(None)` from a daemon that predates it, which is sent nothing.
     pub fn account_report(
         &mut self,
         authority: crate::agent_execution::Authority,
         query: crate::account::info::Query,
+        archived: bool,
         deadline: Option<Instant>,
     ) -> Result<Option<crate::account::info::Report>, ControlError> {
         use crate::terminal_ipc::named::AccountReport;
@@ -506,7 +508,11 @@ impl ControlClient {
             return Ok(None);
         }
         let authority = self.device_authority(authority)?;
-        let request = AccountReport { authority, query };
+        let request = AccountReport {
+            authority,
+            query,
+            archived,
+        };
         let reply = match deadline {
             Some(deadline) => self.request_named_until(request, deadline)?,
             None => self.request_named(request)?,

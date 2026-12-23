@@ -2484,6 +2484,36 @@ impl Cagents {
                     }
                 })
             }
+            Action::ShowArchived(shown) => {
+                self.account_ui.table.archived = shown;
+                Task::none()
+            }
+            Action::Unarchive(id) => {
+                let state = &self.account_ui;
+                let Some((account, key)) = state
+                    .account(&id)
+                    .and_then(|account| Some((account, account.account.registry_key()?)))
+                else {
+                    return Task::none();
+                };
+                if let Some(twin) = state.restored_twin(account) {
+                    let message = format!(
+                        "{} stays archived. {} is already listed with the same login.",
+                        state.display_name(account),
+                        state.referred_name(twin)
+                    );
+                    self.status = Some(TransientNotice::warning(Raised::Asked, message));
+                    return Task::none();
+                }
+                let expected = state.registry.find(key).cloned();
+                self.save_registry(RegistrySaveOrigin::Requested, move |registry| {
+                    // Nothing to do where another window already restored or
+                    // removed it.
+                    if registry.find(key) == expected.as_ref() {
+                        registry.unarchive(key);
+                    }
+                })
+            }
             Action::Removed { id, result } => {
                 let result = result.map(|removed| *removed);
                 self.account_ui.removing.remove(&id);

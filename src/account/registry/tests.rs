@@ -1039,6 +1039,23 @@ fn archiving_preserves_home_launches_and_defaults_and_can_be_restored() {
 }
 
 #[test]
+fn an_archived_account_is_listed_again_under_its_own_key() {
+    let mut registry = Registry::default();
+    let registered = managed(Provider::Claude, "same@example.com");
+    let key = registered.key;
+    registry.register(registered.clone(), &[]).unwrap();
+    assert!(!registry.unarchive(key), "it isn't archived");
+    assert!(registry.archive_duplicate(key, &Account::system(Provider::Claude)));
+    registry.sign_out_pending.push(key);
+    assert!(!registry.unarchive(key), "it is being signed out");
+    assert!(registry.is_archived(key));
+    registry.sign_out_pending.clear();
+    assert!(registry.unarchive(key));
+    assert!(!registry.is_archived(key));
+    assert_eq!(registry.find(key), Some(&registered));
+}
+
+#[test]
 fn archiving_requires_a_distinct_active_account_of_the_same_provider() {
     let mut registry = Registry::default();
     let registered = managed(Provider::Claude, "me@example.com");

@@ -1063,6 +1063,75 @@ pub(super) fn unreported_list<'a>(
     (!lines.is_empty()).then(|| card(lines))
 }
 
+/// Room for Restore at an archived account's end.
+const RESTORE_WIDTH: f32 = 96.0;
+
+/// An archived account: its name, last known login and home, and the way to
+/// list it again.
+pub(super) fn archived_row<'a>(
+    state: &'a State,
+    account: &'a AccountState,
+) -> Element<'a, Message> {
+    use crate::account::registry::ArchiveState;
+
+    let name = state.display_name(account);
+    let archive = account
+        .account
+        .registry_key()
+        .and_then(|key| state.registry.archive_state(key));
+    let mut details: Vec<String> = Vec::new();
+    if archive == Some(ArchiveState::SignedOut) {
+        details.push("Signed out".into());
+    }
+    if let Some(email) = account.email(&state.registry) {
+        let email = state.display_address(email);
+        if email != name {
+            details.push(email.into_owned());
+        }
+    }
+    if let Some(home) = account.account.resolved_home() {
+        details.push(
+            state
+                .display_home_path(&home.to_string_lossy())
+                .into_owned(),
+        );
+    }
+    let blocked = match archive {
+        Some(ArchiveState::SignOutPending) => Some("Still being signed out"),
+        // Another device changes only its own record of a sign-out.
+        Some(ArchiveState::SignedOut) if crate::device::is_remote() => {
+            Some("Signed out on that device, so restore it there")
+        }
+        _ => None,
+    };
+    let restore = crate::ui_controls::button::secondary("Restore")
+        .name(format!("Restore {name}"))
+        .on_press_maybe(
+            blocked
+                .is_none()
+                .then(|| Message::AccountUi(Action::Unarchive(account.id.clone()))),
+        );
+    let restore = match blocked {
+        Some(reason) => restore.disabled_reason(reason),
+        None => restore,
+    };
+    line(
+        widget::icon(crate::ui_controls::provider_icon(account.account.provider))
+            .size(design::ROW_ICON_SIZE)
+            .into(),
+        widget::column::with_children(vec![
+            crate::ui_controls::fade_text(name).into(),
+            crate::ui_controls::FadeText::caption(details.join(" · ")).into(),
+        ])
+        .spacing(1)
+        .into(),
+        Vec::new(),
+        restore.into(),
+        RESTORE_WIDTH,
+        ROW_HEIGHT,
+    )
+}
+
 /// How tall a provider's pooled chart is, axis labels included.
 pub(super) const POOL_CHART_HEIGHT: f32 = 184.0;
 
@@ -1431,7 +1500,7 @@ pub(super) fn menu<'a>(
                     crate::ui_controls::popover_item(
                         Icon::Folder,
                         "Archive duplicate",
-                        format!("Keep {}. Preserve this home's login, files and saved sessions. Link its home to restore it.", state.display_name(retained)),
+                        format!("Keep {}. Its login, files and saved sessions are kept, and you can restore it from Archived.", state.display_name(retained)),
                         action(Action::ArchiveDuplicate(id.clone())),
                     )
                     .into(),

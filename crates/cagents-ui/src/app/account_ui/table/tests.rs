@@ -347,6 +347,42 @@ fn a_missing_figure_says_why() {
     );
 }
 
+/// Archived accounts are folded away under their own heading, and each then
+/// says whose it is and offers Restore.
+#[test]
+fn archived_accounts_are_folded_away_until_asked_for() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    assert!(archived_section(&app.account_ui).is_none());
+    let id = app.account_ui.add_managed_fixture(Provider::Codex, 8);
+    let key = app
+        .account_ui
+        .account(&id)
+        .and_then(|account| account.account.registry_key())
+        .unwrap();
+    let mut registry = app.account_ui.registry.clone();
+    assert!(registry.archive_duplicate(key, &Account::system(Provider::Codex)));
+    app.account_ui.registry = registry;
+    let labels = |app: &Cagents| -> Vec<String> {
+        accessible(
+            archived_section(&app.account_ui).expect("the section is offered"),
+            iced::Size::new(1_160.0, 200.0),
+        )
+        .into_iter()
+        .map(|(label, _, _)| label)
+        .collect()
+    };
+    let restore = format!("Restore {}@example.com", uuid::Uuid::from_u128(8));
+    let folded = labels(&app);
+    assert!(
+        folded.iter().any(|label| label == "Show archived accounts"),
+        "{folded:?}"
+    );
+    assert!(!folded.contains(&restore), "{folded:?}");
+    drop(app.update(Message::AccountUi(Action::ShowArchived(true))));
+    let shown = labels(&app);
+    assert!(shown.contains(&restore), "{shown:?}");
+}
+
 #[test]
 fn an_antigravity_plan_badge_drops_the_name_its_heading_already_gives() {
     assert_eq!(short_plan(Provider::Antigravity, "Google AI Pro"), "Pro");

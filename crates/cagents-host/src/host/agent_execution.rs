@@ -3770,14 +3770,16 @@ pub(super) fn process_request(
     }
 }
 
-/// The usage of the accounts `query` asks for; see
+/// The usage of the accounts `query` asks for, archived ones included when
+/// `archived`; see
 /// [`crate::terminal_ipc::named::AccountReport`].
 pub(in crate::host) fn account_report(
     host: &SharedHost,
     authority: &Authority,
     query: crate::account::info::Query,
+    archived: bool,
 ) -> Result<crate::account::info::Report, String> {
-    account_info::read(host, authority, query)
+    account_info::read(host, authority, query, archived)
 }
 
 /// A session listing that says how many sessions of automations that answer
@@ -3863,7 +3865,7 @@ pub(super) fn process(
             directory::context(host, &authority, scope, standing).map(Reply::Context)
         }
         Operation::AccountInfo(query) => {
-            account_info::read(host, &authority, query).map(Reply::AccountInfo)
+            account_info::read(host, &authority, query, false).map(Reply::AccountInfo)
         }
         Operation::Requests(id) => {
             let (_, _, handle) = owned_provider(host, &authority, id)?;

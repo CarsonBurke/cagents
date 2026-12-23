@@ -40,7 +40,11 @@ pub(super) fn report(
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
-    let AccountReport { authority, query } = payload::<AccountReport>(frame)?;
+    let AccountReport {
+        authority,
+        query,
+        archived,
+    } = payload::<AccountReport>(frame)?;
     // Held through a refresh, as the baseline read holds it.
     let gate = control_gate(host);
     let _shared = gate.shared();
@@ -52,7 +56,7 @@ pub(super) fn report(
             operation: crate::agent_execution::Operation::AccountInfo(query.clone()),
         },
     )?;
-    let report = crate::host::agent_execution::account_report(host, &authority, query)
+    let report = crate::host::agent_execution::account_report(host, &authority, query, archived)
         // Refused as the baseline read is.
         .map_err(|error| super::super::agent_acceptance_refusal(error.into()))?;
     reply::<AccountReport>(frame, proof, AccountReportReply(report), Vec::new())

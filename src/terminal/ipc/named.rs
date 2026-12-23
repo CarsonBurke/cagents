@@ -921,6 +921,8 @@ pub struct AccountReport {
     pub authority: crate::agent_execution::Authority,
     #[serde(with = "automation_reply_json")]
     pub query: crate::account::info::Query,
+    /// Whether archived accounts are read too, each marked as one.
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3224,6 +3226,7 @@ mod tests {
                 account: Some("claude/system".parse().unwrap()),
                 refresh: true,
             },
+            archived: true,
         };
         let paused = UsageReset {
             id: "weekly".into(),
