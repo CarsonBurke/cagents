@@ -2161,7 +2161,7 @@ pub enum RenderedDiff {
     /// `main (a1b2c3d4)`/`HEAD (e5f6a7b8)`, or a pair of commit ids —
     /// instead of one wording for every basis.
     Text {
-        model: DiffModel,
+        model: Arc<DiffModel>,
         old_label: String,
         new_label: String,
     },
@@ -2226,7 +2226,7 @@ impl RenderedDiff {
                     matches!(new, crate::repository::DiffSide::Absent),
                 ];
                 Self::Text {
-                    model,
+                    model: Arc::new(model),
                     old_label,
                     new_label,
                 }
