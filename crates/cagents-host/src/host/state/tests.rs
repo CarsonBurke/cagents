@@ -4391,7 +4391,7 @@ fn background_task_replacement_invalidates_stop_and_update_consent() {
         );
         assert!(
             reason.contains(
-                "after the update it carries on from where it stopped, where its conversation can, then takes the prompts queued behind it, in order"
+                "after the update it carries on from where it stopped, where its chat can, then takes the prompts queued behind it, in order"
             ),
             "{reason}"
         );
