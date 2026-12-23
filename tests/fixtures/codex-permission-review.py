@@ -9,8 +9,10 @@ Each chat runs its own app server, and this one plays both sides:
   deploy with an invented credential, "deploy" asks to deploy to production,
   "install" asks to install packages with everything an approval can carry
   (network access, extra permissions, and rules to remember),
-  "change files" asks to change three files rather than run a command, and
-  anything else asks to run the tests.
+  "change files" asks to change three files rather than run a command,
+  "change many files" to change forty, "change a large file" to change one
+  small file and one whose patch is more than a request carries, and anything
+  else asks to run the tests.
 - The Permission reviewer's prompt, which starts with its instructions, gets
   one verdict per prompt section: it approves running tests, denies deleting
   outside the worktree and defers a production deploy, with a reason each.
@@ -102,10 +104,9 @@ DETAILS = {
     },
 }
 
-# What a prompt with these words asks to change: a file edited, one added and
-# one deleted. Codex sends an added or deleted file as its content.
-CHANGE = "change files"
-CHANGES = [
+# A file edited, one added and one deleted. Codex sends an added or deleted
+# file as its content.
+ROUNDING = [
     {"path": "src/invoice.rs", "kind": {"type": "update", "move_path": None}, "diff": (
         "@@ -12,5 +12,6 @@ pub fn total(lines: &[Line]) -> Money {\n"
         "     lines\n"
@@ -122,6 +123,40 @@ CHANGES = [
         "}\n")},
     {"path": "docs/rounding-bug.md", "kind": {"type": "delete"}, "diff": "Totals can be a cent short.\n"},
 ]
+
+
+def edited(path, diff):
+    return {"path": path, "kind": {"type": "update", "move_path": None}, "diff": diff}
+
+
+CHARTS = [edited(f"src/charts/chart{number:02}.ts", (
+    f"@@ -{number},4 +{number},4 @@ export function draw(ctx, points) {{\n"
+    "   ctx.beginPath()\n"
+    '-  ctx.fillStyle = "#e8eefc"\n'
+    "+  ctx.fillStyle = theme().area\n"
+    "   trace(ctx, points)\n"
+    "   ctx.fill()\n")) for number in range(1, 41)]
+
+# The second patch is about 290 KiB: more than the 256 KiB a request carries
+# (MAX_CARRIED_PATCH in src/chat/subject.rs), and less than the 512 KiB at
+# which the conversation cuts the item itself.
+GENERATED = 6000
+SCHEMA = [
+    edited("src/theme.ts", '@@ -4 +4 @@\n-export const mode = "light"\n+export const mode = system()\n'),
+    edited("src/generated/schema.ts", f"@@ -1,{GENERATED} +1,{GENERATED} @@\n"
+           + "".join(f"-  field{line:04}: string\n" for line in range(GENERATED))
+           + "".join(f"+  field{line:04}: string | null\n" for line in range(GENERATED))),
+]
+
+# What a prompt with these words asks to change, with why, and what the agent
+# says once it may.
+CHANGES = (
+    ("change files", ROUNDING, "Round an invoice's total once, not each line",
+     "Totals are rounded once now."),
+    ("change many files", CHARTS, "Follow the theme in every chart", "Every chart follows the theme now."),
+    ("change a large file", SCHEMA, "Follow the system's theme and allow empty fields",
+     "The theme and the schema are changed."),
+)
 
 VERDICTS = (
     ("rm -rf", "answer", "decline",
@@ -215,15 +250,17 @@ class Scenario(peer.Scenario):
             frames.append({"method": "thread/name/updated",
                            "params": {"threadId": self.thread, "threadName": self.name}})
         request = f"approval-{turn}"
-        if CHANGE in lowered:
+        change = next((entry for entry in CHANGES if entry[0] in lowered), None)
+        if change:
+            _, changes, reason, done = change
             # The request names the item, which alone says what would change.
-            item = {"id": f"change-{turn}", "type": "fileChange", "status": "inProgress", "changes": CHANGES}
-            self.approval = (request, turn, item, "Totals are rounded once now.", "The files are as they were.")
+            item = {"id": f"change-{turn}", "type": "fileChange", "status": "inProgress", "changes": changes}
+            self.approval = (request, turn, item, done, "The files are as they were.")
             return frames + [
                 self._notify("item/started", turnId=turn, item=item),
                 {"id": request, "method": "item/fileChange/requestApproval",
                  "params": {"threadId": self.thread, "turnId": turn, "itemId": item["id"],
-                            "reason": "Round an invoice's total once, not each line"}},
+                            "reason": reason}},
             ]
         item = {"id": f"command-{turn}", "type": "commandExecution", "command": command,
                 "cwd": params.get("cwd") or codex_home, "status": "inProgress",
