@@ -17924,6 +17924,92 @@
         ]
       ]
     },
+    "cagents::terminal::types::KeypadKey": {
+      "Enum": [
+        [
+          "Digit",
+          {
+            "Newtype": "U8"
+          }
+        ],
+        [
+          "Decimal",
+          "Unit"
+        ],
+        [
+          "Separator",
+          "Unit"
+        ],
+        [
+          "Divide",
+          "Unit"
+        ],
+        [
+          "Multiply",
+          "Unit"
+        ],
+        [
+          "Subtract",
+          "Unit"
+        ],
+        [
+          "Add",
+          "Unit"
+        ],
+        [
+          "Enter",
+          "Unit"
+        ],
+        [
+          "Equal",
+          "Unit"
+        ],
+        [
+          "Insert",
+          "Unit"
+        ],
+        [
+          "Delete",
+          "Unit"
+        ],
+        [
+          "Home",
+          "Unit"
+        ],
+        [
+          "End",
+          "Unit"
+        ],
+        [
+          "PageUp",
+          "Unit"
+        ],
+        [
+          "PageDown",
+          "Unit"
+        ],
+        [
+          "ArrowUp",
+          "Unit"
+        ],
+        [
+          "ArrowDown",
+          "Unit"
+        ],
+        [
+          "ArrowLeft",
+          "Unit"
+        ],
+        [
+          "ArrowRight",
+          "Unit"
+        ],
+        [
+          "Begin",
+          "Unit"
+        ]
+      ]
+    },
     "cagents::terminal::types::MouseAction": {
       "Enum": [
         [
@@ -18115,6 +18201,74 @@
           {
             "Newtype": "U8"
           }
+        ],
+        [
+          "Keypad",
+          {
+            "Newtype": {
+              "Container": "cagents::terminal::types::KeypadKey"
+            }
+          }
+        ],
+        [
+          "ShiftLeft",
+          "Unit"
+        ],
+        [
+          "ShiftRight",
+          "Unit"
+        ],
+        [
+          "ControlLeft",
+          "Unit"
+        ],
+        [
+          "ControlRight",
+          "Unit"
+        ],
+        [
+          "AltLeft",
+          "Unit"
+        ],
+        [
+          "AltRight",
+          "Unit"
+        ],
+        [
+          "SuperLeft",
+          "Unit"
+        ],
+        [
+          "SuperRight",
+          "Unit"
+        ],
+        [
+          "CapsLock",
+          "Unit"
+        ],
+        [
+          "NumLock",
+          "Unit"
+        ],
+        [
+          "ScrollLock",
+          "Unit"
+        ],
+        [
+          "PrintScreen",
+          "Unit"
+        ],
+        [
+          "Pause",
+          "Unit"
+        ],
+        [
+          "ContextMenu",
+          "Unit"
+        ],
+        [
+          "Help",
+          "Unit"
         ]
       ]
     },

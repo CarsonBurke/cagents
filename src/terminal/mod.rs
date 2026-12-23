@@ -60,6 +60,7 @@ pub use startup::{
     connect_ready_daemon_for_explicit_action_at, existing_daemon_socket_path,
 };
 pub use types::{
-    KeyAction, KeyInput, KeyModifiers, MouseAction, MouseButton, MouseInput, PasteOrigin,
-    TerminalConfig, TerminalEvent, TerminalKey, TerminalSendError, TerminalSize, TerminalWake,
+    KeyAction, KeyInput, KeyModifiers, KeypadKey, MouseAction, MouseButton, MouseInput,
+    PasteOrigin, TerminalConfig, TerminalEvent, TerminalKey, TerminalSendError, TerminalSize,
+    TerminalWake,
 };

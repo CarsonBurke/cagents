@@ -173,11 +173,128 @@ pub enum TerminalKey {
     ArrowLeft,
     ArrowRight,
     Function(u8),
+    /// A key of the numeric keypad, which the child can tell from the main
+    /// block's: by its codes under the kitty protocol, and in application
+    /// keypad mode.
+    Keypad(KeypadKey),
+    ShiftLeft,
+    ShiftRight,
+    ControlLeft,
+    ControlRight,
+    AltLeft,
+    AltRight,
+    SuperLeft,
+    SuperRight,
+    CapsLock,
+    NumLock,
+    ScrollLock,
+    PrintScreen,
+    Pause,
+    ContextMenu,
+    Help,
+}
+
+impl TerminalKey {
+    /// Whether the key only changes what others do, and so types nothing.
+    pub const fn is_modifier(self) -> bool {
+        matches!(
+            self,
+            Self::ShiftLeft
+                | Self::ShiftRight
+                | Self::ControlLeft
+                | Self::ControlRight
+                | Self::AltLeft
+                | Self::AltRight
+                | Self::SuperLeft
+                | Self::SuperRight
+                | Self::CapsLock
+                | Self::NumLock
+                | Self::ScrollLock
+        )
+    }
+
+    /// The key as a daemon from before
+    /// [`KEYPAD_AND_MODIFIER_KEYS`](super::ipc::KEYPAD_AND_MODIFIER_KEYS)
+    /// was sent it: a keypad key as the main block's, and the rest unnamed.
+    const fn before_keypad_and_modifiers(self) -> Self {
+        match self {
+            Self::Keypad(key) => key.main_block(),
+            Self::PrintScreen | Self::Pause | Self::ContextMenu | Self::Help => Self::Unidentified,
+            key if key.is_modifier() => Self::Unidentified,
+            key => key,
+        }
+    }
+}
+
+/// What a numeric keypad key does, as Num Lock and Shift have it: `7` or
+/// `Home` for the same key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KeypadKey {
+    Digit(u8),
+    Decimal,
+    Separator,
+    Divide,
+    Multiply,
+    Subtract,
+    Add,
+    Enter,
+    Equal,
+    Insert,
+    Delete,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    ArrowUp,
+    ArrowDown,
+    ArrowLeft,
+    ArrowRight,
+    /// The middle key without Num Lock.
+    Begin,
+}
+
+impl KeypadKey {
+    /// The main block's key that does the same.
+    pub const fn main_block(self) -> TerminalKey {
+        match self {
+            Self::Digit(digit @ 0..=9) => TerminalKey::Character((b'0' + digit) as char),
+            Self::Digit(_) | Self::Begin => TerminalKey::Unidentified,
+            Self::Decimal => TerminalKey::Character('.'),
+            Self::Separator => TerminalKey::Character(','),
+            Self::Divide => TerminalKey::Character('/'),
+            Self::Multiply => TerminalKey::Character('*'),
+            Self::Subtract => TerminalKey::Character('-'),
+            Self::Add => TerminalKey::Character('+'),
+            Self::Enter => TerminalKey::Enter,
+            Self::Equal => TerminalKey::Character('='),
+            Self::Insert => TerminalKey::Insert,
+            Self::Delete => TerminalKey::Delete,
+            Self::Home => TerminalKey::Home,
+            Self::End => TerminalKey::End,
+            Self::PageUp => TerminalKey::PageUp,
+            Self::PageDown => TerminalKey::PageDown,
+            Self::ArrowUp => TerminalKey::ArrowUp,
+            Self::ArrowDown => TerminalKey::ArrowDown,
+            Self::ArrowLeft => TerminalKey::ArrowLeft,
+            Self::ArrowRight => TerminalKey::ArrowRight,
+        }
+    }
+}
+
+/// Encodes a key for its peer: one a later protocol added goes to a daemon
+/// from before it as the key it was sent as then.
+fn peer_key<S: serde::Serializer>(key: &TerminalKey, serializer: S) -> Result<S::Ok, S::Error> {
+    if super::ipc::encoding_before(super::ipc::KEYPAD_AND_MODIFIER_KEYS) {
+        key.before_keypad_and_modifiers().serialize(serializer)
+    } else {
+        key.serialize(serializer)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyInput {
     pub action: KeyAction,
+    #[serde(serialize_with = "peer_key")]
     pub key: TerminalKey,
     pub modifiers: KeyModifiers,
     /// What the key types without Ctrl: `c` for Ctrl+C, never the ETX Ctrl

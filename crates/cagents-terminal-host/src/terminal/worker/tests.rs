@@ -5346,6 +5346,189 @@ fn legacy_repeats_encode_once_as_ordinary_key_presses() {
     }
 }
 
+/// Encodes one press in a terminal that has read `modes`.
+fn encoded_press(modes: &[u8], key: TerminalKey, text: Option<&str>, held: KeyModifiers) -> String {
+    let mut terminal = Terminal::new(TerminalOptions {
+        cols: 80,
+        rows: 24,
+        max_scrollback: 100,
+    })
+    .unwrap();
+    terminal.vt_write(modes);
+    let unshifted = match key {
+        TerminalKey::Character(character) => Some(character),
+        TerminalKey::Keypad(key) => match key.main_block() {
+            TerminalKey::Character(character) => Some(character),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut input = key_input(KeyAction::Press, key, text, unshifted);
+    input.modifiers = held;
+    let encoded = encode_key_input(&terminal, &mut KeyEncoder::new().unwrap(), input).unwrap();
+    String::from_utf8(encoded).unwrap()
+}
+
+const HELD_SHIFT: KeyModifiers = KeyModifiers {
+    shift: true,
+    alt: false,
+    control: false,
+    super_key: false,
+    caps_lock: false,
+};
+const HELD_ALT: KeyModifiers = KeyModifiers {
+    shift: false,
+    alt: true,
+    ..HELD_SHIFT
+};
+const HELD_CONTROL: KeyModifiers = KeyModifiers {
+    shift: false,
+    control: true,
+    ..HELD_SHIFT
+};
+
+#[test]
+fn keypad_keys_type_navigate_and_switch_to_application_mode() {
+    let none = KeyModifiers::default();
+    let digit = TerminalKey::Keypad(KeypadKey::Digit(7));
+    let enter = TerminalKey::Keypad(KeypadKey::Enter);
+    let up = TerminalKey::Keypad(KeypadKey::ArrowUp);
+    // Application keypad mode, let through by turning mode 1035 off.
+    let application = b"\x1b[?1035l\x1b=";
+    let kitty = b"\x1b[>1u";
+    for (modes, key, text, held, expected) in [
+        (&b""[..], digit, Some("7"), none, "7"),
+        (b"", enter, None, none, "\r"),
+        (b"", up, None, none, "\x1b[A"),
+        (b"\x1b[?1h", up, None, none, "\x1bOA"),
+        (
+            b"",
+            TerminalKey::Keypad(KeypadKey::Home),
+            None,
+            none,
+            "\x1b[H",
+        ),
+        (
+            b"",
+            TerminalKey::Keypad(KeypadKey::Begin),
+            None,
+            none,
+            "\x1b[E",
+        ),
+        (
+            b"",
+            TerminalKey::Keypad(KeypadKey::Separator),
+            Some(","),
+            none,
+            ",",
+        ),
+        // What is held with it is not lost, as Ghostty alone would lose it.
+        (b"", digit, Some("7"), HELD_ALT, "\x1b7"),
+        (
+            b"",
+            TerminalKey::Keypad(KeypadKey::Add),
+            Some("+"),
+            HELD_ALT,
+            "\x1b+",
+        ),
+        (b"", enter, None, HELD_SHIFT, "\x1b[27;2;13~"),
+        (b"", up, None, HELD_CONTROL, "\x1b[1;5A"),
+        (
+            b"",
+            TerminalKey::Keypad(KeypadKey::Begin),
+            None,
+            HELD_CONTROL,
+            "\x1b[1;5E",
+        ),
+        (application, digit, Some("7"), none, "\x1bOw"),
+        (application, digit, Some("7"), HELD_CONTROL, "\x1bO5w"),
+        (application, enter, None, none, "\x1bOM"),
+        // Mode 1035 is on until a program turns it off, so a program that asks
+        // for the application keypad alone still reads digits.
+        (b"\x1b=", digit, Some("7"), none, "7"),
+        // The kitty protocol has codes of its own for the keypad.
+        (kitty, digit, Some("7"), none, "7"),
+        (kitty, digit, Some("7"), HELD_CONTROL, "\x1b[57406;5u"),
+        (kitty, enter, None, none, "\x1b[57414u"),
+        (kitty, up, None, none, "\x1b[57419u"),
+        (b"\x1b[>8u", digit, Some("7"), none, "\x1b[57406u"),
+    ] {
+        assert_eq!(
+            encoded_press(modes, key, text, held),
+            expected,
+            "{key:?} {held:?} in {modes:?}"
+        );
+    }
+}
+
+#[test]
+fn a_modifier_key_is_reported_only_to_a_child_that_asks_for_every_key() {
+    let shift = |modes: &[u8]| encoded_press(modes, TerminalKey::ShiftLeft, None, HELD_SHIFT);
+    assert_eq!(shift(b""), "");
+    assert_eq!(shift(b"\x1b[>3u"), "");
+    assert_eq!(shift(b"\x1b[>8u"), "\x1b[57441;2u");
+    let none = KeyModifiers::default();
+    let every_key = |key| encoded_press(b"\x1b[>8u", key, None, none);
+    assert_eq!(every_key(TerminalKey::AltRight), "\x1b[57449u");
+    assert_eq!(every_key(TerminalKey::CapsLock), "\x1b[57358u");
+
+    // The rest of the keys the protocol names need no more than its first
+    // step, Menu and the keys after F25 among them.
+    let kitty = |key| encoded_press(b"\x1b[>1u", key, None, none);
+    assert_eq!(kitty(TerminalKey::PrintScreen), "\x1b[57361u");
+    assert_eq!(kitty(TerminalKey::Pause), "\x1b[57362u");
+    assert_eq!(kitty(TerminalKey::ContextMenu), "\x1b[57363u");
+    assert_eq!(kitty(TerminalKey::Function(26)), "\x1b[57389u");
+    assert_eq!(kitty(TerminalKey::Function(35)), "\x1b[57398u");
+    // A child without it reads xterm's sequence for Menu, and nothing for a
+    // key that has none.
+    let legacy = |key| encoded_press(b"", key, None, none);
+    assert_eq!(legacy(TerminalKey::ContextMenu), "\x1b[29~");
+    assert_eq!(legacy(TerminalKey::Pause), "");
+}
+
+/// Shift that went into the text is not reported beside it: a kitty child
+/// reads `A` for Shift+A, as it does from other terminals.
+#[test]
+fn shift_that_typed_a_character_is_not_reported_again() {
+    let kitty = b"\x1b[>1u";
+    let key = TerminalKey::Character;
+    let caps = KeyModifiers {
+        caps_lock: true,
+        ..HELD_SHIFT
+    };
+    let control_shift = KeyModifiers {
+        control: true,
+        ..HELD_SHIFT
+    };
+    let alt_shift = KeyModifiers {
+        alt: true,
+        ..HELD_SHIFT
+    };
+    for (pressed, text, held, expected) in [
+        ('a', "A", HELD_SHIFT, "A"),
+        ('1', "!", HELD_SHIFT, "!"),
+        // Caps Lock and Shift undo each other.
+        ('a', "a", caps, "a"),
+        // Space is the same with Shift, so the child is told of it.
+        (' ', " ", HELD_SHIFT, "\x1b[32;2u"),
+        // Another modifier makes it a chord, which keeps its Shift.
+        ('a', "A", control_shift, "\x1b[97;6u"),
+        ('a', "A", alt_shift, "\x1b[97;4u"),
+    ] {
+        assert_eq!(
+            encoded_press(kitty, key(pressed), Some(text), held),
+            expected,
+            "{text:?} {held:?}"
+        );
+    }
+    // A child that asks for every key still learns that Shift was held.
+    assert_eq!(
+        encoded_press(b"\x1b[>8u", key('a'), Some("A"), HELD_SHIFT),
+        "\x1b[97;2u"
+    );
+}
+
 #[test]
 fn wheel_key_taps_leave_no_held_input_after_draining() {
     let (mut worker, _) = capture_worker();

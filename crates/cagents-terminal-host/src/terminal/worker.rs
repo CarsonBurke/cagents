@@ -66,9 +66,10 @@ use crate::{
 };
 
 use super::{
-    KeyAction, KeyInput, KeyModifiers, MouseAction, MouseButton, MouseInput, PasteOrigin,
-    RenderSnapshot, TRANSCRIPT_TRUNCATED_MARKER, TerminalConfig, TerminalEvent, TerminalKey,
-    TerminalSendError, TerminalSize, TerminalTheme, TerminalWake, service_init::ServiceInit,
+    KeyAction, KeyInput, KeyModifiers, KeypadKey, MouseAction, MouseButton, MouseInput,
+    PasteOrigin, RenderSnapshot, TRANSCRIPT_TRUNCATED_MARKER, TerminalConfig, TerminalEvent,
+    TerminalKey, TerminalSendError, TerminalSize, TerminalTheme, TerminalWake,
+    service_init::ServiceInit,
 };
 use visual::VisualResources;
 
@@ -2881,16 +2882,38 @@ fn encode_key_input(
     })?;
     // Legacy encodings have no repeat event type, so a repeated event must be
     // encoded as another press. Keep Repeat only when the child asked for it.
-    let report_events = terminal
-        .kitty_keyboard_flags()?
-        .contains(key::KittyKeyFlags::REPORT_EVENTS);
+    let kitty = terminal.kitty_keyboard_flags()?;
+    let report_events = kitty.contains(key::KittyKeyFlags::REPORT_EVENTS);
+    let key = match input.key {
+        TerminalKey::Keypad(key)
+            if kitty.is_empty()
+                && matches!(
+                    key.main_block(),
+                    TerminalKey::Character(_) | TerminalKey::Enter
+                )
+                && !keypad_encodes_modifiers(terminal, input.modifiers)? =>
+        {
+            key.main_block()
+        }
+        key => key,
+    };
     let mut event = key::Event::new()?;
     event
         .set_action(map_key_action(input.action, report_events))
-        .set_key(map_key(input.key))
+        .set_key(map_key(key))
         .set_mods(map_modifiers(input.modifiers))
+        .set_consumed_mods(if shift_typed(&input) {
+            key::Mods::SHIFT
+        } else {
+            key::Mods::empty()
+        })
         .set_utf8(input.text);
-    if let Some(codepoint) = input.unshifted_codepoint {
+    let codepoint = if kitty.is_empty() {
+        input.unshifted_codepoint
+    } else {
+        kitty_functional_code(key).or(input.unshifted_codepoint)
+    };
+    if let Some(codepoint) = codepoint {
         event.set_unshifted_codepoint(codepoint);
     }
 
@@ -2910,6 +2933,44 @@ fn encode_key_input(
         encoded[0] = 0x17;
     }
     Ok(encoded)
+}
+
+/// Whether Ghostty's legacy encoding keeps `modifiers` on a keypad key that
+/// types a character or Enter.
+///
+/// In application keypad mode it does, as `ESC O 5 q` for Ctrl+1. Otherwise it
+/// writes the key's plain character whatever is held, losing the ESC of Alt+1
+/// and the Shift of Shift+Enter, where the main block's key keeps them. Mode
+/// 1035, on by default, holds the keypad out of application mode.
+fn keypad_encodes_modifiers(
+    terminal: &Terminal<'_>,
+    modifiers: KeyModifiers,
+) -> Result<bool, ghostty_vt::Error> {
+    let modified = modifiers.shift || modifiers.alt || modifiers.control || modifiers.super_key;
+    Ok(!modified || terminal.mode(Mode::KEYPAD_KEYS)? && !terminal.mode(Mode::NUMLOCK_KEYPAD)?)
+}
+
+/// Whether Shift went into the text the key typed, as it does into `A` and
+/// `!`, but not into the space Shift+Space types: that is what the key types
+/// without it, so a program asking for modifiers is told of the Shift.
+fn shift_typed(input: &KeyInput) -> bool {
+    input.modifiers.shift
+        && input.text.as_ref().is_some_and(|text| {
+            input.unshifted_codepoint.is_none_or(|unshifted| {
+                // Caps Lock and Shift type `a` between them.
+                unshifted.is_alphabetic() || !text.chars().eq([unshifted])
+            })
+        })
+}
+
+/// The kitty protocol's code for a functional key Ghostty's table leaves out:
+/// Menu, and the function keys after F25.
+fn kitty_functional_code(key: TerminalKey) -> Option<char> {
+    match key {
+        TerminalKey::ContextMenu => Some('\u{e013}'),
+        TerminalKey::Function(number @ 26..=35) => char::from_u32(0xe02d + u32::from(number) - 26),
+        _ => None,
+    }
 }
 
 /// The `ESC [ 200 ~` and `ESC [ 201 ~` a bracketed paste is framed with.
@@ -3070,6 +3131,59 @@ fn map_key(input: TerminalKey) -> key::Key {
             25 => key::Key::F25,
             _ => key::Key::Unidentified,
         },
+        TerminalKey::Keypad(key) => map_keypad_key(key),
+        TerminalKey::ShiftLeft => key::Key::ShiftLeft,
+        TerminalKey::ShiftRight => key::Key::ShiftRight,
+        TerminalKey::ControlLeft => key::Key::ControlLeft,
+        TerminalKey::ControlRight => key::Key::ControlRight,
+        TerminalKey::AltLeft => key::Key::AltLeft,
+        TerminalKey::AltRight => key::Key::AltRight,
+        TerminalKey::SuperLeft => key::Key::MetaLeft,
+        TerminalKey::SuperRight => key::Key::MetaRight,
+        TerminalKey::CapsLock => key::Key::CapsLock,
+        TerminalKey::NumLock => key::Key::NumLock,
+        TerminalKey::ScrollLock => key::Key::ScrollLock,
+        TerminalKey::PrintScreen => key::Key::PrintScreen,
+        TerminalKey::Pause => key::Key::Pause,
+        TerminalKey::ContextMenu => key::Key::ContextMenu,
+        TerminalKey::Help => key::Key::Help,
+    }
+}
+
+fn map_keypad_key(input: KeypadKey) -> key::Key {
+    match input {
+        KeypadKey::Digit(digit) => match digit {
+            0 => key::Key::Numpad0,
+            1 => key::Key::Numpad1,
+            2 => key::Key::Numpad2,
+            3 => key::Key::Numpad3,
+            4 => key::Key::Numpad4,
+            5 => key::Key::Numpad5,
+            6 => key::Key::Numpad6,
+            7 => key::Key::Numpad7,
+            8 => key::Key::Numpad8,
+            9 => key::Key::Numpad9,
+            _ => key::Key::Unidentified,
+        },
+        KeypadKey::Decimal => key::Key::NumpadDecimal,
+        KeypadKey::Separator => key::Key::NumpadSeparator,
+        KeypadKey::Divide => key::Key::NumpadDivide,
+        KeypadKey::Multiply => key::Key::NumpadMultiply,
+        KeypadKey::Subtract => key::Key::NumpadSubtract,
+        KeypadKey::Add => key::Key::NumpadAdd,
+        KeypadKey::Enter => key::Key::NumpadEnter,
+        KeypadKey::Equal => key::Key::NumpadEqual,
+        KeypadKey::Insert => key::Key::NumpadInsert,
+        KeypadKey::Delete => key::Key::NumpadDelete,
+        KeypadKey::Home => key::Key::NumpadHome,
+        KeypadKey::End => key::Key::NumpadEnd,
+        KeypadKey::PageUp => key::Key::NumpadPageUp,
+        KeypadKey::PageDown => key::Key::NumpadPageDown,
+        KeypadKey::ArrowUp => key::Key::NumpadUp,
+        KeypadKey::ArrowDown => key::Key::NumpadDown,
+        KeypadKey::ArrowLeft => key::Key::NumpadLeft,
+        KeypadKey::ArrowRight => key::Key::NumpadRight,
+        KeypadKey::Begin => key::Key::NumpadBegin,
     }
 }
 

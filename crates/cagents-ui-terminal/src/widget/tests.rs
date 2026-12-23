@@ -139,6 +139,7 @@ fn a_key_hands_over_what_it_types_without_ctrl() {
         &key("c"),
         &key("c"),
         physical_c,
+        keyboard::Location::Standard,
         keyboard::Modifiers::CTRL,
         Some("\u{3}"),
         false,
@@ -160,6 +161,7 @@ fn a_non_latin_layout_names_the_latin_key_in_its_place() {
         &key("с"),
         &key("с"),
         physical(keyboard::key::Code::KeyC),
+        keyboard::Location::Standard,
         keyboard::Modifiers::CTRL,
         Some("с"),
         false,
@@ -172,6 +174,7 @@ fn a_non_latin_layout_names_the_latin_key_in_its_place() {
     let release = key_release(
         &key("с"),
         physical(keyboard::key::Code::KeyC),
+        keyboard::Location::Standard,
         keyboard::Modifiers::CTRL,
     );
     assert_eq!(release.action, KeyAction::Release);
@@ -180,25 +183,45 @@ fn a_non_latin_layout_names_the_latin_key_in_its_place() {
     assert_eq!(release.text, None);
     // Punctuation positions too: Ctrl+Ъ is Ctrl+] and Ctrl+Ж is Ctrl+;.
     assert_eq!(
-        map_iced_key(&key("ъ"), physical(keyboard::key::Code::BracketRight)),
+        map_iced_key(
+            &key("ъ"),
+            physical(keyboard::key::Code::BracketRight),
+            keyboard::Location::Standard
+        ),
         TerminalKey::Character(']')
     );
     assert_eq!(
-        map_iced_key(&key("ж"), physical(keyboard::key::Code::Semicolon)),
+        map_iced_key(
+            &key("ж"),
+            physical(keyboard::key::Code::Semicolon),
+            keyboard::Location::Standard
+        ),
         TerminalKey::Character(';')
     );
     // A Latin layout's key is its own, wherever it sits.
     assert_eq!(
-        map_iced_key(&key("q"), physical(keyboard::key::Code::KeyA)),
+        map_iced_key(
+            &key("q"),
+            physical(keyboard::key::Code::KeyA),
+            keyboard::Location::Standard
+        ),
         TerminalKey::Character('q')
     );
     assert_eq!(
-        map_iced_key(&key("ü"), physical(keyboard::key::Code::BracketLeft)),
+        map_iced_key(
+            &key("ü"),
+            physical(keyboard::key::Code::BracketLeft),
+            keyboard::Location::Standard
+        ),
         TerminalKey::Character('ü')
     );
     // A non-Latin key with no US key in its place stays itself.
     assert_eq!(
-        map_iced_key(&key("ё"), physical(keyboard::key::Code::IntlBackslash)),
+        map_iced_key(
+            &key("ё"),
+            physical(keyboard::key::Code::IntlBackslash),
+            keyboard::Location::Standard
+        ),
         TerminalKey::Character('ё')
     );
 
@@ -228,6 +251,126 @@ fn a_non_latin_layout_names_the_latin_key_in_its_place() {
         ),
         None
     );
+}
+
+/// Num Lock and Shift decide what a keypad key is, not only what it types: a
+/// child told Home for the key that typed 7 would move its cursor.
+#[test]
+fn a_keypad_key_is_the_one_num_lock_makes_it() {
+    use keyboard::{Location, key::Named};
+
+    let press = |key: keyboard::Key, modified: keyboard::Key, text: Option<&str>| {
+        let physical = keyboard::key::Physical::Code(keyboard::key::Code::Numpad7);
+        let named = named_key(&key, &modified, Location::Numpad);
+        key_press(
+            named,
+            &modified,
+            physical,
+            Location::Numpad,
+            keyboard::Modifiers::empty(),
+            text,
+            false,
+        )
+    };
+    let home = keyboard::Key::Named(Named::Home);
+    let locked = press(
+        home.clone(),
+        keyboard::Key::Character("7".into()),
+        Some("7"),
+    );
+    assert_eq!(locked.key, TerminalKey::Keypad(KeypadKey::Digit(7)));
+    assert_eq!(locked.text.as_deref(), Some("7"));
+    let unlocked = press(home.clone(), home, None);
+    assert_eq!(unlocked.key, TerminalKey::Keypad(KeypadKey::Home));
+    assert_eq!(unlocked.text, None);
+
+    for (key, expected) in [
+        (keyboard::Key::Character("+".into()), KeypadKey::Add),
+        // A German keypad's decimal key types a comma.
+        (keyboard::Key::Character(",".into()), KeypadKey::Separator),
+        (keyboard::Key::Named(Named::Enter), KeypadKey::Enter),
+        (keyboard::Key::Unidentified, KeypadKey::Begin),
+    ] {
+        assert_eq!(
+            press(key.clone(), key, None).key,
+            TerminalKey::Keypad(expected)
+        );
+    }
+    // A digit the encoder has no keypad name for is the text it types.
+    let persian = keyboard::Key::Character("۷".into());
+    assert_eq!(
+        press(persian.clone(), persian, Some("۷")).key,
+        TerminalKey::Character('۷')
+    );
+    // The main block's 7 is no keypad key.
+    let seven = keyboard::Key::Character("7".into());
+    assert_eq!(
+        map_iced_key(
+            &seven,
+            keyboard::key::Physical::Code(keyboard::key::Code::Digit7),
+            Location::Standard
+        ),
+        TerminalKey::Character('7')
+    );
+}
+
+/// A modifier key is named by its side, and carries itself: held from its
+/// press on, and not from its release.
+#[test]
+fn a_modifier_key_is_named_by_its_side_and_counts_itself() {
+    use keyboard::{Location, key::Named};
+
+    let physical = keyboard::key::Physical::Code(keyboard::key::Code::ShiftLeft);
+    for (named, location, expected) in [
+        (Named::Shift, Location::Left, TerminalKey::ShiftLeft),
+        (Named::Shift, Location::Right, TerminalKey::ShiftRight),
+        (Named::Control, Location::Left, TerminalKey::ControlLeft),
+        (Named::Control, Location::Right, TerminalKey::ControlRight),
+        (Named::Alt, Location::Left, TerminalKey::AltLeft),
+        (Named::AltGraph, Location::Right, TerminalKey::AltRight),
+        (Named::Super, Location::Left, TerminalKey::SuperLeft),
+        (Named::Super, Location::Right, TerminalKey::SuperRight),
+        (Named::CapsLock, Location::Standard, TerminalKey::CapsLock),
+        (
+            Named::ContextMenu,
+            Location::Standard,
+            TerminalKey::ContextMenu,
+        ),
+        (Named::F26, Location::Standard, TerminalKey::Function(26)),
+    ] {
+        let key = keyboard::Key::Named(named);
+        assert_eq!(
+            map_iced_key(&key, physical, location),
+            expected,
+            "{named:?}"
+        );
+    }
+
+    let shift = keyboard::Key::Named(Named::Shift);
+    let press = key_press(
+        &shift,
+        &shift,
+        physical,
+        Location::Left,
+        keyboard::Modifiers::empty(),
+        None,
+        false,
+    );
+    assert!(press.modifiers.shift);
+    let release = key_release(&shift, physical, Location::Left, keyboard::Modifiers::SHIFT);
+    assert!(!release.modifiers.shift);
+    // AltGr picks a character, and is no Alt to the child.
+    let alt_graph = keyboard::Key::Named(Named::AltGraph);
+    let press = key_press(
+        &alt_graph,
+        &alt_graph,
+        physical,
+        Location::Right,
+        keyboard::Modifiers::empty(),
+        None,
+        false,
+    );
+    assert!(!press.modifiers.alt);
 }
 
 #[test]

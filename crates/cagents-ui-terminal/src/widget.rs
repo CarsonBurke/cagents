@@ -37,9 +37,9 @@ use cosmic::{
 };
 
 use cagents::terminal::{
-    CellSnapshot, CursorShape, KeyAction, KeyInput, KeyModifiers, MouseAction, MouseButton,
-    MouseInput, PasteOrigin, RenderSnapshot, Rgb, RowSnapshot, ScrollSnapshot, SearchMatch,
-    TerminalKey, TerminalSendError, TerminalSize, Underline,
+    CellSnapshot, CursorShape, KeyAction, KeyInput, KeyModifiers, KeypadKey, MouseAction,
+    MouseButton, MouseInput, PasteOrigin, RenderSnapshot, Rgb, RowSnapshot, ScrollSnapshot,
+    SearchMatch, TerminalKey, TerminalSendError, TerminalSize, Underline,
 };
 use cagents_terminal_client::TerminalSurface;
 
@@ -2732,11 +2732,12 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 key,
                 modified_key,
                 physical_key,
+                location,
                 modifiers,
                 text,
                 repeat,
-                ..
             }) if self.model_focused => {
+                let key = named_key(key, modified_key, *location);
                 if let Some(message) = self.on_shortcut.as_ref().and_then(|callback| {
                     let Event::Keyboard(event) = event else {
                         return None;
@@ -2840,6 +2841,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     key,
                     modified_key,
                     *physical_key,
+                    *location,
                     *modifiers,
                     text.as_deref(),
                     *repeat,
@@ -2893,10 +2895,12 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
             }
             Event::Keyboard(keyboard::Event::KeyReleased {
                 key,
+                modified_key,
                 physical_key,
+                location,
                 modifiers,
-                ..
             }) if self.model_focused => {
+                let key = named_key(key, modified_key, *location);
                 state.modifiers = map_iced_modifiers(*modifiers);
                 // A release whose press never went to the child is still
                 // sent below: the worker drops it, and knows better than this
@@ -2942,7 +2946,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 if !reaches_the_child(*modifiers) {
                     return;
                 }
-                let input = key_release(key, *physical_key, *modifiers);
+                let input = key_release(key, *physical_key, *location, *modifiers);
                 match self.handle.key(input) {
                     Ok(()) => shell.capture_event(),
                     Err(error) => self.publish_error(TerminalWidgetCommand::Input, error, shell),
@@ -3983,11 +3987,45 @@ fn map_iced_modifiers(modifiers: keyboard::Modifiers) -> KeyModifiers {
     }
 }
 
+/// `modifiers` as they stand once the modifier key an event is about has gone
+/// down or come up. Iced reports the event with them as they stood before it,
+/// where the kitty protocol tells a child of Shift going down with Shift held,
+/// and of it coming up without.
+fn after_own_event(modifiers: KeyModifiers, key: &keyboard::Key, down: bool) -> KeyModifiers {
+    let mut after = modifiers;
+    if let keyboard::Key::Named(named) = key {
+        match named {
+            keyboard::key::Named::Shift => after.shift = down,
+            keyboard::key::Named::Control => after.control = down,
+            keyboard::key::Named::Alt => after.alt = down,
+            keyboard::key::Named::Super | keyboard::key::Named::Meta => after.super_key = down,
+            _ => {}
+        }
+    }
+    after
+}
+
+/// The key an event is about: on the numeric keypad, the one Num Lock and
+/// Shift make of it. Iced's `key` leaves both out, so it calls the keypad's 7
+/// Home while its text says 7.
+fn named_key<'a>(
+    key: &'a keyboard::Key,
+    modified_key: &'a keyboard::Key,
+    location: keyboard::Location,
+) -> &'a keyboard::Key {
+    if location == keyboard::Location::Numpad {
+        modified_key
+    } else {
+        key
+    }
+}
+
 /// The press iced reported, as the encoder takes it.
 fn key_press(
     key: &keyboard::Key,
     modified_key: &keyboard::Key,
     physical_key: keyboard::key::Physical,
+    location: keyboard::Location,
     modifiers: keyboard::Modifiers,
     text: Option<&str>,
     repeat: bool,
@@ -3998,8 +4036,8 @@ fn key_press(
         } else {
             KeyAction::Press
         },
-        key: map_iced_key(key, physical_key),
-        modifiers: map_iced_modifiers(modifiers),
+        key: map_iced_key(key, physical_key, location),
+        modifiers: after_own_event(map_iced_modifiers(modifiers), key, true),
         text: key_text(text, modified_key),
         unshifted_codepoint: character_from_key(key),
     }
@@ -4009,12 +4047,13 @@ fn key_press(
 fn key_release(
     key: &keyboard::Key,
     physical_key: keyboard::key::Physical,
+    location: keyboard::Location,
     modifiers: keyboard::Modifiers,
 ) -> KeyInput {
     KeyInput {
         action: KeyAction::Release,
-        key: map_iced_key(key, physical_key),
-        modifiers: map_iced_modifiers(modifiers),
+        key: map_iced_key(key, physical_key, location),
+        modifiers: after_own_event(map_iced_modifiers(modifiers), key, false),
         text: None,
         unshifted_codepoint: character_from_key(key),
     }
@@ -4066,7 +4105,20 @@ fn character_from_key(key: &keyboard::Key) -> Option<char> {
 /// carries the layout's own text and unshifted character, so a child reading
 /// the kitty protocol sees `с`, and `c` as its base-layout key when it asks for
 /// alternates.
-fn map_iced_key(key: &keyboard::Key, physical_key: keyboard::key::Physical) -> TerminalKey {
+///
+/// The keypad's keys, and the left and right modifiers, are named apart: a
+/// child can ask for either.
+fn map_iced_key(
+    key: &keyboard::Key,
+    physical_key: keyboard::key::Physical,
+    location: keyboard::Location,
+) -> TerminalKey {
+    if location == keyboard::Location::Numpad
+        && let Some(key) = keypad_key(key)
+    {
+        return TerminalKey::Keypad(key);
+    }
+    let right = location == keyboard::Location::Right;
     match key.as_ref() {
         keyboard::Key::Character(text) => key
             .to_latin(physical_key)
@@ -4113,10 +4165,79 @@ fn map_iced_key(key: &keyboard::Key, physical_key: keyboard::key::Physical) -> T
             keyboard::key::Named::F23 => TerminalKey::Function(23),
             keyboard::key::Named::F24 => TerminalKey::Function(24),
             keyboard::key::Named::F25 => TerminalKey::Function(25),
+            keyboard::key::Named::F26 => TerminalKey::Function(26),
+            keyboard::key::Named::F27 => TerminalKey::Function(27),
+            keyboard::key::Named::F28 => TerminalKey::Function(28),
+            keyboard::key::Named::F29 => TerminalKey::Function(29),
+            keyboard::key::Named::F30 => TerminalKey::Function(30),
+            keyboard::key::Named::F31 => TerminalKey::Function(31),
+            keyboard::key::Named::F32 => TerminalKey::Function(32),
+            keyboard::key::Named::F33 => TerminalKey::Function(33),
+            keyboard::key::Named::F34 => TerminalKey::Function(34),
+            keyboard::key::Named::F35 => TerminalKey::Function(35),
+            keyboard::key::Named::Shift if right => TerminalKey::ShiftRight,
+            keyboard::key::Named::Shift => TerminalKey::ShiftLeft,
+            keyboard::key::Named::Control if right => TerminalKey::ControlRight,
+            keyboard::key::Named::Control => TerminalKey::ControlLeft,
+            keyboard::key::Named::Alt if right => TerminalKey::AltRight,
+            keyboard::key::Named::Alt => TerminalKey::AltLeft,
+            keyboard::key::Named::AltGraph => TerminalKey::AltRight,
+            keyboard::key::Named::Super | keyboard::key::Named::Meta if right => {
+                TerminalKey::SuperRight
+            }
+            keyboard::key::Named::Super | keyboard::key::Named::Meta => TerminalKey::SuperLeft,
+            keyboard::key::Named::CapsLock => TerminalKey::CapsLock,
+            keyboard::key::Named::NumLock => TerminalKey::NumLock,
+            keyboard::key::Named::ScrollLock => TerminalKey::ScrollLock,
+            keyboard::key::Named::PrintScreen => TerminalKey::PrintScreen,
+            keyboard::key::Named::Pause => TerminalKey::Pause,
+            keyboard::key::Named::ContextMenu => TerminalKey::ContextMenu,
+            keyboard::key::Named::Help => TerminalKey::Help,
             _ => TerminalKey::Unidentified,
         },
         keyboard::Key::Unidentified => TerminalKey::Unidentified,
     }
+}
+
+/// The keypad key that types or does what `key` says, if the encoder knows
+/// one. A keypad typing other digits, as an Arabic layout's does, is left to
+/// its text.
+fn keypad_key(key: &keyboard::Key) -> Option<KeypadKey> {
+    use keyboard::key::Named;
+
+    Some(match key.as_ref() {
+        keyboard::Key::Character(text) => {
+            let mut characters = text.chars();
+            match (characters.next()?, characters.next()) {
+                (digit @ '0'..='9', None) => KeypadKey::Digit(digit as u8 - b'0'),
+                ('.', None) => KeypadKey::Decimal,
+                (',', None) => KeypadKey::Separator,
+                ('/', None) => KeypadKey::Divide,
+                ('*', None) => KeypadKey::Multiply,
+                ('-', None) => KeypadKey::Subtract,
+                ('+', None) => KeypadKey::Add,
+                ('=', None) => KeypadKey::Equal,
+                _ => return None,
+            }
+        }
+        keyboard::Key::Named(named) => match named {
+            Named::Enter => KeypadKey::Enter,
+            Named::Insert => KeypadKey::Insert,
+            Named::Delete => KeypadKey::Delete,
+            Named::Home => KeypadKey::Home,
+            Named::End => KeypadKey::End,
+            Named::PageUp => KeypadKey::PageUp,
+            Named::PageDown => KeypadKey::PageDown,
+            Named::ArrowUp => KeypadKey::ArrowUp,
+            Named::ArrowDown => KeypadKey::ArrowDown,
+            Named::ArrowLeft => KeypadKey::ArrowLeft,
+            Named::ArrowRight => KeypadKey::ArrowRight,
+            Named::Clear => KeypadKey::Begin,
+            _ => return None,
+        },
+        // The middle key without Num Lock, which winit has no name for.
+        keyboard::Key::Unidentified => KeypadKey::Begin,
+    })
 }
 
 /// What a US layout's punctuation key types unshifted, the part of the

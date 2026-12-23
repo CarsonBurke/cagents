@@ -145,6 +145,11 @@ pub fn before_image_steers<T>(_: &T) -> bool {
     encoding_before(IMAGE_STEERS)
 }
 
+/// The first protocol whose terminals are told a numeric keypad key from the
+/// main block's, and are named the modifier, lock and system keys. A daemon
+/// before it is sent the main block's key, or one it cannot name, as before.
+pub const KEYPAD_AND_MODIFIER_KEYS: u16 = 322;
+
 /// The first protocol whose snapshots distinguish an unreported ACP model's
 /// levels from a confirmed empty list.
 pub const ACP_REASONING_OBSERVATIONS: u16 = 220;
@@ -968,6 +973,47 @@ mod tests {
             }),
             image(false)
         );
+    }
+
+    /// A keypad or modifier key reaches a daemon that knows them as itself,
+    /// and an older one as the key it was sent as before.
+    #[test]
+    fn an_older_daemon_is_sent_the_keys_it_knows() {
+        use crate::terminal::{KeyAction, KeyInput, KeyModifiers, KeypadKey, TerminalKey};
+        let input = |key| KeyInput {
+            action: KeyAction::Press,
+            key,
+            modifiers: KeyModifiers::default(),
+            text: Some("7".into()),
+            unshifted_codepoint: Some('7'),
+        };
+        for (key, before) in [
+            (
+                TerminalKey::Keypad(KeypadKey::Digit(7)),
+                TerminalKey::Character('7'),
+            ),
+            (TerminalKey::Keypad(KeypadKey::Enter), TerminalKey::Enter),
+            (TerminalKey::Keypad(KeypadKey::Home), TerminalKey::Home),
+            (
+                TerminalKey::Keypad(KeypadKey::Begin),
+                TerminalKey::Unidentified,
+            ),
+            (TerminalKey::ShiftLeft, TerminalKey::Unidentified),
+            (TerminalKey::Pause, TerminalKey::Unidentified),
+            (TerminalKey::Function(5), TerminalKey::Function(5)),
+        ] {
+            let encode = || postcard::to_stdvec(&input(key)).unwrap();
+            assert_eq!(
+                postcard::from_bytes::<KeyInput>(&encode()).unwrap(),
+                input(key)
+            );
+            let older = encoding_for(KEYPAD_AND_MODIFIER_KEYS - 1, encode);
+            assert_eq!(
+                older,
+                postcard::to_stdvec(&input(before)).unwrap(),
+                "{key:?}"
+            );
+        }
     }
 
     /// What a waiting agent waits for reaches a client that knows the kinds,
