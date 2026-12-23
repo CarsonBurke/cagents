@@ -23,8 +23,10 @@
 //! starts the bridge that matches the daemon and the phone as they then are.
 
 mod account_view;
+mod board;
 mod conversation;
 mod details;
+mod history;
 mod overview;
 mod presence;
 mod push;
@@ -53,12 +55,19 @@ use cagents::{
     chat,
     control::{ControlClient, ControlError},
     mobile::access::{self, Ability, Allowed, Claim},
-    model::TerminalId,
-    terminal::ipc::MobileWatch,
+    model::{HostSessionProof, TerminalId},
 };
 
 /// How many reads of what can start one phone may have under way at once.
 const MAX_OPTIONS_READS: usize = 4;
+
+/// How many of those that wait for provider CLIs, which are counted apart so
+/// that they never keep the phone from an answer the computer already has.
+const MAX_FRESH_READS: usize = 2;
+
+/// How many reads of branches and pull requests one phone may have under way
+/// at once: enough to open files while a page is still being read.
+const MAX_BOARD_READS: usize = 4;
 
 /// How many lines may wait for the phone before conversations stop reading
 /// new publications. A slow link then gets fewer, larger updates rather than
@@ -249,7 +258,7 @@ fn serve(
         api_version,
         scope,
         offer.as_ref().map(push::Offer::welcome),
-        control.answers_pending(),
+        Daemon::of(&control),
     )));
     let mut bridge = Bridge::new(socket.to_owned(), scope, control, outbox.clone(), offer);
     loop {
@@ -320,6 +329,7 @@ const FEATURES: &[api::Feature] = &[
     api::Feature::StepTitles,
     api::Feature::TerminalHistory,
     api::Feature::StartChoices,
+    api::Feature::Work,
 ];
 
 /// How long the computer waits to take an answer given outside its
@@ -383,21 +393,42 @@ fn prompt_mode(mode: api::SendMode) -> Result<chat::PromptMode, Failure> {
     }
 }
 
+/// What the daemon behind the bridge can do that an older one can't.
+#[derive(Debug, Clone, Copy, Default)]
+struct Daemon {
+    /// It takes answers outside a conversation.
+    answers_pending: bool,
+    /// It searches conversations' histories and goes on with one.
+    continues_saved: bool,
+}
+
+impl Daemon {
+    fn of(control: &ControlClient) -> Self {
+        Self {
+            answers_pending: control.answers_pending(),
+            continues_saved: control.continues_saved_conversations(),
+        }
+    }
+}
+
 /// The welcome, offering [`api::Feature::PushWake`] only with this
 /// computer's VAPID key to name, without which a phone couldn't subscribe,
-/// and [`api::Feature::AnswerUnwatched`] only when the daemon takes answers
-/// outside a conversation. What `scope` doesn't allow is withheld.
+/// and [`api::Feature::AnswerUnwatched`] and [`api::Feature::History`] only
+/// when the daemon serves them. What `scope` doesn't allow is withheld.
 fn welcome(
     api_version: u32,
     scope: Scope,
     push: Option<api::PushKey>,
-    answers_pending: bool,
+    daemon: Daemon,
 ) -> api::Welcome {
     let withheld = scope.withheld();
     let mut features = FEATURES.to_vec();
     features.retain(|feature| !withheld.contains(feature));
-    if answers_pending {
+    if daemon.answers_pending {
         features.push(api::Feature::AnswerUnwatched);
+    }
+    if daemon.continues_saved {
+        features.push(api::Feature::History);
     }
     if push.is_some() {
         features.push(api::Feature::PushWake);
@@ -623,6 +654,14 @@ impl Outbox {
         self.send(api::ServerLine::Error { id, error });
     }
 
+    /// Answers the request `id` with what became of it.
+    fn answer(&self, id: u64, done: Result<api::Reply, api::Error>) {
+        match done {
+            Ok(reply) => self.send(api::ServerLine::Ok { id, reply }),
+            Err(error) => self.error(Some(id), error),
+        }
+    }
+
     pub fn event(&self, event: api::Event) {
         self.send(api::ServerLine::Event(event));
     }
@@ -670,11 +709,21 @@ impl WatchSocket {
 /// a watch apart from one that replaced it.
 type Conversations = Arc<Mutex<HashMap<TerminalId, (u64, conversation::Watch)>>>;
 
+/// The searches of the computer's histories. The phone asks again as the
+/// person types, so one runs at a time, and of those that wait for it only the
+/// newest is ever run.
+#[derive(Default)]
+struct Searches {
+    running: bool,
+    next: Option<(u64, work::Request)>,
+}
+
 struct Bridge {
     socket: PathBuf,
     control: ControlClient,
     sessions: Option<overview::Watch>,
     notifications: Option<overview::Watch>,
+    board: Option<overview::Watch>,
     conversations: Conversations,
     next_watch: u64,
     upload_slot: Arc<()>,
@@ -688,6 +737,11 @@ struct Bridge {
     /// the phone asks again as the person changes checkout, without waiting
     /// for the read it no longer needs.
     options_slots: Arc<()>,
+    /// [`Self::options_slots`] for the reads that wait for provider CLIs.
+    fresh_slots: Arc<()>,
+    /// Held by each read of a branch or pull request.
+    board_slots: Arc<()>,
+    searches: Arc<Mutex<Searches>>,
     /// The person's settings, read for each start.
     settings: work::LoadSettings,
     detail: Arc<details::Shared>,
@@ -697,6 +751,40 @@ struct Bridge {
     push: Option<push::Offer>,
     /// What the daemon knows of the phone's watch.
     presence: presence::Presence,
+}
+
+/// The daemon the phone was welcomed to, for work away from the bridge on a
+/// connection of its own.
+struct Welcomed {
+    socket: PathBuf,
+    proof: HostSessionProof,
+}
+
+impl Welcomed {
+    fn connect(&self) -> Result<ControlClient, api::Error> {
+        let control = ControlClient::connect(&self.socket).map_err(not_given)?;
+        if control.proof() != &self.proof {
+            return Err(work::error(
+                api::ErrorCode::Unavailable,
+                "The computer's cagents daemon was replaced.",
+            ));
+        }
+        Ok(control)
+    }
+}
+
+/// Carries out `request` on `control`, a connection to the daemon at `socket`.
+fn carry_out(
+    request: work::Request,
+    control: &mut ControlClient,
+    socket: &Path,
+    settings: &work::LoadSettings,
+) -> Result<api::Reply, api::Error> {
+    let _change = request
+        .takes_turns()
+        .then(|| work::ChangeLock::take(socket))
+        .transpose()?;
+    Ok(request.run(control, &settings()?)?.reply())
 }
 
 impl Bridge {
@@ -713,12 +801,16 @@ impl Bridge {
             control,
             sessions: None,
             notifications: None,
+            board: None,
             conversations: Arc::default(),
             next_watch: 0,
             upload_slot: Arc::new(()),
             answer_slot: Arc::new(()),
             work_slot: Arc::new(()),
             options_slots: Arc::new(()),
+            fresh_slots: Arc::new(()),
+            board_slots: Arc::new(()),
+            searches: Arc::default(),
             settings: work::installation_settings(),
             detail: Arc::default(),
             terminal: None,
@@ -794,7 +886,7 @@ impl Bridge {
                 self.sessions = Some(overview::Watch::start(
                     &self.socket,
                     self.control.proof(),
-                    MobileWatch::Sessions,
+                    overview::Overview::sessions(),
                     id,
                     &self.outbox,
                 )?);
@@ -809,7 +901,7 @@ impl Bridge {
                 self.notifications = Some(overview::Watch::start(
                     &self.socket,
                     self.control.proof(),
-                    MobileWatch::Notifications,
+                    overview::Overview::notifications(),
                     id,
                     &self.outbox,
                 )?);
@@ -818,6 +910,38 @@ impl Bridge {
             api::Call::UnwatchNotifications {} => {
                 drop(self.notifications.take());
                 Ok(Answered::Now)
+            }
+            api::Call::WatchWork {} => {
+                drop(self.board.take());
+                self.board = Some(overview::Watch::start(
+                    &self.socket,
+                    self.control.proof(),
+                    board::Topic::default(),
+                    id,
+                    &self.outbox,
+                )?);
+                Ok(Answered::Later)
+            }
+            api::Call::UnwatchWork {} => {
+                drop(self.board.take());
+                Ok(Answered::Now)
+            }
+            call @ (api::Call::ReadPullRequest { .. }
+            | api::Call::ReadWorkChanges { .. }
+            | api::Call::ReadWorkFile { .. }) => {
+                let request = board::Read::of(call)
+                    .expect("a read of work")
+                    .map_err(Failure::Refused)?;
+                self.apart(
+                    id,
+                    "mobile-board",
+                    Slot::take(
+                        &self.board_slots,
+                        MAX_BOARD_READS,
+                        "The computer is still reading other work; try again shortly.",
+                    )?,
+                    move |control, _| request.run(control),
+                )
             }
             api::Call::AcknowledgeNotification { id: notice } => {
                 let notice = uuid::Uuid::parse_str(&notice)
@@ -988,11 +1112,18 @@ impl Bridge {
             call @ (api::Call::WorkOptions { .. }
             | api::Call::CreateWorktree { .. }
             | api::Call::CreateChannel { .. }
-            | api::Call::StartSession { .. }) => {
+            | api::Call::StartSession { .. }
+            | api::Call::ReopenConversation { .. }
+            | api::Call::ResumeConversation { .. }
+            | api::Call::SearchHistory { .. }) => {
                 let request = work::Request::of(call)
-                    .expect("a start-work call")
+                    .expect("a call about work to start or go on with")
                     .map_err(Failure::Refused)?;
-                self.start_work(id, request)
+                if matches!(request, work::Request::SearchHistory(_)) {
+                    self.search(id, request)
+                } else {
+                    self.start_work(id, request)
+                }
             }
             api::Call::ListCommands {} | api::Call::RunCommand { .. } => {
                 Err(Failure::Refused(api::Error {
@@ -1134,9 +1265,8 @@ impl Bridge {
         self.to_conversation(session, conversation::Command::Detail { id, request, slot })
     }
 
-    /// Sends an unwatched answer on its own connection, so the phone's
-    /// other requests go on while the session takes it, and answers the
-    /// phone once the daemon has. One is sent at a time.
+    /// Sends an unwatched answer, and answers the phone once the session has
+    /// taken it. One is sent at a time.
     fn answer_unwatched(
         &self,
         id: u64,
@@ -1146,112 +1276,67 @@ impl Bridge {
         answers: Vec<chat::Answer>,
         expires_at_ms: u64,
     ) -> Result<Answered, Failure> {
-        if Arc::strong_count(&self.answer_slot) != 1 {
-            return Err(Failure::Refused(api::Error {
-                open_url: None,
-                code: api::ErrorCode::Unavailable,
-                message: "Another answer is still being given.".into(),
-            }));
-        }
-        let slot = self.answer_slot.clone();
-        let socket = self.socket.clone();
-        let proof = self.control.proof().clone();
-        let outbox = self.outbox.clone();
-        thread::Builder::new()
-            .name("mobile-answer".into())
-            .spawn(move || {
-                let _slot = slot;
-                let answered =
-                    ControlClient::connect(&socket)
-                        .map_err(not_given)
-                        .and_then(|mut control| {
-                            if control.proof() != &proof {
-                                return Err(api::Error {
-                                    open_url: None,
-                                    code: api::ErrorCode::Unavailable,
-                                    message: "The computer's cagents daemon was replaced.".into(),
-                                });
-                            }
-                            control
-                                .answer_pending(session, token, action, answers, expires_at_ms)
-                                .map_err(unconfirmed_answer)
-                        });
-                match answered {
-                    Ok(()) => outbox.ok(id),
-                    Err(error) => outbox.error(Some(id), error),
-                }
-            })
-            .map_err(|error| {
-                Failure::Refused(api::Error {
-                    open_url: None,
-                    code: api::ErrorCode::Unavailable,
-                    message: format!("Could not send the answer: {error}"),
-                })
-            })?;
-        Ok(Answered::Later)
+        let slot = Slot::take(&self.answer_slot, 1, "Another answer is still being given.")?;
+        self.apart(id, "mobile-answer", slot, move |control, _| {
+            control
+                .answer_pending(session, token, action, answers, expires_at_ms)
+                .map_err(unconfirmed_answer)?;
+            Ok(api::Reply::default())
+        })
     }
 
-    /// Carries out a start-work request on its own connection, so that the
-    /// daemon's work, such as creating a worktree, holds up nothing else.
-    /// Changes go one at a time, which keeps a retry from racing the request
-    /// it repeats; reads of what can start, a few at a time beside them.
+    /// Carries out a start-work request. Changes go one at a time, which
+    /// keeps a retry from racing the request it repeats; reads of what can
+    /// start, a few at a time beside them.
     fn start_work(&self, id: u64, request: work::Request) -> Result<Answered, Failure> {
-        let (slots, limit, busy) = if request.changes() {
-            (
+        let slot = if request.changes() {
+            Slot::take(
                 &self.work_slot,
                 1,
                 "Something else is still being started; try again shortly.",
             )
+        } else if request.waits_for_providers() {
+            Slot::take(
+                &self.fresh_slots,
+                MAX_FRESH_READS,
+                "The computer is still reading the current models; try again shortly.",
+            )
         } else {
-            (
+            Slot::take(
                 &self.options_slots,
                 MAX_OPTIONS_READS,
                 "The computer is still finding what can start; try again shortly.",
             )
-        };
-        // Each request under way holds a clone beside the bridge's own.
-        if Arc::strong_count(slots) > limit {
-            return Err(Failure::Refused(api::Error {
-                open_url: None,
-                code: api::ErrorCode::Unavailable,
-                message: busy.into(),
-            }));
-        }
-        let slot = slots.clone();
-        let socket = self.socket.clone();
-        let proof = self.control.proof().clone();
-        let outbox = self.outbox.clone();
+        }?;
         let settings = self.settings.clone();
+        self.apart(id, "mobile-work", slot, move |control, socket| {
+            carry_out(request, control, socket, &settings)
+        })
+    }
+
+    /// Carries out request `id` on its own thread and daemon connection, so
+    /// that however long the daemon takes over it, such as to create a
+    /// worktree, it holds up nothing else the phone asks. The phone is
+    /// answered when it is done.
+    fn apart(
+        &self,
+        id: u64,
+        name: &str,
+        slot: Slot,
+        work: impl FnOnce(&mut ControlClient, &Path) -> Result<api::Reply, api::Error> + Send + 'static,
+    ) -> Result<Answered, Failure> {
+        let daemon = self.welcomed();
+        let outbox = self.outbox.clone();
         thread::Builder::new()
-            .name("mobile-work".into())
+            .name(name.into())
             .spawn(move || {
-                let done =
-                    ControlClient::connect(&socket)
-                        .map_err(not_given)
-                        .and_then(|mut control| {
-                            if control.proof() != &proof {
-                                return Err(api::Error {
-                                    open_url: None,
-                                    code: api::ErrorCode::Unavailable,
-                                    message: "The computer's cagents daemon was replaced.".into(),
-                                });
-                            }
-                            let _change = request
-                                .changes()
-                                .then(|| work::ChangeLock::take(&socket))
-                                .transpose()?;
-                            request.run(&mut control, &settings()?)
-                        });
+                let done = daemon
+                    .connect()
+                    .and_then(|mut control| work(&mut control, &daemon.socket));
                 // Free before the phone hears, so that it can ask again as
                 // soon as it does.
                 drop(slot);
-                match done {
-                    Ok(done) => outbox.send(api::ServerLine::Ok {
-                        id,
-                        reply: done.reply(),
-                    }),
-                    Err(error) => outbox.error(Some(id), error),
-                }
+                outbox.answer(id, done);
             })
             .map_err(|error| {
                 Failure::Refused(api::Error {
@@ -1261,6 +1346,55 @@ impl Bridge {
                 })
             })?;
         Ok(Answered::Later)
+    }
+
+    /// Searches the histories on a connection of its own, after the search
+    /// under way and instead of one that still waits for it.
+    fn search(&self, id: u64, request: work::Request) -> Result<Answered, Failure> {
+        let mut searches = self.searches.lock().unwrap();
+        if searches.running {
+            if let Some((replaced, _)) = searches.next.replace((id, request)) {
+                let error = work::error(
+                    api::ErrorCode::Unavailable,
+                    "A newer search replaced this one.",
+                );
+                self.outbox.error(Some(replaced), error);
+            }
+            return Ok(Answered::Later);
+        }
+        let daemon = self.welcomed();
+        let settings = self.settings.clone();
+        let outbox = self.outbox.clone();
+        let shared = self.searches.clone();
+        thread::Builder::new()
+            .name("mobile-search".into())
+            .spawn(move || {
+                let mut next = Some((id, request));
+                while let Some((id, request)) = next {
+                    let found = daemon.connect().and_then(|mut control| {
+                        carry_out(request, &mut control, &daemon.socket, &settings)
+                    });
+                    outbox.answer(id, found);
+                    let mut searches = shared.lock().unwrap();
+                    next = searches.next.take();
+                    searches.running = next.is_some();
+                }
+            })
+            .map_err(|error| {
+                Failure::Refused(work::error(
+                    api::ErrorCode::Unavailable,
+                    &format!("Could not search: {error}"),
+                ))
+            })?;
+        searches.running = true;
+        Ok(Answered::Later)
+    }
+
+    fn welcomed(&self) -> Welcomed {
+        Welcomed {
+            socket: self.socket.clone(),
+            proof: self.control.proof().clone(),
+        }
     }
 
     fn to_conversation(
@@ -1285,6 +1419,29 @@ impl Bridge {
             }));
         }
         Ok(Answered::Later)
+    }
+}
+
+/// One of the few requests of a kind that a phone may have under way at once,
+/// until it is dropped.
+struct Slot {
+    _held: Arc<()>,
+}
+
+impl Slot {
+    /// One of `slots`, refused as `busy` while `limit` are taken. Each one
+    /// taken holds a clone beside the bridge's own.
+    fn take(slots: &Arc<()>, limit: usize, busy: &str) -> Result<Self, Failure> {
+        if Arc::strong_count(slots) > limit {
+            return Err(Failure::Refused(api::Error {
+                open_url: None,
+                code: api::ErrorCode::Unavailable,
+                message: busy.into(),
+            }));
+        }
+        Ok(Self {
+            _held: slots.clone(),
+        })
     }
 }
 

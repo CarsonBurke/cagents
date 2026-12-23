@@ -911,14 +911,20 @@ impl Cagents {
         let mut controls = vec![reconnect.into()];
         if entry.show_relaunch {
             let plan = relaunch_plan;
+            let sign_in = crate::account::login::is_sign_in(&entry.source.launch);
             let label = match plan {
+                _ if sign_in => super::terminal_end_ui::TerminalRelaunch::SignInAgain.label(),
                 Ok(super::Relaunch::Resume) => "Resume session",
                 Ok(super::Relaunch::Picker(_)) => "Choose conversation",
                 Ok(super::Relaunch::Rerun) | Err(_) => "Restart",
             };
             let relaunch = crate::ui_controls::button::secondary(label)
                 .id(control_id("relaunch"))
-                .name("Explicitly relaunch the saved terminal")
+                .name(if sign_in {
+                    label
+                } else {
+                    "Explicitly relaunch the saved terminal"
+                })
                 .on_press_maybe(
                     (relaunch_available && !closing && plan.is_ok())
                         .then(|| action(Command::Relaunch)),

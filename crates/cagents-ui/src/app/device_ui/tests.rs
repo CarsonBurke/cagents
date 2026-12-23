@@ -731,6 +731,7 @@ fn a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes() {
         remote_refs: Vec::new(),
         remote_heads: Vec::new(),
         operation: None,
+        upstream_replaced: 0,
     };
     let read = source_control_ui::source_control_read(
         key.clone(),
@@ -3947,7 +3948,9 @@ fn save_acknowledgement_leaves_edits_made_during_the_write_dirty() {
         (None, None),
         (
             Some("directory sync failed"),
-            Some("Saved on device; durability could not be confirmed: directory sync failed"),
+            Some(
+                "Saved on the device, but it might not survive a power cut there, because its disk didn't confirm it: directory sync failed",
+            ),
         ),
     ] {
         let mut app = loaded_file();
@@ -5947,7 +5950,10 @@ fn a_lost_connection_reads_plainly_and_is_probed_until_it_returns() {
 
     // The probe failing again while the device is away doesn't
     // raise the notice again over whatever came since.
-    app.status = Some(TransientNotice::warning("Something else"));
+    app.status = Some(TransientNotice::warning(
+        Raised::Background,
+        "Something else",
+    ));
     app.repository_load.generations.insert(project_id, 2);
     drop(app.device_project_loaded(project_id, 2, Err(disconnected(detail))));
     assert_eq!(app.status.as_ref().unwrap().message, "Something else");

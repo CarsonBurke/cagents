@@ -372,8 +372,10 @@ fn the_startup_warning_follows_each_saved_terminal_until_it_attaches() {
     assert!(initial.message.contains("Build shell") && initial.message.contains("Review shell"));
     let launcher_report = app.startup_gate.reported_notice().unwrap().to_owned();
     let unrelated = NoticeKey::UpdateVerification("update-fixture".into());
-    app.notices
-        .record(TransientNotice::warning("Update verification failed").with_key(unrelated.clone()));
+    app.notices.record(
+        TransientNotice::warning(Raised::Background, "Update verification failed")
+            .with_key(unrelated.clone()),
+    );
 
     let mut attached = Vec::new();
     for (index, (card, session)) in panes.into_iter().enumerate() {

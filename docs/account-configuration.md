@@ -1,5 +1,24 @@
 # Configuration for additional accounts
 
+cagents uses the accounts you are already signed in to in `claude`, `codex` and
+other agents. You can add more for Claude, Codex and Antigravity, and choose one for
+each new conversation.
+
+## Add an account or sign in
+
+1. Open **Settings → Accounts** and choose **Open Accounts**.
+2. Choose **Add account**, then the agent, and finish signing in the way it asks.
+   To add a login that already has its own folder, choose **Existing Claude
+   home** or the one for your agent.
+
+With more than one account for an agent, its new chats have an account menu under
+the message box.
+To sign in to an agent that **Add account** doesn't list, use its own command in a
+terminal.
+
+An account that needs it says **Signed out** in the same list, with **Sign in
+again** beside it.
+
 The Accounts pane creates a separate provider home for every added login.
 Existing system and linked homes are left unchanged.
 
@@ -112,10 +131,14 @@ refills Fable, but `--scope Fable` never spends that Weekly reset. To spend a
 reset that clears more account limits than you named, give its full label,
 such as `--scope 'Weekly + Fable'` or `--scope 'Session + Weekly'`. A Claude
 reset with nothing to refill, such as a Fable reset while Fable is unused,
-can't be spent. The app marks it "nothing to refill yet" and the command line
-marks it "not usable now". The app also shows when Claude has paused a reset,
-when its window starts, and whether it requires reaching a limit. A reset
-with no recognized limits reads "can't be used from cagents".
+can't be spent, and reads "nothing to refill yet". The app also shows when
+Claude has paused a reset, when it can first be used, and whether it requires
+reaching a limit. A reset with no recognized limits reads "can't be used from
+cagents".
+If cagents couldn't read a reset, it reads "couldn't be checked", with the
+reason. It may still be usable: select **Check again** in the app, or run
+`cagents account info --account ACCOUNT --refresh`. cagents checks again
+before spending and never spends a reset it couldn't read.
 Spending a reset cannot be undone.
 A hosted agent may spend a reset when you ask it to, using the full account
 ID and `--yes`. It must select the scope if the available grants differ. The
@@ -177,6 +200,9 @@ To refresh an existing login, choose **Sign in again** in its account menu.
 Local Codex accounts also offer **Sign in again with a code**, which keeps
 the same home and works without an available local browser callback port.
 Finish or close an account's current sign-in terminal before starting another.
+When it finishes, its tab closes and the pane you started it from comes back; if
+you have gone elsewhere meanwhile, the tab stays and says that you're signed in.
+If it doesn't finish, the tab offers to try again.
 Re-login stays watched while its terminal runs, even during a long browser
 handoff; after it finishes, cagents verifies the account before accepting its
 new identity. This explicit re-login intent belongs to the window that started
@@ -191,7 +217,10 @@ exhaust it before its reset. Among safe accounts, it chooses the one whose
 allowance would otherwise expire unused; when every account is at risk, it
 chooses the one where running out stalls the least work. Unknown, stale,
 conflicting and archived accounts are excluded, and the account the draft shows
-stays the choice wherever evidence for another is lacking. Choosing an account
+stays the choice wherever evidence for another is lacking. Where some of these
+accounts' own model lists have the model asked for, the ones whose lists leave
+it out are passed over; an account that hasn't listed its models lately is
+still considered. Choosing an account
 reserves it for that conversation until the daemon hosts it, so chats sent
 together spread across accounts instead of all starting on the one that looked
 emptiest. A chat sent in a device window, or to a daemon that predates this
@@ -206,6 +235,12 @@ expected each one to spend before its window resets. Once a window has reset,
 out actually did, how the spending that followed compared with the forecast,
 and the rates learned for each account. Use `--json` for the full report.
 
+A model chosen for a draft stays chosen when the draft moves to an account that
+doesn't list it, and the composer says so; a model only remembered from an
+earlier chat gives way to that account's default. When the conversation's
+account is out and every account with usage left lacks the model, the message
+isn't sent, and the composer says to choose another model.
+
 A started conversation keeps its account until the provider reports that its
 allowance is exhausted or its login needs attention; see below. Shell
 terminals for Claude and Codex, whose homes are environment variables, keep
@@ -215,16 +250,21 @@ on the eligible account with the most reported allowance left.
 Selecting an account in a chat pins that conversation, even if it was already
 using that account. Selecting an account for a project keeps the project's work
 on it. A provider's default is where new work starts first. While it is
-exhausted or signed out, agents, commands and chats started from the phone
-start on another account, and on the default again once it has usage. New chats
-and terminals in the window stay on it, and an automation is saved with it.
-Choose **Automatic** in Settings → Accounts to have cagents compare every
-account for each new conversation; clear a project choice to inherit the
-provider's. Existing saved conversations retain their previous account.
+exhausted or signed out, conversations, agents, commands and shell terminals
+start on another account, and on the default again once it has usage. The
+Accounts pane and the status bar show which account they start on meanwhile. An
+automation is saved with the default. Choose **Automatic** in Settings →
+Accounts to have cagents compare every account for each new conversation; clear
+a project choice to inherit the provider's. Existing saved conversations retain
+their previous account.
 
-For an automatic Claude or Codex chat, the next unsent message can switch
-accounts between turns. An agent's chat is automatic unless its launch or its
-project named an account; one started before cagents recorded this stays put.
+While the account of a Claude or Codex chat is exhausted or signed out, its
+next message moves it to another, unless that account was chosen for the chat
+or its project. The composer's footer names the account in use. An agent's
+conversation is a chat too, and naming an account at its launch chooses it. A
+chat saved before cagents recorded that choice may move if Automatic chose its
+account or it is on the provider's default.
+
 The daemon fences the exact idle actor, transfers only that conversation's
 transcript to the alternate home, and requires the provider to confirm the same
 conversation before saving the change and sending the untouched message. Busy
@@ -392,9 +432,9 @@ secrets under `~/.config/antigravity` by default, is shared across its homes.
 A project account choice applies to new Antigravity chats. To set the device's
 default, run `cagents account default agy agy/ACCOUNT-ID`. Saved chats retain
 the home they started with. A saved launch without an account home uses the
-system sign-in. When Automatic finds another available account for a saved
-chat, Send keeps the unsent message in place and offers to copy it into a
-new chat on that account.
+system sign-in. While a saved chat's account is exhausted or signed out, unless
+the chat or its project is pinned to it, Send keeps the unsent message in place
+and offers to copy it into a new chat on another available account.
 
 Use `cagents account remove agy/ACCOUNT-ID --yes` to forget a linked or managed
 Antigravity account and keep its files. To resume the saved chat, relink the

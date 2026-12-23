@@ -999,9 +999,7 @@ mod tests {
             "{review}"
         );
         assert_eq!(
-            review
-                .matches("    Untitled conversation in alpha, started ")
-                .count(),
+            review.matches("    New chat in alpha, started ").count(),
             2,
             "{review}"
         );

@@ -1818,6 +1818,7 @@ fn closing_a_chat_survives_its_own_notifications_but_no_one_elses() {
             chat_id,
             state,
             generation: 1,
+            background: None,
         };
         let _: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
         write_frame(
@@ -2650,31 +2651,19 @@ fn terminal_snapshot_shares_one_deadline_from_attachment_through_detach() {
                 };
                 let error = result.unwrap_err();
                 assert!(
-                    matches!(&error, ControlError::SnapshotTimeout { phase, budget, device: false }
+                    matches!(&error, ControlError::SnapshotTimeout { phase, budget }
                     if *phase == expected_phase && *budget == ordinary_budget::QUICK),
                     "{case:?}: {error:?}"
                 );
                 assert_eq!(
                     error.to_string(),
-                    format!("Timed out after 1 s while {expected_phase}. Retrying may help.")
+                    format!(
+                        "This terminal couldn't be read within 1 s. Try again. (timed out {expected_phase})"
+                    )
                 );
             }
         }
     }
-}
-
-#[test]
-fn a_device_snapshot_timeout_says_the_connection_may_be_slow() {
-    assert_eq!(
-        ControlError::SnapshotTimeout {
-            phase: "reading the terminal snapshot",
-            budget: DEVICE_SNAPSHOT_TIMEOUT,
-            device: true,
-        }
-        .to_string(),
-        "Timed out after 30 s while reading the terminal snapshot. The connection to the other \
-         computer may be slow; retrying may help."
-    );
 }
 
 #[test]

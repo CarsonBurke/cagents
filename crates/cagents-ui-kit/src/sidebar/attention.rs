@@ -1,11 +1,19 @@
 //! Presentation of outstanding news and independently observed live activity.
-//! A failed notice is an unread historical fact, not the current turn's fate.
+//! Something needs the user, something failed, or something is new, in that
+//! order: a failure stays until it is dealt with, and news only until read.
 
-use crate::{agent::ActivityState, ui_controls::Icon};
+use crate::{
+    agent::ActivityState,
+    chat::unfinished::{self, Fact},
+    ui_controls::Icon,
+};
 
 /// An agent's state as the shell shows it, least to most urgent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum State {
+    /// Doing nothing itself while a command or other task it left running,
+    /// or a subagent's, goes on; what that is, the row's own line says.
+    Background,
     Unread,
     Working,
     /// Unread news of a run that ended without its provider saying how:
@@ -26,8 +34,8 @@ pub enum State {
     Approval,
 }
 
-/// What stands for a state: a glyph, or for the two states that are not
-/// asking anything of the user, a spinner or a dot.
+/// What stands for a state: a glyph, or for work and news, a spinner or a
+/// dot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mark {
     Glyph(Icon),
@@ -66,7 +74,8 @@ pub struct Look {
 }
 
 impl State {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
+        Self::Background,
         Self::Unread,
         Self::Working,
         Self::Unconfirmed,
@@ -108,7 +117,7 @@ impl State {
             Self::Failed => (
                 Mark::Glyph(Icon::Error),
                 Tone::Failure,
-                "Unread failed update",
+                Failure::Failed.label(),
             ),
             Self::Unconfirmed => (
                 Mark::Glyph(Icon::Unconfirmed),
@@ -117,6 +126,11 @@ impl State {
             ),
             Self::Working => (Mark::Spinner, Tone::Activity, "Working"),
             Self::Unread => (Mark::Dot, Tone::News, "Unread update"),
+            Self::Background => (
+                Mark::Glyph(Icon::AgentBackground),
+                Tone::Activity,
+                "Running something in the background",
+            ),
         };
         Look { mark, tone, label }
     }
@@ -163,7 +177,9 @@ impl State {
         }
     }
 
-    /// The state an agent's reported activity alone gives it, if any.
+    /// The state an agent's reported activity alone gives it, if any. One
+    /// that only has a turn scheduled is idle until then, and shows its
+    /// clock.
     pub const fn of_activity(activity: ActivityState) -> Option<Self> {
         match activity {
             ActivityState::Working => Some(Self::Working),
@@ -171,7 +187,8 @@ impl State {
             ActivityState::Question => Some(Self::Question),
             ActivityState::Plan => Some(Self::Plan),
             ActivityState::Approval => Some(Self::Approval),
-            ActivityState::Idle | ActivityState::Unknown => None,
+            ActivityState::Background | ActivityState::LeftRunning => Some(Self::Background),
+            ActivityState::Idle | ActivityState::Scheduled | ActivityState::Unknown => None,
         }
     }
 }
@@ -185,11 +202,58 @@ pub enum Concern {
     Failed,
 }
 
+/// How a chat's last run went wrong, from least to most serious. It holds
+/// until the chat is tried again or carries on, or the person marks it done;
+/// reading the chat does not end it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Failure {
+    /// The machine or the background service stopped while it ran.
+    CutOff,
+    /// The agent's own program ended by itself.
+    Crashed,
+    Failed,
+}
+
+impl Failure {
+    /// The failure `fact` records, or `None` for one that records something
+    /// else a stopped chat left behind.
+    pub fn of(fact: &Fact) -> Option<Self> {
+        match fact.kind.as_str() {
+            unfinished::CUT_OFF => Some(Self::CutOff),
+            unfinished::CRASHED => Some(Self::Crashed),
+            unfinished::FAILED => Some(Self::Failed),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CutOff => "Cut off",
+            Self::Crashed => "Crashed",
+            Self::Failed => "Failed",
+        }
+    }
+
+    /// What a row says beside its mark, so the mark is not told apart by its
+    /// colour and shape alone.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::CutOff => "cut off",
+            Self::Crashed => "crashed",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Summary {
     pub unread: usize,
     pub working: usize,
+    /// Conversations whose last run went wrong, however; `crashed` and
+    /// `cut_off` count those that did not simply fail.
     pub failed: usize,
+    pub crashed: usize,
+    pub cut_off: usize,
     /// Unread news of runs whose outcome is unknown; see [`State::Unconfirmed`].
     pub unconfirmed: usize,
     /// Agents waiting on the user, whatever for; `approval`, `plan` and
@@ -199,39 +263,72 @@ pub struct Summary {
     pub plan: usize,
     pub question: usize,
     pub limited: usize,
+    /// Agents that do nothing themselves while something they left running
+    /// goes on; see [`State::Background`].
+    pub background: usize,
 }
 
 impl Summary {
     pub fn card(activity: Option<ActivityState>, unread: bool, concern: Option<Concern>) -> Self {
         let working = activity == Some(ActivityState::Working);
-        // A turn that ended without an outcome is followed by the next one:
-        // once the card works again, that turn's own end will say how it
-        // went. A failure still stands, since it says what went wrong.
-        let concern = concern
-            .filter(|_| unread)
-            .filter(|concern| !(working && *concern == Concern::Unconfirmed));
+        // The next turn follows one that failed or ended without an outcome:
+        // once the card works again it was tried again, and that turn's own
+        // end will say how it went.
+        let concern = concern.filter(|_| unread && !working);
         Self {
             unread: usize::from(unread),
             working: usize::from(working),
             failed: usize::from(concern == Some(Concern::Failed)),
+            crashed: 0,
+            cut_off: 0,
             unconfirmed: usize::from(concern == Some(Concern::Unconfirmed)),
             waiting: usize::from(activity.is_some_and(ActivityState::waits_on_user)),
             approval: usize::from(activity == Some(ActivityState::Approval)),
             plan: usize::from(activity == Some(ActivityState::Plan)),
             question: usize::from(activity == Some(ActivityState::Question)),
             limited: 0,
+            background: usize::from(activity.is_some_and(ActivityState::runs_in_background)),
+        }
+    }
+
+    /// A card whose last run went wrong and was not dealt with since, read or
+    /// not. It says how the run ended, so an unread update that only says
+    /// that is unknown adds nothing. A card at work again was tried again.
+    pub fn failing(mut self, failure: Option<Failure>) -> Self {
+        if let Some(failure) = failure.filter(|_| self.working == 0) {
+            self.failed = 1;
+            self.crashed = usize::from(failure == Failure::Crashed);
+            self.cut_off = usize::from(failure == Failure::CutOff);
+            self.unconfirmed = 0;
+        }
+        self
+    }
+
+    /// The worst of the failures counted.
+    pub fn failure(self) -> Option<Failure> {
+        if self.failed > self.crashed + self.cut_off {
+            Some(Failure::Failed)
+        } else if self.crashed != 0 {
+            Some(Failure::Crashed)
+        } else if self.cut_off != 0 {
+            Some(Failure::CutOff)
+        } else {
+            None
         }
     }
 
     /// A card whose provider a usage limit stops: whatever the provider last
     /// reported, it is not working, and it cannot carry on until the reset.
-    /// The limit is judged from the provider's last failure, so an unread
-    /// failure on the card is that limit: it reads as the limit, which only
-    /// time or another account lifts, rather than as a red failure.
+    /// The limit is judged from the provider's last failure, so a failure on
+    /// the card is that limit: it reads as the limit, which only time or
+    /// another account lifts, rather than as a red failure.
     pub fn limited(mut self, limited: bool) -> Self {
         if limited {
             self.working = 0;
+            self.background = 0;
             self.failed = 0;
+            self.crashed = 0;
+            self.cut_off = 0;
             self.limited = 1;
         }
         self
@@ -268,6 +365,8 @@ impl Summary {
             Some(State::Working)
         } else if self.unread != 0 {
             Some(State::Unread)
+        } else if self.background != 0 {
+            Some(State::Background)
         } else {
             None
         }
@@ -275,11 +374,11 @@ impl Summary {
 
     /// The state a folded project header shows for every row under it: as
     /// [`Self::state`], except that unread news takes the place of work in
-    /// progress. The header's unread count already says something inside
-    /// wants reading, and a spinner beside it says nothing the user can act
-    /// on; the rows under the header still show their work, and the
-    /// header's tooltip still counts it. With no news, the spinner stays:
-    /// it is then the header's one sign of the work.
+    /// progress. A header's title is always strong, so only its mark can say
+    /// that something inside wants reading, and a spinner says nothing the
+    /// user can act on; the rows under the header still show their work, and
+    /// the header's tooltip still counts it. With no news, the spinner
+    /// stays: it is then the header's one sign of the work.
     pub fn folded_header_state(self) -> Option<State> {
         match self.state() {
             Some(State::Working) if self.unread != 0 => Some(State::Unread),
@@ -288,15 +387,12 @@ impl Summary {
     }
 
     /// What the Attention list puts in front of the user: an agent waiting
-    /// for input, an unread failure or unknown outcome, a usage limit, or
-    /// unread news. Work in progress alone is not; it waits in its own
-    /// section.
+    /// for input, a failure, an unread run of unknown outcome, or a usage
+    /// limit. A finished chat nobody read yet is not: it needs nothing, and
+    /// its own row says it is new. Nor is work in progress, which waits in
+    /// its own section.
     pub fn needs_attention(self) -> bool {
-        self.waiting != 0
-            || self.failed != 0
-            || self.unconfirmed != 0
-            || self.limited != 0
-            || self.unread != 0
+        self.waiting != 0 || self.failed != 0 || self.unconfirmed != 0 || self.limited != 0
     }
 
     /// Whether an agent is held up until the user does something: an
@@ -306,15 +402,21 @@ impl Summary {
     }
 
     /// The part of the summary that needs the user, without work in
-    /// progress. Where a row is listed for what needs the user, a spinner
-    /// would claim the row is listed for its work instead.
+    /// progress, the agents' own or their background's. Where a row is
+    /// listed for what needs the user, a spinner would claim the row is
+    /// listed for its work instead.
     pub fn without_work(self) -> Self {
-        Self { working: 0, ..self }
+        Self {
+            working: 0,
+            background: 0,
+            ..self
+        }
     }
 
-    /// Agents working, and nothing the user has to act on.
-    pub fn only_working(self) -> bool {
-        self.working != 0 && !self.needs_attention()
+    /// Agents working or with something running in their background, and
+    /// nothing the user has to act on.
+    pub fn only_in_progress(self) -> bool {
+        (self.working != 0 || self.background != 0) && !self.needs_attention()
     }
 
     pub fn activity(self) -> Option<ActivityState> {
@@ -328,6 +430,8 @@ impl Summary {
             Some(ActivityState::Waiting)
         } else if self.working != 0 {
             Some(ActivityState::Working)
+        } else if self.background != 0 {
+            Some(ActivityState::Background)
         } else {
             None
         }
@@ -337,6 +441,12 @@ impl Summary {
         self.unread = self.unread.max(other.unread);
         self.working = self.working.max(other.working);
         self.failed = self.failed.max(other.failed);
+        // As the kinds of wait below: one failure is told one way.
+        self.crashed = self.crashed.max(other.crashed).min(self.failed);
+        self.cut_off = self
+            .cut_off
+            .max(other.cut_off)
+            .min(self.failed - self.crashed);
         self.unconfirmed = self.unconfirmed.max(other.unconfirmed);
         self.waiting = self.waiting.max(other.waiting);
         // The kinds stay a part of the waits, even where two summaries of
@@ -348,32 +458,43 @@ impl Summary {
             .max(other.question)
             .min(self.waiting - self.approval - self.plan);
         self.limited = self.limited.max(other.limited);
+        self.background = self.background.max(other.background);
     }
 
     pub fn add(&mut self, other: Self) {
         self.unread += other.unread;
         self.working += other.working;
         self.failed += other.failed;
+        self.crashed += other.crashed;
+        self.cut_off += other.cut_off;
         self.unconfirmed += other.unconfirmed;
         self.waiting += other.waiting;
         self.approval += other.approval;
         self.plan += other.plan;
         self.question += other.question;
         self.limited += other.limited;
+        self.background += other.background;
     }
 
     /// What `self` counts beyond `other`: the news of a total that rows
     /// drawn on their own do not show. Never below nothing. The kinds of
-    /// wait stay a part of the waits left, so a wait `other` names without
-    /// its kind is not said again by its kind.
+    /// wait and of failure stay a part of those left, so one `other` names
+    /// without its kind is not said again by its kind.
     pub(super) fn without(self, other: Self) -> Self {
         let waiting = self.waiting.saturating_sub(other.waiting);
         let approval = self.approval.saturating_sub(other.approval).min(waiting);
         let plan = self.plan.saturating_sub(other.plan).min(waiting - approval);
+        let failed = self.failed.saturating_sub(other.failed);
+        let crashed = self.crashed.saturating_sub(other.crashed).min(failed);
         Self {
             unread: self.unread.saturating_sub(other.unread),
             working: self.working.saturating_sub(other.working),
-            failed: self.failed.saturating_sub(other.failed),
+            failed,
+            crashed,
+            cut_off: self
+                .cut_off
+                .saturating_sub(other.cut_off)
+                .min(failed - crashed),
             unconfirmed: self.unconfirmed.saturating_sub(other.unconfirmed),
             waiting,
             approval,
@@ -383,6 +504,7 @@ impl Summary {
                 .saturating_sub(other.question)
                 .min(waiting - approval - plan),
             limited: self.limited.saturating_sub(other.limited),
+            background: self.background.saturating_sub(other.background),
         }
     }
 
@@ -390,12 +512,15 @@ impl Summary {
         self.unread -= other.unread;
         self.working -= other.working;
         self.failed -= other.failed;
+        self.crashed -= other.crashed;
+        self.cut_off -= other.cut_off;
         self.unconfirmed -= other.unconfirmed;
         self.waiting -= other.waiting;
         self.approval -= other.approval;
         self.plan -= other.plan;
         self.question -= other.question;
         self.limited -= other.limited;
+        self.background -= other.background;
     }
 
     /// The summary in words, each count with its noun, so it reads on its
@@ -429,12 +554,17 @@ impl Summary {
         if unnamed != 0 {
             parts.push(agents(unnamed, State::Waiting));
         }
-        if self.failed != 0 {
-            parts.push(counted(
-                self.failed,
-                "conversation",
-                "with unread failed updates",
-            ));
+        for (count, failure) in [
+            (
+                self.failed.saturating_sub(self.crashed + self.cut_off),
+                Failure::Failed,
+            ),
+            (self.crashed, Failure::Crashed),
+            (self.cut_off, Failure::CutOff),
+        ] {
+            if count != 0 {
+                parts.push(counted(count, "conversation", failure.word()));
+            }
         }
         if self.limited != 0 {
             parts.push(agents(self.limited, State::Limited));
@@ -453,6 +583,9 @@ impl Summary {
             let plural = if self.unread == 1 { "" } else { "s" };
             parts.push(format!("{} unread conversation{plural}", self.unread));
         }
+        if self.background != 0 {
+            parts.push(agents(self.background, State::Background));
+        }
         parts.join(", ")
     }
 }
@@ -461,7 +594,7 @@ impl Summary {
 mod tests {
     use super::*;
 
-    /// A project header's unread count takes the place of the work spinner,
+    /// A project header's unread mark takes the place of the work spinner,
     /// never of a mark that needs the user, and work with no news keeps it.
     #[test]
     fn folded_header_state_puts_news_before_work_only() {
@@ -520,6 +653,83 @@ mod tests {
             Summary::card(None, false, Some(Concern::Failed)).state(),
             None
         );
+    }
+
+    /// A failure holds once its news is read and ends when the card works
+    /// again, whether the notice or the kept record says it.
+    #[test]
+    fn a_failure_outlasts_reading_and_ends_with_the_next_try() {
+        for (failure, words) in [
+            (Failure::Failed, "1 conversation failed"),
+            (Failure::Crashed, "1 conversation crashed"),
+            (Failure::CutOff, "1 conversation cut off"),
+        ] {
+            let read = Summary::card(None, false, None).failing(Some(failure));
+            assert_eq!(read.state(), Some(State::Failed), "{failure:?}");
+            assert_eq!(read.failure(), Some(failure));
+            assert_eq!(read.description(), words);
+            assert!(read.needs_attention());
+            let again =
+                Summary::card(Some(ActivityState::Working), true, None).failing(Some(failure));
+            assert_eq!(again.state(), Some(State::Working));
+            assert_eq!(read.limited(true).failure(), None, "the limit is why");
+        }
+        let retried = Summary::card(Some(ActivityState::Working), true, Some(Concern::Failed));
+        assert_eq!(retried.state(), Some(State::Working));
+        // The record says how the run ended where its news could not.
+        let known =
+            Summary::card(None, true, Some(Concern::Unconfirmed)).failing(Some(Failure::CutOff));
+        assert_eq!(
+            known.description(),
+            "1 conversation cut off, 1 unread conversation"
+        );
+        // One wait and one failure in a channel: the wait comes first, and
+        // neither hides the other.
+        let mut channel = known;
+        channel.add(Summary::card(Some(ActivityState::Question), false, None));
+        assert_eq!(channel.state(), Some(State::Question));
+        assert_eq!(channel.failure(), Some(Failure::CutOff));
+    }
+
+    /// Totals name the worst failure and count each kind once.
+    #[test]
+    fn failures_keep_their_kinds_through_totals() {
+        let failing = |failure| Summary::default().failing(Some(failure));
+        let mut project = failing(Failure::CutOff);
+        assert_eq!(project.failure(), Some(Failure::CutOff));
+        project.add(failing(Failure::Crashed));
+        assert_eq!(project.failure(), Some(Failure::Crashed));
+        project.add(failing(Failure::Failed));
+        assert_eq!(project.failure(), Some(Failure::Failed));
+        assert_eq!(
+            project.description(),
+            "1 conversation failed, 1 conversation crashed, 1 conversation cut off"
+        );
+        assert_eq!(
+            project.without(failing(Failure::Failed)).description(),
+            "1 conversation crashed, 1 conversation cut off"
+        );
+        project.remove(failing(Failure::Failed));
+        assert_eq!(project.failure(), Some(Failure::Crashed));
+        // Two cards of one conversation that disagree say it failed once.
+        let mut one = failing(Failure::CutOff);
+        one.union(failing(Failure::Crashed));
+        assert_eq!(one.description(), "1 conversation crashed");
+        let unnamed = Summary {
+            failed: 1,
+            ..Summary::default()
+        };
+        assert_eq!(one.without(unnamed), Summary::default());
+    }
+
+    /// Finished and unread is news, not something the person has to do.
+    #[test]
+    fn unread_news_alone_asks_for_nothing() {
+        let unread = Summary::card(None, true, None);
+        assert_eq!(unread.state(), Some(State::Unread));
+        assert!(!unread.needs_attention());
+        let working = Summary::card(Some(ActivityState::Working), true, None);
+        assert!(working.only_in_progress());
     }
 
     #[test]
@@ -590,7 +800,7 @@ mod tests {
         assert_eq!(worktree.state(), Some(State::Failed));
         assert_eq!(
             worktree.description(),
-            "1 conversation with unread failed updates, \
+            "1 conversation failed, \
              1 conversation with unread updates of unknown outcome, 2 unread conversations"
         );
         worktree.remove(Summary::card(None, true, Some(Concern::Failed)));
@@ -605,6 +815,11 @@ mod tests {
     #[test]
     fn each_state_has_its_own_mark_and_only_what_needs_the_user_is_toned_as_such() {
         let expected = [
+            (
+                State::Background,
+                Mark::Glyph(Icon::AgentBackground),
+                Tone::Activity,
+            ),
             (State::Unread, Mark::Dot, Tone::News),
             (State::Working, Mark::Spinner, Tone::Activity),
             (
@@ -788,6 +1003,46 @@ mod tests {
                 ..Summary::default()
             },
             State::Working,
+        );
+        one(
+            Summary {
+                background: 1,
+                ..Summary::default()
+            },
+            State::Background,
+        );
+    }
+
+    /// An agent that left something running is not one the user has to look
+    /// at, so news, work and every mark of a problem stand before it; and
+    /// its mark says what the state's own words say everywhere else.
+    #[test]
+    fn background_work_is_shown_last_and_asks_for_nothing() {
+        let background = Summary::card(Some(ActivityState::Background), false, None);
+        assert_eq!(background.state(), Some(State::Background));
+        assert_eq!(background.activity(), Some(ActivityState::Background));
+        assert!(!background.needs_attention() && background.only_in_progress());
+        assert_eq!(background.without_work(), Summary::default());
+        assert_eq!(
+            Summary::card(Some(ActivityState::LeftRunning), false, None),
+            background
+        );
+        let unread = Summary::card(Some(ActivityState::Background), true, None);
+        assert_eq!(unread.state(), Some(State::Unread));
+        let mut channel = background;
+        channel.add(Summary::card(Some(ActivityState::Working), false, None));
+        assert_eq!(channel.state(), Some(State::Working));
+        assert_eq!(
+            channel.description(),
+            "1 agent working, 1 agent running something in the background"
+        );
+        assert_eq!(
+            Some(State::Background.look().label),
+            ActivityState::Background.words()
+        );
+        assert_eq!(
+            Summary::card(Some(ActivityState::Scheduled), false, None).state(),
+            None
         );
     }
 }

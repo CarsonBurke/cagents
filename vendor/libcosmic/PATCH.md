@@ -231,3 +231,13 @@ keep the arrow.
 
 `interaction::context_menu::tests::only_rows_that_do_something_show_the_pointer`
 in `crates/cagents-ui-kit` covers it.
+
+# Applications hear that Tab moved the focus
+
+`keyboard_nav::Action::FocusNext` and `FocusPrevious` moved the focus with
+iced's operation and told nobody, so Tab could reach a control outside the
+visible part of a list with the list left where it was (cagents #2652).
+`Application::on_focus_step` returns a task to run once the focus has moved,
+none by default. cagents and ceditor return
+`cagents_ui_kit::interaction::reveal_focused`, which scrolls every list around
+the focused control to it.

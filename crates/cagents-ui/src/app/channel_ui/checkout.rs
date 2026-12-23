@@ -143,6 +143,7 @@ impl Cagents {
         };
         if self.awaiting_device_checkouts(project_id) {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "The device has not finished reading this project.",
             ));
             return (false, Task::none());

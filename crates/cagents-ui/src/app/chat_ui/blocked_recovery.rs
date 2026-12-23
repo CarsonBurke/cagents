@@ -1030,6 +1030,7 @@ impl Cagents {
             );
         } else {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "The shared conversation couldn't be replaced. Try starting a new one again.",
             ));
         }
@@ -1121,11 +1122,14 @@ impl Cagents {
         } else {
             REPLACED_CONVERSATION
         };
-        self.status = Some(TransientNotice::warning(if kept {
-            format!("{explanation} {REPLACED_KEEPS_MESSAGE}")
-        } else {
-            explanation.to_owned()
-        }));
+        self.status = Some(TransientNotice::warning(
+            Raised::Background,
+            if kept {
+                format!("{explanation} {REPLACED_KEEPS_MESSAGE}")
+            } else {
+                explanation.to_owned()
+            },
+        ));
     }
 
     pub(in crate::app) fn is_pending_fresh_chat_edit(

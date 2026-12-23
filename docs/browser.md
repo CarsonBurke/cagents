@@ -273,8 +273,10 @@ Chromium's subprocesses.
   the person under the pane's toolbar, named by the origin that asks and, for
   an embedded page, the one around it. Only then does the page go on, and it
   takes no presses or typing meanwhile. The page chooses when a dialog
-  appears, so accepting takes no press or key for the first half second, nor
-  for half a second after the person last typed what they were typing then.
+  appears, so accepting takes no press for the first half second it is in
+  view with nothing over it, and no key answers it until one of its controls
+  has also had the keyboard for as long, nor for half a second after the
+  person last typed what they were typing then.
   One dialog shows at a time, and another frame's waits for it, except that
   the question before leaving goes first. A dialog goes when its page does,
   when the pane is told to go elsewhere, after which the page asks nothing

@@ -26,6 +26,9 @@ use crate::input_trace::HIGHLIGHT_DWELL;
 pub const WIDTH: f32 = crate::design::BORDER_WIDTH;
 const HIT_WIDTH: f32 = 8.0;
 pub const KEYBOARD_STEP: f32 = 16.0;
+/// How much further than where it closed a pane is dragged before it opens
+/// again, so a pointer resting there doesn't open and close it.
+const REOPEN_TRAVEL: f32 = 16.0;
 
 /// The pane edge occupied by the splitter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +37,17 @@ pub enum Edge {
     Trailing,
     /// The splitter is before the pane; moving left grows the pane.
     Leading,
+}
+
+/// How dragging a pane well past its narrowest closes it; see
+/// [`Splitter::closes`].
+struct Closing<'a, Message> {
+    closed: bool,
+    /// How wide the closed pane is drawn.
+    closed_width: f32,
+    /// The pane closes once the pointer asks for less than this.
+    below: f32,
+    on_close: Box<dyn Fn(bool) -> Message + 'a>,
 }
 
 pub struct Splitter<'a, Message> {
@@ -49,6 +63,7 @@ pub struct Splitter<'a, Message> {
     label: Cow<'a, str>,
     on_resize: Box<dyn Fn(f32) -> Message + 'a>,
     on_finish: Box<dyn Fn() -> Message + 'a>,
+    closing: Option<Closing<'a, Message>>,
 }
 
 impl<'a, Message: 'a> Splitter<'a, Message> {
@@ -77,7 +92,35 @@ impl<'a, Message: 'a> Splitter<'a, Message> {
             label: label.into(),
             on_resize: Box::new(on_resize),
             on_finish: Box::new(on_finish),
+            closing: None,
         }
+    }
+
+    /// Lets a drag close the pane and open it again. Dragged past its
+    /// narrowest, the pane stays that wide until the pointer asks for less
+    /// than `below`, then closes, and dragged back it opens, all in one
+    /// gesture. `on_close` is told which. Closing first puts back the width
+    /// the pane had when the drag began, so that is the width it reopens
+    /// with.
+    ///
+    /// `closed` says whether it is closed now, drawn `closed_width` wide; the
+    /// splitter's own width is then the one it reopens with. The keyboard
+    /// opens a closed pane but never closes one: it stops at the narrowest.
+    pub fn closes(
+        mut self,
+        closed: bool,
+        closed_width: f32,
+        below: f32,
+        on_close: impl Fn(bool) -> Message + 'a,
+    ) -> Self {
+        debug_assert!(closed_width < below && below + REOPEN_TRAVEL <= self.min);
+        self.closing = Some(Closing {
+            closed,
+            closed_width,
+            below,
+            on_close: Box::new(on_close),
+        });
+        self
     }
 
     /// Draws nothing at rest, for an edge the surfaces either side already
@@ -103,6 +146,49 @@ impl<'a, Message: 'a> Splitter<'a, Message> {
 
     fn resize(&self, width: f32) -> Message {
         (self.on_resize)(clamp(width, self.min, self.max))
+    }
+
+    /// Whether the pane is closed now.
+    fn is_closed(&self) -> bool {
+        self.closing.as_ref().is_some_and(|closing| closing.closed)
+    }
+
+    /// Opens the pane, or closes it, if it can be.
+    fn set_closed(&self, closed: bool, shell: &mut Shell<'_, Message>) {
+        if let Some(closing) = &self.closing {
+            shell.publish((closing.on_close)(closed));
+        }
+    }
+
+    /// Resizes to `width` for the keyboard or an accessibility action, which
+    /// open a closed pane instead of growing it.
+    fn step(&self, delta: f32, shell: &mut Shell<'_, Message>) {
+        if !self.is_closed() {
+            shell.publish(self.resize(self.width + delta));
+        } else if delta > 0.0 {
+            self.set_closed(false, shell);
+        }
+    }
+
+    /// Takes a drag that now asks for `width`, closing the pane or opening it
+    /// again on the way.
+    fn drag_to(&self, drag: &mut ResizeOrigin, width: f32, shell: &mut Shell<'_, Message>) {
+        if let Some(closing) = &self.closing {
+            if !drag.closed && width < closing.below {
+                drag.closed = true;
+                shell.publish(self.resize(drag.width));
+                self.set_closed(true, shell);
+                return;
+            }
+            if drag.closed {
+                if width < closing.below + REOPEN_TRAVEL {
+                    return;
+                }
+                drag.closed = false;
+                self.set_closed(false, shell);
+            }
+        }
+        shell.publish(self.resize(width));
     }
 
     fn pointer_delta(self_edge: Edge, start: f32, current: f32) -> f32 {
@@ -131,20 +217,32 @@ impl<'a, Message: 'a> Splitter<'a, Message> {
                         now.duration_since(previous) <= std::time::Duration::from_millis(400)
                     }) {
                         state.drag = None;
+                        if self.is_closed() {
+                            self.set_closed(false, shell);
+                        }
                         shell.publish(self.resize(self.default_width));
                         shell.publish((self.on_finish)());
                         shell.capture_event();
                         return;
                     }
                     state.last_click = Some(now);
-                    state.begin_drag(position.x, self.width);
+                    let closed = self.closing.as_ref().filter(|closing| closing.closed);
+                    state.drag = Some(ResizeOrigin {
+                        pointer_x: position.x,
+                        drawn: closed.map_or(self.width, |closing| closing.closed_width),
+                        width: self.width,
+                        began_closed: closed.is_some(),
+                        closed: closed.is_some(),
+                    });
                     shell.capture_event();
                 }
             }
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                if let Some(width) = state.dragged_width(self.edge, position.x) {
+                if let Some(width) = state.dragged_width(self.edge, position.x)
+                    && let Some(drag) = &mut state.drag
+                {
                     state.last_click = None;
-                    shell.publish(self.resize(width));
+                    self.drag_to(drag, width, shell);
                     shell.capture_event();
                 }
             }
@@ -167,6 +265,9 @@ impl<'a, Message: 'a> Splitter<'a, Message> {
             }) if state.drag.is_some() => {
                 let origin = state.drag.take().expect("active resize gesture");
                 shell.publish(self.resize(origin.width));
+                if origin.closed != origin.began_closed {
+                    self.set_closed(origin.began_closed, shell);
+                }
                 shell.publish((self.on_finish)());
                 shell.capture_event();
             }
@@ -177,7 +278,7 @@ impl<'a, Message: 'a> Splitter<'a, Message> {
                 ..
             }) if state.is_focused && !self.modal_open && !chorded(*modifiers) => {
                 if let Some(delta) = state.keyboard_resize(self.keyboard_delta(key)) {
-                    shell.publish(self.resize(self.width + delta));
+                    self.step(delta, shell);
                     shell.capture_event();
                 }
             }
@@ -193,11 +294,11 @@ impl<'a, Message: 'a> Splitter<'a, Message> {
                     Action::Focus => state.is_focused = true,
                     Action::Blur => state.is_focused = false,
                     Action::Increment if !self.modal_open => {
-                        shell.publish(self.resize(self.width + KEYBOARD_STEP));
+                        self.step(KEYBOARD_STEP, shell);
                         shell.publish((self.on_finish)());
                     }
                     Action::Decrement if !self.modal_open => {
-                        shell.publish(self.resize(self.width - KEYBOARD_STEP));
+                        self.step(-KEYBOARD_STEP, shell);
                         shell.publish((self.on_finish)());
                     }
                     _ => {}
@@ -224,7 +325,13 @@ impl<'a, Message: 'a> Splitter<'a, Message> {
 #[derive(Debug, Clone, Copy)]
 struct ResizeOrigin {
     pointer_x: f32,
+    /// How wide the pane was drawn, which the pointer's travel adds to.
+    drawn: f32,
+    /// How wide the pane was, or would be once open.
     width: f32,
+    began_closed: bool,
+    /// Whether the drag has the pane closed now.
+    closed: bool,
 }
 
 #[derive(Debug, Default)]
@@ -244,13 +351,9 @@ struct SplitterState {
 }
 
 impl SplitterState {
-    fn begin_drag(&mut self, pointer_x: f32, width: f32) {
-        self.drag = Some(ResizeOrigin { pointer_x, width });
-    }
-
     fn dragged_width(&self, edge: Edge, pointer_x: f32) -> Option<f32> {
         self.drag.map(|origin| {
-            origin.width + Splitter::<()>::pointer_delta(edge, origin.pointer_x, pointer_x)
+            origin.drawn + Splitter::<()>::pointer_delta(edge, origin.pointer_x, pointer_x)
         })
     }
 
@@ -573,7 +676,173 @@ mod tests {
     #[derive(Debug, Clone, PartialEq)]
     enum Message {
         Resize(f32),
+        Closed(bool),
         Finished,
+    }
+
+    /// A pane that closes to a 50 pixel rail, and what its splitter told it.
+    struct ClosingPane {
+        width: f32,
+        closed: bool,
+        tree: Tree,
+        renderer: Renderer,
+    }
+
+    impl ClosingPane {
+        fn new(width: f32, closed: bool) -> Self {
+            Self {
+                width,
+                closed,
+                tree: Tree::new(Self::splitter(width, closed)),
+                renderer: headless_renderer(),
+            }
+        }
+
+        fn splitter(width: f32, closed: bool) -> Element<'static, Message> {
+            Splitter::new(
+                Id::new("test.splitter"),
+                "Resize test pane",
+                width,
+                180.0,
+                420.0,
+                Edge::Trailing,
+                false,
+                Message::Resize,
+                || Message::Finished,
+            )
+            .default_width(260.0)
+            .closes(closed, 50.0, 110.0, Message::Closed)
+            .into()
+        }
+
+        /// Sends one event with the pointer at `x`, and applies what the
+        /// splitter publishes as the app does.
+        fn send(&mut self, event: &Event, x: f32) -> Vec<Message> {
+            let size = Size::new(WIDTH, 480.0);
+            let mut element = Self::splitter(self.width, self.closed);
+            element.as_widget_mut().diff(&mut self.tree);
+            let node = element.as_widget_mut().layout(
+                &mut self.tree,
+                &self.renderer,
+                &layout::Limits::new(Size::ZERO, size),
+            );
+            let mut messages = Vec::new();
+            element.as_widget_mut().update(
+                &mut self.tree,
+                event,
+                Layout::new(&node),
+                mouse::Cursor::Available(Point::new(x, 120.0)),
+                &self.renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &Rectangle::with_size(size),
+            );
+            for message in &messages {
+                match message {
+                    Message::Resize(width) => self.width = *width,
+                    Message::Closed(closed) => self.closed = *closed,
+                    Message::Finished => {}
+                }
+            }
+            messages
+        }
+
+        fn press(&mut self) {
+            self.send(
+                &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                0.0,
+            );
+        }
+
+        fn drag(&mut self, x: f32) -> Vec<Message> {
+            self.send(
+                &Event::Mouse(mouse::Event::CursorMoved {
+                    position: Point::new(x, 120.0),
+                }),
+                x,
+            )
+        }
+
+        fn release(&mut self, x: f32) -> Vec<Message> {
+            self.send(
+                &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                x,
+            )
+        }
+    }
+
+    #[test]
+    fn a_drag_past_the_narrowest_closes_the_pane_and_one_back_opens_it() {
+        let mut pane = ClosingPane::new(300.0, false);
+        pane.press();
+        assert_eq!(pane.drag(-100.0), vec![Message::Resize(200.0)]);
+        // Past the narrowest it holds there until the pointer is well past.
+        assert_eq!(pane.drag(-185.0), vec![Message::Resize(180.0)]);
+        assert_eq!(
+            pane.drag(-195.0),
+            vec![Message::Resize(300.0), Message::Closed(true)],
+            "closed, it keeps the width it had to reopen with"
+        );
+        assert_eq!(pane.drag(-185.0), Vec::new(), "a small move back keeps it");
+        assert_eq!(
+            pane.drag(-170.0),
+            vec![Message::Closed(false), Message::Resize(180.0)]
+        );
+        assert_eq!(pane.drag(-20.0), vec![Message::Resize(280.0)]);
+        assert_eq!(pane.release(-20.0), vec![Message::Finished]);
+        assert_eq!((pane.width, pane.closed), (280.0, false));
+    }
+
+    #[test]
+    fn a_closed_pane_is_dragged_open_from_its_rail() {
+        let mut pane = ClosingPane::new(300.0, true);
+        pane.press();
+        assert_eq!(pane.drag(40.0), Vec::new());
+        assert_eq!(
+            pane.drag(150.0),
+            vec![Message::Closed(false), Message::Resize(200.0)]
+        );
+        // Closed again in the same drag, it reopens with the width it had.
+        pane.drag(10.0);
+        assert_eq!(pane.release(10.0), vec![Message::Finished]);
+        assert_eq!((pane.width, pane.closed), (300.0, true));
+    }
+
+    #[test]
+    fn escape_undoes_a_drag_that_closed_the_pane() {
+        let escape = keyboard::Key::Named(keyboard::key::Named::Escape);
+        let escape = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: escape.clone(),
+            modified_key: escape,
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        for closed in [false, true] {
+            let mut pane = ClosingPane::new(300.0, closed);
+            pane.press();
+            pane.drag(if closed { 200.0 } else { -260.0 });
+            assert_ne!(pane.closed, closed);
+            pane.send(&escape, 0.0);
+            assert_eq!((pane.width, pane.closed), (300.0, closed));
+        }
+    }
+
+    #[test]
+    fn the_keyboard_and_a_double_click_open_a_closed_pane() {
+        let mut pane = ClosingPane::new(300.0, true);
+        pane.tree.state.downcast_mut::<SplitterState>().is_focused = true;
+        assert_eq!(
+            pane.send(&arrow_event(Some(false)), 0.0),
+            vec![Message::Closed(false)]
+        );
+        let mut pane = ClosingPane::new(300.0, true);
+        pane.press();
+        pane.release(0.0);
+        pane.press();
+        assert_eq!((pane.width, pane.closed), (260.0, false));
     }
 
     fn element(edge: Edge) -> Element<'static, Message> {
@@ -687,8 +956,16 @@ mod tests {
 
     #[test]
     fn pointer_drag_tracks_one_origin_and_finishes_once() {
-        let mut state = SplitterState::default();
-        state.begin_drag(600.0, 360.0);
+        let mut state = SplitterState {
+            drag: Some(ResizeOrigin {
+                pointer_x: 600.0,
+                drawn: 360.0,
+                width: 360.0,
+                began_closed: false,
+                closed: false,
+            }),
+            ..SplitterState::default()
+        };
         assert_eq!(state.dragged_width(Edge::Leading, 560.0), Some(400.0));
         assert_eq!(state.dragged_width(Edge::Leading, 640.0), Some(320.0));
         assert_eq!(state.dragged_width(Edge::Leading, 600.0), Some(360.0));
@@ -748,12 +1025,12 @@ mod tests {
                     &renderer,
                 );
                 assert_eq!(messages.len(), 1, "every press must publish one resize");
-                match messages[0] {
+                match &messages[0] {
                     Message::Resize(next) => {
-                        width = next;
+                        width = *next;
                         resize_publications += 1;
                     }
-                    Message::Finished => panic!("keyboard resize finished before key release"),
+                    other => panic!("keyboard resize published {other:?} before key release"),
                 }
             }
 
@@ -765,8 +1042,8 @@ mod tests {
                 &renderer,
             ) {
                 match message {
-                    Message::Resize(_) => panic!("key release published an extra resize"),
                     Message::Finished => finish_publications += 1,
+                    other => panic!("key release published an extra {other:?}"),
                 }
             }
             finish_publications += dispatch_event(

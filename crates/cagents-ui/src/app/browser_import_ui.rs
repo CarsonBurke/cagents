@@ -540,7 +540,7 @@ impl Cagents {
                 }
                 if let Some(reason) = self.browser_unavailable_reason() {
                     self.status = Some(
-                        TransientNotice::error(reason.to_string())
+                        TransientNotice::error(Raised::Asked, reason.to_string())
                             .with_key(NoticeKey::BrowserUnavailable),
                     );
                     return Task::none();
@@ -851,6 +851,8 @@ impl Cagents {
         if focus_cancel && self.browser_import.open() {
             iced::widget::operation::focus(widget::Id::new("dialog.browser-import.cancel"))
                 .map(cosmic::Action::App)
+        } else if focus_cancel {
+            self.focus_after_dialog()
         } else {
             Task::none()
         }

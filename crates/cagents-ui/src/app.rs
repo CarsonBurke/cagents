@@ -59,6 +59,7 @@ mod dispatch;
 #[cfg(test)]
 mod dispatch_tests;
 mod github_avatar;
+mod index_changes;
 mod ingress;
 mod inspector_place;
 mod inspector_toolbar;
@@ -96,6 +97,7 @@ mod lifecycle_reconcile;
 mod live_panes;
 mod lsp_ui;
 mod message;
+mod notice_row;
 mod notices;
 mod projection_state;
 mod pull_request_cards;
@@ -113,10 +115,12 @@ mod worktree_pr_refresh;
 use card_chrome::{FailedPaneLead, PaneFailure};
 use card_helpers::*;
 use card_runtime::*;
+use index_changes::{IndexChangeKind, IndexQueue};
 use lsp_ui::lsp_event_stream;
 #[cfg(test)]
 use lsp_ui::{LspInspectorState, PendingLspJump};
 pub use message::{Message, SourceControlRead};
+use notice_row::{Listed, NoticeAction, NoticeContent, actions_view};
 use notices::*;
 use projection_state::*;
 use repository_load::*;
@@ -170,6 +174,7 @@ use cagents_ui_settings::{
     SettingsDecision, SettingsDraft, SettingsFeedback, refusal, settings_update,
 };
 mod candidates_selection_ui;
+mod same_names;
 mod shared_views;
 mod sidebar_selection_ui;
 mod sidebar_ui;
@@ -534,6 +539,8 @@ pub struct Cagents {
     settings_write_blocked: bool,
     /// Bounded notice history, fed from `status` at the end of every `update`.
     notices: NoticeLog,
+    /// What the status bar's row says of them.
+    notice_row: notice_row::State,
     sidebar_model: SidebarModel,
     project_ui: project_ui::State,
     worktree_protections: crate::worktree_cleanup::WindowProtections,
@@ -545,11 +552,13 @@ pub struct Cagents {
     update_ui: update_ui::State,
     update_resume: update_resume::State,
     /// Where a pane another client moved out of this window's channel went.
-    pane_follow: Option<pane_follow::Notice>,
+    pane_follow: Option<pane_follow::Reported>,
     branch_ui: branch_ui::State,
     history_ui: history_ui::State,
     refresh_ui: refresh_ui::State,
     source_control_mutations: HashMap<PathBuf, SourceControlMutation>,
+    /// Discards whose answers were lost, until the worktree can be read again.
+    lost_discards: HashMap<ActiveWorktreeKey, Vec<source_control_binding::LostDiscard>>,
     inspector_sources: source_control_ui::InspectorSources,
     inspector_action_card: Option<CardId>,
     operation_recovery: crate::operation_recovery::Shared,
@@ -1347,6 +1356,11 @@ impl Application for Cagents {
         Some(Message::WindowCloseRequested(id))
     }
 
+    /// Tab brings the control it reaches into view, whichever list holds it.
+    fn on_focus_step(&mut self) -> Task<Message> {
+        crate::interaction::reveal_focused()
+    }
+
     /// The shell's own theme changed under us.
     ///
     /// An open document page has the tone it was rendered with baked into its
@@ -1451,6 +1465,11 @@ impl Application for Cagents {
                     .clamp(design::INSPECTOR_MIN_WIDTH, design::INSPECTOR_MAX_WIDTH)
             } else {
                 AppSettings::default().inspector_width
+            };
+            settings.inspector_fit = if view.inspector_fit.is_valid() {
+                view.inspector_fit
+            } else {
+                settings::InspectorFit::default()
             };
         }
         let sidebar_projects = projects
@@ -1598,6 +1617,7 @@ impl Application for Cagents {
             settings_path,
             settings_write_blocked,
             notices: NoticeLog::default(),
+            notice_row: notice_row::State::default(),
             sidebar_model: SidebarModel::ready(SidebarMode::Expanded, sidebar_projects)
                 .on_device(crate::device::selected().map(|device| device.name.clone())),
             sidebar_state: SidebarState::default(),
@@ -1615,6 +1635,7 @@ impl Application for Cagents {
             history_ui: history_ui::State::default(),
             refresh_ui: refresh_ui::State::default(),
             source_control_mutations: HashMap::new(),
+            lost_discards: HashMap::new(),
             inspector_sources: source_control_ui::InspectorSources::default(),
             inspector_action_card: None,
             operation_recovery: Default::default(),
@@ -1739,7 +1760,8 @@ impl Application for Cagents {
             app.notices.record(notice);
         }
         for warning in settings_warnings {
-            app.notices.record(TransientNotice::warning(warning));
+            app.notices
+                .record(TransientNotice::warning(Raised::Background, warning));
         }
         // Every startup failure is reported: a layout that couldn't be
         // restored mustn't hide why settings changes aren't saved.
@@ -1904,7 +1926,6 @@ impl Application for Cagents {
             part!("chat", self.chat_subscription()),
             part!("notification", self.notification_subscription()),
             part!("notice expiry", self.notice_expiry_subscription()),
-            part!("moved pane notice", self.pane_follow_subscription()),
             Subscription::run(device_health::daemon_health_stream).map(Message::DaemonHealth),
             part!("computer wake", self.computer_wake_subscription()),
             Subscription::run(crate::desktop_cursor_blink::stream).map(Message::CursorBlink),
@@ -2380,14 +2401,15 @@ impl Application for Cagents {
             self.daemon_health_banner(),
             self.device_switch_banner(),
             self.update_resume_banner(),
-            self.pane_follow_banner(),
             self.dictation_banner(),
-            self.gesture_notice_banner(),
             bar,
         ])
         .width(Length::Fill)
         .height(Length::Fill)
         .into();
+        // Over the window rather than in its layout, so nothing moves as it
+        // comes.
+        let surface = crate::interaction::layer(surface, self.notice_card());
         // Where they are surfaces of their own, the window only lays out the
         // palette's or rename's place.
         #[cfg(target_os = "linux")]
@@ -2505,7 +2527,8 @@ impl Application for Cagents {
         self.reconcile_terminal_review_owner();
         self.cancel_stale_pr_creations();
         if let Some(notice) = crate::diagnostics::take_notice() {
-            self.notices.record(TransientNotice::warning(notice));
+            self.notices
+                .record(TransientNotice::warning(Raised::Background, notice));
         }
         // An update can run inside another's admission, before that one's
         // handler: its postlude answers only for its own messages.
@@ -2545,8 +2568,12 @@ impl Application for Cagents {
             Some(refresh) => Task::batch([task, refresh]),
             None => task,
         };
+        // A scroll too brings a dialog into view, or takes it out.
+        #[cfg(target_os = "linux")]
+        self.reconcile_browser_dialogs();
         // Before the chrome popup's surface follows what is open.
         self.reconcile_account_popover();
+        self.note_agent_in_front();
         #[cfg(target_os = "linux")]
         let task = self.reconcile_browser_menu(task);
         #[cfg(target_os = "linux")]
@@ -2582,12 +2609,22 @@ impl Application for Cagents {
             task
         };
         self.cancel_stale_terminal_transfers();
+        // An agent can come to wait, or be answered, without owing the
+        // projection that names the window.
+        let task = match self.sync_waiting_in_title() {
+            Some(title) => Task::batch([task, title]),
+            None => task,
+        };
         // After every handler has placed its panes, as for the slots.
         let task = match (self.dispatching == 0)
             .then(|| self.catch_up_panes_shown_again())
             .flatten()
         {
             Some(catch_up) => Task::batch([task, catch_up]),
+            None => task,
+        };
+        let task = match self.commit_box_due() {
+            Some(focus) => Task::batch([task, focus]),
             None => task,
         };
         self.sync_refresh_reconciliation_deadline();
@@ -2733,6 +2770,10 @@ fn spawn_browser(
         .map_err(|error| error.to_string())
 }
 
+/// What someone reads when a page refused what was asked of it.
+#[cfg(target_os = "linux")]
+const BROWSER_ACTION_FAILED: &str = "Couldn't do that on this page. Try again.";
+
 #[cfg(target_os = "linux")]
 fn browser_command(
     cards: &HashMap<CardId, CardRuntime>,
@@ -2744,8 +2785,10 @@ fn browser_command(
         && let Err(error) = command(&browser.handle)
     {
         tracing::warn!(?card, %error, "browser command failed");
-        *status = Some(TransientNotice::error(
-            "A browser operation failed".to_owned(),
+        *status = Some(TransientNotice::failure(
+            Raised::Asked,
+            BROWSER_ACTION_FAILED,
+            error,
         ));
     }
     Task::none()

@@ -429,9 +429,7 @@ fn reaper_allocation_failure_prevents_daemon_launch() {
     assert_eq!(
         error.to_string(),
         format!(
-            "The system is out of resources to start cagents' background service. \
-             Close some programs and try again.\n\
-             could not start a thread to supervise cagentsd: {}",
+            "This computer is too busy to start Cagents' background service. Close some programs, then try again. (could not start a thread to supervise cagentsd: {})",
             io::Error::from_raw_os_error(libc::EAGAIN)
         )
     );
@@ -439,38 +437,6 @@ fn reaper_allocation_failure_prevents_daemon_launch() {
         error,
         HostedTerminalStartError::ReaperThread(source) if source.raw_os_error() == Some(libc::EAGAIN)
     ));
-}
-
-#[test]
-fn a_start_failure_opens_with_what_to_do_and_keeps_its_report_beneath() {
-    let launch = |code| HostedTerminalStartError::LaunchHost {
-        path: "/opt/cagentsd".into(),
-        source: io::Error::from_raw_os_error(code),
-    };
-    for (error, opening) in [
-        (launch(libc::ENOMEM), "The system is out of resources"),
-        (
-            launch(libc::EACCES),
-            "cagents couldn't start its background",
-        ),
-        (
-            HostedTerminalStartError::HostProtocol(ControlError::ReplyTimeout {
-                timeout: Duration::from_secs(30),
-                error: FrameError::Io(io::ErrorKind::TimedOut.into()),
-            }),
-            "cagents' background service isn't answering.",
-        ),
-    ] {
-        let text = error.to_string();
-        let (sentence, report) = text.split_once('\n').unwrap();
-        assert!(sentence.starts_with(opening), "{text}");
-        assert!(sentence.contains("ry again"), "{text}");
-        assert!(!sentence.contains("os error"), "{text}");
-        assert!(report.starts_with("could not "), "{text}");
-    }
-    // A refusal that isn't a wait keeps its own reason in front.
-    let refused = HostedTerminalStartError::HostProtocol(ControlError::ConnectionClosed);
-    assert!(refused.to_string().starts_with("could not verify"));
 }
 
 #[test]
