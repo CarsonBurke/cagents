@@ -135,15 +135,15 @@ pub(super) fn put_away(
     Ok(alone)
 }
 
-/// Drops the console of the agent that ran in `source`, where both ended with
-/// an earlier boot, or with an earlier daemon of this one, so that the
-/// conversation reopens without it. False where there is none to drop, or its
-/// provider may still run: its helper then has the console, and brings it back.
+/// Drops the console of the agent that ran in `source`, whose provider ended:
+/// by itself, or killed with its daemon, or with an earlier boot. Returns the
+/// conversation, which reopens without it, or `None` where there is none to
+/// drop or its provider may still run: its helper then has the console.
 pub(super) fn drop_ended(
     host: &SharedHost,
     registry: &SharedRegistry,
     source: &Session,
-) -> Result<bool, String> {
+) -> Result<Option<Session>, String> {
     let read = |id| {
         registry
             .lock()
@@ -151,43 +151,54 @@ pub(super) fn drop_ended(
             .agent_for_session(id)
     };
     let Some(agent) = read(source.id)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let gate = agent_gate(host, agent.id);
     let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
     let Some(agent) = read(source.id)?.filter(|agent| !agent.closed) else {
-        return Ok(false);
+        return Ok(None);
     };
     let (Some(console), Some(HostedSession::Chat(bound))) = (&agent.console, &agent.session) else {
-        return Ok(false);
+        return Ok(None);
     };
     // Codex's own terminal shares its server and reopens with it.
     if console_agent(&console.launch) != Some(agent.id) {
-        return Ok(false);
+        return Ok(None);
     }
     let proof = host.proof();
+    let mut finished = None;
     if crate::host::chat::from_earlier_boot(host, source)
         || crate::host::chat::from_earlier_boot(host, bound)
     {
         crate::host::chat::require_ended_resume_terminal(host, console, proof, true)?;
     } else {
-        // What this daemon opened itself ends through its own workers.
-        let earlier_daemon = console.continuity.live_proof().is_some_and(|opened| {
-            opened.is_complete() && opened.boot_id == proof.boot_id && opened != *proof
-        });
-        if !earlier_daemon || !crate::host::chat::provider_ended(host, source)? {
-            return Ok(false);
+        // What this daemon has ends through its own workers.
+        finished = crate::host::chat::retained_actor::finish_exited_with_console(host, bound.id)?;
+        if finished.is_none() {
+            let this_boot = console
+                .continuity
+                .live_proof()
+                .is_some_and(|opened| opened.is_complete() && opened.boot_id == proof.boot_id);
+            if !this_boot || !crate::host::chat::provider_ended(host, source)? {
+                return Ok(None);
+            }
+            crate::host::chat::require_console_ended(host, console)?;
         }
-        crate::host::chat::require_console_ended(host, console)?;
     }
     // `source` can have the conversation's ID where the agent's record lacks it.
-    let session = if same_chat_process(bound, source) {
-        source
-    } else {
-        bound
-    };
-    unbind(host, registry, &agent, session, console)?;
-    Ok(true)
+    let session = finished.unwrap_or_else(|| {
+        let named = if same_chat_process(bound, source) {
+            source
+        } else {
+            bound
+        };
+        Session {
+            terminal: None,
+            ..named.clone()
+        }
+    });
+    unbind(host, registry, &agent, &session, console)?;
+    Ok(Some(session))
 }
 
 fn unbind(

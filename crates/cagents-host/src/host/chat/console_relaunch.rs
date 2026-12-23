@@ -245,10 +245,14 @@ pub(super) fn close_orphaned(
     Ok(None)
 }
 
-/// Refuses unless `console`, which an earlier daemon of this boot opened for an
-/// agent, is proved ended. Killed with its holder it leaves no receipt, so the
-/// proof is the one a terminal's Retry needs: no running holder, and no process
-/// of that terminal.
+/// How long a console that lost its daemon may take to exit.
+const CONSOLE_EXIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Refuses unless `console`, which a daemon of this boot opened for an agent,
+/// is proved ended, and never ends one that runs. One that exited has a holder
+/// that says so, which this daemon adopted. Killed with its holder it leaves no
+/// receipt, so the proof is the one a terminal's Retry needs: no running
+/// holder, and no process of that terminal.
 pub(in crate::host) fn require_ended(
     host: &SharedHost,
     console: &TerminalSession,
@@ -260,11 +264,22 @@ pub(in crate::host) fn require_ended(
     const AGAIN: &str = "send the agent a prompt again";
     let agent = crate::agent_execution::console_agent(&console.launch)
         .ok_or("The terminal is no agent's console, so nothing was started in its place")?;
-    if host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .is_live(&console.id)
-    {
+    let (live, view) = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let view = state
+            .terminals
+            .get(&console.id)
+            .and_then(|record| record.handle.holder_identity().cloned());
+        (state.is_live(&console.id), view)
+    };
+    // It exits by itself once its daemon is gone, which can be a moment ago.
+    let exited = view.is_some_and(|view| view.root.exits_within(CONSOLE_EXIT));
+    if exited {
+        let proof = host.proof().clone();
+        if let Some(closed) = close_attached(host, console.id, &proof)? {
+            closed.retire(host);
+        }
+    } else if live {
         return Err(format!(
             "This agent's console is still open, {}. Once it has ended, {AGAIN}",
             close_proof::NOTHING_STARTED

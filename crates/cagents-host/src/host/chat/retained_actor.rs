@@ -2132,6 +2132,34 @@ pub(in crate::host) fn finish_exited_attachment_for_start(
     Ok(true)
 }
 
+/// [`finish_exited_attachment_for_start`] for the agent in `id` and the console
+/// this daemon paired it with, which its close ends too: the agent's record may
+/// not name that console on its conversation. Returns the conversation without
+/// it, or `None`, changing nothing, where the provider runs or has no console.
+pub(in crate::host) fn finish_exited_with_console(
+    host: &SharedHost,
+    id: TerminalId,
+) -> Result<Option<Session>, String> {
+    let (source, alone) = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(record) = state
+            .chats
+            .get(&id)
+            .filter(|record| record.owns_execution_console())
+        else {
+            return Ok(None);
+        };
+        let alone = Session {
+            terminal: None,
+            ..record.current_session()
+        };
+        (record.session(), alone)
+    };
+    let finished =
+        finish_exited_attachment_for_start(host, &source).map_err(|failure| failure.to_string())?;
+    Ok(finished.then_some(alone))
+}
+
 /// Retires an already-completed outdated retained actor's helper process as a
 /// resumable stop (`Ending::Stopped`), using the caller's existing teardown
 /// fence (`closing`) and detached-work disposition (`detached`). Only actors

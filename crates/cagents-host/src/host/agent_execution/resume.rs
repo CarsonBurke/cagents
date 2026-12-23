@@ -933,14 +933,23 @@ fn reopen_at(
                     || floor_resume_source(host, floor.as_ref(), pane) == Ok(original))
         })
         .unwrap_or(source);
-    // A prompt reopens an agent whose console ended with the computer, or with
-    // the daemon that opened it. The console ran no provider, so the agent gets
-    // another as its prompt is sent.
-    let dropped = basis == Basis::Prompt && consoles::drop_ended(host, &registry, saved)?;
+    // A prompt reopens an agent whose provider ended, by itself, with the
+    // daemon or with the computer. Its console ran no provider, so the agent
+    // gets another as its prompt is sent.
+    let dropped = match basis {
+        Basis::Prompt => consoles::drop_ended(host, &registry, saved)?,
+        _ => None,
+    };
     let without_console = |session: &Session| {
+        if let Some(alone) = dropped
+            .as_ref()
+            .filter(|alone| crate::agent_execution::same_chat_process(alone, session))
+        {
+            return Some(alone.clone());
+        }
         (basis == Basis::Prompt
             && has_managed_console(session)
-            && (dropped || super::super::chat::from_earlier_boot(host, session)))
+            && (dropped.is_some() || super::super::chat::from_earlier_boot(host, session)))
         .then(|| Session {
             terminal: None,
             ..session.clone()

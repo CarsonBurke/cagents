@@ -282,6 +282,136 @@ fn a_console_that_outlived_its_provider_is_not_replaced_until_it_ends() {
     run_case(None, false, WayOut::GoOn(Left::Running));
 }
 
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_terminal_agent_whose_provider_keeps_failing_can_be_prompted_again() {
+    prompt_after_failures(Surface::Terminal);
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_chat_agent_whose_provider_keeps_failing_can_be_prompted_again() {
+    prompt_after_failures(Surface::Chat);
+}
+
+/// Its provider dies by itself in two turns, under a daemon that keeps running.
+/// Each prompt after that opens the conversation again, with one new console
+/// for an agent that has one.
+fn prompt_after_failures(surface: Surface) {
+    use super::super::agent_execution::{mailbox::Courier, process, registry};
+    use crate::agent_execution::{Authority, Operation};
+
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    let Some(root) = fixture_root("new/cagents") else {
+        return;
+    };
+    super::retained_actor_tests::install_provider(&root.join("bin/claude"));
+    executable(&root.join("new/cagents"), CONSOLE_PROGRAM);
+    fs::write(root.join("persist-history"), "").unwrap();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    fs::write(root.join("console-lock-path"), paths.lock.to_str().unwrap()).unwrap();
+    let proof = HostSessionProof {
+        host_session_id: HostSessionId::new("console-fixture"),
+        boot_id: crate::daemon::read_boot_id().unwrap(),
+        host_incarnation: HostIncarnation::new("only"),
+    };
+    let lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let mut model = super::super::model::Registry::at(&root.join("registry.sqlite3")).unwrap();
+    model
+        .apply(&ModelEdit::OpenProject {
+            repository: root.join("project"),
+            name: "Console fixture".into(),
+            kind: ProjectKind::Folder,
+        })
+        .unwrap();
+    let mut state = HostState::new(proof);
+    state.enable_holder_recovery();
+    state.install_model(model);
+    let host = Arc::new(HostLock::new(state));
+    let courier = Courier::start(&host).unwrap();
+    let registry = registry(&host).unwrap();
+    let consoles = usize::from(surface == Surface::Terminal);
+    let new = Destination::New(Spec {
+        provider: Provider::Claude,
+        account: None,
+        target: Target {
+            repository: root.join("project"),
+            directory: root.join("project"),
+            placement: None,
+        },
+        surface,
+        model: None,
+        permission_mode: None,
+        reasoning_effort: None,
+    });
+    let mut last: Option<crate::agent_execution::Run> = None;
+    let mut ended_consoles: Vec<crate::daemon::holder_registry::Record> = Vec::new();
+    for (turn, fails) in [(1, true), (2, true), (3, false)] {
+        if fails {
+            fs::write(root.join("stop-on-prompt"), "").unwrap();
+        }
+        let text = format!("Turn {turn}");
+        let run = match &last {
+            None => {
+                let new = Submit {
+                    name: None,
+                    destination: new.clone(),
+                    prompt: text.clone(),
+                    idempotency_key: text,
+                };
+                super::super::agent_execution::submit(&host, &Authority::default(), new)
+                    .unwrap()
+                    .run
+                    .id
+            }
+            Some(last) => submit_after(&host, last.agent, &text, last),
+        };
+        let ended = run_ended(&registry, &root, run);
+        let agent = ended.agent;
+        assert_eq!(ended.state == State::Succeeded, !fails, "{ended:?}");
+        let lines = |name: &str| {
+            fs::read_to_string(root.join(name)).map_or(0, |written| written.lines().count())
+        };
+        assert_eq!(
+            (lines("prompts"), lines("launches")),
+            (turn, turn),
+            "{ended:?}"
+        );
+        wait(
+            || lines("new-views") == turn * consoles,
+            "the agent has not one console for each process",
+        );
+        let bound = registry.lock().unwrap().agent(agent).unwrap();
+        assert_eq!(bound.console.is_some(), surface == Surface::Terminal);
+        for holder in &ended_consoles {
+            assert!(holder.root.exited(), "an old console still runs");
+        }
+        if let Some(console) = bound.console {
+            assert_eq!(bound.session.unwrap().id(), console.id);
+            let state = host.lock().unwrap();
+            let handle = &state.terminals[&console.id].handle;
+            ended_consoles.push(handle.holder_identity().unwrap().clone());
+        }
+        last = Some(ended);
+    }
+    drop(courier);
+    process(
+        &host,
+        Authority::default(),
+        Operation::Close(last.unwrap().agent),
+    )
+    .unwrap();
+    drop((host, lease));
+}
+
 /// How an agent whose console could not reconnect stops being held.
 #[derive(Clone, Copy, PartialEq)]
 enum WayOut {
@@ -521,6 +651,71 @@ fn executable(path: &Path, source: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+fn run_ended(
+    registry: &super::super::agent_execution::SharedRegistry,
+    root: &Path,
+    run: crate::model::RunId,
+) -> crate::agent_execution::Run {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let found = registry.lock().unwrap().agent_run(run).unwrap();
+        if !matches!(
+            found.state,
+            State::Accepted | State::Running | State::Waiting
+        ) {
+            return found;
+        }
+        let read = |name| fs::read_to_string(root.join(name)).unwrap_or_default();
+        assert!(
+            Instant::now() < deadline,
+            "the run never ended: {found:?}\nlaunches {}\nprompts {}\nviews {}\n{}",
+            read("launches"),
+            read("prompts"),
+            read("new-views"),
+            read("provider-trace.jsonl"),
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Sends `agent` a prompt after its run `last`, as a person who saw how that
+/// ended. One that can't start is still accepted, and its run says why.
+fn submit_after(
+    host: &SharedHost,
+    agent: crate::model::AgentId,
+    text: &str,
+    last: &crate::agent_execution::Run,
+) -> crate::model::RunId {
+    use crate::agent_execution::{Authority, Operation};
+    let request = Submit {
+        name: None,
+        destination: Destination::Existing(agent),
+        prompt: text.into(),
+        idempotency_key: text.into(),
+    };
+    let operation = if last.state == State::Interrupted {
+        Operation::ContinueInterrupted {
+            request,
+            interrupted: last.id,
+        }
+    } else {
+        Operation::Prompt {
+            request,
+            interrupt: false,
+        }
+    };
+    let answered = super::super::agent_execution::process(host, Authority::default(), operation);
+    let sent = super::super::agent_execution::registry(host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .latest_agent_run(agent)
+        .unwrap()
+        .id;
+    assert_ne!(sent, last.id, "{text} was not accepted: {answered:?}");
+    sent
+}
+
 /// The next daemon carries on the run its provider was killed in, with one new
 /// console, and only once the console it had has ended.
 fn assert_the_killed_run_goes_on(
@@ -531,42 +726,15 @@ fn assert_the_killed_run_goes_on(
     connection: Option<std::os::unix::net::UnixStream>,
     holder: &crate::daemon::holder_registry::Record,
 ) {
-    use super::super::agent_execution::{mailbox::Courier, now, process, registry, submit};
+    use super::super::agent_execution::{mailbox::Courier, now, process, registry};
     use crate::agent_execution::{Authority, Operation};
 
     let agent = accepted.agent.id;
     let registry = registry(host).unwrap();
-    let ended = |run| {
-        let mut ended = None;
-        wait(
-            || {
-                let found = registry.lock().unwrap().agent_run(run).unwrap();
-                let over = matches!(
-                    found.state,
-                    State::Succeeded | State::Failed | State::Cancelled | State::Interrupted
-                );
-                ended = Some(found);
-                over
-            },
-            "the run never ended",
-        );
-        ended.unwrap()
-    };
-    let prompt = |text: &str| {
-        submit(
-            host,
-            &Authority::default(),
-            Submit {
-                name: None,
-                destination: Destination::Existing(agent),
-                prompt: text.into(),
-                idempotency_key: text.into(),
-            },
-        )
-        .unwrap()
-        .run
-        .id
-    };
+    let ended = |run| run_ended(&registry, root, run);
+    // Whoever sends the next prompt has seen how the last run ended.
+    let prompt =
+        |text: &str, last: &crate::agent_execution::Run| submit_after(host, agent, text, last);
     let lines = |name: &str| {
         fs::read_to_string(root.join(name)).map_or(0, |written| written.lines().count())
     };
@@ -581,8 +749,12 @@ fn assert_the_killed_run_goes_on(
     let courier = Courier::start(host).unwrap();
     let mut prompts = 2;
     if let Some(connection) = connection {
+        let mut run = accepted.run.id;
         for later in [None, Some("Go on beside it")] {
-            let refused = ended(later.map_or(accepted.run.id, prompt));
+            if let Some(text) = later {
+                run = prompt(text, &ended(run));
+            }
+            let refused = ended(run);
             let said = refused.result.diagnostic.unwrap_or_default();
             assert!(
                 said.contains("This agent's console") && said.contains("nothing was started"),
@@ -598,12 +770,12 @@ fn assert_the_killed_run_goes_on(
         assert_eq!(lines("prompts"), 1);
         drop(connection);
         wait(|| holder.root.exited(), "the old console never exited");
-        let again = ended(prompt("Go on without it"));
+        let again = ended(prompt("Go on without it", &ended(run)));
         assert_eq!(again.state, State::Succeeded, "{again:?}");
     } else {
         let carried_on = ended(accepted.run.id);
         assert_eq!(carried_on.state, State::Succeeded, "{carried_on:?}");
-        let later = ended(prompt("One thing more"));
+        let later = ended(prompt("One thing more", &carried_on));
         assert_eq!(later.state, State::Succeeded, "{later:?}");
         prompts += 1;
     }
@@ -632,17 +804,39 @@ fn assert_the_killed_run_goes_on(
     process(host, Authority::default(), Operation::Close(agent)).unwrap();
 }
 
-fn run_case(crash: Option<&'static str>, rollback: bool, way_out: WayOut) {
-    use crate::upgrade::handoff::{Phase, Store};
+const CONSOLE_PROGRAM: &str = r#"#!/usr/bin/python3
+import fcntl, json, os, pathlib, select, socket, sys
+assert sys.argv[1:3]==['agent','console']
+root=pathlib.Path(os.environ['HOME']).parent
+owner=json.loads(os.environ['CAGENTS_CONSOLE_STARTUP_OWNER'])
+if owner['host_incarnation'] == 'first':
+    sock=socket.socket(socket.AF_UNIX)
+    sock.connect(str(root/'old.sock'))
+    while sock.recv(1): pass
+    print('cagents: daemon connection closed', flush=True)
+    sys.exit(1)
+with (root/'new-views').open('a') as log: log.write(str(os.getpid())+'\n')
+print('Console reconnected to the retained agent', flush=True)
+lock=pathlib.Path((root/'console-lock-path').read_text())
+while True:
+    try:
+        with lock.open() as lease:
+            if json.load(lease)['proof'] != owner: sys.exit(1)
+            try:
+                fcntl.flock(lease, fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                fcntl.flock(lease, fcntl.LOCK_UN)
+                sys.exit(1)
+    except OSError:
+        sys.exit(1)
+    if select.select([sys.stdin],[],[],.02)[0] and not sys.stdin.buffer.read(1): break
+"#;
 
-    if crate::retained_fixture::run_isolated() {
-        return;
-    }
-    let matched_cli_path = if rollback {
-        "old/cagents"
-    } else {
-        "new/cagents"
-    };
+/// The private installation of this test's own process, or `None` in the test
+/// itself, which starts that process and checks that it passed.
+fn fixture_root(matched_cli_path: &str) -> Option<std::path::PathBuf> {
     const ROOT: &str = "CAGENTS_CONSOLE_RECOVERY_FIXTURE_ROOT";
     if std::env::var_os(ROOT).is_none() {
         let root = tempfile::Builder::new()
@@ -701,41 +895,28 @@ fn run_case(crash: Option<&'static str>, rollback: bool, way_out: WayOut) {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
+        return None;
+    }
+    Some(std::path::PathBuf::from(std::env::var_os(ROOT).unwrap()))
+}
+
+fn run_case(crash: Option<&'static str>, rollback: bool, way_out: WayOut) {
+    use crate::upgrade::handoff::{Phase, Store};
+
+    if crate::retained_fixture::run_isolated() {
         return;
     }
-    let root = std::path::PathBuf::from(std::env::var_os(ROOT).unwrap());
+    let matched_cli_path = if rollback {
+        "old/cagents"
+    } else {
+        "new/cagents"
+    };
+    let Some(root) = fixture_root(matched_cli_path) else {
+        return;
+    };
     super::retained_actor_tests::install_provider(&root.join("bin/claude"));
-    let console_program = r#"#!/usr/bin/python3
-import fcntl, json, os, pathlib, select, socket, sys
-assert sys.argv[1:3]==['agent','console']
-root=pathlib.Path(os.environ['HOME']).parent
-owner=json.loads(os.environ['CAGENTS_CONSOLE_STARTUP_OWNER'])
-if owner['host_incarnation'] == 'first':
-    sock=socket.socket(socket.AF_UNIX)
-    sock.connect(str(root/'old.sock'))
-    while sock.recv(1): pass
-    print('cagents: daemon connection closed', flush=True)
-    sys.exit(1)
-with (root/'new-views').open('a') as log: log.write(str(os.getpid())+'\n')
-print('Console reconnected to the retained agent', flush=True)
-lock=pathlib.Path((root/'console-lock-path').read_text())
-while True:
-    try:
-        with lock.open() as lease:
-            if json.load(lease)['proof'] != owner: sys.exit(1)
-            try:
-                fcntl.flock(lease, fcntl.LOCK_EX|fcntl.LOCK_NB)
-            except BlockingIOError:
-                pass
-            else:
-                fcntl.flock(lease, fcntl.LOCK_UN)
-                sys.exit(1)
-    except OSError:
-        sys.exit(1)
-    if select.select([sys.stdin],[],[],.02)[0] and not sys.stdin.buffer.read(1): break
-"#;
-    executable(&root.join("old/cagents"), console_program);
-    executable(&root.join("new/cagents"), console_program);
+    executable(&root.join("old/cagents"), CONSOLE_PROGRAM);
+    executable(&root.join("new/cagents"), CONSOLE_PROGRAM);
     fs::write(root.join("lease-third-frame-gate"), b"hold").unwrap();
     let goes_on = match way_out {
         WayOut::GoOn(left) => Some(left),
