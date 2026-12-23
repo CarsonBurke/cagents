@@ -17,8 +17,29 @@ pub(super) fn reads_chat_cache(command: &chat::Command) -> bool {
     command.queries_file_changes() || matches!(command, chat::Command::ReadTextCopy { .. })
 }
 
+/// A message its provider was given and has yet to answer. Nothing is held
+/// for it: other requests, such as Stop, run meanwhile.
+pub(in crate::host) struct Unanswered(chat::runtime::Unanswered);
+
+impl Unanswered {
+    /// Waits for the provider's answer, and gives the reply it makes.
+    pub(in crate::host) fn settle(self) -> Result<ServerResponse, ProtocolError> {
+        // It was given only once every earlier sending under its key was
+        // refused, or is that sending, so its refusal is of them all.
+        self.0
+            .settle()
+            .map(|()| ServerResponse::Accepted)
+            .map_err(|rejection| command_failure(rejection, true, true))
+    }
+
+    /// The reply where nothing can wait for the provider's answer.
+    pub(in crate::host) fn unknown() -> ProtocolError {
+        unavailable(chat::failure::delivery::LOST_DELIVERY_OUTCOME)
+    }
+}
+
 /// Runs `command` in the chat `chat_id`, once under `delivery` where it has
-/// one.
+/// one, and waits for its outcome.
 pub(super) fn chat_command(
     host: &SharedHost,
     client: ClientId,
@@ -27,6 +48,34 @@ pub(super) fn chat_command(
     delivery: Option<crate::chat::DeliveryKey>,
     shared: Option<Shared<'_>>,
 ) -> Result<ServerResponse, ProtocolError> {
+    match begin_chat_command(host, client, chat_id, command, delivery, shared)? {
+        Begun::Done(response) => Ok(response),
+        Begun::Unanswered(unanswered) => unanswered.settle(),
+    }
+}
+
+/// What a chat request came to.
+pub(in crate::host) enum Begun {
+    Done(ServerResponse),
+    Unanswered(Unanswered),
+}
+
+impl From<ServerResponse> for Begun {
+    fn from(response: ServerResponse) -> Self {
+        Self::Done(response)
+    }
+}
+
+/// As [`chat_command`], but returns a message its provider answers later as
+/// soon as the provider has it.
+pub(super) fn begin_chat_command(
+    host: &SharedHost,
+    client: ClientId,
+    chat_id: crate::model::TerminalId,
+    command: crate::chat::Command,
+    delivery: Option<crate::chat::DeliveryKey>,
+    shared: Option<Shared<'_>>,
+) -> Result<Begun, ProtocolError> {
     let reads_cache = reads_chat_cache(&command);
     let gives_work = command.gives_work();
     let delivery = delivery.filter(|_| gives_work);
@@ -53,14 +102,14 @@ pub(super) fn chat_command(
                 .sandbox_approvals()
                 .answer_by_id(chat_id, request_id, action)?;
             super::super::sandbox_approvals::notify_chat_changed(host, chat_id, None);
-            return Ok(ServerResponse::Accepted);
+            return Ok(Begun::Done(ServerResponse::Accepted));
         }
         chat::Command::StopScheduled(stop) => {
             if !handle.stops_schedule() {
                 return Err(error(chat::SCHEDULE_UNOWNED));
             }
             super::super::schedules::stop(host, chat_id, stop).map_err(unavailable)?;
-            return Ok(ServerResponse::Accepted);
+            return Ok(Begun::Done(ServerResponse::Accepted));
         }
         chat::Command::RunMissed(run) => {
             if !handle.stops_schedule() {
@@ -71,7 +120,7 @@ pub(super) fn chat_command(
                 return Err(error(super::super::schedules::EXITED));
             }
             super::super::schedules::run_missed(host, chat_id, run).map_err(unavailable)?;
-            return Ok(ServerResponse::Accepted);
+            return Ok(Begun::Done(ServerResponse::Accepted));
         }
         chat::Command::ShowSchedule(_) | chat::Command::RunScheduled { .. } => {
             return Err(error(
@@ -112,7 +161,7 @@ pub(super) fn chat_command(
             &handle,
             chat::failure::cache_read::ATTACHMENT_CHANGED,
         )?;
-        return Ok(response);
+        return Ok(Begun::Done(response));
     }
     let parked_before_input = std::cell::Cell::new(false);
     // Whether this request tried to give its work, rather than being answered
@@ -161,9 +210,15 @@ pub(super) fn chat_command(
             unavailable(DELIVERY_NOT_SENT)
         })?
         .map_or(chat_id, |lineage| lineage.0);
-        handle.deliver(&deliveries, lineage, command, key, || {
+        let aside = awaits_prompt_receipt;
+        match handle.deliver(&deliveries, lineage, command, key, aside, || {
             begin().map(|work| move |accepted| work.finish(accepted))
-        })
+        }) {
+            chat::runtime::Delivery::Unanswered(unanswered) if aside => {
+                return Ok(Begun::Unanswered(Unanswered(unanswered)));
+            }
+            delivery => delivery.settle(),
+        }
     } else if gives_work {
         begin().and_then(|work| {
             let result = handle.try_command(command);
@@ -187,7 +242,7 @@ pub(super) fn chat_command(
             host, chat_id, model, reasoning,
         );
     }
-    Ok(ServerResponse::Accepted)
+    Ok(Begun::Done(ServerResponse::Accepted))
 }
 
 /// How a command's failure reads to the window that gave it. `undelivered`

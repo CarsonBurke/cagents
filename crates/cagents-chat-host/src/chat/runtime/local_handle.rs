@@ -1085,19 +1085,21 @@ impl LocalHandle {
         })
     }
 
-    pub(super) fn deliver<F: FnOnce(bool)>(
+    pub(super) fn deliver<F: FnOnce(bool) + Send + 'static>(
         &self,
-        deliveries: &Deliveries,
+        deliveries: &Arc<Deliveries>,
         chat: crate::model::TerminalId,
         command: Command,
         key: DeliveryKey,
+        aside: bool,
         begin_work: impl FnOnce() -> Result<F, Rejection>,
-    ) -> Result<(), Rejection> {
-        deliveries.deliver_observed(
+    ) -> Delivery {
+        deliveries.begin(
             chat,
             key,
             COMMAND_ACKNOWLEDGEMENT,
             unacknowledged_command,
+            aside,
             || {
                 let (reply, settled) = match begin_work() {
                     Ok(settled) => (

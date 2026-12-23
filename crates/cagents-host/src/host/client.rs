@@ -226,7 +226,7 @@ pub(crate) fn serve(stream: UnixStream, client_id: ClientId, host: SharedHost) {
         client_id,
         host,
         |host, client, request, stream, transcript| {
-            process_wire_request(host, client, request, Some(stream), transcript)
+            answer_wire_request(host, client, request, Some(stream), transcript)
         },
     );
 }
@@ -295,7 +295,7 @@ fn peer_runs_cli(pid: u32) -> bool {
 }
 
 #[cfg(test)]
-fn serve_with<R: Into<crate::terminal_ipc::PreparedResponse>>(
+fn serve_with<R: Into<Answer>>(
     stream: UnixStream,
     client_id: ClientId,
     host: SharedHost,
@@ -306,7 +306,7 @@ fn serve_with<R: Into<crate::terminal_ipc::PreparedResponse>>(
     });
 }
 
-fn serve_connection<R: Into<crate::terminal_ipc::PreparedResponse>>(
+fn serve_connection<R: Into<Answer>>(
     stream: UnixStream,
     client_id: ClientId,
     host: SharedHost,
@@ -349,13 +349,13 @@ pub(super) fn serve_with_fixture_user(
         client_id,
         host,
         |host, client, request, reader, transcript| {
-            process_wire_request(host, client, request, Some(reader), transcript)
+            answer_wire_request(host, client, request, Some(reader), transcript)
         },
         fixture_user,
     );
 }
 
-fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
+fn serve_connection_inner<R: Into<Answer>>(
     stream: UnixStream,
     client_id: ClientId,
     host: SharedHost,
@@ -760,8 +760,15 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
                     // stream before its acknowledgement is queued.
                     break;
                 }
-                let proof = current_proof(&host);
                 let response = match response.into() {
+                    Answer::Now(response) => response,
+                    Answer::Later(unanswered) => {
+                        answer_later(&host, client_id, &delivery, request_id, unanswered);
+                        continue;
+                    }
+                };
+                let proof = current_proof(&host);
+                let response = match response {
                     crate::terminal_ipc::PreparedResponse::Decoded(
                         ServerResponse::ChatListed { sessions },
                     ) => match super::chat::inventory::reply(
@@ -993,6 +1000,35 @@ fn disconnect_client(host: &SharedHost, client_id: ClientId) {
     if let Some(work) = work {
         work.unwatch(client_id);
         work.unwatch_conversation(client_id);
+    }
+}
+
+/// What a connection answers a request with.
+pub(in crate::host) enum Answer {
+    Now(crate::terminal_ipc::PreparedResponse),
+    /// A message its provider answers later, while the connection takes its
+    /// next requests.
+    Later(super::chat::Unanswered),
+}
+
+impl From<crate::terminal_ipc::PreparedResponse> for Answer {
+    fn from(response: crate::terminal_ipc::PreparedResponse) -> Self {
+        Self::Now(response)
+    }
+}
+
+impl From<ServerResponse> for Answer {
+    fn from(response: ServerResponse) -> Self {
+        Self::Now(response.into())
+    }
+}
+
+impl From<super::chat::Begun> for Answer {
+    fn from(begun: super::chat::Begun) -> Self {
+        match begun {
+            super::chat::Begun::Done(response) => response.into(),
+            super::chat::Begun::Unanswered(unanswered) => Self::Later(unanswered),
+        }
     }
 }
 
@@ -1918,6 +1954,7 @@ fn hosted_native_provider(
             .hosts_other_live_native_provider(terminal, &provider)
 }
 
+/// Runs `request` and waits for all of its answer.
 pub(in crate::host) fn process_wire_request(
     host: &SharedHost,
     client_id: ClientId,
@@ -1925,6 +1962,24 @@ pub(in crate::host) fn process_wire_request(
     stream: Option<&UnixStream>,
     transcript: Option<&std::path::Path>,
 ) -> Result<RequestOutcome<crate::terminal_ipc::PreparedResponse>, WireFailure> {
+    let (answer, extras, shutdown) =
+        answer_wire_request(host, client_id, request, stream, transcript)?;
+    let response = match answer {
+        Answer::Now(response) => response,
+        Answer::Later(unanswered) => unanswered.settle()?.into(),
+    };
+    Ok((response, extras, shutdown))
+}
+
+/// Runs `request`, holding neither admission nor its connection for a
+/// message the provider answers later.
+fn answer_wire_request(
+    host: &SharedHost,
+    client_id: ClientId,
+    request: ClientRequest,
+    stream: Option<&UnixStream>,
+    transcript: Option<&std::path::Path>,
+) -> Result<RequestOutcome<Answer>, WireFailure> {
     admission(&request, || {
         ensure_request_open(host, &request)?;
         ensure_startup_recovery_request(host, &request)
@@ -2338,8 +2393,12 @@ pub(in crate::host) fn process_wire_request(
     } = request
     {
         return super::chat::read_presentation(host, client_id, chat_id, after_generation, shared)
-            .map(|response| (response, Vec::new(), false))
+            .map(|response| (response.into(), Vec::new(), false))
             .map_err(WireFailure::from);
+    }
+    if matches!(request, ClientRequest::ChatDeliver { .. }) {
+        let begun = super::chat::begin_admitted(host, client_id, request, &mut shared)?;
+        return Ok((begun.into(), Vec::new(), false));
     }
     if let Some(approval) = sandbox_approval
         && let ClientRequest::Browser(browser_req) = request
@@ -2776,6 +2835,44 @@ fn push_error(
             message: ServerMessage::Error(error),
         })
         .map_err(|_| ())
+}
+
+/// Answers a message once its provider has, on a thread of its own. Stop, an
+/// approval and the transcript share this connection, and a provider that is
+/// slow to answer must not hold them. Each such message keeps its place in
+/// the delivery ledger until then, which bounds how many a conversation has.
+fn answer_later(
+    host: &SharedHost,
+    client_id: ClientId,
+    delivery: &Arc<DeliveryQueue>,
+    request_id: u64,
+    unanswered: super::chat::Unanswered,
+) {
+    let answering = {
+        let (host, delivery) = (Arc::clone(host), Arc::clone(delivery));
+        // A connection that closed meanwhile hears nothing. The outcome is
+        // saved all the same, for whoever asks for the message next.
+        move || {
+            let _ = match unanswered.settle() {
+                Ok(response) => {
+                    push_response(&delivery, &current_proof(&host), request_id, response)
+                }
+                Err(error) => push_error(&delivery, &host, request_id, error),
+            };
+        }
+    };
+    if let Err(error) = thread::Builder::new()
+        .name(format!("cagentsd-answer-{client_id}"))
+        .spawn(answering)
+    {
+        tracing::warn!(client_id, %error, "cannot wait for a message's answer");
+        let _ = push_error(
+            delivery,
+            host,
+            request_id,
+            super::chat::Unanswered::unknown(),
+        );
+    }
 }
 
 fn writer_loop(mut stream: UnixStream, delivery: Arc<DeliveryQueue>) {

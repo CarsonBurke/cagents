@@ -2115,7 +2115,9 @@ impl Cagents {
                 // Before the turn has begun, Stop also takes back what was
                 // lined up behind it. The provider is still told to stop, so
                 // the turn ends as it begins.
-                runtime.withdraw_before_turn();
+                if !runtime.withdraw_before_turn() {
+                    runtime.withdraw_overtaken();
+                }
                 return self.chat_send(target, Command::Interrupt, false);
             }
             Action::SendQueuedNow(target) => {

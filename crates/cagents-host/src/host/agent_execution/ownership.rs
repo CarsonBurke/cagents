@@ -18,12 +18,12 @@ pub(in crate::host) enum Reconciliation {
     UserOwned,
 }
 
-pub(in crate::host) fn interactive(
+pub(in crate::host) fn interactive<R: From<ServerResponse>>(
     host: &SharedHost,
     client: ClientId,
     request: ClientRequest,
-    apply: impl FnOnce(ClientRequest) -> Result<ServerResponse, ProtocolError>,
-) -> Result<ServerResponse, ProtocolError> {
+    apply: impl FnOnce(ClientRequest) -> Result<R, ProtocolError>,
+) -> Result<R, ProtocolError> {
     if client == EXECUTION_CLIENT {
         return apply(request);
     }
@@ -133,7 +133,7 @@ pub(in crate::host) fn interactive(
         } = &request
             && withdraw_undelivered(host, &mut dispatch, None).map_err(unavailable)?
         {
-            return Ok(ServerResponse::Accepted);
+            return Ok(ServerResponse::Accepted.into());
         }
     }
     apply(request)

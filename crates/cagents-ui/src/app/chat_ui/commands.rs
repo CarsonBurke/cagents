@@ -5,6 +5,11 @@
 //! order, and two requests on their way at once could overtake each other.
 //! So one command is in flight and the rest wait behind it here.
 //!
+//! Stop, and an answer to what the agent asks, are the exception. A provider
+//! can take seconds to say whether it took a message for its running turn,
+//! which is just when the reader may have to stop it. So they go ahead of
+//! that answer, which settles its message whenever it comes.
+//!
 //! None of that holds the reader up. What a command changes is shown the
 //! moment it is given: a message leaves the composer and appears where it is
 //! going, a model or permission mode reads as chosen. The provider's answer
@@ -582,6 +587,9 @@ pub(super) struct Settled {
 #[derive(Default)]
 pub(super) struct Commands {
     in_flight: Option<PendingCommand>,
+    /// A Stop or an answer sent while the message in flight is unanswered,
+    /// as [`Self::overtaking`] allows.
+    ahead: Option<PendingCommand>,
     waiting: VecDeque<(PendingCommand, Command)>,
     settling: Vec<Settling>,
     /// Messages whose outcome the provider never confirmed, with the
@@ -620,7 +628,7 @@ pub(super) struct Dispatch {
 impl Commands {
     /// Whether nothing is on its way to the provider, nor waiting to go.
     pub(super) fn is_idle(&self) -> bool {
-        self.in_flight.is_none() && self.waiting.is_empty()
+        self.in_flight.is_none() && self.ahead.is_none() && self.waiting.is_empty()
     }
 
     pub(super) fn first_prompt_awaits_receipt(&self) -> bool {
@@ -650,15 +658,17 @@ impl Commands {
     pub(super) fn iter(&self) -> impl Iterator<Item = &PendingCommand> {
         self.in_flight
             .iter()
+            .chain(&self.ahead)
             .chain(self.waiting.iter().map(|(pending, _)| pending))
     }
 
     /// The command given last.
     pub(super) fn newest_mut(&mut self) -> Option<&mut PendingCommand> {
-        match self.waiting.back_mut() {
-            Some((pending, _)) => Some(pending),
-            None => self.in_flight.as_mut(),
-        }
+        self.in_flight
+            .iter_mut()
+            .chain(&mut self.ahead)
+            .chain(self.waiting.back_mut().map(|(pending, _)| pending))
+            .max_by_key(|pending| pending.id)
     }
 
     /// Whether a Stop is on its way, which another Stop would only repeat.
@@ -731,12 +741,11 @@ impl Commands {
         self.next(snapshot, true)
     }
 
-    /// Takes the command in flight once its answer, for `id`, has come.
+    /// Takes the command sent as `id` once its answer has come.
     pub(super) fn finish(&mut self, id: u64) -> Option<PendingCommand> {
-        if self.in_flight.as_ref()?.id != id {
-            return None;
-        }
-        self.in_flight.take()
+        [&mut self.in_flight, &mut self.ahead]
+            .into_iter()
+            .find_map(|sent| sent.take_if(|pending| pending.id == id))
     }
 
     /// Nothing sent under the key of the message in flight as `id` reached
@@ -770,6 +779,47 @@ impl Commands {
             })
     }
 
+    /// Whether the message in flight is one the provider answers from
+    /// within a turn: one for the running turn or its queue, or one whose
+    /// turn has begun. Stop and an answer need not wait for that. They wait
+    /// for a message whose turn has yet to begin, which they could overtake.
+    fn unanswered_in_turn(&self, snapshot: &Snapshot) -> bool {
+        self.in_flight
+            .as_ref()
+            .and_then(|pending| pending.outgoing.as_ref().or(pending.carried.as_ref()))
+            .is_some_and(|message| {
+                !message.in_transcript()
+                    || (snapshot.busy && snapshot.turn_generation > message.turns)
+            })
+    }
+
+    /// The waiting Stop or answer that goes now, ahead of the answer to the
+    /// message in flight. One goes at a time, in the order given.
+    fn overtaking(&self, snapshot: &Snapshot) -> Option<usize> {
+        if self.ahead.is_some() || !self.unanswered_in_turn(snapshot) {
+            return None;
+        }
+        let coming = self.turn_coming(snapshot);
+        self.waiting
+            .iter()
+            .position(|(pending, command)| match command {
+                Command::Answer { .. } => true,
+                Command::Interrupt => snapshot.busy && (pending.at_once || !coming),
+                _ => false,
+            })
+    }
+
+    /// Withdraws the messages waiting behind one the provider has yet to
+    /// answer, as Stop does when it goes ahead of them: sent after it, they
+    /// would set the agent working again.
+    fn withdraw_overtaken(&mut self, snapshot: &Snapshot) -> Vec<Outgoing> {
+        if self.unanswered_in_turn(snapshot) {
+            self.withdraw_messages()
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Puts the next waiting command in flight, if none is, as `snapshot`
     /// allows. One that acts on the turn waits while a message sent ahead
     /// of it has yet to start that turn. A message for a turn that is over
@@ -777,7 +827,17 @@ impl Commands {
     /// a request that waited to stop it is dropped: there is nothing to stop.
     /// `items` says whether `snapshot` carries its transcript.
     pub(super) fn next(&mut self, snapshot: &Snapshot, items: bool) -> Option<Dispatch> {
-        if self.in_flight.is_some() {
+        if let Some(index) = self.overtaking(snapshot) {
+            let (pending, command) = self.waiting.remove(index)?;
+            let id = pending.id;
+            self.ahead = Some(pending);
+            return Some(Dispatch {
+                id,
+                command,
+                delivery: None,
+            });
+        }
+        if self.in_flight.is_some() || self.ahead.is_some() {
             return None;
         }
         let coming = self.turn_coming(snapshot);
@@ -859,7 +919,7 @@ impl Commands {
     /// Whether the next waiting command that [`Self::next`] would dispatch
     /// carries attachments, without advancing the queue.
     pub(super) fn next_carries_attachments(&self, snapshot: &Snapshot) -> bool {
-        if self.in_flight.is_some() {
+        if self.in_flight.is_some() || self.ahead.is_some() {
             return false;
         }
         let coming = self.turn_coming(snapshot);
@@ -973,6 +1033,7 @@ impl Commands {
     /// no longer be sent again over another connection.
     pub(super) fn abandon(&mut self) -> Vec<Outgoing> {
         self.settling.clear();
+        self.ahead = None;
         let pending = self
             .in_flight
             .take()
@@ -1284,6 +1345,17 @@ impl Runtime {
         self.take_back_lined_up(messages);
         self.prepare_local_prompt();
         true
+    }
+
+    /// Takes back into the composer what waits behind a message the provider
+    /// has yet to answer, with the held follow-ups, as Stop goes ahead of
+    /// them.
+    pub(super) fn withdraw_overtaken(&mut self) {
+        let messages = self.commands.withdraw_overtaken(&self.snapshot);
+        if !messages.is_empty() {
+            self.take_back_lined_up(messages);
+            self.prepare_local_prompt();
+        }
     }
 
     /// Lets go of what `snapshot` shows of this chat's commands, as
@@ -2509,10 +2581,16 @@ mod tests {
             assert!(text.iter().any(|line| line == "And the docs"), "{text:?}");
             assert!(text.iter().any(|line| line == "Sending…"), "{text:?}");
 
-            settle(&mut app, card, Err("Codex RPC error: not now".into()));
+            let id = chat_runtime(&app, card).commands.in_flight().unwrap().id;
+            let error = "Codex RPC error: not now";
+            drop(app.update(Message::ChatUi(Action::MessageRefused(
+                target,
+                id,
+                error.into(),
+            ))));
             let runtime = chat_runtime(&app, card);
             assert_eq!(runtime.composer.text().trim_end(), "And the docs");
-            assert_eq!(runtime.error.as_deref(), Some("Codex RPC error: not now"));
+            assert_eq!(runtime.error.as_deref(), Some(error));
             assert_eq!(runtime.commands.outgoing().count(), 0, "{mode:?}");
             assert!(runtime.commands.unconfirmed().is_empty(), "{mode:?}");
 
@@ -2535,7 +2613,12 @@ mod tests {
     /// goes back to the composer.
     #[test]
     fn an_unanswered_steer_or_queued_message_ends_sent_or_in_the_composer() {
-        for mode in [PromptMode::Steer, PromptMode::Queue] {
+        for (mode, sent) in [
+            (PromptMode::Steer, true),
+            (PromptMode::Steer, false),
+            (PromptMode::Queue, true),
+            (PromptMode::Queue, false),
+        ] {
             let (mut app, card, target) = sending_mid_turn(mode, "And the docs");
             let key = chat_runtime(&app, card)
                 .commands
@@ -2583,16 +2666,159 @@ mod tests {
             let again = chat_runtime(&app, card).commands.in_flight().unwrap();
             assert_eq!(again.delivery(), Some(key));
             let id = again.id;
-            drop(app.update(Message::ChatUi(Action::MessageRefused(
-                target,
-                id,
-                "Codex RPC error: not now".into(),
-            ))));
+            let (answer, back) = if sent {
+                (Action::CommandFinished(target, id, Ok(())), "")
+            } else {
+                let error = "Codex RPC error: not now".into();
+                (Action::MessageRefused(target, id, error), "And the docs")
+            };
+            drop(app.update(Message::ChatUi(answer)));
             let runtime = chat_runtime(&app, card);
-            assert!(runtime.commands.unconfirmed().is_empty(), "{mode:?}");
-            assert!(runtime.commands.is_idle(), "{mode:?}");
-            assert_eq!(runtime.composer.text().trim_end(), "And the docs");
+            assert!(runtime.commands.unconfirmed().is_empty(), "{mode:?} {sent}");
+            assert!(runtime.commands.is_idle(), "{mode:?} {sent}");
+            assert_eq!(runtime.composer.text().trim_end(), back);
         }
+    }
+
+    /// Stop goes at once while the provider has yet to say whether it took a
+    /// message for its turn, and the conversation goes on updating. The late
+    /// answer still settles the message: taken, it is let go of, and
+    /// refused, it goes back to the composer.
+    #[test]
+    fn stop_goes_ahead_of_an_unanswered_message_for_its_turn() {
+        for mode in [PromptMode::Steer, PromptMode::Queue] {
+            for taken in [true, false] {
+                let (mut app, card, target) = sending_mid_turn(mode, "And the docs");
+                let message = chat_runtime(&app, card).commands.in_flight().unwrap().id;
+                drop(app.update(Message::ChatUi(Action::Interrupt(target))));
+                let commands = &chat_runtime(&app, card).commands;
+                let stop = commands.ahead.as_ref().expect("the provider is told");
+                assert_eq!(stop.repeat, Some(Command::Interrupt));
+                assert!(commands.stopping());
+                assert_eq!(commands.waiting(), 0);
+                assert_eq!(in_flight_prompt(&app, card), ("And the docs", mode));
+                let stop = stop.id;
+
+                drop(app.update(Message::ChatUi(Action::CommandFinished(
+                    target,
+                    stop,
+                    Ok(()),
+                ))));
+                publish(&mut app, card, |snapshot| {
+                    snapshot.busy = false;
+                    snapshot.items.push(user_text("u-0", "Fix the build"));
+                });
+                let runtime = chat_runtime(&app, card);
+                assert!(!runtime.commands.stopping());
+                assert!(runtime.snapshot.items.iter().any(|item| item.id == "u-0"));
+                assert_eq!(in_flight_prompt(&app, card), ("And the docs", mode));
+                let text = visible_text(&app, card);
+                assert!(text.iter().any(|line| line == "Sending…"), "{text:?}");
+
+                let (answer, back) = if taken {
+                    (Action::CommandFinished(target, message, Ok(())), "")
+                } else {
+                    let error = "Codex RPC error: no active turn".into();
+                    let refused = Action::MessageRefused(target, message, error);
+                    (refused, "And the docs")
+                };
+                drop(app.update(Message::ChatUi(answer)));
+                let runtime = chat_runtime(&app, card);
+                assert!(runtime.commands.is_idle(), "{mode:?} {taken}");
+                assert!(runtime.commands.unconfirmed().is_empty());
+                assert_eq!(runtime.composer.text().trim_end(), back);
+            }
+        }
+    }
+
+    /// What waits behind an unanswered message returns to the composer as
+    /// Stop goes ahead of it: sent after Stop, it would set the agent
+    /// working again. Only the answered Stop lets later messages go.
+    #[test]
+    fn stop_takes_back_what_waits_behind_an_unanswered_message() {
+        let (mut app, card, target) = sending_mid_turn(PromptMode::Steer, "And the docs");
+        let write = |app: &mut Cagents, text: &str| {
+            app.chat_runtime_mut(target)
+                .unwrap()
+                .replace_draft(text_editor::Content::with_text(text));
+            drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Steer))));
+        };
+        write(&mut app, "Then the tests");
+        assert_eq!(chat_runtime(&app, card).commands.waiting(), 1);
+        drop(app.update(Message::ChatUi(Action::Interrupt(target))));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.commands.waiting(), 0);
+        assert_eq!(runtime.composer.text().trim_end(), "Then the tests");
+        assert_eq!(
+            in_flight_prompt(&app, card),
+            ("And the docs", PromptMode::Steer)
+        );
+
+        write(&mut app, "Start over");
+        settle(&mut app, card, Ok(()));
+        let commands = &chat_runtime(&app, card).commands;
+        assert!(commands.in_flight().is_none(), "Stop is still on its way");
+        let stop = commands.ahead.as_ref().unwrap().id;
+        publish(&mut app, card, |snapshot| snapshot.busy = false);
+        drop(app.update(Message::ChatUi(Action::CommandFinished(
+            target,
+            stop,
+            Ok(()),
+        ))));
+        assert_eq!(
+            in_flight_prompt(&app, card),
+            ("Start over", PromptMode::Send)
+        );
+    }
+
+    /// A message that starts a turn can be unanswered well into it, as Oh My
+    /// Pi's can. An approval and Stop wait only until that turn has begun,
+    /// and go one after the other, in the order given.
+    #[test]
+    fn an_answer_and_stop_go_once_the_unanswered_message_has_its_turn() {
+        let mut commands = Commands::default();
+        let mut snapshot = Snapshot::default();
+        let send = Command::Prompt {
+            text: "Fix the build".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        };
+        let mut pending = PendingCommand::new(1, &send);
+        pending.outgoing = Some(Outgoing::new(
+            "Fix the build".into(),
+            Vec::new(),
+            PromptMode::Send,
+            &snapshot,
+        ));
+        assert_eq!(commands.push(pending, send, &snapshot).unwrap().id, 1);
+        let model = Command::SetModel {
+            model: "other".into(),
+            reasoning: None,
+        };
+        let answer = Command::Answer {
+            request_id: "run-tests".into(),
+            action: "allow".into(),
+            answers: Vec::new(),
+        };
+        for (id, command) in [(2, model), (3, answer), (4, Command::Interrupt)] {
+            let pending = PendingCommand::new(id, &command);
+            assert!(commands.push(pending, command, &snapshot).is_none());
+        }
+
+        snapshot.generation += 1;
+        snapshot.busy = true;
+        assert!(commands.next(&snapshot, true).is_none(), "no turn yet");
+        snapshot.turn_generation += 1;
+        for id in [3, 4] {
+            assert_eq!(commands.next(&snapshot, true).unwrap().id, id);
+            assert!(commands.next(&snapshot, true).is_none());
+            assert_eq!(commands.in_flight().unwrap().id, 1);
+            assert_eq!(commands.finish(id).unwrap().id, id);
+        }
+        assert!(commands.next(&snapshot, true).is_none(), "the model waits");
+        assert_eq!(commands.newest_mut().unwrap().id, 2);
+        assert_eq!(commands.finish(1).unwrap().id, 1);
+        assert_eq!(commands.next(&snapshot, true).unwrap().id, 2);
     }
 
     /// An ACP agent's adapter holds a message written mid-turn itself, so

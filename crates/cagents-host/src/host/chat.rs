@@ -29,8 +29,8 @@ pub(in crate::host) use lost_execution::lost_processes;
 use lost_execution::*;
 mod upgrade;
 pub(super) use commands::answer_pending;
-pub(in crate::host) use commands::prepare_ordinary_pane_resume;
 use commands::*;
+pub(in crate::host) use commands::{Begun, Unanswered, prepare_ordinary_pane_resume};
 #[cfg(target_os = "macos")]
 pub(super) use upgrade::record_agent_login_path;
 #[cfg(target_os = "linux")]
@@ -3075,6 +3075,20 @@ pub(super) fn process_admitted(
     request: ClientRequest,
     shared: &mut Option<Shared<'_>>,
 ) -> Result<ServerResponse, ProtocolError> {
+    match begin_admitted(host, client, request, shared)? {
+        Begun::Done(response) => Ok(response),
+        Begun::Unanswered(unanswered) => unanswered.settle(),
+    }
+}
+
+/// As [`process_admitted`], but returns a message its provider answers later
+/// as soon as the provider has it, with the agent's gate released.
+pub(super) fn begin_admitted(
+    host: &SharedHost,
+    client: ClientId,
+    request: ClientRequest,
+    shared: &mut Option<Shared<'_>>,
+) -> Result<Begun, ProtocolError> {
     let request = match request {
         ClientRequest::ChatCommand { chat_id, command }
         | ClientRequest::ChatDeliver {
@@ -3082,7 +3096,7 @@ pub(super) fn process_admitted(
         } if reads_chat_cache(&command) => {
             // Cache reads leave agent ownership unchanged. They also must not
             // hold an agent's dispatch lock while an exclusive request runs.
-            return chat_command(host, client, chat_id, command, None, shared.take());
+            return begin_chat_command(host, client, chat_id, command, None, shared.take());
         }
         request => request,
     };
@@ -3093,11 +3107,26 @@ pub(super) fn process_admitted(
     } = &request
         && defer_interactive_claim(host, client, *chat_id, command)
     {
-        return process_inner(host, client, request);
+        return begin_inner(host, client, request);
     }
     super::agent_execution::interactive(host, client, request, |request| {
-        process_inner(host, client, request)
+        begin_inner(host, client, request)
     })
+}
+
+fn begin_inner(
+    host: &SharedHost,
+    client: ClientId,
+    request: ClientRequest,
+) -> Result<Begun, ProtocolError> {
+    match request {
+        ClientRequest::ChatDeliver {
+            chat_id,
+            command,
+            delivery,
+        } => begin_chat_command(host, client, chat_id, command, Some(delivery), None),
+        request => process_inner(host, client, request).map(Begun::Done),
+    }
 }
 
 #[cfg(target_os = "linux")]
