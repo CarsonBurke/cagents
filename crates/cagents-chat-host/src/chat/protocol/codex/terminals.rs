@@ -25,6 +25,13 @@ pub(super) struct Terminals {
 }
 
 impl Terminals {
+    pub(super) fn new(joined_server: bool) -> Self {
+        Self {
+            joined_server,
+            ..Self::default()
+        }
+    }
+
     /// The row of a command its ended turn left running, if `item` is one.
     pub(super) fn holds(&self, item: &str) -> bool {
         self.left.contains(item)

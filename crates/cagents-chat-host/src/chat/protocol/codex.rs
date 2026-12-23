@@ -647,10 +647,7 @@ fn create_inner(
             pending: BTreeMap::new(),
             requests: BTreeMap::new(),
             request_limit_notified: false,
-            terminals: terminals::Terminals {
-                joined_server,
-                ..Default::default()
-            },
+            terminals: terminals::Terminals::new(joined_server),
             active_items: BTreeMap::new(),
             output_streams: BTreeMap::new(),
             output_windows: BTreeMap::new(),
