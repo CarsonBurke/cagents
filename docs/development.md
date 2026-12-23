@@ -2661,16 +2661,31 @@ check. A newer push cancels the older run.
 `scripts/land-pr` also waits for a run that has listed no check yet, as one does
 while the run it supersedes is ending.
 
-GitHub keeps a cancelled run's checks beside those of the run that replaced it,
-and its overall state for the pull request stays `FAILURE`, which is what
-`scripts/gh-pr-status` shows. `scripts/land-pr` looks further when nothing worse
-than a cancelled check is listed: it ignores a cancelled run once another run of
-the same workflow, for the same head and branch and into `main`, has passed as a
-whole and began all its jobs after the cancelled one ended. The base is in the
-run's title, so a new workflow for pull requests needs the same `run-name`. A job of the cancelled run that the
-newer one skipped or renamed needs nothing more. It waits for a newer run that is
-still going, and refuses when there is none, when any check or job failed, and when a
-list is longer than one page or can't be read.
+GitHub keeps the checks of a run that failed or was cancelled beside those of the
+run that replaced it, and its overall state for the pull request stays
+`FAILURE`, which is what `scripts/gh-pr-status` shows. `scripts/land-pr` looks
+further when every check that ended badly failed or was cancelled. It ignores
+such a run once another run of the same workflow, for the same head and branch
+and into `main`, has passed as a whole and began all its jobs after the first one
+ended. The base is in the run's title, so a new workflow for pull requests needs
+the same `run-name`.
+
+- A cancelled job that the newer run skipped or renamed needs nothing more.
+  While the newer run is going, `land-pr` waits for it.
+- A failed job must have passed in the newer run under the same name, and its run
+  must have been into `main` too. Until then the failure counts, so `land-pr`
+  refuses while the newer run is going; run it again when that has ended. It
+  prints which failure it set aside, and the run that passed. Like a rerun, this
+  can hide a test that fails only sometimes.
+
+It refuses when there is no such run, when a check or job ended in any other way,
+and when a list is longer than one page or can't be read.
+
+Closing and reopening a pull request starts new runs at the same head, but not
+always on the newest `main`: GitHub may give them the merge it made before. The
+checkout step's log names both commits (`Merge HEAD into MAIN`). When a pull
+request failed on something since repaired on `main`, merge `main` into it if a
+new run would, or did, still test the old one.
 
 The `ui` and `host` lanes hold a runner for much longer, so they run only when
 asked for: once for the head that goes to review, or for a merge train's union.

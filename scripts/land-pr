@@ -32,7 +32,8 @@ that lane on its head, as when it was last pushed before CI covered it. The
 same goes for the script contract workflows, whose path filters leave no trace
 of a run they did not start: main's scripts/script-contracts says which of them
 the merge needs. A cancelled check does not count once a newer run of its
-workflow has passed at the same head; one that failed always does.
+workflow has passed at the same head, nor does a failed one once the job of the
+same name has passed in such a run, which the output then names.
 
 Once it lands, the build host's side of this machine's native-evidence tasks
 for the PR is cleaned, as `scripts/native-evidence --remote HOST --task DIR
@@ -99,6 +100,10 @@ SCRIPT_WORKFLOWS = (".github/workflows/script-contracts.yml", ".github/workflows
 RUN_BASE = re.compile(r" \(into (\S+)\)\Z")
 BASE = "main"
 PAGE = 100  # The most entries GitHub lists at once.
+# How a run, or a job, that a newer run may replace has ended, and what is said
+# of a run that none did.
+REPLACEABLE = {"cancelled": "cancelled, with no newer run into main that passed",
+               "failure": "failed, and no newer run into main has ended with the failed jobs passed"}
 REFRESH = 120  # gh-pr-status shares one read per PR in this interval.
 MINIMUM_WAIT = 15
 SYNC_ROUNDS = 3
@@ -1082,10 +1087,10 @@ def failed(context):
 
 
 def assess(report, head, since, superseded=()):
-    """('wait'|'green'|'cancelled'|'failed'|'moved'|'conflict'|'closed', detail) for one status read.
+    """('wait'|'green'|'replaceable'|'failed'|'moved'|'conflict'|'closed', detail) for one status read.
 
-    `cancelled` is `failed` where nothing listed worse than a cancelled check,
-    so the head's workflow runs may show that newer ones replaced those.
+    `replaceable` is `failed` where every check that ended badly failed or was
+    cancelled, so the head's workflow runs may show that newer ones replaced those.
 
     A read fetched before SINCE, when this head was pushed or confirmed, may
     only confirm this head's own state and cannot decide draft, closed or
@@ -1124,9 +1129,9 @@ def assess(report, head, since, superseded=()):
         names = [context.get("name") or context.get("context") for context in contexts if failed(context)]
         ended = [context for context in contexts if not passed(context)
                  and (failed(context) or context.get("status") == "COMPLETED")]
-        only_cancelled = (state == "FAILURE" and names and snapshot.get("checks_complete") is True
-                          and all(context.get("conclusion") == "CANCELLED" for context in ended))
-        return "cancelled" if only_cancelled else "failed", ", ".join(filter(None, names)) or state.lower()
+        replaceable = (state == "FAILURE" and names and snapshot.get("checks_complete") is True
+                       and all((context.get("conclusion") or "").lower() in REPLACEABLE for context in ended))
+        return "replaceable" if replaceable else "failed", ", ".join(filter(None, names)) or state.lower()
     # The aggregate covers every context, even past the 100 listed.
     if state == "SUCCESS" and all(map(passed, contexts)):
         return "green", "checks passed"
@@ -1178,33 +1183,50 @@ def workflow_file(run):
     return run["path"].partition("@")[0]
 
 
-def replacement(repository, run, runs):
-    """How a newer one of RUNS, all of one head, ended for the workflow of RUN,
-    which was cancelled: `success`, None while one may yet, or `cancelled`.
+def into_main(run):
+    base = RUN_BASE.search(run["display_title"])
+    return base is not None and base[1] == BASE
 
-    Only a run that passed as a whole will do. Its plan may skip or rename the
-    cancelled job, and then nothing less says that job wasn't needed. It has to
-    say that it merged into main, as the head may be, or have been, another pull
-    request's too. Two events in one second start two runs and GitHub may cancel
-    the higher numbered, so the newer is the one that did all its work after the
-    other had ended."""
+
+def replacement(repository, run, runs, failures):
+    """The newer one of RUNS, all of one head, that replaced RUN, which failed
+    or was cancelled, with the names of RUN's failed jobs: those in FAILURES,
+    which its checks give, and those it lists. The first is None where no run
+    did, and "pending" while one may yet.
+
+    Only a run that passed as a whole will do. Its plan may skip or rename a
+    cancelled job, and then nothing less says that job wasn't needed. A failed
+    job has to have passed there under the same name, and counts until it has,
+    also while the newer run is going. The newer run has to say that it merged
+    into main, as the head may be, or have been, another pull request's too, and
+    so does one that failed. Two events in one second start two runs and GitHub
+    may cancel the higher numbered, so the newer is the one that did all its
+    work after the other had ended."""
     def source(run):
         return run["workflow_id"], run["head_branch"], (run.get("head_repository") or {}).get("id")
 
-    others = [other for other in runs if source(other) == source(run) and other["conclusion"] in (None, "success")
-              and (base := RUN_BASE.search(other["display_title"])) and base[1] == BASE]
+    others = [other for other in runs
+              if source(other) == source(run) and other["conclusion"] in (None, "success") and into_main(other)]
     if not others:
-        return "cancelled"
+        return None, failures
     jobs = {each["id"]: read_actions(repository, f"runs/{each['id']}/jobs?per_page={PAGE}", "jobs")
             for each in [run, *others] if each["conclusion"]}
+    failures = failures | {job["name"] for job in jobs[run["id"]] if job["conclusion"] == "failure"}
     if any(len(listed) >= PAGE for listed in jobs.values()) or any(
-            job["conclusion"] not in ("success", "neutral", "skipped", "cancelled") for job in jobs[run["id"]]):
-        return "cancelled"  # One of its jobs failed, or may have.
+            job["conclusion"] not in ("success", "neutral", "skipped", *REPLACEABLE) for job in jobs[run["id"]]):
+        return None, failures  # One of its jobs ended otherwise, or may have.
+    if (failures or run["conclusion"] == "failure") and not (failures and into_main(run)):
+        return None, failures
+    if failures:  # A run of an older merge may have waited for a runner until this one failed.
+        others = [other for other in others if other["run_number"] > run["run_number"]]
     for other in others:
-        started = [job["started_at"] or "" for job in jobs.get(other["id"], ()) if job["conclusion"] != "skipped"]
-        if started and min(started) >= (run["updated_at"] or "never"):
-            return "success"
-    return None if any(not other["conclusion"] for other in others) else "cancelled"
+        listed = jobs.get(other["id"], ())
+        started = [job["started_at"] or "" for job in listed if job["conclusion"] != "skipped"]
+        if (started and min(started) >= (run["updated_at"] or "never")
+                and failures <= {job["name"] for job in listed if job["conclusion"] == "success"}):
+            return other, failures
+    going = not failures and any(not other["conclusion"] for other in others)
+    return "pending" if going else None, failures
 
 
 def newest_runs(runs):
@@ -1215,26 +1237,40 @@ def newest_runs(runs):
 
 def assess_runs(root, repository, number, branch, head, checks=()):
     """`assess`'s verdict on HEAD's workflow runs, once its checks have passed,
-    or, given the CHECKS that haven't, none ended worse than cancelled.
+    or, given the CHECKS that haven't, each that ended badly failed or was cancelled.
 
     A run waiting for an older one to end, or for its first runner, has no
     check yet, so checks alone cannot tell it from a workflow that never ran."""
     runs = read_actions(repository, f"runs?head_sha={head}&event=pull_request&per_page={PAGE}", "workflow_runs")
-    owners = []
+    owners, failures = [], {}
     if checks:
         by_url = {f"https://github.com/{repository}/actions/runs/{run['id']}/job".lower(): run for run in runs}
-        owners = [by_url.get((check.get("detailsUrl") or "").lower().rpartition("/")[0])
-                  for check in checks if failed(check)]
-        if None in owners or len(runs) >= PAGE:
-            return "failed", "a cancelled check of no workflow run listed for this head"
-    ended = {run["id"]: replacement(repository, run, runs) if run["conclusion"] == "cancelled" else run["conclusion"]
-             for run in runs}
-    # A cancelled run that was replaced counts for nothing from here on.
-    latest = newest_runs(run for run in runs if run["conclusion"] != "cancelled" or ended[run["id"]] != "success")
-    # Beside a cancelled check every other run counts, not only the latest:
-    # the checks may have been read before the runs.
-    judged = runs if checks else latest.values()
-    broken = [workflow_file(run) + " (cancelled, with no newer run into main that passed)" * (run["conclusion"] == "cancelled")
+        for check in filter(failed, checks):
+            owner = by_url.get((check.get("detailsUrl") or "").lower().rpartition("/")[0])
+            if owner is None or len(runs) >= PAGE:
+                return "failed", "a failed or cancelled check of no workflow run listed for this head"
+            owners.append(owner)
+            if check["conclusion"] == "FAILURE":
+                failures.setdefault(owner["id"], set()).add(check["name"])
+    ended, replaced, set_aside = {}, set(), []
+    for run in runs:
+        ended[run["id"]] = run["conclusion"]
+        if run["conclusion"] in REPLACEABLE:
+            newer, jobs = replacement(repository, run, runs, failures.get(run["id"], set()))
+            if newer == "pending":
+                ended[run["id"]] = None
+            elif newer:
+                replaced.add(run["id"])
+                if jobs:
+                    set_aside.append(f"{lane_list(sorted(jobs))} failed in run {run['id']} and passed in the newer run "
+                                     f"{newer['id']}, so the failure is set aside")
+    # A run that was replaced counts for nothing from here on.
+    counted = [run for run in runs if run["id"] not in replaced]
+    latest = newest_runs(counted)
+    # Beside a failed or cancelled check every other run counts, not only the
+    # latest: the checks may have been read before the runs.
+    judged = counted if checks else latest.values()
+    broken = [workflow_file(run) + (f" ({REPLACEABLE[run['conclusion']]})" if run["conclusion"] in REPLACEABLE else "")
               for run in judged if ended[run["id"]] not in (None, "success", "neutral", "skipped")]
     # A run has a conclusion only once it has ended.
     waiting = [workflow_file(run) for run in judged if not ended[run["id"]]]
@@ -1243,12 +1279,13 @@ def assess_runs(root, repository, number, branch, head, checks=()):
     if waiting:
         return "wait", f"waiting for {', '.join(dict.fromkeys(waiting))}"
     if any(not failed(check) and not passed(check) for check in checks) or any(
-            run["conclusion"] != "cancelled" for run in owners):
+            run["id"] not in replaced for run in owners):
         return "wait", "checks running"  # Or run again since they were read.
+    green = "; ".join(["checks passed", *set_aside])
     fetch_main(root)  # It may have moved while CI ran.
     tree, _ = merged_tree(root, head)
     if tree is None:
-        return "green", "checks passed"  # In conflict with main, which landing looks at next.
+        return "green", green  # In conflict with main, which landing looks at next.
     own = [run for (_, at), run in latest.items() if at == branch]
     lanes = lanes_needed(root, tree)
     if lanes:
@@ -1260,7 +1297,7 @@ def assess_runs(root, repository, number, branch, head, checks=()):
                          "Closing and reopening the pull request starts what it needs at the same head; "
                          "land again once the new runs are listed, a few seconds later: "
                          f"gh pr close {number} -R {repository} && gh pr reopen {number} -R {repository}")
-    return "green", "checks passed"
+    return "green", green
 
 
 def lanes_needed(root, tree):
@@ -1337,13 +1374,15 @@ def assess_head(root, repository, number, branch, head, since, superseded=()):
     verdict, detail = assess(report, head, since, superseded)
     # Read again when the shared cache can refresh, never sooner.
     due = max(data.get("retry_at") or 0, (data.get("fetched_at") or time.time()) + REFRESH)
-    if verdict in ("green", "cancelled"):
-        cancelled = verdict == "cancelled"
+    if verdict in ("green", "replaceable"):
+        replaceable, names = verdict == "replaceable", detail
         try:
-            checks = data["snapshot"]["checks"] if cancelled else ()
+            checks = data["snapshot"]["checks"] if replaceable else ()
             verdict, detail = assess_runs(root, repository, number, branch, head, checks)
+            if replaceable and verdict == "failed":
+                detail = f"{names}; {detail}"
         except Unread as error:
-            if cancelled:
+            if replaceable:
                 return "failed", f"{detail}; the workflow runs could not be read: {error}", due
             verdict, detail = "wait", f"checks passed, but the workflow runs could not be read: {error}"
             if error.retry_at:

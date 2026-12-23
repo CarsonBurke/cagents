@@ -415,7 +415,97 @@ class LandTests(unittest.TestCase):
                        checks=[self.cancelled_check(2, conclusion=None, status="IN_PROGRESS")])
         self.assert_waits("checks running")
 
-    def test_a_failed_check_is_never_ignored(self):
+    def failed_run(self, *newer, failures=("Rust cli",), checks=(), **run):
+        """A Rust run whose jobs FAILURES failed ten minutes past, listed beside the runs NEWER."""
+        self.status({"ci": "FAILURE", "checks": [*(self.cancelled_check(1, name, "FAILURE") for name in failures), *checks]})
+        self.runs([self.workflow_run("Rust", conclusion="failure", **run), *newer])
+
+    def test_a_failed_check_is_set_aside_once_its_job_passed_in_a_newer_run(self):
+        # As when main is repaired and the pull request is closed and reopened.
+        newer = self.workflow_run("Rust", number=2)
+        for others in ([("Rust editor", "success", 1)], [("Rust editor", "cancelled", 1)]):
+            with self.subTest(others=others):
+                self.jobs(run_1=[("Rust cli", "failure", 1), *others],
+                          run_2=[("Rust cli", "success", 10), ("Rust editor", "success", 11)])
+                self.failed_run(newer)
+                for args in (("--dry-run",), ()):
+                    self.assertEqual(self.run_land(*args), 0, self.output)
+                    self.assertIn("Rust cli failed in run 1 and passed in the newer run 2, so the failure is set aside",
+                                  self.output)
+                self.assertIsNotNone(self.merged())
+                (self.root / "merged.json").unlink()
+
+    def test_a_failure_stays_in_force_without_a_newer_run_of_its_workflow_that_ended_well(self):
+        passes = [("Rust cli", "success", 10)]
+        self.jobs(run_1=[("Rust cli", "failure", 1)], run_2=passes, run_3=passes)
+        for newer in ([], [self.workflow_run("Script contracts", number=2)],
+                      [self.workflow_run("Rust", number=2, branch="another")],
+                      [self.workflow_run("Rust", number=2, repository=2)],
+                      [self.workflow_run("Rust", number=2, title="A change (into dev)")],
+                      [self.workflow_run("Rust", number=2, title="A change")],
+                      *([self.workflow_run("Rust", status, None, number=2)] for status in ("queued", "in_progress", "pending")),
+                      *([self.workflow_run("Rust", number=2, conclusion=conclusion)] for conclusion in (
+                          "failure", "cancelled", "timed_out", "skipped", "neutral", "action_required"))):
+            with self.subTest(newer=[(run["path"], run["status"], run["conclusion"], run["display_title"]) for run in newer]):
+                self.failed_run(*newer)
+                self.assert_refused()
+                self.assertIn("Rust cli; .github/workflows/rust.yml (failed, and no newer run into main", self.output)
+        for title in ("A change (into dev)", "A change"):  # The failure was of a merge into another branch.
+            with self.subTest(failed=title):
+                self.failed_run(self.workflow_run("Rust", number=2), title=title)
+                self.assert_refused()
+
+    def test_a_failure_stays_in_force_unless_the_job_of_its_name_passed_after_it(self):
+        failure = ("Rust cli", "failure", 1)
+        for listed, newer in (([failure], [("Rust cli", "skipped", 10), ("Rust editor", "success", 10)]),
+                              ([failure], [("Rust cli", "neutral", 10), ("Rust editor", "success", 10)]),
+                              ([failure], [("Rust all", "success", 10)]), ([failure], []),
+                              ([failure], [("Rust cli", "success", 9)]),  # It began before the other had ended.
+                              ([failure, ("Rust editor", "failure", 1)], [("Rust cli", "success", 10)]),
+                              ([failure, ("Rust editor", "timed_out", 1)],
+                               [("Rust cli", "success", 10), ("Rust editor", "success", 10)]),
+                              ([failure], [("Rust cli", "success", 10)] * 100)):
+            with self.subTest(listed=listed, newer=newer[:2]):
+                self.jobs(run_1=listed, run_2=newer)
+                self.failed_run(self.workflow_run("Rust", number=2))
+                self.assert_refused()
+
+    def test_each_failed_check_needs_its_own_job_to_have_passed(self):
+        passing = self.workflow_run("Rust", number=2)
+        self.jobs(run_1=[("Rust cli", "failure", 1), ("Rust editor", "failure", 1)],
+                  run_2=[("Rust cli", "success", 10), ("Rust editor", "success", 10)])
+        self.failed_run(passing, failures=("Rust editor", "Rust cli"))
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertIn("Rust cli and Rust editor failed in run 1", self.output)
+        # A check that failed counts though its run no longer lists the job as failed.
+        self.jobs(run_1=[("Rust cli", "failure", 1)], run_2=[("Rust cli", "success", 10)])
+        self.failed_run(passing, failures=("Rust editor", "Rust cli"))
+        self.assert_refused()
+
+    def test_a_failure_set_aside_hides_no_other_run(self):
+        self.jobs(run_1=[("Rust cli", "failure", 1)], run_2=[("Rust cli", "success", 10)], run_3=[("Rust cli", "failure", 20)],
+                  run_4=[("Suites", "failure", 1)])
+        newer = self.workflow_run("Rust", number=2)
+        failed = self.workflow_run("Rust", number=3, conclusion="failure")
+        for other, why in ((failed | {"updated_at": "2026-01-01T00:30:00Z"}, None),
+                           (failed, None),  # It ended before the older run began its jobs.
+                           (self.workflow_run("Script contracts", number=4, conclusion="failure"), None),
+                           (self.workflow_run("Rust", "queued", None, number=3), "waiting for .github/workflows/rust.yml"),
+                           (self.workflow_run("Pages", "queued", None, number=4), "waiting for .github/workflows/pages.yml")):
+            with self.subTest(other=(other["path"], other["conclusion"])):
+                self.failed_run(newer, other)
+                self.assert_waits(why) if why else self.assert_refused()
+
+    def test_a_failed_run_started_again_is_judged_by_how_it_ends(self):
+        # The checks may still show the failure when the run no longer does.
+        self.jobs(run_1=[("Rust cli", "failure", 1)], run_2=[("Rust cli", "success", 10)])
+        for conclusion, why in ((None, "waiting for .github/workflows/rust.yml"), ("success", "checks running")):
+            with self.subTest(conclusion=conclusion):
+                self.failed_run()
+                self.runs([self.workflow_run("Rust", conclusion=conclusion), self.workflow_run("Rust", number=2)])
+                self.assert_waits(why)
+
+    def test_a_check_that_ended_otherwise_is_never_ignored(self):
         self.jobs(run_2=[("Rust cli", "success", 10)])
         passing = self.workflow_run("Rust", number=2)
         for check in (*(self.cancelled_check(1, "Rust editor", conclusion) for conclusion in (
@@ -425,7 +515,12 @@ class LandTests(unittest.TestCase):
                 self.cancelled(passing, checks=[check])
                 self.assert_refused()
 
-    def test_a_cancelled_run_in_which_a_job_failed_is_never_ignored(self):
+    def test_a_cancelled_run_in_which_a_job_failed_needs_that_job_to_have_passed(self):
+        self.jobs(run_1=[("Rust cli", "cancelled", 1), ("Rust editor", "failure", 1)],
+                  run_2=[("Rust cli", "success", 10), ("Rust editor", "success", 10)])
+        self.cancelled(self.workflow_run("Rust", number=2), checks=[self.cancelled_check(1, "Rust editor", "FAILURE")])
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertIn("Rust editor failed in run 1", self.output)
         # The checks listed may be from before it was started again.
         for conclusion in ("failure", "timed_out", None):
             with self.subTest(conclusion=conclusion):
