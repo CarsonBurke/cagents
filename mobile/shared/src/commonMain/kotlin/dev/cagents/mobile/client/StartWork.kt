@@ -701,7 +701,7 @@ fun ResolvedStart.changes(options: WorkOptions, title: String, branch: String): 
         },
         title.trim().ifEmpty { null },
         modelRow.label.takeIf { model != usual.model },
-        (reasoning?.let(::reasoningLabel) ?: modelRow.defaultReasoningLabel).takeIf { reasoning != usual.reasoning },
+        "Effort: ${reasoning?.let(::reasoningLabel) ?: modelRow.defaultReasoningLabel}".takeIf { reasoning != usual.reasoning },
         account?.label?.takeIf { account.id != usual.account?.id },
         permissionMode?.label?.takeIf { permissionMode.id != usual.permissionMode?.id },
     )

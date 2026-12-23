@@ -840,13 +840,17 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
             when {
                 // Another computer shows by now, whose accounts aren't these.
                 reading !== accountsReading || back == null ->
-                    _messages.trySend(ShortMessage("The accounts have changed since, so nothing was undone. Choose the account in Usage."))
+                    _messages.trySend(ShortMessage("Couldn't undo that: the accounts may have changed since. Choose the account in Usage."))
                 else -> chooseDefault(back, clock, undoable = false)
             }
             Unit
         }
         act(onSuccess = {
-            if (made) _messages.trySend(ShortMessage(defaultMade(choice, computer(), clock), undo = undo.takeIf { undoable }))
+            if (made) {
+                _messages.trySend(ShortMessage(defaultMade(choice, computer(), clock), undo = undo.takeIf { undoable }))
+            } else if (!undoable) {
+                _messages.trySend(ShortMessage("Couldn't undo that while another choice is being saved. Choose the account in Usage."))
+            }
         }, explain = { e ->
             if (mayHaveBeenDone(e)) "The answer was lost, so the default account may have changed. Look at which one it is before you choose again." else explain(e)
         }) { made = reading.choose(choice) }

@@ -780,7 +780,8 @@ internal fun NewWorkSheet(
                 Picking.Attach -> writable
                 Picking.Computer -> computers.isNotEmpty() && !placeFixed && !agentFixed
                 Picking.Project, Picking.Checkout -> !placeFixed
-                Picking.More -> !placeFixed || !agentFixed
+                // It also says what was chosen while none of it can change.
+                Picking.More -> true
                 else -> !agentFixed
             } }
         LaunchedEffect(open) { run.picking = open }
@@ -889,7 +890,6 @@ internal fun NewWorkSheet(
                 MoreButton(
                     changes = if (options != null && resolved != null) resolved.changes(options, shownTitle, shownBranch) else listOfNotNull(shownTitle.trim().ifEmpty { null }),
                     missing = resolved?.missing(shownBranch),
-                    enabled = !placeFixed || !agentFixed,
                 ) { pick(Picking.More) }
             }
             if (newChannel && placeFixed && !busy) {
@@ -1090,13 +1090,12 @@ private fun Scope(label: String, value: String, enabled: Boolean?, mark: @Compos
 @Composable
 private fun ScopeMark(icon: ImageVector) = Icon(icon, null, Modifier.size(18.dp))
 
-/** Opens every other choice. It says what was [changed][changes] there, or, before anything can start, what is [missing]. */
+/** Opens every other choice. It adds what was [changed][changes] there, or, before anything can start, says what is [missing]. */
 @Composable
-private fun MoreButton(changes: List<String>, missing: String?, enabled: Boolean, onOpen: () -> Unit) {
-    val value = missing ?: changes.joinToString(" · ").ifEmpty { "More" }
+private fun MoreButton(changes: List<String>, missing: String?, onOpen: () -> Unit) {
+    val value = missing ?: (listOf("More") + changes).joinToString(" · ")
     TextButton(
         onClick = onOpen,
-        enabled = enabled,
         contentPadding = PaddingValues(horizontal = 8.dp),
         colors = if (missing != null) ButtonDefaults.textButtonColors() else ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant),
         modifier = Modifier.heightIn(min = 48.dp).semantics {

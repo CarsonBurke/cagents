@@ -823,6 +823,7 @@ class StartWorkTest {
         assertEquals(emptyList(), changes(StartChoices(kind = Surface.Terminal, provider = "codex")))
         val shown = StartChoices().resolve(choosable)
         assertEquals(listOf("Opus 5.5"), changes(StartChoices().withModel(shown.offer.modelRow("opus"), shown)))
+        assertEquals(listOf("Effort: Default"), changes(StartChoices().withReasoning(null, shown)))
         assertEquals(listOf("Ask before edits"), changes(StartChoices(permissionMode = "manual")))
         // Choosing what it would be anyway changes nothing.
         assertEquals(emptyList(), changes(StartChoices(permissionMode = "acceptEdits", account = "claude/system")))

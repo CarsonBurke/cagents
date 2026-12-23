@@ -87,6 +87,11 @@ class AccountsReadingTest {
         // And from the computer picking to the account chosen before.
         val left = DefaultChoice(codex, null, 7)
         assertEquals("codex/work", left.undone(accounts(codex.copy(automatic = true), revision = 8))?.account?.id)
+        // Someone else signed in to either since: that is another account.
+        val signedIn = chosen.copy(accounts = chosen.accounts.map { if (it.id == "codex/work") it.copy(login = "other") else it })
+        assertNull(choice.undone(accounts(signedIn, revision = 9)))
+        val replaced = chosen.copy(accounts = chosen.accounts.map { if (it.default) it.copy(login = "other") else it })
+        assertNull(choice.undone(accounts(replaced, revision = 9)))
         // Changed again since, or the account is gone: nothing to put back.
         assertNull(choice.undone(accounts(codex, revision = 9)))
         assertNull(choice.undone(accounts(chosen.copy(accounts = chosen.accounts.drop(1)), revision = 9)))

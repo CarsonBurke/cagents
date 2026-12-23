@@ -45,17 +45,20 @@ fun defaultMade(choice: DefaultChoice, computer: String, clock: LocalClock): Str
 /**
  * The choice that puts back what this one replaced, by the accounts as they
  * are [now]. Null when that can't be done, or this one no longer holds, so
- * undoing it would replace another's.
+ * undoing it would replace another's. An account someone else has signed in
+ * to since is not the one it was, though it keeps its ID.
  */
 fun DefaultChoice.undone(now: Accounts): DefaultChoice? {
     val revision = now.revision ?: return null
     val current = now.providers.firstOrNull { it.id == provider.id } ?: return null
-    val holds = if (account == null) current.automatic else !current.automatic && current.accounts.any { it.id == account.id && it.default }
+    val holds = if (account == null) current.automatic else !current.automatic && current.accounts.any { it.default && it.isStill(account) }
     if (!holds) return null
     if (provider.automatic) return DefaultChoice(current, null, revision)
-    val before = provider.accounts.firstOrNull { it.default }?.id ?: return null
-    return current.accounts.firstOrNull { it.id == before }?.let { DefaultChoice(current, it, revision) }
+    val before = provider.accounts.firstOrNull { it.default && it.id != null } ?: return null
+    return current.accounts.firstOrNull { it.isStill(before) }?.let { DefaultChoice(current, it, revision) }
 }
+
+private fun AccountUsage.isStill(account: AccountUsage): Boolean = id == account.id && login == account.login
 
 /** The computer's accounts as last read, and why the latest try to read them failed. */
 data class AccountsShown(
