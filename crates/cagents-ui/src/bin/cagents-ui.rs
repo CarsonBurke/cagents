@@ -678,6 +678,7 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
                 .as_deref()
                 .unwrap_or(cagents::instance::PRIMARY_WINDOW),
         )?;
+        cagents_ui_kit::ui_trace::startup("window lease taken");
         let (activation_tx, activation_rx) = async_channel::unbounded();
         let listener = cagents::instance::UiActivationListener::bind(activation_tx)?;
         if !fixture && !first_frame_probe {
@@ -690,6 +691,7 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
                 cagents::terminal::ensure_daemon_ready()?;
             }
         }
+        cagents_ui_kit::ui_trace::startup("daemon ready");
         // Install the signal watcher before opening the window's stores.
         // A signal during restore can then queue shutdown for the event loop.
         let termination = if first_frame_probe {
@@ -702,6 +704,7 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
                 .ok()
         };
         let restored = cagents_ui::app::Cagents::load_startup(first_frame_probe)?;
+        cagents_ui_kit::ui_trace::startup("workspace read");
         Ok((lease, (listener, activation_rx), restored, termination))
     })();
     let (_application_lease, activation, restored, termination) = startup?;

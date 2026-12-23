@@ -352,6 +352,14 @@ impl RepositoryRuntime {
         self.diff_layout_revision = self.diff_layout_revision.wrapping_add(1);
     }
 
+    /// Whether a comparison was asked for and is still being read, for the
+    /// UI trace.
+    pub fn comparison_opening(&self) -> bool {
+        matches!(self.files, FileListState::Loading)
+            || matches!(self.basis_resolution, Some(BasisResolution::Resolving(_)))
+            || matches!(self.displayed_diff_state(), Some(DiffState::Loading { .. }))
+    }
+
     pub fn set_diff_hide_unchanged(&mut self, enabled: bool) -> Task<RepositoryAction> {
         if self.diff_hide_unchanged == enabled {
             return Task::none();

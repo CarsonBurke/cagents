@@ -2076,6 +2076,16 @@ impl Runtime {
         false
     }
 
+    /// Whether a reader who opened this conversation still waits to see it,
+    /// for the UI trace.
+    pub(in crate::app) fn content_opening(&self) -> bool {
+        // About a third of a wide window; only estimates depend on it.
+        const CONTENT_WIDTH: f32 = 500.0;
+        self.presentation_evicted
+            || self.snapshot.history_loading
+            || self.opening_pending(None, CONTENT_WIDTH)
+    }
+
     pub(super) fn child_find_revision(&self) -> Option<(u64, u64)> {
         self.find.as_ref().map(|_| {
             (

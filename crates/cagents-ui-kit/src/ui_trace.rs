@@ -222,6 +222,8 @@ thread_local! {
     /// The outermost update's message, which names its projection.
     static UPDATE_LABEL: RefCell<Box<str>> = RefCell::new(Box::from(""));
     static RECORDER: RefCell<Recorder> = RefCell::new(Recorder::new());
+    /// The view that is opening, and when that began.
+    static OPENING: Cell<Option<(&'static str, Instant)>> = const { Cell::new(None) };
     /// Moments waiting for the next presented frame, by what they began.
     static AWAITING_FRAME: RefCell<Vec<(&'static str, Instant)>> = const { RefCell::new(Vec::new()) };
 }
@@ -266,6 +268,58 @@ pub fn capture_labels(f: impl FnOnce()) -> HashMap<(Phase, Box<str>), (u64, Dura
 pub fn latency_to_next_frame(label: &'static str, since: Instant) {
     if enabled() {
         AWAITING_FRAME.with_borrow_mut(|awaiting| awaiting.push((label, since)));
+    }
+}
+
+/// Logs how long this process has been running, as `ui-trace startup LABEL
+/// MS`, to say where the time to a usable window goes.
+pub fn startup(label: &'static str) {
+    if enabled() {
+        eprintln!(
+            "ui-trace startup {label} {:.1} ms",
+            process_started().elapsed().as_secs_f64() * 1e3
+        );
+    }
+}
+
+/// When this process started, which `/proc` gives to 10 ms. Elsewhere, the
+/// first call.
+fn process_started() -> Instant {
+    static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *STARTED.get_or_init(|| {
+        let now = Instant::now();
+        let running = || {
+            // Both count from the same boot; Linux fixes the tick at 1/100 s.
+            let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+            let ticks: f64 = stat.rsplit_once(") ")?.1.split(' ').nth(19)?.parse().ok()?;
+            let uptime = std::fs::read_to_string("/proc/uptime").ok()?;
+            let uptime: f64 = uptime.split(' ').next()?.parse().ok()?;
+            Duration::try_from_secs_f64(uptime - ticks / 100.0).ok()
+        };
+        running()
+            .and_then(|running| now.checked_sub(running))
+            .unwrap_or(now)
+    })
+}
+
+/// Begins timing a view that opens before all it shows has been read, such as
+/// a conversation or a comparison. The time runs to the first frame drawn
+/// after [`opened`]. Opening another view starts over.
+pub fn opening(label: &'static str) {
+    if enabled() {
+        OPENING.set(Some((label, Instant::now())));
+    }
+}
+
+/// Whether a view that [`opening`] named is still to be complete.
+pub fn is_opening() -> bool {
+    enabled() && OPENING.get().is_some()
+}
+
+/// The view being built shows all that was opened.
+pub fn opened() {
+    if let Some((label, since)) = OPENING.take() {
+        latency_to_next_frame(label, since);
     }
 }
 
@@ -315,6 +369,8 @@ struct Recorder {
 /// Records a frame the shell presented.
 #[cfg(feature = "development")]
 fn frame(frame: cosmic::iced::runtime::frame::Frame) {
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| startup("first frame"));
     let arrivals = frame
         .key_presses
         .into_iter()
