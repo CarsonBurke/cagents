@@ -767,19 +767,35 @@ fn the_address_a_push_is_sent_to_is_shown() {
     git(elsewhere.path(), &["init", "--quiet", "--bare"]);
     let [here, there] =
         [desk.remote.path(), elsewhere.path()].map(|path| path.to_str().unwrap().to_owned());
+    // Where it is fetched from has all of it already.
+    git(desk.root(), &["push", "--quiet", "origin", "feature"]);
+    assert_eq!(desk.next().push, None);
     let rewrite = format!("url.{there}.pushInsteadOf");
     git(desk.root(), &["config", &rewrite, &here]);
 
     let offer = desk.next().push.unwrap();
     assert_eq!(offer.address, there);
+    assert!(offer.creates);
+    assert_eq!(subjects(&offer.commits), ["Name it", "Count in digits"]);
+    assert!(offer.more_commits, "main isn't there either");
     desk.push(&offer.seen).unwrap();
 
     assert_eq!(
         git(elsewhere.path(), &["rev-parse", "feature"]),
         desk.computer.oid("feature")
     );
-    let branches = git(desk.remote.path(), &["branch", "--list", "feature"]);
-    assert_eq!(branches, "");
+    assert_eq!(desk.next(), api::WorkNext::default(), "it is there now");
+
+    git(
+        desk.root(),
+        &["commit", "--quiet", "--allow-empty", "-m", "One more"],
+    );
+    let before = desk.on_remote("feature");
+    let offer = desk.next().push.unwrap();
+    assert!(!offer.creates);
+    assert_eq!(subjects(&offer.commits), ["One more"]);
+    desk.push(&offer.seen).unwrap();
+    assert_eq!(desk.on_remote("feature"), before);
 }
 
 #[test]

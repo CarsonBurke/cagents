@@ -268,6 +268,9 @@ struct Destination {
     /// The one address Git sends it to, if there is one. It may hold what
     /// signs in there.
     address: Option<String>,
+    /// That isn't where the remote is fetched from, so what the remote is
+    /// known to have says nothing of it.
+    elsewhere: bool,
     /// The submodules the push would be refused for.
     unpushed_submodules: Vec<String>,
 }
@@ -422,7 +425,7 @@ impl<R: Repository + Change> Steps<'_, R> {
                 }
                 // Only what that remote is known to have stays behind: beside
                 // the branch's own commits, those of a base it lacks go too.
-                match self.unpublished(standing, &destination.remote, &head)? {
+                match self.unpublished(standing, &destination, &head)? {
                     Some(range) if range.merge_base == head => return Ok(Ok(None)),
                     Some(range) => (range.commits, range.more_commits),
                     None => (own.map(|range| range.commits).unwrap_or_default(), true),
@@ -430,10 +433,7 @@ impl<R: Repository + Change> Steps<'_, R> {
             }
         };
         let Some(address) = &destination.address else {
-            return Ok(Err(format!(
-                "{} doesn't push to one address. Push this branch from the computer.",
-                destination.remote
-            )));
+            return Ok(Err(several_addresses(&destination.remote)));
         };
         if !destination.unpushed_submodules.is_empty() {
             return Ok(Err(format!(
@@ -528,6 +528,9 @@ impl<R: Repository + Change> Steps<'_, R> {
                 .map(|record| record.oid.clone()),
             RemoteBranch::At(oid) => Some(oid),
             RemoteBranch::Absent => None,
+            RemoteBranch::Unanswered if preview.address.is_none() => {
+                return Ok(Err(several_addresses(&remote)));
+            }
             RemoteBranch::Unanswered => {
                 return Ok(Err(format!(
                     "{remote} didn't say whether it has this branch, so it can't be pushed now. \
@@ -541,18 +544,22 @@ impl<R: Repository + Change> Steps<'_, R> {
             branch,
             at,
             address: preview.address,
+            elsewhere: preview.elsewhere,
             unpushed_submodules: preview.unpushed_submodules,
         }))
     }
 
-    /// What `head` adds to the project's base as `remote` was last seen to
-    /// have it; `None` where that isn't known.
+    /// What `head` adds to the project's base as `destination` was last seen
+    /// to have it; `None` where that isn't known.
     fn unpublished(
         &mut self,
         standing: &Standing,
-        remote: &str,
+        destination: &Destination,
         head: &Oid,
     ) -> Result<Option<WorkRange>, api::Error> {
+        if destination.elsewhere {
+            return Ok(None);
+        }
         let remotes = &standing.snapshot.remotes;
         let Some(base) = self
             .reader
@@ -565,7 +572,7 @@ impl<R: Repository + Change> Steps<'_, R> {
         let refs = &standing.snapshot.remote_refs;
         let Some(base) = refs
             .iter()
-            .find(|record| record.remote == remote && record.branch == base)
+            .find(|record| record.remote == destination.remote && record.branch == base)
             .map(|record| record.oid.clone())
         else {
             return Ok(None);
@@ -1069,6 +1076,10 @@ impl<R: Repository + Change> Steps<'_, R> {
             }
         }
     }
+}
+
+fn several_addresses(remote: &str) -> String {
+    format!("{remote} doesn't push to one address. Push this branch from the computer.")
 }
 
 /// Where the branch goes: to the remote the configuration has it pushed to

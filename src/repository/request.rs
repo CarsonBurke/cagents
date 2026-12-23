@@ -644,6 +644,7 @@ mod tests {
             RepositoryReply::Push(PushOutcome::NotPushed { failure: process }),
             RepositoryReply::PushPreview(PushPreview {
                 address: Some("git@example.invalid:acme/shop".into()),
+                elsewhere: true,
                 branch: RemoteBranch::At(oid.clone()),
                 unpushed_submodules: vec!["lib".into()],
             }),

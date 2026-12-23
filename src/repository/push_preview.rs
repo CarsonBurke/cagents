@@ -12,6 +12,10 @@ pub struct PushPreview {
     /// are applied; `None` where there isn't exactly one. It may hold what
     /// signs in there.
     pub address: Option<String>,
+    /// None of the addresses it is sent to is the one the remote is fetched
+    /// from, so its tracking branches say nothing of what is there.
+    #[serde(default)]
+    pub elsewhere: bool,
     pub branch: RemoteBranch,
     /// The submodules at commits none of their remotes has, for which the
     /// configuration has Git refuse the push.
@@ -23,8 +27,8 @@ pub struct PushPreview {
 pub enum RemoteBranch {
     /// Its tracking branch says, or that there is none.
     Tracked,
-    /// Nothing here tracks it, as in a clone of a single branch, and the
-    /// remote says it is at this commit.
+    /// Nothing here tracks it, as in a clone of a single branch or where
+    /// pushes go elsewhere, and the remote says it is at this commit.
     At(Oid),
     /// Nothing here tracks it, and the remote says it has none.
     Absent,
@@ -63,19 +67,28 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let remote = request.target.remote();
         let destination = request.target.remote_side_ref()?;
         let _remote = self.checked_remote(worktree, remote, cancellation)?;
-        let address = self
+        let mut destinations = self
             .push_destinations(worktree, remote, cancellation)
-            .filter(|all| all.len() == 1)
-            .and_then(|mut all| all.pop());
+            .unwrap_or_default();
+        let source = self.fetch_address(worktree, remote, cancellation)?;
+        let elsewhere = !destinations
+            .iter()
+            .any(|address| same_place(address, &source));
+        let address = if destinations.len() == 1 {
+            destinations.pop()
+        } else {
+            None
+        };
         let fetched =
             self.config_values(worktree, &format!("remote.{remote}.fetch"), cancellation)?;
         let branch = match &address {
-            _ if tracks(&fetched, destination.as_str()) => RemoteBranch::Tracked,
+            _ if !elsewhere && tracks(&fetched, destination.as_str()) => RemoteBranch::Tracked,
             Some(address) => self.branch_at(worktree, address, &destination, cancellation),
             None => RemoteBranch::Unanswered,
         };
         Ok(PushPreview {
             address: address.and_then(|address| address.into_string().ok()),
+            elsewhere,
             branch,
             unpushed_submodules: self.unpushed_submodules(
                 worktree,
@@ -84,6 +97,19 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 cancellation,
             )?,
         })
+    }
+
+    /// The address `remote` is fetched from, once `insteadOf` is applied.
+    fn fetch_address(
+        &self,
+        worktree: &Path,
+        remote: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<OsString, RepositoryError> {
+        let command = self.git_read(worktree, ["remote", "get-url", "--", remote]);
+        let output = self.run_checked(&command, cancellation)?;
+        let address = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+        Ok(OsStr::from_bytes(address).to_owned())
     }
 
     /// Every value of `key`, in the order Git reads them.
@@ -217,6 +243,16 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     }
 }
 
+/// Whether two addresses of a remote name one place: they are written alike,
+/// or name one repository of GitHub's, as over HTTPS and SSH.
+fn same_place(one: &OsStr, other: &OsStr) -> bool {
+    let key = |address: &OsStr| crate::github::remote_repository_key(address.to_str()?);
+    one == other
+        || key(one)
+            .zip(key(other))
+            .is_some_and(|(one, other)| one.same_repository(&other))
+}
+
 /// Whether one of a remote's `fetched` refspecs keeps what it has as
 /// `reference` in a tracking branch.
 fn tracks(fetched: &[String], reference: &str) -> bool {
@@ -296,6 +332,21 @@ mod tests {
         ] {
             assert!(!tracked(untracked), "{untracked:?}");
         }
+    }
+
+    #[test]
+    fn a_repository_of_githubs_is_one_place_over_https_and_ssh() {
+        let same = |one: &str, other: &str| same_place(OsStr::new(one), OsStr::new(other));
+        assert!(same("/srv/shop.git", "/srv/shop.git"));
+        assert!(same(
+            "https://github.com/acme/shop.git",
+            "git@github.com:Acme/shop"
+        ));
+        assert!(!same(
+            "https://github.com/acme/shop.git",
+            "git@github.com:ada/shop.git"
+        ));
+        assert!(!same("/srv/shop.git", "/srv/fork.git"));
     }
 
     #[test]
