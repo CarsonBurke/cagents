@@ -1785,10 +1785,20 @@ agent has ended in a terminal pane continues in chat in that pane's place, as
 resume picker excludes SDK sessions, so use this picker for native Claude chats.
 Closing a pane does not delete its saved conversation.
 
+If the folder a Claude conversation ran in is gone, the conversation opens to
+read and names the folder. Put the folder back, then press **Resume
+conversation**.
+
 Saved Codex conversations reconnect to their retained owner when it exists.
 After a confirmed close, or a kernel boot change, the picker resumes the exact
 conversation from disk. Missing ownership evidence within the same boot keeps
 the conversation available and explains the refusal without starting a writer.
+
+A Claude or Codex chat that isn't connected, as after the computer restarts,
+still shows its saved conversation. Send a message to continue it: the chat
+connects first, then the message goes, once. If it can't connect, the message
+stays in the composer and a card says why. Conversations with other agents
+appear once they connect.
 
 ### Resume from the command line
 
@@ -1926,6 +1936,15 @@ image bytes, original filenames or private source paths. Omit `--device`, or
 use `--device local`; the command always addresses this physical device.
 Provider history that does not retain verifiable image data cannot reconstruct
 a trusted reference from its label alone.
+
+## When a reply fails
+
+A card in the conversation says what went wrong and what was kept. **Try
+again** sends your message again if the agent did nothing for it. If it had
+begun, **Try again** asks it to check what it did, then carry on without
+repeating it. Either request appears in the conversation as your message. While
+the composer holds a draft, the card leaves **Try again** out: sending the
+draft continues the conversation.
 
 ## Messages, branches, and child agents
 

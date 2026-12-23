@@ -2525,7 +2525,10 @@ mod tests {
     #[test]
     fn sending_a_draft_that_cannot_go_while_dictating_says_why_and_keeps_the_words() {
         let (mut app, card, target) = dictating("Hello", 5);
-        app.chat_runtime_mut(target).unwrap().disconnected = true;
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.disconnected = true;
+        // Without a conversation to go back to, sending can't connect it.
+        runtime.session.launch.session_id = None;
         let said = |app: &Cagents| {
             super::super::tests::chat_runtime(app, card)
                 .composer_note()

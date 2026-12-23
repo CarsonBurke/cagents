@@ -3761,6 +3761,7 @@ impl Cagents {
                 recovery: None,
                 disconnect: None,
                 upgrade_committed: false,
+                upgrade_unsaved: false,
                 resume_committed: false,
                 shared_attachment: shared_attachment.clone(),
                 reopening_admission: None,

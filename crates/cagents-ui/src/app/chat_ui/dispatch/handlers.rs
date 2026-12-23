@@ -180,6 +180,9 @@ impl Cagents {
     }
 
     pub(super) fn handle_chat_wake(&mut self, target: Target, wake: Wake) -> Task<Message> {
+        if let Some(task) = self.saved_view_woke(target, &wake) {
+            return task;
+        }
         let wake = match wake {
             Wake::CompletedQueue {
                 source,
@@ -709,7 +712,7 @@ impl Cagents {
         if runtime.is_draft() {
             return self.route_chat_draft(target);
         }
-        if runtime.can_send_after_idle_resume() {
+        if runtime.can_send_after_idle_resume() || runtime.sends_by_reconnecting() {
             let revision = runtime.revision;
             return self.wake_parked_chat(target, IdleResumeAction::Submit { revision, mode });
         }
