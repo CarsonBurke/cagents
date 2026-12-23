@@ -920,8 +920,14 @@ fn the_selected_work_whose_agents_stopped_is_marked_as_done() {
 
 /// A page on `candidate`, read once.
 fn page_on(candidate: Candidate, events: Vec<Event>) -> State {
-    let id = candidate.id;
     let mut state = listed(vec![candidate.clone()]);
+    show(&mut state, candidate, events);
+    state
+}
+
+/// Opens `candidate`'s page in `state` and answers its read.
+fn show(state: &mut State, candidate: Candidate, events: Vec<Event>) {
+    let id = candidate.id;
     let ticket = state
         .open_page(id)
         .into_iter()
@@ -943,7 +949,6 @@ fn page_on(candidate: Candidate, events: Vec<Event>) -> State {
             revision: None,
         }))),
     )));
-    state
 }
 
 fn write(state: &mut State, text: &str) {
@@ -1479,11 +1484,11 @@ fn feedback_nobody_heard_the_end_of_is_settled_by_the_timeline() {
     // same request.
     for again in [page::Action::Retry, page::Action::Send] {
         let mut back = State::with_unsent_feedback(saved.clone());
-        back.open_page(first.id);
+        show(&mut back, first.clone(), Vec::new());
         assert_eq!(sent(&back.update(Action::Page(again))), outgoing);
     }
     let mut back = State::with_unsent_feedback(saved.clone());
-    back.open_page(first.id);
+    show(&mut back, first.clone(), Vec::new());
     write(&mut back, "And that one. ");
     let other = sent(&back.update(Action::Page(page::Action::Send)));
     assert_ne!(other.id, outgoing.id, "other words are another request");
