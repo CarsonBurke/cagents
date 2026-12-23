@@ -62,7 +62,7 @@ Unsupported schema versions and malformed TOML are
 errors. A file that fails to load is reported when the
 app starts. That session then runs on defaults and does not write the file, so
 your file is not overwritten. To replace a broken file from the app, use
-**Reset all settings**.
+**Reset all settings** at the end of Settings → About.
 
 Each window reads the file when it opens. A save re-reads the file and writes
 only the fields that window changed since its last save, so several windows can

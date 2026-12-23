@@ -806,7 +806,28 @@ fn settings_category_controls<'a>(
                 )
                 .keywords("automatic checks check_for_updates"),
             );
-            vec![settings_group("", "", fields)]
+fields.push(                    toggle(
+                        SettingsField::RelaunchAgentsOnUpgrade,
+                        "cagents can’t always continue an agent in a terminal by itself. The update then stops it and shows a list of its past chats to pick yours from. When off, cagents won’t update while one is open.",
+                        draft.relaunch_agents_on_upgrade,
+                    )
+                    .keywords("general relaunch unresumable agents on upgrade upgrades unresumable_agents relaunch_agents_on_upgrade"));
+vec![settings_group("", "", fields),            settings_group(
+                "",
+                "",
+                vec![
+                    setting_field(
+                        "Reset all settings",
+                        "Your chats, channels and accounts stay.",
+                        ui_controls::button::destructive("Reset…")
+                            .name("Reset all settings")
+                            .id(widget::Id::new("settings.reset"))
+                            .on_press(Action::ResetSettings)
+                            .into(),
+                    )
+                    .keywords("general restore default preferences"),
+                ],
+            )]
         }
         SettingsCategory::Accounts => {
             let mut settings: Vec<Setting<'a, Action>> = context
@@ -968,7 +989,7 @@ fn settings_category_controls<'a>(
                     vec![
                         toggle(
                             SettingsField::SendProblemsBack,
-                            "When a pull request you handed over conflicts with its base branch, fails a check or is refused by a reviewer, its agent is told and carries on. This counts against your usage limit. You hand work over by starting an agent with `cagents agent spawn` or from your phone, not by starting a chat in this window.",
+                            "When it conflicts, fails a check or is refused by a reviewer. Counts against your usage limit. Only for work started from the command line or your phone.",
                             draft.send_problems_back,
                         )
                         .keywords("PR merge conflict failed check CI review changes requested send_problems_back"),
@@ -990,7 +1011,7 @@ fn settings_category_controls<'a>(
                     })
                     .collect(),
             )
-            .keywords("confirmations confirm don't ask again"),
+            .keywords("general confirmations confirm don't ask again"),
             settings_group(
                 "When this computer restarts",
                 "",
@@ -1002,51 +1023,8 @@ fn settings_category_controls<'a>(
                     )
                     .keywords("resume sessions when this computer starts restarts reboot boot headless resume_sessions_after_reboot"),
                 ],
-            ),
-            settings_group(
-                "Updates",
-                "",
-                vec![
-                    toggle(
-                        SettingsField::RelaunchAgentsOnUpgrade,
-                        "cagents can’t always continue an agent in a terminal by itself. The update then stops it and shows a list of its past chats to pick yours from. When off, cagents won’t update while one is open.",
-                        draft.relaunch_agents_on_upgrade,
-                    )
-                    .keywords("relaunch unresumable agents on upgrade upgrades unresumable_agents relaunch_agents_on_upgrade"),
-                ],
-            ),
-            settings_group(
-                "Hidden panes",
-                "",
-                vec![
-                    setting_amount(
-                        "More of them show at once, and use more memory.",
-                        &draft.max_hot_cards,
-                        "panes",
-                        SettingsField::MaxHotCards,
-                        invalid,
-                    )
-                    .keywords("maximum hot panes max_hot_cards"),
-                    hibernation_setting(&draft.hibernation_delay_ms),
-                ],
             )
-            .keywords("performance background"),
-            settings_group(
-                "",
-                "",
-                vec![
-                    setting_field(
-                        "Reset all settings",
-                        "Your chats, channels and accounts stay.",
-                        ui_controls::button::destructive("Reset…")
-                            .name("Reset all settings")
-                            .id(widget::Id::new("settings.reset"))
-                            .on_press(Action::ResetSettings)
-                            .into(),
-                    )
-                    .keywords("restore default preferences"),
-                ],
-            ),
+            .keywords("general"),
         ],
         SettingsCategory::NativeChat => {
             let messages = settings_group(
@@ -1300,6 +1278,22 @@ fn settings_category_controls<'a>(
                 ],
             )
             .keywords("workspace layout"),
+            settings_group(
+                "Hidden panes",
+                "",
+                vec![
+                    setting_amount(
+                        "More of them show at once, and use more memory.",
+                        &draft.max_hot_cards,
+                        "panes",
+                        SettingsField::MaxHotCards,
+                        invalid,
+                    )
+                    .keywords("maximum hot panes max_hot_cards"),
+                    hibernation_setting(&draft.hibernation_delay_ms),
+                ],
+            )
+            .keywords("general performance background"),
         ],
         SettingsCategory::Terminal => vec![
             settings_group(
@@ -3631,6 +3625,44 @@ mod keyboard_table_tests {
         }
     }
 
+    /// "Closing & restarting" was "General" and held more. The old name still
+    /// finds all it held, wherever it is now.
+    #[test]
+    fn general_finds_every_setting_it_held() {
+        use settings::Confirmation;
+        let held = Confirmation::ALL
+            .map(|kind| SettingsField::Confirm(kind).label())
+            .into_iter()
+            .chain([
+                SettingsField::ResumeSessionsAfterReboot.label(),
+                SettingsField::RelaunchAgentsOnUpgrade.label(),
+                SettingsField::MaxHotCards.label(),
+                SettingsField::HibernationDelayMs.label(),
+                "Reset all settings",
+            ]);
+        for query in ["General", "general"] {
+            let found = announced(
+                SettingsCategory::Appearance,
+                query,
+                DictationSettings::default(),
+            );
+            for label in held.clone() {
+                assert!(
+                    found.iter().any(|control| control.name.contains(label)),
+                    "{query:?} no longer finds {label:?}: {found:#?}"
+                );
+            }
+        }
+    }
+
+    /// About ends with the reset, below everything it would undo.
+    #[test]
+    fn the_reset_ends_about() {
+        let about = announced(SettingsCategory::About, "", DictationSettings::default());
+        let last = about.last().expect("About has controls");
+        assert_eq!(last.name, "Reset all settings");
+    }
+
     /// Every control of a setting is on the page its category names, so a
     /// refused value is marked beside the page that holds it.
     #[test]
@@ -3692,9 +3724,8 @@ mod keyboard_table_tests {
         for (category, shown) in [
             (
                 SettingsCategory::Appearance,
-                vec!["55% of the window", "Nord"],
+                vec!["55% of the window", "Nord", "72", "12.345 seconds"],
             ),
-            (SettingsCategory::General, vec!["72", "12.345 seconds"]),
             (
                 SettingsCategory::Terminal,
                 vec!["Fira Code", "15.5 px", "140%", "5 px", "110%"],

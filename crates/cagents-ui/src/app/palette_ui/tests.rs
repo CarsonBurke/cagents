@@ -1202,6 +1202,8 @@ fn what_is_typed_finds_what_it_means_first() {
         ("settings keyboard", "Settings: Keyboard"),
         ("notif", "Settings: Notifications"),
         ("version", "Settings: About"),
+        ("general", "Settings: Closing & restarting"),
+        ("settings general", "Settings: Closing & restarting"),
         ("terminal", "New terminal"),
         ("term", "New terminal"),
         ("newterm", "New terminal"),

@@ -246,7 +246,13 @@ fn command_names(command: Command) -> &'static [&'static str] {
 /// one it names.
 fn page_names(page: SettingsCategory) -> &'static [&'static str] {
     match page {
-        SettingsCategory::General => &["settings", "preferences", "confirmations"],
+        SettingsCategory::General => &[
+            "settings",
+            "general",
+            "preferences",
+            "confirmations",
+            "ask before",
+        ],
         SettingsCategory::Notifications => &["settings", "alerts", "sounds"],
         SettingsCategory::Appearance => &[
             "settings",
@@ -267,6 +273,12 @@ fn page_names(page: SettingsCategory) -> &'static [&'static str] {
         SettingsCategory::Accounts => &["settings", "default account"],
         SettingsCategory::Projects => &["settings", "worktrees", "source control"],
         SettingsCategory::Experimental => &["settings", "experiments"],
-        SettingsCategory::About => &["settings", "version", "updates", "release notes"],
+        SettingsCategory::About => &[
+            "settings",
+            "version",
+            "updates",
+            "release notes",
+            "reset settings",
+        ],
     }
 }

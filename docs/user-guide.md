@@ -1870,7 +1870,7 @@ resumes from its pane in the app.
 ### Resume by itself after a restart
 
 To have this happen by itself, turn on **Reopen chats and agents**
-under **Settings → General → When this computer restarts**
+under **Settings → Closing & restarting → When this computer restarts**
 (`resume_sessions_after_reboot = true` in `settings.toml`). It applies to the
 computer the window runs on. For another computer, such as one no one logs in
 to, run `cagents daemon boot enable --resume-sessions` there, for example over
@@ -2539,7 +2539,7 @@ preserving the original line wrapping and column coordinates.
   does for a running agent, with Close focused; Cancel or Escape keeps the pane. The close button and
   `Ctrl+W` follow the same rule. The decision uses the process tree, not prompt
   instrumentation, so a shell builtin with no child process closes without
-  asking. **Don't ask again** turns confirmation off; Settings → General →
+  asking. **Don't ask again** turns confirmation off; Settings → Closing & restarting →
   **Closing a terminal that is running something** turns it back on.
 - Every close, confirmed or not, first rechecks the terminal's identity with
   the daemon. A finished pane closes at once even when the daemon can't be
