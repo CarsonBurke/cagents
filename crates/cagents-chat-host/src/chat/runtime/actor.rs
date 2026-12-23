@@ -816,7 +816,7 @@ impl Actor {
                     Ok(n) => {
                         self.poke_scope();
                         for byte in &buffer[..n] {
-                            if self.stderr.len() == 16384 {
+                            if self.stderr.len() == super::execution::STDERR_KEPT {
                                 self.stderr.pop_front();
                             }
                             self.stderr.push_back(*byte);

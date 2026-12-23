@@ -6883,6 +6883,74 @@ sys.stdin.read()
     assert!(handle.failure().is_none());
 }
 
+#[test]
+fn a_claude_crash_after_many_tool_calls_fails_its_run() {
+    use crate::agent_execution::{ProviderExit, State, Update as RunUpdate};
+
+    for (ending, exit) in [
+        ("sys.exit(3)", ProviderExit::Status(3)),
+        (
+            "import os, signal\nos.kill(os.getpid(), signal.SIGKILL)",
+            ProviderExit::Signal(libc::SIGKILL),
+        ),
+    ] {
+        let (send, receive) = crossbeam_channel::unbounded();
+        let (_directory, handle) = claude_pipe_with_updates(
+            &format!(
+                r#"def send(frame): print(json.dumps(frame), flush=True)
+send({{'type': 'control_response', 'response': {{'subtype': 'success',
+      'request_id': request['request_id'], 'response': {{}}}}}})
+assert json.loads(sys.stdin.readline())['type'] == 'user'
+print('fixture: going down', file=sys.stderr, flush=True)
+for call in range(300):
+    send({{'type': 'assistant', 'uuid': f'call-{{call}}', 'message': {{'id': f'message-{{call}}',
+          'role': 'assistant', 'content': [{{'type': 'tool_use', 'id': f'tool-{{call}}',
+          'name': 'Bash', 'input': {{'command': 'true'}}}}]}}}})
+    send({{'type': 'user', 'uuid': f'result-{{call}}', 'message': {{'role': 'user',
+          'content': [{{'type': 'tool_result', 'tool_use_id': f'tool-{{call}}', 'content': 'ok'}}]}}}})
+send({{'type': 'assistant', 'uuid': 'answer', 'message': {{'id': 'answer',
+      'role': 'assistant', 'content': [{{'type': 'text', 'text': 'All done.'}}]}}}})
+{ending}
+"#
+            ),
+            move |update| {
+                if let Update::Execution {
+                    run,
+                    update: RunUpdate::Finished { state, result },
+                } = update
+                {
+                    let _ = send.send((run, state, result));
+                }
+            },
+        );
+        until(&handle, |snapshot| snapshot.ready);
+        let run = crate::model::RunId::new();
+        handle
+            .command_for_run(
+                run,
+                Command::Prompt {
+                    text: "Work through the calls".into(),
+                    attachments: Vec::new(),
+                    mode: crate::chat::PromptMode::Send,
+                },
+            )
+            .unwrap();
+        let (finished, state, result) = receive
+            .recv_timeout(crate::test_timing::EVENTUALLY)
+            .unwrap();
+        handle.close().unwrap();
+        assert_eq!((finished, state), (run, State::Failed));
+        assert_eq!(
+            result.diagnostic,
+            Some(format!(
+                "{}. Its last error output: fixture: going down",
+                exit.diagnostic()
+            ))
+        );
+        assert!(receive.try_recv().is_err(), "a run has one outcome");
+    }
+}
+
 // A visible conversation's automatic context request is expendable. A
 // provider that exits leaving a prompt unread has lost input (#3888).
 #[test]
@@ -10022,7 +10090,9 @@ with socket.socket(socket.AF_UNIX) as release:
     assert_eq!(state, State::Failed);
     assert_eq!(
         result.diagnostic.as_deref(),
-        Some("The provider exited with status 7 before reporting this prompt's final result")
+        Some(
+            "The provider exited with status 7 before reporting this prompt's final result. Its last error output: last provider diagnostic"
+        )
     );
     let snapshot = until(&handle, |snapshot| snapshot.exited);
     assert_eq!(

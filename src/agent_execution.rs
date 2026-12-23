@@ -842,6 +842,56 @@ impl State {
     }
 }
 
+/// How a provider ended that failed before its prompt's final result. The
+/// run's diagnostic opens with it, in words [`ProviderExit::said_in`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderExit {
+    Status(i32),
+    Signal(i32),
+}
+
+const EXITED_WITH_STATUS: &str = "The provider exited with status ";
+const TERMINATED_BY_SIGNAL: &str = "The provider was terminated by signal ";
+
+impl ProviderExit {
+    /// `None` when the provider exited cleanly.
+    pub fn of(status: std::process::ExitStatus) -> Option<Self> {
+        use std::os::unix::process::ExitStatusExt;
+        match status.code() {
+            Some(0) => None,
+            Some(code) => Some(Self::Status(code)),
+            None => status.signal().map(Self::Signal),
+        }
+    }
+
+    pub fn diagnostic(self) -> String {
+        let (ended, number) = match self {
+            Self::Status(code) => (EXITED_WITH_STATUS, code),
+            Self::Signal(signal) => (TERMINATED_BY_SIGNAL, signal),
+        };
+        format!("{ended}{number} before reporting this prompt's final result")
+    }
+
+    pub fn said_in(diagnostic: &str) -> Option<Self> {
+        let number = |ended: &str| -> Option<i32> {
+            let (number, _) = diagnostic.strip_prefix(ended)?.split_once(' ')?;
+            number.parse().ok()
+        };
+        number(EXITED_WITH_STATUS)
+            .map(Self::Status)
+            .or_else(|| number(TERMINATED_BY_SIGNAL).map(Self::Signal))
+    }
+}
+
+impl std::fmt::Display for ProviderExit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Status(code) => write!(formatter, "exit {code}"),
+            Self::Signal(signal) => write!(formatter, "signal {signal}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResultSummary {
     pub text: String,
@@ -1405,6 +1455,23 @@ mod tests {
         assert!(!State::Accepted.wait_ready());
         assert!(!State::Running.wait_ready());
         assert!(State::Interrupted.is_terminal());
+    }
+
+    #[test]
+    fn a_diagnostic_says_how_its_provider_ended() {
+        use std::os::unix::process::ExitStatusExt;
+        let exit = |raw| ProviderExit::of(std::process::ExitStatus::from_raw(raw));
+        assert_eq!(exit(0), None);
+        for (raw, expected, words) in [
+            (3 << 8, ProviderExit::Status(3), "exit 3"),
+            (9, ProviderExit::Signal(9), "signal 9"),
+        ] {
+            assert_eq!(exit(raw), Some(expected));
+            assert_eq!(expected.to_string(), words);
+            let diagnostic = format!("{}. And more", expected.diagnostic());
+            assert_eq!(ProviderExit::said_in(&diagnostic), Some(expected));
+        }
+        assert_eq!(ProviderExit::said_in("You've hit your limit"), None);
     }
 
     #[test]

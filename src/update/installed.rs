@@ -1681,6 +1681,7 @@ fn observe_installed_source(
         ));
     }
     let daemon = client.upgrade_impact(policy)?;
+    let running_commands = client.running_commands(&daemon);
     if Some(&daemon.capability.proof) != source.proof.as_ref() {
         return Err(invalid(
             "Update impact belongs to a different installed source",
@@ -1708,7 +1709,10 @@ fn observe_installed_source(
         windows: 0,
         stopped: Vec::new(),
         stopped_windows: Vec::new(),
-        labels: Default::default(),
+        labels: super::source_inspection::ReviewInventory {
+            running_commands,
+            ..Default::default()
+        },
         editors: crate::install_guard::editor_companions(),
         candidate: staged.identity.clone(),
         replaces_daemon: true,

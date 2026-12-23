@@ -625,6 +625,10 @@ struct Acp {
     prefer_loaded_model: bool,
     stage: Stage,
     next_request: u64,
+    /// Tells this process's turns from those of one before it in the same
+    /// conversation, whose requests were numbered from the start too. A
+    /// finish named as an earlier one was is taken for it and not announced.
+    process_tag: String,
     pending: HashMap<u64, Pending>,
     session: Option<String>,
     list_titles: bool,
@@ -740,6 +744,7 @@ impl Acp {
             prefer_loaded_model: false,
             stage: Stage::Initializing,
             next_request: 0,
+            process_tag: uuid::Uuid::new_v4().simple().to_string(),
             pending: HashMap::new(),
             session: None,
             list_titles: false,
@@ -1675,7 +1680,7 @@ impl Acp {
             observed_steer: None,
             latest_result: None,
             queue_blocked_at: None,
-            key: format!("acp-prompt:{}:{id}", self.session_id()),
+            key: format!("acp-prompt:{}:{}:{id}", self.session_id(), self.process_tag),
             phase: TurnPhase::Working,
             run: None,
             command: false,
