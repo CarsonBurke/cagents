@@ -573,12 +573,18 @@ fn caller_run_limits(
     origin: &Origin,
     mut limits: Limits,
 ) -> Result<Limits, String> {
-    if let Origin::Automation { id } = origin {
-        limits.per_caller = limits.per_caller.min(MAX_CHILDREN);
-        // The runs that fill the total may themselves wait on the prompts it
-        // answers, and would then keep it waiting for good.
-        if super::super::automation_prompts::answers_prompts(db, *id)? {
-            limits.total = usize::MAX;
+    match origin {
+        // A caller's own limit is there for what starts agents by itself. A
+        // person who hands over ten things means all ten.
+        Origin::User => limits.per_caller = usize::MAX,
+        Origin::Child { .. } | Origin::Browser => {}
+        Origin::Automation { id } => {
+            limits.per_caller = limits.per_caller.min(MAX_CHILDREN);
+            // The runs that fill the total may themselves wait on the prompts
+            // it answers, and would then keep it waiting for good.
+            if super::super::automation_prompts::answers_prompts(db, *id)? {
+                limits.total = usize::MAX;
+            }
         }
     }
     Ok(limits)

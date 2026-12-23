@@ -434,7 +434,7 @@ fn title(member: &Member, provider: Provider, window: &Window) -> String {
         .filter(|title| !title.is_empty() && Some(*title) != channel)
         .cloned()
         .unwrap_or_else(|| match session.surface {
-            Surface::Chat => provider.chat_title().to_owned(),
+            Surface::Chat => crate::workspace_model::NEW_CHAT.to_owned(),
             Surface::Terminal => format!("{} in a terminal", provider.label()),
         })
 }
