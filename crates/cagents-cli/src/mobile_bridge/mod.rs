@@ -33,6 +33,7 @@ mod partials;
 mod presence;
 mod publish;
 mod push;
+mod sent;
 mod terminal;
 mod terminal_history;
 mod translate;
@@ -76,6 +77,9 @@ const MAX_BOARD_READS: usize = 4;
 /// How many reads of accounts, and of how conversations that ran out of
 /// usage go on, one phone may have under way at once.
 const MAX_USAGE_READS: usize = 4;
+
+/// How many messages whose answers were lost one phone may ask after at once.
+const MAX_OUTCOME_READS: usize = 4;
 
 /// How many lines may wait for the phone before conversations stop reading
 /// new publications. A slow link then gets fewer, larger updates rather than
@@ -285,12 +289,16 @@ fn serve(
             .map_err(|error| format!("Could not register the phone connection: {error}"))?;
     }
     let offer = push::Offer::new();
-    outbox.send(api::ServerLine::Welcome(welcome(
+    let mut welcome = welcome(
         api_version,
         scope,
         offer.as_ref().map(push::Offer::welcome),
         Daemon::of(&control),
-    )));
+    );
+    if welcome.features.contains(&api::Feature::MessageKeys) {
+        welcome.service = sent::service(control.proof());
+    }
+    outbox.send(api::ServerLine::Welcome(welcome));
     let mut bridge = Bridge::new(socket.to_owned(), scope, control, outbox.clone(), offer);
     bridge.files = files::Files::new(files);
     loop {
@@ -438,6 +446,8 @@ struct Daemon {
     limit_waits: bool,
     /// It stores files sent to it in parts.
     stages_files: bool,
+    /// It says what became of a message whose answer was lost.
+    tells_what_was_sent: bool,
 }
 
 impl Daemon {
@@ -447,6 +457,7 @@ impl Daemon {
             continues_saved: control.continues_saved_conversations(),
             limit_waits: control.tells_limit_waits(),
             stages_files: control.stages_files(),
+            tells_what_was_sent: control.tells_what_was_sent(),
         }
     }
 }
@@ -454,8 +465,9 @@ impl Daemon {
 /// The welcome, offering [`api::Feature::PushWake`] only with this
 /// computer's VAPID key to name, without which a phone couldn't subscribe,
 /// and [`api::Feature::AnswerUnwatched`], [`api::Feature::History`],
-/// [`api::Feature::LimitWaits`], [`api::Feature::AttachFiles`] and
-/// [`api::Feature::ResumeUploads`] only when the daemon serves them. What `scope` doesn't allow is withheld.
+/// [`api::Feature::LimitWaits`], [`api::Feature::AttachFiles`],
+/// [`api::Feature::ResumeUploads`] and [`api::Feature::MessageKeys`] only when
+/// the daemon serves them. What `scope` doesn't allow is withheld.
 fn welcome(
     api_version: u32,
     scope: Scope,
@@ -478,6 +490,9 @@ fn welcome(
         features.push(api::Feature::AttachFiles);
         features.push(api::Feature::ResumeUploads);
     }
+    if daemon.tells_what_was_sent {
+        features.push(api::Feature::MessageKeys);
+    }
     if push.is_some() {
         features.push(api::Feature::PushWake);
     }
@@ -489,6 +504,7 @@ fn welcome(
         features,
         push,
         withheld,
+        service: None,
     }
 }
 
@@ -804,6 +820,8 @@ struct Bridge {
     usage_slots: Arc<()>,
     /// Held while a conversation is told how to go on.
     limit_slot: Arc<()>,
+    /// Held by each question after a message whose answer was lost.
+    outcome_slots: Arc<()>,
     searches: Arc<Mutex<Searches>>,
     /// The person's settings, read for each start.
     settings: work::LoadSettings,
@@ -878,6 +896,7 @@ impl Bridge {
             publish_slot: Arc::new(()),
             usage_slots: Arc::new(()),
             limit_slot: Arc::new(()),
+            outcome_slots: Arc::new(()),
             searches: Arc::default(),
             settings: work::installation_settings(),
             detail: Arc::default(),
@@ -1126,6 +1145,7 @@ impl Bridge {
                 name,
                 png_base64,
                 mode,
+                key,
             } => self.send_attached(
                 id,
                 session,
@@ -1133,13 +1153,23 @@ impl Bridge {
                 vec![api::ImageUpload { name, png_base64 }],
                 files::Taken::default(),
                 mode,
+                key,
             ),
             api::Call::SendImages {
                 session,
                 text,
                 images,
                 mode,
-            } => self.send_attached(id, session, text, images, files::Taken::default(), mode),
+                key,
+            } => self.send_attached(
+                id,
+                session,
+                text,
+                images,
+                files::Taken::default(),
+                mode,
+                key,
+            ),
             api::Call::StageFile(part) => {
                 let daemon = self.welcomed();
                 self.files
@@ -1164,28 +1194,38 @@ impl Bridge {
                 images,
                 files,
                 mode,
+                key,
             } => {
                 let files = self.files.take(&files).map_err(Failure::Refused)?;
-                self.send_attached(id, session, text, images, files, mode)
+                self.send_attached(id, session, text, images, files, mode, key)
+            }
+            api::Call::MessageOutcome { key, service } => {
+                let question = sent::question(&key, &service).map_err(Failure::Refused)?;
+                let slot = Slot::take(
+                    &self.outcome_slots,
+                    MAX_OUTCOME_READS,
+                    "The computer is still finding out about other messages; try again shortly.",
+                )?;
+                self.apart(id, "mobile-outcome", slot, move |control, _| {
+                    sent::ask(control, question)
+                })
             }
             api::Call::Send {
                 session,
                 text,
                 mode,
+                key,
             } => {
                 if text.trim().is_empty() {
                     return Err(Failure::Refused(bad_request("The message is empty.")));
                 }
-                let mode = prompt_mode(mode)?;
-                self.command(
-                    id,
-                    &session,
-                    chat::Command::Prompt {
-                        text,
-                        attachments: Vec::new(),
-                        mode,
-                    },
-                )
+                let command = chat::Command::Prompt {
+                    text,
+                    attachments: Vec::new(),
+                    mode: prompt_mode(mode)?,
+                };
+                let key = sent::key(key.as_deref()).map_err(Failure::Refused)?;
+                self.to_conversation(&session, conversation::Command::Chat { id, command, key })
             }
             api::Call::Interrupt { session } => {
                 self.command(id, &session, chat::Command::Interrupt)
@@ -1364,11 +1404,13 @@ impl Bridge {
 
     /// Send `command` to a watched conversation; its watch answers.
     fn command(&self, id: u64, session: &str, command: chat::Command) -> Result<Answered, Failure> {
-        self.to_conversation(session, conversation::Command::Chat { id, command })
+        let key = None;
+        self.to_conversation(session, conversation::Command::Chat { id, command, key })
     }
 
     /// Send a message with `images`, which are stored first, and `files` to a
     /// watched conversation, which answers; see [`details::upload`].
+    #[allow(clippy::too_many_arguments)]
     fn send_attached(
         &self,
         id: u64,
@@ -1377,7 +1419,9 @@ impl Bridge {
         images: Vec<api::ImageUpload>,
         files: files::Taken,
         mode: api::SendMode,
+        key: Option<String>,
     ) -> Result<Answered, Failure> {
+        let key = sent::key(key.as_deref()).map_err(Failure::Refused)?;
         if mode == api::SendMode::Unknown {
             return Err(Failure::Refused(bad_request(
                 "This computer doesn't support that way of sending.",
@@ -1400,6 +1444,7 @@ impl Bridge {
                 images,
                 files,
                 mode,
+                key,
                 slot: self.upload_slot.clone(),
             },
         )

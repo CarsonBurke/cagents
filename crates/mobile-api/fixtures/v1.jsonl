@@ -155,3 +155,7 @@
 {"direction":"client","message":{"id":93,"op":"file.resume","params":{"name":"build.log","sha256":"7ba4c6a4bc4d2b0cb0b1f5b2a62ae0ff6b8e0f3ab8e1f3bb1c1e1c1b7e3f9a55","total":11,"upload":"5b1c7d52-3f0e-4c1a-9a55-0d6f4b7f2f10"},"type":"request"},"name":"file.resume"}
 {"direction":"server","message":{"id":93,"received":6,"type":"ok"},"name":"ok received"}
 {"direction":"server","message":{"api":1,"conversation_details":true,"features":["conversation_details","attach_files","resume_uploads"],"host":"desktop","server_version":"0.4.0","type":"welcome"},"name":"welcome resume uploads"}
+{"direction":"client","message":{"id":94,"op":"conversation.send","params":{"key":"0d5f5a63-52d1-4f6c-8f8e-6f3d3c0a7b11","mode":"send","session":"8d4f2a8e-3c55-4b8e-9d2a-1f0c6b7e5a10","text":"Run the tests"},"type":"request"},"name":"conversation.send keyed"}
+{"direction":"client","message":{"id":95,"op":"message.outcome","params":{"key":"0d5f5a63-52d1-4f6c-8f8e-6f3d3c0a7b11","service":"service"},"type":"request"},"name":"message.outcome"}
+{"direction":"server","message":{"id":95,"message":"not_sent","type":"ok"},"name":"ok message"}
+{"direction":"server","message":{"api":1,"conversation_details":true,"features":["conversation_details","message_keys"],"host":"desktop","server_version":"0.4.0","service":"service","type":"welcome"},"name":"welcome message keys"}

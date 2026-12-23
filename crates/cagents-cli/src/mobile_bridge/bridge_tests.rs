@@ -13,6 +13,7 @@ const CURRENT: Daemon = Daemon {
     continues_saved: true,
     limit_waits: true,
     stages_files: true,
+    tells_what_was_sent: true,
 };
 
 fn hello(api_min: u32, api_max: u32) -> api::Hello {
@@ -85,6 +86,7 @@ fn a_phone_from_before_features_still_connects_and_keeps_its_details() {
             "limit_waits",
             "attach_files",
             "resume_uploads",
+            "message_keys",
         ])
     );
 }
@@ -114,6 +116,7 @@ fn every_advertised_feature_is_named_and_the_legacy_flag_agrees() {
     assert!(welcome.features.contains(&api::Feature::AttachFiles));
     assert!(!bare.features.contains(&api::Feature::AttachFiles));
     assert!(!bare.features.contains(&api::Feature::ResumeUploads));
+    assert!(!bare.features.contains(&api::Feature::MessageKeys));
     assert!(!welcome.features.contains(&api::Feature::Unknown));
     let mut unique = welcome.features.clone();
     unique.sort();
@@ -217,6 +220,7 @@ fn a_request_parses_with_its_parameters_and_defaults() {
                 session: "s".into(),
                 text: "hi".into(),
                 mode: api::SendMode::Send,
+                key: None,
             },
         }
     );
