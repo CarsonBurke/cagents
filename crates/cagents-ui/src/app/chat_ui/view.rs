@@ -245,6 +245,11 @@ pub(super) fn attachment_tile_id(card: CardId, index: usize) -> iced::widget::Id
     card_control_id(card, &format!("chat-attachment-{index}"))
 }
 
+/// The keyboard's stop on the draft's `index`th quote.
+pub(super) fn quote_tile_id(card: CardId, index: usize) -> iced::widget::Id {
+    card_control_id(card, &format!("chat-quote-{index}"))
+}
+
 /// The keyboard's stop on the `occurrence`th chip of the image whose
 /// reference is numbered `reference`, standing in the draft's text. It
 /// follows the image rather than its place among the attachments, so a chip
@@ -326,6 +331,73 @@ fn file_chip_face<'a>(name: &str, trailing: f32) -> widget::Container<'a, Messag
     .padding(iced::Padding::from([0.0, step::GAP_S]).right(trailing))
     .height(Length::Fixed(ATTACHMENT_CHIP))
     .align_y(iced::alignment::Vertical::Center)
+}
+
+/// Quoted lines, folded: a glyph, the file, which lines and of what, and
+/// whether they are shown. `trailing` is the room kept at its end, as for the
+/// composer's ×.
+fn quote_chip_face<'a>(
+    quote: &quotes::Quote,
+    open: bool,
+    trailing: f32,
+) -> widget::Container<'a, Message, cosmic::Theme> {
+    // A long path keeps its end, which names the file.
+    let path = quote.path();
+    let path = match path.char_indices().rev().nth(ATTACHMENT_NAME_LIMIT - 1) {
+        Some((start, _)) if start > 0 => format!("…{}", &path[start..]),
+        _ => path.to_owned(),
+    };
+    let chevron = if open {
+        Icon::ChevronDown
+    } else {
+        Icon::ChevronRight
+    };
+    widget::container(
+        widget::row::with_children(vec![
+            crate::ui_controls::passive_icon(Icon::Diff, design::ROW_ICON_SIZE),
+            design::caption(path)
+                .font(design::transcript_name_font())
+                .class(cosmic::theme::Text::Default)
+                .wrapping(iced::widget::text::Wrapping::None)
+                .into(),
+            crate::ui_controls::FadeText::caption(quote.place())
+                .limit(ATTACHMENT_NAME_LIMIT)
+                .class(cosmic::theme::Text::Custom(design::muted_text))
+                .into(),
+            crate::ui_controls::passive_icon(chevron, design::COMPACT_ICON_SIZE),
+        ])
+        .spacing(step::GAP_XS)
+        .align_y(Alignment::Center),
+    )
+    .padding(iced::Padding::from([0.0, step::GAP_S]).right(trailing))
+    .height(Length::Fixed(ATTACHMENT_CHIP))
+    .align_y(iced::alignment::Vertical::Center)
+}
+
+/// The quotes of a message that was written, each a chip that shows the
+/// message with all it quotes, or folds it again.
+fn sent_quotes(quotes: &[quotes::Quote], open: bool, toggle: &Action) -> Element<'static, Message> {
+    let chips = quotes.iter().map(|quote| {
+        crate::interaction::tooltip_above(
+            crate::interaction::a11y_target(
+                widget::button::custom(quote_chip_face(quote, open, step::GAP_S))
+                    .name(quote.name())
+                    .class(crate::ui_controls::sunken_control_style())
+                    .padding(0)
+                    .on_press(action(toggle.clone())),
+            ),
+            if open {
+                "Hide these lines"
+            } else {
+                "Show these lines"
+            },
+        )
+    });
+    widget::row::with_children(chips.collect::<Vec<_>>())
+        .spacing(step::GAP_S)
+        .wrap()
+        .vertical_spacing(step::GAP_S)
+        .into()
 }
 
 /// Where an image came from, under its reference: the file it was attached

@@ -173,6 +173,8 @@ pub(super) struct RecoveredDraftSelection {
 impl RecoveredDraftSelection {
     fn capture(runtime: &Runtime, canonical: &chat::Session, draft: &str) -> Option<Self> {
         let composer = runtime.unsent_composer();
+        let flat = composer.flat();
+        let composer: &text_editor::Content = flat.as_ref().unwrap_or(composer);
         let text = editor_text(composer);
         let prefix = draft.strip_suffix(text.text())?;
         // The stash puts any still-unsent messages on their own lines before

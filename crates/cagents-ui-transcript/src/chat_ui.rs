@@ -21,6 +21,7 @@ pub mod monospace;
 pub mod patch_view;
 pub mod prose_document;
 pub mod pull_request_links;
+pub mod quotes;
 pub mod reader_source;
 pub mod reasoning;
 pub mod retained;

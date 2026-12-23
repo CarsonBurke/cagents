@@ -6,7 +6,7 @@ pub(super) type PromptHistory = History<EditorDraft>;
 
 /// Native state which the history owner puts aside and restores intact.
 pub(super) struct EditorDraft {
-    composer: text_editor::Content<cosmic::Renderer>,
+    composer: quotes::Composer,
     undo: draft_images::History,
     detached: Vec<draft_images::Detached>,
     /// The plan it was written about; see [`plan_changes`](super::plan_changes).
@@ -124,10 +124,7 @@ impl Runtime {
     }
 
     /// Replaces the unsent draft, including any draft set aside during recall.
-    pub(super) fn replace_edited_draft(
-        &mut self,
-        composer: text_editor::Content<cosmic::Renderer>,
-    ) {
+    pub(super) fn replace_edited_draft(&mut self, composer: impl Into<quotes::Composer>) {
         self.replace_draft(composer);
         self.end_history_walk();
     }
@@ -169,7 +166,7 @@ impl Runtime {
             .navigation(self.composer.cursor().position.line == 0)
     }
 
-    pub(super) fn unsent_composer(&self) -> &text_editor::Content<cosmic::Renderer> {
+    pub(super) fn unsent_composer(&self) -> &quotes::Composer {
         self.history
             .draft()
             .map_or(&self.composer, |draft| &draft.editor.composer)
