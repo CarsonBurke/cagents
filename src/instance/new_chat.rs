@@ -6,11 +6,12 @@
 //! activates the window, which takes it. The draft's text stays out of
 //! process arguments and off the device until it is sent there.
 //!
-//! The file's name says how far the handoff is, and only a rename or a
-//! removal moves it on, so a source that gives up and a window that takes the
-//! draft can't both have it.
+//! The file's name says how far the handoff is, and only a rename moves it on,
+//! so a source that gives up and a window that takes the draft can't both have
+//! it. The source removes the file once it has the answer. One that goes
+//! missing before that answers nothing, so the source keeps its draft.
 
-use super::{ACTIVATION_SOCKET_FILE, runtime_directory, validate_window_slot};
+use super::{ACTIVATION_SOCKET_FILE, validate_window_slot};
 use crate::agent::Provider;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -28,6 +29,7 @@ const LIFETIME: Duration = Duration::from_secs(60);
 
 const OFFERED: &str = "offered";
 const CLAIMED: &str = "claimed";
+const TAKEN: &str = "taken";
 const REFUSED: &str = "refused";
 
 /// How often a source looks for its answer.
@@ -83,26 +85,12 @@ pub struct Claimed {
     path: PathBuf,
 }
 
-/// Leaves `chat` for window `slot`.
-pub fn offer(slot: &str, chat: &NewChat) -> io::Result<Offered> {
-    offer_in(&runtime_directory()?, slot, chat)
-}
-
-/// How long the new chat waiting for window `slot` has waited, if one is.
-pub fn waits_for(slot: &str) -> io::Result<Option<Duration>> {
-    waits_in(&runtime_directory()?, slot)
-}
-
-/// Takes the new chat waiting for window `slot`, if one is.
-pub fn claim(slot: &str) -> io::Result<Option<Claimed>> {
-    claim_in(&runtime_directory()?, slot)
-}
-
 fn prefix(slot: &str) -> String {
     format!("{ACTIVATION_SOCKET_FILE}-new-chat.{slot}.")
 }
 
-fn offer_in(directory: &Path, slot: &str, chat: &NewChat) -> io::Result<Offered> {
+/// Leaves `chat` for window `slot`, whose activation socket is in `directory`.
+pub fn offer(directory: &Path, slot: &str, chat: &NewChat) -> io::Result<Offered> {
     validate_window_slot(slot)?;
     let bytes = serde_json::to_vec(chat).map_err(io::Error::other)?;
     let written = directory.join(format!("{}{}", prefix(slot), uuid::Uuid::new_v4().simple()));
@@ -122,7 +110,8 @@ fn offer_in(directory: &Path, slot: &str, chat: &NewChat) -> io::Result<Offered>
     Ok(Offered { path })
 }
 
-fn waits_in(directory: &Path, slot: &str) -> io::Result<Option<Duration>> {
+/// How long the new chat waiting for window `slot` has waited, if one is.
+pub fn waits_for(directory: &Path, slot: &str) -> io::Result<Option<Duration>> {
     Ok(offers_in(directory, slot)?
         .iter()
         .filter_map(|path| fs::metadata(path).and_then(|it| it.modified()).ok())
@@ -154,7 +143,8 @@ fn offers_in(directory: &Path, slot: &str) -> io::Result<Vec<PathBuf>> {
     Ok(offers)
 }
 
-fn claim_in(directory: &Path, slot: &str) -> io::Result<Option<Claimed>> {
+/// Takes the new chat waiting for window `slot`, if one is.
+pub fn claim(directory: &Path, slot: &str) -> io::Result<Option<Claimed>> {
     for offered in offers_in(directory, slot)? {
         let path = offered.with_extension(CLAIMED);
         match fs::rename(&offered, &path) {
@@ -168,7 +158,7 @@ fn claim_in(directory: &Path, slot: &str) -> io::Result<Option<Claimed>> {
         return match read {
             Ok(chat) => Ok(Some(Claimed { chat, path })),
             Err(error) => {
-                let _ = refuse(&path, "It couldn't be read there.");
+                let _ = answer(&path, REFUSED, "It couldn't be read there.");
                 Err(error)
             }
         };
@@ -203,20 +193,32 @@ impl Offered {
 
     fn progress(&self) -> io::Result<Progress> {
         // In the order a window moves it on, so that a step taken between
-        // two of these looks isn't mistaken for the file's removal.
+        // two of these looks isn't mistaken for the file going missing.
         if self.path.try_exists()? {
             return Ok(Progress::Waiting);
         }
         if self.path.with_extension(CLAIMED).try_exists()? {
             return Ok(Progress::Claimed);
         }
-        let refused = self.path.with_extension(REFUSED);
-        match fs::read_to_string(&refused) {
+        if self.answered(TAKEN)?.is_some() {
+            return Ok(Progress::Taken);
+        }
+        self.answered(REFUSED)?
+            .map(Progress::Refused)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "the offer went without an answer")
+            })
+    }
+
+    /// What came with `answer`, if that is the window's, which this settles.
+    fn answered(&self, answer: &str) -> io::Result<Option<String>> {
+        let path = self.path.with_extension(answer);
+        match fs::read_to_string(&path) {
             Ok(reason) => {
-                let _ = fs::remove_file(refused);
-                Ok(Progress::Refused(reason))
+                let _ = fs::remove_file(path);
+                Ok(Some(reason))
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Progress::Taken),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -235,20 +237,20 @@ impl Claimed {
     /// Tells the source that a chat here holds this now, and is saved, so it
     /// lets its own go.
     pub fn taken(self) -> io::Result<()> {
-        fs::remove_file(self.path)
+        answer(&self.path, TAKEN, "")
     }
 
     /// Leaves it with its source, telling it why in a sentence.
     pub fn refuse(self, reason: &str) -> io::Result<()> {
-        refuse(&self.path, reason)
+        answer(&self.path, REFUSED, reason)
     }
 }
 
-/// Answers the claimed chat at `path` with `reason`. Its source still has the
-/// chat, so only that goes back.
-fn refuse(path: &Path, reason: &str) -> io::Result<()> {
+/// Answers the claimed chat at `path`, with `reason` in place of the chat: one
+/// window or the other has that, so it needn't stay here.
+fn answer(path: &Path, answer: &str, reason: &str) -> io::Result<()> {
     fs::write(path, reason)?;
-    fs::rename(path, path.with_extension(REFUSED))
+    fs::rename(path, path.with_extension(answer))
 }
 
 #[cfg(test)]
@@ -269,28 +271,28 @@ mod tests {
     fn an_offered_chat_reaches_only_its_window_and_only_once() {
         use std::os::unix::fs::PermissionsExt;
         let runtime = tempfile::tempdir().unwrap();
-        let offered = offer_in(runtime.path(), "device-a", &chat()).unwrap();
+        let offered = offer(runtime.path(), "device-a", &chat()).unwrap();
         let mode = fs::metadata(&offered.path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
-        assert!(claim_in(runtime.path(), "device").unwrap().is_none());
-        assert!(claim_in(runtime.path(), "device-ab").unwrap().is_none());
-        assert!(waits_in(runtime.path(), "device").unwrap().is_none());
-        assert!(waits_in(runtime.path(), "device-a").unwrap().is_some());
+        assert!(claim(runtime.path(), "device").unwrap().is_none());
+        assert!(claim(runtime.path(), "device-ab").unwrap().is_none());
+        assert!(waits_for(runtime.path(), "device").unwrap().is_none());
+        assert!(waits_for(runtime.path(), "device-a").unwrap().is_some());
         assert_eq!(offered.progress().unwrap(), Progress::Waiting);
 
-        let claimed = claim_in(runtime.path(), "device-a").unwrap().unwrap();
+        let claimed = claim(runtime.path(), "device-a").unwrap().unwrap();
         assert_eq!(claimed.chat, chat());
         assert_eq!(offered.progress().unwrap(), Progress::Claimed);
         assert!(!offered.withdraw().unwrap(), "the window has it");
-        assert!(claim_in(runtime.path(), "device-a").unwrap().is_none());
+        assert!(claim(runtime.path(), "device-a").unwrap().is_none());
 
         claimed.taken().unwrap();
-        assert_eq!(answer(&offered, false).unwrap(), Answer::Taken);
+        assert_eq!(settled(&offered, false).unwrap(), Answer::Taken);
         assert_eq!(fs::read_dir(runtime.path()).unwrap().count(), 0);
     }
 
     /// The answer to an offer that waits for nothing more.
-    fn answer(offered: &Offered, cancelled: bool) -> io::Result<Answer> {
+    fn settled(offered: &Offered, cancelled: bool) -> io::Result<Answer> {
         let wait = if cancelled { LIFETIME } else { Duration::ZERO };
         offered.answer(wait, &AtomicBool::new(cancelled))
     }
@@ -298,15 +300,15 @@ mod tests {
     #[test]
     fn a_refused_chat_stays_with_its_source_which_learns_why() {
         let runtime = tempfile::tempdir().unwrap();
-        let offered = offer_in(runtime.path(), "main", &chat()).unwrap();
-        claim_in(runtime.path(), "main")
+        let offered = offer(runtime.path(), "main", &chat()).unwrap();
+        claim(runtime.path(), "main")
             .unwrap()
             .unwrap()
             .refuse("No project is open there.")
             .unwrap();
-        assert!(claim_in(runtime.path(), "main").unwrap().is_none());
+        assert!(claim(runtime.path(), "main").unwrap().is_none());
         assert_eq!(
-            answer(&offered, false).unwrap(),
+            settled(&offered, false).unwrap(),
             Answer::Refused("No project is open there.".into())
         );
         assert_eq!(fs::read_dir(runtime.path()).unwrap().count(), 0);
@@ -316,18 +318,18 @@ mod tests {
     fn a_chat_nobody_takes_is_withdrawn_when_time_is_up_or_it_is_cancelled() {
         let runtime = tempfile::tempdir().unwrap();
         for cancelled in [false, true] {
-            let offered = offer_in(runtime.path(), "main", &chat()).unwrap();
-            assert_eq!(answer(&offered, cancelled).unwrap(), Answer::Unanswered);
-            assert!(claim_in(runtime.path(), "main").unwrap().is_none());
+            let offered = offer(runtime.path(), "main", &chat()).unwrap();
+            assert_eq!(settled(&offered, cancelled).unwrap(), Answer::Unanswered);
+            assert!(claim(runtime.path(), "main").unwrap().is_none());
         }
     }
 
     #[test]
     fn a_chat_the_window_is_saving_is_waited_for_even_once_cancelled() {
         let runtime = tempfile::tempdir().unwrap();
-        let offered = offer_in(runtime.path(), "main", &chat()).unwrap();
-        let claimed = claim_in(runtime.path(), "main").unwrap().unwrap();
-        let answered = std::thread::spawn(move || answer(&offered, true));
+        let offered = offer(runtime.path(), "main", &chat()).unwrap();
+        let claimed = claim(runtime.path(), "main").unwrap().unwrap();
+        let answered = std::thread::spawn(move || settled(&offered, true));
         claimed.taken().unwrap();
         assert_eq!(answered.join().unwrap().unwrap(), Answer::Taken);
     }
@@ -335,14 +337,20 @@ mod tests {
     #[test]
     fn a_chat_whose_source_has_gone_is_not_opened_later() {
         let runtime = tempfile::tempdir().unwrap();
-        let offered = offer_in(runtime.path(), "main", &chat()).unwrap();
+        let offered = offer(runtime.path(), "main", &chat()).unwrap();
         fs::File::options()
             .write(true)
             .open(&offered.path)
             .unwrap()
             .set_modified(std::time::SystemTime::now() - 2 * LIFETIME)
             .unwrap();
-        assert!(claim_in(runtime.path(), "main").unwrap().is_none());
+        assert!(claim(runtime.path(), "main").unwrap().is_none());
         assert!(!offered.path.exists());
+        // It can outlive the window's patience with its source still there,
+        // on a computer that slept meanwhile.
+        assert!(
+            settled(&offered, false).is_err(),
+            "dropping an offer isn't taking it"
+        );
     }
 }

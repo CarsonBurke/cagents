@@ -4,7 +4,7 @@ use super::tests::{
 };
 use super::*;
 use crate::app::sidebar::{SidebarProject, SidebarWorktree};
-use crate::instance::new_chat::{Answer, NewChat};
+use crate::instance::new_chat::{self, Answer, NewChat};
 use crate::model::WorktreeId;
 use crate::repository::RepositoryId;
 
@@ -471,6 +471,19 @@ fn a_chat_on_its_way_to_a_device_can_be_kept_here() {
     assert!(chat_runtime(&app, card).scope_refusal().is_none());
     assert_eq!(note(&app, card), "");
     assert_eq!(chat_runtime(&app, card).composer.text().trim_end(), "Stay");
+
+    // Even when that window had it before it was asked back.
+    let sent = offer(&mut app, target);
+    drop(app.handle_chat_ui(Action::KeepChatHere(target)));
+    drop(app.handle_chat_ui(Action::ChatHandedOver(
+        target,
+        "build".into(),
+        sent,
+        Ok(Answer::Taken),
+    )));
+    assert!(note(&app, card).contains("already opened on build"));
+    assert_eq!(chat_runtime(&app, card).composer.text().trim_end(), "Stay");
+    assert!(app.workspace.pending_close().is_none());
 }
 
 #[test]
@@ -578,4 +591,100 @@ fn a_received_chat_says_which_of_its_choices_this_device_lacks() {
     assert!(says(&mut app, &received(Some("web-shop"))).contains("can't be read"));
     add_project(&mut app, "web-shop", "/workspace/other-shop");
     assert!(says(&mut app, &received(Some("web-shop"))).contains("More than one project"));
+}
+
+/// The files a handoff in `directory` has left there, by how far it is.
+fn handoffs(directory: &Path) -> Vec<String> {
+    std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            path.extension().unwrap().to_str().unwrap().to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn a_chat_left_for_this_window_is_saved_before_its_source_hears() {
+    use cosmic::iced::futures::StreamExt;
+
+    let Fixture { mut app, .. } = new_chat();
+    let directory = tempfile::tempdir().unwrap();
+    let handoff = tempfile::tempdir().unwrap();
+    let (writer, _) = crate::session::SessionRuntime::open(
+        directory.path().join("state.sqlite3"),
+        crate::model::BootId::new("received-chat"),
+    )
+    .unwrap();
+    app.session = Some(writer);
+    app.workspace_model.identity = uuid::Uuid::new_v4();
+    let offered = new_chat::offer(handoff.path(), "main", &received(Some("web-shop"))).unwrap();
+
+    let [opened, answered] = app.receive_new_chat_from(handoff.path(), "main");
+    // What opens it may start a provider's reads, so only the answer runs.
+    drop(opened);
+    let card = received_draft(&app).target.card;
+    assert_eq!(handoffs(handoff.path()), ["claimed"]);
+
+    let executor = tokio::runtime::Runtime::new().unwrap();
+    executor.block_on(async {
+        let mut answered = iced::runtime::task::into_stream(answered).expect("an answer");
+        while answered.next().await.is_some() {}
+    });
+    assert_eq!(handoffs(handoff.path()), ["taken"]);
+    let answer = offered
+        .answer(Duration::ZERO, &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(answer, Answer::Taken);
+    let saved = app.session.as_ref().unwrap().operation_store();
+    assert!(saved.load_card(card, None).unwrap().is_some());
+}
+
+#[test]
+fn a_window_takes_no_chat_until_it_knows_its_projects() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let directory = tempfile::tempdir().unwrap();
+    let (writer, _) = crate::session::SessionRuntime::open(
+        directory.path().join("state.sqlite3"),
+        crate::model::BootId::new("reception"),
+    )
+    .unwrap();
+    app.session = Some(writer);
+    let refusal =
+        |app: &Cagents, waited: u64| match app.new_chat_reception(Duration::from_secs(waited)) {
+            Reception::Refuse(reason) => reason,
+            other => panic!("{other:?}"),
+        };
+
+    // Saved projects may be out of date until its device answers.
+    let api = add_project(&mut app, "acme-api", API);
+    assert_eq!(app.new_chat_reception(Duration::ZERO), Reception::Wait);
+    assert!(refusal(&app, 16).contains("isn't connected"));
+    app.workspace_model.identity = uuid::Uuid::new_v4();
+    assert_eq!(app.new_chat_reception(Duration::ZERO), Reception::Open);
+
+    // It is closing, and may yet stay.
+    app.window_exit.update_prepared = true;
+    assert_eq!(app.new_chat_reception(Duration::ZERO), Reception::Wait);
+    app.window_exit.update_prepared = false;
+
+    app.sidebar_model
+        .projects
+        .iter_mut()
+        .find(|project| project.id == api)
+        .unwrap()
+        .unreachable = Some("Its disk isn't mounted.".into());
+    assert!(refusal(&app, 0).contains("can be read"));
+    app.sidebar_model.projects.clear();
+    assert!(refusal(&app, 0).contains("No project is open"));
+
+    // The source keeps the chat, and is told why at once.
+    let handoff = tempfile::tempdir().unwrap();
+    let offered = new_chat::offer(handoff.path(), "main", &received(None)).unwrap();
+    drop(app.receive_new_chat_from(handoff.path(), "main"));
+    assert!(drafts(&app).is_empty());
+    let answer = offered
+        .answer(Duration::ZERO, &AtomicBool::new(false))
+        .unwrap();
+    assert!(matches!(answer, Answer::Refused(reason) if reason.contains("No project is open")));
 }

@@ -32,8 +32,9 @@ const CHOICES_WITHOUT_SEARCH: usize = 6;
 const HANDOFF_WAIT: Duration = Duration::from_secs(20);
 /// How often a window looks again at a chat it can't open yet.
 const RECEIVE_RETRY: Duration = Duration::from_millis(400);
-/// How long a window that lists no project may still be reading them.
-const PROJECTS_GRACE: Duration = Duration::from_secs(5);
+/// How long a chat waits for a window that is still learning its device's
+/// projects. Its source waits longer, so that it hears why there is no chat.
+const PROJECTS_WAIT: Duration = Duration::from_secs(15);
 /// How long a window has to save a chat it was handed, within the time its
 /// source waits for one that is claimed.
 const SAVE_WAIT: Duration = Duration::from_secs(8);
@@ -79,6 +80,16 @@ enum NoProject {
     Missing,
     Unreadable,
     Several,
+}
+
+/// Whether this window can open a chat another one left for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reception {
+    /// Not yet, but perhaps soon.
+    Wait,
+    /// It can't, for this reason.
+    Refuse(&'static str),
+    Open,
 }
 
 /// Which of a new chat's two choices is open.
@@ -686,7 +697,7 @@ impl Cagents {
     }
 
     /// Keeps the new chat in `target` here instead of on the device whose
-    /// window it is on its way to. One that window already has goes there.
+    /// window it is on its way to. One that window already has is in both.
     pub(super) fn keep_new_chat_here(&mut self, target: Target) -> Task<Message> {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
@@ -827,6 +838,10 @@ impl Cagents {
             return Task::none();
         };
         let note = match result {
+            // Asked back too late: that window has it as well.
+            Ok(Answer::Taken) if placing.cancelled() => {
+                format!("This chat had already opened on {label}, so it is there too.")
+            }
             Ok(Answer::Taken) if unchanged => {
                 runtime.replace_draft(text_editor::Content::new());
                 return self.let_moved_chat_go(target.card);
@@ -866,52 +881,58 @@ impl Cagents {
     }
 
     /// Opens the new chat another window left for this one, once this window
-    /// can: its workspace is loaded, and no dialog covers it.
+    /// can.
     pub(in crate::app) fn receive_new_chat(&mut self) -> Task<Message> {
-        let slot = crate::instance::window_slot();
-        let waited = match new_chat::waits_for(slot) {
-            Ok(Some(waited)) => waited,
-            Ok(None) => return Task::none(),
+        match crate::instance::runtime_directory() {
+            Ok(directory) => {
+                Task::batch(self.receive_new_chat_from(&directory, crate::instance::window_slot()))
+            }
             Err(error) => {
                 tracing::warn!(%error, "could not look for a new chat from another window");
-                return Task::none();
+                Task::none()
+            }
+        }
+    }
+
+    /// Takes the new chat left in `directory` for window `slot`. What opens
+    /// it and what then answers its source are separate tasks.
+    pub(super) fn receive_new_chat_from(
+        &mut self,
+        directory: &Path,
+        slot: &str,
+    ) -> [Task<Message>; 2] {
+        let nothing = || [Task::none(), Task::none()];
+        let waited = match new_chat::waits_for(directory, slot) {
+            Ok(Some(waited)) => waited,
+            Ok(None) => return nothing(),
+            Err(error) => {
+                tracing::warn!(%error, "could not look for a new chat from another window");
+                return nothing();
             }
         };
-        let empty = !self
-            .sidebar_model
-            .projects
-            .iter()
-            .any(|project| self.project_takes_chats(project));
-        if self.workspace_write_held()
-            || self.modal_is_open()
-            // It is closing, or restarting for an update, and may yet stay.
-            || self.window_exit.exit.is_some()
-            || self.window_exit.window_close_save.is_some()
-            || self.window_exit.update_prepared
-            || (empty && waited < PROJECTS_GRACE)
-        {
+        let reception = self.new_chat_reception(waited);
+        if reception == Reception::Wait {
             // Its source withdraws it when this takes too long, which ends
             // the wait here too.
-            return cosmic::task::future(async {
+            let again = cosmic::task::future(async {
                 tokio::time::sleep(RECEIVE_RETRY).await;
                 Message::ChatUi(Action::ReceiveNewChat)
             });
+            return [again, Task::none()];
         }
-        let claimed = match new_chat::claim(slot) {
+        let claimed = match new_chat::claim(directory, slot) {
             Ok(Some(claimed)) => claimed,
-            Ok(None) => return Task::none(),
+            Ok(None) => return nothing(),
             Err(error) => {
                 tracing::warn!(%error, "could not take a new chat from another window");
-                return Task::none();
+                return nothing();
             }
         };
-        let opened = if empty {
-            Err("No project is open there, so open one first.")
-        } else if self.session.is_none() {
-            Err("Its window can't save chats right now.")
-        } else {
-            self.open_received_chat(&claimed.chat)
-                .ok_or("Its window couldn't open a chat.")
+        let opened = match reception {
+            Reception::Refuse(reason) => Err(reason),
+            Reception::Wait | Reception::Open => self
+                .open_received_chat(&claimed.chat)
+                .ok_or("Its window couldn't open a chat."),
         };
         let (card, task) = match opened {
             Ok(opened) => opened,
@@ -919,7 +940,7 @@ impl Cagents {
                 if let Err(error) = claimed.refuse(reason) {
                     tracing::warn!(%error, "could not refuse a new chat from another window");
                 }
-                return Task::none();
+                return nothing();
             }
         };
         // Its source lets go of it on this answer, so it is saved first.
@@ -944,7 +965,37 @@ impl Cagents {
                 tracing::warn!(%error, "could not confirm a new chat from another window");
             }
         });
-        Task::batch([task, answer.discard()])
+        [task, answer.discard()]
+    }
+
+    /// Whether a chat that has `waited` for this window can open here now.
+    pub(super) fn new_chat_reception(&self, waited: Duration) -> Reception {
+        if self.workspace_write_held()
+            || self.modal_is_open()
+            // It is closing, or restarting for an update, and may yet stay.
+            || self.window_exit.exit.is_some()
+            || self.window_exit.window_close_save.is_some()
+            || self.window_exit.update_prepared
+        {
+            return Reception::Wait;
+        }
+        // The project it is for may be one this window hasn't read yet.
+        let connecting = self.shared_registry_connecting();
+        if (connecting || self.shared_project_recovery.is_loading()) && waited < PROJECTS_WAIT {
+            return Reception::Wait;
+        }
+        let projects = &self.sidebar_model.projects;
+        if connecting {
+            Reception::Refuse("Its window isn't connected to it yet.")
+        } else if projects.is_empty() {
+            Reception::Refuse("No project is open there, so open one first.")
+        } else if !projects.iter().any(|it| self.project_takes_chats(it)) {
+            Reception::Refuse("No project there can be read right now.")
+        } else if self.session.is_none() {
+            Reception::Refuse("Its window can't save chats right now.")
+        } else {
+            Reception::Open
+        }
     }
 
     /// Opens `chat` in its project here, or, when this device has none by
@@ -1084,7 +1135,7 @@ fn deliver(
     token: Option<&str>,
     cancelled: &AtomicBool,
 ) -> io::Result<Answer> {
-    let offered = new_chat::offer(slot, chat)?;
+    let offered = new_chat::offer(&crate::instance::runtime_directory()?, slot, chat)?;
     let wait = match crate::instance::activate_window_with_token(slot, token) {
         Ok(true) => HANDOFF_WAIT,
         // Nothing there was told to look.

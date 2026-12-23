@@ -208,9 +208,10 @@ banner says why instead of offering to.
 The device above a new chat's message is the one its window works on. Choose
 another there and the chat opens in that device's window, which opens if it
 isn't open yet. The message, agent, model and permission mode go with it, and
-the original closes once the other window has saved it. Until then you can keep
-the chat where it is. If that window can't take the chat, the original keeps the
-message and says why.
+the original closes once the other window has saved it. You can keep the chat
+where it is instead while it opens there; if that window already has it, it is in
+both. If that window can't take the chat, the original keeps the message and says
+why.
 
 The chat opens in the project of the same name on that device. When there is
 none, or several share the name, it asks for a project and can't be sent until
