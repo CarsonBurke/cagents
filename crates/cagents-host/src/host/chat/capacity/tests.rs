@@ -1914,6 +1914,11 @@ fn explicit_history_reads_a_saved_codex_conversation_without_its_app_server() {
     // exists.
     reader.launch.recipe.program = directory.path().join("no-codex").to_str().unwrap().into();
     reader.launch.recipe.working_directory = directory.path().join("missing-project");
+    reader
+        .launch
+        .recipe
+        .environment
+        .insert("HOME".into(), directory.path().to_str().unwrap().into());
     reader.launch.recipe.environment.insert(
         "CODEX_HOME".into(),
         directory.path().join("codex").to_str().unwrap().into(),
