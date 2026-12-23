@@ -72,6 +72,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.parse import quote, urlencode
 
@@ -460,36 +461,39 @@ def side_by_side(command, log, environment):
     where Cargo runs one after another. LOG and the exit status are Cargo's own:
     it names every program to `program`, which this starts as Cargo would have,
     and is then asked again, to report them."""
-    folder = log.with_name("programs")
-    shutil.rmtree(folder, ignore_errors=True)
-    folder.mkdir(mode=0o700)
-    noting = {**environment, RUNNER: f"{sys.executable} -B {ROOT / 'scripts/rust-ci'} program {folder}"}
-    lane, *rest = command
-    # Its own log, since an exit status beside LOG would stand for tests that have not run yet.
-    if run([lane, "--allow-warnings", *rest], folder / "noting.log", noting):
-        return run(command, log, environment)
+    log.with_suffix(".exit").unlink(missing_ok=True)  # It would stand for tests that have not run yet.
+    printed = log.with_name("programs")
+    shutil.rmtree(printed, ignore_errors=True)
+    printed.mkdir()
+    # The notes have the job's environment, so they stay out of LOG's folder, which is uploaded.
+    with tempfile.TemporaryDirectory(prefix="rust-ci-") as notes:
+        folder = Path(notes)
+        noting = {**environment, RUNNER: f"{sys.executable} -B {ROOT / 'scripts/rust-ci'} program {folder}"}
+        lane, *rest = command
+        if run([lane, "--allow-warnings", *rest], folder / "noting.log", noting):
+            return run([*USER_SCOPE, *command], log, environment)
+        programs = [(noted, json.loads(noted.read_text())) for noted in folder.glob("*.json")]
+        # The largest take longest, so they start first.
+        programs.sort(key=lambda entry: -os.path.getsize(entry[1][0][0]))
+        open_files()
 
-    programs = []
-    for noted in folder.glob("*.json"):
-        programs.append((noted, json.loads(noted.read_text())))
-        noted.unlink()  # It has the job's environment, and what a stopped job leaves here is uploaded.
+        def start(entry):
+            noted, (words, where, its_own) = entry
+            output, started, began = printed / f"{Path(words[0]).name}.log", noted.with_suffix(".started"), time.monotonic()
+            with open(output, "wb") as copy:
+                status = subprocess.run([*USER_SCOPE, "sh", "-c", ': > "$0" && exec "$@"', started, *words], cwd=where,
+                                        env=its_own, stdin=subprocess.DEVNULL, stdout=copy, stderr=subprocess.STDOUT).returncode
+            if not started.exists():
+                raise Refused(f"{output.stem} could not be started: {read(output).strip()}")
+            noted.with_suffix(".log").symlink_to(output)
+            noted.with_suffix(".exit").write_text(f"{status}\n")
+            print(f"{time.monotonic() - began:6.1f} s, status {status}: {output.stem}", flush=True)
 
-    def start(entry):
-        noted, (words, where, its_own) = entry
-        began = time.monotonic()
-        with open(noted.with_suffix(".log"), "wb") as output:
-            status = subprocess.run([*USER_SCOPE, *words], cwd=where, env=its_own, stdin=subprocess.DEVNULL, stdout=output,
-                                    stderr=subprocess.STDOUT, preexec_fn=open_files).returncode
-        noted.with_suffix(".exit").write_text(f"{status}\n")
-        print(f"{time.monotonic() - began:6.1f} s, status {status}: {Path(words[0]).name}", flush=True)
-
-    # The largest take longest, so they start first.
-    programs.sort(key=lambda entry: -os.path.getsize(entry[1][0][0]))
-    with ThreadPoolExecutor(PROGRAMS) as pool:
-        list(pool.map(start, programs))
-    (folder / "ran").touch()
-    status = run(command, log, noting)
-    shutil.rmtree(folder)
+        with ThreadPoolExecutor(PROGRAMS) as pool:
+            list(pool.map(start, programs))
+        (folder / "ran").touch()
+        status = run(command, log, noting)
+    shutil.rmtree(printed)
     return status
 
 

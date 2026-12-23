@@ -473,7 +473,23 @@ for name in ("waits", "fails", "crashes"):
                 mock.patch.object(ci, "run", side_effect=[101, 7]) as run:
             log = Path(home, "test.log")
             self.assertEqual(ci.side_by_side(["lane", "test"], log, {"A": "b"}), 7)
-            self.assertEqual(run.call_args, mock.call(["lane", "test"], log, {"A": "b"}))
+            self.assertEqual(run.call_args, mock.call([*ci.USER_SCOPE, "lane", "test"], log, {"A": "b"}))
+            self.assertFalse(list(Path(home).rglob("*.json")))
+
+    def test_a_program_the_machine_could_not_start_is_no_verdict(self):
+        with tempfile.TemporaryDirectory(prefix="rust-ci-") as home, contextlib.redirect_stdout(io.StringIO()):
+            log = Path(home, "test.log")
+            log.with_suffix(".exit").write_text("0\n")  # An earlier run's.
+
+            def note(command, _, environment):
+                folder = Path(environment[ci.RUNNER].split()[-1])
+                (folder / "a.json").write_text(json.dumps([["/bin/true"], home, {}]))
+                return 0
+            with mock.patch.object(ci, "run", side_effect=note), \
+                    mock.patch.object(ci, "USER_SCOPE", ("/bin/sh", "-c", "echo no scope; exit 1")):
+                with self.assertRaisesRegex(ci.Refused, "true could not be started: no scope"):
+                    ci.side_by_side(["lane", "test"], log, {})
+            self.assertIsNone(ci.ended(Path(home), "test"))
 
     def test_a_command_that_answers_adds_the_rest_to_the_log(self):
         with tempfile.TemporaryDirectory(prefix="rust-ci-") as out, mock.patch.object(sys, "stdout", mock.Mock()):
