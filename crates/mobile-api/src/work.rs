@@ -89,8 +89,8 @@ pub struct WorkItem {
 pub struct NextStep {
     pub group: NextStepGroup,
     /// Why it stands there, in the desktop's words; absent when the item says
-    /// so itself: by its pull request's review, checks and conflicts, by
-    /// `unpushed`, or by its `sessions`.
+    /// so itself: by its pull request's review, checks and conflicts, or by its
+    /// `sessions`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
