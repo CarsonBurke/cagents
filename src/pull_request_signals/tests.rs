@@ -1174,6 +1174,133 @@ fn a_commit_is_work_on_the_branch_it_was_made_on() {
     assert_eq!(of(&work(script, output, Some(true))), [here("fix/login")]);
 }
 
+/// What a comment, a log or a file shows of someone else's push or commit
+/// is not this command's.
+#[test]
+fn a_report_another_command_printed_is_no_work() {
+    let pasted = "author: someone\n\
+        To github.com:them/r.git\n   \
+        1a2b3c4..5d6e7f8  theirs -> theirs\n\
+        [theirs 1a2b3c4] Their commit\n\
+        branch 'theirs' set up to track 'origin/theirs'.\n";
+    let ours = "To github.com:o/r.git\n   1a2b3c4..5d6e7f8  mine -> mine\n";
+    let mine = [(branch(None, "mine"), Relation::Pushed)];
+    let current = |relation| (Reference::CurrentBranch { directory: None }, relation);
+
+    for script in [
+        "git push origin mine; gh pr view 12 --comments",
+        "git push -u origin mine; cat notes.txt",
+        "bash -c 'git push origin mine'; git log",
+        "git push origin mine; echo \"$(gh pr view 12 --comments)\"",
+        "BODY=$(gh pr view 12 --comments); git push origin mine",
+    ] {
+        let of_push = |output: &str, succeeded| {
+            let mut signals = work(script, output, succeeded);
+            signals.retain(|signal| signal.relation.worked_on());
+            of(&signals)
+        };
+        assert_eq!(of_push(pasted, Some(false)), [], "{script}");
+        // Its own is still read, but not whose repository it went to.
+        assert_eq!(
+            of_push(&format!("{ours}{pasted}"), Some(false)),
+            mine,
+            "{script}"
+        );
+    }
+
+    for (script, output, succeeded, expected) in [
+        (
+            "git push; gh pr checks 12",
+            pasted.to_owned(),
+            None,
+            vec![current(Relation::Pushed)],
+        ),
+        (
+            "make && git push; gh pr checks 12",
+            pasted.to_owned(),
+            None,
+            vec![],
+        ),
+        (
+            "cargo test && git push",
+            pasted.to_owned(),
+            Some(true),
+            vec![current(Relation::Pushed)],
+        ),
+        (
+            "git commit -m Fix; git log",
+            pasted.to_owned(),
+            Some(true),
+            vec![],
+        ),
+        (
+            "git commit -am Fix; git log",
+            format!("[mine 1a2b3c4] Fix\n{pasted}"),
+            Some(true),
+            vec![(branch(None, "mine"), Relation::Edited)],
+        ),
+        (
+            "git push --dry-run origin theirs; git push origin mine",
+            pasted.to_owned(),
+            Some(true),
+            mine.to_vec(),
+        ),
+    ] {
+        let mut signals = work(script, &output, succeeded);
+        signals.retain(|signal| signal.relation.worked_on());
+        assert_eq!(of(&signals), expected, "{script}: {output}");
+    }
+
+    // Commands that only report their own work share a line as before.
+    let output = format!("[mine 1a2b3c4] Fix\n{ours}https://github.com/o/r/pull/3\n");
+    assert_eq!(
+        of(&work(
+            "git add -A && git commit -m 'Fix' && git push 2>&1 | tail -3; echo \"exit $?\"",
+            &output,
+            None,
+        )),
+        [
+            (branch(None, "mine"), Relation::Edited),
+            (branch(Some(("o", "r")), "mine"), Relation::Pushed),
+        ]
+    );
+}
+
+/// The line's success says nothing of a command it did not depend on.
+#[test]
+fn work_that_failed_silently_or_was_skipped_does_not_count() {
+    for script in [
+        "git push origin feat >/dev/null 2>&1; echo done",
+        "test -f x && git push origin feat; echo done",
+        "test -f x || git push origin feat",
+        "git push origin feat || true",
+        "git push origin feat & wait",
+        "(git push origin feat && true) | cat",
+        "(git push origin feat; echo done)",
+        "git push -q origin feat | tail -1 > log",
+        "bash -c 'git push -q origin feat; echo done'",
+        "git commit -qm Fix; echo done",
+        "test -f x && git commit -qm Fix; echo done",
+    ] {
+        for output in ["", "done\n"] {
+            assert_eq!(work(script, output, Some(true)), [], "{script}: {output}");
+        }
+    }
+    for script in [
+        "git push origin feat >/dev/null 2>&1",
+        "git push origin feat >/dev/null 2>&1 && echo done",
+        "test -f x && git push -q origin feat",
+        "git push -q origin feat && cargo test | tail -1",
+        "(git push -q origin feat)",
+    ] {
+        assert_eq!(
+            of(&work(script, "", Some(true))),
+            [(branch(None, "feat"), Relation::Pushed)],
+            "{script}"
+        );
+    }
+}
+
 /// A branch or number that names no repository is in the one its command
 /// went to.
 #[test]
