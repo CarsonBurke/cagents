@@ -8,6 +8,7 @@ import dev.cagents.mobile.android.data.ConnectionSettings
 import dev.cagents.mobile.android.data.DismissedProblems
 import dev.cagents.mobile.android.data.Draft
 import dev.cagents.mobile.android.data.DraftKeeper
+import dev.cagents.mobile.android.data.KeptMoves
 import dev.cagents.mobile.android.data.PreferencesSetStore
 import dev.cagents.mobile.android.data.PreferencesTextStore
 import dev.cagents.mobile.android.data.SettledRequests
@@ -142,9 +143,10 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
-    private val _moved = MutableStateFlow<Map<String, String>>(emptyMap())
+    private val keptMoves = KeptMoves(PreferencesTextStore(app.getSharedPreferences("moves", android.content.Context.MODE_PRIVATE)))
+    private val _moved = MutableStateFlow(keptMoves.of(settings.value.computer).moved)
 
-    /** Sessions that went on under another id while the app ran, oldest first: from the old one to the new. */
+    /** Sessions that went on under another id, also before the app last ended, oldest first: from the old one to the new. */
     internal val moved: StateFlow<Map<String, String>> = _moved.asStateFlow()
 
     /** What writes the draft of each conversation open now, by session. */
@@ -164,14 +166,21 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
 
     /** Follows sessions to their new ids, each with the draft written to it. */
     private suspend fun followMoves() {
-        val moves = SessionMoves()
         var computer = remote.value.computerChanges
+        var moves = SessionMoves(keptMoves.of(settings.value.computer))
+        // A screen shown again after the app restarted may still be of the old one.
+        fun known() {
+            _moved.value = moves.kept.moved
+            _moved.value.forEach { (from, to) -> outgoing.moved(from, to) }
+        }
+        known()
         remote.map { it.sessions to it.computerChanges }.distinctUntilChanged().collect { (sessions, changes) ->
             if (changes != computer) {
                 computer = changes
-                moves.clear()
-                _moved.value = emptyMap()
+                moves = SessionMoves(keptMoves.of(settings.value.computer))
+                known()
             }
+            val before = moves.kept
             val gone = moves.follow(sessions ?: return@collect)
             gone.forEach { (from, to) ->
                 // What was typed a moment ago goes along.
@@ -180,8 +189,8 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
                 outgoing.moved(from, to)
                 unconfirmed.moved(from, to)
             }
-            // One that is back under an earlier id is there, so following never leads round in a circle.
-            if (gone.isNotEmpty()) _moved.update { it - gone.values.toSet() + gone }
+            if (moves.kept != before) keptMoves.keep(settings.value.computer, moves.kept)
+            _moved.value = moves.kept.moved
         }
     }
 
@@ -314,7 +323,6 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
     }
 
     init {
-        viewModelScope.launch { followMoves() }
         // However the computer changes, by hand or by pairing, its own
         // groups and Attention show once its sessions do.
         remote
@@ -330,6 +338,8 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
                 unconfirmed.load(computer)
             }
             .launchIn(viewModelScope)
+        // After those, as what moved meanwhile takes its messages along.
+        viewModelScope.launch { followMoves() }
         // Asked on each connection, until none is left that the computer can say of.
         remote
             .map { it.live && it.supports(Feature.MessageKeys) }

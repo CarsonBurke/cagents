@@ -132,7 +132,7 @@ class AppGraph(private val app: Application) {
             link.end()
             // By now nothing that ran for it can write any of it again.
             starts.forgetAll(gone.computerId)
-            for (file in listOf("attention", "agents", "settled", "started-in")) {
+            for (file in listOf("attention", "agents", "settled", "started-in", "moves")) {
                 val prefs = app.getSharedPreferences(file, Context.MODE_PRIVATE)
                 val edit = prefs.edit()
                 prefs.all.keys.filter { it.substringAfterLast('/') == gone.computerId }.forEach(edit::remove)
