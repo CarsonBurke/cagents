@@ -306,6 +306,28 @@ fn assert_only_the_agent_is_held(
         "a console failure must not interrupt the run its provider still owns"
     );
 
+    // Its pane is still that agent's, or a window would offer no way to
+    // reconnect it and closing the agent would leave the pane behind.
+    {
+        let registry = registry.lock().unwrap();
+        let model = registry.model().unwrap();
+        let held = registry.agent(agent).unwrap();
+        let card = CardId::from_uuid(agent.as_uuid());
+        let pane = model
+            .views
+            .iter()
+            .flat_map(|view| &view.panes)
+            .find(|pane| pane.id == card)
+            .unwrap();
+        assert!(
+            crate::workspace_model::views::ManagedDisplayIndex::new(&model)
+                .permits_projection(&held, pane),
+            "the pane shows {:?}, but its agent records {:?}",
+            pane.kind,
+            held.console
+        );
+    }
+
     // Nor is its conversation reported as cut off, which it was not.
     {
         use super::super::unfinished;

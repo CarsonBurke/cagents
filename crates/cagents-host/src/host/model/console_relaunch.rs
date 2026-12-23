@@ -1,13 +1,17 @@
 //! A closed console view may be replaced without replacing its provider.
 //! Persist the exact cut before unpairing the retained actor, so a new daemon
 //! can finish an interrupted replacement without opening a second view.
-use super::Registry;
+use super::{DeltaApplied, Registry};
 use crate::{
     agent_execution::{Agent, HostedSession, Surface},
     chat,
     daemon::holder_registry::{Kind, Record},
-    model::{AgentId, TerminalSession},
+    model::{AgentId, CardId, CardKind, TerminalSession},
     terminal_ipc::TerminalSpawnOptions,
+    workspace_model::{
+        ModelEdit,
+        views::{Change, Pane},
+    },
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -265,6 +269,56 @@ impl Registry {
             )
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// Puts the pane of `agent`, whose console could not reconnect, back to the
+    /// console the agent records. Adopting or replacing a console publishes it
+    /// to the pane first, and the agent follows only once the console is paired
+    /// with its helper again. Left out of step, a window can't tell the pane is
+    /// that agent's and refuses to reconnect it, and closing the agent leaves
+    /// the pane behind. Returns the edit that was applied, for its watchers.
+    pub(in crate::host) fn restore_held_console_pane(
+        &mut self,
+        agent: &Agent,
+    ) -> Result<Option<(ModelEdit, DeltaApplied)>, String> {
+        let Some(console) = agent.console.as_ref() else {
+            return Ok(None);
+        };
+        let id = CardId::from_uuid(agent.id.as_uuid());
+        let Some(scope) = super::views::owner(&self.db, id)? else {
+            return Ok(None);
+        };
+        let Some(view) = self.view_snapshot(&scope)?.0 else {
+            return Ok(None);
+        };
+        let Some(before) = view.panes.into_iter().find(|pane| pane.id == id) else {
+            return Ok(None);
+        };
+        let CardKind::Terminal(shown) = &before.kind else {
+            return Ok(None);
+        };
+        if shown.id != console.id
+            || crate::agent_execution::console_agent(&shown.launch) != Some(agent.id)
+            || crate::agent_execution::same_terminal_process(shown, console)
+        {
+            return Ok(None);
+        }
+        let pane = Pane {
+            kind: CardKind::Terminal(TerminalSession {
+                transcript_path: shown.transcript_path.clone(),
+                resume_hint: shown.resume_hint.clone(),
+                ..console.clone()
+            }),
+            ..before.clone()
+        };
+        let edit = ModelEdit::ChangeView {
+            scope,
+            expected_revision: view.revision,
+            operation: Uuid::new_v4(),
+            change: Change::Update { before, pane },
+        };
+        let applied = self.apply_delta(&edit)?;
+        Ok(Some((edit, applied)))
     }
 
     pub(in crate::host) fn update_console_relaunch(
