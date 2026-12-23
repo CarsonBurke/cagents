@@ -997,9 +997,9 @@ mod tests {
     }
 
     /// A finished agent's command, such as a server it was asked to bring
-    /// up, ends with its chat, so the close asks and names it.
+    /// up, ends with its chat, so End chat asks and names it.
     #[test]
-    fn closing_a_finished_chat_names_the_command_it_left_running() {
+    fn ending_a_finished_chat_names_the_command_it_left_running() {
         use crate::agent::background::{Task, Tasks};
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let project = tempfile::tempdir().unwrap();
@@ -1010,12 +1010,12 @@ mod tests {
         snapshot.left_running = Tasks::new([Task::new(None, "npm run dev", true)]);
         handle.publish_snapshot_for_test(snapshot.clone());
 
-        drop(app.update(Message::CloseCard(card)));
+        drop(app.update(Message::EndCard(card)));
         assert!(app.chat_close_asked(card));
         let text = dialog_text(&app);
         assert!(
             text.contains(
-                "A background command is still running: npm run dev. Closing this chat stops that too"
+                "A background command is still running: npm run dev. Ending this chat stops that too"
             ),
             "{text}"
         );

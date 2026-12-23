@@ -259,7 +259,7 @@ impl Cagents {
             .filter(|_| question == dialog_ui::Question::StopWorkingChat)
             .and_then(|intent| intent.background.as_ref());
         let finished = background.is_some_and(|(_, finished)| *finished);
-        let verb = if finished { "Close" } else { "Stop" };
+        let verb = if finished { "End" } else { "Stop" };
         let title = if discard_draft {
             "Discard this message?".to_owned()
         } else {
@@ -273,7 +273,7 @@ impl Cagents {
         } else if first_message.is_some() {
             "Its first message is still on its way. Closing it stops the chat, discards that message and closes it in every window.".into()
         } else if let Some((sentence, _)) = background {
-            format!("{sentence}. Closing this chat stops that too, and closes it in every window.")
+            format!("{sentence}. Ending this chat stops that too, and closes it in every window.")
                 .into()
         } else if intent.is_some_and(|intent| intent.certain) {
             "It is still working. Closing it stops it and closes it in every window.".into()
