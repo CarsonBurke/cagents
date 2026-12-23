@@ -2008,6 +2008,18 @@ it, and provider session storage remains the source for resumed history.
 - Worktree rows distinguish unread updates from **working** and **waiting**
   agents. Attention is tracked per pane: activating a pane acknowledges only
   that pane, not every session in the worktree.
+- A channel, worktree or pane row says **cut off** when a chat in it lost work
+  nobody asked to stop: its daemon crashed, was ended by the system or lost
+  power while the agent, or a command it had started, was running. It says
+  **crashed** when the agent's own program ended in the middle of its work.
+  The row's tooltip names the commands that were running, which only Claude
+  Code reports. A folded project or **Worktrees** row says it for the rows it
+  hides, and a folder project's header for the chats outside its channels.
+  Stopping or closing the chat, or confirming an update or a stop of the
+  daemon, leaves no mark. Reading the chat doesn't clear the mark: its next
+  turn does, or **Mark as done** in the row's menu. A command meant to run
+  until stopped, such as a development server, is marked too, since cagents
+  can't tell it from one that would have finished.
 - OMP status comes from its terminal-title lifecycle, Codex from its local
   shared-daemon API, Claude from `agents --json` for the detected CLI and
   account, and native chats from provider protocol events. When evidence is

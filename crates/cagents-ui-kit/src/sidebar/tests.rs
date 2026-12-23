@@ -284,6 +284,7 @@ fn compact_attention_keeps_failed_news_and_unread_count_beside_independent_live_
             &state.nav,
             Some(state.project_attention(project.id)),
             None,
+            None,
         ),
     );
     assert!(
@@ -1252,6 +1253,7 @@ fn compact_project_identity_and_waiting_badge_are_deterministic() {
             &state.nav,
             Some(state.project_attention(project.id)),
             None,
+            None,
         ),
     );
     assert!(
@@ -1289,6 +1291,7 @@ fn compact_project_initials_paint_bright_inside_the_colored_chip() {
                 false,
                 &NavigationListState::default(),
                 Some(AttentionSummary::default()),
+                None,
                 None,
             );
             let mut tree = Tree::new(&element);
@@ -3726,6 +3729,254 @@ fn a_channels_member_count_is_a_badge_on_its_mark() {
     }
 }
 
+/// What a row says of a stopped chat that `words` say was left unfinished.
+fn left_words(words: &str, detail: Option<&str>) -> Option<Unfinished> {
+    let fact = crate::chat::unfinished::Fact {
+        kind: String::new(),
+        words: words.into(),
+        unfinished: true,
+        at_ms: None,
+        detail: detail.map(str::to_owned),
+        pull_request: None,
+    };
+    Unfinished::of([&fact])
+}
+
+/// `channel` with a stopped chat that `words` say was left unfinished.
+fn left_unfinished(channel: SidebarChannel, words: &str, detail: Option<&str>) -> SidebarChannel {
+    channel.with_unfinished(left_words(words, detail))
+}
+
+/// The words stand whole at the row's end at every width the sidebar takes,
+/// and the title has the rest of the room, which a long one fades in. A row
+/// that left nothing keeps all of it for its title.
+#[test]
+fn what_a_channel_left_unfinished_shortens_its_title() {
+    for title in [
+        "Release prep".to_owned(),
+        "Investigate the stall ".repeat(4),
+    ] {
+        let quiet = channel_with(&title, &[], 1);
+        let left = left_unfinished(quiet.clone(), "cut off", None);
+        let mut whole = None;
+        for width in [
+            EXPANDED_WIDTH_MIN,
+            DEFAULT_EXPANDED_WIDTH,
+            EXPANDED_WIDTH_MAX,
+        ] {
+            let row = channel_row_layout(&left, width, false);
+            let words = row
+                .texts
+                .iter()
+                .find(|(text, _)| text == "cut off")
+                .unwrap_or_else(|| panic!("{title:?} shows its words at {width}px"))
+                .1;
+            assert_eq!(*whole.get_or_insert(words.width), words.width, "{width}px");
+            assert!(row.title.x + row.title.width <= words.x, "{width}px");
+            assert!(words.x + words.width <= width, "{width}px");
+            assert!(
+                row.title.width >= 80.0,
+                "{title:?} is still readable at {width}px: {:?}",
+                row.title
+            );
+            let unmarked = channel_row_layout(&quiet, width, false).title;
+            assert_eq!(row.title.x, unmarked.x, "{width}px");
+            assert!(row.title.width < unmarked.width, "{width}px");
+        }
+    }
+}
+
+/// An agent at work in the channel, or waiting on the person or a usage
+/// limit, is what its row shows; news of a run that ended for reasons
+/// unknown is not, since the words say how it ended.
+#[test]
+fn a_channel_shows_what_it_left_unfinished_only_at_rest() {
+    let row = |attention: AttentionSummary| {
+        let channel = channel_with("Release prep", &[], 1).with_attention(attention);
+        let left = left_unfinished(channel.clone(), "cut off", None);
+        let without = channel_row_layout(&channel, 300.0, false);
+        let with = channel_row_layout(&left, 300.0, false);
+        let words = with.texts.iter().any(|(text, _)| text == "cut off");
+        (words, without, with)
+    };
+    let one = AttentionSummary::default;
+    for attention in [
+        AttentionSummary {
+            working: 1,
+            ..one()
+        },
+        AttentionSummary {
+            waiting: 1,
+            ..one()
+        },
+        AttentionSummary {
+            limited: 1,
+            ..one()
+        },
+    ] {
+        let (words, without, with) = row(attention);
+        assert!(!words, "{attention:?}");
+        assert_eq!(without.leaves, with.leaves, "{attention:?}");
+    }
+    let (words, without, with) = row(AttentionSummary { unread: 2, ..one() });
+    assert!(words, "unread news stands beside the words");
+    let count = |row: &ChannelRowLayout| row.texts.iter().find(|(text, _)| text == "2").cloned();
+    assert_eq!(count(&without), count(&with));
+    let unknown = AttentionSummary {
+        unconfirmed: 1,
+        ..one()
+    };
+    let (_, _, at_rest) = row(one());
+    let (words, _, with) = row(unknown);
+    assert!(words);
+    assert_eq!(at_rest.leaves, with.leaves, "the words replace its mark");
+}
+
+/// The row's tooltip and name say all of it, whether or not the row has
+/// room or another state shows in its place.
+#[test]
+fn a_channels_tooltip_and_name_say_what_it_left_unfinished() {
+    let channel = left_unfinished(
+        crowded("Channel switch perf"),
+        "cut off",
+        Some("1 command was still running: Run host tests"),
+    );
+    let said = "Cut off. 1 command was still running: Run host tests";
+    assert!(channel.tooltip.contains(said), "{:?}", channel.tooltip);
+    assert!(
+        channel.accessible_name_for_test().contains(said),
+        "{}",
+        channel.accessible_name_for_test()
+    );
+}
+
+/// Only a row that speaks for unfinished work offers to settle it.
+#[test]
+fn mark_as_done_is_offered_where_something_was_left_unfinished() {
+    use super::project_list::MARK_DONE_LABEL;
+    let row = |unfinished: bool| {
+        let channel = channel_with("Release prep", &[], 1);
+        let channel = if unfinished {
+            left_unfinished(channel, "crashed", None)
+        } else {
+            channel
+        };
+        let element = channel_view(
+            &project(),
+            &channel,
+            Listing::Live,
+            channel.attention,
+            false,
+            false,
+            Some(1),
+            "",
+            false,
+        );
+        (channel.id, chosen_in_menu(element, MARK_DONE_LABEL))
+    };
+    assert_eq!(row(false).1, None);
+    let (channel, sent) = row(true);
+    assert_eq!(
+        sent.expect("the menu offers it").last(),
+        Some(&SidebarAction::MarkDone(SelectionRow::Channel(channel)))
+    );
+
+    let (project, worktree) = (project_id(17), worktree(1, "feature", false).id);
+    let checkout = |unfinished| {
+        context_controls(
+            widget::Space::new().width(900).height(900),
+            project,
+            Some(worktree),
+            false,
+            true,
+            true,
+            false,
+            ProjectMenus::default(),
+            Some(1),
+            unfinished,
+        )
+    };
+    assert_eq!(chosen_in_menu(checkout(false), MARK_DONE_LABEL), None);
+    assert_eq!(
+        chosen_in_menu(checkout(true), MARK_DONE_LABEL).as_deref(),
+        Some(
+            &[SidebarAction::MarkDone(SelectionRow::Worktree(
+                project, worktree
+            ))][..]
+        )
+    );
+}
+
+/// A Folder's root has no row, so its header says what a chat there left
+/// unfinished and settles it. A folded header says what every row it hides
+/// would, and leaves settling that to those rows.
+#[test]
+fn a_header_says_what_chats_without_a_row_of_their_own_left_unfinished() {
+    use super::project_list::MARK_DONE_LABEL;
+    use cosmic::iced::{Point, advanced::mouse};
+    let mut sidebar = Sidebar::roomy();
+    let mut folder = project().with_kind(ProjectKind::Folder);
+    folder.worktrees.clear();
+    let key = folder.folder_key().unwrap();
+    let folder_name = format!("Open project {}", folder.name);
+    *sidebar.model.projects = vec![folder];
+    let marked = |sidebar: &mut Sidebar, name: &str| {
+        let (rows, _) = sidebar.attention_frame();
+        let said = format!("{name}, Cut off");
+        rows.iter()
+            .filter(|(row, _)| row.starts_with(&said))
+            .count()
+    };
+    let tell = |sidebar: &mut Sidebar, row| {
+        let left = left_words("cut off", None).unwrap();
+        sidebar.state.set_row_unfinished([(row, left)].into());
+    };
+    assert_eq!(marked(&mut sidebar, &folder_name), 0);
+    tell(
+        &mut sidebar,
+        ChatRow::Worktree(key.project_id, key.worktree_id),
+    );
+    assert_eq!(marked(&mut sidebar, &folder_name), 1);
+    let (rows, _) = sidebar.attention_frame();
+    let [left, top, right, bottom] = rows
+        .iter()
+        .find(|(row, _)| row.starts_with(&folder_name))
+        .expect("the header shows")
+        .1;
+    let header = Point::new((left + right) as f32 / 2.0, (top + bottom) as f32 / 2.0);
+    sidebar.click(mouse::Button::Right, header);
+    sidebar.feed(
+        &[cosmic::iced::Event::Window(
+            cosmic::iced::window::Event::RedrawRequested(std::time::Instant::now()),
+        )],
+        header,
+    );
+    let entry = sidebar.menu_entry(MARK_DONE_LABEL).0.center();
+    sidebar.move_to(entry);
+    assert_eq!(
+        sidebar.click(mouse::Button::Left, entry),
+        [SidebarAction::MarkDone(SelectionRow::Worktree(
+            key.project_id,
+            key.worktree_id
+        ))]
+    );
+
+    let mut sidebar = Sidebar::roomy();
+    let repository = project();
+    let id = repository.id;
+    let repository_name = format!("Open project {}", repository.name);
+    *sidebar.model.projects = vec![repository];
+    tell(&mut sidebar, ChatRow::Project(id));
+    assert_eq!(marked(&mut sidebar, &repository_name), 0, "its rows say it");
+    sidebar.state.apply(&SidebarAction::ToggleProject(id));
+    let (rows, _) = sidebar.attention_frame();
+    assert!(
+        rows.iter()
+            .any(|(row, _)| row.starts_with(&repository_name) && row.ends_with(", Cut off")),
+        "{rows:?}"
+    );
+}
+
 /// One member is its mark alone: a badge saying "1" would say nothing the
 /// mark does not.
 #[test]
@@ -5423,6 +5674,7 @@ fn a_worktree_name_counts_each_agent_by_what_it_is_doing() {
             activity: attention.activity(),
             has_panes: true,
             scheduled: None,
+            unfinished: None,
         };
         let name = worktree_accessible_name(&row, &state).into_owned();
         assert_eq!(
@@ -6547,26 +6799,19 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
     }
 }
 
-#[test]
-fn project_menu_renders_copy_path_and_dispatches_its_original_project() {
+/// What choosing `label` in the menu a right click opens on `element` sends,
+/// or `None` where the click opens no menu or one without it.
+fn chosen_in_menu(
+    mut element: Element<'_, SidebarAction>,
+    label: &str,
+) -> Option<Vec<SidebarAction>> {
     use cosmic::iced::{
-        Event, Point, Rectangle, Vector,
+        Event, Rectangle, Vector,
         advanced::{Shell, clipboard, widget::Operation},
         mouse,
     };
     let renderer = headless_renderer();
     let viewport = Rectangle::with_size(Size::new(900.0, 900.0));
-    let mut element = context_controls(
-        widget::Space::new().width(900).height(900),
-        project_id(17),
-        None,
-        false,
-        true,
-        true,
-        false,
-        ProjectMenus::default(),
-        Some(1),
-    );
     let mut tree = Tree::new(&element);
     let node = element.as_widget_mut().layout(
         &mut tree,
@@ -6574,7 +6819,7 @@ fn project_menu_renders_copy_path_and_dispatches_its_original_project() {
         &layout::Limits::new(Size::ZERO, viewport.size()),
     );
     let mut messages = Vec::new();
-    let anchor = mouse::Cursor::Available(Point::new(850.0, 850.0));
+    let anchor = mouse::Cursor::Available(Layout::new(&node).bounds().center());
     element.as_widget_mut().update(
         &mut tree,
         &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)),
@@ -6585,16 +6830,13 @@ fn project_menu_renders_copy_path_and_dispatches_its_original_project() {
         &mut Shell::new(&mut messages),
         &viewport,
     );
-    let mut popup = element
-        .as_widget_mut()
-        .overlay(
-            &mut tree,
-            Layout::new(&node),
-            &renderer,
-            &viewport,
-            Vector::ZERO,
-        )
-        .unwrap();
+    let mut popup = element.as_widget_mut().overlay(
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        &viewport,
+        Vector::ZERO,
+    )?;
     let popup_node = popup.as_overlay_mut().layout(&renderer, viewport.size());
     popup.as_overlay_mut().update(
         &Event::Window(cosmic::iced::window::Event::RedrawRequested(
@@ -6621,13 +6863,8 @@ fn project_menu_renders_copy_path_and_dispatches_its_original_project() {
     popup
         .as_overlay_mut()
         .operate(Layout::new(&popup_node), &renderer, &mut texts);
-    let copy = texts
-        .0
-        .iter()
-        .find(|(text, _)| text == "Copy path")
-        .expect("project root offers Copy path")
-        .1;
-    assert!(viewport.contains(copy.center()));
+    let entry = texts.0.iter().find(|(text, _)| text == label)?.1;
+    assert!(viewport.contains(entry.center()));
     for event in [
         mouse::Event::ButtonPressed(mouse::Button::Left),
         mouse::Event::ButtonReleased(mouse::Button::Left),
@@ -6635,14 +6872,31 @@ fn project_menu_renders_copy_path_and_dispatches_its_original_project() {
         popup.as_overlay_mut().update(
             &Event::Mouse(event),
             Layout::new(&popup_node),
-            mouse::Cursor::Available(copy.center()),
+            mouse::Cursor::Available(entry.center()),
             &renderer,
             &mut clipboard::Null,
             &mut Shell::new(&mut messages),
         );
     }
+    Some(messages)
+}
+
+#[test]
+fn project_menu_renders_copy_path_and_dispatches_its_original_project() {
+    let element = context_controls(
+        widget::Space::new().width(900).height(900),
+        project_id(17),
+        None,
+        false,
+        true,
+        true,
+        false,
+        ProjectMenus::default(),
+        Some(1),
+        false,
+    );
     assert_eq!(
-        messages,
+        chosen_in_menu(element, "Copy path").expect("project root offers Copy path"),
         [SidebarAction::ProjectCommand {
             project_id: project_id(17),
             worktree_id: None,
@@ -6684,6 +6938,7 @@ fn context_menu_preserves_child_cursors_and_primary_clicks() {
         false,
         ProjectMenus::default(),
         Some(1),
+        false,
     );
     let mut tree = Tree::new(&element);
     let viewport = Rectangle::with_size(Size::new(240.0, 32.0));
@@ -8886,6 +9141,7 @@ fn context_rows_survive_opening_and_closing_a_modal() {
             true,
             ProjectMenus::default(),
             Some(1),
+            false,
         )
     };
     let renderer = headless_renderer();
@@ -18109,7 +18365,7 @@ fn a_row_says_how_to_open_it_in_a_new_slot_and_its_menu_does_so() {
         SidebarAction::OpenInNewSlot(SelectionRow::Channel(channel))
     );
     assert_eq!(
-        CardContextCommand(card).message(),
+        CardContextCommand::OpenInNewSlot(card).message(),
         SidebarAction::OpenInNewSlot(SelectionRow::Card(card))
     );
 }

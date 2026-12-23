@@ -2711,7 +2711,7 @@ fn a_worktree_row_says_when_its_idle_chat_runs_again() {
     use crate::agent::ActivityState;
     use crate::model::{ChannelId, ProjectChannel, ProjectId, WorktreeId};
     use crate::repository::RepositoryId;
-    use crate::sidebar::{ScheduledRow, SidebarFilter, SidebarProject, SidebarWorktree};
+    use crate::sidebar::{ChatRow, SidebarFilter, SidebarProject, SidebarWorktree};
 
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let card = live_chat(&mut app, Some(KNOWN_THREAD));
@@ -2749,10 +2749,10 @@ fn a_worktree_row_says_when_its_idle_chat_runs_again() {
     ))));
     let rows = |app: &Cagents| {
         [
-            ScheduledRow::Worktree(project, checkout),
-            ScheduledRow::Worktree(project, linked),
-            ScheduledRow::Worktrees(project),
-            ScheduledRow::Project(project),
+            ChatRow::Worktree(project, checkout),
+            ChatRow::Worktree(project, linked),
+            ChatRow::Worktrees(project),
+            ChatRow::Project(project),
         ]
         .map(|row| app.sidebar_state.row_schedule(row).map(str::to_owned))
     };
@@ -2859,7 +2859,7 @@ fn a_folder_root_says_when_its_idle_chat_runs_again() {
     use crate::agent::ActivityState;
     use crate::model::{ProjectId, ProjectKind, WorktreeId};
     use crate::repository::RepositoryId;
-    use crate::sidebar::{ScheduledRow, SidebarFilter, SidebarProject};
+    use crate::sidebar::{ChatRow, SidebarFilter, SidebarProject};
 
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let card = live_chat(&mut app, Some(KNOWN_THREAD));
@@ -2895,16 +2895,15 @@ fn a_folder_root_says_when_its_idle_chat_runs_again() {
         }
     ));
     drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Schedule))));
-    let root = ScheduledRow::Worktree(project, WorktreeId::from_uuid(project.as_uuid()));
+    let root = ChatRow::Worktree(project, WorktreeId::from_uuid(project.as_uuid()));
     assert!(app.sidebar_state.row_schedule(root).is_some());
     assert!(
         app.sidebar_state
-            .row_schedule(ScheduledRow::Project(project))
+            .row_schedule(ChatRow::Project(project))
             .is_some()
     );
     assert_eq!(
-        app.sidebar_state
-            .row_schedule(ScheduledRow::Worktrees(project)),
+        app.sidebar_state.row_schedule(ChatRow::Worktrees(project)),
         None
     );
 }

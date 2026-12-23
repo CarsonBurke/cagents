@@ -32,6 +32,7 @@ pub(crate) mod shell;
 pub mod step_title;
 pub mod tool_title;
 pub mod turn_outcome;
+pub mod unfinished;
 pub use request_answer::{AnswerError, PlainAnswer, QUICK_CHOICES, QUICK_LABEL_CHARS, QuickAnswer};
 pub use request_summary::{
     ApprovalLine, ApprovalTarget, CLAUDE_QUESTION_WAITING, CODEX_OPTIONAL_QUESTION,
@@ -1235,6 +1236,19 @@ pub struct Snapshot {
     /// snapshot outlives it.
     #[serde(skip)]
     pub background_tasks: usize,
+    /// The shell commands among [`Self::background_tasks`] that end by
+    /// themselves as far as the provider knows, by what each does: never a
+    /// watcher, which the provider marks. Closing the provider loses their
+    /// work. Kept when it exits, as what it was still running, and off the
+    /// client wire for the same reason as the count.
+    #[serde(skip)]
+    pub background_commands: Vec<String>,
+    /// Whether the conversation was at work, or waiting on the user, when
+    /// its provider ended: `None` while it runs. Recorded before the actor
+    /// takes anything down, since closing a run clears what it was doing.
+    /// Off the client wire for the same reason as the count.
+    #[serde(skip)]
+    pub worked_at_exit: Option<bool>,
     /// Whether the provider takes commands, so that what waits to be sent
     /// can wait for it rather than for a refusal.
     pub ready: bool,
@@ -2659,7 +2673,7 @@ const SHORT_NAME_CHARS: usize = 60;
 
 /// The first non-empty line of the first text that has one, cut to the
 /// length a list of names can show.
-pub(crate) fn short_name<'a>(texts: impl IntoIterator<Item = &'a str>) -> Option<String> {
+pub fn short_name<'a>(texts: impl IntoIterator<Item = &'a str>) -> Option<String> {
     let line = texts
         .into_iter()
         .find_map(|text| text.lines().map(str::trim).find(|line| !line.is_empty()))?;
@@ -3961,6 +3975,9 @@ pub enum Event {
     /// How many background tasks the provider now reports live; see
     /// [`Snapshot::background_tasks`].
     BackgroundTasks(usize),
+    /// The commands the provider now reports running in the background; see
+    /// [`Snapshot::background_commands`].
+    BackgroundCommands(Vec<String>),
     /// The plan the provider is now working to, replacing any earlier one.
     ///
     /// A plan is republished whole on every revision, so the newest event is
