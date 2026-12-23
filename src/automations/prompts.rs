@@ -510,7 +510,7 @@ pub fn input(prompts: &[PromptContext]) -> String {
 }
 
 /// `text` in a fence no line of it can close.
-fn fenced(text: &str) -> String {
+pub(crate) fn fenced(text: &str) -> String {
     let mut fence = String::from("~~~~");
     while text.contains(fence.as_str()) {
         fence.push('~');
