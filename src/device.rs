@@ -33,6 +33,8 @@ mod no_start_tests;
 pub mod placement;
 pub mod provision;
 mod reachability;
+#[cfg(feature = "ui")]
+pub mod remote_restart;
 mod shared_ssh;
 pub use shared_ssh::lead_shared_ssh_masters;
 mod ssh_carrier;

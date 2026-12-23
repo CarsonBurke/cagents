@@ -238,6 +238,17 @@ changing device.
 on it. The first one is saved from the device menu in the status bar, or from
 this list while the status bar is hidden.
 
+### When the device's background service doesn't answer
+
+The banner's **Restart background service** asks the device over SSH what is
+running there, says how many chats and terminals would close, and restarts the
+service once you confirm. If the service is too stuck to say, so does the
+dialog. The device stops only the service you confirmed, never one started
+since. This runs `cagents daemon restart` there, which a device with an older
+cagents doesn't have; the dialog then says to update it. While a device's
+background service reopens its chats and terminals, the window says so rather
+than that panes failed to reconnect.
+
 ## Updating a device
 
 The desktop and the device's daemon speak an internal protocol that changes
