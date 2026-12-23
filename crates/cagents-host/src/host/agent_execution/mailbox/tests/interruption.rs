@@ -101,6 +101,7 @@ fn mail_follows_the_owners_continuation(post: fn(Outgoing) -> Operation) {
         devices: Default::default(),
         limits: Mutex::default(),
         yielding: Mutex::default(),
+        continuations: Default::default(),
         scanned_generation: Mutex::default(),
         scanned: Condvar::new(),
         answering: Default::default(),

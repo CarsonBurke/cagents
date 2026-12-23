@@ -1444,7 +1444,7 @@ fn ended_console(
 }
 
 /// A message to `agent`, bound to `source`, and the run it becomes.
-fn message_run(
+pub(super) fn message_run(
     registry: &mut Registry,
     agent: &Agent,
     source: &HostedSession,
@@ -1523,9 +1523,15 @@ fn hand_message(
 }
 
 /// An agent bound to a provider, whose first run is in a turn.
-fn agent_in_a_turn(registry: &mut Registry, request: &Submit) -> (Accepted, HostedSession) {
+pub(super) fn agent_in_a_turn(
+    registry: &mut Registry,
+    request: &Submit,
+) -> (Accepted, HostedSession) {
     let accepted = registry.submit_agent(&Origin::User, request, 1).unwrap();
-    let source = source();
+    let mut source = source();
+    if let HostedSession::Chat(chat) = &mut source {
+        chat.launch.provider = accepted.agent.spec.provider;
+    }
     registry
         .bind_agent(accepted.agent.id, None, source.clone())
         .unwrap();
@@ -1543,7 +1549,7 @@ fn agent_in_a_turn(registry: &mut Registry, request: &Submit) -> (Accepted, Host
     (accepted, source)
 }
 
-fn follow_up(agent: AgentId, key: &str) -> Submit {
+pub(super) fn follow_up(agent: AgentId, key: &str) -> Submit {
     Submit {
         name: None,
         destination: Destination::Existing(agent),
@@ -1797,7 +1803,7 @@ fn a_message_waits_for_a_free_agent_slot_then_becomes_a_run() {
         .unwrap();
     // Other agents of the same owner take every slot.
     let mut others = Vec::new();
-    for index in 0..concurrency::DEFAULT_PER_CALLER {
+    for index in 0..concurrency::DEFAULT_TOTAL {
         request.idempotency_key = format!("other-{index}");
         others.push(registry.submit_agent(&Origin::User, &request, 3).unwrap());
     }
@@ -1867,7 +1873,7 @@ fn an_agent_holds_at_most_max_queued_prompts_behind_its_run() {
     assert_eq!(message_state(&registry, &message), Mail::Pending);
 }
 
-fn message_state(
+pub(super) fn message_state(
     registry: &Registry,
     message: &crate::agent_execution::mailbox::Message,
 ) -> crate::agent_execution::mailbox::State {
@@ -4135,7 +4141,7 @@ fn other_channel(
     crate::workspace_model::views::Scope::Channel(id)
 }
 
-fn fixture() -> (Registry, tempfile::TempDir, Submit) {
+pub(super) fn fixture() -> (Registry, tempfile::TempDir, Submit) {
     let parent = std::env::temp_dir().canonicalize().unwrap();
     let directory = tempfile::tempdir_in(parent).unwrap();
     let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
@@ -4710,15 +4716,18 @@ fn committed_dispatch_claim_is_once_only_and_restart_never_reauthorizes_it() {
 #[test]
 fn rejected_capacity_and_missing_channel_leave_no_partial_acceptance() {
     let (mut registry, _directory, mut request) = fixture();
+    let automation = Origin::Automation {
+        id: uuid::Uuid::new_v4(),
+    };
     for index in 0..concurrency::DEFAULT_PER_CALLER {
         request.idempotency_key = index.to_string();
-        registry.submit_agent(&Origin::User, &request, 10).unwrap();
+        registry.submit_agent(&automation, &request, 10).unwrap();
     }
     let model = registry.model().unwrap();
     request.idempotency_key = "over-limit".into();
     assert!(
         registry
-            .submit_agent(&Origin::User, &request, 20)
+            .submit_agent(&automation, &request, 20)
             .unwrap_err()
             .to_string()
             .contains("concurrency")
@@ -4888,18 +4897,30 @@ fn child_keeps_64_open_conversation_limit_after_completion() {
 }
 
 #[test]
-fn every_origin_keeps_eight_concurrent_or_uncertain_runs() {
+fn sessions_and_automations_keep_eight_uncertain_or_active_runs_and_a_person_the_total() {
     for kind in 0..3 {
         let (mut registry, _directory, mut request) = fixture();
-        let origin = match kind {
-            0 => registry.execution_origin(&Authority::default()).unwrap(),
-            1 => capacity_child_origin(&mut registry),
-            _ => Origin::Automation {
-                id: uuid::Uuid::new_v4(),
-            },
+        let (origin, scope, limit) = match kind {
+            0 => (
+                registry.execution_origin(&Authority::default()).unwrap(),
+                concurrency::Scope::Global,
+                concurrency::DEFAULT_TOTAL,
+            ),
+            1 => (
+                capacity_child_origin(&mut registry),
+                concurrency::Scope::Caller,
+                concurrency::DEFAULT_PER_CALLER,
+            ),
+            _ => (
+                Origin::Automation {
+                    id: uuid::Uuid::new_v4(),
+                },
+                concurrency::Scope::Caller,
+                concurrency::DEFAULT_PER_CALLER,
+            ),
         };
         let mut holders = Vec::new();
-        for index in 0..concurrency::DEFAULT_PER_CALLER {
+        for index in 0..limit {
             request.idempotency_key = format!("active-{index}");
             let accepted = registry.submit_agent(&origin, &request, 10).unwrap();
             holders.push(Holder {
@@ -4953,27 +4974,24 @@ fn every_origin_keeps_eight_concurrent_or_uncertain_runs() {
                 .created
         );
         let before = registry.model().unwrap();
-        request.idempotency_key = "ninth".into();
+        request.idempotency_key = "one-more".into();
         let AcceptanceError::LimitReached(refusal) =
             registry.submit_agent(&origin, &request, 20).unwrap_err()
         else {
-            panic!("the ninth run is refused for the caller's limit");
+            panic!("one run more is refused");
         };
         assert_eq!(
             refusal,
             LimitReached {
-                scope: concurrency::Scope::Caller,
-                running: concurrency::DEFAULT_PER_CALLER,
-                limit: concurrency::DEFAULT_PER_CALLER,
-                yours: concurrency::DEFAULT_PER_CALLER,
+                scope,
+                running: limit,
+                limit,
+                yours: limit,
                 holders,
             }
         );
         assert_eq!(registry.model().unwrap(), before);
-        assert_eq!(
-            registry.agents(Some(&origin)).unwrap().len(),
-            concurrency::DEFAULT_PER_CALLER
-        );
+        assert_eq!(registry.agents(Some(&origin)).unwrap().len(), limit);
     }
 }
 
@@ -5385,7 +5403,7 @@ fn turn_an_update_stopped(
 
 /// Checks `run` went back to the head of its agent's queue, unfinished,
 /// to carry on its turn, keeping the queue behind it.
-fn assert_carries_on(registry: &Registry, run: &Run, queued: RunId) {
+pub(super) fn assert_carries_on(registry: &Registry, run: &Run, queued: RunId) {
     assert_eq!(run.state, State::Accepted, "{run:?}");
     assert_eq!(run.started_ms, Some(2));
     assert_eq!(run.provider_key.as_deref(), Some("turn"));
@@ -5921,7 +5939,7 @@ fn continuation_replaces_the_uncertain_slot_and_keeps_the_old_run() {
     assert!(registry.claim_agent_dispatch(&head, 12).unwrap());
     registry.interrupt_unproven_agent_runs(13).unwrap();
     let interrupted = registry.agent_run(head.run.id).unwrap();
-    for index in 1..concurrency::DEFAULT_PER_CALLER {
+    for index in 1..concurrency::DEFAULT_TOTAL {
         spawn.idempotency_key = format!("other-{index}");
         registry.submit_agent(&Origin::User, &spawn, 14).unwrap();
     }
@@ -5932,7 +5950,7 @@ fn continuation_replaces_the_uncertain_slot_and_keeps_the_old_run() {
     else {
         panic!("the interrupted run already holds the slot");
     };
-    assert_eq!(refusal.running, concurrency::DEFAULT_PER_CALLER);
+    assert_eq!(refusal.running, concurrency::DEFAULT_TOTAL);
     assert!(
         refusal
             .holders
@@ -6015,7 +6033,7 @@ fn continuation_replaces_the_uncertain_slot_and_keeps_the_old_run() {
     else {
         panic!("the continuation must take exactly the interrupted run's slot");
     };
-    assert_eq!(refusal.running, concurrency::DEFAULT_PER_CALLER);
+    assert_eq!(refusal.running, concurrency::DEFAULT_TOTAL);
     assert!(
         refusal
             .holders
@@ -6117,17 +6135,15 @@ fn configured_limits_replace_the_defaults_in_every_connection() {
     )
     .unwrap();
     let mut connection = registry.execution_connection().unwrap();
-    let automation = Origin::Automation {
+    let [first, automation] = [(); 2].map(|()| Origin::Automation {
         id: uuid::Uuid::new_v4(),
-    };
+    });
     for index in 0..2 {
         request.idempotency_key = format!("configured-{index}");
-        registry.submit_agent(&Origin::User, &request, 10).unwrap();
+        registry.submit_agent(&first, &request, 10).unwrap();
     }
     request.idempotency_key = "configured-caller".into();
-    let refused = connection
-        .submit_agent(&Origin::User, &request, 11)
-        .unwrap_err();
+    let refused = connection.submit_agent(&first, &request, 11).unwrap_err();
     assert!(
         matches!(&refused, AcceptanceError::LimitReached(refusal)
             if refusal.scope == concurrency::Scope::Caller && refusal.limit == 2),
@@ -6177,7 +6193,7 @@ fn competing_transactions_preserve_child_and_user_run_boundaries() {
         let count = if child_limit {
             MAX_CHILDREN - 1
         } else {
-            concurrency::DEFAULT_PER_CALLER - 1
+            concurrency::DEFAULT_TOTAL - 1
         };
         for index in 0..count {
             request.idempotency_key = format!("before-race-{index}");

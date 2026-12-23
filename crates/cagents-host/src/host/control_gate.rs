@@ -129,6 +129,13 @@ impl<'gate> Shared<'gate> {
     }
 }
 
+impl OwnedShared {
+    /// The gate this admission holds, to enter again after giving it up.
+    pub(super) fn gate(&self) -> std::sync::Arc<ControlGate> {
+        std::sync::Arc::clone(&self.0)
+    }
+}
+
 /// Why a client's request stopped waiting without admission.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum WaitFailure {

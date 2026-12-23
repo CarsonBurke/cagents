@@ -33,29 +33,17 @@ pub(super) fn bind_chat_account(
     recipe: &mut LaunchRecipe,
     account: &Account,
 ) -> Result<(), String> {
-    let names = account::credential_overrides(account.provider);
-    recipe
-        .environment
-        .retain(|name, _| !names.contains(&name.as_str()));
-    recipe
-        .unset_environment
-        .retain(|name| !names.contains(&name.as_str()));
-    recipe.unset_environment.extend(
-        account
-            .credential_overrides()
-            .iter()
-            .map(|name| (*name).to_owned()),
-    );
     if crate::device::is_remote()
         && matches!(account.home, account::AccountHome::System)
         && let Some(variable) = account::home_variable(account.provider)
     {
         // The owning device resolves its system home when it hasn't reported it.
+        account.bind_credentials(recipe);
         recipe.environment.remove(variable);
         recipe.unset_environment.remove(variable);
         return Ok(());
     }
-    account.bind_home(recipe)
+    account.bind_launch(recipe)
 }
 
 /// What a draft for `provider` shows before anything runs: the models the

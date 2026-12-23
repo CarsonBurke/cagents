@@ -65,7 +65,7 @@ mod lineage;
 mod mailbox;
 mod main_channel_names;
 pub(super) use execution::{
-    AgentRunUpdateRisk, EARLIER_MESSAGES, UNVERIFIED_BEHIND, UpdateSuspension,
+    AgentRunUpdateRisk, EARLIER_MESSAGES, HeldRun, UNVERIFIED_BEHIND, UpdateSuspension,
 };
 pub(super) use mailbox::{ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff};
 pub(crate) use mailbox::{DeliveredFrames, MailPosted};
@@ -102,7 +102,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 65;
+const SCHEMA_VERSION: u32 = 66;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -2246,6 +2246,10 @@ fn migrate_through(
     if version < AUTOMATION_STEWARD_SCHEMA && target >= AUTOMATION_STEWARD_SCHEMA {
         automation_steward::migrate(tx)?;
         schema::migration_checkpoint(AUTOMATION_STEWARD_SCHEMA)?;
+    }
+    if version < 66 && target >= 66 {
+        execution::limits::migrate(tx)?;
+        schema::migration_checkpoint(66)?;
     }
     Ok(())
 }
