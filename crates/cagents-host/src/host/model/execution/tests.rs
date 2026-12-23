@@ -6137,9 +6137,7 @@ fn configured_limits_replace_the_defaults_in_every_connection() {
         registry.submit_agent(&first, &request, 10).unwrap();
     }
     request.idempotency_key = "configured-caller".into();
-    let refused = connection
-        .submit_agent(&first, &request, 11)
-        .unwrap_err();
+    let refused = connection.submit_agent(&first, &request, 11).unwrap_err();
     assert!(
         matches!(&refused, AcceptanceError::LimitReached(refusal)
             if refusal.scope == concurrency::Scope::Caller && refusal.limit == 2),

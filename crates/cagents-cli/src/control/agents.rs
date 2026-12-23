@@ -1697,12 +1697,12 @@ fn limits(
         command: "agent.limits",
         human: if changed {
             format!(
-                "Each session or automation may now have {} agent runs at once, and all of them with yours {}; the daemon applies this at its next submission.",
+                "Each session or automation may now have {} agent runs at once; all runs together, yours included, may be {}. The daemon applies this at its next submission.",
                 limits.per_caller, limits.total
             )
         } else {
             format!(
-                "Each session or automation may have {} agent runs at once, and all of them with yours {} ({}).",
+                "Each session or automation may have {} agent runs at once; all runs together, yours included, may be {} ({}).",
                 limits.per_caller,
                 limits.total,
                 path.display()
