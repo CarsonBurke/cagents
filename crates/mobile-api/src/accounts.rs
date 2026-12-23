@@ -49,6 +49,11 @@ pub struct AccountUsage {
     /// can't be the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    /// Stands for who it is signed in as, without saying so, for
+    /// [`Call::SetDefaultAccount`](crate::Call::SetDefaultAccount): `id` stays
+    /// as it is when someone else signs in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<String>,
     /// What the desktop calls it: the person's name for it, else the address
     /// it is signed in as.
     pub name: String,

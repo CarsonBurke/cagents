@@ -619,7 +619,9 @@ pub enum Call {
     /// Have new agents of `provider` start on `account`, by its
     /// [`AccountUsage::id`], or, without one, on whichever the computer picks.
     /// `revision` is the [`Accounts::revision`] the person chose from: the
-    /// computer refuses the change when its accounts have changed since.
+    /// computer refuses the change when its accounts have changed since, and
+    /// so it does when `account` is no longer signed in as `login`, its
+    /// [`AccountUsage::login`], where that is sent.
     /// Answered with `accounts` as they then are, where they can be read.
     /// Under [`Feature::AccountDefault`] and [`Feature::StartWork`].
     #[serde(rename = "accounts.set_default")]
@@ -627,6 +629,8 @@ pub enum Call {
         provider: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        login: Option<String>,
         revision: u64,
     },
     /// Read how a conversation that ran out of usage goes on, in the reply's

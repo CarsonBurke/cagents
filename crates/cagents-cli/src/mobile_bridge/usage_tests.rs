@@ -200,19 +200,72 @@ fn every_account_is_out_only_when_each_was_read_so() {
 
 #[test]
 fn a_default_is_chosen_by_the_accounts_own_id_or_left_to_the_computer() {
-    let chosen = DefaultChoice::of("claude", Some("claude/system"), 7).unwrap();
+    let chosen = DefaultChoice::of("claude", Some("claude/system"), None, 7).unwrap();
     assert_eq!(chosen.provider, Provider::Claude);
     assert_eq!(chosen.revision, 7);
     assert_eq!(
         chosen.selection,
         DefaultSelection::Account(Account::system(Provider::Claude).id())
     );
-    let automatic = DefaultChoice::of("codex", None, 7).unwrap();
+    let automatic = DefaultChoice::of("codex", None, None, 7).unwrap();
     assert_eq!(automatic.selection, DefaultSelection::Automatic);
     for (provider, account) in [("telepathy", None), ("claude", Some("Work"))] {
-        let refused = DefaultChoice::of(provider, account, 7).err().unwrap();
+        let refused = DefaultChoice::of(provider, account, None, 7).err().unwrap();
         assert_eq!(refused.code, api::ErrorCode::BadRequest);
     }
+}
+
+/// The CLI's own login keeps its ID and the list its revision.
+#[test]
+fn a_default_chosen_by_one_login_is_not_set_to_another() {
+    let home = tempfile::tempdir().unwrap();
+    let mut registry = Registry::default();
+    let side = reading(UsageStatus::Ok, Vec::new());
+    let signed_in = |email: &str| {
+        let mut own = side.clone();
+        own.identity = Some(Identity {
+            email: Some(email.into()),
+            ..Identity::default()
+        });
+        own
+    };
+    let mut accounts = computer(
+        home.path(),
+        &mut registry,
+        &signed_in("ada@example.com"),
+        &side,
+    );
+    let shown = listed(&accounts, NOW).unwrap();
+    let own = shown.providers[0].accounts[0].clone();
+    let login = own.login.unwrap();
+    assert!(!login.contains("ada"));
+    let revision = shown.revision.unwrap();
+    let choose = |account: Option<&str>, login: Option<&str>, revision| {
+        DefaultChoice::of("claude", account, login.map(str::to_owned), revision).unwrap()
+    };
+    let id = own.id.as_deref();
+    let chosen = choose(id, Some(login.as_str()), revision);
+    assert!(chosen.check(Some(&accounts)).is_ok());
+
+    accounts.entries.insert(
+        Account::system(Provider::Claude).id(),
+        signed_in("grace@example.com"),
+    );
+
+    let refused = chosen.check(Some(&accounts)).unwrap_err();
+    assert_eq!(refused.code, api::ErrorCode::BadRequest);
+    assert_eq!(refused.message, CHANGED);
+    // An older phone doesn't say whom it showed, and is held to the list.
+    let unsaid = choose(id, None, revision);
+    assert!(unsaid.check(Some(&accounts)).is_ok());
+    assert!(unsaid.check(None).is_ok(), "the daemon checks it");
+    let earlier = choose(id, None, revision + 1);
+    assert_eq!(earlier.check(Some(&accounts)).unwrap_err().message, CHANGED);
+    // Leaving it to the computer names nobody.
+    let automatic = choose(None, None, revision);
+    assert!(automatic.check(Some(&accounts)).is_ok());
+    let unread = chosen.check(None).unwrap_err();
+    assert_eq!(unread.code, api::ErrorCode::Unavailable);
 }
 
 #[test]

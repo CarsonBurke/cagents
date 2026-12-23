@@ -163,6 +163,7 @@ fn a_phone_paired_without_start_work_is_told_it_is_withheld() {
     let default = api::Call::SetDefaultAccount {
         provider: "claude".into(),
         account: None,
+        login: None,
         revision: 1,
     };
     let kept_back = follow.admit(&default).unwrap_err();

@@ -639,12 +639,19 @@ sealed class Call(val op: String) {
     /**
      * Has [provider]'s new agents start on [account], or, without one, on
      * whichever the computer picks. The person chose from the accounts of
-     * [revision]; the computer refuses it when they have changed since.
+     * [revision]; the computer refuses it when they have changed since, or
+     * [account] is no longer signed in as [login], where that is known.
      */
-    data class SetDefaultAccount(val provider: String, val account: String?, val revision: Long) : Call("accounts.set_default") {
+    data class SetDefaultAccount(
+        val provider: String,
+        val account: String?,
+        val revision: Long,
+        val login: String? = null,
+    ) : Call("accounts.set_default") {
         override fun params() = buildJsonObject {
             put("provider", provider)
             account?.let { put("account", it) }
+            login?.let { put("login", it) }
             put("revision", revision)
         }
     }

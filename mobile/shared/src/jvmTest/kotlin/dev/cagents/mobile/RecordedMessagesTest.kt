@@ -273,6 +273,10 @@ class RecordedMessagesTest {
         val codex = chosen.providers.single()
         assertTrue(codex.shells && codex.accounts.single().default)
         assertEquals("codex/6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a46", codex.accounts.single().id)
+        // From a computer that doesn't say who is signed in.
+        assertNull(codex.accounts.single().login)
+        val signedIn = assertNotNull(assertIs<ServerLine.Ok>(server("ok accounts with a login")).accounts)
+        assertEquals("3f9a1c0be27d45688c1d0e5f7a2b9364", signedIn.providers.single().accounts.single().login)
 
         assertEquals(
             LimitWait(LimitWaitState.Ended, until = 1_700_009_000_000, account = "Work"),
@@ -769,6 +773,7 @@ class RecordedMessagesTest {
             ),
             "accounts.read" to Call.ReadAccounts,
             "accounts.set_default" to Call.SetDefaultAccount("codex", "codex/6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a46", 12),
+            "accounts.set_default of a login" to Call.SetDefaultAccount("claude", "claude/system", 12, "3f9a1c0be27d45688c1d0e5f7a2b9364"),
             "accounts.set_default to automatic" to Call.SetDefaultAccount("codex", null, 12),
             "limit.read" to Call.ReadLimitWait(session),
             "limit.change" to Call.ChangeLimitWait(session, LimitWaitChange.Start),
