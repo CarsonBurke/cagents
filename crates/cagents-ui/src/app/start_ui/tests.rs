@@ -383,3 +383,26 @@ fn a_sign_in_started_here_closes_its_tab_and_keeps_the_wait() {
         }
     }
 }
+
+/// Someone with projects is asked which one, never sent back to the first
+/// steps, also where the last folder they picked could not be read.
+#[test]
+fn projects_with_none_chosen_are_offered_by_name() {
+    let mut app = app_with(&[]);
+    app.sidebar_model = sidebar::test_support::panel_model();
+    app.active_workspace = None;
+    let name = app.sidebar_model.projects[0].name.clone();
+    for state in [
+        sidebar::SidebarDataState::Ready,
+        sidebar::SidebarDataState::Loading,
+        sidebar::SidebarDataState::Error("not a folder".into()),
+    ] {
+        app.sidebar_model.data_state = state;
+        let _ = app.sync_start_page();
+        assert_eq!(app.start_page(), Some(Page::Choose));
+        assert!(!app.sidebar_model.beside_start_page);
+        let (buttons, text) = page(&app);
+        assert!(buttons.contains(&format!("Open {name}")), "{buttons:?}");
+        assert!(text.contains(&"Choose a project".to_owned()), "{text:?}");
+    }
+}
