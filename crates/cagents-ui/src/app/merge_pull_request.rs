@@ -498,7 +498,7 @@ impl Cagents {
             return self.say_merged(&question.pull_request, question.read);
         }
         self.observe_pull_requests(|seen| {
-            seen.take_listed([(&question.pull_request, question.read)]);
+            seen.take_listed([(&question.pull_request, question.read)])
         });
         self.status = Some(TransientNotice::warning(
             Raised::Asked,
