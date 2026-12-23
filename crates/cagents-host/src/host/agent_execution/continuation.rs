@@ -1936,6 +1936,7 @@ fn close_there(host: &SharedHost, session: &chat::Session) -> Result<(), Protoco
     }?;
     super::super::chat::close_captured(host, target)?;
     super::super::schedules::closed(host, session.id);
+    super::super::unfinished::closed(host, session.id);
     Ok(())
 }
 

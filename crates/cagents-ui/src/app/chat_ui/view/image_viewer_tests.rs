@@ -1696,3 +1696,64 @@ fn closing_a_linked_device_image_returns_to_the_pane() {
         (true, false)
     );
 }
+
+/// A request can wait under an open image. Its Escape is the image's while
+/// that is open: the next one after it does nothing either, and only then
+/// does one refuse.
+#[test]
+fn escape_on_a_request_closes_the_image_over_it_first() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, _) = viewing(&mut app);
+    let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
+    snapshot.generation += 1;
+    snapshot.requests = vec![chat::Request {
+        kind: chat::RequestKind::Approval,
+        id: "ask".into(),
+        title: "Run the command?".into(),
+        description: String::new(),
+        fields: Vec::new(),
+        actions: ["allow", "decline"]
+            .map(|id| chat::Choice {
+                id: id.into(),
+                label: id.into(),
+                description: String::new(),
+            })
+            .to_vec(),
+        subject: Some(Box::new(chat::Subject {
+            heading: "Codex wants to run a command".into(),
+            literal: "make".into(),
+            allows: Some("allow".into()),
+            refuses: Some("decline".into()),
+            ..chat::Subject::default()
+        })),
+    }];
+    super::super::show_chat_snapshot_for_test(&mut app, card, snapshot);
+    assert!(shown(&app, target).is_some());
+    let serial = chat_runtime(&app, card)
+        .request_cards
+        .get("ask")
+        .unwrap()
+        .serial;
+    let escape = |app: &mut Cagents| {
+        let (messages, captured) = key_control(
+            app.chat_view(card),
+            card_answer_id(target, serial, "decline"),
+            key_press(Named::Escape),
+        );
+        assert!(captured);
+        for message in messages {
+            drop(app.update(message));
+        }
+    };
+    escape(&mut app);
+    assert!(shown(&app, target).is_none());
+    escape(&mut app);
+    assert!(chat_runtime(&app, card).commands.is_idle());
+
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .request_cards
+        .settle(Duration::ZERO);
+    escape(&mut app);
+    assert!(!chat_runtime(&app, card).commands.is_idle());
+}

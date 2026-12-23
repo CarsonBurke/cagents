@@ -109,7 +109,9 @@ impl Window {
             .lock()
             .unwrap()
             .settled
-            .clone()
+            .keys()
+            .copied()
+            .collect()
     }
 }
 
@@ -248,6 +250,10 @@ fn only_mark_as_done_settles_what_a_row_shows() {
     done(&mut window, SelectionRow::Channel(channel));
     assert_eq!(window.channel(), None);
     assert_eq!(window.settled(), BTreeSet::from([earlier]));
+    // And which of its failures that was.
+    let pending = window.app.notification_ui.pending.lock().unwrap();
+    assert_eq!(pending.settled[&earlier], left[0].seen());
+    drop(pending);
 
     Arc::make_mut(&mut window.app.durable).channels.clear();
     window.told(left);

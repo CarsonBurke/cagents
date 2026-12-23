@@ -205,6 +205,12 @@ class RecordedMessagesTest {
     }
 
     @Test
+    fun aSessionSaysWhatItLeftRunning() {
+        val session = event<Event.Sessions>("event sessions with a command left running").sessions.single()
+        assertEquals("Waiting for a background command: cargo build", session.background)
+    }
+
+    @Test
     fun savedConversationsSayWhereEachIsOpenOrWhyItCantGoOn() {
         val saved = assertNotNull(assertIs<ServerLine.Ok>(server("ok saved conversations")).saved)
         assertTrue(saved.more && saved.reading)
@@ -214,6 +220,8 @@ class RecordedMessagesTest {
         assertEquals("fix/totals", open.worktree)
         assertEquals("…the invoice rounding differs by a cent", open.passage)
         assertNull(open.unavailable)
+        assertEquals("Opus 5.6", open.model)
+        assertNull(gone.model)
         assertNull(gone.session)
         assertEquals("Its folder no longer exists. Restore the folder to resume it.", gone.unavailable)
         val failed = assertIs<ServerLine.Error>(server("error history.resume start failed"))
@@ -453,6 +461,12 @@ class RecordedMessagesTest {
     }
 
     @Test
+    fun filesNeedTheirOwnFeature() {
+        assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome attach files")).welcome.supports(Feature.AttachFiles))
+        assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome multiple images")).welcome.supports(Feature.AttachFiles))
+    }
+
+    @Test
     fun startingWorkAnswersWithWhatItMade() {
         assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome start work")).welcome.supports(Feature.StartWork))
         assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome answer unwatched features")).welcome.supports(Feature.StartWork))
@@ -657,6 +671,18 @@ class RecordedMessagesTest {
                 "Which is right?",
                 SendMode.Queue,
                 listOf(ImageAttachment("before.png", "YmVmb3Jl"), ImageAttachment("after.png", "YWZ0ZXI=")),
+            ),
+            "file.stage" to Call.StageFile(
+                "5b1c7d52-3f0e-4c1a-9a55-0d6f4b7f2f10", "build.log", 11,
+                "7ba4c6a4bc4d2b0cb0b1f5b2a62ae0ff6b8e0f3ab8e1f3bb1c1e1c1b7e3f9a55", 6, "ZXJyb3I=",
+            ),
+            "file.discard" to Call.DiscardFiles(listOf("5b1c7d52-3f0e-4c1a-9a55-0d6f4b7f2f10")),
+            "conversation.send_files" to Call.SendFiles(
+                session,
+                "Why does the build fail?",
+                SendMode.Queue,
+                listOf(ImageAttachment("screen.png", "c2NyZWVu")),
+                listOf("5b1c7d52-3f0e-4c1a-9a55-0d6f4b7f2f10"),
             ),
             "conversation.interrupt" to Call.Interrupt(session),
             "conversation.answer" to Call.Answer(session, "r1", "allow", listOf(FieldAnswer("reason", listOf("ci")))),

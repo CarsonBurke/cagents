@@ -65,7 +65,7 @@ pub(super) struct State {
     pub(super) anchor: usize,
     pub(super) end: usize,
     dragging: bool,
-    focused: bool,
+    pub(super) focused: bool,
     /// The pull request link the pointer rests on, and its hover card.
     link: Option<LinkCard>,
     /// Whether a button is held over the text, as while a selection is

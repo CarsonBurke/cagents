@@ -203,16 +203,18 @@ impl Cagents {
     }
 
     fn settle_chats(&mut self, settled: BTreeSet<TerminalId>) {
-        if settled.is_empty() {
-            return;
-        }
-        // Shown at once; the daemon tells every window.
         let unfinished = &self.notification_ui.unfinished;
         let (left, chats): (Vec<_>, Vec<_>) = unfinished
             .chats
             .iter()
             .cloned()
             .partition(|chat| settled.contains(&chat.session));
+        // Of a chat the window knows nothing of, the person saw nothing that
+        // the daemon could be told of.
+        if left.is_empty() {
+            return;
+        }
+        // Shown at once; the daemon tells every window.
         let reply = Reply {
             chats,
             settled: left
@@ -222,8 +224,11 @@ impl Cagents {
                 .collect(),
             ..Reply::default()
         };
-        self.notification_ui
-            .changed(|pending| pending.settled.extend(settled));
+        self.notification_ui.changed(|pending| {
+            pending
+                .settled
+                .extend(left.iter().map(|chat| (chat.session, chat.seen())));
+        });
         self.unfinished_changed(reply);
     }
 

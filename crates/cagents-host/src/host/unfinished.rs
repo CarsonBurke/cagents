@@ -46,7 +46,7 @@ use crate::{
         Session,
         runtime::Rejection,
         unfinished::{
-            CONSOLE_DISCONNECTED, CRASHED, CUT_OFF, Chat, FAILED, Fact, Reply, Request,
+            CONSOLE_DISCONNECTED, CRASHED, CUT_OFF, Chat, FAILED, Fact, Reply, Request, Seen,
             still_running,
         },
     },
@@ -492,6 +492,21 @@ impl Record {
         }
     }
 
+    /// Settles the chats whose fact is still the one the person saw.
+    fn settle_seen(&mut self, seen: &[Seen]) -> bool {
+        let ids: Vec<_> = seen
+            .iter()
+            .filter(|seen| {
+                self.entries
+                    .get(&seen.session)
+                    .and_then(Entry::fact)
+                    .is_some_and(|fact| (&fact.kind, fact.at_ms) == (&seen.kind, seen.at_ms))
+            })
+            .map(|seen| seen.session)
+            .collect();
+        self.settle(&ids)
+    }
+
     fn settle(&mut self, ids: &[TerminalId]) -> bool {
         let mut shown = false;
         for id in ids {
@@ -758,9 +773,14 @@ impl Handle {
         self.lock().latest.since(request.since)
     }
 
-    /// `id` was closed for good, and what it was asked and said goes with it.
-    pub(super) fn closed(&self, id: TerminalId) {
-        self.exchange(|exchanges| exchanges.forget(id));
+    /// `sessions` were closed for good, and what each was asked and said goes
+    /// with it.
+    pub(super) fn closed(&self, sessions: &BTreeSet<TerminalId>) {
+        self.exchange(|exchanges| {
+            for &id in sessions {
+                exchanges.forget(id);
+            }
+        });
     }
 
     /// The chat left the daemon's list.
@@ -838,6 +858,18 @@ impl Handle {
         {
             host.watchers().notifications_changed();
         }
+        self.reply(host)
+    }
+
+    /// The person says the chats they saw stop left nothing to do.
+    pub(super) fn settle(&self, host: &SharedHost, seen: &[Seen]) -> Reply {
+        if self.change(|record| record.settle_seen(seen)) {
+            host.watchers().notifications_changed();
+        }
+        self.reply(host)
+    }
+
+    fn reply(&self, host: &SharedHost) -> Reply {
         Reply {
             chats: self.chats(host),
             unchecked: Vec::new(),
@@ -941,11 +973,35 @@ pub(super) fn turn_started(
 }
 
 /// Chat `id` was closed for good, rather than parked, replaced or ended with
-/// the daemon.
+/// the daemon. So are the sessions it carried on, as from another account,
+/// except one that still runs. The caller holds neither the host nor the
+/// registry.
 pub(super) fn closed(host: &SharedHost, id: TerminalId) {
-    if let Some(record) = host.services().unfinished() {
-        record.closed(id);
+    let Some(record) = host.services().unfinished() else {
+        return;
+    };
+    let mut sessions = super::agent_execution::registry(host)
+        .and_then(|registry| {
+            registry
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .notice_predecessors(id)
+        })
+        .unwrap_or_else(|error| {
+            tracing::warn!(chat = %id, %error, "could not tell which earlier sessions closed with a chat");
+            BTreeSet::new()
+        });
+    if !sessions.is_empty() {
+        let state = host.lock().unwrap_or_else(PoisonError::into_inner);
+        sessions.retain(|earlier| {
+            state
+                .chats
+                .get(earlier)
+                .is_none_or(|chat| chat.handle().is_completed())
+        });
     }
+    sessions.insert(id);
+    record.closed(&sessions);
 }
 
 /// The commands a chat runs in the background changed.

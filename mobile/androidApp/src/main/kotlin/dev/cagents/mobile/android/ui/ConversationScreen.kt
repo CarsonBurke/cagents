@@ -203,6 +203,7 @@ fun ConversationScreen(
         LaunchedEffect(changeable) { if (!changeable) watch.sheet = null }
         val photoLimit = photoLimit(view.capabilities)
         val photos = rememberPhotoSources(watch, photoLimit, vm::tell)
+        val chooseFiles = rememberFilePicker(watch, photoLimit, vm::tell)
         // The channel's bar asks for this tab's settings.
         inChannel?.chrome?.let { chrome ->
             LaunchedEffect(chrome.settingsFor) {
@@ -214,7 +215,7 @@ fun ConversationScreen(
         }
         val from = watch.sheet
         if (from != null && changeable) {
-            ComposerSheet(vm, session, conversation, view.capabilities, live, watch, from, photos, photoLimit)
+            ComposerSheet(vm, session, conversation, view.capabilities, live, watch, from, photos, photoLimit, chooseFiles)
         }
         Box(Modifier.fillMaxSize().padding(padding)) {
             when {

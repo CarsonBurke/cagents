@@ -8,6 +8,7 @@ const ALL: Scope = Scope { start_work: true };
 const CURRENT: Daemon = Daemon {
     answers_pending: true,
     continues_saved: true,
+    stages_files: true,
 };
 
 fn hello(api_min: u32, api_max: u32) -> api::Hello {
@@ -97,6 +98,9 @@ fn every_advertised_feature_is_named_and_the_legacy_flag_agrees() {
     // Nor does one that can't go on with a saved conversation offer to.
     assert!(welcome.features.contains(&api::Feature::History));
     assert!(!bare.features.contains(&api::Feature::History));
+    // Nor is a file offered to one that wouldn't store it.
+    assert!(welcome.features.contains(&api::Feature::AttachFiles));
+    assert!(!bare.features.contains(&api::Feature::AttachFiles));
     assert!(!welcome.features.contains(&api::Feature::Unknown));
     let mut unique = welcome.features.clone();
     unique.sort();
@@ -932,7 +936,7 @@ fn a_message_resolves_as_the_desktop_composer_resolves_it() {
     };
     assert_eq!(
         refusal(&snapshot, with_photo).message,
-        "Send a photo with a message, not a command."
+        "Send photos and files with a message, not a command."
     );
     // Sent outright mid-turn, a command would only be refused on arrival.
     assert_eq!(
@@ -1463,7 +1467,7 @@ fn largest_send_images_request_reads_and_dispatches_to_conversation() {
     assert_eq!(bridge.handle(&line), None);
 
     match commands.recv_timeout(Duration::from_secs(5)).unwrap() {
-        conversation::Command::ImagePrompt {
+        conversation::Command::AttachedPrompt {
             id,
             text: got_text,
             images: got_images,
@@ -1480,12 +1484,12 @@ fn largest_send_images_request_reads_and_dispatches_to_conversation() {
                     .all(|img| img.png_base64.len() == encoded_len)
             );
         }
-        _ => panic!("expected ImagePrompt"),
+        _ => panic!("expected AttachedPrompt"),
     }
 }
 
 /// While one upload holds the bridge's upload slot, a second
-/// `conversation.send_images` is refused with "Another image is still sending."
+/// `conversation.send_images` is refused with "Another photo or file is still sending."
 /// until the first upload finishes and drops its slot (#8191).
 #[test]
 fn send_images_is_refused_while_another_upload_holds_the_slot() {
@@ -1510,8 +1514,8 @@ fn send_images_is_refused_while_another_upload_holds_the_slot() {
 
     assert_eq!(bridge.handle(&request(1)), None);
     let first_slot = match commands.recv_timeout(Duration::from_secs(5)).unwrap() {
-        conversation::Command::ImagePrompt { id: 1, slot, .. } => slot,
-        _ => panic!("expected first ImagePrompt"),
+        conversation::Command::AttachedPrompt { id: 1, slot, .. } => slot,
+        _ => panic!("expected first AttachedPrompt"),
     };
 
     assert_eq!(bridge.handle(&request(2)), None);
@@ -1524,7 +1528,7 @@ fn send_images_is_refused_while_another_upload_holds_the_slot() {
             &refused,
             api::ServerLine::Error { id: Some(2), error }
                 if error.code == api::ErrorCode::Unavailable
-                    && error.message == "Another image is still sending."
+                    && error.message == "Another photo or file is still sending."
         ),
         "{refused:?}"
     );
@@ -1533,6 +1537,6 @@ fn send_images_is_refused_while_another_upload_holds_the_slot() {
     assert_eq!(bridge.handle(&request(3)), None);
     assert!(matches!(
         commands.recv_timeout(Duration::from_secs(5)).unwrap(),
-        conversation::Command::ImagePrompt { id: 3, .. }
+        conversation::Command::AttachedPrompt { id: 3, .. }
     ));
 }
