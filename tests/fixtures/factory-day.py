@@ -23,18 +23,21 @@ a real one does, and one started twice for a thing shows up twice.
 The day, with two Claude accounts, the first of which is the default (one thing
 is handed to the second, so that the restart finds it at work):
 
-  1. The person hands over ten things, one command each: five plain ones, two
-     that change the same line, one whose check will fail, one a reviewer will
-     refuse and one that needs an answer only the person has. What is refused
-     for want of a slot is handed over again once there is one.
-  2. Six open their pull requests. One asks its question.
+  1. The person hands over ten things, one command each: three plain ones, two
+     that change the same line, one whose check will fail, one whose check
+     fails because main broke it, one a reviewer refuses on GitHub, one that an
+     agent refuses in a comment, as scripts/record-review writes it, and one
+     that needs an answer only the person has. What is refused for want of a
+     slot is handed over again once there is one.
+  2. Seven open their pull requests. One asks its question.
   3. The first account runs out: two are in the middle of their work.
-  4. A check fails, and a reviewer asks for changes.
+  4. Two checks fail, one of them on main too, and two reviewers say no.
   5. While one works and one waits for its answer, the daemon restarts for an
      update, or is killed (`crash`), or its agents are killed with it (`killed`),
      or the computer boots again (`reboot`).
   6. In the morning the person reads what cagents says about each, then does
-     the least that gets each merged, with the commands cagents has.
+     the least that gets each merged, with the commands cagents has. What
+     cagents shows nothing against is merged. Main is well again by then.
 
 It prints one JSON object: each thing's story and four numbers.
 
@@ -43,12 +46,15 @@ It prints one JSON object: each thing's story and four numbers.
                      stopped, why
   launched_twice     things more than one conversation worked on, or whose task
                      was given to a provider more than once
-  decisions_lost     the question and the reviewer's "no": each lost when
-                     cagents no longer shows it as something to decide or act on
+  decisions_lost     the question and the two reviewers' "no": each lost when
+                     cagents doesn't show it as something to decide or act on
   stepped_in         what the person did after handing over, except answering
                      the question once and merging, which are theirs to do
 
-`stepped_in_for` lists each of those with its reason.
+`stepped_in_for` lists each of those with its reason. What fewer steps cost is
+beside them: `turns`, every turn an agent started, and `sent`, those that
+cagents began with words of its own. `sent_for_main` counts the ones about the
+check that main broke, which should be none.
 """
 
 import sys
@@ -82,8 +88,8 @@ PEOPLE = {"GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "fixture@example.inv
 
 # name: (what the person asks, the file it changes, the line it writes)
 THINGS = {
-    "plain-1": ("Show the empty state in search", "search.txt", "empty state: shown"),
-    "plain-2": ("Trim titles in the sidebar", "sidebar.txt", "titles: trimmed"),
+    "main-red": ("Show the empty state in search", "search.txt", "empty state: shown"),
+    "noted": ("Trim titles in the sidebar", "sidebar.txt", "titles: trimmed"),
     "plain-3": ("Keep the scroll position on back", "scroll.txt", "position: kept"),
     "plain-4": ("Say when a sync last ran", "sync.txt", "last run: shown"),
     "plain-5": ("Sort projects by last use", "projects.txt", "order: last use"),
@@ -93,9 +99,18 @@ THINGS = {
     "refused": ("Cache avatars on disk", "avatars.txt", "cache: disk"),
     "question": ("Rank search results", "ranking.txt", "rank by: {answer}"),
 }
-EARLY = ("plain-1", "plain-2", "collide-1", "collide-2", "red")
+EARLY = ("main-red", "noted", "collide-1", "collide-2", "red")
 LIMITED = ("plain-3", "plain-4")
 RESTARTED = "plain-5"
+# What `cagents work` says of those that something stands against.
+AGAINST = {"red": ("checks", "failing"), "main-red": ("checks", "failing"),
+           "refused": ("review", "changes_requested"), "noted": ("review", "changes_requested")}
+# What the person then says to its agent, and why.
+WRONG = {"red": ("its check failed", "The test check failed on your pull request. Fix it."),
+         "refused": ("a reviewer said no",
+                     "A reviewer asked for changes on your pull request. Make them."),
+         "noted": ("a reviewer said no",
+                   "A reviewer asked for changes on your pull request. Make them.")}
 QUESTION = {"question": "Should recency outweigh click-through?", "header": "Ranking",
             "multiSelect": False, "options": [
                 {"label": "Recency", "description": "Newest first"},
@@ -148,8 +163,8 @@ def change_pull_request(root, branch, **fields):
             json.dump(listed, stream)
 
 
-def check(conclusion):
-    return [{"__typename": "CheckRun", "name": "test", "status": "COMPLETED",
+def check(conclusion, name="test"):
+    return [{"__typename": "CheckRun", "name": name, "status": "COMPLETED",
              "conclusion": conclusion, "workflowName": "CI",
              "detailsUrl": f"https://github.com/{SLUG}/actions/runs/1/job/1"}]
 
@@ -320,6 +335,7 @@ class Day:
         self.project = self.home / "atlas"
         self.options = options
         self.steps, self.theirs, self.stuck = [], [], []
+        self.words = set()
         self.daemon, self.refusal = None, None
 
     def environment(self):
@@ -551,10 +567,25 @@ class Day:
 
         change_pull_request(self.root, "red", statusCheckRollup=check("FAILURE"),
                             mergeStateStatus="UNSTABLE")
+        change_pull_request(self.root, "main-red", statusCheckRollup=check("FAILURE", "lint"),
+                            mergeStateStatus="UNSTABLE")
         change_pull_request(self.root, "refused", reviewDecision="CHANGES_REQUESTED",
                             mergeStateStatus="BLOCKED")
+        self.comment_no("noted")
         self.cagents("work", "list", "--fresh", check=False)
         time.sleep(5)
+
+    def comment_no(self, branch):
+        """An agent's "no", which GitHub keeps as a comment, as every agent shares the
+        author's account."""
+        head = next(row["headRefOid"] for row in seeds(self.root) if row["headRefName"] == branch)
+        change_pull_request(self.root, branch, fixtureReviews=[{
+            "id": f"review-{branch}", "state": "COMMENTED", "author": {"login": "fixture"},
+            "authorAssociation": "OWNER", "commit": {"oid": head},
+            "url": f"https://github.com/{SLUG}/pull/1#pullrequestreview-1",
+            "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "body": f"**Review of `{head}`: changes needed**\n\nBy reader.\n\nTried:\n\n"
+                    "- Titles of only spaces\n\nFound:\n\n- They leave an empty row"}])
 
     def restart(self):
         self.before = self.told(self.look())
@@ -602,10 +633,10 @@ class Day:
             why = (run.get("result") or {}).get("diagnostic")
             pull_request = cards.get(thing, {}).get("pull_request") or {}
             says = []
-            if thing in ("red", "refused"):
+            if thing in AGAINST:
                 # Its agent only knows that it finished.
-                if pull_request.get("checks") == "failing" \
-                        or pull_request.get("review") == "changes_requested":
+                field, value = AGAINST[thing]
+                if pull_request.get(field) == value:
                     says.append("work")
             elif thing in done:
                 says += [name for name, true in (("agents", state == "succeeded"),
@@ -643,6 +674,9 @@ class Day:
         # Overnight the first account's window reset.
         self.usage(".claude", 5)
         (self.home / ".claude/used-up").unlink()
+        # Someone mended main, and the check ran again.
+        change_pull_request(self.root, "main-red", statusCheckRollup=check("SUCCESS", "lint"),
+                            mergeStateStatus="CLEAN")
         unmerged = list(THINGS)
         for _ in range(6):
             for thing in list(unmerged):
@@ -659,18 +693,14 @@ class Day:
                     self.answer(thing)
                 elif not pull_request:
                     self.push_on(thing, run, f"stopped: {state}", "Go on.")
-                elif thing == "red" and not mended:
-                    self.push_on(thing, run, "its check failed",
-                                 "The test check failed on your pull request. Fix it.")
-                elif thing == "refused" and not mended:
-                    self.push_on(thing, run, "a reviewer said no",
-                                 "A reviewer asked for changes on your pull request. Make them.")
+                elif thing in WRONG and not mended and self.after[thing]["said_by"]:
+                    self.leave_or_push_on(thing, run, *WRONG[thing])
                 elif self.merge(thing):
                     unmerged.remove(thing)
-                elif not self.wait(f"something mends {thing}", lambda: self.happened("mend", thing),
-                                   self.options.patience):
-                    self.push_on(thing, run, "it conflicts with main",
-                                 "Your pull request has a conflict with main. Resolve it.")
+                else:
+                    self.leave_or_push_on(
+                        thing, run, "it conflicts with main",
+                        "Your pull request has a conflict with main. Resolve it.")
             if not unmerged:
                 break
             time.sleep(6)
@@ -684,9 +714,16 @@ class Day:
             self.cagents("agent", "answer", thing, request["id"], "allow",
                          "--field", f"{field['id']}={field['choices'][0]['label']}", check=False)
 
+    def leave_or_push_on(self, thing, run, reason, prompt):
+        """Give cagents time to send it back by itself, and do it where it doesn't."""
+        if not self.wait(f"something mends {thing}", lambda: self.happened("mend", thing),
+                         self.options.patience):
+            self.push_on(thing, run, reason, prompt)
+
     def push_on(self, thing, run, reason, prompt):
         flags = ["--acknowledge-interrupted", run["id"]] \
             if str(run["state"]).lower() == "interrupted" else []
+        self.words.add(prompt)
         done = self.person(thing, reason, "agent", "send", thing, *flags, prompt)
         if done.returncode:
             self.steps[-1]["failed"] = done.stderr.strip()
@@ -704,12 +741,14 @@ class Day:
         lost = []
         if not self.asked_once():
             lost.append("question")
-        if told["refused"]["pull_request"].get("review") != "changes_requested":
-            lost.append("refused")
+        lost += [thing for thing in ("refused", "noted") if not told[thing]["said_by"]]
+        turns = [row for row in events if row["event"] == "turn"]
+        sent = [row for row in turns if not row["task"] and row["prompt"] not in self.words]
         return {
             "accounted_for": sum(bool(row["said_by"]) for row in told.values()),
             "launched_twice": len(twice), "decisions_lost": len(lost),
-            "stepped_in": len(self.steps),
+            "stepped_in": len(self.steps), "turns": len(turns), "sent": len(sent),
+            "sent_for_main": sum(row["thing"] == "main-red" for row in sent),
             "in_agent_list": sum("agents" in row["said_by"] for row in told.values()),
             "in_work_list": sum("work" in row["said_by"] for row in told.values()),
             "restart": self.options.restart, "refused_at_first": self.refused,
@@ -739,7 +778,7 @@ def main():
     parser.add_argument("--restart", choices=["update", "crash", "killed", "reboot"], default="update")
     parser.add_argument("--limits", metavar="CALLER,TOTAL")
     parser.add_argument("--patience", type=float, default=0, metavar="SECONDS",
-                        help="wait this long for cagents to send a conflict back by itself")
+                        help="wait this long for cagents to send what is wrong back by itself")
     parser.add_argument("--root")
     parser.add_argument("--keep", action="store_true")
     options = parser.parse_args()
