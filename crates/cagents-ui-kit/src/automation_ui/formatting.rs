@@ -96,7 +96,7 @@ pub(super) fn launch_description<'a>(
     .spacing(space::S);
     if let Some(precheck) = &definition.precheck {
         column = column.push(crate::design::body(format!(
-            "Shell precheck ({} seconds):\n{}",
+            "Command to run first (up to {} seconds):\n{}",
             precheck.timeout_seconds, precheck.command
         )));
     }

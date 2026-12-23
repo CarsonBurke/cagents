@@ -1562,7 +1562,7 @@ impl Cagents {
                 .spacing(space::M);
                 if let Some(precheck) = &definition.precheck {
                     content = content.push(notice_body(format!(
-                        "Shell precheck ({} seconds):\n{}",
+                        "Command to run first (up to {} seconds):\n{}",
                         precheck.timeout_seconds, precheck.command
                     )));
                 }
