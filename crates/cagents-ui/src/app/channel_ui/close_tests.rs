@@ -315,11 +315,11 @@ fn a_close_waits_for_a_conversation_that_is_about_to_change_accounts() {
             snapshot: Default::default(),
         })
     };
-    let unavailable = |message: &str, retryable| {
+    let unavailable = |message: &str| {
         ServerMessage::Error(ProtocolError::new(
             ProtocolErrorCode::TerminalUnavailable,
             message,
-            retryable,
+            true,
         ))
     };
     let run = |after| {
@@ -347,7 +347,7 @@ fn a_close_waits_for_a_conversation_that_is_about_to_change_accounts() {
                     ),
                     (
                         attach.clone(),
-                        unavailable("Native chat ownership is changing", true),
+                        unavailable("Native chat ownership is changing"),
                     ),
                 ];
                 answer_with(peer, &source, first);
@@ -371,7 +371,11 @@ fn a_close_waits_for_a_conversation_that_is_about_to_change_accounts() {
     run(vec![
         (
             close.clone(),
-            unavailable("Client is not attached to this chat", false),
+            ServerMessage::Error(ProtocolError::new(
+                ProtocolErrorCode::PermissionDenied,
+                "Client is not attached to this chat",
+                false,
+            )),
         ),
         (
             attach.clone(),
@@ -382,6 +386,70 @@ fn a_close_waits_for_a_conversation_that_is_about_to_change_accounts() {
         ),
         (close.clone(), closed()),
     ]);
+}
+
+/// The process a conversation arrived in can refuse to close. The
+/// conversation then isn't closed, though its old process is gone and nobody
+/// had seen the new one.
+#[test]
+fn a_conversation_that_would_not_close_where_it_went_is_not_closed() {
+    use crate::terminal::ipc::{
+        ClientRequest, ProtocolError, ProtocolErrorCode, ServerMessage, ServerResponse,
+    };
+    let source = captured_source();
+    let next = source.account_successor();
+    let answer = |response| ServerMessage::Response { response };
+    let refused = |message: &str, retryable| {
+        ServerMessage::Error(ProtocolError::new(
+            ProtocolErrorCode::TerminalUnavailable,
+            message,
+            retryable,
+        ))
+    };
+    let before = vec![
+        (
+            ClientRequest::ChatList,
+            answer(listed(vec![source.clone()])),
+        ),
+        (
+            ClientRequest::ChatAttach {
+                session: source.clone(),
+            },
+            refused("Native chat ownership is changing", true),
+        ),
+    ];
+    let during = vec![
+        (
+            ClientRequest::ChatList,
+            answer(listed(vec![source.clone()])),
+        ),
+        (
+            ClientRequest::ChatClose { chat_id: source.id },
+            refused("The chat's process did not end", false),
+        ),
+        (read_agents(), answer(model(Vec::new()))),
+    ];
+    let after = vec![(ClientRequest::ChatList, answer(listed(vec![next.clone()])))];
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("daemon.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let closed = std::thread::scope(|scope| {
+        scope.spawn(|| answer_with(peer, &source, before));
+        scope.spawn(|| {
+            for steps in [during, after] {
+                answer_with(listener.accept().unwrap().0, &source, steps);
+            }
+        });
+        close_sessions_through(
+            crate::control::ControlClient::from_stream(stream).unwrap(),
+            &socket,
+            &[CardKind::Chat(source.clone())],
+            OpenAgents::Keep,
+        )
+    });
+    let error = closed.unwrap_err();
+    assert!(error.contains("did not end"), "{error}");
 }
 
 /// A saved conversation that no process runs under its old ID is closed where

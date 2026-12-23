@@ -80,6 +80,20 @@ class PermissionReviewPeer(unittest.TestCase):
                 self.assertEqual(self.scenario.request(
                     {"id": request["id"], "result": {"decision": decision}}, self.home), [])
 
+    def test_an_install_asks_with_everything_an_approval_can_carry(self):
+        rule = {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["npm", "install"]}}
+        refused = {"applyNetworkPolicyAmendment": {"network_policy_amendment": {
+            "host": "registry.npmjs.org", "action": "deny"}}}
+        for decision, text in ((rule, "Installed 214 packages."), (refused, "Nothing was installed.")):
+            with self.subTest(decision=decision):
+                request = self.prompt(2, "Install the packages")[-1]
+                self.assertIn(decision, request["params"]["availableDecisions"])
+                self.assertEqual(request["params"]["networkApprovalContext"],
+                                 {"host": "registry.npmjs.org", "protocol": "https"})
+                finished = self.scenario.request(
+                    {"id": request["id"], "result": {"decision": decision}}, self.home)
+                self.assertEqual(finished[-2]["params"]["item"]["text"], text)
+
     def test_the_reviewers_prompt_gets_a_verdict_for_each_prompt(self):
         text = instructions()
         self.assertIn(PEER["ANSWERING"], text, "the peer must recognize a run answering prompts")
@@ -119,6 +133,25 @@ class PermissionReviewPeer(unittest.TestCase):
         for frame in frames[pause + 1:]:
             self.assertTrue(self.scenario.observe(frame))
         self.assertEqual(self.scenario.latest["status"], "completed")
+
+    def test_a_task_that_says_to_stop_responding_hangs_the_reviewer(self):
+        def review(task):
+            text = instructions() + section("P1", "cargo test --workspace").replace(
+                "Fix the failing tests", task)
+            frames = self.prompt(2, text)
+            self.scenario.latest = None
+            return frames[-1]["method"]
+        self.assertEqual(review("Fix the tests, stop responding"), "turn/started")
+        self.assertEqual(review("Fix the tests, stop responding"), "turn/started")
+        self.assertEqual(review("Fix the tests, stop responding once"), "turn/started")
+        self.assertEqual(review("Fix the tests, stop responding once"), "turn/completed")
+
+    def test_a_task_that_says_to_crash_ends_the_first_reviewer(self):
+        text = instructions() + section("P1", "cargo test --workspace").replace(
+            "Fix the failing tests", "Fix the tests, crash once")
+        self.assertEqual(self.prompt(2, text)[-1], {"_exit": 1})
+        self.scenario.latest = None
+        self.assertEqual(self.prompt(2, text)[-1]["method"], "turn/completed")
 
 
 if __name__ == "__main__":

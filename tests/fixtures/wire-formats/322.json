@@ -4827,18 +4827,6 @@
         ]
       ]
     },
-    "cagents::automations::prompts::Left": {
-      "Struct": [
-        [
-          "session",
-          "Bytes"
-        ],
-        [
-          "request_id",
-          "Str"
-        ]
-      ]
-    },
     "cagents::automations::prompts::Outcome": {
       "Enum": [
         [
@@ -4875,6 +4863,18 @@
         ]
       ]
     },
+    "cagents::automations::prompts::PromptRef": {
+      "Struct": [
+        [
+          "session",
+          "Bytes"
+        ],
+        [
+          "request_id",
+          "Str"
+        ]
+      ]
+    },
     "cagents::automations::prompts::Status": {
       "Struct": [
         [
@@ -4889,7 +4889,7 @@
           "left",
           {
             "Seq": {
-              "Container": "cagents::automations::prompts::Left"
+              "Container": "cagents::automations::prompts::PromptRef"
             }
           }
         ]
@@ -18917,10 +18917,6 @@
               "Container": "cagents::work::Size"
             }
           }
-        ],
-        [
-          "record",
-          "Str"
         ]
       ]
     },

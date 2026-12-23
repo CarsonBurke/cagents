@@ -58,12 +58,7 @@ impl Cagents {
         // pane says so and links to them on GitHub instead.
         if let Some(device) = self.card_elsewhere_device(card) {
             let link = pane.project(&self.sidebar_model).and_then(|project| {
-                let repository = self
-                    .repository_load
-                    .github_availability
-                    .get(&project)
-                    .and_then(GitHubAvailability::repository_key)
-                    .or_else(|| self.repository_load.review_repositories.get(&project))?;
+                let repository = self.repository_load.read_repository(project)?;
                 device_refusals::github_pull_requests_url(repository, pane.pending_number)
             });
             if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
@@ -77,13 +72,7 @@ impl Cagents {
         }
         let source = pane
             .project(&self.sidebar_model)
-            .and_then(|id| {
-                self.repository_load
-                    .github_availability
-                    .get(&id)
-                    .and_then(GitHubAvailability::repository_key)
-                    .or_else(|| self.repository_load.review_repositories.get(&id))
-            })
+            .and_then(|id| self.repository_load.read_repository(id))
             .map(|repository| pull_request_review::ReviewSource {
                 repository: repository.clone(),
                 worktree: pane.repository.clone(),

@@ -64,7 +64,7 @@ pub(super) fn suggestion(
     });
     let limited = pinned.usage().snapshot.as_ref().is_some_and(|snapshot| {
         matches!(
-            summary_status(snapshot, state.now_ms),
+            snapshot.summary_status(state.now_ms),
             UsageStatus::Limited | UsageStatus::Warning
         )
     });
@@ -240,7 +240,7 @@ pub(super) fn problem(state: &State, account: &AccountState, now: Millis) -> Opt
             busy: false,
         });
     }
-    if summary_status(snapshot, now) == UsageStatus::Limited {
+    if snapshot.summary_status(now) == UsageStatus::Limited {
         let now_seconds = unix_seconds(now);
         let back = snapshot
             .binding_window()

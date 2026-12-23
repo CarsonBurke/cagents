@@ -192,7 +192,7 @@ class RemoteController(
     private val config: ControllerConfig = ControllerConfig(),
     private val random: Random = Random.Default,
     private val timeSource: TimeSource = TimeSource.Monotonic,
-) {
+) : StartRemote {
     private val _state = MutableStateFlow(RemoteState())
     val state: StateFlow<RemoteState> = _state.asStateFlow()
 
@@ -558,16 +558,13 @@ class RemoteController(
     suspend fun workOptions(project: String, worktree: String? = null): WorkOptions =
         answer(Call.ReadWorkOptions(project, worktree)).start ?: throw unexpected("what can start there")
 
-    /** Makes a worktree of [project] on the new [branch], and says its name. */
-    suspend fun createWorktree(project: String, branch: String): String =
+    override suspend fun createWorktree(project: String, branch: String): String =
         answer(Call.CreateWorktree(project, branch)).worktree ?: throw unexpected("the worktree it made")
 
-    /** Adds [request]'s channel, and says its ID. */
-    suspend fun createChannel(request: Call.CreateChannel): String =
+    override suspend fun createChannel(request: Call.CreateChannel): String =
         answer(request).channel ?: throw unexpected("the channel it made")
 
-    /** Starts [request]'s agent, and says which it is. */
-    suspend fun startSession(request: Call.StartSession): StartedAgent {
+    override suspend fun startSession(request: Call.StartSession): StartedAgent {
         val ok = answer(request)
         // It answered ok: the agent started, though which isn't known.
         return StartedAgent(ok.agent ?: throw unexpected("the agent it started", ErrorCode.OutcomeUnknown), ok.session)

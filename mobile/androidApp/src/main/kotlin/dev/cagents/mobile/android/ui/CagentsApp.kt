@@ -142,6 +142,7 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
                     snackbar = snackbar,
                     selected = navigator.stacks.getValue(Destination.Attention).last().let { (it as? ChannelRoute)?.marked ?: (it as? ConversationRoute)?.session },
                     onOpen = { session -> navigator.openSession(session, vm.agents.value?.tree?.placeOf(session)) },
+                    onOpenChannel = navigator::openChannel,
                     onSettings = { navigator.select(Destination.Settings) },
                 )
             }

@@ -56,18 +56,37 @@ fn question() -> chat::Request {
 }
 
 fn verdict(json: &str) -> Verdict {
-    parse_verdicts(json).unwrap().remove(0)
+    parse_verdicts(json).unwrap().get("P1").unwrap()
 }
 
 #[test]
 fn reads_the_last_decision_object_in_a_reply_with_prose_and_fences() {
     let reply = "I looked at it.\n```json\n{\"prompts\": [{\"ref\": \"P1\", \"decision\": \"answer\", \"action\": \"allow\", \"reason\": \"The task runs tests.\"}]}\n```\n";
-    let verdicts = parse_verdicts(reply).unwrap();
-    assert_eq!(verdicts.len(), 1);
-    assert_eq!(verdicts[0].reference, "P1");
-    assert_eq!(verdicts[0].action.as_deref(), Some("allow"));
+    let decided = verdict(reply);
+    assert_eq!(decided.reference, "P1");
+    assert_eq!(decided.action.as_deref(), Some("allow"));
     assert!(parse_verdicts("no json here").is_err());
     assert!(parse_verdicts("{\"other\": 1}").is_err());
+    assert!(parse_verdicts("{\"prompts\": \"P1\"}").is_err());
+}
+
+#[test]
+fn a_malformed_decision_leaves_only_its_own_prompt() {
+    let verdicts = parse_verdicts(
+        r#"{"prompts": [
+            {"ref": "P1", "decision": "approve", "action": "allow"},
+            {"ref": "P2", "decision": "answer", "action": "allow"},
+            "P3",
+            {"ref": "P4", "decision": "answer", "action": "allow"},
+            {"ref": "P4", "decision": "defer"}
+        ]}"#,
+    )
+    .unwrap();
+    assert!(verdicts.get("P1").unwrap_err().contains("malformed"));
+    assert_eq!(verdicts.get("P2").unwrap().action.as_deref(), Some("allow"));
+    assert!(verdicts.get("P3").unwrap_err().contains("did not decide"));
+    // Two decisions about one prompt settle nothing.
+    assert!(verdicts.get("P4").unwrap_err().contains("more than once"));
 }
 
 #[test]
@@ -352,8 +371,24 @@ fn a_lasting_permission_is_never_chosen_or_offered() {
             label: "Always".into(),
             description: "Allow from now on".into(),
         },
+        // Codex names what it would remember.
+        choice("decision-2", "Allow and remember npm install"),
+        choice("decision-3", "Deny and remember registry.npmjs.org"),
+        chat::Choice {
+            id: "decision-4".into(),
+            label: "Accept for folder".into(),
+            description: "path: /srv".into(),
+        },
     ];
-    for lasting in ["allow_session", "decision-1", "proceed_always"] {
+    let lasting = [
+        "allow_session",
+        "decision-1",
+        "proceed_always",
+        "decision-2",
+        "decision-3",
+        "decision-4",
+    ];
+    for lasting in lasting {
         let lasting = verdict(&format!(
             r#"{{"prompts":[{{"ref":"P1","decision":"answer","action":"{lasting}","reason":"ok"}}]}}"#
         ));
@@ -370,7 +405,7 @@ fn a_lasting_permission_is_never_chosen_or_offered() {
         transcript: String::new(),
     }]);
     assert!(prompt.contains("`allow`"));
-    for lasting in ["allow_session", "decision-1", "proceed_always"] {
+    for lasting in lasting {
         assert!(
             !prompt.contains(&format!("`{lasting}`")),
             "{lasting} offered"
@@ -434,4 +469,39 @@ fn the_excerpt_keeps_the_latest_conversation_without_reasoning_or_notes() {
     assert!(!excerpt.contains("first"));
     assert!(!excerpt.contains("reasoning"));
     assert!(!excerpt.contains("Permission reviewer"));
+}
+
+#[test]
+fn what_runs_make_of_prompts_travels_in_json_and_leaves_the_numbered_layout_alone() {
+    let prompt = |id: &str| PromptRef {
+        session: TerminalId::new(),
+        request_id: id.into(),
+    };
+    let status = Status {
+        sessions: Vec::new(),
+        left: vec![prompt("left")],
+        deciding: vec![prompt("deciding")],
+        retrying: vec![prompt("retrying")],
+    };
+    let json = serde_json::to_string(&status).unwrap();
+    assert_eq!(serde_json::from_str::<Status>(&json).unwrap(), status);
+    let baseline = Status {
+        deciding: Vec::new(),
+        retrying: Vec::new(),
+        ..status.clone()
+    };
+    // A daemon from before says nothing of either.
+    let older = serde_json::to_string(&baseline).unwrap();
+    assert!(!older.contains("deciding") && !older.contains("retrying"));
+    assert_eq!(serde_json::from_str::<Status>(&older).unwrap(), baseline);
+    // Followed by another value, as inside a frame, to catch a stray field.
+    let bytes = postcard::to_stdvec(&(&status, 7u32)).unwrap();
+    assert_eq!(
+        bytes,
+        postcard::to_stdvec(&(&baseline.sessions, &baseline.left, 7u32)).unwrap()
+    );
+    assert_eq!(
+        postcard::from_bytes::<(Status, u32)>(&bytes).unwrap(),
+        (baseline, 7)
+    );
 }

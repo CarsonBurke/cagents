@@ -145,6 +145,7 @@ NOT_APPLICABLE = {
     "lib/fixture-home.sh": "shared guard definition, not an executable provider",
     "lib/fixture-home.js": "shared guard definition for future JavaScript fixtures",
     "lib/fixture-link.py": "relay library loaded by the guarded fixture SSH entry point",
+    "lib/palette.sh": "opens the command palette for the guarded scenes; writes nothing",
     "lib/scene-agents.sh": "agents the guarded scenes start; writes only the frames and turns paths they checked",
 }
 
@@ -748,7 +749,8 @@ class SceneEntryContracts(Home):
             tools.mkdir(exist_ok=True)
             script = Path(shutil.copy2(script, tools))
             (self.home / "bin/lib").mkdir(exist_ok=True)
-            shutil.copy2(SHELL_HELPER, self.home / "bin/lib")
+            for helper in (SHELL_HELPER, FIXTURES / "lib/palette.sh"):
+                shutil.copy2(helper, self.home / "bin/lib")
         # Tracing applies only to the real scene, not to sourced helper lines
         # or helper function bodies. The next scene line proves the real guard
         # returned successfully. No native-evidence invocation is permitted.

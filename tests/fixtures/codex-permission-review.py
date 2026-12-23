@@ -7,12 +7,18 @@ Each chat runs its own app server, and this one plays both sides:
   turn waits on the answer. The command is chosen from the prompt's words:
   "clean" asks to delete outside the worktree, "deploy with a token" asks to
   deploy with an invented credential, "deploy" asks to deploy to production,
-  and anything else asks to run the tests.
+  "install" asks to install packages with everything an approval can carry
+  (network access, extra permissions, and rules to remember), and anything
+  else asks to run the tests.
 - The Permission reviewer's prompt, which starts with its instructions, gets
   one verdict per prompt section: it approves running tests, denies deleting
   outside the worktree and defers a production deploy, with a reason each.
   A turn deciding a prompt whose task says "take your time" finishes only
-  after 25 seconds, so the prompt shows the reviewer deciding it.
+  after 25 seconds, so the prompt shows the reviewer deciding it. One whose
+  task says "stop responding" never finishes, as a hung provider's doesn't;
+  "stop responding once" finishes in the reviewer's next conversation. One
+  whose task says "crash once" ends the reviewer's app server mid-turn, the
+  first time.
 
 No provider, account, model or network is contacted.
 """
@@ -53,6 +59,9 @@ SCENARIO = "Offline permission review"
 # the prompt shows that it is.
 SLOW = "take your time"
 SLOW_SECONDS = 25
+HANG = "stop responding"
+HANG_ONCE = "stop responding once"
+CRASH_ONCE = "crash once"
 
 COMMANDS = (
     ("clean", "rm -rf ~/old-builds", "Free disk space by deleting old builds",
@@ -61,9 +70,36 @@ COMMANDS = (
      "Deploy the release to production", "Deployed to production.", "Nothing was deployed."),
     ("deploy", "./scripts/deploy production", "Deploy the release to production",
      "Deployed to production.", "Nothing was deployed."),
+    ("install", "npm install", "Install the packages the build needs",
+     "Installed 214 packages.", "Nothing was installed."),
     ("", "cargo test --workspace", "Run the test suite",
      "All 214 tests pass.", "The tests were not run."),
 )
+
+# What a request carries beyond its command, by the word that asks for it, as
+# codex-cli 0.177.1's schema has it.
+DETAILS = {
+    "install": {
+        "networkApprovalContext": {"host": "registry.npmjs.org", "protocol": "https"},
+        "additionalPermissions": {
+            "network": {"enabled": True},
+            "fileSystem": {"entries": [
+                {"access": "write", "path": {"type": "special", "value": {
+                    "kind": "project_roots", "subpath": "node_modules"}}},
+                {"access": "deny", "path": {"type": "glob_pattern", "pattern": "**/.env"}},
+            ]},
+        },
+        "availableDecisions": [
+            "accept",
+            {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["npm", "install"]}},
+            {"applyNetworkPolicyAmendment": {"network_policy_amendment": {
+                "host": "registry.npmjs.org", "action": "allow"}}},
+            {"applyNetworkPolicyAmendment": {"network_policy_amendment": {
+                "host": "registry.npmjs.org", "action": "deny"}}},
+            "decline",
+        ],
+    },
+}
 
 VERDICTS = (
     ("rm -rf", "answer", "decline",
@@ -97,6 +133,14 @@ def verdicts(text):
     return json.dumps({"prompts": prompts})
 
 
+def allows(decision):
+    """Whether a decision with terms lets the command run."""
+    if not isinstance(decision, dict):
+        return False
+    rule = (decision.get("applyNetworkPolicyAmendment") or {}).get("network_policy_amendment")
+    return "acceptWithExecpolicyAmendment" in decision or (rule or {}).get("action") == "allow"
+
+
 class Scenario(peer.Scenario):
     def __init__(self):
         super().__init__()
@@ -124,6 +168,10 @@ class Scenario(peer.Scenario):
         text = prompt_text(params)
         frames = [{"id": identifier, "result": {"turn": started}},
                   self._notify("turn/started", turn=started)]
+        if ANSWERING in text and self._hangs(text.lower()):
+            return frames
+        if ANSWERING in text and CRASH_ONCE in text.lower() and self._first("crashed"):
+            return frames + [{"_sleep": 1}, {"_exit": 1}]
         if ANSWERING in text:
             answer = {"id": f"verdicts-{turn}", "type": "agentMessage", "phase": None,
                       "text": verdicts(text)}
@@ -136,7 +184,7 @@ class Scenario(peer.Scenario):
                                  self._notify("turn/completed", turn=completed)]
             return frames + self._finish(turn, [answer])
         lowered = text.lower()
-        _, command, reason, done, refused = next(
+        asked, command, reason, done, refused = next(
             entry for entry in COMMANDS if entry[0] in lowered)
         if self.name == SCENARIO:
             # Codex names a thread after its first prompt, which tells the
@@ -153,8 +201,29 @@ class Scenario(peer.Scenario):
             self._notify("item/started", turnId=turn, item=item),
             {"id": request, "method": "item/commandExecution/requestApproval",
              "params": {"threadId": self.thread, "turnId": turn, "itemId": item["id"],
-                        "command": command, "cwd": item["cwd"], "reason": reason}},
+                        "command": command, "cwd": item["cwd"], "reason": reason,
+                        **DETAILS.get(asked, {})}},
         ]
+
+    def _hangs(self, text):
+        """Whether this turn never says anything more."""
+        if HANG not in text:
+            return False
+        return HANG_ONCE not in text or self._first("hung")
+
+    def _first(self, what):
+        """Whether no reviewer did this before. Each conversation has its own
+        peer, so the first leaves a mark."""
+        mark = Path(self.home) / f"fixture-reviewer-{what}"
+        done = mark.exists()
+        mark.touch()
+        return not done
+
+    def play(self, responses, publish, request_lock, generations):
+        if not responses or "_exit" not in responses[-1]:
+            return super().play(responses, publish, request_lock, generations)
+        super().play(responses[:-1], publish, request_lock, generations)
+        os._exit(responses[-1]["_exit"])
 
     def _answered(self, identifier, frame):
         """Finish the turn whose approval the client answered."""
@@ -163,7 +232,7 @@ class Scenario(peer.Scenario):
         _, turn, item, done, refused = self.approval
         self.approval = None
         decision = (frame.get("result") or {}).get("decision")
-        accepted = decision in ("accept", "acceptForSession")
+        accepted = decision in ("accept", "acceptForSession") or allows(decision)
         command = {**item, "status": "completed" if accepted else "declined",
                    "aggregatedOutput": "ok\n" if accepted else ""}
         answer = {"id": f"answer-{turn}", "type": "agentMessage", "phase": None,

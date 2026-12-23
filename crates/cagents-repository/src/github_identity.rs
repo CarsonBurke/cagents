@@ -65,6 +65,16 @@ impl GitHubRepoKey {
         }
     }
 
+    /// The address of pull request `number`'s page.
+    pub fn pull_request_url(&self, number: u64) -> String {
+        format!(
+            "https://{}/{}/{}/pull/{number}",
+            self.authority(),
+            self.owner,
+            self.name
+        )
+    }
+
     pub fn validate(&self) -> Result<(), GitHubValidationError> {
         let validated = Self::new(
             self.host.clone(),
@@ -129,6 +139,18 @@ impl PullRequestKey {
     /// requests. Parsed as [`Self::from_url`] parses a pull request's.
     pub fn from_issue_url(value: &str) -> Result<Self, String> {
         Self::from_numbered_url(value, "issues")
+    }
+
+    /// The address [`Self::from_issue_url`] reads. GitHub sends it on to the
+    /// pull request when the number is one.
+    pub fn issue_url(&self) -> String {
+        format!(
+            "https://{}/{}/{}/issues/{}",
+            self.repository.authority(),
+            self.repository.owner,
+            self.repository.name,
+            self.number
+        )
     }
 
     fn from_numbered_url(value: &str, kind: &str) -> Result<Self, String> {

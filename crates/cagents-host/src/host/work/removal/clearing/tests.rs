@@ -126,7 +126,6 @@ fn a_worktree_worked_in_lately_stays() {
         subject: None,
         summary: None,
         size: None,
-        record: Default::default(),
     };
     assert!(in_recent_use(&item, now).is_none());
     let recent = |age, source| {

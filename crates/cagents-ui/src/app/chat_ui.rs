@@ -4263,6 +4263,8 @@ pub(super) struct Runtime {
     /// Coordination card parts shown in full, as `{item id}#{part}`.
     unfolded: Revised<HashSet<String>>,
     answers: view::Answers,
+    /// The pending requests whose refusal the reader is writing a note for.
+    denial_notes: HashSet<String>,
     /// Each pending plan, by its request.
     plans: HashMap<String, PendingPlan>,
     commands: commands::Commands,
@@ -4944,7 +4946,7 @@ fn model_list_to_top(target: Target) -> Task<Message> {
 pub(in crate::app) mod tests;
 
 #[cfg(test)]
-mod test_support;
+pub(in crate::app) mod test_support;
 
 #[cfg(test)]
 #[path = "chat_ui/first_start_checkpoint_tests.rs"]

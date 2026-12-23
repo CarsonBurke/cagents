@@ -81,7 +81,7 @@ pr_status = script_module("gh_pr_status", "gh-pr-status")
 # Each test lane's package and feature selection, as main's test sentinel runs it.
 SENTINEL_LANES = sentinel.TEST_LANES
 # The issues the sentinel keeps, opening and closing each as main breaks and recovers.
-SENTINEL_TITLES = {sentinel.TITLE, sentinel.TEST_TITLE, sentinel.WATCHER_TITLE}
+SENTINEL_TITLES = {sentinel.TITLE, sentinel.TEST_TITLE, sentinel.WATCHER_TITLE, sentinel.PREBUILD_TITLE}
 TEST_LANES = set(SENTINEL_LANES)
 # The workflow with one job, `Rust LANE`, for each lane its matrix covers. A
 # job whose lane has nothing to test passes with these steps skipped.

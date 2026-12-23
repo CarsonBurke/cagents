@@ -156,7 +156,10 @@ pub(super) fn chat_command(
         chat::Command::SetPermissionMode { mode } => Some(mode.clone()),
         _ => None,
     };
-    let outcome = if let Some(key) = delivery {
+    let interrupts = matches!(command, chat::Command::Interrupt);
+    let outcome = if interrupts {
+        super::super::unfinished::stopping(host, Some(chat_id), || handle.try_command(command))
+    } else if let Some(key) = delivery {
         use chat::failure::delivery::DELIVERY_NOT_SENT;
         let deliveries = deliveries.ok_or_else(|| unavailable(DELIVERY_NOT_SENT))?;
         // Explicit resume can allocate a new chat ID for the same lineage.
@@ -1797,7 +1800,8 @@ pub(super) fn process_inner(
                         true,
                     ))
                 }
-                (Err(_), Elsewhere::Closed) => Ok(ServerResponse::ChatClosed {
+                // One that runs here again is closed only by closing it here.
+                (Err(_), Elsewhere::Closed) if left => Ok(ServerResponse::ChatClosed {
                     chat_id,
                     snapshot: Default::default(),
                 }),

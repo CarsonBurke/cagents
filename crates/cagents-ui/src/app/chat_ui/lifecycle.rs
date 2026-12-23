@@ -1147,6 +1147,21 @@ impl Cagents {
         if ephemeral {
             self.chat_ui.default_chats.insert(card_id);
         }
+        // A started conversation placed at a terminal is the one it ran, and
+        // takes its place as switching the running terminal would: with its
+        // inspector as the reader left it and the name an agent gave it.
+        let continued = beside.map(|(source, _)| source).filter(|source| {
+            !session.is_unstarted()
+                && self
+                    .card_state(*source)
+                    .is_some_and(|source| matches!(source.kind, CardKind::Terminal(_)))
+        });
+        if let Some(terminal) = continued {
+            self.pane_inspectors.inherit(terminal, card_id);
+            if let Some(name) = self.chrome_ui.agent_names.get(&terminal).cloned() {
+                self.chrome_ui.agent_names.insert(card_id, name);
+            }
+        }
         let save_title = user_title.is_some();
         let card = CardState {
             id: card_id,
@@ -1159,9 +1174,7 @@ impl Cagents {
                 beside
                     .and_then(|(source, _)| self.card_state(source))
                     .map_or(self.settings.default_column_fraction, |source| {
-                        // A started conversation placed at a terminal is the
-                        // one it ran, and takes its place.
-                        if matches!(source.kind, CardKind::Chat(_)) || !session.is_unstarted() {
+                        if matches!(source.kind, CardKind::Chat(_)) || continued.is_some() {
                             source.width_fraction
                         } else {
                             self.settings.default_column_fraction

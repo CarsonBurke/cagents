@@ -1,6 +1,9 @@
 //! Confirm one explicit group action, then reuse each row's existing lifecycle.
 use super::*;
-use crate::sidebar::{SelectionIntent, SelectionRow};
+use crate::{
+    model::WorktreeId,
+    sidebar::{SelectionIntent, SelectionRow},
+};
 
 #[derive(Debug, Default)]
 pub(super) struct State {
@@ -279,19 +282,34 @@ pub(in crate::app) mod tests {
             );
             assert_eq!(app.sidebar_selection_focus(), blocked.then(close_focus_id));
         }
-        for dirty in [false, true] {
+        for lost in [false, true] {
             let (mut app, _directory) = select_worktrees();
             app.settings.set_asks(skip, false);
-            let last = app.sidebar_model.projects[0].worktrees.last_mut().unwrap();
-            last.dirty = dirty.then_some(crate::repository::DirtyState {
-                untracked: 1,
-                ..Default::default()
-            });
             drop(app.begin_sidebar_group_delete());
             assert!(app.sidebar_selection_ui.dialog.is_some());
+            // Delete waits for the reviews with the keyboard.
+            assert_eq!(app.sidebar_selection_focus(), Some(focus_id()));
+            let ids = app.sidebar_model.projects[0]
+                .worktrees
+                .iter()
+                .map(|worktree| worktree.id)
+                .collect::<Vec<_>>();
+            let [.., first, second] = ids.as_slice() else {
+                panic!("two linked worktrees")
+            };
+            let clean = worktree_deletion::Answer::clean;
+            app.project_ui.answer_deletion_check(*first, clean());
+            app.project_ui.answer_deletion_check(
+                *second,
+                if lost {
+                    project_ui::tests::losing_a_nested_repository()
+                } else {
+                    clean()
+                },
+            );
             assert_eq!(
                 app.sidebar_selection_focus(),
-                Some(if dirty { close_focus_id() } else { focus_id() })
+                Some(if lost { close_focus_id() } else { focus_id() })
             );
         }
     }
@@ -760,6 +778,8 @@ pub(in crate::app) mod tests {
 
 #[derive(Debug, Clone)]
 pub enum Action {
+    /// Ask again what deleting the worktrees would lose.
+    CheckAgain,
     Confirm,
     Dismiss,
 }
@@ -801,6 +821,15 @@ impl Dialog {
         }
     }
 
+    fn worktrees(&self) -> impl Iterator<Item = (ProjectId, WorktreeId, &Path)> {
+        self.targets.iter().filter_map(|target| match target.row {
+            SelectionRow::Worktree(project, worktree) => {
+                Some((project, worktree, target.directory.as_path()))
+            }
+            _ => None,
+        })
+    }
+
     fn blocked(&self) -> usize {
         self.targets
             .iter()
@@ -813,7 +842,7 @@ pub(super) fn focus_id() -> widget::Id {
     widget::Id::new("dialog.sidebar-selection.confirm")
 }
 
-fn close_focus_id() -> widget::Id {
+pub(super) fn close_focus_id() -> widget::Id {
     widget::Id::new("dialog.sidebar-selection.close")
 }
 
@@ -878,6 +907,23 @@ impl Cagents {
                     command: sidebar::ProjectCommand::Remove,
                 })
             }
+            SelectionRow::Worktree(project_id, worktree_id)
+                if self
+                    .sidebar_model
+                    .project(project_id)
+                    .is_some_and(|project| {
+                        project.worktrees.iter().any(|worktree| {
+                            worktree.id == worktree_id
+                                && project.is_primary_worktree(&worktree.path)
+                        })
+                    }) =>
+            {
+                self.status = Some(
+                    TransientNotice::warning("The main checkout can't be deleted.")
+                        .answering_gesture(),
+                );
+                Task::none()
+            }
             SelectionRow::Worktree(project_id, worktree_id) => {
                 self.handle_project_action(project_ui::Action::Command {
                     project_id,
@@ -920,7 +966,7 @@ impl Cagents {
                     directory: worktree.path.clone(),
                     label: worktree.label().to_owned(),
                     detail: worktree.path.display().to_string(),
-                    blocker: self.selected_worktree_deletion_blocker(project, id),
+                    blocker: self.group_deletion_blocker(project, id),
                     consent: None,
                 })
             }
@@ -981,23 +1027,17 @@ impl Cagents {
                 self.selected_row_target(target.row)
                     .is_ok_and(|current| current.blocker.is_none())
             })
-            && !dialog
-                .targets
-                .iter()
-                .any(|target| self.selected_row_loss(target.row).is_some());
+            && self.worktree_deletion_expected(
+                &dialog
+                    .worktrees()
+                    .map(|(_, worktree, path)| (worktree, path))
+                    .collect::<Vec<_>>(),
+            );
         Some(
             dialog
                 .question()
                 .initial_focus_if(ready, close_focus_id(), focus_id()),
         )
-    }
-
-    /// What deleting `row` loses that isn't committed or saved.
-    fn selected_row_loss(&self, row: SelectionRow) -> Option<String> {
-        match row {
-            SelectionRow::Worktree(project, worktree) => self.worktree_loss(project, worktree),
-            SelectionRow::Project(_) | SelectionRow::Channel(_) | SelectionRow::Card(_) => None,
-        }
     }
 
     fn focus_sidebar_selection(&self) -> Task<Message> {
@@ -1028,6 +1068,10 @@ impl Cagents {
             ));
             return Task::none();
         }
+        let check = self.check_worktree_deletions(selected.iter().filter_map(|row| match row {
+            SelectionRow::Worktree(project, worktree) => Some((*project, *worktree)),
+            _ => None,
+        }));
         match selected
             .into_iter()
             .map(|row| self.selected_row_target(row))
@@ -1048,7 +1092,7 @@ impl Cagents {
                         return self.update_sidebar_selection(Action::Confirm);
                     }
                 }
-                self.focus_sidebar_selection()
+                Task::batch([self.focus_sidebar_selection(), check])
             }
             Err(error) => {
                 self.status = Some(TransientNotice::warning(error));
@@ -1074,6 +1118,16 @@ impl Cagents {
                     iced::widget::operation::focus(sidebar::selection_row_focus_id(target.row))
                         .map(cosmic::Action::App)
                 });
+        }
+        if matches!(action, Action::CheckAgain) {
+            let check = self.check_worktree_deletions(
+                dialog
+                    .worktrees()
+                    .map(|(project, worktree, _)| (project, worktree)),
+            );
+            self.sidebar_selection_ui.dialog = Some(dialog);
+            let focus = iced::widget::operation::focus(close_focus_id());
+            return Task::batch([focus.map(cosmic::Action::App), check]);
         }
         // Revalidate every target before starting any operation. A reload may
         // have changed a path, removed a row, or dirtied a worktree while
@@ -1102,7 +1156,7 @@ impl Cagents {
                 Err(error) => dialog.error = Some(error),
             }
         }
-        if dialog.error.is_some() || dialog.blocked() > 0 {
+        if dialog.error.is_some() || dialog.blocked() > 0 || self.deletion_waits(&dialog) {
             self.sidebar_selection_ui.dialog = Some(dialog);
             // A tick is made to the question as it was, not as it is now.
             if let Some(confirmation) = confirmation {
@@ -1115,7 +1169,11 @@ impl Cagents {
         for target in dialog.targets {
             tasks.push(match target.row {
                 SelectionRow::Channel(id) => self.delete_channel(id),
-                SelectionRow::Worktree(project, id) => self.delete_selected_worktree(project, id),
+                SelectionRow::Worktree(project, id) => self
+                    .worktree_deletion_consent(id)
+                    .map_or_else(Task::none, |consent| {
+                        self.delete_selected_worktree(project, id, consent)
+                    }),
                 SelectionRow::Card(_) => Task::none(),
                 SelectionRow::Project(project_id) => {
                     // The group's answer covers each member.
@@ -1140,6 +1198,14 @@ impl Cagents {
         }
         self.sidebar_state.clear_row_selection();
         Task::batch(tasks)
+    }
+
+    /// Whether a selected worktree's review is still due or refused, so there
+    /// is nothing to confirm.
+    fn deletion_waits(&self, dialog: &Dialog) -> bool {
+        dialog
+            .worktrees()
+            .any(|(_, worktree, _)| self.worktree_deletion_consent(worktree).is_none())
     }
 
     /// The consequences of the whole group, in the terms each kind's own
@@ -1180,21 +1246,6 @@ impl Cagents {
                     .into(),
                 )
             }
-            SelectionRow::Worktree(..) => (
-                self.worktree_session_cascade(
-                    &dialog
-                        .targets
-                        .iter()
-                        .map(|target| target.directory.as_path())
-                        .collect::<Vec<_>>(),
-                    "these worktrees",
-                ),
-                format!(
-                    "{} Unsaved editor changes are discarded. Their branches are retained.",
-                    project_ui::worktree_deletion_note(true)
-                )
-                .into(),
-            ),
             SelectionRow::Channel(_) => {
                 let conversations = dialog
                     .targets
@@ -1214,8 +1265,8 @@ impl Cagents {
                         .into(),
                 )
             }
-            // Never selected, so never the kind of a group.
-            SelectionRow::Card(_) => (None, "".into()),
+            // Worktrees say theirs from their reviews; panes are never selected.
+            SelectionRow::Worktree(..) | SelectionRow::Card(_) => (None, "".into()),
         }
     }
 
@@ -1244,25 +1295,15 @@ impl Cagents {
                 .iter()
                 .zip(blockers.iter().cloned())
                 .map(|(target, blocker)| {
-                    let warning = blocker.or_else(|| self.selected_row_loss(target.row));
-                    let detail: Element<'_, Message> = match warning {
-                        Some(warning) => widget::text::caption(warning)
-                            .class(cosmic::theme::Text::Custom(design::warning_text))
-                            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                            .width(Length::Fill)
-                            .into(),
-                        None => super::notice_detail(target.detail.as_str()),
+                    let worktree = match target.row {
+                        SelectionRow::Worktree(_, worktree) => Some(worktree),
+                        _ => None,
                     };
-                    widget::column::with_children(vec![
-                        super::notice_body(target.label.as_str()),
-                        detail,
-                    ])
-                    .into()
+                    self.group_member_view(&target.label, &target.detail, blocker, worktree)
                 })
                 .collect::<Vec<_>>(),
         )
         .spacing(space::S);
-        let (cascade, note) = self.group_cascade(dialog);
         // What stops the deletion comes before the members, so a short window
         // that scrolls the rest still shows why Delete is unavailable.
         let mut rows: Vec<Element<'_, Message>> = vec![design::title(title).into()];
@@ -1284,14 +1325,44 @@ impl Cagents {
             rows.push(super::notice_body(error.as_str()));
         }
         rows.push(dialog_ui::scrolled_region(members, 240.0));
-        if let Some(cascade) = cascade {
-            rows.push(super::notice_body(cascade));
+        let refused =
+            self.worktree_deletion_refused(dialog.worktrees().map(|(_, worktree, _)| worktree));
+        if refused {
+            rows.push(project_ui::check_again_control(Message::SidebarSelection(
+                Action::CheckAgain,
+            )));
         }
-        rows.push(super::notice_detail(note));
+        if let SelectionRow::Worktree(..) = kind {
+            // What a deletion would lose says nothing while it cannot run.
+            if blocked == 0 {
+                rows.extend(
+                    self.worktree_deletion_rows(
+                        &dialog
+                            .worktrees()
+                            .map(|(_, worktree, path)| (worktree, path))
+                            .collect::<Vec<_>>(),
+                        false,
+                    ),
+                );
+            }
+        } else {
+            let working = dialog
+                .targets
+                .iter()
+                .filter_map(|target| target.consent.as_ref())
+                .flat_map(|consent| consent.working_agents(&self.sidebar_state))
+                .collect::<Vec<_>>();
+            rows.extend(self.stopped_cards(&working).map(super::notice_warning));
+            let (cascade, note) = self.group_cascade(dialog);
+            rows.extend(cascade.map(super::notice_body));
+            rows.push(super::notice_detail(note));
+        }
         let question = dialog.question();
         if let Some(confirmation) = question.skippable().filter(|kind| self.asks(*kind)) {
             rows.push(self.dont_ask_again_control(confirmation, true));
         }
+        let checking =
+            self.worktree_deletion_checking(dialog.worktrees().map(|(_, worktree, _)| worktree));
         let actions = super::dialog_ui::confirmation_actions(
             crate::ui_controls::button::secondary("Cancel")
                 .id(close_focus_id())
@@ -1299,8 +1370,10 @@ impl Cagents {
             crate::ui_controls::button::destructive(kind.deletion_label(count))
                 .id(focus_id())
                 .on_press_maybe(
-                    (blocked == 0).then_some(Message::SidebarSelection(Action::Confirm)),
-                ),
+                    (blocked == 0 && !self.deletion_waits(dialog))
+                        .then_some(Message::SidebarSelection(Action::Confirm)),
+                )
+                .focus_stop(blocked == 0 && checking),
         );
         // A short window scrolls the members and notes; Cancel and the
         // deletion stay in reach.

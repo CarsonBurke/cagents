@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 use crate::{
-    automations::prompts::{ANSWER_WINDOW_MS, MAX_PROMPTS_PER_TURN},
+    automations::prompts::{MAX_PROMPTS_PER_TURN, PromptRef},
     chat,
     model::TerminalId,
 };
@@ -20,13 +20,19 @@ use crate::{
 /// A prompt, by the session it stopped and its provider's request ID.
 pub(super) type Key = (TerminalId, String);
 
-/// A turn starts only for prompts with at least this long left to answer.
-pub(super) const LEAST_TIME_TO_DECIDE_MS: u64 = 20_000;
-
 /// How long a prompt no automation will take up is remembered once no
 /// session shows it, in case it reappears, as across a handover or a
 /// restart. One still shown is remembered for as long as it waits.
 pub(in crate::host::automations) const SETTLED_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// How long prompts wait after each failed run before their next, and the last
+/// for every one after.
+const RETRY_AFTER_MS: [u64; 3] = [60 * 1000, 5 * 60 * 1000, 25 * 60 * 1000];
+
+/// How many runs may fail on a prompt right after one on others worked before
+/// it is left for the person. Only those are held against it, so an outage
+/// however long costs no prompt its answer.
+const MAX_OWN_FAILURES: usize = 3;
 
 #[derive(Debug, Clone)]
 struct Tracked {
@@ -34,10 +40,15 @@ struct Tracked {
     request: chat::Request,
     seen_ms: u64,
     reviewing: bool,
-    /// Whether its session showed it when last looked at. A prompt that
-    /// disappears is kept until its window closes, so one that reappears,
-    /// as across a session's handover, keeps its first window.
-    present: bool,
+    /// How many turns deciding it hung, failed or could not be started.
+    failures: usize,
+    /// When the last of them was.
+    failed_ms: u64,
+    /// How many of them followed a turn that worked, and so are likely the
+    /// prompt's own doing.
+    own_failures: usize,
+    /// Whether a turn has worked since the last of them.
+    others_decided: bool,
 }
 
 /// One firing deciding some of its automation's prompts.
@@ -52,14 +63,12 @@ pub(super) struct Turn {
 /// Whether an automation may still answer a prompt it was asked about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Claim {
-    /// It still waits, unchanged. Carry its deadline to the delivery step.
-    Current { deadline_ms: u64 },
+    /// It still waits, unchanged.
+    Current,
     /// The person, or the provider, settled or replaced it first.
     Gone,
-    /// Its time ran out and it was left for the person.
-    Expired,
-    /// It still waits, but its time ran out before it was claimed.
-    Late,
+    /// It was settled before, and stays the person's.
+    Settled,
 }
 
 /// A prompt waiting in a session, with the automation it goes to.
@@ -72,6 +81,9 @@ pub(super) struct Ledger {
     /// whether or not the session shows it, until [`SETTLED_RETENTION_MS`].
     settled: BTreeMap<Key, (chat::Request, u64)>,
     turns: BTreeMap<Uuid, Turn>,
+    /// When the prompts of each automation's failed turns are, or were, ready
+    /// to be tried again.
+    retries: BTreeMap<Uuid, u64>,
 }
 
 fn keyed((session, request): (TerminalId, chat::Request)) -> (Key, chat::Request) {
@@ -89,16 +101,17 @@ impl Ledger {
     /// Takes in every prompt the sessions wait on now: those an automation
     /// may answer in `pending`, with the automation each goes to, and those
     /// none may in `withheld`, such as a session answering is turned off
-    /// for, which are settled at once. A prompt seen for the first time
-    /// starts its answer window. Returns the prompts settled by this look:
-    /// those whose window just closed, which are left for the person, and
-    /// the withheld ones.
+    /// for, which are settled at once. A prompt no longer shown is
+    /// forgotten; one that reappears, as across a session's handover, is
+    /// decided afresh. Returns the prompts the store should keep settled:
+    /// the withheld ones, and those settled before that it should keep
+    /// longer.
     pub(super) fn observe(
         &mut self,
         pending: impl IntoIterator<Item = Routed>,
         withheld: impl IntoIterator<Item = (TerminalId, chat::Request)>,
         now_ms: u64,
-    ) -> Observed {
+    ) -> Vec<(Key, chat::Request)> {
         let pending: BTreeMap<Key, (Uuid, chat::Request)> = pending
             .into_iter()
             .map(|(owner, session, request)| {
@@ -131,13 +144,8 @@ impl Ledger {
                 Some(_) => false,
                 None => now_ms.saturating_sub(*at_ms) < SETTLED_RETENTION_MS,
             });
-        self.prompts.retain(|key, tracked| match shown(key) {
-            Some(current) => *current == tracked.request,
-            None => true,
-        });
-        for tracked in self.prompts.values_mut() {
-            tracked.present = false;
-        }
+        self.prompts
+            .retain(|key, tracked| shown(key) == Some(&tracked.request));
         for (key, request) in withheld {
             if self.settled.contains_key(&key) {
                 continue;
@@ -151,39 +159,18 @@ impl Ledger {
                 continue;
             }
             // A prompt keeps the automation it went to first.
-            self.prompts
-                .entry(key)
-                .and_modify(|tracked| tracked.present = true)
-                .or_insert(Tracked {
-                    owner,
-                    request,
-                    seen_ms: now_ms,
-                    reviewing: false,
-                    present: true,
-                });
+            self.prompts.entry(key).or_insert(Tracked {
+                owner,
+                request,
+                seen_ms: now_ms,
+                reviewing: false,
+                failures: 0,
+                failed_ms: 0,
+                own_failures: 0,
+                others_decided: false,
+            });
         }
-        let closed: Vec<Key> = self
-            .prompts
-            .iter()
-            .filter(|(_, tracked)| now_ms.saturating_sub(tracked.seen_ms) >= ANSWER_WINDOW_MS)
-            .map(|(key, _)| key.clone())
-            .collect();
-        let mut expired = Vec::new();
-        for key in closed {
-            let tracked = self.prompts.remove(&key).expect("listed above");
-            // One that is gone was answered; only one still waiting is left
-            // for the person.
-            if tracked.present {
-                self.settled
-                    .insert(key.clone(), (tracked.request.clone(), now_ms));
-                newly_settled.push((key.clone(), tracked.request.clone()));
-                expired.push((tracked.owner, key, tracked.request));
-            }
-        }
-        Observed {
-            expired,
-            settled: newly_settled,
-        }
+        newly_settled
     }
 
     /// Settles each of `shown` that no automation tracks or settled yet,
@@ -206,29 +193,49 @@ impl Ledger {
     }
 
     /// The prompts each automation's next turn should decide, oldest first:
-    /// those still shown, not being decided already, with enough of their
-    /// window left, for every automation without a turn.
+    /// those not being decided already, for every automation without a turn.
+    ///
+    /// A prompt whose turn failed waits a while, then is decided alone:
+    /// whichever made the turn fail takes no other with it. It takes its place
+    /// among the new ones by when it became ready again, so the two take
+    /// turns and neither starves the other. The one tried longest ago goes
+    /// first.
     pub(super) fn due(&self, now_ms: u64) -> BTreeMap<Uuid, Vec<(Key, chat::Request)>> {
-        let mut due: Vec<_> = self
-            .prompts
-            .iter()
-            .filter(|(_, tracked)| {
-                tracked.present
-                    && !tracked.reviewing
-                    && !self.turns.contains_key(&tracked.owner)
-                    && (tracked.seen_ms + ANSWER_WINDOW_MS).saturating_sub(now_ms)
-                        >= LEAST_TIME_TO_DECIDE_MS
-            })
-            .collect();
-        due.sort_by_key(|(key, tracked)| (tracked.seen_ms, (*key).clone()));
-        let mut owners: BTreeMap<Uuid, Vec<(Key, chat::Request)>> = BTreeMap::new();
-        for (key, tracked) in due {
-            let prompts = owners.entry(tracked.owner).or_default();
-            if prompts.len() < MAX_PROMPTS_PER_TURN {
-                prompts.push((key.clone(), tracked.request.clone()));
+        let mut owners: BTreeMap<Uuid, Vec<(&Key, &Tracked)>> = BTreeMap::new();
+        for (key, tracked) in &self.prompts {
+            if !tracked.reviewing && !self.turns.contains_key(&tracked.owner) {
+                owners
+                    .entry(tracked.owner)
+                    .or_default()
+                    .push((key, tracked));
             }
         }
         owners
+            .into_iter()
+            .filter_map(|(owner, mut waiting)| {
+                waiting.sort_by_key(|(key, tracked)| {
+                    let failed = tracked.failures > 0;
+                    (failed, tracked.failed_ms, tracked.seen_ms, *key)
+                });
+                let new = waiting.partition_point(|(_, tracked)| tracked.failures == 0);
+                let ready = self.retries.get(&owner).copied().unwrap_or(0);
+                let retries = new < waiting.len()
+                    && ready <= now_ms
+                    && waiting[..new]
+                        .first()
+                        .is_none_or(|(_, oldest)| ready < oldest.seen_ms);
+                let due = if retries {
+                    &waiting[new..=new]
+                } else {
+                    &waiting[..new.min(MAX_PROMPTS_PER_TURN)]
+                };
+                let due: Vec<_> = due
+                    .iter()
+                    .map(|(key, tracked)| ((*key).clone(), tracked.request.clone()))
+                    .collect();
+                (!due.is_empty()).then_some((owner, due))
+            })
+            .collect()
     }
 
     pub(super) fn turn(&self, owner: Uuid) -> Option<&Turn> {
@@ -243,8 +250,9 @@ impl Ledger {
             .collect()
     }
 
-    /// Records that `turn` now decides its prompts, for `owner`.
-    pub(super) fn begin(&mut self, owner: Uuid, turn: Turn) {
+    /// Records that `turn` now decides its prompts, for `owner`. One trying a
+    /// prompt again puts the others to try behind the new ones waiting now.
+    pub(super) fn begin(&mut self, owner: Uuid, turn: Turn, now_ms: u64) {
         debug_assert!(
             !self.turns.contains_key(&owner),
             "one turn at a time for each automation"
@@ -252,15 +260,64 @@ impl Ledger {
         for (_, key, _) in &turn.prompts {
             if let Some(tracked) = self.prompts.get_mut(key) {
                 tracked.reviewing = true;
+                if tracked.failures > 0 {
+                    self.retries.insert(owner, now_ms);
+                }
             }
         }
         self.turns.insert(owner, turn);
     }
 
-    /// Ends `owner`'s turn. Its prompts not yet claimed stay with it until
-    /// [`Ledger::claim`] or their window closes; none is decided twice.
+    /// Ends `owner`'s turn. The caller then claims or gives back each of its
+    /// prompts; none is decided twice.
     pub(super) fn end_turn(&mut self, owner: Uuid) -> Option<Turn> {
         self.turns.remove(&owner)
+    }
+
+    /// Gives a prompt of a turn an update stopped back to its automation,
+    /// which is no fault of the prompt's. False when it no longer waits on
+    /// that turn.
+    pub(super) fn give_back(&mut self, key: &Key, request: &chat::Request) -> bool {
+        if !self.is_current(key, request) {
+            return false;
+        }
+        self.prompts.get_mut(key).expect("current").reviewing = false;
+        true
+    }
+
+    /// Gives a prompt whose turn hung, failed or could not be started back to
+    /// its automation, to decide alone after a while. False when it no longer
+    /// waits, or reached [`MAX_OWN_FAILURES`].
+    pub(super) fn retry(&mut self, key: &Key, request: &chat::Request, now_ms: u64) -> bool {
+        let Some(tracked) = self
+            .prompts
+            .get_mut(key)
+            .filter(|tracked| tracked.request == *request)
+        else {
+            return false;
+        };
+        let wait = RETRY_AFTER_MS[tracked.failures.min(RETRY_AFTER_MS.len() - 1)];
+        let ready = self.retries.entry(tracked.owner).or_default();
+        *ready = (*ready).max(now_ms.saturating_add(wait));
+        tracked.failures += 1;
+        tracked.failed_ms = now_ms;
+        tracked.own_failures += usize::from(std::mem::take(&mut tracked.others_decided));
+        let again = tracked.own_failures < MAX_OWN_FAILURES;
+        tracked.reviewing &= !again;
+        again
+    }
+
+    /// Takes up `owner`'s failed prompts without waiting any longer, one of
+    /// its turns having worked.
+    pub(super) fn recovered(&mut self, owner: Uuid, now_ms: u64) {
+        if let Some(ready) = self.retries.get_mut(&owner) {
+            *ready = (*ready).min(now_ms);
+        }
+        for tracked in self.prompts.values_mut() {
+            if tracked.owner == owner {
+                tracked.others_decided = true;
+            }
+        }
     }
 
     /// Whether any prompt `owner`'s turn decides can still be answered.
@@ -274,9 +331,9 @@ impl Ledger {
 
     /// Whether `request` still waits, unchanged, on a turn.
     pub(super) fn is_current(&self, key: &Key, request: &chat::Request) -> bool {
-        self.prompts.get(key).is_some_and(|tracked| {
-            tracked.present && tracked.reviewing && tracked.request == *request
-        })
+        self.prompts
+            .get(key)
+            .is_some_and(|tracked| tracked.reviewing && tracked.request == *request)
     }
 
     /// Whether its automation may answer `expected` now, its turn having
@@ -285,19 +342,14 @@ impl Ledger {
     pub(super) fn claim(&mut self, key: &Key, expected: &chat::Request, now_ms: u64) -> Claim {
         if self.is_current(key, expected) {
             let tracked = self.prompts.remove(key).expect("current");
-            let deadline_ms = tracked.seen_ms.saturating_add(ANSWER_WINDOW_MS);
             self.settled.insert(key.clone(), (tracked.request, now_ms));
-            if now_ms >= deadline_ms {
-                Claim::Late
-            } else {
-                Claim::Current { deadline_ms }
-            }
+            Claim::Current
         } else if self
             .settled
             .get(key)
             .is_some_and(|(request, _)| request == expected)
         {
-            Claim::Expired
+            Claim::Settled
         } else {
             Claim::Gone
         }
@@ -309,7 +361,7 @@ impl Ledger {
         let waiting = self
             .prompts
             .get(key)
-            .is_some_and(|tracked| tracked.present && tracked.request == *expected);
+            .is_some_and(|tracked| tracked.request == *expected);
         if waiting {
             self.prompts.remove(key);
             self.settled.insert(key.clone(), (expected.clone(), now_ms));
@@ -326,14 +378,13 @@ impl Ledger {
         now_ms: u64,
     ) -> (Option<Turn>, Vec<(Key, chat::Request)>) {
         let turn = self.turns.remove(&owner);
+        self.retries.remove(&owner);
         let mut settled = Vec::new();
         self.prompts.retain(|key, tracked| {
             if tracked.owner != owner {
                 return true;
             }
-            if tracked.present {
-                settled.push((key.clone(), tracked.request.clone()));
-            }
+            settled.push((key.clone(), tracked.request.clone()));
             false
         });
         for (key, request) in &settled {
@@ -342,22 +393,31 @@ impl Ledger {
         (turn, settled)
     }
 
-    /// Whether anything is waiting on a decision or a deadline.
-    pub(super) fn is_active(&self) -> bool {
-        !self.turns.is_empty() || !self.prompts.is_empty()
+    /// Every prompt a turn is deciding now.
+    pub(super) fn deciding(&self) -> Vec<PromptRef> {
+        self.shown(|tracked| tracked.reviewing)
     }
-}
 
-/// What one look at the sessions settled.
-#[derive(Debug, Default, PartialEq)]
-pub(super) struct Observed {
-    /// Prompts whose answer window closed while they still waited, with the
-    /// automation each went to.
-    pub(super) expired: Vec<(Uuid, Key, chat::Request)>,
-    /// Every prompt this look settled, those expired included, for the
-    /// store to keep, and those it still keeps settled that the store
-    /// should keep longer.
-    pub(super) settled: Vec<(Key, chat::Request)>,
+    /// Every prompt a failed turn gave back that waits to be tried again.
+    pub(super) fn retrying(&self) -> Vec<PromptRef> {
+        self.shown(|tracked| !tracked.reviewing && tracked.failures > 0)
+    }
+
+    fn shown(&self, which: impl Fn(&Tracked) -> bool) -> Vec<PromptRef> {
+        self.prompts
+            .iter()
+            .filter(|(_, tracked)| which(tracked))
+            .map(|((session, request), _)| PromptRef {
+                session: *session,
+                request_id: request.clone(),
+            })
+            .collect()
+    }
+
+    /// Whether a turn is under way or a prompt waits on its first.
+    pub(super) fn is_active(&self) -> bool {
+        !self.turns.is_empty() || self.prompts.values().any(|tracked| tracked.failures == 0)
+    }
 }
 
 #[cfg(test)]

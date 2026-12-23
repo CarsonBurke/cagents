@@ -2711,7 +2711,7 @@ fn a_worktree_row_says_when_its_idle_chat_runs_again() {
     use crate::agent::ActivityState;
     use crate::model::{ChannelId, ProjectChannel, ProjectId, WorktreeId};
     use crate::repository::RepositoryId;
-    use crate::sidebar::{ScheduledRow, SidebarFilter, SidebarProject, SidebarWorktree};
+    use crate::sidebar::{ChatRow, SidebarFilter, SidebarProject, SidebarWorktree};
 
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let card = live_chat(&mut app, Some(KNOWN_THREAD));
@@ -2749,10 +2749,10 @@ fn a_worktree_row_says_when_its_idle_chat_runs_again() {
     ))));
     let rows = |app: &Cagents| {
         [
-            ScheduledRow::Worktree(project, checkout),
-            ScheduledRow::Worktree(project, linked),
-            ScheduledRow::Worktrees(project),
-            ScheduledRow::Project(project),
+            ChatRow::Worktree(project, checkout),
+            ChatRow::Worktree(project, linked),
+            ChatRow::Worktrees(project),
+            ChatRow::Project(project),
         ]
         .map(|row| app.sidebar_state.row_schedule(row).map(str::to_owned))
     };
@@ -2859,7 +2859,7 @@ fn a_folder_root_says_when_its_idle_chat_runs_again() {
     use crate::agent::ActivityState;
     use crate::model::{ProjectId, ProjectKind, WorktreeId};
     use crate::repository::RepositoryId;
-    use crate::sidebar::{ScheduledRow, SidebarFilter, SidebarProject};
+    use crate::sidebar::{ChatRow, SidebarFilter, SidebarProject};
 
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let card = live_chat(&mut app, Some(KNOWN_THREAD));
@@ -2895,16 +2895,15 @@ fn a_folder_root_says_when_its_idle_chat_runs_again() {
         }
     ));
     drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Schedule))));
-    let root = ScheduledRow::Worktree(project, WorktreeId::from_uuid(project.as_uuid()));
+    let root = ChatRow::Worktree(project, WorktreeId::from_uuid(project.as_uuid()));
     assert!(app.sidebar_state.row_schedule(root).is_some());
     assert!(
         app.sidebar_state
-            .row_schedule(ScheduledRow::Project(project))
+            .row_schedule(ChatRow::Project(project))
             .is_some()
     );
     assert_eq!(
-        app.sidebar_state
-            .row_schedule(ScheduledRow::Worktrees(project)),
+        app.sidebar_state.row_schedule(ChatRow::Worktrees(project)),
         None
     );
 }
@@ -5770,6 +5769,63 @@ fn history_explicit_latest_survives_leaving_bottom() {
         chat_runtime(&app, card).commands.in_flight().unwrap().page,
         Some(view::Page::Latest)
     );
+}
+
+/// A reader up in the history who sends a message is taken to it, and to
+/// the newest history where the window held an older part. What the agent
+/// says by itself leaves them where they are reading.
+#[test]
+fn a_sent_message_takes_its_reader_to_the_end() {
+    for has_later in [false, true] {
+        let (mut app, card, target, handle) = history_app();
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.has_later = has_later;
+        });
+        let reading = view::Scroll::new(300.0, 1000.0, 400.0);
+        scrolled(&mut app, target, reading, None);
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot
+                .items
+                .push(presentation_text("by-itself", "Still working"));
+        });
+        assert_eq!(chat_runtime(&app, card).scroll_memory.edge(None), None);
+
+        write(&mut app, card, "What did you find?");
+        submit(&mut app, card);
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(
+            runtime.scroll_memory.edge(None),
+            Some(scroll::Edge::Latest),
+            "has_later: {has_later}"
+        );
+        assert!(runtime.commands.outgoing().next().is_some());
+        settle(&mut app, card, Ok(()));
+        assert_eq!(
+            chat_runtime(&app, card)
+                .commands
+                .in_flight()
+                .and_then(|command| command.page),
+            has_later.then_some(view::Page::Latest)
+        );
+    }
+}
+
+/// A message sent while a subagent's transcript is open is in the main one:
+/// the reader keeps their place, and finds it when they go back.
+#[test]
+fn a_message_sent_from_a_subagent_leaves_its_transcript_in_place() {
+    const CHILD: &str = "tool:release";
+    let (mut app, card, target, handle) = history_app_for(Provider::Claude);
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.subagents = vec![presentation_child(CHILD, child_find_tool("make check"))];
+    });
+    drop(app.handle_chat_ui(Action::SelectSubagent(target, Some(CHILD.into()))));
+    write(&mut app, card, "What did it find?");
+    submit(&mut app, card);
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.outgoing().next().is_some());
+    assert_eq!(runtime.scroll_memory.edge(Some(CHILD)), None);
+    assert_eq!(runtime.scroll_memory.edge(None), Some(scroll::Edge::Latest));
 }
 
 #[test]
@@ -12124,6 +12180,7 @@ fn permission_approval_popup_and_transcript_keep_distinct_named_widget_state() {
                 &answer_context,
                 &runtime.snapshot.requests[0],
                 &runtime.answers,
+                false,
                 None,
                 true,
                 view::RequestSurface::Transcript,
@@ -13690,6 +13747,66 @@ fn multiline_prompt_history_restores_the_exact_unsent_draft_and_attachments() {
     assert!(runtime.snapshot.busy && runtime.snapshot.capabilities.steer);
     drop(app.update(Message::ChatUi(Action::HistoryNewer(target))));
     assert_eq!(chat_runtime(&app, card).composer.text(), original);
+}
+
+#[test]
+fn recalled_local_commands_return_to_the_unsent_draft() {
+    for command in [
+        "/permissions",
+        "/resume history query",
+        "/btw what changed?",
+    ] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let project = tempfile::tempdir().unwrap();
+        let resumes = command.starts_with("/resume");
+        let card = if resumes {
+            draft_in(&mut app, project.path())
+        } else {
+            live_chat_for_provider(&mut app, Provider::Claude, Some("local-commands"))
+        };
+        let original = "Unsent draft\nwith a second line";
+        // A side question can't carry the files the draft keeps.
+        let attachments = if command.starts_with("/btw") {
+            vec![]
+        } else {
+            vec![Attachment::file("/workspace/attachment.txt")]
+        };
+        write(&mut app, card, original);
+        let target = chat_runtime(&app, card).target;
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.history.seed_texts(&[command]);
+        runtime.attach(attachments.iter().map(|attachment| attachment.path.clone()));
+        let capabilities = &mut Arc::make_mut(&mut runtime.snapshot).capabilities;
+        capabilities.permission_modes = vec!["manual".into(), "auto".into()];
+        capabilities.side_questions = true;
+
+        drop(app.handle_chat_ui(Action::HistoryOlder(target)));
+        assert_eq!(chat_runtime(&app, card).composer.text(), command);
+        submit(&mut app, card);
+
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text(), original, "{command}");
+        assert_eq!(runtime.attachments, attachments, "{command}");
+        assert_eq!(runtime.permission_picker, command == "/permissions");
+        assert_eq!(runtime.side_question.is_some(), command.starts_with("/btw"));
+        assert_eq!(app.resume_ui.open, resumes);
+        // The draft is back, so nothing resumed takes its pane.
+        assert_eq!(app.resume_ui.replace, None);
+        // The walk is over: writing on keeps the draft.
+        write(&mut app, card, "!");
+        let written = chat_runtime(&app, card).composer.text();
+        assert!(written.contains("with a second line"), "{written:?}");
+        let saved = app.persistent_workspace();
+        assert_eq!(saved.chat_drafts[&card], written);
+        assert_eq!(
+            saved
+                .chat_draft_attachments
+                .get(&card)
+                .cloned()
+                .unwrap_or_default(),
+            attachments
+        );
+    }
 }
 
 #[test]
@@ -17193,7 +17310,6 @@ impl PullRequestSurfaces {
             subject: None,
             summary: None,
             size: None,
-            record: Default::default(),
         };
         drop(
             self.app
@@ -18031,6 +18147,8 @@ fn send_now_goes_to_the_provider_only_when_the_turn_can_take_the_queue() {
     let runtime = chat_runtime(&app, card);
     assert!(runtime.commands.in_flight().is_some());
     assert!(runtime.commands.repeats(&Command::SendQueuedNow));
+    // Their messages join the end of the conversation, and so do they.
+    assert_eq!(runtime.scroll_memory.edge(None), Some(scroll::Edge::Latest));
     settle(&mut app, card, Ok(()));
 
     // Once the provider has it, a second press waits for its answer.
@@ -23112,12 +23230,29 @@ fn an_ended_terminal_switched_to_chat_continues_its_conversation_in_its_place() 
         directory.path(),
         Some("neighbour"),
     );
+    app.chrome_ui.agent_names.insert(card, "Lead".into());
     let _ = app.update(Message::FocusCard(card));
+    let inspector = |app: &Cagents, card| {
+        let choices = app.pane_inspectors.choices(|_| true);
+        (
+            choices.opened.contains(&card),
+            choices.closed.contains(&card),
+        )
+    };
+    let _ = app.update(Message::ToggleContextInspector);
+    let chosen = inspector(&app, card);
+    assert_ne!(chosen, (false, false), "the reader chose");
 
     let _ = app.update(Message::ChatUi(Action::Switch(card)));
     assert!(errors(&app).is_empty(), "{:?}", errors(&app));
     let chat = app.workspace.focused().unwrap();
     assert_ne!(chat, card);
+    assert_eq!(inspector(&app, chat), chosen);
+    assert_eq!(
+        app.chrome_ui.agent_names.get(&chat).map(String::as_str),
+        Some("Lead"),
+        "below the reader's own name"
+    );
     let state = app.card_state(chat).unwrap();
     assert!((state.width_fraction - 0.7).abs() < f32::EPSILON);
     let CardKind::Chat(session) = &state.kind else {
@@ -38471,6 +38606,72 @@ fn a_choices_only_answer_is_taken_back_by_choosing_it_again_and_never_preset_to_
         ["staging"],
         "a field with a box to empty keeps its one choice"
     );
+}
+
+/// A note for a refusal is written in a box opened for it and goes only with
+/// that refusal: allowing sends none, and removing the note takes back what
+/// was written.
+#[test]
+fn a_denial_note_goes_only_with_its_refusal() {
+    for (action, note) in [
+        (chat::DENY, vec!["Use the staging copy".to_owned()]),
+        ("allow", vec![]),
+    ] {
+        let (mut app, card, _) = live_app_for(Provider::Claude, Some("denial-note"));
+        let target = chat_runtime(&app, card).target;
+        let request = chat::Request {
+            kind: chat::RequestKind::Approval,
+            id: "run".into(),
+            title: "Claude: Bash".into(),
+            description: String::new(),
+            fields: vec![chat::Field {
+                id: chat::DENIAL_NOTE.into(),
+                label: "Note to Claude".into(),
+                description: String::new(),
+                choices: Vec::new(),
+                multiple: false,
+                secret: false,
+                initial: String::new(),
+                choices_only: false,
+            }],
+            actions: ["allow", chat::DENY]
+                .map(|id| chat::Choice {
+                    id: id.into(),
+                    label: id.into(),
+                    description: String::new(),
+                })
+                .to_vec(),
+        };
+        let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
+        snapshot.generation += 1;
+        snapshot.requests = vec![request.clone()];
+        show_chat_snapshot_for_test(&mut app, card, snapshot);
+        let write_note = |app: &mut Cagents, text: &str| {
+            drop(app.handle_chat_ui(Action::DenialNote(target, "run".into(), true)));
+            drop(app.handle_chat_ui(Action::Field(
+                target,
+                "run".into(),
+                chat::DENIAL_NOTE.into(),
+                text.into(),
+            )));
+        };
+        write_note(&mut app, "Not this");
+        assert!(chat_runtime(&app, card).transition_blocker().is_some());
+        drop(app.handle_chat_ui(Action::DenialNote(target, "run".into(), false)));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.denial_notes.is_empty());
+        assert_eq!(runtime.transition_blocker(), None);
+
+        write_note(&mut app, "Use the staging copy");
+        assert_eq!(
+            chat_runtime(&app, card).answers_with(&request, action),
+            [chat::Answer {
+                field: chat::DENIAL_NOTE.into(),
+                values: note,
+            }],
+            "{action}"
+        );
+    }
 }
 
 /// What is written in a plan's feedback box is what Keep planning sends:
