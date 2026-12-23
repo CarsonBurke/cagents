@@ -382,6 +382,12 @@ result, rewrites the plan with what was asked for under `## Revised`, and
 proposes it again in the same turn; the turn's result lists each refused
 proposal in `permission_denials`.
 
+For an agent that really does work, put an executable `fixture-work` in the
+config directory. Each turn is then that program's: it runs step by step in the
+conversation's directory and prints the frames to play, in the form below,
+until one ends the turn. The comment above `work_turn` lists what it is given.
+[`factory-day.py`](fixtures.md#a-day-of-ten-things-handed-over) uses it.
+
 To replay a provider stream exactly, write `fixture-frames.jsonl`: one
 stream-json frame per line, emitted in order on every turn before its answer.
 `@TURN@` in any string becomes the turn number, so IDs stay unique across
