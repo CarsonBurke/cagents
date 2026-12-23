@@ -837,6 +837,9 @@ impl Cagents {
                     ))
                     .map(cosmic::Action::App);
                 }
+                if !crate::interaction::pointer_pressed_last() {
+                    return self.enter_chat_picker(target);
+                }
             }
             Action::ScopePicker(target, kind, open) => {
                 return self.open_scope_picker(target, kind, open);
@@ -877,6 +880,7 @@ impl Cagents {
             }
             Action::DispatchQueued(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.usage_rechecking = false;
                     if let Some(queued) = runtime.queued.as_mut() {
                         queued.rechecking = false;
                     }
@@ -1879,24 +1883,34 @@ impl Cagents {
                 if !open {
                     return Task::none();
                 }
+                // Escape pressed twice stops no turn.
+                runtime.rest_composer_keys();
                 return crate::ui_controls::return_focus(opener).map(cosmic::Action::App);
             }
             Action::PermissionPicker(target, open) => {
-                if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.close_footer_menus();
-                    runtime.picker_keyboard = false;
-                    runtime.picker_opener = None;
-                    runtime.permission_picker = open;
-                    if open {
-                        runtime.model_picker = None;
-                        runtime.close_account_picker();
-                        runtime.close_scope_picker();
-                        runtime.permissions_form.page = permissions::Page::Blocked;
-                        if runtime.reads_permission_settings() {
-                            return self.chat_send(target, Command::RefreshPermissions, false);
-                        }
-                    }
+                let Some(runtime) = self.chat_runtime_mut(target) else {
+                    return Task::none();
+                };
+                runtime.close_footer_menus();
+                runtime.picker_keyboard = false;
+                runtime.picker_opener = None;
+                runtime.permission_picker = open;
+                if !open {
+                    return Task::none();
                 }
+                runtime.model_picker = None;
+                runtime.close_account_picker();
+                runtime.close_scope_picker();
+                runtime.permissions_form.page = permissions::Page::Blocked;
+                let refresh = if runtime.reads_permission_settings() {
+                    self.chat_send(target, Command::RefreshPermissions, false)
+                } else {
+                    Task::none()
+                };
+                if crate::interaction::pointer_pressed_last() {
+                    return refresh;
+                }
+                return Task::batch([refresh, self.enter_chat_picker(target)]);
             }
             Action::PermissionPage(target, page) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
@@ -2219,6 +2233,9 @@ impl Cagents {
                 else {
                     return Task::none();
                 };
+                if runtime.send_now_skips_usage() {
+                    return self.send_queue_before_usage(target);
+                }
                 if runtime.followups_wait_for_reader() {
                     runtime.release_followups(runtime.snapshot.turn_generation);
                     // What the provider holds has waited longer: the turn it
@@ -2449,6 +2466,9 @@ impl Cagents {
                     self.dismiss_chat_picker();
                 }
                 if let Some(runtime) = self.chat_runtime_mut(target) {
+                    if !open && (runtime.composer_actions || runtime.branch_picker) {
+                        runtime.rest_composer_keys();
+                    }
                     runtime.composer_actions = open;
                     runtime.branch_picker = false;
                     if open {
@@ -2586,18 +2606,32 @@ impl Cagents {
                         runtime.changes.close();
                     }
                 }
-                if open {
-                    if self
-                        .chat_runtime(target)
-                        .is_some_and(Runtime::can_send_after_idle_resume)
-                    {
-                        return self.wake_parked_chat(
-                            target,
-                            IdleResumeAction::Command(Command::ListBranches),
-                        );
-                    }
-                    return self.chat_send(target, Command::ListBranches, false);
+                // Each side of the chooser takes away the control that led to
+                // it. The keyboard goes to the way back, which a second Enter
+                // may press unharmed, and from there to Fork again.
+                let focus = if crate::interaction::pointer_pressed_last() {
+                    Task::none()
+                } else {
+                    let control = if open {
+                        FORK_BACK_CONTROL
+                    } else {
+                        ComposerRow::Fork.id()
+                    };
+                    iced::widget::operation::focus(card_control_id(target.card, control))
+                        .map(cosmic::Action::App)
+                };
+                if !open {
+                    return focus;
                 }
+                let listing = if self
+                    .chat_runtime(target)
+                    .is_some_and(Runtime::can_send_after_idle_resume)
+                {
+                    self.wake_parked_chat(target, IdleResumeAction::Command(Command::ListBranches))
+                } else {
+                    self.chat_send(target, Command::ListBranches, false)
+                };
+                return Task::batch([listing, focus]);
             }
             Action::ScheduleShown(target, shown) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
@@ -4307,6 +4341,7 @@ impl Cagents {
             Action::RequestsSettled(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.request_cards.settled();
+                    runtime.composer_rested();
                 }
             }
             Action::RequestFile(target, serial, file, event) => {

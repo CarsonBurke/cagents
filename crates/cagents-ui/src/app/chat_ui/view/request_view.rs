@@ -64,6 +64,9 @@ pub(in crate::app::chat_ui) struct RequestCard<'a> {
     pub(in crate::app::chat_ui) theme: crate::settings::SyntaxTheme,
 }
 
+/// What Shift+Tab does, from where a message is written.
+const KEYS_FROM_COMPOSER: &str = "in the message box to answer with keys";
+
 impl<'a> RequestCard<'a> {
     /// A card in the conversation that can be answered.
     pub(in crate::app::chat_ui) fn new(
@@ -797,14 +800,14 @@ impl<'a> RequestCard<'a> {
             );
         }
         if with_keys.is_some() {
-            // Its line is there with or without keys to name, so the answers
+            // Its room is there with or without keys to name, so the answers
             // don't move under a press that brings the keyboard to them.
             rows.push(
                 widget::container(
                     self.key_hints()
                         .unwrap_or_else(|| widget::Space::new().into()),
                 )
-                .height(design::LINE_CAPTION)
+                .height(self.key_hints_height())
                 .clip(true)
                 .into(),
             );
@@ -815,8 +818,9 @@ impl<'a> RequestCard<'a> {
     }
 
     /// `answers`, which say which of them has the keyboard. Only a plain
-    /// Enter presses one, and only where the reader sees it: a key held down
-    /// may have been held since before they saw what it would answer.
+    /// Enter presses one: a key held down may have been held since before the
+    /// reader saw what it would answer. Nor does one that isn't all in view:
+    /// see [`Runtime::shown_before_answered`].
     fn pressed_with_keys(
         &self,
         card: &Card,
@@ -841,10 +845,38 @@ impl<'a> RequestCard<'a> {
             (focus.as_ref() != known)
                 .then(|| action(Action::RequestKeyboard(target, serial, focus)))
         });
-        let seen = crate::interaction::key_out_of_view(reported, move |event| {
-            is_enter(event).then(|| action(Action::RevealRequestAnswer(target)))
-        });
-        crate::interaction::focused_key(seen, ignored_enter)
+        crate::interaction::focused_key(reported, ignored_enter)
+    }
+
+    /// Room for the most [`Self::key_hints`] says, wherever the keyboard is: a
+    /// line, or more in a card too narrow for it.
+    fn key_hints_height(&self) -> f32 {
+        let label = |choice: &'a chat::Choice| {
+            self.card
+                .and_then(|card| card.answer(&choice.id))
+                .unwrap_or(choice)
+                .label
+                .as_str()
+        };
+        let width = self.width - 2.0 * (step::GAP_M + design::BORDER_WIDTH);
+        let height = |hints: &[(&str, &str)]| crate::interaction::key_hints_height(hints, width);
+        let from_composer =
+            crate::shortcut_hints::fixed_chord(crate::shortcut_hints::ANSWER_REQUEST)
+                .map_or(0.0, |chord| height(&[(chord, KEYS_FROM_COMPOSER)]));
+        let refuses = refusal(self.request).map(label);
+        self.request
+            .actions
+            .iter()
+            .map(label)
+            .chain(["choose"])
+            .flat_map(|enter| {
+                [Some("close the note"), refuses]
+                    .into_iter()
+                    .flatten()
+                    .map(move |escape| [("Enter", enter), ("Escape", escape)])
+            })
+            .map(|hints| height(&hints))
+            .fold(from_composer.max(design::LINE_CAPTION), f32::max)
     }
 
     /// The keys that answer this card from where the keyboard is.
@@ -863,7 +895,7 @@ impl<'a> RequestCard<'a> {
                     crate::shortcut_hints::fixed_chord(crate::shortcut_hints::ANSWER_REQUEST)?;
                 Some(crate::interaction::key_hints([(
                     &[chord][..],
-                    "in the message box to answer with keys",
+                    KEYS_FROM_COMPOSER,
                 )]))
             }
             // Enter is named by what it does where the keyboard is, which may
@@ -1014,7 +1046,7 @@ impl Runtime {
             })
             .collect();
         if decides && cards.len() == 1 {
-            return cards.remove(0);
+            return self.shown_before_answered(cards.remove(0));
         }
         let several = cards.len() > 1;
         let cards = crate::interaction::overflow_fade_y(
@@ -1029,6 +1061,9 @@ impl Runtime {
             .height(Length::Shrink),
             design::base,
         );
+        // Around what scrolls: a card inside can't tell that the pane is cut
+        // off at the window's edge.
+        let cards = self.shown_before_answered(cards);
         widget::container(if several {
             crate::interaction::more_below(cards, |_| "Scroll to see everything asked.".into())
         } else {
@@ -1036,6 +1071,29 @@ impl Runtime {
         })
         .max_height(if decides { ceiling } else { REQUEST_CEILING })
         .into()
+    }
+
+    /// `cards`, where Enter on an answer the reader doesn't see all of shows
+    /// it instead of giving it.
+    fn shown_before_answered<'a>(&self, cards: Element<'a, Message>) -> Element<'a, Message> {
+        let target = self.target;
+        let answers = self
+            .request_cards
+            .in_order()
+            .filter(|card| card.request.kind != chat::RequestKind::Question)
+            .flat_map(|card| {
+                card.request
+                    .actions
+                    .iter()
+                    .map(move |choice| card_answer_id(target, card.serial, &choice.id))
+                    .chain([note_opener_id(target, card.serial)])
+            })
+            .collect();
+        crate::interaction::key_out_of_view(cards, answers, move |event| {
+            // One that would answer nothing scrolls nothing either.
+            (is_enter(event) && ignored_enter(event).is_none())
+                .then(|| action(Action::RevealRequestAnswer(target)))
+        })
     }
 }
 

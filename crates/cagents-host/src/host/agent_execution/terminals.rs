@@ -98,6 +98,8 @@ pub(in crate::host) enum Guardrail {
     Attention,
     /// The person's review of a candidate and their go-ahead to land it.
     CandidateReview,
+    /// Merging a pull request, or asking what a merge would do.
+    Merging,
     /// Accepting what removing a worktree from the Work board would lose.
     WorkRemoval,
     /// Operating a cagents agent from its conversation, which takes it over
@@ -147,6 +149,10 @@ impl Guardrail {
             Self::CandidateReview => (
                 "Only the person reviews a candidate and gives the go-ahead to land it",
                 "Comment on the candidate with `cagents candidates comment` instead.",
+            ),
+            Self::Merging => (
+                "Only the person merges a pull request from cagents",
+                "Ask the person to merge it, from its page or its Work row.",
             ),
             Self::WorkRemoval => (
                 "Only the person accepts what removing a worktree would lose",

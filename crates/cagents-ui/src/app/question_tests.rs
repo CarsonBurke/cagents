@@ -499,6 +499,18 @@ fn dismiss_candidates() -> Opened {
     )
 }
 
+/// One asked about from its Work row, once GitHub has answered.
+fn merge_pull_request() -> Opened {
+    let mut app = tests::context_inspector_test_app(true);
+    let opening = merge_pull_request::tests::ask_and_answer(&mut app);
+    opened(
+        app,
+        opening,
+        id("dialog.merge-pull-request.close"),
+        id("dialog.merge-pull-request.confirm"),
+    )
+}
+
 fn delete_channel() -> Opened {
     let (mut app, channel, _, _) = channel_ui::tests::channel_with_a_conversation();
     let opening = app.update(Message::ChannelUi(channel_ui::Action::Delete(channel)));
@@ -595,6 +607,7 @@ fn open(question: Question) -> Opened {
         Question::DeleteSidebarSelection => delete_sidebar_selection(),
         Question::DeleteSelectedWorktrees => delete_selected_worktrees(),
         Question::DismissCandidates => dismiss_candidates(),
+        Question::MergePullRequest => merge_pull_request(),
         Question::RemoveProject => project_command(true),
         Question::DeleteWorktree => project_command(false),
         Question::DeleteChannel => delete_channel(),

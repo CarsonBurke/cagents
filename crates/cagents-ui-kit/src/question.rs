@@ -106,6 +106,10 @@ questions! {
     /// Dismissing the selected candidates, and deleting their worktrees
     /// when asked.
     DismissCandidates,
+    /// Merging a pull request on GitHub. Its answer waits for GitHub, so it
+    /// opens on its dismissal and moves to the merge once that turns out to
+    /// be ready; see [`Self::initial_focus_if`].
+    MergePullRequest,
     /// Closing the window with unsaved work.
     CloseWithUnsavedWork,
     /// Discarding an automation's unsaved changes.
@@ -173,6 +177,7 @@ impl Question {
             | Self::DeleteSelectedWorktrees
             | Self::DeleteWorktree
             | Self::DismissCandidates
+            | Self::MergePullRequest
             | Self::RemoveAutomation
             | Self::ForgetHome
             | Self::DiscardPendingReview
@@ -219,6 +224,7 @@ impl Question {
             | Self::DeleteSelectedWorktrees
             | Self::DeleteWorktree
             | Self::DismissCandidates
+            | Self::MergePullRequest
             | Self::CloseWithUnsavedWork
             | Self::DiscardAutomationDraft
             | Self::PasteMultipleLines

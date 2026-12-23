@@ -17,6 +17,29 @@ fn remembered_model<'a>(
 }
 
 impl Runtime {
+    /// Why what waits here can't go through the composer.
+    fn queue_submit_refusal(&self) -> Option<&'static str> {
+        let text = self.combined_followups().0;
+        if self.composer_has_draft()
+            || self.choosing_attachments()
+            || self.attachment_inserts.count() > 0
+            || self
+                .dictation
+                .as_ref()
+                .is_some_and(dictation::Pane::is_session)
+        {
+            Some("Queue or clear your draft first. Send now would send it too.")
+        } else if slash_invocation(&text, &self.snapshot).is_some()
+            || resume_invocation(&text).is_some()
+            || side_question::invocation(&text).is_some()
+        {
+            // Queued, it is a message. From the composer it would be a command.
+            Some("The first queued message is a command. Take it back to send it by itself.")
+        } else {
+            None
+        }
+    }
+
     /// Whether this draft starts on the account it shows even while that one
     /// is out. The skills and commands it can name were read from that
     /// account, and another may not have them.
@@ -199,59 +222,69 @@ impl Cagents {
         {
             return self.handle_chat_ui(Action::DismissPicker(target, opener));
         }
-        let permission_controls = runtime.permission_controls(
-            !runtime.disconnected
-                && (!runtime.snapshot.exited || runtime.silently_parked())
-                && runtime.queued.is_none(),
-        );
-        let opening_accounts = matches!(action, Action::AccountPicker(_, true));
-        let mut focus = match &action {
-            Action::PermissionPicker(_, true) => runtime
-                .snapshot
-                .permission_mode
-                .as_ref()
-                .map(|mode| card_control_id(card, &format!("chat-permission-mode-{mode}")))
-                .filter(|id| permission_controls.contains(id))
-                .or_else(|| permission_controls.first().cloned()),
-            _ => None,
-        };
         // The picker takes the place of a status bar popover.
         self.chrome_ui.close_popup(chrome_ui::Popup::Device);
         self.chrome_ui.close_popup(chrome_ui::Popup::Phone);
         let keyboard = self.card_keyboard_focus(card);
         let task = self.handle_chat_ui(action);
         if let Some(runtime) = self.chat_runtime_mut(target) {
-            if opening_accounts {
-                // Opening decided whether the list is long enough to search.
-                // Focusing a control it does not draw would blur the pane.
-                focus = runtime.account_picker.then(|| {
-                    card_control_id(
-                        card,
-                        if runtime.account_query.is_some() {
-                            ACCOUNT_SEARCH_CONTROL
-                        } else {
-                            "chat-account-choice-0"
-                        },
-                    )
-                });
-            }
             // A shortcut opens the picker from wherever the keyboard is in
             // the pane, usually its composer: Escape returns there.
             runtime.picker_opener = Some(keyboard);
-            runtime.picker_keyboard = focus.is_some();
-            runtime.picker_focus = focus
+        }
+        // Whatever ran the command, such as a click in the palette, it is
+        // for the keyboard to go on from.
+        Task::batch([task, self.enter_chat_picker(target)])
+    }
+
+    /// Puts the keyboard in the account or permission picker just opened: on
+    /// the account search, or the first account, or the permission mode in
+    /// use. The model picker's search takes it by itself.
+    pub(in crate::app) fn enter_chat_picker(&mut self, target: Target) -> Task<Message> {
+        let card = target.card;
+        let Some(runtime) = self.chat_runtime(target) else {
+            return Task::none();
+        };
+        let (index, control) = if runtime.account_picker {
+            // Focusing a control that is not drawn would blur the pane.
+            let first = if runtime.account_query.is_some() {
+                ACCOUNT_SEARCH_CONTROL
+            } else {
+                "chat-account-choice-0"
+            };
+            (0, card_control_id(card, first))
+        } else if runtime.permission_picker {
+            let controls = self.permission_picker_controls(runtime);
+            let current = runtime
+                .snapshot
+                .permission_mode
                 .as_ref()
-                .and_then(|id| permission_controls.iter().position(|control| control == id))
-                .filter(|_| command == GlobalShortcut::ChatPermissions)
+                .map(|mode| card_control_id(card, &format!("chat-permission-mode-{mode}")))
+                .and_then(|mode| controls.iter().position(|control| *control == mode))
                 .unwrap_or(0);
+            let Some(control) = controls.into_iter().nth(current) else {
+                return Task::none();
+            };
+            (current, control)
+        } else {
+            return Task::none();
+        };
+        if let Some(runtime) = self.chat_runtime_mut(target) {
+            runtime.picker_keyboard = true;
+            runtime.picker_focus = index;
         }
-        match focus {
-            Some(id) => Task::batch([
-                task,
-                iced::widget::operation::focus(id).map(cosmic::Action::App),
-            ]),
-            None => task,
-        }
+        iced::widget::operation::focus(control).map(cosmic::Action::App)
+    }
+
+    /// What the keyboard walks through in `runtime`'s permission picker, as
+    /// it is drawn now.
+    fn permission_picker_controls(&self, runtime: &Runtime) -> Vec<widget::Id> {
+        runtime.permission_controls(
+            !self.chat_start_pending(runtime.target.card)
+                && !runtime.disconnected
+                && (!runtime.snapshot.exited || runtime.silently_parked())
+                && runtime.queued.is_none(),
+        )
     }
 
     pub(in crate::app) fn chat_picker_owns_keyboard(&self) -> bool {
@@ -321,12 +354,7 @@ impl Cagents {
                 )))
                 .collect()
         } else {
-            runtime.permission_controls(
-                !self.chat_start_pending(card)
-                    && !runtime.disconnected
-                    && (!runtime.snapshot.exited || runtime.silently_parked())
-                    && runtime.queued.is_none(),
-            )
+            self.permission_picker_controls(runtime)
         };
         if ring.is_empty() {
             return None;
@@ -1137,6 +1165,110 @@ impl Cagents {
         (runtime.reported_account_limit()
             || self.routing_account_blocked_since(&current, runtime.signed_in_at))
         .then_some((current, runtime))
+    }
+
+    /// The account `runtime`'s conversation leaves with its next message once
+    /// that one is out. `None` where it stays, or has nowhere to go.
+    fn account_to_leave(&self, runtime: &Runtime) -> Option<Account> {
+        if self.chat_holds_account(runtime) {
+            return None;
+        }
+        let launch = &runtime.session.launch;
+        self.chat_account(launch.provider, &launch.recipe)
+            .and_then(|id| self.known_account(&id))
+            .filter(|current| self.another_account(current))
+    }
+
+    /// Whether what waits here for usage goes on another account by itself:
+    /// the daemon left the conversation where it is, as it does where the
+    /// limit refused the person's own message before any work, and an account
+    /// it may use has room.
+    pub(super) fn queue_leaves_spent_account(&self, target: Target) -> bool {
+        /// The daemon takes no longer to begin a move of its own, which
+        /// finishes the stopped turn first. It gives background commands
+        /// three minutes.
+        const DAEMON_MOVES_MS: u64 = 4 * 60 * 1000;
+        let Some(runtime) = self.chat_runtime(target) else {
+            return false;
+        };
+        let now = runtime.source_now_ms().unwrap_or_default();
+        // An Antigravity chat can't change accounts.
+        runtime.session.launch.provider != Provider::Antigravity
+            && runtime.can_send_now()
+            && runtime.commands.is_idle()
+            && runtime.send_now_skips_usage()
+            && runtime.limit_wait.left_alone()
+            && runtime
+                .snapshot
+                .finished_at
+                .is_some_and(|at| now.saturating_sub(at) >= DAEMON_MOVES_MS)
+            && runtime.queue_submit_refusal().is_none()
+            && account_switch_hold(&runtime.snapshot).is_none()
+            && self.account_to_leave(runtime).is_some_and(|current| {
+                self.available_routing_account(
+                    &current,
+                    self.chat_account_limited_to(runtime).as_ref(),
+                    runtime.chosen_model().id,
+                )
+                .is_some()
+            })
+    }
+
+    /// Send now on messages that wait here for usage. They go as one written
+    /// in the composer would: on another account with room where the
+    /// conversation may leave its own. While none has room they keep waiting.
+    pub(super) fn send_queue_before_usage(&mut self, target: Target) -> Task<Message> {
+        if self.chat_submit_blocked(&Action::Submit(target, PromptMode::Send)) {
+            return Task::none();
+        }
+        let Some(runtime) = self.chat_runtime(target) else {
+            return Task::none();
+        };
+        if !runtime.commands.is_idle() || self.chat_ui.routing_sends.contains_key(&target) {
+            return Task::none();
+        }
+        let current = self.account_to_leave(runtime);
+        let mut refresh = Task::none();
+        let refusal = if let Some(refusal) = runtime.queue_submit_refusal() {
+            Some(refusal.to_owned())
+        } else if let Some(current) = current {
+            let only = self.chat_account_limited_to(runtime);
+            let model = runtime.chosen_model().id.map(str::to_owned);
+            if self
+                .available_routing_account(&current, only.as_ref(), model.as_deref())
+                .is_some()
+            {
+                account_switch_hold(&runtime.snapshot)
+            } else {
+                let note = self.no_alternate_note(&current, only.as_ref(), model.as_deref());
+                let (checking, probes) = self.refresh_routing_accounts(&current, only.as_ref());
+                refresh = probes;
+                Some(if checking.is_empty() {
+                    note.to_owned()
+                } else {
+                    "Checking usage on other accounts. Press Send now again in a moment.".to_owned()
+                })
+            }
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            if let Some(runtime) = self.chat_runtime_mut(target) {
+                runtime.note_attempt(refusal);
+            }
+            return refresh;
+        }
+        self.submit_queue(target)
+    }
+
+    /// Sends what waits here from the composer, which chooses the account and
+    /// keeps the text should it be refused.
+    pub(super) fn submit_queue(&mut self, target: Target) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        runtime.restore_followups();
+        self.handle_chat_ui(Action::Submit(target, PromptMode::Send))
     }
 
     /// Reads the account of a conversation whose sign-in was just found to
