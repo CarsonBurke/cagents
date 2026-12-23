@@ -635,7 +635,15 @@ impl Cagents {
             runtime.apply_find_plan(&key, &item);
             return self.begin_find_navigation(target, Some((key, item)));
         }
-        runtime.find_navigation.cancel_navigation();
+        // One without a match drives the search of the window.
+        if runtime
+            .find_navigation
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.key.is_some())
+        {
+            runtime.find_navigation.cancel_navigation();
+        }
         // A page on its way can move every place, so the window is asked for
         // once it has arrived.
         if !runtime.commands.is_idle()

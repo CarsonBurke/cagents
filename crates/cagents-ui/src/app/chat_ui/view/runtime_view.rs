@@ -3205,6 +3205,22 @@ impl Runtime {
                     {
                         return Some(text_editor::Binding::Custom(action(Action::Latest(target))));
                     }
+                    // Home and End are for the draft while there is one, and
+                    // with Ctrl for the conversation all the same.
+                    if !viewing
+                        && !press.modifiers.shift()
+                        && !press.modifiers.alt()
+                        && !press.modifiers.logo()
+                        && (press.modifiers.control() || self.composer.is_empty())
+                        && matches!(
+                            press.key,
+                            keyboard::Key::Named(
+                                keyboard::key::Named::Home | keyboard::key::Named::End
+                            )
+                        )
+                    {
+                        return None;
+                    }
                     // The message has its own undo history, which takes these
                     // chords ahead of the workspace's while it has a step that
                     // way. Without one the chord falls through, so Ctrl+Shift+Z
