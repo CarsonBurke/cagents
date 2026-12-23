@@ -1119,7 +1119,7 @@ impl<'a> Attempt<'a> {
         let since = seen.filter(|_| !self.begin.reread);
         let mut refreshed = None;
         loop {
-            let accounts = AccountSelection::installation()?.for_conversation();
+            let accounts = AccountSelection::current(self.host)?.for_conversation();
             let current = match handle {
                 Some(_) => accounts.running(self.host, source),
                 None => self
@@ -1152,7 +1152,7 @@ impl<'a> Attempt<'a> {
             if let Some(current) = current.as_ref().filter(|_| !own) {
                 let reservations = Arc::clone(self.host.account_reservations());
                 let mut routing = account_selection::Routing::lock(&reservations);
-                let accounts = AccountSelection::installation()?
+                let accounts = AccountSelection::current(self.host)?
                     .for_conversation()
                     .with_load(self.host, &mut routing);
                 if let Some(Selected {
