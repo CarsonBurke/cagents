@@ -195,6 +195,7 @@ pub(super) fn long_lived_workspace() -> WorkspaceState {
         chat_unconfirmed: HashMap::new(),
         recovered_chat_prompts: Vec::new(),
         kept_chat_drafts: HashMap::new(),
+        unsent_text: Default::default(),
         returned_chat_queues: Default::default(),
         stopping_chats: Vec::new(),
         device_layouts: Default::default(),

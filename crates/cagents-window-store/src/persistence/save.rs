@@ -235,6 +235,11 @@ pub(super) fn save_workspace_transaction(
     )?;
     set_metadata(
         transaction,
+        &format!("workspace:{workspace_id}:navigation:unsent_text"),
+        &to_json(&state.unsent_text)?,
+    )?;
+    set_metadata(
+        transaction,
         &format!("workspace:{workspace_id}:navigation:stopping_chats"),
         &to_json(&state.stopping_chats)?,
     )?;

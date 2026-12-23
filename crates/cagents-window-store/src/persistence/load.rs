@@ -522,6 +522,13 @@ pub(super) fn load_workspace_manifest_connection(
         })
         .transpose()?
         .unwrap_or_default(),
+        unsent_text: metadata(
+            connection,
+            &format!("workspace:{id}:navigation:unsent_text"),
+        )?
+        .map(|value| from_json("workspace unsent text", &value))
+        .transpose()?
+        .unwrap_or_default(),
         stopping_chats: metadata(
             connection,
             &format!("workspace:{id}:navigation:stopping_chats"),

@@ -297,6 +297,7 @@ pub struct WorkspaceManifest {
     pub chat_unconfirmed: HashMap<CardId, Vec<crate::model::UnconfirmedMessage>>,
     pub recovered_chat_prompts: Vec<crate::model::RecoveredChatPrompts>,
     pub kept_chat_drafts: HashMap<CardId, crate::model::KeptChatDraft>,
+    pub unsent_text: crate::model::UnsentText,
     pub stopping_chats: Vec<crate::model::StoppingChat>,
     pub device_layouts: BTreeMap<crate::device::DeviceId, crate::model::DeviceLayout>,
     /// How many devices' stored layouts this build could not read. Storage
@@ -2627,6 +2628,7 @@ impl StateStore {
             chat_unconfirmed: manifest.chat_unconfirmed,
             recovered_chat_prompts: manifest.recovered_chat_prompts,
             kept_chat_drafts: manifest.kept_chat_drafts,
+            unsent_text: manifest.unsent_text,
             returned_chat_queues,
             stopping_chats: manifest.stopping_chats,
             device_layouts: manifest.device_layouts,

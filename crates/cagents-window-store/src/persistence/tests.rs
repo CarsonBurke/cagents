@@ -163,6 +163,7 @@ fn workspace_with_terminal(boot_id: &BootId) -> WorkspaceState {
         chat_unconfirmed: HashMap::new(),
         recovered_chat_prompts: Vec::new(),
         kept_chat_drafts: HashMap::new(),
+        unsent_text: Default::default(),
         returned_chat_queues: Default::default(),
         stopping_chats: Vec::new(),
         device_layouts: Default::default(),
@@ -2063,6 +2064,77 @@ fn workspace_chat_drafts_commit_and_restore_with_terminal_cards() {
             .chat_drafts
             .is_empty()
     );
+}
+
+/// What was typed on a candidate or for a saved command is restored with the
+/// window, down to the request nobody confirmed, and goes once it is sent.
+#[test]
+fn unsent_feedback_and_command_text_survive_a_restart() {
+    use crate::{
+        candidates::{
+            Feedback, FeedbackDestination, InlineComment, UnconfirmedFeedback, UnsentFeedback,
+        },
+        commands::{RunRequest, SubjectKind, UnsentRun},
+        model::UnsentText,
+    };
+    let directory = tempdir().unwrap();
+    let boot_id = boot("unsent-text-boot");
+    let store = StateStore::open(directory.path().join("unsent.sqlite3"), boot_id.clone()).unwrap();
+    let mut workspace = workspace_with_terminal(&boot_id);
+    let command = uuid::Uuid::from_u128(2);
+    let destination = FeedbackDestination::NewSession {
+        provider: Some(crate::agent::Provider::Claude),
+        account: None,
+    };
+    let unsent = UnsentText {
+        feedback: BTreeMap::from([(
+            uuid::Uuid::from_u128(1),
+            UnsentFeedback {
+                comment: "Split this function".into(),
+                destination: Some(destination.clone()),
+                review: vec![InlineComment {
+                    file: "src/lib.rs".into(),
+                    line: 3,
+                    commit: "a".repeat(40),
+                    text: "Rename this".into(),
+                }],
+                unconfirmed: Some(UnconfirmedFeedback {
+                    id: uuid::Uuid::from_u128(3),
+                    feedback: Feedback::Comment("Split this function".into()),
+                    destination,
+                    failure: None,
+                }),
+            },
+        )]),
+        runs: BTreeMap::from([(
+            command,
+            UnsentRun {
+                subject: Some((SubjectKind::Issue, "42".into())),
+                input: "why is CI red".into(),
+                project: Some("/work/app".into()),
+                unconfirmed: Some(RunRequest {
+                    command,
+                    revision: 1,
+                    subject: None,
+                    input: Some("why is CI red".into()),
+                    project: None,
+                    agent: None,
+                    idempotency_key: uuid::Uuid::from_u128(4),
+                    account: None,
+                }),
+            },
+        )]),
+    };
+    workspace.unsent_text = unsent.clone();
+    let mut lane = SaveLane::default();
+    lane.save(&store, &workspace).unwrap();
+    let restored = store.load_workspace(workspace.id, None).unwrap().unwrap();
+    assert_eq!(restored.unsent_text, unsent);
+
+    workspace.unsent_text = UnsentText::default();
+    lane.save(&store, &workspace).unwrap();
+    let restored = store.load_workspace(workspace.id, None).unwrap().unwrap();
+    assert!(restored.unsent_text.is_empty());
 }
 
 /// A closed chat's draft is restored for reopening its conversation,
