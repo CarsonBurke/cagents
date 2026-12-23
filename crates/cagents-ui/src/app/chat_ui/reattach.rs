@@ -204,6 +204,9 @@ pub(super) struct Reattach {
     reconnected: HashSet<CardId>,
     /// The conversations the window last said could not come back.
     reported_failed: HashSet<CardId>,
+    /// The process each pane was last asked to follow its conversation to,
+    /// so the descriptor that named it asks once.
+    started_again: HashMap<CardId, HostSessionProof>,
 }
 
 impl Reattach {
@@ -451,6 +454,80 @@ impl Cagents {
         self.pump_reattach(now)
     }
 
+    /// The shared view says the daemon started `card`'s conversation again,
+    /// as after a restart of this computer or by another client's resume, and
+    /// this pane had stopped looking for it. It is asked for once more, now
+    /// that there is something to attach to. Returns whether the pane shows
+    /// nothing yet and is to be attached as one opened now.
+    ///
+    /// A conversation whose resume took a new identity is attached by the view
+    /// itself. One that is connected, or that another start already has, hears
+    /// from that instead.
+    pub(in crate::app) fn chat_started_again(
+        &mut self,
+        card: CardId,
+        canonical: &chat::Session,
+        now: Instant,
+    ) -> (bool, Task<Message>) {
+        let nothing = (false, Task::none());
+        let Some(proof) = canonical.proof.as_ref() else {
+            return nothing;
+        };
+        let (shown, refused) = match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) if runtime.disconnected => {
+                (&runtime.session, runtime.start_blocked)
+            }
+            Some(CardRuntime::Failed(terminal_failure::Failure::ChatStart { source, .. })) => {
+                let blocked = self.chat_ui.blocked_starts.get(&card);
+                (source.as_ref(), blocked.map(|blocked| blocked.reopen))
+            }
+            _ => return nothing,
+        };
+        if shown.id != canonical.id
+            || shown.is_unstarted()
+            // The window reopens these itself once the update has restored.
+            || refused == Some(blocked_recovery::Reopen::UpdateRecovery)
+            || shown.proof.as_ref() == Some(proof)
+            || self.chat_ui.reattach.started_again.get(&card) == Some(proof)
+            || self.chat_start_pending(card)
+            || self.shared_views.quarantined.contains(&card)
+        {
+            return nothing;
+        }
+        self.chat_ui
+            .reattach
+            .started_again
+            .insert(card, proof.clone());
+        // What refused it refused to start it, which has since been done.
+        self.chat_ui.blocked_starts.remove(&card);
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
+            return (true, Task::none());
+        };
+        runtime.start_blocked = None;
+        if let Readiness::Never(why) = self.reattach_readiness(card) {
+            tracing::debug!(%card, why, "a conversation started again is left to its pane");
+            return nothing;
+        }
+        let lost = self.chat_ui.reattach.chats.entry(card).or_insert(Lost {
+            attempts: 0,
+            step: Step::GaveUp { again: true },
+            waiting_for_workspace: None,
+            attach_only: false,
+            away: false,
+            stopped: false,
+            returning: false,
+        });
+        let soon = now + DELAYS[0];
+        lost.attempts = 0;
+        lost.stopped = false;
+        lost.step = match lost.step {
+            Step::Waiting(due) => Step::Waiting(due.min(soon)),
+            Step::GaveUp { .. } | Step::Held(_) => Step::Waiting(soon),
+            attaching @ Step::Attaching(_) => attaching,
+        };
+        (false, self.pump_reattach(now))
+    }
+
     /// The timer armed for `due` fired. One that an earlier timer replaced
     /// still fires, and has nothing left to do.
     pub(super) fn reattach_due(&mut self, due: Instant, now: Instant) -> Task<Message> {
@@ -477,6 +554,7 @@ impl Cagents {
 
     /// `card` is gone, and with it whatever was owed to its conversation.
     pub(super) fn reattach_forget(&mut self, card: CardId) {
+        self.chat_ui.reattach.started_again.remove(&card);
         if self.chat_ui.reattach.chats.remove(&card).is_some() {
             self.report_reattach();
         }
@@ -2135,6 +2213,53 @@ mod tests {
         let runtime = chat_runtime(&app, card);
         assert!(!runtime.is_draft());
         assert!(runtime.disconnected && !runtime.rejoin.follows());
+    }
+
+    /// Something else brought the conversation back after this pane had given
+    /// it up: a resume from the CLI, or the daemon after a restart of the
+    /// computer. The pane follows it there once for each time that happens.
+    #[test]
+    fn a_pane_that_gave_up_follows_a_chat_the_daemon_started_again() {
+        let mut app = test_app();
+        let card = live_chat(&mut app, Some("thread"));
+        super::super::tests::write(&mut app, card, "Keep this unsent note.");
+        let source = chat_runtime(&app, card).session.clone();
+        app.workspace_model
+            .agents
+            .push(crate::app::channel_ui::close_tests::agent(&source));
+        lose(&mut app, card, Instant::now());
+        make_attempt(&mut app, card);
+        refuse(&mut app, card, chat::Recovery::DaemonLost);
+        assert!(app.chat_ui.reattach.gave_up(card));
+
+        // The descriptor it already shows is no news.
+        let (attach, _) = app.chat_started_again(card, &source, Instant::now());
+        assert!(!attach && app.chat_ui.reattach.gave_up(card));
+
+        let mut again = source;
+        again.proof = Some(HostSessionProof {
+            host_session_id: "later-host".into(),
+            boot_id: "later-boot".into(),
+            host_incarnation: "later-incarnation".into(),
+        });
+        let now = Instant::now();
+        let (attach, _) = app.chat_started_again(card, &again, now);
+        assert!(!attach, "the pane keeps the conversation it shows");
+        assert_eq!(app.chat_ui.reattach.due(card), Some(now + DELAYS[0]));
+        assert!(chat_runtime(&app, card).rejoin.follows());
+        make_attempt(&mut app, card);
+        assert_eq!(
+            app.chat_ui.attempt(card).map(|attempt| attempt.intent),
+            Some(chat::Intent::RestoreExisting)
+        );
+        refuse(&mut app, card, chat::Recovery::DaemonLost);
+        let (attach, _) = app.chat_started_again(card, &again, Instant::now());
+        assert!(!attach);
+        assert!(app.chat_ui.reattach.gave_up(card), "asked once for each");
+        assert_eq!(
+            chat_runtime(&app, card).composer.text().trim(),
+            "Keep this unsent note."
+        );
     }
 
     #[test]

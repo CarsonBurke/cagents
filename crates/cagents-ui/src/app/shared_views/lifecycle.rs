@@ -994,6 +994,12 @@ impl Cagents {
                             tasks.push(self.attach_shared_pane(pane));
                         } else {
                             tasks.push(self.adopt_shared_draft_session(pane.id, session));
+                            let (attach, task) =
+                                self.chat_started_again(pane.id, session, Instant::now());
+                            tasks.push(task);
+                            if attach {
+                                tasks.push(self.attach_shared_pane(pane));
+                            }
                         }
                     }
                 }

@@ -723,6 +723,66 @@ fn missing_claude_transcript_details_keep_retry_and_follow_the_exact_chat() {
     assert!(app.blocked_details_text(card).is_none());
 }
 
+/// A pane that opened before the daemon started its conversation again shows
+/// a refusal. It attaches once the shared view names the process that runs it,
+/// with what the reader had written, and asks once for that process (#4488).
+#[test]
+fn a_refused_pane_attaches_once_the_daemon_has_started_its_chat_again() {
+    let (mut app, card) = shared_blocked_app();
+    let CardKind::Chat(source) = app.card_state(card).unwrap().kind.clone() else {
+        panic!("the shared pane holds a saved chat");
+    };
+    app.cards.insert(card, CardRuntime::Loading);
+    app.chat_ui.blocked_starts.remove(&card);
+    app.chat_ui.drafts.insert(card, "Saved unsent note.".into());
+    let refuse = |app: &mut Cagents| {
+        let target = chat_runtime_attempt(app, card);
+        answer_start(
+            app,
+            target,
+            Err(chat::StartFailure {
+                message: "The previous conversation could not reopen".into(),
+                recovery: chat::Recovery::Blocked,
+            }),
+        );
+        assert!(matches!(app.cards.get(&card), Some(CardRuntime::Failed(_))));
+    };
+    drop(app.start_chat(card, source.clone(), chat::Intent::Restore, None, false));
+    refuse(&mut app);
+    drop(app.reconcile_shared_views());
+    assert!(app.chat_ui.attempt(card).is_none(), "nothing changed yet");
+
+    let mut again = source;
+    again.proof = Some(crate::model::HostSessionProof {
+        host_session_id: "later-host".into(),
+        boot_id: "later-boot".into(),
+        host_incarnation: "later-incarnation".into(),
+    });
+    let mut view = app.workspace_model.views[0].clone();
+    view.revision += 1;
+    view.panes[0].kind = CardKind::Chat(again.clone());
+    app.workspace_model.views = vec![view];
+    drop(app.reconcile_shared_views());
+    let attempt = app.chat_ui.attempt(card).expect("it attaches by itself");
+    assert_eq!(attempt.session, again);
+    assert_eq!(attempt.intent, chat::Intent::Restore);
+    assert!(!app.chat_ui.blocked_starts.contains_key(&card));
+    assert_eq!(
+        app.chat_composer_text(card).as_deref(),
+        Some("Saved unsent note.")
+    );
+
+    refuse(&mut app);
+    let mut view = app.workspace_model.views[0].clone();
+    view.revision += 1;
+    app.workspace_model.views = vec![view];
+    drop(app.reconcile_shared_views());
+    assert!(
+        app.chat_ui.attempt(card).is_none(),
+        "a refusal by that process is left to the reader"
+    );
+}
+
 #[test]
 fn a_startup_refusal_follows_the_peers_fresh_chat_on_either_side_of_projection() {
     for peer_first in [false, true] {

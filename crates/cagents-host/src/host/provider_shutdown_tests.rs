@@ -1761,6 +1761,167 @@ fn an_exact_prior_chat_descriptor_can_attach_only_after_the_agent_follows() {
     handle.close().unwrap();
 }
 
+/// A chat this daemon is starting again, while a window opens the pane that
+/// still names the process the last daemon ran (#4488).
+struct StartingAgain {
+    host: SharedHost,
+    source: chat::Session,
+    reopened: chat::Session,
+    record: super::chat::Record,
+    handle: Handle,
+}
+
+impl StartingAgain {
+    fn new(root: &Path) -> Self {
+        let (host, _, source, reopened, handle) = restarted_beside_its_agent(
+            root,
+            crate::agent::Provider::Antigravity,
+            chat::NativeContinuity::ReconnectOnly,
+            false,
+        );
+        let record = {
+            let mut state = host.lock().unwrap();
+            state.chat_spawning.insert(reopened.id, reopened.clone());
+            state.chats.remove(&reopened.id).unwrap()
+        };
+        Self {
+            host,
+            source,
+            reopened,
+            record,
+            handle,
+        }
+    }
+
+    /// Opens the pane as a window does, over the daemon's own connection
+    /// handling, and returns once the daemon has the connection.
+    fn open(
+        &self,
+        client: u64,
+        intent: chat::Intent,
+    ) -> (
+        std::thread::JoinHandle<Result<chat::client::ClientHandle, chat::StartFailure>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let (window, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let host = self.host.clone();
+        let server = std::thread::spawn(move || {
+            super::client::serve_fixture_user(server, client, host);
+        });
+        let source = self.source.clone();
+        let window = std::thread::spawn(move || {
+            chat::client::ClientHandle::fixture_connect(window, source, intent, None)
+        });
+        crate::test_timing::wait_for("the window to reach the daemon", || {
+            self.host
+                .lock()
+                .unwrap()
+                .clients
+                .contains_key(&client)
+                .then_some(())
+        });
+        // Long enough for its request to arrive and be refused, were it not
+        // waiting for the start.
+        std::thread::sleep(Duration::from_millis(300));
+        (window, server)
+    }
+}
+
+#[test]
+fn a_window_opening_a_pane_waits_for_the_start_already_running_for_it() {
+    for (client, intent) in [
+        (17, chat::Intent::Restore),
+        (18, chat::Intent::RestoreExisting),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let starting = StartingAgain::new(directory.path());
+        let (window, server) = starting.open(client, intent);
+        assert!(
+            !window.is_finished(),
+            "{intent:?} answered before the start"
+        );
+        // An update or a shutdown isn't held back by the wait.
+        assert!(
+            super::client::control_gate(&starting.host)
+                .exclusive_until(Instant::now() + Duration::from_secs(5))
+                .is_some()
+        );
+        let StartingAgain {
+            host,
+            reopened,
+            record,
+            handle,
+            ..
+        } = starting;
+        {
+            let mut state = host.lock().unwrap();
+            state.chat_spawning.remove(&reopened.id);
+            state.chats.insert(reopened.id, record);
+        }
+        // The agent follows its restart after the reservation is released.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(agent_execution::follow_restart(&host, &reopened));
+        let attached = match window.join().unwrap() {
+            Ok(attached) => attached,
+            Err(failure) => panic!("{intent:?} did not attach: {failure:?}"),
+        };
+        assert_eq!(attached.session(), reopened);
+        assert_eq!(host.lock().unwrap().chats.len(), 1);
+        drop(attached);
+        server.join().unwrap();
+        handle.close().unwrap();
+    }
+}
+
+#[test]
+fn a_window_waiting_for_a_start_that_fails_is_told_so_and_starts_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let starting = StartingAgain::new(directory.path());
+    let (window, server) = starting.open(17, chat::Intent::RestoreExisting);
+    assert!(!window.is_finished());
+    starting
+        .host
+        .lock()
+        .unwrap()
+        .chat_spawning
+        .remove(&starting.reopened.id);
+    let Err(failure) = window.join().unwrap() else {
+        panic!("a start that failed left nothing to attach to");
+    };
+    server.join().unwrap();
+    // It hears what a window arriving after the failure hears.
+    let (window, server) = starting.open(18, chat::Intent::RestoreExisting);
+    let Err(later) = window.join().unwrap() else {
+        panic!("a start that failed left nothing to attach to");
+    };
+    server.join().unwrap();
+    assert_eq!(failure, later);
+    assert!(starting.host.lock().unwrap().chats.is_empty());
+    starting.handle.close().unwrap();
+}
+
+#[test]
+fn a_window_that_closes_while_waiting_for_a_start_ends_its_connection() {
+    let directory = tempfile::tempdir().unwrap();
+    let starting = StartingAgain::new(directory.path());
+    let polls = std::cell::Cell::new(0);
+    super::chat::upgrade_resolution::await_start(&starting.host, &starting.source, || {
+        polls.set(polls.get() + 1);
+        polls.get() > 2
+    });
+    assert_eq!(polls.get(), 3);
+    assert!(
+        starting
+            .host
+            .lock()
+            .unwrap()
+            .chat_spawning
+            .contains_key(&starting.reopened.id),
+        "the start goes on without the window"
+    );
+    starting.handle.close().unwrap();
+}
+
 /// A retained provider outlives the daemon that started it, so a chat
 /// reopened beside it in the same boot does not take its agent over, and
 /// nothing records that it stopped.

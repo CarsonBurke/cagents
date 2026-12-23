@@ -760,6 +760,7 @@ fn dispatch(
             };
             ensure_request_open(host, &admission)?;
             ensure_startup_recovery_request(host, &admission)?;
+            await_chat_start(host, &source, Some(stream)).map_err(WireFailure::reply)?;
             let gate = control_gate(host);
             let _shared = gate.shared();
             admit_shared_request(host, client_id, &admission)?;

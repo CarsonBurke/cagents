@@ -168,6 +168,54 @@ impl Grant {
     }
 }
 
+const START_POLL: Duration = Duration::from_millis(50);
+/// A window allows seventy seconds for this reply. The rest is for resolving
+/// the source once the start has finished.
+const START_PATIENCE: Duration = Duration::from_secs(45);
+/// A start releases its reservation just before its agent follows it, which
+/// is what lets a window attach from the process that ended.
+const FOLLOW_PATIENCE: Duration = Duration::from_secs(2);
+
+/// Lets a start this daemon already runs for `source` finish, so a window that
+/// opens the pane meanwhile attaches to the resumed conversation instead of
+/// reporting a failure (#4488).
+///
+/// Nothing is decided here. The caller resolves afterwards under its own
+/// admission, which still refuses a start that failed, was closed or takes
+/// longer than this waits. Call it without holding `ControlGate`: a start can
+/// take many seconds, and an update waiting for the gate holds back everyone.
+pub(in crate::host) fn await_start(
+    host: &SharedHost,
+    source: &Session,
+    abandoned: impl Fn() -> bool,
+) {
+    let starting = |state: &HostState| state.chat_spawning.contains_key(&source.id);
+    let following = |state: &HostState| {
+        state.chats.get(&source.id).is_some_and(|record| {
+            record.provider_running() && record.session().proof != source.proof
+        }) && !state.upgrade_chats.get(&source.id).is_some_and(|sources| {
+            sources
+                .iter()
+                .any(|issued| crate::upgrade::handoff::issued_chat_source_matches(issued, source))
+        })
+    };
+    let wait_while = |patience: Duration, pending: &dyn Fn(&HostState) -> bool| {
+        let deadline = Instant::now() + patience;
+        let mut waited = false;
+        loop {
+            let pending = pending(&host.lock().unwrap_or_else(|p| p.into_inner()));
+            if !pending || host.shutting_down() || abandoned() || Instant::now() >= deadline {
+                return waited;
+            }
+            waited = true;
+            thread::sleep(START_POLL);
+        }
+    };
+    if wait_while(START_PATIENCE, &starting) {
+        wait_while(FOLLOW_PATIENCE, &following);
+    }
+}
+
 pub(in crate::host) fn resolve(
     host: &SharedHost,
     client: ClientId,

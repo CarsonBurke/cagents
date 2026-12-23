@@ -1722,6 +1722,21 @@ fn admit_shared_request_after_sandbox_approval(
     super::worktree_removal::admit(host, request)
 }
 
+/// Waits outside [`ControlGate`] for a start of the conversation a window asks
+/// to attach to, unless that window goes away first.
+fn await_chat_start(
+    host: &SharedHost,
+    source: &crate::chat::Session,
+    stream: Option<&UnixStream>,
+) -> Result<(), WireFailure> {
+    let abandoned = || stream.is_some_and(|stream| request_abandoned(stream, true));
+    super::chat::upgrade_resolution::await_start(host, source, abandoned);
+    if abandoned() {
+        return Err(WireFailure::Abandoned);
+    }
+    Ok(())
+}
+
 const SANDBOX_APPROVAL_POLL: Duration = Duration::from_millis(100);
 
 /// Presents `challenge` on the session's native chat pane and waits without
@@ -2042,6 +2057,9 @@ pub(in crate::host) fn process_wire_request(
         })?;
         let extras = dispatch::chat_attachment_extras(host, &response);
         return Ok((response.into(), extras, false));
+    }
+    if let ClientRequest::ResolveUpgradeChat { source } = &request {
+        await_chat_start(host, source, stream)?;
     }
     // Install only the physical token under a short writer. Provider and
     // registry work runs outside global admission while related starts refuse.
