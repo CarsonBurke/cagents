@@ -27,8 +27,8 @@ After the last one the daemon is killed and started again, and nothing told may 
 told again. The daemon's own records decide: what it noted as told (work.sqlite3), its
 mailbox and its runs (workspace-model.sqlite3), both opened read-only, beside the
 conversation the provider saved. For every batch of ends there has to be one message
-from cagents, about those agents and no other, that says what became of each and
-reached the conversation once. --quiet is how long nothing more may come after that
+from cagents, about those agents and no other, that says what became of each and how
+many haven't finished, and that reached the conversation once. --quiet is how long nothing more may come after that
 (default 40, as a message waits up to 35 for more ends).
 
 It prints one JSON object with each scene's `problems`, and exits 1 if there are any.
@@ -71,7 +71,8 @@ import time
 
 factory = script_loader.load_script("factory_day", HERE.with_name("factory-day.py"))
 
-HEADING = "News of agents you started:"
+# How a message to a chat about its agents begins, as HEADING in work/agents_done.rs.
+HEADING = "News of agents you started"
 # How a message is a run's, as MESSAGE_RUN_KEY in src/agent_execution.rs.
 MESSAGE_RUN = "cagents-message:"
 SAYS = {"finished": "finished", "failed": "failed", "asks": "asks something"}
@@ -295,6 +296,12 @@ def judge(seen, batches):
         expected = {name: SAYS[ends] for name, ends in batch.items()}
         if said != expected:
             problems.append(f"message {number} says {said}, instead of {expected}")
+        news = {name for told in batches[:number] for name in told}
+        left = re.search(r"^(\d+|One) more ha(?:s|ve) not finished\.$", message["body"], re.M)
+        left = 0 if not left else 1 if left[1] == "One" else int(left[1])
+        if left != len(set(seen["runs"]) - news):
+            problems.append(f"message {number} says that {left} have not finished, instead of "
+                            f"{len(set(seen['runs']) - news)}")
         times = sum(message["body"] in heard for heard in seen["heard"])
         if times != 1:
             problems.append(f"message {number} reached the conversation {times} times")
