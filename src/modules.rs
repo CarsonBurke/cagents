@@ -32,6 +32,7 @@ pub mod agent;
 pub mod agent_execution;
 pub mod artifact;
 pub mod automations;
+pub mod batches;
 pub mod browser_agent;
 pub mod candidates;
 pub mod chat;
