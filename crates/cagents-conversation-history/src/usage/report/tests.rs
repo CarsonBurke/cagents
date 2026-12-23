@@ -41,6 +41,7 @@ impl Record {
                 provider: Provider::Claude,
                 session: session.into(),
                 hosted,
+                counted: true,
                 helpers: 0,
             },
         )
@@ -176,6 +177,23 @@ fn a_reported_cost_is_never_estimated_as_well() {
 }
 
 #[test]
+fn a_cost_paid_with_a_key_is_kept_where_its_transcript_counts() {
+    let mut record = Record::new();
+    let chat = record.chat("one", true);
+    record.used(chat, 0, SHOP, OPUS, 300_000).reported = true;
+    record.0.accounts.insert(1, "claude:".into());
+    record.0.reported.push(Reported {
+        conversation: chat,
+        account: 1,
+        until_ms: 1,
+        microusd: 4_000,
+    });
+    let report = made(&query(Breakdown::Project), &record);
+    assert_eq!(report.total.reported_microusd, Some(4_000));
+    assert_eq!(report.total.estimated_microusd, None);
+}
+
+#[test]
 fn a_model_without_a_price_is_named_instead_of_guessed() {
     let mut record = example();
     record.used(0, 0, SHOP, "house-model", 5_000);
@@ -207,9 +225,12 @@ fn chats_without_figures_are_counted_as_missing() {
         ]),
         ..Known::default()
     };
-    let missing = |record: &Record| -> Vec<_> {
+    let missing_on = |record: &Record, account: Option<&str>| -> Vec<_> {
         report(
-            &query(Breakdown::Project),
+            &Query {
+                account: account.map(str::to_owned),
+                ..query(Breakdown::Project)
+            },
             &record.0,
             &known,
             &UsageHistory::default(),
@@ -220,21 +241,39 @@ fn chats_without_figures_are_counted_as_missing() {
         .map(|missing| (missing.provider, missing.reason, missing.conversations))
         .collect()
     };
+    let missing = |record: &Record| missing_on(record, None);
     let mut record = example();
+    // Only its turns say when a chat a person opened in a pane was at work.
+    let opened = 9;
+    record.0.conversations.insert(
+        opened,
+        Conversation {
+            provider: Provider::Antigravity,
+            session: "opened".into(),
+            hosted: true,
+            counted: false,
+            helpers: 0,
+        },
+    );
+    record.0.ended = HashMap::from([(0, DAY), (opened, DAY)]);
     let mut found = missing(&record);
     found.sort_by_key(|(_, reason, _)| *reason);
     assert_eq!(
         found,
         [
-            (Provider::Antigravity, MissingReason::NotKept, 2),
+            (Provider::Antigravity, MissingReason::NotKept, 3),
             (Provider::Claude, MissingReason::NoRecord, 1),
         ]
+    );
+    assert_eq!(
+        missing_on(&record, Some("claude:/home")),
+        [(Provider::Claude, MissingReason::NoRecord, 1)]
     );
     // Its record may be one of those still to be read.
     record.0.progress.left = 1;
     assert_eq!(
         missing(&record),
-        [(Provider::Antigravity, MissingReason::NotKept, 2)]
+        [(Provider::Antigravity, MissingReason::NotKept, 3)]
     );
 }
 

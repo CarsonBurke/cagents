@@ -82,14 +82,21 @@ pub async fn consume(
             );
         }
     };
-    if !prior && before.detail.as_deref() == Some("Reset availability could not be refreshed") {
+    let reset = before.resets.iter().find(|reset| reset.id == reset_id);
+    // A reset this check read as usable can be spent whatever else it could
+    // not read. Any other is unknown, which is neither gone nor spendable.
+    if !prior
+        && let Some(reason) = &before.resets_unread
+        && !reset.is_some_and(|reset| reset.is_available((now_ms() / 1000) as i64))
+    {
         return ConsumeOutcome {
             status: ConsumeStatus::Unavailable,
-            message: Some("Reset availability could not be refreshed; no reset was sent".into()),
+            message: Some(format!(
+                "The reset couldn't be checked, so none was used. {reason}"
+            )),
             snapshot: Some(before),
         };
     }
-    let reset = before.resets.iter().find(|reset| reset.id == reset_id);
     if account.provider == Provider::Claude && reset.is_some_and(|reset| reset.scopes.is_empty()) {
         return unsent(
             prior,

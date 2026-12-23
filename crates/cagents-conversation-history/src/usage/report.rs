@@ -233,24 +233,39 @@ pub fn report(
     let counted: HashSet<(Provider, &str)> = recorded
         .conversations
         .values()
+        .filter(|conversation| conversation.counted)
         .map(|conversation| (conversation.provider, conversation.session.as_str()))
         .collect();
+    // Those cagents ran that began in the period or ended a turn in it.
+    let mut ran: HashMap<(Provider, &str), i64> = known
+        .began
+        .iter()
+        .map(|((provider, session), began)| ((*provider, session.as_str()), *began))
+        .collect();
+    ran.extend(recorded.ended.iter().filter_map(|(id, at_ms)| {
+        let conversation = recorded.conversations.get(id)?;
+        let key = (conversation.provider, conversation.session.as_str());
+        Some((key, *at_ms))
+    }));
+    // Which account one without figures ran on isn't recorded, but another
+    // provider's can't have been the chosen one.
+    let provider = account.map(|account| account.split([':', '/']).next().unwrap_or_default());
+    ran.retain(|key, _| {
+        !counted.contains(key) && provider.is_none_or(|provider| provider == key.0.executable())
+    });
     let mut missing: BTreeMap<(Provider, MissingReason), u64> = BTreeMap::new();
     // Its record may still be waiting to be read, or its first answer to come.
-    let looked = |began: i64| {
+    let looked = |ran_ms: i64| {
         recorded.progress.left == 0
             && recorded
                 .progress
                 .at_ms
-                .is_some_and(|at| began < at - SLOT_MS)
+                .is_some_and(|at| ran_ms < at - SLOT_MS)
     };
-    for ((provider, session), began) in &known.began {
-        if counted.contains(&(*provider, session.as_str())) {
-            continue;
-        }
+    for ((provider, _), ran_ms) in &ran {
         let reason = match provider {
             Provider::Antigravity | Provider::Muse => MissingReason::NotKept,
-            Provider::Claude | Provider::Codex | Provider::Omp if looked(*began) => {
+            Provider::Claude | Provider::Codex | Provider::Omp if looked(*ran_ms) => {
                 MissingReason::NoRecord
             }
             Provider::Claude | Provider::Codex | Provider::Omp => continue,
@@ -344,34 +359,40 @@ fn weigh(recorded: &Recorded) -> Vec<Weighed<'_>> {
             })
         })
         .collect();
-    let mut costs: HashMap<(i64, i64), f64> = HashMap::new();
-    for reported in &recorded.reported {
-        *costs
-            .entry((reported.conversation, reported.account))
-            .or_default() += reported.microusd as f64;
-    }
     let covered = |row: &Row| row.reported && row.cost == 0;
-    let mut weights: HashMap<(i64, i64), (f64, u64)> = HashMap::new();
+    // What each conversation used on each account, and on all of them.
+    let mut weights: HashMap<(i64, Option<i64>), (f64, u64)> = HashMap::new();
     for row in rows.iter().filter(|row| covered(row.row)) {
-        let (weight, responses) = weights
-            .entry((row.row.conversation, row.row.account))
-            .or_default();
-        *weight += row.weight;
-        *responses += row.row.responses;
+        for account in [Some(row.row.account), None] {
+            let (weight, responses) = weights.entry((row.row.conversation, account)).or_default();
+            *weight += row.weight;
+            *responses += row.row.responses;
+        }
+    }
+    let mut costs: HashMap<(i64, Option<i64>), f64> = HashMap::new();
+    for reported in &recorded.reported {
+        // A chat that pays with a key of its own keeps its transcript in the
+        // folder of an account it doesn't use, which is where that counts.
+        let account = Some(reported.account)
+            .filter(|account| weights.contains_key(&(reported.conversation, Some(*account))));
+        *costs.entry((reported.conversation, account)).or_default() += reported.microusd as f64;
     }
     for row in rows.iter_mut().filter(|row| covered(row.row)) {
-        let key = (row.row.conversation, row.row.account);
-        let (Some(cost), Some((weight, responses))) = (costs.get(&key), weights.get(&key)) else {
-            continue;
-        };
-        row.reported = if *weight > 0.0 {
-            cost * row.weight / weight
-        } else if *responses > 0 {
-            // Of models without a price, each response counts alike.
-            cost * row.row.responses as f64 / *responses as f64
-        } else {
-            0.0
-        };
+        for account in [Some(row.row.account), None] {
+            let key = (row.row.conversation, account);
+            let (Some(cost), Some((weight, responses))) = (costs.get(&key), weights.get(&key))
+            else {
+                continue;
+            };
+            row.reported += if *weight > 0.0 {
+                cost * row.weight / weight
+            } else if *responses > 0 {
+                // Of models without a price, each response counts alike.
+                cost * row.row.responses as f64 / *responses as f64
+            } else {
+                0.0
+            };
+        }
     }
     rows
 }

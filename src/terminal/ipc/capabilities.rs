@@ -58,6 +58,7 @@ pub enum Capability {
     CandidateItems,
     WorktreeClearing,
     PhoneAccess,
+    ChatUnfinished,
     UsageReport,
 }
 
@@ -108,6 +109,7 @@ impl Capability {
         Self::CandidateItems,
         Self::WorktreeClearing,
         Self::PhoneAccess,
+        Self::ChatUnfinished,
         Self::UsageReport,
     ];
 
@@ -158,6 +160,7 @@ impl Capability {
             Self::CandidateItems => "candidate.items.v1",
             Self::WorktreeClearing => "worktree.clearing.v1",
             Self::PhoneAccess => "mobile.phone_access.v1",
+            Self::ChatUnfinished => "chat.unfinished.v1",
             Self::UsageReport => "usage.report.v1",
         }
     }

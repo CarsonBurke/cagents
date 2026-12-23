@@ -52,6 +52,10 @@ pub enum RepositoryRequest {
     Commit {
         request: CommitRequest,
         amend: bool,
+        /// The last commit as the person amending it saw it: a different one,
+        /// made since, isn't amended. A device from before this ignores it.
+        #[serde(default)]
+        amends: Option<Oid>,
     },
     Push(PushRequest),
     Abort {
@@ -98,6 +102,32 @@ pub enum RepositoryRequest {
         worktree: PathBuf,
         operation: ReviewOperation,
     },
+    /// [`RepositoryService::work_range`]. Appended.
+    WorkRange {
+        worktree: PathBuf,
+        base: HistoryRevision,
+        head: HistoryRevision,
+    },
+    /// [`Self::Discard`], answered with [`RepositoryReply::Discarded`]. A
+    /// device from before it refuses the request, and so discards nothing:
+    /// the person was told the discard can be undone. Appended.
+    DiscardUndoably(DiscardRequest),
+    /// Puts back what the discard `recovery` names took away, answered with
+    /// [`RepositoryReply::Discarded`]. Appended.
+    RestoreDiscarded {
+        worktree: PathBuf,
+        recovery: String,
+    },
+    /// The latest discards that can still be put back, for one whose answer
+    /// was lost. Appended.
+    SavedDiscards {
+        worktree: PathBuf,
+    },
+    /// The whole message of one commit, as Git stored it. Appended.
+    CommitMessage {
+        worktree: PathBuf,
+        oid: Oid,
+    },
 }
 
 /// How a device's daemon begins its refusal of a request it can't read,
@@ -137,6 +167,47 @@ pub enum RepositoryReply {
     FileWritten(editor_file::FileWriteOutcome),
     /// What a review's read or change returned, or why it didn't.
     Review(Result<ReviewAnswer, ReviewFailure>),
+    /// `None` when either end is a commit the repository lacks, or the two
+    /// have no history in common.
+    WorkRange(Option<WorkRange>),
+    Discarded(Discarded),
+    /// Latest first.
+    SavedDiscards(Vec<SavedDiscard>),
+    CommitMessage(String),
+}
+
+/// One discard whose files can be put back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedDiscard {
+    /// Names the discard to [`RepositoryRequest::RestoreDiscarded`].
+    pub recovery: String,
+    pub paths: Vec<RepoPath>,
+}
+
+/// What a discard or its undo did, and the copies still kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Discarded {
+    pub outcome: MutationOutcome,
+    /// Names the discard to [`RepositoryRequest::RestoreDiscarded`]. `None`
+    /// when nothing it took away is left to put back.
+    pub recovery: Option<String>,
+}
+
+impl Discarded {
+    /// What an undo can put back, for a discard that saved anything.
+    pub fn saved(&self) -> Option<SavedDiscard> {
+        Some(SavedDiscard {
+            recovery: self.recovery.clone()?,
+            paths: self.outcome.applied_paths().to_vec(),
+        })
+    }
+
+    pub fn nothing_saved(outcome: MutationOutcome) -> Self {
+        Self {
+            outcome,
+            recovery: None,
+        }
+    }
 }
 
 /// The answer to [`RepositoryRequest::GitHub`].
@@ -161,7 +232,11 @@ impl RepositoryRequest {
             | Self::GitHub { worktree, .. }
             | Self::CreatePullRequest { worktree, .. }
             | Self::FileInventory { worktree, .. }
-            | Self::Review { worktree, .. } => worktree,
+            | Self::Review { worktree, .. }
+            | Self::WorkRange { worktree, .. }
+            | Self::RestoreDiscarded { worktree, .. }
+            | Self::SavedDiscards { worktree }
+            | Self::CommitMessage { worktree, .. } => worktree,
             Self::ReadFile(request) => &request.worktree,
             Self::WriteFile(request) => &request.worktree,
             Self::History(request) => &request.worktree,
@@ -169,13 +244,16 @@ impl RepositoryRequest {
             Self::Stage(request) | Self::StageWithConflictMarkers(request) => &request.worktree,
             Self::Unstage(request) => &request.worktree,
             Self::ApplyIndexPatch(request) => &request.worktree,
-            Self::Discard(request) => &request.worktree,
+            Self::Discard(request) | Self::DiscardUndoably(request) => &request.worktree,
             Self::Commit { request, .. } => &request.worktree,
             Self::Push(request) => &request.worktree,
         }
     }
 
     /// Whether answering it may change the index, the worktree or a ref.
+    ///
+    /// [`Self::SavedDiscards`] changes nothing but counts, so that it waits
+    /// for a discard still running on the device and lists what that keeps.
     pub fn mutates(&self) -> bool {
         if let Self::Review { operation, .. } = self {
             return operation.mutates();
@@ -194,6 +272,8 @@ impl RepositoryRequest {
                 | Self::CreatePullRequest { .. }
                 | Self::FileInventory { .. }
                 | Self::ReadFile(_)
+                | Self::WorkRange { .. }
+                | Self::CommitMessage { .. }
         )
     }
 
@@ -205,16 +285,23 @@ impl RepositoryRequest {
             Self::Unstage(request) => &mut request.worktree,
             Self::ApplyIndexPatch(request) => &mut request.worktree,
             // Preserve validation of the path the caller supplied.
-            Self::Discard(request) if request.worktree.is_absolute() => &mut request.worktree,
+            Self::Discard(request) | Self::DiscardUndoably(request)
+                if request.worktree.is_absolute() =>
+            {
+                &mut request.worktree
+            }
             Self::Commit { request, .. } => &mut request.worktree,
             Self::Push(request) => &mut request.worktree,
             Self::WriteFile(request) => &mut request.worktree,
             Self::Abort { worktree, .. }
             | Self::Continue { worktree, .. }
             | Self::Skip { worktree, .. }
+            | Self::RestoreDiscarded { worktree, .. }
             // Its Git and gh run in the checkout the lock is taken for.
             | Self::Review { worktree, .. } => worktree,
             Self::Discard(_)
+            | Self::DiscardUndoably(_)
+            | Self::SavedDiscards { .. }
             | Self::Snapshot { .. }
             | Self::MentionFiles { .. }
             | Self::History(_)
@@ -224,7 +311,9 @@ impl RepositoryRequest {
             | Self::GitHub { .. }
             | Self::CreatePullRequest { .. }
             | Self::FileInventory { .. }
-            | Self::ReadFile(_) => return,
+            | Self::ReadFile(_)
+            | Self::WorkRange { .. }
+            | Self::CommitMessage { .. } => return,
         };
         *worktree = selected.to_path_buf();
     }
@@ -291,6 +380,13 @@ impl RepositoryReply {
         }
     }
 
+    pub fn into_commit_message(self) -> Result<String, String> {
+        match self {
+            Self::CommitMessage(message) => Ok(message),
+            _ => Err(unexpected("a commit's message")),
+        }
+    }
+
     pub fn into_file_inventory(self) -> Result<FileInventoryRead, String> {
         match self {
             Self::FileInventory(read) => Ok(read),
@@ -326,6 +422,13 @@ impl RepositoryReply {
         }
     }
 
+    pub fn into_work_range(self) -> Result<Option<WorkRange>, String> {
+        match self {
+            Self::WorkRange(range) => Ok(range),
+            _ => Err(unexpected("a range of commits")),
+        }
+    }
+
     pub fn into_diff(self) -> Result<DiffContent, String> {
         match self {
             Self::Diff(content) => Ok(content),
@@ -337,6 +440,20 @@ impl RepositoryReply {
         match self {
             Self::Mutation(outcome) => Ok(outcome),
             _ => Err(unexpected("a change's outcome")),
+        }
+    }
+
+    pub fn into_discarded(self) -> Result<Discarded, String> {
+        match self {
+            Self::Discarded(discarded) => Ok(discarded),
+            _ => Err(unexpected("a discard's outcome")),
+        }
+    }
+
+    pub fn into_saved_discards(self) -> Result<Vec<SavedDiscard>, String> {
+        match self {
+            Self::SavedDiscards(saved) => Ok(saved),
+            _ => Err(unexpected("the saved discards")),
         }
     }
 

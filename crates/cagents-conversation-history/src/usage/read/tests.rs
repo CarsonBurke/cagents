@@ -230,6 +230,67 @@ fn a_codex_helper_counts_for_the_thread_a_person_started() {
     assert!(used[0].helper);
 }
 
+#[test]
+fn what_a_codex_fork_copied_is_not_counted_again() {
+    let at = |mut record: Value, time: &str| {
+        record["timestamp"] = format!("2026-12-01T10:00:{time}Z").into();
+        record
+    };
+    let mut fork = codex_meta(HELPER, HELPER, json!("cli"));
+    fork["payload"]["forked_from_id"] = CHAT.into();
+    let helper = codex_meta(
+        HELPER,
+        CHAT,
+        json!({"subagent": {"thread_spawn": {"parent_thread_id": CHAT}}}),
+    );
+    for meta in [fork, helper] {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("rollout.jsonl");
+        write(
+            &path,
+            &[
+                at(meta, "00.000"),
+                // Copied at once, whenever they were first written.
+                at(codex_turn("gpt-6.1-terra"), "00.010"),
+                at(codex_count([1_000, 600, 50], [1_000, 600, 50]), "00.010"),
+                at(
+                    codex_count([3_000, 2_400, 80], [2_000, 1_800, 30]),
+                    "00.900",
+                ),
+                // Its own first turn, which goes on from the copied total.
+                at(codex_turn("gpt-6.3-astra"), "05.000"),
+                at(
+                    codex_count([3_000, 2_400, 80], [2_000, 1_800, 30]),
+                    "05.100",
+                ),
+                at(codex_count([3_500, 2_700, 90], [500, 300, 10]), "05.600"),
+            ],
+        );
+        // The copying is remembered between steps.
+        let mut place = Place::default();
+        let mut used = Vec::new();
+        loop {
+            let step = step(
+                Provider::Codex,
+                &path,
+                &place,
+                1,
+                None,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            used.extend(step.used);
+            place = step.place;
+            if !step.more {
+                break;
+            }
+        }
+        assert_eq!(used.len(), 1, "{used:?}");
+        assert_eq!(used[0].model, "gpt-6.3-astra");
+        assert_eq!((used[0].tokens.input, used[0].tokens.output), (200, 10));
+    }
+}
+
 fn omp(id: &str, cost: f64) -> Value {
     json!({
         "type": "message",

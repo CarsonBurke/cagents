@@ -65,6 +65,16 @@ impl GitHubRepoKey {
         }
     }
 
+    /// The address of pull request `number`'s page.
+    pub fn pull_request_url(&self, number: u64) -> String {
+        format!(
+            "https://{}/{}/{}/pull/{number}",
+            self.authority(),
+            self.owner,
+            self.name
+        )
+    }
+
     pub fn validate(&self) -> Result<(), GitHubValidationError> {
         let validated = Self::new(
             self.host.clone(),

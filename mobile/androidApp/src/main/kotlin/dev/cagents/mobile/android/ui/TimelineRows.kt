@@ -26,7 +26,6 @@ import androidx.compose.material.icons.outlined.Block
 import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.ChevronRight
-import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.ErrorOutline
@@ -35,7 +34,6 @@ import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.outlined.HourglassEmpty
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Language
-import androidx.compose.material.icons.automirrored.outlined.NoteAdd
 import androidx.compose.material.icons.outlined.Psychology
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.StopCircle
@@ -400,7 +398,6 @@ private const val EDIT_CARDS_PAGE = 24
 private fun EditCard(file: EditedFile, context: TimelineContext) {
     val change = file.change
     val colors = MaterialTheme.colorScheme
-    val status = LocalStatusColors.current
     val onDetail = context.onDetail
     val hint = context.updateOn?.takeIf { onDetail == null }
     Surface(
@@ -417,11 +414,7 @@ private fun EditCard(file: EditedFile, context: TimelineContext) {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(
-                    when (change.change) {
-                        ChangeKind.Added -> Icons.AutoMirrored.Outlined.NoteAdd
-                        ChangeKind.Deleted -> Icons.Outlined.DeleteOutline
-                        else -> Icons.Outlined.EditNote
-                    },
+                    changeIcon(change.change),
                     null,
                     Modifier.size(ICON),
                     tint = timelineInk(),
@@ -443,15 +436,7 @@ private fun EditCard(file: EditedFile, context: TimelineContext) {
                     }
                 }
                 Spacer(Modifier.width(8.dp))
-                Text(
-                    buildAnnotatedString {
-                        if (change.addedLines > 0) withStyle(SpanStyle(color = status.success)) { append("+${change.addedLines}") }
-                        if (change.addedLines > 0 && change.removedLines > 0) append(' ')
-                        if (change.removedLines > 0) withStyle(SpanStyle(color = colors.error)) { append("−${change.removedLines}") }
-                    },
-                    style = MaterialTheme.typography.labelMedium,
-                    fontFamily = FontFamily.Monospace,
-                )
+                LineCounts(change)
             }
             if (change.preview.isNotEmpty()) PatchPreview(change.preview)
             val more = change.addedLines + change.removedLines - change.preview.count { it.isNotEmpty() }
@@ -476,7 +461,7 @@ private fun EditCard(file: EditedFile, context: TimelineContext) {
 private fun diffHintText(computer: String) = dev.cagents.mobile.client.diffHint(computer)
 
 /** What a card says of how its file changed beside its path: new, deleted, or where it came from. */
-private fun editNote(kind: ChangeKind, from: String?): String? = when (kind) {
+internal fun editNote(kind: ChangeKind, from: String?): String? = when (kind) {
     ChangeKind.Added -> "New file"
     ChangeKind.Deleted -> "Deleted"
     ChangeKind.Renamed -> from?.let { "Renamed from ${it.substringAfterLast('/')}" }

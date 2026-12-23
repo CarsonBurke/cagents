@@ -180,7 +180,31 @@ fn a_chat_seen_from_its_start_claims_its_first_turn() {
             })
         })
         .unwrap();
-    assert_eq!(store.read(0, DAY).unwrap().reported[0].microusd, 700);
+    // Later turns, and one that is settled again, add only what is new.
+    for (cost, at_ms, since) in [
+        (700, 1_000, Some(Live::default())),
+        (900, 2_000, None),
+        (1_000, 3_000, None),
+    ] {
+        store
+            .settle(&Turn {
+                since,
+                ..turn(Live {
+                    cost: Some(cost),
+                    at_ms,
+                    ..Live::default()
+                })
+            })
+            .unwrap();
+    }
+    let costs: Vec<u64> = store
+        .read(0, DAY)
+        .unwrap()
+        .reported
+        .iter()
+        .map(|reported| reported.microusd)
+        .collect();
+    assert_eq!(costs, [700, 200, 100]);
 }
 
 #[test]
@@ -207,6 +231,32 @@ fn a_chat_without_a_transcript_is_counted_from_its_totals() {
     };
     assert_eq!((row.tokens.input, row.tokens.output), (150, 20));
     assert!(!row.reported);
+    assert!(recorded.conversations[&row.conversation].counted);
+    assert_eq!(recorded.ended, HashMap::from([(row.conversation, 2_000)]));
+}
+
+#[test]
+fn a_chat_that_reports_nothing_is_known_to_have_no_figures() {
+    let (_folder, mut store) = open();
+    store
+        .settle(&Turn {
+            provider: Provider::Antigravity,
+            counted: false,
+            ..turn(Live {
+                at_ms: 1_000,
+                ..Live::default()
+            })
+        })
+        .unwrap();
+    let recorded = store.read(0, DAY).unwrap();
+    assert!(recorded.rows.is_empty());
+    let ended: Vec<_> = recorded
+        .ended
+        .iter()
+        .map(|(id, at_ms)| (recorded.conversations[id].counted, *at_ms))
+        .collect();
+    assert_eq!(ended, [(false, 1_000)]);
+    assert!(store.read(2_000, DAY).unwrap().ended.is_empty());
 }
 
 #[test]

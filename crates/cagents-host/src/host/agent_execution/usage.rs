@@ -57,6 +57,7 @@ struct Watched {
 struct Chat {
     id: TerminalId,
     session: String,
+    model: String,
     launch: crate::chat::Launch,
     account: String,
     seen: Seen,
@@ -69,8 +70,8 @@ struct Chat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Seen {
     at_ms: i64,
-    /// Whether it had not ended a turn yet, so that its totals began at
-    /// nothing.
+    /// Whether it was no further than its first turn, so that its totals
+    /// began at nothing.
     fresh: bool,
 }
 
@@ -170,12 +171,17 @@ fn watch(
                 .and_then(|finished| i64::try_from(finished).ok());
             let seen = *seen.entry((id, session.clone())).or_insert(Seen {
                 at_ms: now_ms,
-                fresh: finished_ms.is_none(),
+                fresh: finished_ms.is_none() && handle.turn_generation() <= 1,
             });
             let usage = handle.usage();
             chats.push(Chat {
                 id,
                 session,
+                model: handle
+                    .active_model()
+                    .1
+                    .map(|model| model.id)
+                    .unwrap_or_default(),
                 account,
                 seen,
                 finished_ms,
@@ -236,8 +242,11 @@ fn count(path: PathBuf, watched: Arc<Mutex<Watched>>, stopping: Arc<AtomicBool>)
                 .hosted(ran.iter().map(|ran| (ran.provider, ran.session.as_str())))?;
         }
         if swept.is_none_or(|at| at.elapsed() >= SWEEP) {
-            if let Some(found) = find_roots(homes.as_ref()) {
-                roots = found;
+            match find_roots(homes.as_ref()) {
+                Some(found) => roots = found,
+                // A look at no folder would say that nothing was left to read.
+                None if roots.is_empty() => return Ok(RETRY),
+                None => {}
             }
             counter.sweep(
                 Sweep {
@@ -261,7 +270,10 @@ fn count(path: PathBuf, watched: Arc<Mutex<Watched>>, stopping: Arc<AtomicBool>)
             if taken.get(&key) == Some(&finished_ms) {
                 continue;
             }
-            settle(counter, chat, &roots, stopping)?;
+            // Its process reports running totals, so only the first turn of
+            // one seen from its start is counted from nothing.
+            let first = chat.seen.fresh && !taken.contains_key(&key);
+            settle(counter, chat, first, &roots, stopping)?;
             taken.insert(key, finished_ms);
         }
         taken.retain(|(id, _), _| chats.iter().any(|chat| chat.id == *id));
@@ -288,6 +300,7 @@ fn count(path: PathBuf, watched: Arc<Mutex<Watched>>, stopping: Arc<AtomicBool>)
 fn settle(
     counter: &mut Counter,
     chat: &Chat,
+    first: bool,
     roots: &[Root],
     cancel: &AtomicBool,
 ) -> Result<(), String> {
@@ -306,9 +319,9 @@ fn settle(
             session: &chat.session,
             account: &chat.account,
             directory: &chat.launch.recipe.working_directory,
-            model: "",
+            model: &chat.model,
             counted: !matches!(provider, Provider::Antigravity | Provider::Muse),
-            since: chat.seen.fresh.then(|| Live {
+            since: first.then(|| Live {
                 at_ms: chat.seen.at_ms - SETTLING_MS,
                 ..Live::default()
             }),

@@ -20,6 +20,10 @@ const CHUNK: usize = 1 << 20;
 /// Files larger than this leave the page cache once read; see
 /// [`scan::uncache`].
 const UNCACHE: u64 = 1 << 20;
+/// The longest pause between the records Codex copies into a new thread from
+/// the one it came from. It writes them at once, while a model takes longer
+/// than this to answer.
+const COPYING_MS: i64 = 1_000;
 
 /// One response, or the later correction of one already counted.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +67,9 @@ struct State {
     directory: PathBuf,
     model: String,
     speed: Speed,
+    /// While the records copied from the thread this one came from are read,
+    /// when the latest of them was written.
+    copied_ms: Option<i64>,
     /// The latest running total of a provider that reports one.
     total: Option<[u64; 4]>,
     /// The latest response and its output, which the next record often
@@ -389,6 +396,8 @@ struct CodexPayload {
     #[serde(default)]
     session_id: Option<String>,
     #[serde(default)]
+    forked_from_id: Option<String>,
+    #[serde(default)]
     originator: Option<String>,
     #[serde(default)]
     source: Option<serde_json::Value>,
@@ -449,6 +458,10 @@ fn codex(state: &mut State, record: CodexRecord) -> Option<Used> {
         kind,
         payload,
     } = record;
+    if let Some(before) = state.copied_ms {
+        let at_ms = milliseconds(&timestamp)?;
+        state.copied_ms = (at_ms - before <= COPYING_MS).then_some(at_ms);
+    }
     match (kind.as_str(), payload.kind.as_deref()) {
         // A fork repeats the record of the thread it came from after its own.
         ("session_meta", _) if state.conversation.is_none() => {
@@ -457,21 +470,26 @@ fn codex(state: &mut State, record: CodexRecord) -> Option<Used> {
             state.hosted = payload
                 .originator
                 .is_some_and(|originator| originator.starts_with("cagents"));
+            let helper = payload
+                .source
+                .as_ref()
+                .is_some_and(|source| source.get("subagent").is_some());
+            // Some versions start a helper with a copy and don't say so.
+            if helper || payload.forked_from_id.is_some() {
+                state.copied_ms = milliseconds(&timestamp);
+            }
             // `session_id` names the thread a person started, however many
             // helpers are between it and this one.
-            state.parent = payload
-                .source
-                .filter(|source| source.get("subagent").is_some())
-                .and_then(|source| {
-                    payload
-                        .session_id
-                        .filter(|session| Some(session) != state.conversation.as_ref())
-                        .or_else(|| {
-                            source["subagent"]["thread_spawn"]["parent_thread_id"]
-                                .as_str()
-                                .map(str::to_owned)
-                        })
-                });
+            state.parent = payload.source.filter(|_| helper).and_then(|source| {
+                payload
+                    .session_id
+                    .filter(|session| Some(session) != state.conversation.as_ref())
+                    .or_else(|| {
+                        source["subagent"]["thread_spawn"]["parent_thread_id"]
+                            .as_str()
+                            .map(str::to_owned)
+                    })
+            });
             None
         }
         ("turn_context", _) => {
@@ -509,6 +527,10 @@ fn codex(state: &mut State, record: CodexRecord) -> Option<Used> {
                 Some(grown)
             });
             state.total = Some(total);
+            // Counted in the thread it was copied from, whose time it lost.
+            if state.copied_ms.is_some() {
+                return None;
+            }
             let [input, cached, written, output] = match grown {
                 // It repeats its latest figures, as when a request fails.
                 Some(Some([0, _, _, 0])) => return None,

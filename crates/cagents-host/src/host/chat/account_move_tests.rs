@@ -16,7 +16,7 @@ use crate::{
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
 };
 
@@ -135,7 +135,9 @@ impl AccountMove {
 [ ! -e "$CLAUDE_CONFIG_DIR/refuses" ] || exit 1
 printf '%s\n' '{{"type":"system","subtype":"init","session_id":"{CONVERSATION}"}}'
 while IFS= read -r frame; do
+    case "$frame" in *'"type":"user"'*) printf '%s\n' "$frame" >> "$CLAUDE_CONFIG_DIR/messages" ;; esac
     request=$(printf '%s' "$frame" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+    case "$frame" in *'"subtype":"interrupt"'*) printf '%s\n' '{{"type":"result","uuid":"interrupted","subtype":"success","is_error":false,"terminal_reason":"aborted_streaming","session_id":"{CONVERSATION}"}}' ;; esac
     if [ -n "$request" ]; then
         printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"commands":[],"models":[]}}}}}}\n' "$request"
     fi
@@ -488,6 +490,50 @@ fn input_for_a_conversation_changing_accounts_is_refused_at_once() {
     chat.assert_moved(response);
 }
 
+/// A window sends the message that asked for the move once the conversation is
+/// on its new account. The provider there gets it, once.
+#[test]
+fn a_message_sent_after_a_move_reaches_the_new_accounts_provider_once() {
+    let chat = AccountMove::new(false);
+    let (response, _) = chat.run(|_| {});
+    assert!(matches!(
+        response.unwrap(),
+        ServerResponse::ChatAttached { .. }
+    ));
+    let successor = chat.replacement.id;
+    let handle = chat.host.lock().unwrap().chats[&successor].handle();
+    crate::test_timing::eventually("the new provider becoming ready", || handle.is_ready());
+    process(
+        &chat.host,
+        1,
+        ClientRequest::ChatCommand {
+            chat_id: successor,
+            command: Command::Prompt {
+                text: "One more thing".into(),
+                attachments: Vec::new(),
+                mode: chat::PromptMode::Send,
+            },
+        },
+    )
+    .unwrap();
+    let messages = |home: &Path| {
+        std::fs::read_to_string(home.join("messages"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    crate::test_timing::eventually("the message arriving", || {
+        !messages(&chat.alternate_home).is_empty()
+    });
+    // Whatever was written to the provider is read before it ends.
+    handle.close().unwrap();
+    let arrived = messages(&chat.alternate_home);
+    assert_eq!(arrived.len(), 1, "{arrived:?}");
+    assert!(arrived[0].contains("One more thing"), "{arrived:?}");
+    assert!(chat.handle.is_completed());
+}
+
 /// Starts a turn that stays open.
 fn work(handle: &Handle) {
     handle
@@ -670,7 +716,9 @@ fn a_move_withdrawn_before_the_close_changes_nothing() {
     chat.assert_untouched();
 }
 
-/// What the move asked first can change while it is outside the gate.
+/// What the move asked first can change while it is outside the gate. Only
+/// Linux reopens a workspace beside a running daemon.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_move_asks_again_after_copying_the_history() {
     let chat = AccountMove::new(false);

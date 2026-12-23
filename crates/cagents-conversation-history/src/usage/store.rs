@@ -56,6 +56,8 @@ pub struct Conversation {
     pub session: String,
     /// Whether cagents ran it, rather than something else on this computer.
     pub hosted: bool,
+    /// Whether any figures were found for it, at any time.
+    pub counted: bool,
     /// How many helpers it had whose transcripts were read.
     pub helpers: u64,
 }
@@ -65,6 +67,9 @@ pub struct Conversation {
 pub struct Recorded {
     pub rows: Vec<Row>,
     pub reported: Vec<Reported>,
+    /// When the latest turn of a chat cagents ran ended, for each whose did
+    /// between those moments.
+    pub ended: HashMap<i64, i64>,
     pub conversations: HashMap<i64, Conversation>,
     pub accounts: HashMap<i64, String>,
     pub directories: HashMap<i64, PathBuf>,
@@ -204,6 +209,8 @@ impl Store {
             let conversation = names
                 .conversation(&tx, provider, &used.conversation)
                 .map_err(failed)?;
+            // A copy says that they were found as well.
+            found(&tx, conversation).map_err(failed)?;
             let Some(new) = unseen(&tx, used).map_err(failed)? else {
                 continue;
             };
@@ -310,7 +317,11 @@ impl Store {
             .optional()
             .map_err(failed)?;
         let now = turn.now;
-        if let Some(before) = turn.since.or(before) {
+        // A turn recorded since the process was first seen is in its totals.
+        let since = turn
+            .since
+            .filter(|since| before.is_none_or(|before| before.at_ms <= since.at_ms));
+        if let Some(before) = since.or(before) {
             let new = |now: u64, before: u64| if now < before { now } else { now - before };
             let cost = now
                 .cost
@@ -333,6 +344,7 @@ impl Store {
                 ..Response::default()
             };
             if !turn.counted && !tokens.is_empty() {
+                found(&tx, conversation).map_err(failed)?;
                 add(
                     &tx,
                     &Row {
@@ -421,9 +433,9 @@ pub struct Turn<'a> {
     pub model: &'a str,
     /// Whether a transcript says what it used.
     pub counted: bool,
-    /// What its process had reported before this turn, where that was seen.
-    /// Otherwise what was recorded last is taken, and where there is none,
-    /// nothing before this turn is claimed.
+    /// What its process had reported before this turn, where that is known:
+    /// nothing, for the first one. Otherwise what was recorded last is taken,
+    /// and where there is none, nothing up to this turn is claimed.
     pub since: Option<Live>,
     pub now: Live,
 }
@@ -435,6 +447,7 @@ fn create(tx: &Transaction<'_>) -> rusqlite::Result<()> {
              provider TEXT NOT NULL,
              session TEXT NOT NULL,
              hosted INTEGER NOT NULL DEFAULT 0,
+             counted INTEGER NOT NULL DEFAULT 0,
              helpers INTEGER NOT NULL DEFAULT 0,
              UNIQUE(provider, session)
          ) STRICT;
@@ -552,6 +565,13 @@ fn host(tx: &Transaction<'_>, conversation: i64) -> rusqlite::Result<()> {
         .map(drop)
 }
 
+/// Marks a conversation that has figures.
+fn found(tx: &Transaction<'_>, conversation: i64) -> rusqlite::Result<()> {
+    tx.prepare_cached("UPDATE conversations SET counted = 1 WHERE id = ?1 AND counted = 0")?
+        .execute([conversation])
+        .map(drop)
+}
+
 fn add(tx: &Transaction<'_>, row: &Row) -> rusqlite::Result<()> {
     let tokens = &row.tokens;
     tx.prepare_cached(
@@ -632,8 +652,12 @@ fn recorded(tx: &Transaction<'_>, from_ms: i64, until_ms: i64) -> rusqlite::Resu
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
+    let ended = tx
+        .prepare("SELECT conversation, at_ms FROM live WHERE at_ms >= ?1 AND at_ms < ?2")?
+        .query_map([from_ms, until_ms], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
     let conversations = tx
-        .prepare("SELECT id, provider, session, hosted, helpers FROM conversations")?
+        .prepare("SELECT id, provider, session, hosted, counted, helpers FROM conversations")?
         .query_map([], |row| {
             Ok((
                 row.get(0)?,
@@ -642,7 +666,8 @@ fn recorded(tx: &Transaction<'_>, from_ms: i64, until_ms: i64) -> rusqlite::Resu
                     provider: Provider::Claude,
                     session: row.get(2)?,
                     hosted: row.get(3)?,
-                    helpers: unsigned(row.get(4)?),
+                    counted: row.get(4)?,
+                    helpers: unsigned(row.get(5)?),
                 },
             ))
         })?
@@ -665,6 +690,7 @@ fn recorded(tx: &Transaction<'_>, from_ms: i64, until_ms: i64) -> rusqlite::Resu
     Ok(Recorded {
         rows,
         reported,
+        ended,
         conversations,
         accounts: named(tx, "SELECT id, key FROM accounts", |row| row.get(1))?,
         directories: named(tx, "SELECT id, path FROM directories", |row| path(row, 1))?,

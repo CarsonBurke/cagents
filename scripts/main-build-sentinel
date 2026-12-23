@@ -2,6 +2,7 @@
 """Check main's newest commit through the fw16 gate whenever it moves. Run
 every test lane on the newest compiling commit and record its release verdict.
 Keep native evidence executables and bisect lanes that fail after passing.
+Keep an issue on each GitHub workflow whose newest run on main failed.
 
 With --require-tests SHA it records that commit's verdict, testing it first
 if it has none, and exits 0 only when its tests pass."""
@@ -24,10 +25,12 @@ import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cargo_warnings
+import github_runs
 import lane_manifest
 
 TITLE = "Main Rust build sentinel: compilation failure"
 WATCHER_TITLE = "Main Rust build sentinel: watcher error"
+PREBUILD_TITLE = "Main Rust build sentinel: no release bundles"
 # Each lane's selection after `clippy --locked --no-default-features --all-targets`.
 # `host` is the shared library with that feature, the daemon's native chat,
 # its terminal worker and the daemon's package, which a commit from before
@@ -196,6 +199,9 @@ LOG_NAME = re.compile(SHA_NAME + rf"-(?:(?:{'|'.join(CHECKS)})(?:-warnings)?"
 TEMP_VERDICT_NAME = re.compile(SHA_NAME + r"\.(?:new|retry)")
 # Bundles releases of what compiled; see scripts/prebuild-release.
 PREBUILD_SERVICE = "cagents-prebuild.service"
+PREBUILDER = Path(__file__).resolve().with_name("prebuild-release")
+PREBUILD_STORE = Path.home() / ".local/state/cagents-prebuilt"
+PREBUILD_CHECK_SECONDS = 60 * 60
 # Workflow dispatched for the newest commit of main that passed every check and
 # test lane, so release cuts reuse its Linux and Apple Silicon bundles (#8056).
 QUALIFY_WORKFLOW = "release.yml"
@@ -572,6 +578,7 @@ def check_commit(repository, directory, sha, lanes, completed=None, *, yielding=
         statuses[lane], warnings[lane] = check_lane(command, checkout, environment, log, warnings_log, packages)
         if statuses[lane] == DEFERRED:
             break
+        between_lanes(repository, directory)
     return statuses, warnings
 
 
@@ -1098,6 +1105,7 @@ def test_commit(repository, directory, state, sha, background=False):
                     # must not cost it the lanes that finished. A lane the
                     # restart itself stopped is not one of them.
                     keep_progress(lambda status: status in (0, CODE_FAILURE), deferrals)
+                    between_lanes(repository, directory)
                 # Give the next tick a chance to check main once another fetch
                 # is due, unless the pass has already waited long enough.
                 if (background and index + 1 < len(remaining) and main_fetch_due(state)
@@ -1567,32 +1575,33 @@ def dispatch_release_qualification(repository, directory, state):
     print(f"main-build-sentinel: dispatched release qualification for {sha[:12]}", flush=True)
 
 
-def report_watcher_status(directory, github_repository, error=None):
-    """Report incidents separately from lane verdicts, even if state.json is unreadable."""
-    path = directory / "watcher-issue.json"
+def report_incident(directory, github_repository, name, title, opening, recovery, detail, *, locked=False):
+    """Keeps the issue `title` on what stopped something other than main's
+    code, apart from the lane verdicts and even if state.json is unreadable:
+    open with `detail` while there is one, closed with `recovery` after. The
+    caller may have the state `locked` already."""
+    path = directory / name
     try:
-        if error is None and not path.exists():
+        if detail is None and not path.exists():
             return
         directory.mkdir(parents=True, exist_ok=True)
         with (directory / "lock").open("a") as lock:
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if not locked:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return
             incident = json.loads(path.read_text()) if path.exists() else {"github_repository": github_repository}
             if incident["github_repository"] != github_repository:
-                raise RuntimeError("watcher issue state belongs to another GitHub repository")
-            if error is not None:
-                detail = f"{type(error).__name__}: {error}"
-                if isinstance(error, subprocess.CalledProcessError) and error.stderr:
-                    detail += f"\n{error.stderr.strip()}"
+                raise RuntimeError(f"{name} belongs to another GitHub repository")
+            if detail is not None:
                 # An error after a recovery was announced is a new incident,
                 # even if the call that closes the issue has yet to succeed.
                 if detail != incident.get("error") or incident.get("recovered"):
                     incident.update(error=detail, reported=False)
                     incident.pop("recovered", None)
                     save(path, incident)
-            if not incident.get("error") or (error is not None and incident["reported"]):
+            if not incident.get("error") or (detail is not None and incident["reported"]):
                 return
 
             now = time.time()
@@ -1608,15 +1617,15 @@ def report_watcher_status(directory, github_repository, error=None):
             save(path, incident)
 
             if not incident["reported"]:
-                detail = incident["error"][:EXCERPT_CHARACTERS].replace("```", "'''")
-                body = f"An unexpected error stopped the build sentinel on fw16.\n\n```text\n{detail}\n```"
-                if error is None:
-                    body += "\n\nThe build sentinel recovered and completed a later watcher tick."
+                excerpt = incident["error"][:EXCERPT_CHARACTERS].replace("```", "'''")
+                body = f"{opening}\n\n```text\n{excerpt}\n```"
+                if detail is None:
+                    body += f"\n\n{recovery}"
                 if not incident.get("issue"):
                     matches = json.loads(github(path, incident, "issue", "list", "--state", "all", "--search",
-                                                f'\"{WATCHER_TITLE}\" in:title', "--json", "number,title"))
+                                                f'"{title}" in:title', "--json", "number,title"))
                     for item in matches:
-                        if item["title"] == WATCHER_TITLE:
+                        if item["title"] == title:
                             incident["issue"] = item["number"]
                             save(path, incident)
                             break
@@ -1625,20 +1634,19 @@ def report_watcher_status(directory, github_repository, error=None):
                     github(path, incident, "issue", "edit", issue, "--body", body)
                     github(path, incident, "issue", "reopen", issue)
                 else:
-                    url = github(path, incident, "issue", "create", "--title", WATCHER_TITLE, "--body", body)
+                    url = github(path, incident, "issue", "create", "--title", title, "--body", body)
                     incident["issue"] = int(url.rsplit("/", 1)[1])
                 incident["reported"] = True
                 # A body written after the recovery already says so.
-                if error is None:
+                if detail is None:
                     incident["recovered"] = True
                 save(path, incident)
-            if error is None:
+            if detail is None:
                 # As for a build failure, a recovered issue closes, and each
                 # step is kept so a retry repeats no comment.
                 issue = str(incident["issue"])
                 if not incident.get("recovered"):
-                    github(path, incident, "issue", "comment", issue, "--body",
-                           "The build sentinel recovered and completed a watcher tick on fw16.")
+                    github(path, incident, "issue", "comment", issue, "--body", recovery)
                     incident["recovered"] = True
                     save(path, incident)
                 github(path, incident, "issue", "close", issue)
@@ -1646,7 +1654,86 @@ def report_watcher_status(directory, github_repository, error=None):
             incident.pop("retry_after", None)
             save(path, incident)
     except Exception as notification_error:
-        print(f"main-build-sentinel: could not report watcher status: {notification_error}", file=sys.stderr)
+        print(f"main-build-sentinel: could not report {title}: {notification_error}", file=sys.stderr)
+
+
+def report_watcher_status(directory, github_repository, error=None):
+    """Reports an error that stopped the watcher, or that it completed a tick."""
+    detail = None
+    if error is not None:
+        detail = f"{type(error).__name__}: {error}"
+        if isinstance(error, subprocess.CalledProcessError) and error.stderr:
+            detail += f"\n{error.stderr.strip()}"
+    report_incident(directory, github_repository, "watcher-issue.json", WATCHER_TITLE,
+                    "An unexpected error stopped the build sentinel on fw16.",
+                    "The build sentinel recovered and completed a watcher tick on fw16.", detail)
+
+
+def report_prebuild(repository, directory, github_repository):
+    """At most hourly, reports release bundles that have stopped coming. Asked
+    here because a prebuilder that never starts, or runs an old copy of itself,
+    can't say so."""
+    if not PREBUILD_STORE.is_dir():
+        return  # This host makes none.
+    checked = directory / "prebuild-checked"
+    now = time.time()
+    with contextlib.suppress(OSError, ValueError):
+        if 0 <= now - float(checked.read_text()) < PREBUILD_CHECK_SECONDS:
+            return
+    try:
+        checked.write_text(str(now))
+    except OSError as error:
+        print(f"main-build-sentinel: could not check the release bundles: {error}", file=sys.stderr)
+        return
+    try:
+        # This version's own, which reads the store and builds nothing.
+        status = subprocess.run(
+            [str(PREBUILDER), "--repository", str(repository), "--store", str(PREBUILD_STORE),
+             "--sentinel-state", str(directory), "status", "--json"],
+            env=os.environ | {"CAGENTS_PREBUILD_HANDED_OVER": "1"}, text=True, timeout=120,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        answer = json.loads(status.stdout)
+        healthy, problem = answer["healthy"], answer["problem"]
+    except subprocess.TimeoutExpired as error:
+        print(f"main-build-sentinel: could not check the release bundles: {error}", file=sys.stderr)
+        return
+    except OSError as error:
+        healthy, problem = False, f"scripts/prebuild-release can't run: {error.strerror}"
+    except (ValueError, KeyError):
+        healthy = False
+        problem = f"scripts/prebuild-release status exited {status.returncode}\n{status.stderr.strip()}"
+    if healthy is None:
+        return  # Can't be told now, so an open issue stays open.
+    report_incident(directory, github_repository, "prebuild-issue.json", PREBUILD_TITLE,
+                    "fw16 has stopped making release bundles. A release can still use bundles "
+                    "qualified on GitHub Actions. `scripts/prebuild-release --repository PATH status` on "
+                    "fw16 lists each failure, and `~/.local/state/cagents-prebuilt/failures` keeps its log.",
+                    "fw16's release bundles need no attention any more.", problem)
+
+
+def report_github_runs(repository, directory, github_repository, *, locked=False):
+    """Keeps an issue on each GitHub workflow whose newest run on main failed."""
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        # What limited another request of the sentinel's limits these too.
+        retry_after = github_runs.load(directory / "state.json").get("retry_after")
+        said = github_runs.read(repository, directory, github_repository,
+                                retry_after if isinstance(retry_after, (int, float)) else 0)
+    except Exception as error:
+        print(f"main-build-sentinel: GitHub's runs on main could not be read: {error!r}", file=sys.stderr, flush=True)
+        return
+    for path, title in github_runs.TITLES.items():
+        if entry := said.get(path):
+            report_incident(directory, github_repository, f"github-run-{Path(path).stem}.json", title,
+                            entry.get("opening", ""), entry.get("recovery", ""), entry["detail"], locked=locked)
+
+
+def between_lanes(repository, directory):
+    """What a tick that checks or tests for hours still does after each lane,
+    holding the state lock."""
+    github_repository = github_runs.load(directory / "state.json").get("github_repository")
+    if github_repository:
+        report_github_runs(repository, directory, github_repository, locked=True)
 
 
 def tick(repository, directory, github_repository):
@@ -1660,6 +1747,7 @@ def tick(repository, directory, github_repository):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return
+            report_github_runs(repository, directory, github_repository)
             completed = tick_locked(repository, directory, github_repository)
             # No sentinel build can start and take the locks of what we trim.
             trim_build(repository, directory)
@@ -1670,6 +1758,7 @@ def tick(repository, directory, github_repository):
             raise
         if completed:
             report_watcher_status(directory, github_repository)
+            report_prebuild(repository, directory, github_repository)
     # And on every tick, for a prebuild that waited for memory and gave up.
     start_prebuild()
 

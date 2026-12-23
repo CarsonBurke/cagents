@@ -1089,6 +1089,7 @@ name = "cagents-conversation-history"
 version = "0.0.0"
 dependencies = [
  "cagents",
+ "jiff",
  "libc",
  "memchr",
  "postcard",
@@ -1509,7 +1510,6 @@ dependencies = [
  "unicode-casefold",
  "unicode-linebreak",
  "unicode-segmentation",
- "unicode-width",
  "url",
  "uuid",
 ]

@@ -1,5 +1,5 @@
-//! What agents used over a period: what `cagents usage` and the Usage page
-//! ask a daemon, and its answer.
+//! What agents used over a period: what `cagents usage` asks a
+//! daemon, and its answer.
 //!
 //! The daemon counts every conversation its computer has records of, open or
 //! not, and says which ones it has no figures for.
@@ -36,7 +36,8 @@ pub struct Query {
     /// has none.
     #[serde(default)]
     pub account: Option<String>,
-    /// Whether to count conversations that something other than cagents ran.
+    /// Whether to count conversations that were no cagents chat: those in
+    /// terminals, and those something other than cagents ran.
     #[serde(default = "included")]
     pub outside: bool,
 }
@@ -118,7 +119,7 @@ pub struct Figures {
     /// The part of this that helpers used, from 0 to 1.
     pub helpers_share: f64,
     pub conversations: u64,
-    /// The part of them that something other than cagents ran.
+    /// The part of them that were no cagents chat.
     #[serde(default)]
     pub outside: u64,
     /// The helpers those conversations started.

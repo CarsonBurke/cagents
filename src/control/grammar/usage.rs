@@ -14,7 +14,7 @@ pub struct UsageArgs {
     /// Count only this account's use, named as `cagents account list` does.
     #[arg(long, value_name = "ACCOUNT")]
     pub account: Option<AccountRef>,
-    /// Leave out what ran outside cagents.
+    /// Count only cagents chats, not terminal sessions or what ran outside.
     #[arg(long)]
     pub cagents_only: bool,
     #[arg(long, value_name = "N", help = LIMIT_HELP)]

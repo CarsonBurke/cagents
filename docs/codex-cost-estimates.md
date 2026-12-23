@@ -1,6 +1,6 @@
 # Cost estimates
 
-Two places estimate what use would cost at API prices: the footer of a native Codex chat, and the usage report (`cagents usage` and the Usage page).
+Two places estimate what use would cost at API prices: the footer of a native Codex chat, and the usage report (`cagents usage`).
 
 ## Codex chats
 
@@ -14,10 +14,12 @@ When a resumed thread, missed notification, unknown rate, or revised cache class
 
 The report counts every response in the records agents keep on the computer, for chats, terminal sessions and their helpers. It keeps two amounts apart:
 
-- **Reported cost** is what a provider said a turn or a response cost. It covers the responses made in that turn, which are then not estimated.
+- **Reported cost** is what a provider said a turn or a response cost. It covers the responses made in that turn, which are then not estimated. A turn's cost goes to the moment it ended.
 - **Estimated at API prices** is what the other responses would cost at the prices below. On a subscription nobody is charged this.
 
 A response's **share of use** weighs its tokens by the same prices, whoever pays and however, so that agents and models can be added up: a token read from the cache counts for less than one written, and a small model's for less than a large one's. A model or service tier without a known price has no share and no cost. The report names it and gives its tokens.
+
+Codex copies a thread's records into a fork, and into many helpers, with new times. Records written within a second of the one before, from the start of such a file, are that copy and aren't counted again.
 
 The counts are stored without amounts, so a corrected or added price applies to what was recorded before it. Prices that changed are not kept, so older use is estimated at today's.
 

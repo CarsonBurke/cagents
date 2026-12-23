@@ -209,6 +209,7 @@ fn snapshot(reading: &[&Row], observed_at: u64) -> UsageSnapshot {
         plan_display_name: None,
         rate_limit_tier: None,
         detail: None,
+        resets_unread: None,
     }
 }
 

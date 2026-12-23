@@ -289,6 +289,11 @@ fn notes(report: &Report, at_ms: i64, now: u64) -> Vec<String> {
                 .join(", "),
             short(report.total.unpriced_tokens)
         ));
+    } else if report.total.unpriced_tokens > 0 {
+        notes.push(format!(
+            "{} tokens have no share or cost: which model used them isn't known.",
+            short(report.total.unpriced_tokens)
+        ));
     }
     if report.total.estimated_microusd.is_some() {
         notes.push(
@@ -409,6 +414,9 @@ mod tests {
             "{shown}"
         );
         assert!(shown.contains("house-model, so 5.12K tokens"), "{shown}");
+        report.unpriced.clear();
+        let shown = self::shown(&report, None);
+        assert!(shown.contains("5.12K tokens have no share"), "{shown}");
     }
 
     #[test]
