@@ -20136,6 +20136,7 @@ fn a_resumed_chat_that_asks_needs_attention() {
         description: String::new(),
         fields: Vec::new(),
         actions: Vec::new(),
+        subject: None,
     }];
     live.publish_snapshot_for_test(asking);
     let resumed = chat_runtime(&app, card).target;

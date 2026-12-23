@@ -1825,7 +1825,7 @@ impl Cagents {
     /// any in `detached`, whose surfaces are already gone. The panes come
     /// first, in their order, followed by the other cards it keeps, in theirs.
     /// The whole edit is one [`crate::workspace::Workspace::arrange`].
-    pub(super) fn project_shared_strip(
+    pub(in crate::app) fn project_shared_strip(
         &mut self,
         panes: &[Pane],
         visible: &[CardId],
