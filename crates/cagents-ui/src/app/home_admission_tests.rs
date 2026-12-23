@@ -149,11 +149,15 @@ fn home_admits_retained_worktree_and_channel_views_without_navigation() {
     let mut asked = Vec::new();
     while let Ok(request) = requests.try_recv() {
         match request.edit {
-            ModelEdit::OpenProject { .. } => {}
-            ModelEdit::CreateChannel { repository, .. } if request.strip_channel => {
-                asked.push(repository);
-            }
-            edit => panic!("admission creates no model edits, not {edit:?}"),
+            ModelEdit::OpenProject {
+                repository, name, ..
+            } => assert_eq!(repository, directory.path().join(name).join(".git")),
+            ModelEdit::CreateChannel {
+                repository,
+                checkout: None,
+                ..
+            } if request.strip_channel => asked.push(repository),
+            edit => panic!("admission creates no other model edits: {edit:?}"),
         }
     }
     asked.sort();
