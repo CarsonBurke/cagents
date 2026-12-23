@@ -996,6 +996,40 @@ mod tests {
         text.0.join("\n")
     }
 
+    /// A finished agent's command, such as a server it was asked to bring
+    /// up, ends with its chat, so the close asks and names it.
+    #[test]
+    fn closing_a_finished_chat_names_the_command_it_left_running() {
+        use crate::agent::background::{Task, Tasks};
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let project = tempfile::tempdir().unwrap();
+        let card = live_chat_in(&mut app, Provider::Claude, project.path(), Some("kept"));
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.ready = true;
+        snapshot.left_running = Tasks::new([Task::new(None, "npm run dev", true)]);
+        handle.publish_snapshot_for_test(snapshot.clone());
+
+        drop(app.update(Message::CloseCard(card)));
+        assert!(app.chat_close_asked(card));
+        let text = dialog_text(&app);
+        assert!(
+            text.contains(
+                "A background command is still running: npm run dev. Closing this chat stops that too"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("still working"), "{text}");
+        drop(app.update(Message::CancelChatClose));
+        assert!(!app.chat_close_asked(card));
+
+        // Once it ended, the close has nothing to ask.
+        snapshot.left_running = Tasks::default();
+        snapshot.generation += 1;
+        handle.publish_snapshot_for_test(snapshot);
+        assert_eq!(app.chat_working_session(card), None);
+    }
+
     /// Closes `card` as its close button does, answering any question with
     /// its confirmation, and checks the card is gone.
     fn close(app: &mut Cagents, card: CardId) {

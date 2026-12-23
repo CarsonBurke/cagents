@@ -164,6 +164,15 @@ impl Runtime {
             && (!saved_history || !self.snapshot.history_loading)
     }
 
+    /// Whether Reconnect can be pressed now on a chat that isn't connected:
+    /// also while more of its saved conversation loads.
+    fn reconnect_enabled(&self, transitioning: bool) -> bool {
+        !transitioning
+            && self.commands.only_reads_history()
+            && !self.choosing_attachments()
+            && self.attachment_inserts.count() == 0
+    }
+
     fn stopped_with_offer(
         &self,
         transitioning: bool,
@@ -293,7 +302,7 @@ impl Runtime {
             } else {
                 reattach::Rejoin::Left
             };
-            return self.disconnected_offer(rejoin, enabled);
+            return self.disconnected_offer(rejoin, self.reconnect_enabled(transitioning));
         }
         if self.session.owns_codex_listener() {
             return Stopped {
@@ -513,7 +522,8 @@ impl Runtime {
             && self.session.launch.session_id.is_some()
             && self.queued.is_none()
             && self.followups.is_empty()
-            && self.commands.is_idle()
+            // Reading further back in the saved conversation holds up nothing.
+            && self.commands.only_reads_history()
     }
 
     /// Whether the pane's own line above the composer says this chat isn't
@@ -611,7 +621,7 @@ impl Runtime {
             if self.connection_offer_stands() && self.connect == saved_view::Connect::Failed {
                 return self.connection_failed_card(shown(stopped));
             }
-            let enabled = self.offer_enabled(transitioning, false);
+            let enabled = self.reconnect_enabled(transitioning);
             let outage = reattach::Rejoin::ALL
                 .map(|rejoin| (rejoin, self.disconnected_offer(rejoin, enabled)));
             if outage.iter().any(|(_, state)| *state == stopped) {

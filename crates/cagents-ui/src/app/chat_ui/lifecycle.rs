@@ -3033,8 +3033,8 @@ impl Cagents {
             .values()
             .find_map(|runtime| runtime.restart_blocker())
     }
-    /// The conversation a close of `card` would stop while it is working, and
-    /// whether that is known. This window may be unable to tell: it is still
+    /// The conversation a close of `card` would stop while it is working, or
+    /// while something it left running goes on, and whether that is known. This window may be unable to tell: it is still
     /// attaching, failed to attach to a start made elsewhere, or still holds
     /// the draft that start came from.
     pub(in crate::app) fn chat_working_session(&self, card: CardId) -> Option<(TerminalId, bool)> {
@@ -3071,15 +3071,17 @@ impl Cagents {
                     | crate::agent::ActivityState::Question
                     | crate::agent::ActivityState::Plan => true,
                     crate::agent::ActivityState::Unknown => return None,
-                    // What it was asked still goes on in the background.
-                    crate::agent::ActivityState::Background => true,
+                    // What it was asked still goes on in the background, or it
+                    // finished and closing would end what it left running.
+                    crate::agent::ActivityState::Background
+                    | crate::agent::ActivityState::LeftRunning => true,
                     // The provider says nothing of what it has not been handed.
                     _ if runtime.message_on_its_way() => true,
                     // Nor can one that has not come up yet say it is idle.
                     _ if !snapshot.ready && snapshot.error.is_none() => false,
-                    crate::agent::ActivityState::Idle
-                    | crate::agent::ActivityState::LeftRunning
-                    | crate::agent::ActivityState::Scheduled => return None,
+                    crate::agent::ActivityState::Idle | crate::agent::ActivityState::Scheduled => {
+                        return None;
+                    }
                 }
             }
             // A pane that lost its connection or provider says so already, and
@@ -3098,6 +3100,24 @@ impl Cagents {
             _ => return None,
         };
         Some((session.id, certain))
+    }
+
+    /// What `card`'s agent has going in the background while it does nothing
+    /// itself, in a line that names it, with whether the agent has finished.
+    /// Closing the chat ends it.
+    pub(in crate::app) fn chat_background_sentence(&self, card: CardId) -> Option<(String, bool)> {
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
+            return None;
+        };
+        let snapshot = runtime.handle().filter(|_| runtime.connected())?.snapshot();
+        let state = snapshot.activity();
+        state.runs_in_background().then(|| {
+            let sentence = snapshot
+                .background()
+                .unwrap_or_default()
+                .sentence(state, chat::now_ms().unwrap_or_default());
+            (sentence, !state.is_unfinished())
+        })
     }
 
     /// The first message this window is still sending, which closing would
