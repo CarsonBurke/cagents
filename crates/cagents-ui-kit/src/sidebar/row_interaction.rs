@@ -1,5 +1,5 @@
 use super::{HEADER_ACTION_WIDTH, PROJECT_HEADER_HEIGHT, ProjectId, SidebarAction, SidebarFilter};
-use crate::interaction::PinnedHeaders;
+use crate::interaction::{PinnedHeaders, RowMark};
 use cosmic::iced::advanced::Renderer as _;
 #[cfg(target_os = "linux")]
 use cosmic::iced::event::{PlatformSpecific, wayland};
@@ -117,12 +117,7 @@ fn record_rectangle(pass: HeaderPass, rectangle: Rectangle, layout: Layout<'_>) 
     });
 }
 
-/// Widget-operation context is scoped to members of this actual group.
-/// Header targets themselves do not inherit their own sticky obstruction.
-pub(super) enum RevealInset {
-    Enter(f32),
-    Exit,
-}
+pub(super) use crate::sticky_tree::RevealInset;
 
 fn sticky_header_bounds(group: Rectangle, height: f32, top: f32) -> Rectangle {
     Rectangle {
@@ -176,14 +171,13 @@ enum Kind {
     Actions {
         reserve: f32,
     },
-    /// A changed file's own button, without the commands drawn over it.
-    /// Each key does what the row's command of that name does, and nothing
-    /// while that command is unavailable.
-    Change {
-        /// Space: stages the file, or unstages it.
-        toggle: Option<SidebarAction>,
-        /// Delete: asks whether to discard the file's changes.
-        discard: Option<SidebarAction>,
+    /// One control of a list whose rows keep the keyboard as others come and
+    /// go, and what Space and Delete do on it. A key with nothing to do is
+    /// left alone.
+    Listed {
+        mark: RowMark,
+        space: Option<SidebarAction>,
+        delete: Option<SidebarAction>,
     },
 }
 
@@ -400,16 +394,21 @@ impl<'a> RowInteraction<'a> {
         })
     }
 
-    /// `row` answers Space with `toggle` and Delete with `discard` while it
-    /// has the keyboard.
-    pub(super) fn change(
-        row: Element<'a, SidebarAction>,
-        toggle: Option<SidebarAction>,
-        discard: Option<SidebarAction>,
+    /// `control`, whose only focusable is the one `mark` names, answers
+    /// Space with `space` and Delete with `delete` while it has the keyboard.
+    pub(super) fn listed(
+        control: Element<'a, SidebarAction>,
+        mark: RowMark,
+        space: Option<SidebarAction>,
+        delete: Option<SidebarAction>,
     ) -> Element<'a, SidebarAction> {
         Element::new(Self {
-            children: vec![row],
-            kind: Kind::Change { toggle, discard },
+            children: vec![control],
+            kind: Kind::Listed {
+                mark,
+                space,
+                delete,
+            },
         })
     }
 
@@ -429,7 +428,7 @@ impl<'a> RowInteraction<'a> {
             Kind::Selectable { .. }
                 | Kind::WorktreeDisclosure { .. }
                 | Kind::Actions { .. }
-                | Kind::Change { .. }
+                | Kind::Listed { .. }
                 | Kind::Search { .. }
         )
     }
@@ -445,7 +444,7 @@ impl<'a> RowInteraction<'a> {
             Kind::WorktreeDisclosure { project, .. } => {
                 focus.1 = Some(super::worktree_group_focus_id(project))
             }
-            Kind::Actions { .. } | Kind::Change { .. } => {}
+            Kind::Actions { .. } | Kind::Listed { .. } => {}
             Kind::Search { .. } => focus.1 = Some(super::search_focus_id()),
             _ => return,
         }
@@ -704,6 +703,9 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
                 header.bounds() - header.virtual_offset(),
             );
         }
+        if let Kind::Listed { mut mark, .. } = self.kind {
+            operation.custom(None, layout.bounds(), &mut mark);
+        }
         operation.container(None, layout.bounds());
         operation.traverse(&mut |operation| {
             let header_height = matches!(self.kind, Kind::Group { .. }).then(|| {
@@ -858,7 +860,7 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
             shell.capture_event();
             return;
         }
-        if let Kind::Change { toggle, discard } = &self.kind
+        if let Kind::Listed { space, delete, .. } = &self.kind
             && state.focused
             && let Event::Keyboard(keyboard::Event::KeyPressed {
                 key,
@@ -868,13 +870,13 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
             }) = event
             && modifiers.is_empty()
         {
-            // A held key acts once: the row under the focus changes as files
-            // leave the list, so a repeat would run on into the next ones.
+            // A held key acts once: the keyboard goes to the next file as one
+            // leaves the list, so a repeat would run on through them.
             let action = match key {
-                keyboard::Key::Character(space) if space.as_str() == " " => toggle,
+                keyboard::Key::Character(key) if key.as_str() == " " => space,
                 keyboard::Key::Named(
                     keyboard::key::Named::Delete | keyboard::key::Named::Backspace,
-                ) => discard,
+                ) => delete,
                 _ => &None,
             };
             if let Some(action) = action {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::interaction::{RowKind, RowMark};
 
 /// The selected worktree's Git surface, independent of the focused card kind.
 ///
@@ -994,17 +995,20 @@ fn source_control_panel<'a>(
             // they fade into the pane there rather than being cut at either
             // edge.
             Some(crate::interaction::keyboard_list(
-                crate::interaction::overflow_fade_y(
-                    widget::scrollable(
-                        widget::container(body)
-                            .padding(design::with_vertical_rail(Padding::from([0.0, space::S])))
-                            .width(Length::Fill),
-                    )
-                    .direction(sidebar_scroll_direction())
-                    .class(cosmic::style::iced::Scrollable::Minimal)
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-                    design::base,
+                crate::interaction::retain_row_focus(
+                    crate::interaction::overflow_fade_y(
+                        widget::scrollable(
+                            widget::container(body)
+                                .padding(design::with_vertical_rail(Padding::from([0.0, space::S])))
+                                .width(Length::Fill),
+                        )
+                        .direction(sidebar_scroll_direction())
+                        .class(cosmic::style::iced::Scrollable::Minimal)
+                        .width(Length::Fill)
+                        .height(Length::Fill),
+                        design::base,
+                    ),
+                    !modal_open,
                 ),
                 !modal_open,
             )),
@@ -1518,7 +1522,12 @@ fn panel_section<'a>(
     .height(Length::Fixed(PANEL_ROW_HEIGHT))
     .width(Length::Fill)
     .on_press_maybe(parts.toggle);
-    let header = crate::interaction::tooltip(row, parts.action_name);
+    let header = RowInteraction::listed(
+        crate::interaction::tooltip(row, parts.action_name),
+        change_row_mark(key, section, RowKind::Heading, ()),
+        None,
+        None,
+    );
     let header: Element<'a, SidebarAction> = if let Some(actions) = actions {
         RowInteraction::actions(
             header,
@@ -2336,9 +2345,6 @@ fn changes_section<'a>(
             );
         }
     }
-    // Keyed, so the first staged file bringing its section leaves the keyboard
-    // on the file it was on in the section below.
-    let mut sections = Vec::with_capacity(source.groups().len());
     for group in source.groups() {
         // A collapsed untracked group remains discoverable because its
         // snapshot omits the walk. Hide a measured empty group instead of
@@ -2363,9 +2369,7 @@ fn changes_section<'a>(
             .align_y(Alignment::Center)
             .into()
         });
-        let mut identity = [0; 32];
-        identity[0] = group.area as u8;
-        let section = panel_section(
+        column = column.push(panel_section(
             &source.key,
             section,
             scope.id(
@@ -2394,13 +2398,6 @@ fn changes_section<'a>(
                     change_group_view(state, source, group, modal_open, scope)
                 }
             },
-        );
-        sections.push((identity, section));
-    }
-    if !sections.is_empty() {
-        column = column.push(crate::interaction::keyed_list_rows_with_spacing(
-            sections,
-            space::XS,
         ));
     }
     column.into()
@@ -2588,28 +2585,38 @@ fn change_group_view<'a>(
             rows.push(crate::sticky_tree::Row {
                 depth: file.depth,
                 directory: true,
-                element: panel_row(
-                    format!(
-                        "{} folder {}",
-                        if folded { "Expand" } else { "Collapse" },
-                        file.path.display()
+                element: RowInteraction::listed(
+                    panel_row(
+                        format!(
+                            "{} folder {}",
+                            if folded { "Expand" } else { "Collapse" },
+                            file.path.display()
+                        ),
+                        file.depth,
+                        widget::row::with_children(vec![
+                            crate::file_icon::folder(!folded).into(),
+                            crate::ui_controls::file_label(&*file.chrome.label)
+                                .width(Length::Fill)
+                                .into(),
+                        ])
+                        .spacing(space::XS)
+                        .align_y(Alignment::Center),
+                        Some(SidebarAction::ToggleChangeDirectory {
+                            key: source.key.clone(),
+                            scope,
+                            path: file.path.clone(),
+                        }),
+                        false,
+                        modal_open,
                     ),
-                    file.depth,
-                    widget::row::with_children(vec![
-                        crate::file_icon::folder(!folded).into(),
-                        crate::ui_controls::file_label(&*file.chrome.label)
-                            .width(Length::Fill)
-                            .into(),
-                    ])
-                    .spacing(space::XS)
-                    .align_y(Alignment::Center),
-                    Some(SidebarAction::ToggleChangeDirectory {
-                        key: source.key.clone(),
-                        scope,
-                        path: file.path.clone(),
-                    }),
-                    false,
-                    modal_open,
+                    change_row_mark(
+                        &source.key,
+                        PanelSection::for_area(group.area),
+                        RowKind::Folder,
+                        &file.path,
+                    ),
+                    None,
+                    None,
                 ),
             });
         } else if let Some(row) = group.visible_path(&file.path) {
@@ -2749,32 +2756,50 @@ fn change_row_view<'a>(
             .find(|command| command.key == Some(key))
             .and_then(|command| command.action.clone())
     };
-    let identity = RowInteraction::change(identity, on_key(TOGGLE_STAGED_KEY), on_key(DISCARD_KEY));
+    let (toggle, discard) = (on_key(TOGGLE_STAGED_KEY), on_key(DISCARD_KEY));
+    let mark = change_row_mark(
+        &source.key,
+        PanelSection::for_area(area),
+        RowKind::Item,
+        &row.entry.path,
+    );
+    let identity = RowInteraction::listed(identity, mark, toggle.clone(), discard.clone());
     if commands.is_empty() {
-        // The row keeps its shape while Git has it, or it would lose the
-        // keyboard to the change and Space would stage one file, not the next.
-        return RowInteraction::actions(identity, cosmic::iced::widget::Space::new().into(), 0.0);
+        return identity;
     }
-    let actions = widget::container(
-        widget::row::with_children(commands.into_iter().map(IconCommand::into_element))
-            .align_y(Alignment::Center),
-    )
-    .align_right(CHANGE_STATUS_WIDTH + space::XS)
-    .height(PANEL_ROW_HEIGHT)
-    .align_y(Alignment::Center)
-    .class(theme::Container::Custom(Box::new(move |theme| {
-        let base: cosmic::iced::Color = theme.current_container().base.into();
-        let fill = opaque_row_fill(theme, base, HOVERED_ROW_ALPHA, selected);
-        let radius = theme.cosmic().corner_radii.radius_s;
-        cosmic::iced::widget::container::Style {
-            background: Some(cosmic::iced::Background::Color(fill)),
-            border: cosmic::iced::Border {
-                radius: [0.0, radius[1], radius[2], 0.0].into(),
+    // Each key does the same on the row's commands, whose tips name it. On a
+    // command Space could mean only that command, so on Discard it discards.
+    let commands = commands.into_iter().zip(1..).map(|(command, control)| {
+        let space = if command.key == Some(DISCARD_KEY) {
+            discard.clone()
+        } else {
+            toggle.clone()
+        };
+        RowInteraction::listed(
+            command.into_element(),
+            mark.control(control),
+            space,
+            discard.clone(),
+        )
+    });
+    let commands = widget::row::with_children(commands).align_y(Alignment::Center);
+    let actions = widget::container(commands)
+        .align_right(CHANGE_STATUS_WIDTH + space::XS)
+        .height(PANEL_ROW_HEIGHT)
+        .align_y(Alignment::Center)
+        .class(theme::Container::Custom(Box::new(move |theme| {
+            let base: cosmic::iced::Color = theme.current_container().base.into();
+            let fill = opaque_row_fill(theme, base, HOVERED_ROW_ALPHA, selected);
+            let radius = theme.cosmic().corner_radii.radius_s;
+            cosmic::iced::widget::container::Style {
+                background: Some(cosmic::iced::Background::Color(fill)),
+                border: cosmic::iced::Border {
+                    radius: [0.0, radius[1], radius[2], 0.0].into(),
+                    ..Default::default()
+                },
                 ..Default::default()
-            },
-            ..Default::default()
-        }
-    })));
+            }
+        })));
     RowInteraction::actions(
         identity,
         widget::container(actions).align_right(Length::Fill).into(),
@@ -2783,6 +2808,25 @@ fn change_row_view<'a>(
 }
 
 const CHANGE_STATUS_WIDTH: f32 = 100.0;
+
+/// Names a row of a section, so the keyboard stays on it as files are
+/// staged around it; see [`crate::interaction::retain_row_focus`].
+pub(super) fn change_row_mark(
+    key: &ActiveWorktreeKey,
+    section: PanelSection,
+    kind: RowKind,
+    path: impl std::hash::Hash,
+) -> RowMark {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    let hasher = BuildHasherDefault::<DefaultHasher>::default();
+    RowMark {
+        scope: hasher.hash_one(key),
+        list: section as u8,
+        kind,
+        key: hasher.hash_one(path),
+        control: 0,
+    }
+}
 
 /// The keys a changed file's row answers, as its commands' tips name them.
 const TOGGLE_STAGED_KEY: &str = "Space";

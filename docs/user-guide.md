@@ -281,8 +281,9 @@ The Source control and Files views:
   turn instead.
   `Ctrl+Enter` commits when either field is focused and staged changes are ready.
   With a changed file focused, `Space` stages or unstages it and `Delete` asks
-  whether to discard its changes. When a file leaves the list, the next one takes
-  the focus.
+  whether to discard its changes. The focus stays on that file while others come
+  and go, and moves to the next one when it leaves the list: to the one before it
+  at the end, and to a heading once no file is left.
 
 File lists support **Tree** and **Flat** modes, and filters open from their
 search icons. Change rows color their status and line counts and swap them for

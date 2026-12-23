@@ -6177,47 +6177,84 @@ struct PanelKeys {
     renderer: cosmic::Renderer,
     state: SidebarState,
     tree: Option<Tree>,
+    height: f32,
+    modal_open: bool,
 }
 
 impl PanelKeys {
-    /// Presses each of `keys` in turn on what `source` shows and returns what
-    /// they asked for. `focus`, when given, first gets the keyboard.
-    fn press(
+    fn new() -> Self {
+        Self {
+            renderer: headless_renderer(),
+            state: panel_state(&panel_model()),
+            tree: None,
+            height: 4_000.0,
+            modal_open: false,
+        }
+    }
+
+    /// With files under their folders.
+    fn tree() -> Self {
+        let mut panel = Self::new();
+        panel.state.apply(&SidebarAction::SetChangeListMode {
+            key: main_key(),
+            mode: FileListMode::Tree,
+        });
+        panel
+    }
+
+    /// Draws `source`, then presses each of `keys` in turn on it and returns
+    /// what they asked for. `operation`, when given, runs between the two.
+    fn show(
         &mut self,
         source: &SourceControlModel,
-        focus: Option<Id>,
-        keys: &[cosmic::iced::keyboard::Key],
+        operation: Option<&mut dyn cosmic::iced::advanced::widget::Operation>,
+        keys: &[(cosmic::iced::keyboard::Key, bool)],
     ) -> Vec<SidebarAction> {
-        use cosmic::iced::advanced::{Shell, clipboard, mouse, widget::operation};
-        use cosmic::iced::{Event, Rectangle, keyboard};
+        use cosmic::iced::advanced::{Shell, clipboard, mouse};
+        use cosmic::iced::{Event, Rectangle, keyboard, time::Instant, window};
 
         let mut model = panel_model();
         model.source_control = Some(source.clone());
-        let mut element = git_panel(&model, &self.state, 380.0, false);
+        let mut element = git_panel(&model, &self.state, 380.0, self.modal_open);
         let mut tree = self
             .tree
             .take()
             .unwrap_or_else(|| Tree::new(element.as_widget()));
         tree.diff(element.as_widget_mut());
-        let viewport = Rectangle::with_size(Size::new(380.0, 4_000.0));
+        let viewport = Rectangle::with_size(Size::new(380.0, self.height));
         let node = element.as_widget_mut().layout(
             &mut tree,
             &self.renderer,
             &layout::Limits::new(Size::ZERO, viewport.size()),
         );
-        if let Some(id) = focus {
+        let mut messages = Vec::new();
+        let mut send = |element: &mut Element<'_, SidebarAction>, tree: &mut Tree, event| {
+            element.as_widget_mut().update(
+                tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &self.renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+        };
+        let frame = || Event::Window(window::Event::RedrawRequested(Instant::now()));
+        send(&mut element, &mut tree, frame());
+        if let Some(operation) = operation {
             element.as_widget_mut().operate(
                 &mut tree,
                 Layout::new(&node),
                 &self.renderer,
-                &mut operation::focusable::focus::<()>(id),
+                operation,
             );
         }
-        let mut messages = Vec::new();
-        for key in keys {
-            element.as_widget_mut().update(
+        for (key, repeat) in keys {
+            send(
+                &mut element,
                 &mut tree,
-                &Event::Keyboard(keyboard::Event::KeyPressed {
+                Event::Keyboard(keyboard::Event::KeyPressed {
                     key: key.clone(),
                     modified_key: key.clone(),
                     physical_key: keyboard::key::Physical::Unidentified(
@@ -6226,14 +6263,8 @@ impl PanelKeys {
                     location: keyboard::Location::Standard,
                     modifiers: keyboard::Modifiers::empty(),
                     text: None,
-                    repeat: false,
+                    repeat: *repeat,
                 }),
-                Layout::new(&node),
-                mouse::Cursor::Unavailable,
-                &self.renderer,
-                &mut clipboard::Null,
-                &mut Shell::new(&mut messages),
-                &viewport,
             );
         }
         self.tree = Some(tree);
@@ -6244,73 +6275,164 @@ impl PanelKeys {
         messages
     }
 
-    fn ids(&self) -> Vec<Id> {
-        fn collect(tree: &Tree, into: &mut Vec<Id>) {
-            into.extend(tree.id.clone());
-            for child in &tree.children {
-                collect(child, into);
+    fn press(
+        &mut self,
+        source: &SourceControlModel,
+        key: cosmic::iced::keyboard::Key,
+    ) -> Vec<SidebarAction> {
+        self.show(source, None, &[(key, false)])
+    }
+
+    /// Presses Space and says what that stages or unstages.
+    fn space(&mut self, source: &SourceControlModel) -> Option<(&'static str, String)> {
+        let asked = self.press(source, cosmic::iced::keyboard::Key::Character(" ".into()));
+        assert!(asked.len() <= 1, "{asked:?}");
+        asked.into_iter().next().map(|action| match action {
+            SidebarAction::Stage { selection, .. } => {
+                ("stage", selection[0].path.display().into_owned())
+            }
+            SidebarAction::Unstage { selection, .. } => {
+                ("unstage", selection[0].path.display().into_owned())
+            }
+            other => panic!("{other:?}"),
+        })
+    }
+
+    /// The control the keyboard is on.
+    fn focused(&mut self, source: &SourceControlModel) -> Option<FocusedRow> {
+        let mut found = MarkedControls::default();
+        self.show(source, Some(&mut found), &[]);
+        found.focused.map(|index| found.controls[index])
+    }
+
+    /// Puts the keyboard on a control of the file at `path` in `area`.
+    fn focus(&mut self, source: &SourceControlModel, area: ChangeArea, path: &str, control: u8) {
+        let mark = change_row_mark(
+            &source.key,
+            PanelSection::for_area(area),
+            crate::interaction::RowKind::Item,
+            repo_path(path),
+        )
+        .control(control);
+        let mut focus = MarkedControls {
+            target: Some(mark),
+            ..MarkedControls::default()
+        };
+        self.show(source, Some(&mut focus), &[]);
+        assert!(focus.focused.is_some(), "{path} takes the keyboard");
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FocusedRow {
+    mark: crate::interaction::RowMark,
+    /// How far the row's top and bottom lie from the top of what is in view,
+    /// and how high that is.
+    top: f32,
+    bottom: f32,
+    view: f32,
+}
+
+/// Reads the panel's marked controls, focusing the one that is `target`.
+#[derive(Default)]
+struct MarkedControls {
+    target: Option<crate::interaction::RowMark>,
+    controls: Vec<FocusedRow>,
+    focused: Option<usize>,
+    marked: bool,
+    view: Option<(cosmic::iced::Rectangle, f32)>,
+}
+
+impl cosmic::iced::advanced::widget::Operation for MarkedControls {
+    fn traverse(
+        &mut self,
+        operate: &mut dyn FnMut(&mut dyn cosmic::iced::advanced::widget::Operation),
+    ) {
+        operate(self);
+    }
+    fn scrollable(
+        &mut self,
+        _id: Option<&Id>,
+        bounds: cosmic::iced::Rectangle,
+        _content: cosmic::iced::Rectangle,
+        translation: cosmic::iced::Vector,
+        _state: &mut dyn cosmic::iced::advanced::widget::operation::Scrollable,
+    ) {
+        self.view = Some((bounds, translation.y));
+    }
+    fn custom(
+        &mut self,
+        _id: Option<&Id>,
+        bounds: cosmic::iced::Rectangle,
+        state: &mut dyn std::any::Any,
+    ) {
+        if let (Some(mark), Some((view, offset))) = (
+            state.downcast_ref::<crate::interaction::RowMark>(),
+            self.view,
+        ) {
+            let top = bounds.y - view.y - offset;
+            self.controls.push(FocusedRow {
+                mark: *mark,
+                top,
+                bottom: top + bounds.height,
+                view: view.height,
+            });
+            self.marked = true;
+        }
+    }
+    fn focusable(
+        &mut self,
+        _id: Option<&Id>,
+        _bounds: cosmic::iced::Rectangle,
+        state: &mut dyn cosmic::iced::advanced::widget::operation::Focusable,
+    ) {
+        let marked = std::mem::take(&mut self.marked)
+            .then(|| self.controls.len() - 1)
+            .filter(|_| !self.controls.is_empty());
+        if let Some(target) = self.target {
+            if marked.is_some_and(|index| self.controls[index].mark == target) {
+                state.focus();
+            } else {
+                state.unfocus();
             }
         }
-        let mut ids = Vec::new();
-        collect(self.tree.as_ref().unwrap(), &mut ids);
-        ids
+        if state.is_focused() {
+            self.focused = marked;
+        }
     }
+}
+
+fn changed_files(staged: &[&str], unstaged: &[&str]) -> SourceControlModel {
+    let mut snapshot = snapshot();
+    let entries = |paths: &[&str], area| {
+        paths
+            .iter()
+            .map(|path| changed(repo_path(path), area, ChangeKind::Modified, None))
+            .collect::<Vec<_>>()
+    };
+    snapshot.status.entries = entries(staged, ChangeArea::Staged);
+    snapshot
+        .status
+        .entries
+        .extend(entries(unstaged, ChangeArea::Unstaged));
+    SourceControlModel::ready(main_key(), &snapshot)
 }
 
 #[test]
 fn space_stages_one_file_after_another_and_delete_asks_about_the_focused_one() {
     use cosmic::iced::keyboard::{Key, key::Named};
 
-    let files = |staged: &[&str], unstaged: &[&str]| {
-        let mut snapshot = snapshot();
-        let entry = |path: &&str, area| changed(repo_path(path), area, ChangeKind::Modified, None);
-        snapshot.status.entries = staged
-            .iter()
-            .map(|path| entry(path, ChangeArea::Staged))
-            .chain(
-                unstaged
-                    .iter()
-                    .map(|path| entry(path, ChangeArea::Unstaged)),
-            )
-            .collect();
-        SourceControlModel::ready(main_key(), &snapshot)
-    };
-    let space = [Key::Character(" ".into())];
-    let delete = [Key::Named(Named::Delete)];
-    let toggled = |actions: Vec<SidebarAction>| {
-        actions
-            .into_iter()
-            .map(|action| match action {
-                SidebarAction::Stage { selection, .. } => ("stage", selection[0].path.clone()),
-                SidebarAction::Unstage { selection, .. } => ("unstage", selection[0].path.clone()),
-                other => panic!("{other:?}"),
-            })
-            .collect::<Vec<_>>()
-    };
-
-    let mut source = files(&[], &["a.rs", "b.rs", "c.rs"]);
-    let mut panel = PanelKeys {
-        renderer: headless_renderer(),
-        state: panel_state(&panel_model()),
-        tree: None,
-    };
-    assert!(panel.press(&source, None, &space).is_empty());
-    let first = panel
-        .ids()
-        .into_iter()
-        .find(|id| {
-            panel
-                .press(&source, Some(id.clone()), &[Key::Named(Named::Enter)])
-                .iter()
-                .any(|action| {
-                    matches!(action, SidebarAction::OpenChange { path, .. }
-                        if *path == repo_path("a.rs"))
-                })
-        })
-        .expect("the first file's row takes the keyboard");
-    assert_eq!(
-        toggled(panel.press(&source, Some(first), &space)),
-        [("stage", repo_path("a.rs"))]
+    let mut source = changed_files(&[], &["a.rs", "b.rs", "c.rs"]);
+    let mut panel = PanelKeys::new();
+    assert_eq!(panel.space(&source), None);
+    panel.focus(&source, ChangeArea::Unstaged, "a.rs", 0);
+    let stage = |path: &str| Some(("stage", path.to_owned()));
+    assert_eq!(panel.space(&source), stage("a.rs"));
+    assert!(
+        panel
+            .show(&source, None, &[(Key::Character(" ".into()), true)])
+            .is_empty(),
+        "a held key does not run on"
     );
 
     // Git has the file, so its row answers no key, and keeps the keyboard.
@@ -6318,23 +6440,178 @@ fn space_stages_one_file_after_another_and_delete_asks_about_the_focused_one() {
     let mut clicks = IndexClicks::default();
     clicks.extend(false, [repo_path("a.rs")]);
     source.set_index_clicks(Some(Arc::new(clicks)));
-    assert!(panel.press(&source, None, &space).is_empty());
-    assert!(panel.press(&source, None, &delete).is_empty());
+    assert_eq!(panel.space(&source), None);
+    assert!(panel.press(&source, Key::Named(Named::Delete)).is_empty());
 
-    // It has left for a section that wasn't there, and the next takes its
-    // place under the keyboard.
-    let source = files(&["a.rs"], &["b.rs", "c.rs"]);
+    // It has left for a section that wasn't there, and the next one has the
+    // keyboard.
     assert_eq!(
-        toggled(panel.press(&source, None, &space)),
-        [("stage", repo_path("b.rs"))]
+        panel.space(&changed_files(&["a.rs"], &["b.rs", "c.rs"])),
+        stage("b.rs")
     );
-    let source = files(&["a.rs", "b.rs"], &["c.rs"]);
-    let asked = panel.press(&source, None, &delete);
-    assert!(
-        matches!(&*asked, [SidebarAction::RequestDiscard { request, .. }]
-            if request.tracked.len() == 1 && request.tracked[0].path == repo_path("c.rs")),
-        "{asked:?}"
+    let source = changed_files(&["a.rs", "b.rs"], &["c.rs"]);
+    for key in [Named::Delete, Named::Backspace] {
+        let asked = panel.press(&source, Key::Named(key));
+        assert!(
+            matches!(&*asked, [SidebarAction::RequestDiscard { request, .. }]
+                if request.tracked.len() == 1 && request.tracked[0].path == repo_path("c.rs")),
+            "{asked:?}"
+        );
+    }
+
+    // The last one leaves the keyboard on a heading: never on a staged file,
+    // which the same key would unstage.
+    let source = changed_files(&["a.rs", "b.rs", "c.rs"], &[]);
+    assert_eq!(panel.space(&source), None);
+    assert_eq!(
+        panel.focused(&source).unwrap().mark.kind,
+        crate::interaction::RowKind::Heading
     );
+}
+
+#[test]
+fn space_unstages_one_file_after_another() {
+    let source = changed_files(&["a.rs", "b.rs"], &["c.rs"]);
+    let mut panel = PanelKeys::new();
+    panel.focus(&source, ChangeArea::Staged, "a.rs", 0);
+    let unstage = |path: &str| Some(("unstage", path.to_owned()));
+    assert_eq!(panel.space(&source), unstage("a.rs"));
+    let source = changed_files(&["b.rs"], &["a.rs", "c.rs"]);
+    assert_eq!(panel.space(&source), unstage("b.rs"));
+}
+
+#[test]
+fn the_keyboard_stays_on_its_file_as_others_come_and_go_above_it() {
+    let source = changed_files(&["s.rs"], &["b.rs", "d.rs", "e.rs"]);
+    let mut panel = PanelKeys::new();
+    panel.focus(&source, ChangeArea::Unstaged, "d.rs", 0);
+    let stage = |path: &str| Some(("stage", path.to_owned()));
+    for unstaged in [
+        &["a.rs", "b.rs", "c.rs", "d.rs", "e.rs"][..],
+        &["d.rs", "e.rs"],
+        &["src/x.rs", "d.rs", "lib/y.rs", "e.rs"],
+    ] {
+        for staged in [&[][..], &["s.rs"], &["r.rs", "s.rs", "t.rs"]] {
+            assert_eq!(
+                panel.space(&changed_files(staged, unstaged)),
+                stage("d.rs"),
+                "{staged:?} {unstaged:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_last_file_of_a_folder_hands_the_keyboard_to_the_next_file() {
+    let source = changed_files(&[], &["lib/a.rs", "src/b.rs", "z.rs"]);
+    let mut panel = PanelKeys::tree();
+    panel.focus(&source, ChangeArea::Unstaged, "lib/a.rs", 0);
+    let stage = |path: &str| Some(("stage", path.to_owned()));
+    assert_eq!(panel.space(&source), stage("lib/a.rs"));
+    let source = changed_files(&["lib/a.rs"], &["src/b.rs", "z.rs"]);
+    assert_eq!(panel.space(&source), stage("src/b.rs"));
+    let source = changed_files(&["lib/a.rs", "src/b.rs"], &["z.rs"]);
+    assert_eq!(panel.space(&source), stage("z.rs"));
+}
+
+#[test]
+fn a_files_commands_answer_its_keys_and_keep_the_keyboard_too() {
+    use cosmic::iced::keyboard::{Key, key::Named};
+
+    let source = changed_files(&[], &["a.rs", "b.rs"]);
+    let mut panel = PanelKeys::new();
+    let discards = |asked: &[SidebarAction], path: &str| {
+        matches!(asked, [SidebarAction::RequestDiscard { request, .. }]
+            if request.tracked[0].path == repo_path(path))
+    };
+    panel.focus(&source, ChangeArea::Unstaged, "a.rs", 2);
+    for key in [Key::Character(" ".into()), Key::Named(Named::Delete)] {
+        let asked = panel.press(&source, key);
+        assert!(discards(&asked, "a.rs"), "{asked:?}");
+    }
+    panel.focus(&source, ChangeArea::Unstaged, "a.rs", 1);
+    let asked = panel.press(&source, Key::Named(Named::Delete));
+    assert!(discards(&asked, "a.rs"), "{asked:?}");
+    assert_eq!(panel.space(&source), Some(("stage", "a.rs".into())));
+
+    // Its commands go while Git has the file, and the keyboard waits on the
+    // row for the next file's.
+    let mut source = source;
+    source.set_mutation(Some(MutationKind::Stage));
+    let mut clicks = IndexClicks::default();
+    clicks.extend(false, [repo_path("a.rs")]);
+    source.set_index_clicks(Some(Arc::new(clicks)));
+    assert_eq!(panel.focused(&source).unwrap().mark.control, 0);
+    let source = changed_files(&["a.rs"], &["b.rs"]);
+    assert_eq!(panel.focused(&source).unwrap().mark.control, 1);
+    assert_eq!(panel.space(&source), Some(("stage", "b.rs".into())));
+}
+
+#[test]
+fn the_keyboard_returns_from_a_dialog_to_the_file_or_the_one_after_it() {
+    use cosmic::iced::advanced::widget::operation;
+
+    let source = changed_files(&[], &["a.rs", "b.rs"]);
+    let mut panel = PanelKeys::new();
+    panel.focus(&source, ChangeArea::Unstaged, "a.rs", 0);
+    let ask = |panel: &mut PanelKeys, source: &SourceControlModel| {
+        panel.modal_open = true;
+        // The dialog's own button takes the keyboard.
+        let mut focus = operation::focusable::focus::<()>(discard_cancel_id());
+        panel.show(source, Some(&mut focus), &[]);
+        assert!(panel.focused(source).is_none());
+        assert_eq!(panel.space(source), None);
+        panel.modal_open = false;
+    };
+    ask(&mut panel, &source);
+    assert_eq!(panel.space(&source), Some(("stage", "a.rs".into())));
+
+    ask(&mut panel, &source);
+    let source = changed_files(&[], &["b.rs"]);
+    assert_eq!(panel.space(&source), Some(("stage", "b.rs".into())));
+}
+
+#[test]
+fn the_focused_file_stays_in_view_as_the_staged_list_grows() {
+    let names = (0..40)
+        .map(|index| format!("src/f{index:02}.rs"))
+        .collect::<Vec<_>>();
+    let names = names.iter().map(String::as_str).collect::<Vec<_>>();
+    let at = |staged: usize| changed_files(&names[..staged], &names[staged..]);
+    let mut panel = PanelKeys::tree();
+    panel.height = 420.0;
+    let source = at(0);
+    panel.focus(&source, ChangeArea::Unstaged, names[0], 0);
+    for staged in 0..40 {
+        assert_eq!(
+            panel.space(&at(staged)),
+            Some(("stage", names[staged].to_owned()))
+        );
+        let next = at(staged + 1);
+        // One frame moves the keyboard and scrolls, the next lays that out.
+        panel.show(&next, None, &[]);
+        let row = panel.focused(&next).unwrap();
+        // The folder is pinned over the top row's height.
+        let covered = if row.mark.kind == crate::interaction::RowKind::Item {
+            row.bottom - row.top
+        } else {
+            0.0
+        };
+        assert!(
+            row.top >= covered - 0.5 && row.bottom <= row.view + 0.5,
+            "{staged}: {row:?}"
+        );
+    }
+
+    // Out of view to begin with, it is not what the reader is looking at, so
+    // the list stays where it is.
+    let mut panel = PanelKeys::tree();
+    panel.height = 420.0;
+    panel.focus(&at(0), ChangeArea::Unstaged, names[39], 0);
+    panel.space(&at(0));
+    panel.show(&at(1), None, &[]);
+    let row = panel.focused(&at(1)).unwrap();
+    assert!(row.top > row.view, "{row:?}");
 }
 
 #[test]

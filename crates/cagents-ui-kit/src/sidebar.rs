@@ -116,9 +116,9 @@ pub use worktree_panel::{
 };
 #[cfg(test)]
 use worktree_panel::{
-    PanelView, change_row_page, file_row_page, group_commands, history_notice, history_section,
-    push_label, row_commands, source_control_header, source_control_header_parts, upload_control,
-    visible_change_rows, visible_file_rows,
+    PanelView, change_row_mark, change_row_page, file_row_page, group_commands, history_notice,
+    history_section, push_label, row_commands, source_control_header, source_control_header_parts,
+    upload_control, visible_change_rows, visible_file_rows,
 };
 use worktree_panel::{
     compose_commit_message, fill_commit_draft_entry, grouped_count, tab_count_label,

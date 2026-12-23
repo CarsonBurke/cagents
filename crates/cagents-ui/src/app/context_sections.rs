@@ -813,10 +813,11 @@ impl Cagents {
         // sections that scroll, and none moves above it.
         let header = (blocks.first().map(|(section, _)| *section) == Some(Section::Environment))
             .then(|| blocks.remove(0).1);
+        let modal_free = !self.modal_is_open();
         let sections = crate::section_reorder::scrolled(
             header,
             blocks,
-            !self.modal_is_open(),
+            modal_free,
             move |section, before| {
                 Message::ContextSection(Action::Move {
                     card,
@@ -827,19 +828,22 @@ impl Cagents {
             // Arrow keys move between the card's rows, across its sections,
             // revealing a row through the scrollable.
             |sections| {
-                crate::interaction::overflow_fade_y(
-                    widget::scrollable(
-                        widget::container(sections)
-                            .padding(Padding::ZERO.bottom(space::XS))
-                            .width(Length::Fill),
-                    )
-                    .id(super::pane_inspector::card_sections_id(card))
-                    .direction(iced::widget::scrollable::Direction::Vertical(
-                        design::scrollbar(),
-                    ))
-                    .width(Length::Fill)
-                    .height(Length::Shrink),
-                    design::base,
+                crate::interaction::retain_row_focus(
+                    crate::interaction::overflow_fade_y(
+                        widget::scrollable(
+                            widget::container(sections)
+                                .padding(Padding::ZERO.bottom(space::XS))
+                                .width(Length::Fill),
+                        )
+                        .id(super::pane_inspector::card_sections_id(card))
+                        .direction(iced::widget::scrollable::Direction::Vertical(
+                            design::scrollbar(),
+                        ))
+                        .width(Length::Fill)
+                        .height(Length::Shrink),
+                        design::base,
+                    ),
+                    modal_free,
                 )
             },
         );
