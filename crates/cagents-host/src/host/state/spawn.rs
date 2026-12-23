@@ -709,7 +709,17 @@ pub(super) fn start_terminal_view_owned_reserved(
         // Existing actor attachment above and authenticated holder adoption
         // below keep their original ownership paths; neither spawns a recipe.
         if is_setup && !first_setup {
-            return Err(setup_start::interrupted());
+            // Another window's first start may be under way: this one waits
+            // to attach to it, as for any terminal.
+            return Err(if state.spawning.contains(&terminal_id) {
+                ProtocolError::new(
+                    ProtocolErrorCode::TerminalAlreadyExists,
+                    format!("terminal {terminal_id} already exists"),
+                    false,
+                )
+            } else {
+                setup_start::interrupted()
+            });
         }
         if let Some((_, predecessor)) = retry
             && (state.is_live(&predecessor.id)
