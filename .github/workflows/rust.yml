@@ -1,5 +1,8 @@
 name: Rust
 
+# scripts/land-pr reads the base from a run that replaced a cancelled one.
+run-name: ${{ github.base_ref && format('{0} (into {1})', github.event.pull_request.title, github.base_ref) }}
+
 # Builds, lints and tests the Rust lanes scripts/rust-ci covers: some for every
 # pull request that needs them, the longer ones when asked for. The other lanes,
 # and every measurement, still run on the build host.
