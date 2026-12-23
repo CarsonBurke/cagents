@@ -997,7 +997,7 @@ impl State {
             return ActionTask::none();
         }
         let (Some(cache), Some(target), Some(range)) =
-            (self.cache.clone(), &self.target, &self.range)
+            (self.cache.clone(), &self.target, self.range.clone())
         else {
             return ActionTask::none();
         };
@@ -1025,7 +1025,7 @@ impl State {
             key,
             viewer,
             pull_request,
-            range: range.clone(),
+            range,
             files: self
                 .files
                 .iter()
