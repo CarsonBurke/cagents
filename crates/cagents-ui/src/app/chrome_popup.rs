@@ -690,7 +690,7 @@ impl Cagents {
             Shows::Popup(Popup::Phone) => {
                 super::phone_ui::phone_popover_width() + 2.0 * crate::ui_controls::SCROLLING_FRAME
             }
-            Shows::Popup(Popup::Account(_)) => {
+            Shows::Popup(Popup::Accounts) => {
                 super::account_ui::account_popover_width()
                     + 2.0 * crate::ui_controls::SCROLLING_FRAME
             }
@@ -2060,11 +2060,7 @@ pub(super) mod tests {
     fn a_status_bar_popover_opens_above_its_control() {
         let control =
             iced::Rectangle::new(iced::Point::new(1500.0, 978.0), iced::Size::new(60.0, 20.0));
-        for popup in [
-            Popup::Device,
-            Popup::Phone,
-            Popup::Account(crate::agent::Provider::Claude),
-        ] {
+        for popup in [Popup::Device, Popup::Phone, Popup::Accounts] {
             let positioner = positioner(Shows::Popup(popup), control, 1.0, Some((320, 240)));
             assert_eq!(positioner.anchor, Anchor::Top, "{popup:?}");
             assert_eq!(positioner.gravity, Gravity::Top, "{popup:?}");

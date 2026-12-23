@@ -32,7 +32,7 @@ impl Cagents {
         self.sidebar_state
             .show_workspace_slots(self.slots_ui.installed);
         // Work that started under a resting pointer keeps the slot it
-        // joined In progress at.
+        // joined Working at.
         let compact = self.projects_sidebar_mode() == SidebarMode::Compact;
         self.sidebar_state.follow_list(&self.sidebar_model, compact);
         let focus = self.sidebar_focus();

@@ -21,7 +21,7 @@ before opening a device window. It does not expose a TCP daemon listener or copy
 provider credential files to your desktop.
 
 Use the current-device control at the bottom right of the status bar. Its menu
-lists **This device** and your saved devices, with a check beside the one this
+lists **This computer** and your saved devices, with a check beside the one this
 window works on. Choose **Connect to a device…** below the list to
 enter an SSH host alias and remote executable (by default
 `~/.local/bin/cagents`, where the installer links it), then **Save and switch
@@ -76,7 +76,10 @@ keeping local and remote clients open together.
 
 Beside the control, the status bar shows the window's device's processor,
 memory and disk use, each as a ring and a percentage, read on that device by
-its daemon. A figure turns amber at 80% and red at 90%. Processor use is
+its daemon. A figure is grey until it is high: amber at 80% and red at 90%,
+where the disk reads **Disk 92% full**. In a window narrower than 1200 pixels
+the bar shows only the high ones; the device menu always shows all three.
+Processor use is
 smoothed over a few seconds, and disk use is the file system holding the
 device user's home directory. Hover for cores and load average, memory and swap
 in gigabytes, and disk use of its capacity. A device that isn't reporting shows
@@ -296,7 +299,7 @@ an open-in-a-new-window button for opening a device alongside your current windo
 
 A switched window stays on its device: `cagents ui`, the desktop icon and a
 reopen after a cagents update bring it back connected to that device, until you
-switch it back to **This device**. This computer records which device each of
+switch it back to **This computer**. This computer records which device each of
 its windows shows in `window-devices.json` in its data directory. When the
 device takes more than two seconds to answer, a notice says cagents is
 connecting to it. When the window cannot reconnect, a screen says why, offers

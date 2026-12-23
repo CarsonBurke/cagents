@@ -259,6 +259,7 @@ enum EntryIdentity {
     ResumeConversation,
     Workboard,
     NextDecision,
+    NextFailed,
     Agents,
     MovePane(CardId, crate::model::ChannelId),
     SlotPane(slots::Pick, CardId),
@@ -288,6 +289,7 @@ impl EntryIdentity {
             Message::ResumeConversation(resume_ui::Action::Open) => Self::ResumeConversation,
             Message::Sidebar(SidebarAction::OpenWork) => Self::Workboard,
             Message::Sidebar(SidebarAction::NextDecision) => Self::NextDecision,
+            Message::Sidebar(SidebarAction::NextFailed) => Self::NextFailed,
             Message::AgentsUi(crate::agents_ui::Action::Open) => Self::Agents,
             Message::MovePaneToChannel { card, channel } => Self::MovePane(*card, *channel),
             Message::Slots(slots::Action::Choose { pick, card }) => Self::SlotPane(*pick, *card),
@@ -320,6 +322,7 @@ impl EntryIdentity {
             }
             (Self::Workboard, Message::Sidebar(SidebarAction::OpenWork)) => true,
             (Self::NextDecision, Message::Sidebar(SidebarAction::NextDecision)) => true,
+            (Self::NextFailed, Message::Sidebar(SidebarAction::NextFailed)) => true,
             (Self::Agents, Message::AgentsUi(crate::agents_ui::Action::Open)) => true,
             (Self::ResumeConversation, Message::ResumeConversation(resume_ui::Action::Open)) => {
                 true
@@ -469,6 +472,7 @@ enum RecentKey {
     ResumeConversation,
     OpenWork,
     NextDecision,
+    NextFailed,
     OpenAgents,
     SavedCommand(uuid::Uuid),
     NewSavedCommand,
@@ -496,6 +500,7 @@ impl RecentKey {
             Self::ResumeConversation => "command:resume_conversation".into(),
             Self::OpenWork => "command:open_work".into(),
             Self::NextDecision => "command:next_decision".into(),
+            Self::NextFailed => "command:next_failed".into(),
             Self::OpenAgents => "command:open_agents".into(),
             Self::SavedCommand(id) => format!("saved-command:{id}"),
             Self::NewSavedCommand => "command:new_saved_command".into(),
@@ -523,6 +528,7 @@ impl RecentKey {
             Message::ResumeConversation(resume_ui::Action::Open) => Some(Self::ResumeConversation),
             Message::Sidebar(SidebarAction::OpenWork) => Some(Self::OpenWork),
             Message::Sidebar(SidebarAction::NextDecision) => Some(Self::NextDecision),
+            Message::Sidebar(SidebarAction::NextFailed) => Some(Self::NextFailed),
             Message::AgentsUi(crate::agents_ui::Action::Open) => Some(Self::OpenAgents),
             Message::Palette(Action::SavedCommand(command_run::Action::Choose(id))) => {
                 Some(Self::SavedCommand(*id))
@@ -550,6 +556,7 @@ impl RecentKey {
                 "resume_conversation" => Some(Self::ResumeConversation),
                 "open_work" => Some(Self::OpenWork),
                 "next_decision" => Some(Self::NextDecision),
+                "next_failed" => Some(Self::NextFailed),
                 "open_agents" => Some(Self::OpenAgents),
                 "new_saved_command" => Some(Self::NewSavedCommand),
                 "manage_saved_commands" => Some(Self::ManageSavedCommands),
@@ -791,8 +798,16 @@ fn palette_row_style(selected: bool) -> cosmic::theme::Button {
 
 impl Cagents {
     pub(super) fn update_palette(&mut self, action: Action) -> Task<Message> {
-        // Every palette action is user input; none is a lifecycle completion.
-        if self.window_exit.update_prepared || self.window_exit.exit.is_some() {
+        // Every palette action is user input but the answers a command's run
+        // waits for, which must still settle it: the update may be called
+        // off.
+        let settles = matches!(
+            action,
+            Action::SavedCommand(
+                command_run::Action::Finished { .. } | command_run::Action::Reread { .. }
+            )
+        );
+        if !settles && (self.window_exit.update_prepared || self.window_exit.exit.is_some()) {
             return Task::none();
         }
         match action {
@@ -1205,6 +1220,13 @@ impl Cagents {
                 self.refuse_in_palette();
                 return Task::none();
             }
+        }
+        if matches!(message, Message::Sidebar(SidebarAction::NextFailed))
+            && self.sidebar_state.decisions().failed == 0
+        {
+            self.status = Some(TransientNotice::warning("No failed chats").answering_gesture());
+            self.refuse_in_palette();
+            return Task::none();
         }
         self.close_palette_after_command(entry_key(&message));
         let command = self.dispatch(message);
@@ -2331,6 +2353,11 @@ impl Cagents {
             )
         }));
         entries.push((
+            "Next failed chat".into(),
+            super::decision_inbox::failed_detail(self.sidebar_state.decisions()).into(),
+            Message::Sidebar(SidebarAction::NextFailed),
+        ));
+        entries.push((
             "Resume conversation".into(),
             "Search saved native chats".into(),
             Message::ResumeConversation(resume_ui::Action::Open),
@@ -2941,6 +2968,7 @@ impl Cagents {
             Message::ResumeConversation(_) => Icon::History,
             Message::Sidebar(SidebarAction::OpenWork) => Icon::Board,
             Message::Sidebar(SidebarAction::NextDecision) => Icon::Attention,
+            Message::Sidebar(SidebarAction::NextFailed) => Icon::Warning,
             Message::AgentsUi(crate::agents_ui::Action::Open) => Icon::Agent,
             Message::Repository(_) => Icon::Warning,
             Message::RunCommand(command) => command_icon(*command),

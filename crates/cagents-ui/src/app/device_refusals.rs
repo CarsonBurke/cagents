@@ -204,6 +204,7 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::OpenAutomations
         | A::OpenWork
         | A::NextDecision
+        | A::NextFailed
         | A::SetWorktreePanel { .. }
         | A::CancelDiscard
         | A::DismissDiscardUndo { .. }

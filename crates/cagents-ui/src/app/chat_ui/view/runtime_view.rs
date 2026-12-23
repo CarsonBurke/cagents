@@ -868,12 +868,22 @@ impl Runtime {
     /// How many waiting messages Send now would hand to the running turn:
     /// those the provider holds, where it can take them early, and not on
     /// their way back to the composer. Messages this app still holds, such
-    /// as follow-ups for a provider without a queue, cannot go early.
+    /// as follow-ups for a provider without a queue, cannot go early, unless
+    /// the turn was stopped and they wait for the reader.
     pub(in crate::app::chat_ui) fn send_now_count(&self) -> usize {
+        let held = if self.followups_wait_for_reader() {
+            self.followups
+                .iter()
+                .filter(|followup| !self.followup_sending(followup.id))
+                .count()
+        } else {
+            0
+        };
         if !self.snapshot.queue_can_go_early() {
-            return 0;
+            return held;
         }
-        self.snapshot
+        held + self
+            .snapshot
             .queued_messages
             .iter()
             .filter(|queued| {
@@ -884,10 +894,12 @@ impl Runtime {
             .count()
     }
 
-    /// Whether the provider holds what is queued for the reader, as a stop
-    /// or a refusal leaves it: no turn is running to send it when it ends.
+    /// Whether what is queued waits for the reader, as a stop or a refusal
+    /// leaves it: no turn is running to send it when it ends.
     pub(in crate::app::chat_ui) fn queue_held(&self) -> bool {
-        self.snapshot.capabilities.queue_holds && !self.snapshot.busy && self.send_now_count() > 0
+        (self.snapshot.capabilities.queue_holds || self.followups_wait_for_reader())
+            && !self.snapshot.busy
+            && self.send_now_count() > 0
     }
 
     /// Whether Send now can be asked for this moment: one already on its way
@@ -895,7 +907,8 @@ impl Runtime {
     /// the queue changes, and a turn being stopped takes nothing until it
     /// has.
     pub(in crate::app::chat_ui) fn can_send_now(&self) -> bool {
-        self.send_now_offered() && self.snapshot.send_now_askable()
+        self.send_now_offered()
+            && (self.snapshot.send_now_askable() || self.followups_wait_for_reader())
     }
 
     /// Whether the conversation can take what is queued at all: it is
@@ -1065,9 +1078,10 @@ impl Runtime {
         let tooltip: Cow<'_, str> = if transitioning {
             "Wait for the conversation to finish changing before sending queued messages.".into()
         } else if held {
+            let these = if one { "this one goes" } else { "these go" };
             format!(
-                "Send {it} to {provider} now, starting the next turn. A message you send goes \
-                 after {it}."
+                "Send {it} to {provider} now, starting the next turn. Or send another message, \
+                 and {these} with it."
             )
             .into()
         } else {

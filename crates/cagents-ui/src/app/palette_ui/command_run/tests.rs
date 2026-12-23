@@ -867,3 +867,177 @@ fn the_commands_shortcut_keeps_an_argument_being_typed() {
     let _ = app.update_palette(Palette::OpenCommands);
     assert!(app.palette.command_run.is_none());
 }
+
+/// What was typed for a run comes back until the run starts: after a refusal,
+/// after leaving to settle it, and when the answer comes to a closed palette.
+#[test]
+fn an_argument_is_kept_until_its_run_starts() {
+    use super::super::Action as Palette;
+    let ask = summary("Ask", Accepts::Nothing, Some("Question"));
+    let refused = || Response::Refused(RunError::NoEligibleAccount { earliest: None });
+    let started = || {
+        Response::Run(Box::new(RunOutcome::Started(crate::commands::RunSummary {
+            id: crate::model::RunId::new(),
+            agent: AgentId::new(),
+            provenance: crate::commands::CommandRun {
+                command: ask.id,
+                revision: 1,
+                hook: None,
+                cause_chain: Default::default(),
+            },
+            origin: crate::agent_execution::Origin::User,
+            subject: None,
+            input: None,
+            project: "/work/app".into(),
+            session: Session::Foreground,
+            routing: None,
+            accepted_ms: 1,
+            state: crate::agent_execution::State::Accepted,
+        })))
+    };
+    let mut app = app_with(vec![ask.clone()]);
+    let _ = app.update_palette(Palette::OpenCommands);
+    let _ = app.update_command_run(Action::Choose(ask.id));
+    let _ = app.update_command_run(Action::Input("why is CI red".into()));
+
+    // Back from the refusal is the question; only back from there drops it.
+    let _ = app.update_command_run(Action::Submit);
+    finish(&mut app, refused());
+    let account: AccountId = "claude/system".parse().unwrap();
+    let _ = app.update_command_run(Action::RunAnyway(account));
+    finish(&mut app, refused());
+    let _ = app.update_command_run(Action::Back);
+    assert!(matches!(flow(&app).stage, Stage::Asking(None)));
+    assert_eq!(flow(&app).input, "why is CI red");
+    assert_eq!(flow(&app).account, None, "chosen for the refused run");
+
+    // Looking at the accounts, as the refusal offers, keeps it.
+    let _ = app.update_command_run(Action::Submit);
+    finish(&mut app, refused());
+    let _ = app.update_command_run(Action::OpenAccounts);
+    assert!(!app.palette.is_open());
+    let _ = app.update_palette(Palette::OpenCommands);
+    assert!(matches!(flow(&app).stage, Stage::Asking(None)));
+    assert_eq!(flow(&app).input, "why is CI red");
+
+    // Closed while it starts, the answer decides whether it is kept.
+    let answer = |app: &mut Cagents, response| {
+        let _ = app.update_command_run(Action::Submit);
+        let key = flow(app).last.as_ref().unwrap().idempotency_key;
+        let _ = app.update_palette(Palette::Close);
+        let _ = app.update_command_run(Action::Finished {
+            key,
+            result: Arc::new(response),
+        });
+    };
+    answer(&mut app, Ok(refused()));
+    let _ = app.update_palette(Palette::OpenCommands);
+    assert!(matches!(flow(&app).stage, Stage::Asking(None)));
+    assert_eq!(flow(&app).input, "why is CI red");
+
+    // So does one closed while the changed command is read again.
+    let _ = app.update_command_run(Action::Submit);
+    finish(
+        &mut app,
+        Response::Refused(RunError::CommandChanged {
+            current_revision: 2,
+        }),
+    );
+    let _ = app.update_command_run(Action::RunUpdated(2));
+    let key = flow(&app).last.as_ref().unwrap().idempotency_key;
+    let _ = app.update_palette(Palette::Close);
+    let _ = app.update_command_run(Action::Reread {
+        key,
+        result: Arc::new(Err("late".into())),
+    });
+    let _ = app.update_palette(Palette::OpenCommands);
+    assert!(matches!(flow(&app).stage, Stage::Asking(None)));
+
+    // Refused for want of a project, it runs in the one opened for it.
+    let _ = app.update_command_run(Action::Submit);
+    finish(&mut app, Response::Refused(RunError::NoFocusedProject));
+    let _ = app.update_command_run(Action::OpenProject);
+    let aside = app.palette.run_aside.as_mut().expect("set aside");
+    aside.context.project = Some("/elsewhere".into());
+    let here = app.command_context();
+    let _ = app.update_palette(Palette::OpenCommands);
+    assert_eq!(flow(&app).input, "why is CI red");
+    assert_eq!(flow(&app).context, here);
+
+    // Nobody knows whether this one was recorded: run again as it is, it is
+    // the same request, and changed, it is another.
+    answer(&mut app, Err("the connection closed".into()));
+    let _ = app.update_palette(Palette::OpenCommands);
+    let sent = flow(&app).last.clone();
+    let _ = app.update_command_run(Action::Back);
+    let _ = app.update_command_run(Action::Submit);
+    assert_eq!(flow(&app).last, sent);
+    let key = sent.unwrap().idempotency_key;
+    let _ = app.update_command_run(Action::Finished {
+        key,
+        result: Arc::new(Err("the connection closed".into())),
+    });
+    let _ = app.update_command_run(Action::Back);
+    let _ = app.update_command_run(Action::Input("why is main red".into()));
+    let _ = app.update_command_run(Action::Submit);
+    assert_ne!(flow(&app).last.as_ref().unwrap().idempotency_key, key);
+    finish(&mut app, refused());
+    let _ = app.update_command_run(Action::Back);
+
+    // The answer settles it while an update is being prepared.
+    let _ = app.update_command_run(Action::Submit);
+    let key = flow(&app).last.as_ref().unwrap().idempotency_key;
+    app.window_exit.update_prepared = true;
+    let _ = app.update_palette(Palette::SavedCommand(Action::Finished {
+        key,
+        result: Arc::new(Ok(refused())),
+    }));
+    app.window_exit.update_prepared = false;
+    assert!(matches!(flow(&app).stage, Stage::Refused(_)));
+    let _ = app.update_command_run(Action::Back);
+
+    answer(&mut app, Err("the connection closed".into()));
+    let sent = app
+        .palette
+        .run_aside
+        .as_ref()
+        .and_then(|flow| flow.last.clone());
+    let _ = app.update_palette(Palette::OpenCommands);
+    let _ = app.update_command_run(Action::Retry);
+    assert_eq!(flow(&app).last, sent, "the same request, so it runs once");
+    finish(&mut app, started());
+    let _ = app.update_palette(Palette::Close);
+    let _ = app.update_palette(Palette::OpenCommands);
+    assert!(app.palette.command_run.is_none(), "it started");
+}
+
+/// A pull request filled in from one project is not carried to the project
+/// chosen after a refusal.
+#[test]
+fn a_filled_in_pull_request_stays_with_its_project() {
+    use super::super::Action as Palette;
+    let review = summary("Review", Accepts::PullRequest, Some("Focus"));
+    let mut app = app_with(vec![review.clone()]);
+    let mut flow_there = Flow::new(
+        Chosen::from_summary(&review),
+        Context {
+            project: Some("/work/closed".into()),
+            label: None,
+            pull_request: Some(42),
+        },
+    );
+    flow_there.input = "the parser".into();
+    flow_there.stage = Stage::Refused(RunError::ProjectClosed {
+        project: "/work/closed".into(),
+    });
+    flow_there.ask_again();
+    app.palette.run_aside = Some(flow_there);
+    let now = app.command_context();
+    let _ = app.update_palette(Palette::OpenCommands);
+    assert_eq!(flow(&app).input, "the parser");
+    assert_eq!(
+        flow(&app).subject,
+        Flow::first_subject(&Chosen::from_summary(&review), &now)
+    );
+    assert_ne!(flow(&app).subject, "42");
+}
