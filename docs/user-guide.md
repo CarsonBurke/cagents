@@ -1102,8 +1102,8 @@ the lines say; `Esc` clears it.
 
 The daemon keeps the last line each agent was asked and said, beside its other
 chat records on this computer, so the view reads the same after a restart. They
-go when you close the chat. An
-agent in a terminal shows its state and name only.
+go when you end the chat, or after 180 days for one that ended with its
+project, channel or worktree. An agent in a terminal shows its state and name only.
 
 ## Preparing a worktree (`.cagents/worktree.toml`)
 
