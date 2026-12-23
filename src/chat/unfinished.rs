@@ -51,11 +51,38 @@ pub struct Chat {
     pub fact: Fact,
 }
 
+impl Chat {
+    /// What identifies the fact a person is shown of this chat.
+    pub fn seen(&self) -> Seen {
+        Seen {
+            session: self.session,
+            kind: self.fact.kind.clone(),
+            at_ms: self.fact.at_ms,
+        }
+    }
+}
+
+/// The fact of a chat that a person saw when they said it is done. Their word
+/// can arrive late, as once the daemon is back, and the chat may have stopped
+/// again by then: that is another fact, which they have not seen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Seen {
+    pub session: TerminalId,
+    /// [`Fact::kind`]. A chat cut off after its turn failed can keep the time
+    /// of the failure.
+    pub kind: String,
+    /// [`Fact::at_ms`].
+    #[serde(default)]
+    pub at_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
     Read,
     /// The person says these chats are done. Their facts go until something
-    /// new happens; reading a chat never does this.
+    /// new happens; reading a chat never does this. This can't say which fact
+    /// the person saw, so a client sends it only to a daemon that predates
+    /// [`Seen`].
     Settle(Vec<TerminalId>),
 }
 

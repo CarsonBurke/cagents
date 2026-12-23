@@ -320,6 +320,45 @@ fn the_person_settles_what_was_left_but_not_what_is_at_work() {
     assert!(!chat.0.settle(&[chat.1.id]));
 }
 
+/// The person's word can reach the daemon late, as after it restarts. By then
+/// the chat may have failed again, which nobody has seen.
+#[test]
+fn only_the_failure_the_person_saw_is_settled() {
+    let seen = |chat: &Daemon| {
+        let fact = chat.0.entries[&chat.1.id].fact().unwrap();
+        [Seen {
+            session: chat.1.id,
+            kind: fact.kind,
+            at_ms: fact.at_ms,
+        }]
+    };
+    let mut chat = Daemon::new();
+    chat.works();
+    chat.fails();
+    chat.rests();
+    let first = seen(&chat);
+    chat.starts(2);
+    assert!(chat.0.failed(&chat.1, NOW + 1));
+    let mut chat = chat.restarts(&[]);
+    assert!(!chat.0.settle_seen(&first));
+    assert_eq!(chat.shown(), Some(("failed", None)));
+    let second = seen(&chat);
+    assert!(chat.0.settle_seen(&second));
+    assert_eq!(chat.shown(), None);
+
+    // What the failed turn left running was lost since, at the same time as
+    // far as the daemon knows.
+    let mut chat = Daemon::new();
+    chat.works();
+    chat.runs(&["Run host tests"]);
+    chat.fails();
+    let failure = seen(&chat);
+    let mut chat = chat.restarts(&[]);
+    assert_eq!(seen(&chat)[0].at_ms, failure[0].at_ms);
+    assert!(!chat.0.settle_seen(&failure));
+    assert_eq!(chat.shown().unwrap().0, "cut off");
+}
+
 /// A session listing still says the chat failed, so that the person settled
 /// it is remembered until it does something else.
 #[test]
@@ -584,7 +623,7 @@ fn the_latest_exchange_outlives_the_daemon() {
     assert_eq!(restarted.chats, first.chats);
 
     // It goes with the chat.
-    handle.closed(chat);
+    handle.closed(&[chat].into());
     drop(writer);
     let (handle, _writer) = Handle::at(&path).unwrap();
     assert!(handle.latest_since(Default::default()).chats.is_empty());
