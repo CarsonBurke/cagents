@@ -2572,7 +2572,7 @@ mod tests {
             );
         }
 
-        // An untitled one is named by its provider.
+        // One nothing named yet is a new chat.
         let (source, stopped) = saved(None);
         let event = failure_notice(&boot, &source, &stopped, "gone");
         assert!(
@@ -2580,7 +2580,7 @@ mod tests {
                 .content
                 .unwrap()
                 .conversation
-                .starts_with(crate::agent::Provider::Claude.chat_title())
+                .starts_with(crate::workspace_model::NEW_CHAT)
         );
     }
 
