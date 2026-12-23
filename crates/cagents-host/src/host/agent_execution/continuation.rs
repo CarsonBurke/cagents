@@ -1089,7 +1089,9 @@ impl Attempt<'_> {
                 until: Instant::now() + PATIENCE,
                 withdrawn: &withdrawn,
             }),
-            original.execution_environment(),
+            // As for any conversation the daemon opens by itself. The original's
+            // names the account it leaves.
+            Default::default(),
         );
         let failure = match recovered {
             Ok(ServerResponse::ChatAttached { session, .. }) => return Ok(session),
