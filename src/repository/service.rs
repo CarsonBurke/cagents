@@ -2580,7 +2580,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         if commit.is_some_and(|commit| *commit != local_oid) {
             return Ok(rejected(format!(
                 "{} has other commits than the ones shown",
-                request.branch
+                request.branch.as_str()
             )));
         }
         let refspec = push_refspec(&request.branch, commit, &destination);
