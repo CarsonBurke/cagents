@@ -142,8 +142,7 @@ impl Runtime {
                 again.clone(),
             ),
             Missing::NeedsResume => (
-                "Older messages load when the chat is resumed. They aren't searched."
-                    .to_owned(),
+                "Older messages load when the chat is resumed. They aren't searched.".to_owned(),
                 None,
             ),
             Missing::Older => (
