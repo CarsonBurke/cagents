@@ -383,7 +383,8 @@ impl Cagents {
                 } else {
                     None
                 };
-                let activity = runtime.observed_activity(handle.take_activity());
+                let (state, background) = handle.take_activity();
+                let activity = runtime.observed_activity(state);
                 runtime.follow_snapshot(activity.state);
                 let previous = std::mem::replace(&mut runtime.usage_limit, handle.limit());
                 let reported_limit =
@@ -407,7 +408,7 @@ impl Cagents {
                     &snapshot.requests,
                     hydrated,
                 );
-                self.observe_agent_activity_for_card(target.card, Some(activity));
+                self.observe_agent_status_for_card(target.card, Some(activity), background);
                 self.sync_decision_inbox_summary();
                 self.sidebar_state.set_card_limited(target.card, limited);
                 self.sidebar_state
@@ -482,12 +483,13 @@ impl Cagents {
                 Task::none()
             }
             Wake::Activity => {
-                let activity = runtime.observed_activity(handle.take_activity());
+                let (state, background) = handle.take_activity();
+                let activity = runtime.observed_activity(state);
                 runtime.follow_waiting(activity.state);
                 let session = runtime.session.clone();
                 self.decision_inbox.clear_disconnected(session.id);
                 self.commit_chat_session(target.card, session);
-                self.observe_agent_activity_for_card(target.card, Some(activity));
+                self.observe_agent_status_for_card(target.card, Some(activity), background);
                 self.sync_decision_inbox_summary();
                 self.trim_warm_chats();
                 Task::none()
@@ -627,12 +629,11 @@ impl Cagents {
         {
             return self.send_on_automatic_account(target, account, generation, revision, mode);
         }
-        if workspace_admitted && self.automatic_chat_source(target, mode).is_some() {
-            return self.decline_send(
-                target,
-                SendRefusal::AccountUnavailable,
-                "No other account has confirmed usage available. Your message is kept.",
-            );
+        if workspace_admitted
+            && let Some((current, runtime)) = self.automatic_chat_source(target, mode)
+        {
+            let note = self.no_alternate_note(&current, runtime.chosen_model().id);
+            return self.decline_send(target, SendRefusal::AccountUnavailable, note);
         }
         let held_for_update = self.chat_held_for_update(target);
         let Some(runtime) = self.chat_runtime_mut(target) else {

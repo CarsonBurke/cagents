@@ -199,10 +199,20 @@ impl From<Icon> for Handle {
 /// An informative glyph with the same resting ink as an inactive navigation
 /// row. Use this outside buttons, where no control style supplies icon color.
 pub fn passive_icon<'a, Message: 'a>(icon: impl Into<Handle>, size: u16) -> Element<'a, Message> {
+    tinted_icon(icon, size, crate::design::muted_icon_color)
+}
+
+/// [`passive_icon`] in `color`, for one that carries a state on a neutral
+/// surface.
+pub fn tinted_icon<'a, Message: 'a>(
+    icon: impl Into<Handle>,
+    size: u16,
+    color: fn(&cosmic::Theme) -> cosmic::iced::Color,
+) -> Element<'a, Message> {
     widget::container(widget::icon(icon.into()).size(size))
-        .class(cosmic::theme::Container::custom(|theme| {
+        .class(cosmic::theme::Container::custom(move |theme| {
             widget::container::Style {
-                icon_color: Some(crate::design::muted_icon_color(theme)),
+                icon_color: Some(color(theme)),
                 ..Default::default()
             }
         }))

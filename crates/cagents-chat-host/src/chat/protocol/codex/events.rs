@@ -257,6 +257,10 @@ impl Codex {
                 if matches!(pending, Pending::SideSource { .. }) {
                     return Ok(step);
                 }
+                if matches!(pending, Pending::Terminals) {
+                    self.terminals_listed(None, &mut step)?;
+                    return Ok(step);
+                }
                 if matches!(pending, Pending::Prediction) {
                     if error["code"].as_i64() == Some(-32601) {
                         self.predictions_unsupported = true;
@@ -535,6 +539,9 @@ impl Codex {
                         }
                     } else {
                         self.history(&mut step, None)?;
+                    }
+                    if !fresh && self.terminals.joined_server {
+                        self.list_terminals(&mut step)?;
                     }
                     self.finish_setup(&mut step);
                 }
@@ -1205,6 +1212,7 @@ impl Codex {
                 }
                 // The child's own turn completion reports how it ended.
                 Pending::ChildUnsubscribe(_) | Pending::StopChild(_) | Pending::Prediction => {}
+                Pending::Terminals => self.terminals_listed(Some(result), &mut step)?,
                 Pending::SideQuestion { id, .. } => {
                     let answer = match result["text"].as_str().map(str::trim) {
                         Some(text) if !text.is_empty() => chat::SideAnswer::answered(id, text),
@@ -1701,8 +1709,9 @@ impl Codex {
                 if current {
                     if method == "turn/completed" {
                         // A call the turn ended without finishing, as a stop
-                        // leaves one, ran no further than the turn did.
-                        self.stop_active_items(&mut step);
+                        // leaves one, ran no further than the turn did, save
+                        // for the commands it left in the background.
+                        self.end_turn_items(turn["status"] != "completed", &mut step);
                     }
                     step.events.push(Event::Status {
                         busy: self.activity.is_busy(),
@@ -1821,6 +1830,9 @@ impl Codex {
                 };
                 if done {
                     self.note_file_change(string(params, "turnId")?, &params["item"], &mut step);
+                    if params["item"]["type"] == "commandExecution" {
+                        self.terminal_ended(string(&params["item"], "id")?, &mut step);
+                    }
                 }
                 for item in parsed {
                     if done {

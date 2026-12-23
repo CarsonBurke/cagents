@@ -886,18 +886,18 @@ impl Consent {
         self.conversations
     }
 
-    /// The agents among its panes that `state` shows in the middle of a turn,
-    /// working or waiting for the person. Read as the confirmation is drawn:
+    /// The agents among its panes that `state` shows in the middle of what
+    /// they were asked, waiting for the person or their own background work
+    /// included. Read as the confirmation is drawn:
     /// one can start or finish while it is open.
     pub(super) fn working_agents(&self, state: &crate::sidebar::SidebarState) -> Vec<CardId> {
         self.panes
             .iter()
             .map(|(card, _)| *card)
             .filter(|card| {
-                state.card_activity(*card).is_some_and(|activity| {
-                    activity.state == crate::agent::ActivityState::Working
-                        || activity.state.waits_on_user()
-                })
+                state
+                    .card_activity(*card)
+                    .is_some_and(|activity| activity.state.is_unfinished())
             })
             .collect()
     }
@@ -1049,6 +1049,74 @@ impl Cagents {
                 card.existence.is_open() && matches!(card.kind, CardKind::Chat(_))
             })
         })
+    }
+
+    /// The conversation that opening channel `id` goes to instead of `front`:
+    /// a pane that holds no conversation of its own, as a shell, a page or a
+    /// sign-in does. `None` where `front` is a conversation, or the channel
+    /// shows none.
+    fn chat_behind(&self, id: ChannelId, front: Option<CardId>) -> Option<CardId> {
+        let front = front?;
+        let state = self.card_state(front)?;
+        let converses = match &state.kind {
+            CardKind::Chat(_) => true,
+            CardKind::Terminal(_) if self.card_signs_in_to(front).is_some() => false,
+            // An agent the reader started in a shell is one too.
+            CardKind::Terminal(session) => {
+                crate::agent::Provider::recognize_launch(&session.launch).is_some()
+                    || self.sidebar_state.card_activity(front).is_some()
+            }
+            _ => false,
+        };
+        if converses {
+            return None;
+        }
+        let channel = self
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.id == id)?;
+        let there = |chat: &CardId| {
+            self.workspace.order().any(|card| card == *chat) && !self.closes_out_of_sight(*chat)
+        };
+        // The one they came from, which needn't be the channel's first.
+        let came_from = self
+            .workspace
+            .arrived_from(front)
+            .filter(|card| self.is_chat_card(*card));
+        [self.sign_in_origin_chat(front), came_from]
+            .into_iter()
+            .flatten()
+            .find(|chat| channel.cards.contains(chat))
+            .or_else(|| self.channel_primary_chat(channel))
+            .filter(there)
+    }
+
+    /// Has channel `id` open on its conversation rather than on a finished
+    /// sign-in left in front of it, which is an errand and not where the
+    /// reader was. One still running is what they come back to.
+    fn set_aside_sign_in(&mut self, id: ChannelId) {
+        let Some(index) = self
+            .durable
+            .channels
+            .iter()
+            .position(|channel| channel.id == id)
+        else {
+            return;
+        };
+        let channel = &self.durable.channels[index];
+        let Some(sign_in) = channel.focused.filter(|card| {
+            self.card_signs_in_to(*card).is_some() && self.ended_terminal(*card).is_some()
+        }) else {
+            return;
+        };
+        let chat = self
+            .sign_in_started_in(sign_in)
+            .filter(|chat| channel.cards.contains(chat) && self.is_chat_card(*chat))
+            .or_else(|| self.channel_primary_chat(channel));
+        if let Some(chat) = chat {
+            Arc::make_mut(&mut self.durable).channels[index].focused = Some(chat);
+        }
     }
 
     /// Shows channel `id` with a default pane when it holds none, recording
@@ -1273,6 +1341,16 @@ impl Cagents {
             // nothing, and this refuses anything that raced it.
             Action::Open(id) if self.channel_ui.is_deleting(id) => Task::none(),
             Action::Open(id) => {
+                let shown = self.durable.active_channel == Some(id) && !self.slots_shown();
+                // The row is the conversation's, so choosing it while a pane
+                // that only stands beside that conversation is in front goes
+                // to the conversation.
+                if shown && let Some(chat) = self.chat_behind(id, self.remembered_focus()) {
+                    return self.choose_workspace_card(chat);
+                }
+                if !shown {
+                    self.set_aside_sign_in(id);
+                }
                 // Going to the channel already open goes back to the pane
                 // last chosen there, not one the pointer crossed on its way
                 // to the sidebar. Callers going to a pane of their own focus
@@ -3650,6 +3728,7 @@ impl Cagents {
                 let mut members = sidebar::ChannelMembers::default();
                 let mut schedules = Vec::new();
                 let mut unfinished = Vec::new();
+                let mut backgrounds = Vec::new();
                 let mut notification_preview: Option<&super::notification_ui::Preview> = None;
                 let mut session_channel_title = None;
                 let panes = match &active_order {
@@ -3694,6 +3773,7 @@ impl Cagents {
                         chats += 1;
                     }
                     unfinished.extend(self.notification_ui.unfinished.fact(card));
+                    backgrounds.extend(state.card_background(*id));
                     let attention = state.card_attention(*id);
                     // Only a chat's connection reports a schedule, so one
                     // left from a chat since handed to a terminal is stale.
@@ -3769,6 +3849,7 @@ impl Cagents {
                 let activity = attention.activity();
                 let unread = attention.unread != 0;
                 let unfinished = sidebar::Unfinished::of(unfinished);
+                let background = sidebar::background_line(backgrounds, now);
                 let scheduled =
                     super::chat_ui::schedule_row_headline(schedules.iter().copied(), now);
                 if let Some(at) = schedules
@@ -3834,6 +3915,7 @@ impl Cagents {
                         && row.notification_preview.as_ref() == notification_preview
                         && row.scheduled == scheduled
                         && row.unfinished == unfinished
+                        && row.background == background
                         && row.branch.as_deref() == branch
                 });
                 if !unchanged {
@@ -3862,6 +3944,7 @@ impl Cagents {
                         .with_notification_preview(notification_preview.cloned())
                         .with_scheduled(scheduled)
                         .with_unfinished(unfinished)
+                        .with_background(background)
                         .with_branch(branch.map(str::to_owned));
                     changed_rows.push((position, index, row));
                 }
@@ -3895,7 +3978,8 @@ impl Cagents {
 
 impl Cagents {
     /// What the rows outside the channels say of the scheduled chats they
-    /// show, and of what stopped ones left unfinished, as a channel's row
+    /// show, of what resting ones left running and of what stopped ones left
+    /// unfinished, as a channel's row
     /// says of its own: a worktree's or checkout's, a pane's, and a folded
     /// header's. Where a chat shows depends on the pane checkouts and
     /// attention owners the worktree pass derives after the channels', so
@@ -3931,6 +4015,15 @@ impl Cagents {
             .filter_map(|(row, facts)| Some((row, sidebar::Unfinished::of(facts)?)))
             .collect();
         self.sidebar_state.set_row_unfinished(unfinished);
+        let backgrounds = self
+            .sidebar_state
+            .background_rows(&self.durable, &self.sidebar_model.projects)
+            .into_iter()
+            .filter_map(|(row, agents)| {
+                Some((row, Arc::from(sidebar::background_line(agents, now)?)))
+            })
+            .collect();
+        self.sidebar_state.set_row_backgrounds(backgrounds);
     }
 
     /// Folds attention into the rows the sidebar draws: counts first, then

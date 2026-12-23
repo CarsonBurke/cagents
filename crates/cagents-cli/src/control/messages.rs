@@ -921,6 +921,7 @@ mod tests {
                     cache: None,
                     context: None,
                     request: None,
+                    background: None,
                 }),
                 taken: None,
             },

@@ -1,4 +1,4 @@
-//! Account usage and the account a chat starts on.
+//! Account usage and models, and the account a chat starts on.
 
 use super::*;
 use crate::device_service;
@@ -84,6 +84,62 @@ pub(super) fn routing_usage(
         crate::host::account_refresh::run_foreground(host, probe::run_for_routing(account, cache))?;
     let encoded = serde_json::to_string(&outcome).map_err(|error| invalid(error.to_string()))?;
     reply::<RoutingUsage>(frame, proof, encoded, Vec::new())
+}
+
+/// The models the asked accounts list now, without those that can't say.
+pub(super) fn models(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::{
+        account::{Account, cache::Cache, home::Homes, registry::Store},
+        agent::Provider,
+    };
+
+    let request = payload::<AccountModels>(frame)?;
+    let gate = control_gate(host);
+    let shared = gate.try_shared().ok_or_else(control_gate::busy)?;
+    admit_shared_request(
+        host,
+        client_id,
+        &ClientRequest::DeviceOperation {
+            operation: device_service::Operation::AccountsRead,
+        },
+    )?;
+    let invalid = |message| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false);
+    let registry = Store::installation()
+        .ok_or_else(|| invalid("The account registry is unavailable".into()))?
+        .load()
+        .map_err(|error| invalid(error.to_string()))?;
+    if registry.is_newer() {
+        return Err(invalid(
+            "The account registry needs a newer cagents version".into(),
+        ));
+    }
+    // An account being added or removed is only left out: the others
+    // still list their models.
+    let accounts = registry
+        .accounts(Homes::installation().as_ref())
+        .into_iter()
+        // Omp's own sign-ins are no account of the registry's.
+        .chain(std::iter::once(Account::system(Provider::Omp)))
+        .filter(|account| {
+            !account.is_brokered()
+                && request.accounts.contains(&account.id())
+                && crate::host::account_lifecycle::ensure_paths(host, account.resolved_home())
+                    .is_ok()
+        })
+        .collect();
+    // As for a usage read, nothing waits while the CLIs answer.
+    drop(shared);
+    let listed = crate::host::account_refresh::run_foreground(
+        host,
+        crate::host::account_refresh::list_models(accounts, Cache::installation()),
+    )?;
+    let encoded = serde_json::to_string(&listed).map_err(|error| invalid(error.to_string()))?;
+    reply::<AccountModels>(frame, proof, encoded, Vec::new())
 }
 
 pub(super) fn route_chat(

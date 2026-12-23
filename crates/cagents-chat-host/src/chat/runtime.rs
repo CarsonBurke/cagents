@@ -10,7 +10,7 @@ use super::{
     },
 };
 use crate::account::LiveReport;
-use crate::agent::ActivityState;
+use crate::agent::{ActivityState, background::Background};
 use crate::agent_execution::mailbox::{ReceiptLookup, Recognizer as MailboxRecognizer};
 use crate::daemon::owned_children::DetachedWork;
 #[cfg(all(test, target_os = "linux"))]
@@ -518,6 +518,11 @@ pub enum Update {
     Activity {
         state: ActivityState,
         generation: u64,
+        /// What goes on for an agent that does nothing itself; see
+        /// [`super::Snapshot::background`]. A retained helper's is read from
+        /// its resident metadata, so this never crosses its wire.
+        #[serde(skip)]
+        background: Option<Background>,
     },
     /// The provider began taking prompts, which leaves activity unchanged.
     Ready,
@@ -1112,6 +1117,8 @@ struct Actor {
     login_probe: Option<login_probe::Probe>,
     dirty: bool,
     activity: ActivityState,
+    /// What was last published beside `activity`.
+    background: Option<Background>,
     /// Whether the provider was taking prompts when activity was last published.
     ready: bool,
     prompt_available: bool,
@@ -1367,18 +1374,13 @@ impl TurnAttention {
     }
 
     fn finish(&self, state: &mut Snapshot, at: Option<u64>) -> bool {
-        let activity = state.activity();
-        if activity == ActivityState::Working || activity.waits_on_user() {
+        if !state.exited && !state.has_finished() {
             // Providers can announce a background task in a later frame than
             // the parent's settlement. Its eventual finish must replace the
             // earlier idle time, rather than merely reveal it again.
             return state.finished_at.take().is_some();
         }
-        if self.started
-            && self.settled
-            && state.activity() == ActivityState::Idle
-            && state.finished_at.is_none()
-        {
+        if self.started && self.settled && state.has_finished() && state.finished_at.is_none() {
             state.finished_at = at;
             return at.is_some();
         }

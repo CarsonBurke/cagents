@@ -15,10 +15,7 @@ use std::{
     ffi::{CString, OsStr, OsString},
     fs::{File, Metadata},
     io::{self, Read, Write},
-    os::{
-        fd::AsRawFd,
-        unix::{ffi::OsStrExt, fs::MetadataExt},
-    },
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::Path,
     sync::Arc,
     time::{Duration, SystemTime},
@@ -39,6 +36,7 @@ const ASIDE: &str = "replaced-";
 /// What a batch holds besides one entry for each path.
 const RECORDS: usize = 3;
 /// More copies than this are flushed together rather than one by one.
+#[cfg(target_os = "linux")]
 const FLUSH_TOGETHER: usize = 64;
 
 pub(super) struct Store {
@@ -568,6 +566,7 @@ impl Batch {
     fn flush(&self, positions: impl ExactSizeIterator<Item = usize>) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         if positions.len() > FLUSH_TOGETHER {
+            use std::os::fd::AsRawFd;
             let directory = File::open(self.directory.path())?;
             // SAFETY: the descriptor stays open through the call.
             return match unsafe { libc::syncfs(directory.as_raw_fd()) } {
