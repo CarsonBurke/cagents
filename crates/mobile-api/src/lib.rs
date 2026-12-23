@@ -1161,6 +1161,12 @@ pub struct Session {
     /// What a `waiting` session waits for, when its provider says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_for: Option<WaitingFor>,
+    /// What the agent left running while it does nothing itself, in words
+    /// for a person: `Waiting for a background command: cargo build`.
+    /// `activity` is `working` while its own work waits for that, and `idle`
+    /// once it finished otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<String>,
     /// What a `waiting` session's request asks, when the computer can say
     /// in a line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1412,6 +1418,9 @@ pub struct ConversationState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub activity: Activity,
+    /// What the agent left running, as [`Session::background`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<String>,
     /// A turn is running.
     pub busy: bool,
     /// The provider takes messages now.

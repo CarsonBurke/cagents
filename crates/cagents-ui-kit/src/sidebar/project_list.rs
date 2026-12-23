@@ -1549,6 +1549,8 @@ pub(super) struct ProjectIdentityDetails<'a> {
     /// name says its own.
     attention: AttentionSummary,
     unfinished: Option<&'a Unfinished>,
+    /// What the chats it speaks for left running.
+    background: Option<&'a str>,
 }
 
 /// A project header's identity row: its icon and its name, across the whole
@@ -1592,6 +1594,10 @@ pub(super) fn project_identity_row(
         name.push_str(", ");
         name.push_str(&left.described);
     }
+    if let Some(background) = details.background {
+        name.push_str(", ");
+        name.push_str(background);
+    }
     if let Some(scheduled) = details.scheduled {
         name.push_str(", ");
         name.push_str(&scheduled_line(scheduled));
@@ -1611,9 +1617,14 @@ pub(super) fn project_identity_row(
     } else {
         project.folder().display().to_string()
     };
-    if let Some(left) = details.unfinished {
+    for line in details
+        .unfinished
+        .map(|left| &*left.described)
+        .into_iter()
+        .chain(details.background)
+    {
         tip.push('\n');
-        tip.push_str(&left.described);
+        tip.push_str(line);
     }
     grid.mount(crate::interaction::tooltip(control, tip))
 }
@@ -2126,6 +2137,7 @@ pub(super) fn worktree_group_row(
     // Folded, the row speaks for the linked worktrees' rows, loop marks too.
     let folded = (!expanded).then_some(ChatRow::Worktrees(project.id));
     let unfinished = folded.and_then(|row| nav.row_unfinished(row));
+    let background = folded.and_then(|row| nav.row_background(row));
     let scheduled = folded.and_then(|row| nav.row_schedule(row));
     let mut name = format!(
         "{} Worktrees ({count}){}",
@@ -2139,6 +2151,10 @@ pub(super) fn worktree_group_row(
     if let Some(left) = unfinished {
         name.push_str(", ");
         name.push_str(&left.described);
+    }
+    if let Some(background) = background {
+        name.push_str(", ");
+        name.push_str(background);
     }
     if let Some(scheduled) = scheduled {
         name.push_str(", ");
@@ -2388,6 +2404,7 @@ pub(super) fn project_view<'a>(
         None
     };
     let unfinished = speaks_for.and_then(|row| nav.row_unfinished(row));
+    let background = speaks_for.and_then(|row| nav.row_background(row));
     let scheduled = speaks_for
         .and_then(|row| nav.row_schedule(row))
         .filter(|_| header_attention.state().is_none());
@@ -2414,6 +2431,7 @@ pub(super) fn project_view<'a>(
             scheduled,
             attention: header_attention,
             unfinished,
+            background,
         },
     );
 
@@ -2655,9 +2673,11 @@ pub(super) fn compact_project_identity(
     modal_open: bool,
     nav: &NavigationListState,
     badge: Option<AttentionSummary>,
-    unfinished: Option<&Unfinished>,
-    scheduled: Option<&str>,
+    speaks_for: Option<ChatRow>,
 ) -> Element<'static, SidebarAction> {
+    let unfinished = speaks_for.and_then(|row| nav.row_unfinished(row));
+    let background = speaks_for.and_then(|row| nav.row_background(row));
+    let scheduled = speaks_for.and_then(|row| nav.row_schedule(row));
     let (initials, color) = project_identity(&project.name);
     let chip = rail::project_chip(project.avatar.as_ref(), initials, color, false);
     let news = nav.project_attention(project.id).description();
@@ -2706,6 +2726,7 @@ pub(super) fn compact_project_identity(
     for line in unfinished
         .map(|left| left.described.to_string())
         .into_iter()
+        .chain(background.map(str::to_owned))
         .chain(scheduled.map(scheduled_line))
     {
         description.push('\n');
@@ -2864,15 +2885,7 @@ fn compact_project<'a>(
         None
     };
     let header = context_controls_with_display(
-        compact_project_identity(
-            entity,
-            selected,
-            modal_open,
-            nav,
-            badge,
-            speaks_for.and_then(|row| nav.row_unfinished(row)),
-            speaks_for.and_then(|row| nav.row_schedule(row)),
-        ),
+        compact_project_identity(entity, selected, modal_open, nav, badge, speaks_for),
         entity.id,
         None,
         modal_open,
@@ -2993,7 +3006,8 @@ impl Listing {
 }
 
 /// A row outside the channels that speaks for chats: that its idle ones will
-/// run again by themselves, and what its stopped ones left unfinished. See
+/// run again by themselves, what its resting ones left running, and what its
+/// stopped ones left unfinished. See
 /// [`SidebarState::chat_rows`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ChatRow {
@@ -3018,6 +3032,8 @@ pub(super) struct WorktreeRowState {
     pub(super) scheduled: Option<Arc<str>>,
     /// What its stopped chats left unfinished.
     pub(super) unfinished: Option<Unfinished>,
+    /// What its chats left running while they do nothing themselves.
+    pub(super) background: Option<Arc<str>>,
 }
 
 impl WorktreeRowState {
@@ -3759,11 +3775,13 @@ fn with_unfinished(
 }
 
 /// The news a row draws beside `words`, which say how the run ended where
-/// its news only says that is unknown.
+/// its news only says that is unknown, and which matter more than what
+/// another agent left running.
 fn beside_unfinished(attention: AttentionSummary, words: Option<&str>) -> AttentionSummary {
     match words {
         Some(_) => AttentionSummary {
             unconfirmed: 0,
+            background: 0,
             ..attention
         },
         None => attention,
@@ -3789,6 +3807,7 @@ pub(super) fn card_view(
     let shown = nav.shown_attention(card.attention);
     let scheduled = nav.row_schedule(ChatRow::Card(card.id));
     let unfinished = nav.row_unfinished(ChatRow::Card(card.id));
+    let background = nav.row_background(ChatRow::Card(card.id));
     let content = if compact {
         grid.rail(
             glyph,
@@ -3818,8 +3837,9 @@ pub(super) fn card_view(
         format!(", {}", scheduled_line(scheduled))
     });
     let left = unfinished.map_or_else(String::new, |left| format!(", {}", left.described));
+    let running = background.map_or_else(String::new, |background| format!(", {background}"));
     let name = format!(
-        "Open pane {}{place}{news}{left}{schedule}{}",
+        "Open pane {}{place}{news}{left}{running}{schedule}{}",
         card.title,
         listing.accessible_suffix()
     );
@@ -3835,6 +3855,10 @@ pub(super) fn card_view(
     if let Some(left) = unfinished {
         tip.push('\n');
         tip.push_str(&left.described);
+    }
+    if let Some(background) = background {
+        tip.push('\n');
+        tip.push_str(background);
     }
     if let Some(scheduled) = scheduled {
         tip.push('\n');
@@ -4407,6 +4431,7 @@ pub(super) fn worktree_accessible_name(
         has_panes,
         scheduled,
         unfinished,
+        background,
         ..
     }: &WorktreeRowState,
 ) -> Cow<'static, str> {
@@ -4426,6 +4451,10 @@ pub(super) fn worktree_accessible_name(
     if let Some(left) = unfinished {
         name.push_str(", ");
         name.push_str(&left.described);
+    }
+    if let Some(background) = background {
+        name.push_str(", ");
+        name.push_str(background);
     }
     if let Some(scheduled) = scheduled {
         name.push_str(", ");
@@ -4645,6 +4674,7 @@ pub(super) fn worktree_view(
             .as_ref()
             .map(|left| left.described.to_string())
             .into_iter()
+            .chain(row_state.background.as_deref().map(str::to_owned))
             .chain(scheduled.map(scheduled_line))
         {
             let tooltip = tooltip.to_mut();

@@ -2309,6 +2309,15 @@ fn a_turn_without_an_outcome_reads_as_unknown_not_finished() {
     );
     assert!(runtime.unknown_outcome_notice().is_none());
     assert_eq!(runtime.closing().map(|(.., again)| again), Some(None));
+    // What it left running is said beside that, not instead of it.
+    let server = crate::agent::background::Task::new(None, "npm run dev", true);
+    Arc::make_mut(&mut runtime.snapshot).left_running =
+        crate::agent::background::Tasks::new([server]);
+    assert_eq!(
+        runtime.closing_caption().map(|(caption, _)| caption),
+        Some("Finished 5 min ago".into())
+    );
+    Arc::make_mut(&mut runtime.snapshot).left_running = Default::default();
     // A chat that runs again by itself says so, and the same reading offers
     // its inline `"runs again at …"` words as a direct control to Scheduled.
     Arc::make_mut(&mut runtime.snapshot).schedule = chat::Schedule {

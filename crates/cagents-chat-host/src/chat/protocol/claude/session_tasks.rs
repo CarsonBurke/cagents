@@ -110,11 +110,44 @@ impl Claude {
 
     /// Remember which call a background shell task belongs to.
     pub(super) fn command_task_call(&mut self, task: &str, tool: &str) {
+        self.level_tasks_due = true;
         self.command_task_calls.retain(|(known, _)| known != task);
         self.command_task_calls
             .push_back((task.to_owned(), tool.to_owned()));
         if self.command_task_calls.len() > MAX_TOOLS {
             self.command_task_calls.pop_front();
+        }
+    }
+
+    /// Reports what runs in the background besides agents, once that
+    /// changes. Only the level says so: a task whose end went unseen leaves
+    /// it all the same, so nothing is said to run after it stopped.
+    pub(super) fn publish_level_tasks(&mut self, step: &mut Step) {
+        if !std::mem::take(&mut self.level_tasks_due) {
+            return;
+        }
+        let tasks = self.level_tasks.iter().map(|(id, task)| Task {
+            item: self
+                .command_task_calls
+                .iter()
+                .find(|(known, _)| known == id)
+                .map(|(_, tool)| tool.clone()),
+            ..task.clone()
+        });
+        let tasks = Tasks::new(tasks);
+        if tasks != self.published_tasks {
+            self.published_tasks = tasks.clone();
+            step.events.push(Event::LeftRunning(tasks));
+        }
+        let commands = self
+            .level_tasks
+            .iter()
+            .filter(|(_, task)| task.command)
+            .map(|(_, task)| task.label.clone())
+            .collect::<Vec<_>>();
+        if commands != self.published_commands {
+            self.published_commands.clone_from(&commands);
+            step.events.push(Event::BackgroundCommands(commands));
         }
     }
 
@@ -152,11 +185,19 @@ impl Claude {
             .clone()
             .filter_map(|task| task["parent_task_id"].as_str())
             .collect::<HashSet<_>>();
-        self.background_commands = activity
+        self.level_tasks = activity
             .clone()
-            .filter(|task| string(task, "task_type") == "local_bash")
-            .map(|task| chat::short_name([string(task, "description")]).unwrap_or_default())
+            .filter(|task| task["task_type"] != "local_agent")
+            .filter_map(|task| {
+                let command = task["task_type"] == "local_bash";
+                let label = task["description"].as_str().unwrap_or_default();
+                Some((
+                    task["task_id"].as_str()?.to_owned(),
+                    Task::new(None, label, command),
+                ))
+            })
             .collect();
+        self.level_tasks_due = true;
         self.level_activity = activity
             .filter_map(|task| task["task_id"].as_str())
             .map(str::to_owned)

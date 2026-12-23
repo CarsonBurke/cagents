@@ -1030,6 +1030,7 @@ pub(super) mod tests {
             provider: Some(Provider::Claude),
             title: Some("Rounding tiles".to_owned()),
             state: ActivityState::Working,
+            background: None,
         }];
         let mut reviewed = branch("atlas", "feat/labels", "wip", 2);
         reviewed.summary = Some("Labels stay upright while the map turns.".to_owned());

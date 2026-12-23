@@ -1086,9 +1086,11 @@ impl Cagents {
             let provider = runtime.session.launch.provider;
             let hydrated = runtime.is_hydrated_live();
             let updated_requests = runtime.snapshot_requests().to_vec();
-            self.observe_agent_activity_for_card(
+            let (state, background) = (live.activity(), live.background());
+            self.observe_agent_status_for_card(
                 target.card,
-                Some(crate::agent::Activity::new(provider, live.activity())),
+                Some(crate::agent::Activity::new(provider, state)),
+                background,
             );
             self.decision_inbox.note_requests_observed(
                 submission.session,
@@ -1225,11 +1227,9 @@ mod tests {
         handle.publish_delta_snapshot_for_test(next);
         handle.observe_activity_for_test(next_activity);
         app.chat_runtime_mut(target).unwrap().refresh();
-        let activity = app
-            .chat_runtime(target)
-            .unwrap()
-            .observed_activity(handle.take_activity());
-        app.observe_agent_activity_for_card(card, Some(activity));
+        let (state, background) = handle.take_activity();
+        let activity = app.chat_runtime(target).unwrap().observed_activity(state);
+        app.observe_agent_status_for_card(card, Some(activity), background);
         app.sync_decision_inbox_summary();
     }
 

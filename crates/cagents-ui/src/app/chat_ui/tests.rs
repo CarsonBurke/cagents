@@ -37865,12 +37865,84 @@ fn a_turn_waiting_on_background_commands_says_so() {
         runtime.timeline_activity(false, None),
         Some((Icon::AgentBackground, waiting))
     );
+    // Named, it says which.
+    let build = crate::agent::background::Task::new(None, "cargo build", true);
+    Arc::make_mut(&mut runtime.snapshot).left_running =
+        crate::agent::background::Tasks::new([build]);
+    let named = "Waiting for a background command: cargo build".to_owned();
+    assert_eq!(
+        runtime.conversation_status(false),
+        (Some(Icon::AgentBackground), named.clone())
+    );
     // Back at work, it reads as working again.
     Arc::make_mut(&mut runtime.snapshot).detail = "Working".into();
     assert_eq!(
         runtime.conversation_status(false).0,
         Some(Icon::AgentWorking)
     );
+    // Its turn over, the build still goes on.
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = false;
+    snapshot.ready = true;
+    snapshot.detail = "Ready".into();
+    snapshot.finished_at = Some(1);
+    let running = "A background command is still running: cargo build".to_owned();
+    let goes_on = Some((Icon::AgentBackground, running.clone()));
+    assert_eq!(
+        runtime.conversation_status(false),
+        (Some(Icon::AgentBackground), running.clone())
+    );
+    assert_eq!(runtime.timeline_activity(false, None), goes_on);
+    // Neither a subagent's failure nor the turn's own hides the build.
+    let mut failed = subagent("soak", chat::ToolStatus::Failed, Vec::new());
+    failed.description = "Run the soak test".into();
+    Arc::make_mut(&mut runtime.snapshot).subagents.push(failed);
+    assert_eq!(
+        runtime.timeline_activity(false, None),
+        Some((
+            Icon::Error,
+            format!("{running} · 1 failed: Run the soak test")
+        ))
+    );
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.subagents.clear();
+    snapshot.error = Some("The provider refused the request".into());
+    assert_eq!(runtime.timeline_activity(false, None), goes_on);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.error = None;
+    snapshot.left_running = Default::default();
+    assert_ne!(
+        runtime.conversation_status(false).0,
+        Some(Icon::AgentBackground)
+    );
+}
+
+/// A chat held open by its background work is news once that ends, not when
+/// it begins to wait; one that finished and left a server up is news then.
+#[test]
+fn a_chat_is_news_once_it_finished_whatever_it_left_running() {
+    use crate::agent::{
+        Activity, ActivityState,
+        background::{Background, Task, Tasks},
+    };
+    for (state, news) in [
+        (ActivityState::Background, false),
+        (ActivityState::LeftRunning, true),
+    ] {
+        let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
+        let observe = |app: &mut Cagents, state, background| {
+            let activity = Activity::new(Provider::Claude, state);
+            app.observe_agent_status_for_card(card, Some(activity), background);
+            app.sidebar_state.has_card_update(card)
+        };
+        let left = Background {
+            tasks: Tasks::new([Task::new(None, "cargo build", true)]),
+            ..Default::default()
+        };
+        assert!(!observe(&mut app, ActivityState::Working, None));
+        assert_eq!(observe(&mut app, state, Some(left)), news);
+        assert!(observe(&mut app, ActivityState::Idle, None));
+    }
 }
 
 #[test]

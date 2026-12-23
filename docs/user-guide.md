@@ -784,7 +784,7 @@ is the first of these that applies:
 
 | Column | When |
 | --- | --- |
-| **Active** | An agent there is working or waiting |
+| **Active** | An agent there is working or waiting, has something running in the background, or is scheduled to run again |
 | **Landed** | Its pull request merged and nothing local remains beyond it: its status read clean, and it is at the merged head, behind it, or already in the default branch. A candidate for removal |
 | **Active** | The last local activity was within three hours |
 | **Stale** | No activity, and no change to its pull request, for `work_stale_after_days` days (default 7) |
@@ -2228,6 +2228,14 @@ preserving the original line wrapping and column coordinates.
 - Worktree rows distinguish unread updates from **working** and **waiting**
   agents. Attention is tracked per pane: activating a pane acknowledges only
   that pane, not every session in the worktree.
+- An agent that ended its turn with something still running says so wherever
+  it is shown, and names it: **Waiting for a background command: cargo build**
+  while its answer waits for that, and **A background command is still
+  running: npm run dev** once it has finished what you asked. One waiting for its subagents'
+  commands, or set to run again by itself, says that instead. Claude Code and
+  Codex report their running commands, so one that ends or is lost is
+  no longer shown. A Claude Code agent in a terminal says only that something
+  runs in the background.
 - A channel, worktree or pane row says **cut off** when a chat in it lost work
   nobody asked to stop: its daemon crashed, was ended by the system or lost
   power while the agent, or a command it had started, was running. It says
