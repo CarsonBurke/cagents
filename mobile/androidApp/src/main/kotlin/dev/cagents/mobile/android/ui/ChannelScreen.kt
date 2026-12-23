@@ -311,7 +311,7 @@ private fun Tabs(
         val index = indexOf(current)
         when {
             index < 0 -> {
-                val next = vm.moved.value[current]?.takeIf { indexOf(it) >= 0 }
+                val next = vm.wentTo(current)?.takeIf { indexOf(it) >= 0 }
                 current = next ?: latestTabs[pager.currentPage.coerceAtMost(latestTabs.lastIndex)].id
                 if (current !in visited) visited = visited + current
             }

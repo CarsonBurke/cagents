@@ -45,8 +45,11 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
     /** For the computer it was opened on, even if the phone is set up for another meanwhile. */
     private val keeper = DraftKeeper(vm.drafts, vm.settings.value.computer, session, viewModelScope)
 
+    private val keeping: Pair<String, () -> Unit> = session to ::keep
+
     init {
         vm.openConversation(session)
+        vm.openDrafts += keeping
         // Sent from a screen of this conversation gone since: no longer a draft here either.
         viewModelScope.launch {
             keeper.deliveries.collect { sent -> if (Draft(text, images) == sent) cleared() }
@@ -160,6 +163,7 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
 
     override fun onCleared() {
         keep()
+        vm.openDrafts -= keeping
         vm.closeConversation(session)
     }
 }

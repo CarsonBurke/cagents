@@ -259,16 +259,18 @@ class Navigator(
 
     /** Session [from] goes on as [to]: wherever it is open, [to] is now. */
     fun follow(from: String, to: String) {
-        fun next(session: String?) = if (session == from) to else session
         for (stack in stacks.values) {
             stack.forEachIndexed { index, key ->
                 val now = when (key) {
                     is ConversationRoute -> if (key.session == from) key.copy(session = to) else key
-                    is ChannelRoute -> key.copy(
-                        place = if (key.place == ChannelPlace.sessionKey(from)) ChannelPlace.sessionKey(to) else key.place,
-                        tab = next(key.tab),
-                        shown = next(key.shown),
-                    )
+                    is ChannelRoute -> {
+                        val moved = key.copy(
+                            place = if (key.place == ChannelPlace.sessionKey(from)) ChannelPlace.sessionKey(to) else key.place,
+                            tab = if (key.tab == from) to else key.tab,
+                        )
+                        // Asked for, as the screen may have settled on another tab while neither was listed.
+                        if (key.shown == from) moved.copy(tab = to, ask = key.ask + 1, shown = null) else moved
+                    }
                     else -> key
                 }
                 if (now != key) stack[index] = now

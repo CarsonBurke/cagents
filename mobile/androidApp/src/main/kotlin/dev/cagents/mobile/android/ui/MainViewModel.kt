@@ -121,6 +121,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Sessions that went on under another id while the app ran, oldest first: from the old one to the new. */
     internal val moved: StateFlow<Map<String, String>> = _moved.asStateFlow()
 
+    /** What writes the draft of each conversation open now, by session. */
+    internal val openDrafts = mutableListOf<Pair<String, () -> Unit>>()
+
+    /** The id [session] goes by now; null when it hasn't changed. */
+    internal fun wentTo(session: String): String? = generateSequence(moved.value[session]) { moved.value[it] }.lastOrNull()
+
     /** Follows sessions to their new ids, each with the draft written to it. */
     private suspend fun followMoves() {
         val moves = SessionMoves()
@@ -132,7 +138,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 _moved.value = emptyMap()
             }
             val gone = moves.follow(sessions ?: return@collect)
-            gone.forEach { (from, to) -> drafts.move(settings.value.computer, from, to) }
+            gone.forEach { (from, to) ->
+                // What was typed a moment ago goes along.
+                openDrafts.filter { it.first == from }.forEach { (_, keep) -> keep() }
+                drafts.move(settings.value.computer, from, to)
+            }
             if (gone.isNotEmpty()) _moved.update { it + gone }
         }
     }
