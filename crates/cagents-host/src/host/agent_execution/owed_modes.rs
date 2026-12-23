@@ -79,11 +79,7 @@ impl OwedModes {
 
 /// [Notes](OwedModes::note) and saves that `conversation` is owed `mode`, or
 /// nothing. The caller doesn't hold the registry.
-pub(super) fn owe(
-    host: &SharedHost,
-    conversation: &str,
-    mode: Option<&str>,
-) -> Result<(), String> {
+pub(super) fn owe(host: &SharedHost, conversation: &str, mode: Option<&str>) -> Result<(), String> {
     host.services().owed_modes().note(conversation, mode);
     save(host)
 }

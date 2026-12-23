@@ -1451,6 +1451,9 @@ struct Inner {
     devices: devices::Relays,
     /// What each conversation's subscribers were last told of its limit.
     limits: Mutex<BTreeMap<TerminalId, Told>>,
+    /// Conversations whose subscribers are told of their limit again, since
+    /// what the conversation does about it changed.
+    replanned: Mutex<BTreeSet<TerminalId>>,
     /// When the courier first found each conversation idle while a window
     /// held the person's follow-ups for it, in milliseconds since the epoch.
     yielding: Mutex<BTreeMap<TerminalId, u64>>,
@@ -1481,6 +1484,17 @@ impl Handle {
         let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         state.generation = state.generation.wrapping_add(1);
         self.0.wait.wake();
+    }
+
+    /// What `chats` do about their usage limit changed. A window asks for that
+    /// when it is told of a limit, so each is told of its limit again.
+    pub(super) fn plan_changed(&self, chats: impl IntoIterator<Item = TerminalId>) {
+        self.0
+            .replanned
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .extend(chats);
+        self.wake();
     }
 
     pub(super) fn continuations(&self) -> &super::continuation::Continuations {
@@ -1616,6 +1630,7 @@ impl Courier {
             wait: wait::Wait::new(),
             devices: devices::Relays::default(),
             limits: Mutex::new(BTreeMap::new()),
+            replanned: Mutex::new(BTreeSet::new()),
             yielding: Mutex::new(BTreeMap::new()),
             continuations: Default::default(),
             #[cfg(test)]
@@ -1820,6 +1835,8 @@ impl Handle {
         let active: std::collections::HashSet<TerminalId> =
             streams.iter().map(|(id, _)| *id).collect();
         told.retain(|id, _| active.contains(id));
+        let replanned =
+            std::mem::take(&mut *self.0.replanned.lock().unwrap_or_else(|p| p.into_inner()));
         let watchers = host.watchers();
         for (id, subscribers) in streams {
             let limit = limits.get(&id);
@@ -1827,7 +1844,7 @@ impl Handle {
                 limit: None,
                 clients: subscribers.iter().copied().collect(),
             });
-            if known.limit.as_ref() != limit {
+            if known.limit.as_ref() != limit || replanned.contains(&id) {
                 known.limit = limit.cloned();
                 known.clients.clear();
             }

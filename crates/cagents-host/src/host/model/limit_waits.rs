@@ -7,8 +7,11 @@
 
 use super::Registry;
 use crate::{
-    account::AccountId, agent_execution::Lineage, chat::Session, model::TerminalId,
-    terminal_ipc::named::LimitScope, update::in_flight::ResumePoint,
+    account::AccountId,
+    agent_execution::Lineage,
+    chat::Session,
+    model::{RunId, TerminalId},
+    update::in_flight::ResumePoint,
 };
 use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -42,7 +45,7 @@ pub(super) fn downgrade(tx: &Transaction<'_>) -> Result<(), String> {
          DROP TABLE chat_owed_modes;
          DROP TABLE chat_accounts_left;",
     )
-        .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())
 }
 
 /// How far a stopped conversation has come.
@@ -52,8 +55,6 @@ pub(in crate::host) enum WaitPhase {
     Waiting,
     /// It is being asked to go on. One left like this may have been asked.
     Asking,
-    /// It was asked, and works on it.
-    Asked,
     /// It stays stopped until the person says otherwise.
     Ended,
 }
@@ -67,15 +68,15 @@ pub(in crate::host) struct KeptSettings {
 }
 
 /// What a conversation waits for, once a look at the accounts found none with
-/// room.
+/// room. All times here are Unix milliseconds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::host) struct WaitsFor {
-    pub scope: LimitScope,
-    /// The account it is on.
-    pub own: Option<AccountId>,
-    /// The account that is back first, where a reset is known.
-    pub first: Option<AccountId>,
-    /// When that one is back, in Unix milliseconds, as are all times here.
+    /// Whether it waits for its own account alone: someone chose that one, or
+    /// there is no other.
+    pub own: bool,
+    /// The account that is back first, or its own where it waits for that.
+    pub account: Option<AccountId>,
+    /// When that one is back, where that is known.
     pub until_ms: Option<u64>,
     /// When the accounts were last known to be out.
     pub seen_ms: u64,
@@ -91,38 +92,28 @@ pub(in crate::host) struct LimitWait {
     pub stopped_ms: u64,
     /// The conversation's last process, to open it again from.
     pub session: Session,
-    /// The process that was about to take its place under another account.
-    /// While this is set, that one may run it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub moving_to: Option<Session>,
+    /// The account it ran out on, where cagents knows that one.
+    pub on: Option<AccountId>,
     /// The turn the limit stopped, as the provider's history names it.
     /// Without it, nothing tells in another process whether someone went on.
     pub point: Option<ResumePoint>,
     pub kept: KeptSettings,
+    /// The agent's run that goes on with it.
+    pub run: Option<RunId>,
     /// None until a look found no account with room. Until then the
     /// conversation is about to go on, and nobody is told that it waits.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waits_for: Option<WaitsFor>,
-    /// Where it moved without having been asked to go on, the account it is
-    /// on now and what to ask it there.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub moved: Option<(AccountId, String)>,
-    /// How many times in a row it was asked to go on and stopped at the limit
-    /// again soon after.
-    #[serde(default)]
-    pub tries: u32,
-    /// The person wants it to start now, whatever is known of its account.
-    #[serde(default)]
-    pub pressed: bool,
 }
 
 impl LimitWait {
     pub(in crate::host) fn new(
         lineage: Lineage,
         session: Session,
+        on: Option<AccountId>,
         stopped_ms: u64,
         point: Option<ResumePoint>,
         kept: KeptSettings,
+        run: Option<RunId>,
     ) -> Self {
         Self {
             lineage,
@@ -130,13 +121,11 @@ impl LimitWait {
             phase: WaitPhase::Waiting,
             stopped_ms,
             session,
-            moving_to: None,
+            on,
             point,
             kept,
+            run,
             waits_for: None,
-            moved: None,
-            tries: 0,
-            pressed: false,
         }
     }
 

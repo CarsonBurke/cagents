@@ -9,8 +9,8 @@ use crate::terminal_ipc::named::{
     CandidateRevision, CandidateSteward, CandidateStewardReply, ChatAccountRoute,
     ChatAnswerPending, ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatLatest,
     ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
-    ChatPendingRequestsReply, ChatUnfinished, ChatUnfinishedReply, MobileSession, MobileSessions,
-    MobileSessionsV2, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
+    ChatPendingRequestsReply, ChatUnfinished, ChatUnfinishedReply, LimitWaits, MobileSession,
+    MobileSessions, MobileSessionsV2, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
     PhoneWatchingReply, PrepareTerminalTranscript, Recorded, RecoverTerminal, RemoveAgentName,
     ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
     SessionListing, SessionListingV2, TerminalHookActivity, UpdateInterruptionImpact, UsageReport,
@@ -183,6 +183,7 @@ fn dispatch(
         Some(ChatAccountRoute::CAPABILITY) => {
             accounts::route_chat(host, client_id, stream, frame, proof)
         }
+        Some(LimitWaits::CAPABILITY) => chats::limit_waits(host, client_id, frame, proof),
         Some(ChatChildren::CAPABILITY) => agents::chat_children(host, client_id, frame, proof),
         Some(crate::device_trust::Relay::CAPABILITY) => {
             device::relay(host, client_id, frame, proof)

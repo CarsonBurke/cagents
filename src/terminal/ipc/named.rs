@@ -99,6 +99,64 @@ impl Operation for ChatAccountRoute {
     type Reply = ChatAccountRouteReply;
 }
 
+/// Asks what `chats`, or every conversation where none is named, wait for
+/// after a usage limit stopped them, once `change` is made to those named.
+/// Only the person may send it. A window asks when it is told of a
+/// conversation's limit, and is told again whenever the answer changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitWaits {
+    pub chats: Vec<TerminalId>,
+    pub change: Option<LimitWaitChange>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LimitWaitChange {
+    /// It stays stopped until the person says otherwise.
+    Stop,
+    /// It goes on by itself again.
+    Again,
+    /// It goes on now, whatever is known of its account.
+    Start,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LimitWaitState {
+    /// It goes on by itself.
+    Waiting,
+    /// The person said it doesn't.
+    Ended,
+    /// Usage has been back for so long that the person starts it.
+    Overdue,
+    /// It may have been asked to go on already, so the person looks first.
+    Unsure,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitWaitView {
+    /// The conversation, as the request named it.
+    pub chat: TerminalId,
+    pub state: LimitWaitState,
+    /// When it can go on, in Unix milliseconds, where that is known.
+    pub until_ms: Option<u64>,
+    /// Whether that has passed.
+    pub back: bool,
+    /// Whether it waits for its own account alone.
+    pub own: bool,
+    /// The person's name for the account it waits for, if they gave it one.
+    pub account: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitWaitsReply {
+    /// Those that wait. One about to go on, or that nothing stops, isn't here.
+    pub waits: Vec<LimitWaitView>,
+}
+
+impl Operation for LimitWaits {
+    const CAPABILITY: Capability = Capability::LimitWaits;
+    type Reply = LimitWaitsReply;
+}
+
 /// Removes the name an agent gave a pane or channel, which then shows the
 /// person's name if they gave it one, or else its automatic title. Only the
 /// person may send it: an agent's connection is refused, and removes its own
@@ -1428,6 +1486,55 @@ mod tests {
         let mut frames = serde_json::Map::new();
         frames.insert("feature".into(), feature.name().into());
         for (name, envelope) in [("request", framed), ("response", response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            frames.insert(name.into(), hex(&bytes).into());
+        }
+        let current = serde_json::Value::Object(frames);
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn limit_waits_frames_match_the_recording() {
+        // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1; the payload never
+        // changes shape afterwards.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/chat.limit_waits.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = LimitWaits::CAPABILITY;
+        let chat = TerminalId::from_uuid(uuid::Uuid::from_u128(1));
+        let asked = LimitWaits {
+            chats: vec![chat],
+            change: Some(LimitWaitChange::Start),
+        };
+        let request = NamedEnvelope::new(308, 41, proof.clone(), feature, &asked).unwrap();
+        assert_eq!(request.decode_payload::<LimitWaits>().unwrap(), asked);
+        let reply = LimitWaitsReply {
+            waits: vec![LimitWaitView {
+                chat,
+                state: LimitWaitState::Unsure,
+                until_ms: Some(1_000_000),
+                back: true,
+                own: false,
+                account: Some("Work".into()),
+            }],
+        };
+        let response = NamedEnvelope::new(308, 41, proof, feature, &reply).unwrap();
+        assert_eq!(response.decode_payload::<LimitWaitsReply>().unwrap(), reply);
+        let mut frames = serde_json::Map::new();
+        frames.insert("feature".into(), feature.name().into());
+        for (name, envelope) in [("request", request), ("response", response)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
             frames.insert(name.into(), hex(&bytes).into());

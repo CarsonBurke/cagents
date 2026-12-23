@@ -2702,13 +2702,10 @@ impl ClientHandle {
                         if first { wake(Wake::AccountUsage); }
                     },
                     ServerMessage::ChatLimit { chat_id, limit: judged } if chat_id == id => {
-                        let changed = {
-                            let mut known = limit.lock().unwrap_or_else(|p| p.into_inner());
-                            let changed = *known != judged;
-                            *known = judged;
-                            changed
-                        };
-                        if changed { wake(Wake::Limit); }
+                        // The daemon tells of the same limit again, or of
+                        // none, when what the conversation does next changes.
+                        *limit.lock().unwrap_or_else(|p| p.into_inner()) = judged;
+                        wake(Wake::Limit);
                     },
                     ServerMessage::ChatAgentAddresses { chat_id, addresses } if chat_id == id => {
                         let learned = learn_addresses(

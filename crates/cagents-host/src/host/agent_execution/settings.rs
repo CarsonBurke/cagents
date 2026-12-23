@@ -231,6 +231,10 @@ pub(in crate::host) fn sync_session_model_settings(
     let Ok(registry) = registry(host) else {
         return;
     };
+    super::continuation::settings_chosen(host, chat_id, |kept| {
+        kept.model = Some(model.clone());
+        kept.reasoning = reasoning_effort.clone();
+    });
     let changed = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
