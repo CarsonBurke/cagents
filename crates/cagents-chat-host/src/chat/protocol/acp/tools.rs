@@ -543,7 +543,10 @@ impl Calls {
                 })
                 .and_then(|key| rest.as_object_mut()?.remove(key))
                 .and_then(|folder| folder.as_str().map(str::to_owned));
-            subject.detail("Folder", folder.as_deref().unwrap_or("Not stated"));
+            subject.detail(
+                chat::subject::FOLDER,
+                folder.as_deref().unwrap_or("Not stated"),
+            );
             subject.detail(
                 "Also names",
                 other_places(&body.locations, |place| {

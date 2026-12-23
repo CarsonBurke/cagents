@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use super::*;
-use crate::chat::Field;
+use crate::chat::{Choice, Detail, Field, FileChange, LineOrigin};
 
 fn request(kind: RequestKind, title: &str, description: &str) -> Request {
     Request {
@@ -407,7 +407,7 @@ fn a_question_is_its_first_question_wherever_the_provider_puts_it() {
     omp.fields = vec![field("Pick a name", "Lowercase, with dashes")];
     assert_eq!(
         summary(&omp).as_deref(),
-        Some("What should the new crate be called?")
+        Some("Pick a name: What should the new crate be called?")
     );
 
     // A form whose fields have only titles, with no message beside it.
@@ -558,4 +558,184 @@ fn one_tap_never_answers_what_its_card_cannot_show() {
     };
     assert_eq!(offered(""), 2);
     assert_eq!(offered("Something is missing."), 0);
+}
+
+/// An approval as its adapter takes it apart, with nothing stated.
+fn parted(title: &str, subject: Subject) -> Request {
+    Request {
+        subject: Some(Box::new(subject)),
+        ..request(
+            RequestKind::Approval,
+            title,
+            // What the agent wrote, which no line may be read from.
+            "Run tests\n```sh\ncargo test\n```",
+        )
+    }
+}
+
+fn details(details: &[(&str, &str)]) -> Vec<Detail> {
+    details
+        .iter()
+        .map(|(label, value)| Detail {
+            label: (*label).into(),
+            value: (*value).into(),
+        })
+        .collect()
+}
+
+fn change(path: &str, kind: ChangeKind) -> FileChange {
+    FileChange {
+        path: path.into(),
+        kind,
+        diff: "@@ -1 +1 @@\n-a\n+b\n".into(),
+        lines: LineOrigin::default(),
+        patch_too_large: false,
+    }
+}
+
+#[test]
+fn a_change_of_files_reads_as_the_folder_it_asks_for_or_what_becomes_of_them() {
+    let read = |details: Vec<Detail>, changes: Vec<FileChange>| {
+        summary(&parted(
+            "File change approval",
+            Subject {
+                details,
+                changes,
+                ..Subject::default()
+            },
+        ))
+        .unwrap()
+    };
+    let edited = || change("/work/shop/a.rs", ChangeKind::Updated);
+    assert_eq!(
+        read(details(&[(WRITES_IN, "/")]), vec![edited()]),
+        "Write anywhere in / (changes 1 file now)"
+    );
+    assert_eq!(
+        read(details(&[(WRITES_IN, "/work/shop")]), Vec::new()),
+        "Write anywhere in the session\u{2019}s folder"
+    );
+    assert_eq!(read(Vec::new(), vec![edited()]), "Edit a.rs");
+    // A file that goes is named before one that is edited.
+    let deleted = change("/work/shop/b.rs", ChangeKind::Deleted);
+    assert_eq!(
+        read(Vec::new(), vec![edited(), deleted]),
+        "Delete b.rs (+1 more)"
+    );
+    let moved = change(
+        "/work/shop/new.rs",
+        ChangeKind::Renamed {
+            from: "/work/shop/old.rs".into(),
+        },
+    );
+    assert_eq!(read(Vec::new(), vec![moved]), "Move old.rs \u{2192} new.rs");
+}
+
+#[test]
+fn a_command_names_where_it_runs_and_what_else_it_asks_for() {
+    let read = |literal: &str, facts: &[(&str, &str)]| {
+        summary(&parted(
+            "Command approval",
+            Subject {
+                literal: literal.into(),
+                details: details(facts),
+                ..Subject::default()
+            },
+        ))
+        .unwrap()
+    };
+    let own = (FOLDER, "/work/shop");
+    let network = (NETWORK, "crates.io over https");
+    assert_eq!(read("cargo test", &[own]), "Run: cargo test");
+    assert_eq!(
+        read("rm -rf build", &[(FOLDER, "/work/other")]),
+        "Run: rm -rf build (in /work/other)"
+    );
+    assert_eq!(
+        read("rm -rf build", &[(FOLDER, "Not stated")]),
+        "Run: rm -rf build (folder not stated)"
+    );
+    assert_eq!(
+        read("cargo fetch", &[own, network]),
+        "Run: cargo fetch (network: crates.io over https)"
+    );
+    assert_eq!(
+        read("cargo fetch", &[own, ("Environment", "remote")]),
+        "Run: cargo fetch (asks for more)"
+    );
+    assert_eq!(
+        read("", &[own, network]),
+        "Use the network: crates.io over https"
+    );
+}
+
+#[test]
+fn a_request_for_access_reads_as_the_access() {
+    let access = parted(
+        "Additional permissions",
+        Subject {
+            details: details(&[(ACCESS, "Use the network\nWrite in /")]),
+            ..Subject::default()
+        },
+    );
+    assert_eq!(
+        summary(&access).as_deref(),
+        Some("Additional permissions: Use the network, Write in /")
+    );
+}
+
+/// An agent words its own title, which may leave out what the call does.
+#[test]
+fn a_call_its_agent_titles_still_names_what_it_acts_on() {
+    let read = |title: &str, wants: &str, file: &str| {
+        summary(&parted(
+            title,
+            Subject {
+                heading: format!("The agent wants to {wants} a file"),
+                details: details(&[("File", file)]),
+                ..Subject::default()
+            },
+        ))
+        .unwrap()
+    };
+    assert_eq!(
+        read("Read README.md", "read", "/work/shop/README.md"),
+        "Read README.md"
+    );
+    assert_eq!(
+        read("Read tools.rs", "read", "/work/shop/s"),
+        "Read tools.rs: s"
+    );
+    assert_eq!(
+        read("Tidy up", "delete", "/work/shop/b.rs"),
+        "Tidy up: delete b.rs"
+    );
+    // The stars of a pattern are no emphasis.
+    assert_eq!(
+        read("Read src/**/*.snap", "read", "/work/shop/src/a.snap"),
+        "Read src/**/*.snap: src/a.snap"
+    );
+    let command = parted(
+        "`make`",
+        Subject {
+            literal: "make".into(),
+            details: details(&[(FOLDER, "/work/shop")]),
+            ..Subject::default()
+        },
+    );
+    assert_eq!(summary(&command).as_deref(), Some("make"));
+}
+
+#[test]
+fn a_confirmation_reads_as_its_title_and_what_it_says() {
+    let mut confirm = request(RequestKind::Question, "Delete the branch?", "feature/x");
+    confirm.actions = vec![Choice {
+        id: "submit".into(),
+        label: CONFIRM.into(),
+        description: String::new(),
+    }];
+    assert_eq!(
+        summary(&confirm).as_deref(),
+        Some("Delete the branch? feature/x")
+    );
 }

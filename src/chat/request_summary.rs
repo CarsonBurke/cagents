@@ -12,7 +12,10 @@
 //! What an approval does is never read back from that text, which holds
 //! whatever the model wrote, fences included. The provider's adapter states
 //! it from the call it was asked about, as an [`ApprovalLine`]; only such a
-//! line can show the whole approval and offer it in one tap.
+//! line can show the whole approval and offer it in one tap. An approval it
+//! doesn't state whole is read from the parts the adapter took apart from the
+//! call, its [`Subject`], with a mark for what the line leaves out. Only a
+//! request without either, such as an older helper's, is read from its text.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -20,7 +23,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::{PlainAnswer, QuickAnswer, Request, RequestKind};
+use super::subject::{ACCESS, FOLDER, NETWORK, WRITES_IN};
+use super::{ChangeKind, PlainAnswer, QuickAnswer, Request, RequestKind, Subject};
 use crate::notifications::presentation;
 
 /// The longest summary, in characters.
@@ -126,22 +130,30 @@ impl Request {
         reading: Option<&RequestReading>,
     ) -> Option<RequestSummary> {
         let line = reading.and_then(|reading| reading.line.as_ref());
-        let Read { text, more, whole } = self.reading(directory, line);
+        let Read {
+            text,
+            more,
+            mut besides,
+            whole,
+        } = self.reading(directory, line);
         let (text, whole) = if text.is_empty() {
             (fallback(self), false)
         } else {
             (text, whole)
         };
-        let ending = if more > 0 {
-            format!("(+{more} more)")
-        } else {
+        if more > 0 {
+            besides.insert(0, format!("+{more} more"));
+        }
+        let ending = if besides.is_empty() {
             String::new()
+        } else {
+            format!("({})", besides.join(", "))
         };
         let summary = presentation::line_ending_with(&text, &ending, SUMMARY_CHARS);
         // The line shows the whole request only when nothing was cut from
         // it or left for another line.
         let whole = whole
-            && more == 0
+            && besides.is_empty()
             && self.shows_plainly()
             && self
                 .subject
@@ -201,9 +213,11 @@ impl Request {
     fn reading(&self, directory: Option<&Path>, line: Option<&ApprovalLine>) -> Read {
         match self.kind {
             RequestKind::Question => question(self),
-            RequestKind::Approval => match line {
-                Some(line) => stated(line, directory),
-                None => approval(self, directory),
+            RequestKind::Approval => match (line, self.subject.as_deref()) {
+                (Some(line), _) if line.whole => stated(line, directory),
+                (_, Some(subject)) => apart(self, subject, directory),
+                (Some(line), None) => stated(line, directory),
+                (None, None) => approval(self, directory),
             },
             RequestKind::Plan => Read::part(first_line(scanned(&self.description)), 0),
             RequestKind::Consent => Read::part(String::new(), 0),
@@ -238,11 +252,12 @@ impl Request {
 }
 
 /// What a summary reads from a request: its line, how many more things of
-/// the same kind it holds, and whether the line says all a person would
-/// need to read to answer it.
+/// the same kind it holds, what else it asks for that the line only names,
+/// and whether the line says all a person would need to read to answer it.
 struct Read {
     text: String,
     more: usize,
+    besides: Vec<String>,
     whole: bool,
 }
 
@@ -251,15 +266,15 @@ impl Read {
         Self {
             text,
             more,
+            besides: Vec::new(),
             whole: false,
         }
     }
 
     fn whole(text: String) -> Self {
         Self {
-            text,
-            more: 0,
             whole: true,
+            ..Self::part(text, 0)
         }
     }
 }
@@ -295,10 +310,24 @@ fn question(request: &Request) -> Read {
         // A form whose fields have only titles keeps its question there,
         // and some providers send no message beside it.
         if !message.is_empty() || request.fields.is_empty() {
-            return if request.description.len() <= SCANNED_BYTES {
-                Read::whole(message)
+            // Oh My Pi titles what it asks to confirm or choose, and the
+            // message may only add to that: "Delete the branch?".
+            let titled = request.fields.iter().any(|field| !field.label.is_empty())
+                || request.actions.iter().any(|action| action.label == CONFIRM);
+            let title = if titled {
+                prose(scanned(&request.title))
             } else {
-                Read::part(message, 0)
+                String::new()
+            };
+            let said = said_in_full(&request.description, &message)
+                && (!titled || said_in_full(&request.title, &title))
+                && request
+                    .fields
+                    .iter()
+                    .all(|field| field.description.trim().is_empty());
+            return Read {
+                whole: said,
+                ..Read::part(under(&title, &message), 0)
             };
         }
     }
@@ -322,10 +351,12 @@ fn question(request: &Request) -> Read {
         } else {
             label
         };
+        let asked = prose(scanned(question));
         let whole = other.chars().count() <= QUESTION_HEADER_CHARS
             && !other.contains('\n')
-            && waits_only(&request.description);
-        (!question.is_empty()).then(|| (prose(scanned(question)), whole))
+            && waits_only(&request.description)
+            && said_in_full(question, &asked);
+        (!question.is_empty()).then_some((asked, whole))
     });
     match asked {
         Some((asked, whole)) => Read {
@@ -334,6 +365,34 @@ fn question(request: &Request) -> Read {
         },
         None => Read::part(String::new(), 0),
     }
+}
+
+/// What the action that confirms a question is called, where the question has
+/// no fields: its title is then part of what it asks.
+pub const CONFIRM: &str = "Confirm";
+
+/// `title` and what is said under it, once when both say the same.
+fn under(title: &str, message: &str) -> String {
+    if title.is_empty() || message == title {
+        message.to_owned()
+    } else if message.is_empty() {
+        title.to_owned()
+    } else if title.ends_with(['?', ':', '.', '!']) {
+        format!("{title} {message}")
+    } else {
+        format!("{title}: {message}")
+    }
+}
+
+/// Whether `read`, Markdown `text` as plain text, leaves out nothing but the
+/// backticks around code: a star may be a glob, and a link leads somewhere.
+fn said_in_full(text: &str, read: &str) -> bool {
+    let said = |text: &str| {
+        text.chars()
+            .filter(|character| !character.is_whitespace() && *character != '`')
+            .collect::<String>()
+    };
+    said(text) == said(read)
 }
 
 /// Whether a question's message says nothing beyond that the provider waits.
@@ -355,17 +414,8 @@ fn stated(line: &ApprovalLine, directory: Option<&Path>) -> Read {
         ApprovalTarget::Command(command) => command.trim().to_owned(),
         ApprovalTarget::Argument(value) => relative(value.trim(), directory),
     };
-    let mut lines = target
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty());
-    let first = lines.next().unwrap_or_default();
-    let several = lines.next().is_some();
-    let text = match (line.tool.is_empty(), first.is_empty()) {
-        (_, true) => line.tool.clone(),
-        (true, false) => first.to_owned(),
-        (false, false) => format!("{}: {first}", line.tool),
-    };
+    let (first, several) = first_said(&target);
+    let text = under_tool(&line.tool, first);
     let text = if several { format!("{text} …") } else { text };
     let literal = !first.is_empty()
         && !several
@@ -377,19 +427,232 @@ fn stated(line: &ApprovalLine, directory: Option<&Path>) -> Read {
     }
 }
 
+/// What an approval asks, from the parts its adapter took apart from the
+/// call, never from what the agent wrote about it: the folder it asks to
+/// write in, the command, the files, or the access. What the line leaves out
+/// is named after it, so it never reads as less than is asked. Never whole:
+/// only the adapter says that, in an [`ApprovalLine`].
+fn apart(request: &Request, subject: &Subject, directory: Option<&Path>) -> Read {
+    let title = heading(&request.title);
+    let title = title.strip_prefix("Claude: ").unwrap_or(&title).trim();
+    // Codex titles the request, not the tool; a child agent's keeps the name
+    // of the agent asking.
+    let codex_command = title.strip_suffix("Command approval");
+    let codex_files = title.strip_suffix("File change approval");
+    let detail = |label: &str| {
+        subject
+            .details
+            .iter()
+            .find(|detail| detail.label == label)
+            .map(|detail| scanned(&detail.value))
+    };
+    let literal = scanned(&subject.literal);
+    let folder = detail(FOLDER);
+    let files = detail("Files").or(detail("File"));
+    // A command says where it runs; one asked with the changes it is
+    // expected to make is still what runs.
+    let command = !literal.trim().is_empty()
+        && codex_files.is_none()
+        && (folder.is_some() || title == "Bash" || !subject.changes.is_empty());
+
+    let mut read = if command {
+        let tool = match codex_command {
+            Some(asker) => format!("{asker}Run"),
+            None => title.to_owned(),
+        };
+        let (first, several) = first_said(literal);
+        let first = if several {
+            format!("{first} \u{2026}")
+        } else {
+            first.to_owned()
+        };
+        // An agent often titles the call with the command itself.
+        let text = if tool == first || tool == format!("Run {first}") {
+            tool
+        } else {
+            under_tool(&tool, &first)
+        };
+        Read::part(text, 0)
+    } else if let Some(access) = detail(ACCESS) {
+        let lines: Vec<&str> = access.lines().map(str::trim).collect();
+        Read::part(under_tool(title, &lines.join(", ")), 0)
+    } else if let Some(root) = detail(WRITES_IN) {
+        let asker = codex_files.unwrap_or_default();
+        let root = root.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+        let place = if directory.is_some_and(|directory| Path::new(&root) == directory) {
+            "the session\u{2019}s folder".to_owned()
+        } else {
+            relative(&root, directory)
+        };
+        let mut read = Read::part(format!("{asker}Write anywhere in {place}"), 0);
+        match subject.changes.len() {
+            0 => {}
+            1 => read.besides.push("changes 1 file now".into()),
+            count => read.besides.push(format!("changes {count} files now")),
+        }
+        read
+    } else if !subject.changes.is_empty() {
+        changed(title, codex_files, subject, directory)
+    } else if let (Some(asker), Some(network)) = (codex_command, detail(NETWORK)) {
+        Read::part(format!("{asker}Use the network: {network}"), 0)
+    } else {
+        let mut files = files.into_iter().flat_map(str::lines);
+        let target = match files.next() {
+            Some(file) => relative(file.trim(), directory),
+            None => relative(&argument(literal), directory),
+        };
+        let act = ["delete", "move"].into_iter().find(|act| {
+            subject
+                .heading
+                .ends_with(&format!(" wants to {act} a file"))
+        });
+        let target = match act {
+            Some(act) => format!("{act} {target}").trim_end().to_owned(),
+            None => target,
+        };
+        let titled = relative_within(title, directory);
+        let text = if names(&titled, &target) {
+            titled
+        } else {
+            under_tool(&titled, &target)
+        };
+        Read::part(text, files.count())
+    };
+
+    // What else is asked, in a few words each.
+    let named = |what: &str, value: &str| {
+        if value.contains('\n') || value.chars().count() > BESIDE_CHARS {
+            format!("{what} named in the request")
+        } else {
+            format!("{what} {value}")
+        }
+    };
+    let mut others = !subject.is_whole();
+    for detail in &subject.details {
+        let value = detail.value.trim();
+        match detail.label.as_str() {
+            FOLDER if !command => {}
+            FOLDER if value == "Not stated" => read.besides.push("folder not stated".into()),
+            FOLDER => {
+                if directory.is_some_and(|directory| Path::new(value) != directory) {
+                    read.besides.push(named("in", &relative(value, directory)));
+                }
+            }
+            NETWORK if command => read.besides.push(named("network:", value)),
+            NETWORK | ACCESS | WRITES_IN | "File" | "Files" | "Tool" => {}
+            _ => others = true,
+        }
+    }
+    // A patch's notes say what one always leaves open; any other's say what
+    // it is asked with beyond its words.
+    others |= subject.changes.is_empty() && !subject.notes.is_empty();
+    if command && !subject.changes.is_empty() {
+        read.besides.push("changes files".into());
+    }
+    if others {
+        read.besides.push("asks for more".into());
+    }
+    read
+}
+
+/// The longest value named after a summary's line.
+const BESIDE_CHARS: usize = 48;
+
+/// The files an approval changes: `Edit src/lib.rs`. One it deletes is named
+/// first, and what becomes of a deleted or moved file is always said.
+fn changed(title: &str, codex: Option<&str>, subject: &Subject, directory: Option<&Path>) -> Read {
+    let deleted = |change: &&super::FileChange| change.kind == ChangeKind::Deleted;
+    let Some(change) = subject
+        .changes
+        .iter()
+        .find(deleted)
+        .or(subject.changes.first())
+    else {
+        return Read::part(title.to_owned(), 0);
+    };
+    let more = subject.changes.len() - 1;
+    let path = relative(&change.path, directory);
+    let (verb, target) = match &change.kind {
+        ChangeKind::Added => ("Add", path),
+        ChangeKind::Updated => ("Edit", path),
+        ChangeKind::Deleted => ("Delete", path),
+        ChangeKind::Renamed { from } => (
+            "Move",
+            format!("{} \u{2192} {path}", relative(from, directory)),
+        ),
+    };
+    if let Some(asker) = codex {
+        return Read::part(format!("{asker}{verb} {target}"), more);
+    }
+    let moves = matches!(
+        change.kind,
+        ChangeKind::Deleted | ChangeKind::Renamed { .. }
+    );
+    let target = if moves {
+        format!("{} {target}", verb.to_lowercase())
+    } else {
+        target
+    };
+    let titled = relative_within(title, directory);
+    let text = if names(&titled, &target) {
+        titled
+    } else if titled.contains(char::is_whitespace) {
+        under_tool(&titled, &target)
+    } else {
+        format!("{titled} {target}")
+    };
+    Read::part(text, more)
+}
+
+/// A request's title as plain text: read as Markdown only where that leaves
+/// out nothing but backticks, since a star in it may be a glob.
+fn heading(title: &str) -> String {
+    let title = scanned(title);
+    let read = prose(title);
+    if said_in_full(title, &read) {
+        read
+    } else {
+        presentation::line(title, SCANNED_BYTES)
+    }
+}
+
+/// `tool: target`, or the one there is.
+fn under_tool(tool: &str, target: &str) -> String {
+    match (tool.is_empty(), target.is_empty()) {
+        (_, true) => tool.to_owned(),
+        (true, false) => target.to_owned(),
+        (false, false) => format!("{tool}: {target}"),
+    }
+}
+
+/// The first line of `text` that says anything, and whether another does.
+fn first_said(text: &str) -> (&str, bool) {
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let first = lines.next().unwrap_or_default();
+    (first, lines.next().is_some())
+}
+
+/// Whether `title` already names `target`, as words of its own: "Read
+/// tools.rs" doesn't name the file `s`.
+fn names(title: &str, target: &str) -> bool {
+    let (title, target) = (title.to_lowercase(), target.to_lowercase());
+    let within =
+        |character: char| character.is_alphanumeric() || matches!(character, '_' | '-' | '/' | '.');
+    target.is_empty()
+        || title.match_indices(&target).any(|(at, _)| {
+            !title[..at].ends_with(within) && !title[at + target.len()..].starts_with(within)
+        })
+}
+
 /// The tool and what it acts on, read from what the request shows:
 /// `Bash: cargo test`, `Edit src/lib.rs`. Never whole: the text holds what
 /// the model wrote, which can look like a command it doesn't run.
 fn approval(request: &Request, directory: Option<&Path>) -> Read {
     // Agents name a call in Markdown, often a command in backticks.
-    let title = prose(&request.title);
+    let title = heading(&request.title);
     let tool = title.strip_prefix("Claude: ").unwrap_or(&title).trim();
     let (prose_text, fence) = split_fence(scanned(&request.description));
-    let joined = |target: &str| match (tool.is_empty(), target.is_empty()) {
-        (_, true) => tool.to_owned(),
-        (true, false) => target.to_owned(),
-        (false, false) => format!("{tool}: {target}"),
-    };
+    let joined = |target: &str| under_tool(tool, target);
     match fence {
         // An edit's patch does not say which file it is for; the lines
         // just before it name each one, and all alike, absolute or not: a
@@ -419,7 +682,7 @@ fn approval(request: &Request, directory: Option<&Path>) -> Read {
                     let target = relative(first, directory);
                     // An agent's own title often names the file already.
                     let titled = relative_within(&tool, directory);
-                    let line = if titled.contains(&target) {
+                    let line = if names(&titled, &target) {
                         titled
                     } else {
                         format!("{tool} {target}")
@@ -458,7 +721,7 @@ fn approval(request: &Request, directory: Option<&Path>) -> Read {
             let target = relative(&presentation::line(first, SUMMARY_CHARS), directory);
             // A call's title often already names what it acts on.
             let titled = relative_within(tool, directory);
-            if titled.contains(&target) {
+            if names(&titled, &target) {
                 Read::part(titled, more)
             } else {
                 Read::part(joined(&target), more)

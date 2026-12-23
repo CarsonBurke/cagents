@@ -2493,7 +2493,10 @@ fn a_command_with_more_than_its_text_is_not_read_as_the_command_alone() {
             format!("{note}\n\n```sh\ncargo test\n```"),
             "{input}"
         );
-        assert_eq!(summary.summary, "Bash: cargo test", "{input}");
+        assert_eq!(
+            summary.summary, "Bash: cargo test (asks for more)",
+            "{input}"
+        );
         assert!(summary.quick.is_empty(), "{input}");
     }
     // Claude's account of the command is the model's text, which can look

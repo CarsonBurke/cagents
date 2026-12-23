@@ -51,6 +51,14 @@ pub struct Detail {
     pub value: String,
 }
 
+/// The facts a line about the request reads too, by the names adapters give
+/// them: where a command runs, the folder an agent asks to write anywhere in,
+/// the access it asks for, and the host it would reach.
+pub const FOLDER: &str = "Folder";
+pub const WRITES_IN: &str = "Asks to write in";
+pub const ACCESS: &str = "Access";
+pub const NETWORK: &str = "Network";
+
 /// The most patch text a request carries. A request is part of the
 /// conversation's state, which every window is sent again as it changes, and
 /// nobody reads this much in a card.
