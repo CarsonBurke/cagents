@@ -153,7 +153,7 @@ determine which models and permission modes are available.
   program. Other shell keys reach the program unless you bind them to
   workspace actions.
   **Ctrl+F** finds in the focused terminal,
-  chat transcript or editor, and otherwise searches projects. The
+  chat transcript, editor or web page, in settings, and on a board. The
   review chords act in pull request and local diff panes.
   `Ctrl+PageUp`/`Ctrl+PageDown` and configured `Ctrl+Shift` letters
   also belong to the workspace.
@@ -245,11 +245,11 @@ remembers the order and which sections are expanded.
   [A conversation's work](#a-conversations-work)). It appears once there is
   something to list.
 - **Source control** and **Files** share one section, titled for the view shown,
-  behind a switch in its header. In a chat it sits beneath the Work row it
-  belongs to, and folding it folds it in every chat in the window. In a terminal
-  or an editor, which follows no conversation, it opens by default, and folding
-  it there folds it in that pane until cagents restarts. A folder that is not a
-  Git worktree has only **Files**.
+  behind a switch in its header. In a chat it shows a worktree of the chat's work
+  and names its branch, and folding it folds it in every chat in the window. In a
+  terminal or an editor, which follows no conversation, it opens by default, and
+  folding it there folds it in that pane until cagents restarts. A folder that is
+  not a Git worktree has only **Files**.
 - With an editor focused, **Problems** lists its language server's
   diagnostics, and a references or definitions request lists its results.
   Neither appears while there is nothing to show. When the server can't be
@@ -262,7 +262,8 @@ remembers the order and which sections are expanded.
 The Source control and Files views:
 
 - **Files** browses the selected worktree and can list untracked, nonignored
-  file names.
+  file names. Files with uncommitted changes carry their Git status, and a
+  folder has a dot when something in it changed; hover either to read it.
 - **Source control** provides diffs, staging, commits, push/publish, and history. Its
   views are **Changes** (staged, unstaged, and untracked files), **Branch**
   (everything changed since the merge base with the default branch), and
@@ -307,7 +308,8 @@ button (its tooltip reads "Pull requests in" and the project's name). It
 opens that project's open PRs, including those with no local worktree. The
 **pull request pane** shows open pull requests on the left, and the selected
 one's changed files with their GitHub **viewed** marks under a header that shows
-progress and links to GitHub.
+progress and links to GitHub. To open one that has merged or closed, search for
+its number, such as `#123`, and choose **Open #123**.
 
 A pull request pane stays in the worktree or channel where you opened it.
 Worktree discovery and background GitHub refreshes update metadata without
@@ -534,18 +536,26 @@ yet pushed and changes not yet committed; hover one for the detail. A PR in
 another repository names that repository beneath its title. When GitHub can't
 be reached, rows keep their last known state and say when it was read.
 
-Pressing a row opens it: a pull request in the review pane, or on GitHub,
-as **Settings → Open pull requests in** says, and a worktree without one at its
-first change in the diff editor. The shown work's changes and files sit beneath
-its row, so they never belong to a worktree you have to guess at; with Work
-folded, or a search leaving that row out, they return as their own section.
-Until you press a row, the shown work is the worktree the conversation runs in,
-else the first work checked out in Projects. Pressing one changes only what the
-inspector shows: the sidebar keeps its selection, and each conversation keeps
-its choice while cagents runs.
-An open PR's row also lists its checks, the ones most in need of attention
-first; choose a check to open its page. A PR with no worktree here says so in
-place of changes.
+Pressing a row opens its work in a pane. A pull request opens in the
+[review pane](#pull-request-review), also once it has merged or closed, and the
+inspector stays as it was. It opens on GitHub instead when **Settings → Links →
+Open pull requests in** says so, when no project in the sidebar has its
+repository, or while GitHub CLI isn't signed in. A worktree without a pull
+request opens at its first uncommitted change in the diff editor; when it has
+none, its source control comes into view. A row stays marked while a pane shows
+its work.
+
+Point at a pull request's row for its buttons: review it, open it on GitHub, or
+list its checks beneath the row, the ones most in need of attention first; choose
+a check to open its page. A row's menu copies a pull request's number, link,
+title or branch, and opens a worktree's folder.
+
+**Source control** shows the changes and files of one worktree and names its
+branch: the one the conversation runs in, when it made changes there, else the
+first it changed that the sidebar lists. **Show changes** in a row's menu shows
+that row's worktree instead, and so does opening a worktree's changes from its
+row. Each conversation keeps its choice while cagents runs, and the sidebar keeps
+its selection.
 
 A long list folds its merged pull requests into one **Merged** row; press it to
 list them. The search button on the Work header, shown on hover or focus, finds
@@ -1086,15 +1096,24 @@ and when that project closes it moves to another open one and keeps answering.
 It turns off only when you close the last open project, and moves to the next
 project you open, still off until you turn it on.
 
-They never race you. If you answer first, the automation's answer is dropped,
-and a prompt it hasn't decided within about a minute stays for you, as does
-whatever was already waiting when you turned it on. Each decision appears in the
-session's transcript, such as "Approved by Permission reviewer: …", and under
-**Decisions** on the automation's page, where selecting one opens its
-session. A waiting prompt says whether an automation is still deciding it or has
-left it for you, and offers **Turn off for this session**, which holds for the
-sessions that resume it; the session's permissions menu has the same switch.
-Only you can change these settings; an agent's request is refused.
+They never race you. You can answer a prompt at any time, and if you answer
+first, the automation's answer is dropped. A prompt has no time limit: when many
+arrive at once, they wait their turn. One is left for you when the automation
+can't tell what you'd want, and when it was already waiting as you turned the
+automation on. When a run fails, or is ended because it made no progress for six
+minutes, its prompts wait a minute and are then tried one at a time in a new
+conversation, taking turns with new prompts. While runs keep failing, as in an
+outage, the wait grows to 25 minutes and stays there until one works; you are
+notified of the first failure only. A prompt whose runs keep failing while
+others are decided is left for you. Prompts still undecided when cagents
+restarts are decided afterwards. Each decision appears in the session's
+transcript, such as "Approved by Permission reviewer: …", and under
+**Decisions** on the automation's page, where selecting one opens its session. A
+waiting prompt says whether an automation is deciding it, will decide it, will
+try it again or has left it for you, and offers **Turn off for this session**,
+which holds for the sessions that resume it; the session's permissions menu has
+the same switch. Only you can change these settings; an agent's request is
+refused.
 
 ```sh
 cagents automation session SESSION_ID off
@@ -1330,6 +1349,18 @@ The address bar keeps the complete URL and accepts local addresses such as
 **Ctrl+L** focuses the address bar; **Ctrl+R** or **F5** reloads, and **Alt+Left**
 and **Alt+Right** navigate history. The loading indicator reserves its space,
 and Stop cancels navigation. Search input uses the configured search URL.
+
+**Ctrl+F** finds text in the page: **Enter** and **Shift+Enter** go to the next
+and previous match, and **Escape** closes the find bar with the match still
+selected. Reloading the page or opening another also closes the bar.
+**Ctrl++** and **Ctrl+-** zoom the page and **Ctrl+0** puts it back to its own
+size, as does the percentage the toolbar shows while a page is zoomed. Each
+site keeps its zoom.
+
+A page that asks something, with a dialog of its own or before you leave it with
+unsaved changes, waits while you answer under its toolbar: **Enter** accepts and
+**Escape** refuses. When a page keeps asking, **Block more dialogs** refuses the
+rest until it loads again. Closing the pane doesn't ask.
 
 ## Native agent chat
 

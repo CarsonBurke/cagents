@@ -169,6 +169,7 @@ impl Cagents {
     /// the person chose another control in between.
     pub(super) fn focus_pane_keyboard(&mut self, card: CardId) -> Task<Message> {
         let claim = self.claim_automation_pane(card);
+        self.type_in_page(card);
         self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
         let offscreen_keyboard = &mut self.shared_views.automation_interaction.offscreen_keyboard;
         let focus = if *offscreen_keyboard == Some(card) {
@@ -180,16 +181,42 @@ impl Cagents {
         Task::batch([claim, focus])
     }
 
+    /// Browser pane `card`'s page takes the typing, not a control over it.
+    pub(super) fn type_in_page(&mut self, card: CardId) {
+        #[cfg(target_os = "linux")]
+        if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) {
+            browser.typing = None;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = card;
+    }
+
     pub(super) fn focus_pane_keyboard_unless_held_outside(
         &mut self,
         card: CardId,
     ) -> Task<Message> {
+        self.type_in_page(card);
         self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
-        workspace_widget::focus_unless_held_outside(
-            self.workspace_scroll_id.clone(),
+        self.focus_unless_held_outside(
             self.card_keyboard_focus(card),
             Some(Message::HoverKeyboardHeldOutside(card)),
             None,
+        )
+    }
+
+    /// Focuses `target` unless a control outside the panes and their tabs
+    /// has the keyboard.
+    pub(super) fn focus_unless_held_outside(
+        &self,
+        target: widget::Id,
+        held_outside: Option<Message>,
+        before_focus: Option<Message>,
+    ) -> Task<Message> {
+        workspace_widget::focus_unless_held_outside(
+            [self.workspace_scroll_id.clone(), chrome_ui::tabs_id()],
+            target,
+            held_outside,
+            before_focus,
         )
         .map(cosmic::Action::App)
     }
@@ -226,13 +253,11 @@ impl Cagents {
         if !self.automation_pane_needs_open(card) {
             return self.focus_pane_keyboard_unless_held_outside(card);
         }
-        workspace_widget::focus_unless_held_outside(
-            self.workspace_scroll_id.clone(),
+        self.focus_unless_held_outside(
             self.card_keyboard_focus(card),
             Some(Message::HoverKeyboardHeldOutside(card)),
             Some(Message::AutomationPaneHoverReady(card)),
         )
-        .map(cosmic::Action::App)
     }
 
     /// The keyboard after the window is activated: the focused pane's own
@@ -978,6 +1003,13 @@ impl Cagents {
                 Some(target) => target,
                 None => self.card_header_widget_id(card),
             },
+            // A page that waits on a dialog takes no typing, and its dialog
+            // the keys that answer it.
+            #[cfg(target_os = "linux")]
+            Some(CardRuntime::Browser(browser)) => browser.dialog.as_ref().map_or_else(
+                || self.card_header_widget_id(card),
+                |asked| browser_dialog::focus_id(card, asked),
+            ),
             // Arriving at settings means looking for one, so the keyboard
             // lands in its search field.
             Some(CardRuntime::Settings) => crate::settings_widgets::search_id(),

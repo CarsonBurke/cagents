@@ -745,6 +745,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         id: "opus".into(),
                         label: "Opus".into(),
                         reasoning: vec!["low".into(), "high".into()],
+                        default_reasoning: None,
                     }],
                     permission_modes: vec![PermissionMode {
                         id: "default".into(),
@@ -1357,30 +1358,42 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                             id: "claude".into(),
                             label: "Claude Code".into(),
                             surfaces: vec![Surface::Chat, Surface::Terminal],
-                            permission_modes: vec![
-                                PermissionMode {
-                                    id: "manual".into(),
-                                    label: "Ask before edits".into(),
-                                    description: "Review tool requests before allowing them".into(),
-                                },
-                                PermissionMode {
-                                    id: "acceptEdits".into(),
-                                    label: "Auto-accept edits".into(),
-                                    description: "Allow file edits; review other tool requests".into(),
-                                },
-                            ],
-                            default_permission_mode: Some("acceptEdits".into()),
-                            model: None,
-                            reasoning: None,
+                            offer: StartOffer {
+                                permission_modes: vec![
+                                    PermissionMode {
+                                        id: "manual".into(),
+                                        label: "Ask before edits".into(),
+                                        description: "Review tool requests before allowing them".into(),
+                                    },
+                                    PermissionMode {
+                                        id: "acceptEdits".into(),
+                                        label: "Auto-accept edits".into(),
+                                        description: "Allow file edits; review other tool requests".into(),
+                                    },
+                                ],
+                                default_permission_mode: Some("acceptEdits".into()),
+                                model: None,
+                                reasoning: None,
+                                ..StartOffer::default()
+                            },
+                            accounts: Vec::new(),
+                            default_account: None,
+                            preferred_account: None,
                         },
                         StartProvider {
                             id: "omp".into(),
                             label: "Oh My Pi".into(),
                             surfaces: vec![Surface::Chat, Surface::Terminal],
-                            permission_modes: Vec::new(),
-                            default_permission_mode: None,
-                            model: None,
-                            reasoning: None,
+                            offer: StartOffer {
+                                permission_modes: Vec::new(),
+                                default_permission_mode: None,
+                                model: None,
+                                reasoning: None,
+                                ..StartOffer::default()
+                            },
+                            accounts: Vec::new(),
+                            default_account: None,
+                            preferred_account: None,
                         },
                     ],
                     default_provider: Some("claude".into()),
@@ -1450,6 +1463,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     permission_mode: Some("acceptEdits".into()),
                     model: None,
                     reasoning: None,
+                    account: None,
                     prompt: "Fix the invoice totals.".into(),
                     idempotency_key: "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e92".into(),
                 },
@@ -1466,6 +1480,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     permission_mode: None,
                     model: None,
                     reasoning: None,
+                    account: None,
                     prompt: "Run the tests.".into(),
                     idempotency_key: "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e93".into(),
                 },
@@ -1520,14 +1535,20 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         id: "codex".into(),
                         label: "Codex".into(),
                         surfaces: vec![Surface::Chat, Surface::Terminal],
-                        permission_modes: vec![PermissionMode {
-                            id: "workspaceWrite".into(),
-                            label: "Workspace write".into(),
-                            description: "Allow changes inside the workspace".into(),
-                        }],
-                        default_permission_mode: None,
-                        model: Some("gpt-5.5".into()),
-                        reasoning: Some("high".into()),
+                        offer: StartOffer {
+                            permission_modes: vec![PermissionMode {
+                                id: "workspaceWrite".into(),
+                                label: "Workspace write".into(),
+                                description: "Allow changes inside the workspace".into(),
+                            }],
+                            default_permission_mode: None,
+                            model: Some("gpt-5.5".into()),
+                            reasoning: Some("high".into()),
+                            ..StartOffer::default()
+                        },
+                        accounts: Vec::new(),
+                        default_account: None,
+                        preferred_account: None,
                     }],
                     default_provider: Some("codex".into()),
                     can_create_worktrees: true,
@@ -1545,8 +1566,133 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     permission_mode: Some("workspaceWrite".into()),
                     model: Some("gpt-5.5".into()),
                     reasoning: Some("high".into()),
+                    account: None,
                     prompt: "Fix the invoice totals.".into(),
                     idempotency_key: "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e94".into(),
+                },
+            ),
+        ),
+        (
+            "welcome start choices",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.2.20".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                features: vec![
+                    Feature::ConversationDetails,
+                    Feature::StartWork,
+                    Feature::StartChoices,
+                ],
+                push: None,
+                withheld: Vec::new(),
+            })),
+        ),
+        (
+            "ok work options with models and accounts",
+            server(ServerLine::Ok {
+                id: 62,
+                reply: Reply {
+                    start: Some(Box::new(StartOptions {
+                        providers: vec![StartProvider {
+                            id: "codex".into(),
+                            label: "Codex".into(),
+                            surfaces: vec![Surface::Chat, Surface::Terminal],
+                            offer: StartOffer {
+                                models: vec![
+                                    ModelChoice {
+                                        id: "gpt-5.5".into(),
+                                        label: "GPT-5.5".into(),
+                                        reasoning: vec!["low".into(), "high".into()],
+                                        default_reasoning: Some("low".into()),
+                                    },
+                                    ModelChoice {
+                                        id: "gpt-5.5-mini".into(),
+                                        label: "GPT-5.5 mini".into(),
+                                        reasoning: Vec::new(),
+                                        default_reasoning: None,
+                                    },
+                                ],
+                                default_model: Some("gpt-5.5".into()),
+                                ..StartOffer::default()
+                            },
+                            accounts: vec![
+                                StartAccount {
+                                    id: "codex/system".into(),
+                                    label: "Personal".into(),
+                                    plan: Some("Pro".into()),
+                                    allowance: Some(Allowance {
+                                        label: "Weekly".into(),
+                                        left_percent: 57,
+                                        resets_at: Some(1700000000000),
+                                    }),
+                                    limited: false,
+                                    signed_out: false,
+                                    offer: None,
+                                },
+                                StartAccount {
+                                    id: "codex/6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a46".into(),
+                                    label: "work@example.com".into(),
+                                    plan: None,
+                                    allowance: None,
+                                    limited: true,
+                                    signed_out: true,
+                                    offer: Some(StartOffer {
+                                        models: vec![ModelChoice {
+                                            id: "gpt-5.5-mini".into(),
+                                            label: "GPT-5.5 mini".into(),
+                                            reasoning: Vec::new(),
+                                            default_reasoning: None,
+                                        }],
+                                        ..StartOffer::default()
+                                    }),
+                                },
+                            ],
+                            default_account: Some("codex/system".into()),
+                            preferred_account: None,
+                        }, StartProvider {
+                            id: "claude".into(),
+                            label: "Claude Code".into(),
+                            surfaces: vec![Surface::Chat],
+                            offer: StartOffer::default(),
+                            accounts: ["claude/system", "claude/6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a47"]
+                                .into_iter()
+                                .zip(["Personal", "Work"])
+                                .map(|(id, label)| StartAccount {
+                                    id: id.into(),
+                                    label: label.into(),
+                                    plan: None,
+                                    allowance: None,
+                                    limited: false,
+                                    signed_out: false,
+                                    offer: None,
+                                })
+                                .collect(),
+                            default_account: None,
+                            preferred_account: Some("claude/system".into()),
+                        }],
+                        default_provider: Some("codex".into()),
+                        can_create_worktrees: false,
+                        worktrees: Vec::new(),
+                    })),
+                    ..Reply::default()
+                },
+            }),
+        ),
+        (
+            "session.start on an account",
+            request(
+                63,
+                Call::StartSession {
+                    channel: "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a44".into(),
+                    surface: Surface::Chat,
+                    provider: "codex".into(),
+                    permission_mode: None,
+                    model: Some("gpt-5.5-mini".into()),
+                    reasoning: None,
+                    account: Some("codex/6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a46".into()),
+                    prompt: "Fix the invoice totals.".into(),
+                    idempotency_key: "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e95".into(),
                 },
             ),
         ),

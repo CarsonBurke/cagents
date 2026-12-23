@@ -271,8 +271,8 @@ impl Cagents {
         let id = runtime.session.id;
         let directory = runtime.session.launch.recipe.working_directory.clone();
         let account = self.default_account_for_directory(provider, &directory);
-        let automatic = self.automatic_accounts_for_directory(provider, &directory);
-        let mut session = match fresh_chat_session(provider, id, directory, &account, automatic) {
+        let movable = self.project_leaves_account(provider, &directory);
+        let mut session = match fresh_chat_session(provider, id, directory, &account, movable) {
             Ok(session) => session,
             Err(error) => {
                 tracing::debug!(%card, %error, "kept a draft on a missing provider");
@@ -1054,13 +1054,13 @@ impl Cagents {
         working_directory: PathBuf,
     ) -> Result<chat::Session, String> {
         let account = self.default_account_for_directory(provider, &working_directory);
-        let automatic = self.automatic_accounts_for_directory(provider, &working_directory);
+        let movable = self.project_leaves_account(provider, &working_directory);
         let mut session = fresh_chat_session(
             provider,
             TerminalId::new(),
             working_directory,
             &account,
-            automatic,
+            movable,
         )?;
         self.start_in_remembered_permission_mode(&mut session);
         Ok(session)
@@ -1147,6 +1147,21 @@ impl Cagents {
         if ephemeral {
             self.chat_ui.default_chats.insert(card_id);
         }
+        // A started conversation placed at a terminal is the one it ran, and
+        // takes its place as switching the running terminal would: with its
+        // inspector as the reader left it and the name an agent gave it.
+        let continued = beside.map(|(source, _)| source).filter(|source| {
+            !session.is_unstarted()
+                && self
+                    .card_state(*source)
+                    .is_some_and(|source| matches!(source.kind, CardKind::Terminal(_)))
+        });
+        if let Some(terminal) = continued {
+            self.pane_inspectors.inherit(terminal, card_id);
+            if let Some(name) = self.chrome_ui.agent_names.get(&terminal).cloned() {
+                self.chrome_ui.agent_names.insert(card_id, name);
+            }
+        }
         let save_title = user_title.is_some();
         let card = CardState {
             id: card_id,
@@ -1159,9 +1174,7 @@ impl Cagents {
                 beside
                     .and_then(|(source, _)| self.card_state(source))
                     .map_or(self.settings.default_column_fraction, |source| {
-                        // A started conversation placed at a terminal is the
-                        // one it ran, and takes its place.
-                        if matches!(source.kind, CardKind::Chat(_)) || !session.is_unstarted() {
+                        if matches!(source.kind, CardKind::Chat(_)) || continued.is_some() {
                             source.width_fraction
                         } else {
                             self.settings.default_column_fraction

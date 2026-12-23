@@ -499,6 +499,7 @@ impl SidebarModel {
         ProjectMenus {
             editors: &self.external_editors,
             device: self.device.as_deref(),
+            primary: false,
         }
     }
 
@@ -2900,8 +2901,8 @@ use source_control_model::*;
 #[allow(unused_imports)]
 pub use source_control_model::{
     BranchChangeRow, BranchChanges, BranchChangesModel, ChangeGroup, ChangeRow, CommitChanges,
-    CommitRow, FileRow, FileSearch, FileTree, FolderGitStatus, FolderListing, PublishDraft,
-    ReviewFile, ReviewPosition, ReviewScope, SourceControlModel,
+    CommitRow, FileRow, FileSearch, FileTree, FolderListing, PublishDraft, ReviewFile,
+    ReviewPosition, ReviewScope, SourceControlModel, TreeGitStatus,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

@@ -34,3 +34,4 @@ pub mod snapshot;
 pub mod touch;
 #[cfg(target_os = "linux")]
 pub mod transport;
+pub mod zoom;

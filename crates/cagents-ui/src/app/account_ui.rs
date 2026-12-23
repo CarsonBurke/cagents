@@ -48,6 +48,7 @@ use cagents_ui_accounts::probe::{
 };
 
 use crate::account::login::{login_arguments, sign_in_provider};
+use crate::account::routing::Hold;
 use crate::account::{
     self, Account, AccountHome, AccountId, Identity, LiveReport, UsageSnapshot, UsageSource,
     UsageStatus, UsageWindow,
@@ -899,26 +900,60 @@ impl State {
         {
             return None;
         }
+        let default = self.reader_default(provider);
         Some(StartsNewWork {
             account: self.new_work_account(provider, now).id(),
-            automatic: self.registry.automatic(provider),
+            default_signed_out: default
+                .as_ref()
+                .and_then(|default| self.account(default))
+                .is_some_and(|default| self.signed_out(default, now)),
+            default,
         })
     }
 
+    /// The account the reader set as `provider`'s default, or None where they
+    /// leave the choice to cagents.
+    fn reader_default(&self, provider: Provider) -> Option<AccountId> {
+        (!self.registry.automatic(provider)).then(|| self.chosen_account(provider).id())
+    }
+
+    /// Whether cagents picks an account for some of `provider`'s work, by
+    /// what each has left: always, or while the reader's default is out.
+    fn chooses_account(&self, provider: Provider) -> bool {
+        self.registry.automatic(provider) || self.another_account(&self.chosen_account(provider))
+    }
+
+    /// Whether work on `current` has another listed account it could go to,
+    /// whatever that one has left.
+    fn another_account(&self, current: &Account) -> bool {
+        self.alternate_accounts(current)
+            .any(|candidate| table::listed(self, candidate))
+    }
+
+    /// Whether `account` can take no work for want of a sign-in, rather than
+    /// of usage.
+    fn signed_out(&self, account: &AccountState, now: Millis) -> bool {
+        self.routing_blocked(&account.account, now)
+            && account
+                .probe
+                .snapshot()
+                .is_some_and(|snapshot| snapshot.status != UsageStatus::Limited)
+    }
+
     /// The account `provider` starts new work on outside a project at
-    /// `now`: the default, or while cagents chooses, the account it has
-    /// moved to once the default ran out.
+    /// `now`: the default, or while it is out, the one automatic switching
+    /// moves to.
     fn new_work_account(&self, provider: Provider, now: Millis) -> Account {
-        let preferred = self.registry.default_account(provider, self.homes.as_ref());
-        let preferred = self
-            .account(&preferred.id())
-            .map_or(preferred.clone(), |state| state.account.clone());
-        if self.registry.automatic(provider) {
-            self.automatic_alternate(&preferred, now)
-                .unwrap_or(preferred)
-        } else {
-            preferred
-        }
+        let chosen = self.chosen_account(provider);
+        self.automatic_alternate(&chosen, now).unwrap_or(chosen)
+    }
+
+    /// The account chosen for `provider`'s new work outside a project,
+    /// whether or not it can take any now.
+    fn chosen_account(&self, provider: Provider) -> Account {
+        let chosen = self.registry.default_account(provider, self.homes.as_ref());
+        self.account(&chosen.id())
+            .map_or(chosen, |state| state.account.clone())
     }
 
     /// The account automatic switching moves to from `current` at `now`,
@@ -1434,14 +1469,14 @@ impl AccountState {
 
     /// The window every summary of this account leads with as of `now`,
     /// while its figures are figures rather than a state: see
-    /// [`lead_window`].
+    /// [`UsageSnapshot::lead_window`].
     fn headline(&self, now: Millis) -> Option<&UsageWindow> {
         let snapshot = self.usage().snapshot.as_ref()?;
         matches!(
             snapshot.status,
             UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
         )
-        .then(|| lead_window(snapshot, now))
+        .then(|| snapshot.lead_window(now))
         .flatten()
     }
 
@@ -1452,8 +1487,8 @@ impl AccountState {
             matches!(
                 snapshot.status,
                 UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
-            ) && summary_status(snapshot, now) != UsageStatus::Limited
-                && all_refilled(snapshot, now)
+            ) && snapshot.summary_status(now) != UsageStatus::Limited
+                && snapshot.refilled(now)
         })
     }
 
@@ -1475,12 +1510,12 @@ impl AccountState {
                 // 80% left is not running low because the session is. A
                 // warning another window's own figure already explains, such
                 // as a model's allowance, is that window's, not the lead's.
-                let status = summary_status(snapshot, now);
+                let status = snapshot.summary_status(now);
                 let warned = snapshot
                     .windows
                     .iter()
                     .find(|warned| warned.binding && warned.kind != account::WindowKind::Scoped)
-                    .or_else(|| lead_window(snapshot, now));
+                    .or_else(|| snapshot.lead_window(now));
                 // A window the provider marked keeps its warning; otherwise
                 // another current window over the line explains it.
                 let explained_elsewhere = !warned.is_some_and(|warned| warned.binding)
@@ -2141,76 +2176,6 @@ struct Chip {
     tooltip: RichTip<'static>,
 }
 
-/// The window every summary of an account leads with as of `now` - the chat
-/// footer's ring, the status bar's chip, each row of the account pickers -
-/// so that one account never shows two figures at once: the account-wide
-/// window with the least left.
-///
-/// Providers can omit the binding mark even at 99% of a week used. One
-/// model's own allowance leads only where the account has
-/// nothing else, as Antigravity's pools are, since running out of it leaves
-/// every other model working. A window whose reset time has passed since its
-/// figure was read has been refilled, so its old figure does not lead; with
-/// every window refilled, none does.
-fn lead_window(snapshot: &UsageSnapshot, now: Millis) -> Option<&UsageWindow> {
-    account::tightest(
-        leading_windows(snapshot).filter(|window| !snapshot.window_has_reset(window, now)),
-    )
-}
-
-/// The windows that can lead a summary of `snapshot`: the account-wide ones,
-/// or, for an account with nothing else, its models' own allowances.
-fn leading_windows(snapshot: &UsageSnapshot) -> impl Iterator<Item = &UsageWindow> {
-    let account_wide = snapshot
-        .windows
-        .iter()
-        .any(|window| window.kind != account::WindowKind::Scoped);
-    snapshot
-        .windows
-        .iter()
-        .filter(move |window| !account_wide || window.kind != account::WindowKind::Scoped)
-}
-
-/// Whether every window that could lead `snapshot` has reset since it was
-/// read, as of `now`: refilled, though only the next check can give the
-/// figures. One model's allowance still running does not hold the account.
-fn all_refilled(snapshot: &UsageSnapshot, now: Millis) -> bool {
-    let mut leading = leading_windows(snapshot).peekable();
-    leading.peek().is_some() && leading.all(|window| snapshot.window_has_reset(window, now))
-}
-
-/// Once an account window refills, the remaining figures determine urgency.
-/// Keep an explicit denial unless an exhausted account-wide window refilled.
-fn summary_status(snapshot: &UsageSnapshot, now: Millis) -> UsageStatus {
-    if matches!(
-        snapshot.status,
-        UsageStatus::NeedsLogin | UsageStatus::Unavailable
-    ) {
-        return snapshot.status;
-    }
-    if snapshot.ordinary_usage_allowed == Some(false) {
-        return if snapshot.account_limit_has_reset(now) {
-            UsageStatus::Ok
-        } else {
-            UsageStatus::Limited
-        };
-    }
-    if leading_windows(snapshot).any(|window| snapshot.window_has_reset(window, now)) {
-        UsageStatus::Ok
-    } else {
-        snapshot.status
-    }
-}
-
-fn report_limit(
-    snapshot: &UsageSnapshot,
-    status: UsageStatus,
-    window: Option<&UsageWindow>,
-) -> bool {
-    status == UsageStatus::Limited
-        && (snapshot.ordinary_usage_allowed == Some(false) || window.is_none())
-}
-
 /// Why a working account of a provider that always reports limits has none
 /// to show, as a sentence for the reader: its last check confirmed the
 /// sign-in, plan and models, but could not read what is left.
@@ -2261,7 +2226,8 @@ fn preview_row_included(
 ) -> bool {
     selected.map_or_else(
         || {
-            lead_window(snapshot, now)
+            snapshot
+                .lead_window(now)
                 .is_some_and(|window| preview_window_key(provider, window) == key)
         },
         |rows| rows.iter().any(|row| row == key),
@@ -2390,10 +2356,10 @@ fn preview_chips(
             account,
             name,
             now,
-            |snapshot| lead_window(snapshot, now),
+            |snapshot| snapshot.lead_window(now),
             mode,
         );
-        if let Some(window) = lead_window(snapshot, now) {
+        if let Some(window) = snapshot.lead_window(now) {
             summary.text = format!("{}: {}", window.label, summary.text);
         }
         chips.push(summary);
@@ -2411,7 +2377,7 @@ fn chip(account: &AccountState, name: &str, now: Millis, mode: AccountUsageDispl
         account,
         name,
         now,
-        |snapshot| lead_window(snapshot, now),
+        |snapshot| snapshot.lead_window(now),
         mode,
     );
     // An account-wide figure needs no name. One model's allowance leads only
@@ -2435,7 +2401,7 @@ fn choice_chip(account: &AccountState, now: Millis, mode: AccountUsageDisplay) -
         account,
         account.name(),
         now,
-        |snapshot| lead_window(snapshot, now),
+        |snapshot| snapshot.lead_window(now),
         mode,
     );
     if summary.usage_fraction.is_some()
@@ -2495,7 +2461,7 @@ fn chip_with_window(
         };
     };
     let window = window_of(snapshot);
-    let status = summary_status(snapshot, now);
+    let status = snapshot.summary_status(now);
     match snapshot.status {
         UsageStatus::NeedsLogin => Chip {
             text: "Sign in".into(),
@@ -2517,7 +2483,7 @@ fn chip_with_window(
             ),
         },
         UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
-            if report_limit(snapshot, status, window) =>
+            if snapshot.limited_beyond(window, now) =>
         {
             Chip {
                 // A provider that reports no limits is limited only by a
@@ -2547,7 +2513,7 @@ fn chip_with_window(
             }
         }
         UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
-            if window.is_none() && all_refilled(snapshot, now) =>
+            if window.is_none() && snapshot.refilled(now) =>
         {
             refilled_chip(account, name, mode)
         }
@@ -2695,35 +2661,84 @@ fn window_row_at(
     }
 }
 
-/// The account new work starts on, for its tag in the pane and switcher.
+/// Where new work starts, for the tags in the pane and switcher.
 pub(super) struct StartsNewWork {
+    /// The account it starts on now.
     account: AccountId,
-    /// Whether cagents chooses it, and moves on once it runs out, rather
-    /// than the reader having set it as the default.
-    automatic: bool,
+    /// The account the reader set as the default, which new work leaves
+    /// only while it is out. None while cagents chooses.
+    default: Option<AccountId>,
+    /// Whether that default is out for want of a sign-in, rather than of
+    /// usage.
+    default_signed_out: bool,
 }
 
 impl StartsNewWork {
-    /// `id`'s tag and what it means, if new work starts on it.
-    pub(super) fn tag(&self, id: &AccountId) -> Option<(&'static str, &'static str)> {
-        (&self.account == id).then_some(if self.automatic {
-            (
-                "Used for new chats",
-                "New conversations start on this account until it runs out; then cagents picks another. Set an account as the default to stay on it.",
-            )
-        } else {
-            ("Default", "New conversations start on this account.")
+    /// The reader's default alone, where it says nothing of where new work
+    /// starts now.
+    fn default_only(self) -> Option<Self> {
+        self.default.map(|default| Self {
+            account: default.clone(),
+            default: Some(default),
+            default_signed_out: self.default_signed_out,
         })
+    }
+
+    /// Whether new work starts on `id` by cagents' choice, rather than the
+    /// reader's.
+    pub(super) fn chose(&self, id: &AccountId) -> bool {
+        &self.account == id && self.default.as_ref() != Some(id)
+    }
+
+    /// `id`'s tag and what it means, if it is the default or new work
+    /// starts on it.
+    pub(super) fn tag(&self, id: &AccountId) -> Option<(&'static str, &'static str)> {
+        const USED: &str = "Used for new chats";
+        let used = &self.account == id;
+        match &self.default {
+            // The daemon compares every account when a conversation starts, so
+            // only a terminal is sure to start here.
+            None => used.then_some((
+                "Automatic",
+                "cagents picks the account for each new conversation by what every account has left. Terminals start on this one until it runs out. Set an account as the default to start on it first.",
+            )),
+            Some(default) if default == id => Some((
+                "Default",
+                if used {
+                    "New conversations start on this account. While it is out, they start on another."
+                } else if self.default_signed_out {
+                    "This account isn't signed in, so new conversations start on another until it is."
+                } else {
+                    "This account is out, so new conversations start on another until it has usage again."
+                },
+            )),
+            Some(_) => used.then_some((
+                USED,
+                if self.default_signed_out {
+                    "Your default account isn't signed in, so new conversations start here until it is."
+                } else {
+                    "Your default account is out, so new conversations start here until it has usage again."
+                },
+            )),
+        }
+    }
+
+    /// Why new work starts on another account than the reader's default,
+    /// where it does and `id` is either of the two.
+    fn rerouted(&self, id: &AccountId) -> Option<&'static str> {
+        self.default
+            .as_ref()
+            .is_some_and(|default| default != &self.account)
+            .then(|| self.tag(id))?
+            .map(|(_, why)| why)
     }
 
     /// `id`'s tag on a row whose check already marks it as where new work
     /// starts: nothing for a default the reader set, which the check says,
-    /// but that cagents chooses, which it does not.
+    /// but why it is another account, which it does not.
     pub(super) fn checked_tag(&self, id: &AccountId) -> Option<(&'static str, &'static str)> {
-        self.automatic
-            .then(|| self.tag(id))
-            .flatten()
-            .map(|(_, why)| ("Automatic", why))
+        let (tag, why) = self.tag(id)?;
+        (self.default.as_ref() != Some(id)).then_some((tag, why))
     }
 }
 
@@ -2771,7 +2786,7 @@ impl AccountGauge {
 /// its provider reports no windows.
 ///
 /// The ring takes the window every summary of the account leads with (see
-/// [`lead_window`]); the rest are listed beneath it. A window whose reset
+/// [`UsageSnapshot::lead_window`]); the rest are listed beneath it. A window whose reset
 /// time has passed since its figure was read is listed as refilled.
 fn account_gauge(
     account: &AccountState,
@@ -2786,12 +2801,12 @@ fn account_gauge(
         return None;
     }
     let now_seconds = unix_seconds(now);
-    let lead = lead_window(snapshot, now);
+    let lead = snapshot.lead_window(now);
     // As the status bar's chip reads it: a provider that says ordinary use is
     // not allowed, or a limit with no window to show, is limited whatever
     // the figures say. A window that could lead and has refilled since then
     // may have lifted either.
-    let limited = report_limit(snapshot, summary_status(snapshot, now), lead);
+    let limited = snapshot.limited_beyond(lead, now);
     let old = lead.map_or_else(
         || usage_is_old(snapshot, now),
         |window| window_is_stale(snapshot, window, now),
@@ -2799,7 +2814,7 @@ fn account_gauge(
     // Every window refilled since the check leaves no current figure: they
     // are as good as unused, but only the next check can say so.
     let stale = old || account.usage().failure.is_some() || (lead.is_none() && !limited);
-    if lead.is_none() && !limited && !all_refilled(snapshot, now) {
+    if lead.is_none() && !limited && !snapshot.refilled(now) {
         return None;
     }
     let tone = if stale {
@@ -3298,9 +3313,11 @@ impl ProviderChoices {
                 detail.push(plan);
             }
             let window = account.headline(state.now_ms);
-            let limited = account.usage().snapshot.as_ref().is_some_and(|snapshot| {
-                report_limit(snapshot, summary_status(snapshot, state.now_ms), window)
-            });
+            let limited = account
+                .usage()
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.limited_beyond(window, state.now_ms));
             // Windows that have all refilled read as unused, as the chip and
             // the ring read them, until the next check gives their figures.
             let refilled = window.is_none() && account.refilled(state.now_ms);
@@ -3417,6 +3434,19 @@ impl<'a> Iterator for AccountChoicesIter<'a> {
     }
 }
 
+/// Whose choice keeps a conversation on its account while that account is
+/// out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HeldBy {
+    /// Someone picked the account for the conversation.
+    Conversation,
+    /// Someone chose the account for the conversation's project.
+    Project,
+    /// Someone chose another account for the conversation's project, which
+    /// keeps cagents from choosing one for its work.
+    ProjectElsewhere,
+}
+
 /// The account picker a conversation's composer shows.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ChatAccounts<'a> {
@@ -3428,6 +3458,12 @@ pub(super) struct ChatAccounts<'a> {
     /// only for its usage, and offers no picker.
     pub choosable: bool,
     pub choices: AccountChoices<'a>,
+    /// What keeps the conversation on this account, or None where it goes
+    /// on under another one while this is out.
+    pub held: Option<HeldBy>,
+    /// Why a new conversation starts on another account than the reader's
+    /// default, where this is that default or the account in its place.
+    pub rerouted: Option<&'static str>,
 }
 
 fn missing_device_cli(provider: Provider, device: &str) -> String {
