@@ -208,7 +208,8 @@ Workspace, native chat, and review shortcuts are configurable; see
 
 ### Shortcuts by where you are
 
-The chat selection shortcuts apply to the focused native chat. Use Up/Down or
+The chat selection shortcuts apply to the focused native chat. Opened with one,
+or with Enter on its control, a picker takes the keyboard: use Up/Down or
 Tab/Shift+Tab to choose an account or permissions, Enter to select, and Escape
 to close. The model picker, and an account picker listing more than three
 accounts, open on a search field: type to filter and press Enter to select the
@@ -240,7 +241,10 @@ determine which models and permissions are available.
 ### Switch between panes
 
 - Hold the pane shortcuts to move repeatedly. Navigation scrolls only far
-  enough to reveal the target pane.
+  enough to reveal the target pane, and so does **Tab** or **Shift+Tab** into a
+  pane that is out of view.
+- A menu or dialog opened from the keyboard takes it, and gives it back to
+  where it was opened from when it closes.
 - **Ctrl+Tab** previews recently used panes. Release **Ctrl** to focus the
   highlighted pane, or press **Escape** to cancel.
 

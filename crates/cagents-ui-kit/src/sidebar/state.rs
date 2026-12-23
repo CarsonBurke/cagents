@@ -2581,9 +2581,9 @@ impl SidebarState {
             SidebarAction::ConfirmDiscard { .. } | SidebarAction::CancelDiscard => {
                 self.discard = None;
             }
-            SidebarAction::DismissDiscardUndo { key } => {
+            SidebarAction::DismissDiscardUndo { key, recovery } => {
                 if let Some(undos) = self.discard_undos.get_mut(key) {
-                    undos.pop();
+                    undos.retain(|undo| undo.recovery != *recovery);
                 }
             }
             SidebarAction::RequestStageConflictMarkers {

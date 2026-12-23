@@ -1007,6 +1007,7 @@ impl Cagents {
                         design::base,
                     ),
                     modal_free,
+                    Some(section_header_id(card, Section::Workspace)),
                 )
             },
         );
