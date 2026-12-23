@@ -114,6 +114,8 @@ pub enum Action {
     },
     /// Open one check's details page.
     OpenCheck(Url),
+    /// Ask about merging a listed pull request.
+    Merge(PullRequestKey),
     /// Open a listed pull request in the browser.
     OpenInBrowser(Url),
     /// Show the changes of the worktree at `path` in `card`'s inspector,
@@ -590,6 +592,7 @@ impl Cagents {
                 project_ui::launch_task(PathBuf::from(file_manager::FOLDER_OPENER), path, false)
             }
             Action::OpenCandidate(id) => self.open_candidates(Some(id)),
+            Action::Merge(key) => self.ask_merge(key),
             Action::OpenCheck(url) | Action::OpenInBrowser(url) => self.open_clicked_link(url),
             Action::Open {
                 repository,

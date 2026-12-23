@@ -1265,6 +1265,47 @@ impl Handle {
         self.0.scanner.notify();
     }
 
+    /// Asks GitHub about merging a pull request, or merges it. Only a request
+    /// admitted as the person's reaches this.
+    pub(super) fn merging(
+        &self,
+        request: crate::github::merging::Request,
+    ) -> crate::github::merging::Reply {
+        use crate::github::merging::{Reply, Request};
+        let key = match &request {
+            Request::Ask(key) => key.clone(),
+            Request::Merge(confirmed) => confirmed.pull_request.clone(),
+        };
+        let reply =
+            crate::github::GitHubService::system("gh").merging(request, &self.0.cancellation);
+        if let Reply::Merged { pull_request, read } = &reply {
+            self.pull_request_merged(&key, pull_request, *read);
+        }
+        reply
+    }
+
+    /// The person merged `key` here, so what shows it says so without waiting
+    /// for its next turn to be asked about.
+    fn pull_request_merged(
+        &self,
+        key: &crate::github::PullRequestKey,
+        merged: &crate::github::PullRequest,
+        read: Option<crate::work::Read>,
+    ) {
+        let key = crate::pull_request_signals::PullRequestKeyOrd::from(key);
+        self.conversation_pull_request_merged(&key, merged, read);
+        for tracked in self.shared().projects.values_mut() {
+            if tracked.snapshot.as_ref().is_some_and(|snapshot| {
+                crate::pull_request_signals::RepoKeyOrd::from(&snapshot.repository)
+                    == key.repository
+            }) {
+                tracked.poll_requested = true;
+                tracked.fresh_requested = true;
+            }
+        }
+        self.0.forge.notify();
+    }
+
     /// Associations from the last successful local and forge reads. Candidate
     /// paging does not start or wait for a Work scan.
     pub(super) fn candidate_pull_request_worktrees(

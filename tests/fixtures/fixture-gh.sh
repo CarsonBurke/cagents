@@ -17,6 +17,12 @@
 #       was asked to review it. A fixtureReviewFiles array enables that PR's
 #       review context, file, discussion and checkout reads, and marking its
 #       files viewed or not, which rewrites their viewerViewedState here.
+#       It is ready to merge as its mergeStateStatus says (CLEAN unless given),
+#       by an account with fixtureViewerPermission (WRITE unless given), in the
+#       ways fixtureMergeMethods lists (["SQUASH"] unless given), the first of
+#       which GitHub offers. Merging it rewrites its state here.
+#       fixtureMergeMessage, {title, body}, is what GitHub proposes for the
+#       merge's commit, and becomes what the merge asked for.
 #       fixtureReviewThreads supplies the review threads, when present.
 #       fixtureReviews, each {id, url, state, author: {login}, commit: {oid},
 #       body}, are its reviews, oldest first. Those that can hold it back
@@ -535,7 +541,7 @@ review_read() {
         review_not_found
     fi
     ! "$include" || headers '200 OK' graphql
-    printf '%s\n' "$found" | jq -c --arg login "$login" --arg section "$review_section" --argjson offset "${cursor:-0}" '
+    printf '%s\n' "$found" | jq -c --arg login "$login" --arg section "$review_section" --argjson offset "${cursor:-0}" "$checks_jq"'
         def checkout_head:
             {headRefName, headRefOid, maintainerCanModify: false,
              headRepository: (if .headRepository and .headRepositoryOwner then
@@ -550,9 +556,18 @@ review_read() {
         def files: .fixtureReviewFiles
             | connection(.[$offset:$offset + 100];
                 if length > $offset + 100 then ($offset + 100 | tostring) else null end);
-        (if $section == "context" then
+        {viewerPermission: (.fixtureViewerPermission // "WRITE"),
+            viewerDefaultMergeMethod: (.fixtureMergeMethods // ["SQUASH"] | first // "MERGE"),
+            mergeCommitAllowed: (.fixtureMergeMethods // ["SQUASH"] | any(. == "MERGE")),
+            squashMergeAllowed: (.fixtureMergeMethods // ["SQUASH"] | any(. == "SQUASH")),
+            rebaseMergeAllowed: (.fixtureMergeMethods // ["SQUASH"] | any(. == "REBASE"))} as $merges
+        | (if $section == "context" then
             with_entries(select(.key | startswith("fixture") | not)) + {viewerDidAuthor: (.author.login == $login),
-                reviews: connection(.fixtureReviews // []; null), files: files,
+                mergeStateStatus: (if .state == "OPEN" then .mergeStateStatus // "CLEAN" else "UNKNOWN" end),
+                commits: {nodes: [{commit: {statusCheckRollup:
+                    (if (.statusCheckRollup // [] | length) == 0 then null
+                     else .statusCheckRollup | {state: aggregate, contexts: contexts(0)} end)}}]},
+                reviews: connection(reviews(.state == "PENDING") | map({comments: {totalCount: 0}} + .); null), files: files,
                 latestOpinionatedReviews: connection(reviews(.state != "COMMENTED"); null),
                 recorded: {nodes: reviews(.state == "COMMENTED"), pageInfo: {hasPreviousPage: false, startCursor: null}},
                 history: {nodes: (.fixtureCommits // [.headRefOid] | map({commit: {oid: .}}))}}
@@ -570,8 +585,53 @@ review_read() {
         | if $section == "checkout" then
             {data: {repository: {viewerPermission: "WRITE", pullRequest: $pr}}}
           else
-            {data: {viewer: {login: $login}, repository: {pullRequest: $pr}}}
+            {data: {viewer: {login: $login}, repository: ({pullRequest: $pr}
+                + (if $section == "context" then $merges else {} end))}}
           end'
+}
+
+# What a merge's commit would say, for a seed found by its node id: its
+# fixtureMergeMessage, or else its title and number.
+merge_message() {
+    check_seed
+    ! "$include" || headers '200 OK' graphql
+    jq -c --arg id "$node" '[.[] | select(.id == $id)] | first
+        | {data: {node: (if . == null then null else
+            {mergeHeadline: (.fixtureMergeMessage.title // "\(.title) (#\(.number))"),
+             mergeBody: (.fixtureMergeMessage.body // "")} end)}}' "$pull_requests"
+}
+
+# mergePullRequest on a seed, found by its node id: merged when it is open, at
+# the expected head and ready, and otherwise refused in GitHub's words.
+merge_pull_request() {
+    check_seed
+    exec 9>>"$config/fixture-forge-create.lock"
+    flock 9
+    refusal=$(jq -r --arg id "$node" --arg head "$merge_head" --arg method "$merge_method" '
+        [.[] | select(.id == $id)] | first
+        | if . == null then "Could not resolve to a node with the global id of \($id)"
+          elif .state != "OPEN" then "Pull request is already merged or closed"
+          elif .headRefOid != $head then "Head branch was modified. Review and try the merge again."
+          elif (.fixtureMergeMethods // ["SQUASH"] | any(. == $method) | not) then
+            "\($method | ascii_downcase) merges are not allowed on this repository."
+          elif (.mergeStateStatus // "CLEAN") | IN("CLEAN", "HAS_HOOKS", "UNSTABLE") then empty
+          else "Pull Request is not mergeable" end' "$pull_requests")
+    ! "$include" || headers '200 OK' graphql
+    if [ -n "$refusal" ]; then
+        jq -nc --arg message "$refusal" '{data: {mergePullRequest: null},
+            errors: [{type: "UNPROCESSABLE", path: ["mergePullRequest"], message: $message}]}'
+        printf 'gh: %s\n' "$refusal" >&2
+        exit 1
+    fi
+    now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    next=$(mktemp "$pull_requests.XXXXXX")
+    jq --arg id "$node" --arg now "$now" --arg title "$merge_title" --arg body "$merge_body" '
+        map(if .id == $id then . + {state: "MERGED", mergedAt: $now, closedAt: $now, updatedAt: $now,
+                fixtureMergeMessage: {title: $title, body: $body}}
+            else . end)' "$pull_requests" > "$next"
+    mv -- "$next" "$pull_requests"
+    jq -nc --arg id "$node" --arg now "$now" '{data: {mergePullRequest: {pullRequest:
+        {id: $id, state: "MERGED", updatedAt: $now, mergedAt: $now}}}}'
 }
 
 # markFileAsViewed and unmarkFileAsViewed on a seed's fixtureReviewFiles,
@@ -628,7 +688,7 @@ review_not_found() {
 
 api() {
     include=false method= endpoint= query= number= cursor= fields=false owner= name= limit=50
-    node= review_path= branches= numbers=
+    node= review_path= branches= numbers= merge_head= merge_method= merge_title= merge_body=
     search_open= search_all= search_text= open_cursor= open_limit=50 all_limit=100 if_none_match=
     while [ "$#" -gt 0 ]; do
         case $1 in
@@ -661,6 +721,10 @@ api() {
                     pullRequest=*) node=${1#pullRequest=} ;;
                     pr=*) node=${1#pr=} ;;
                     path=*) review_path=${1#path=} ;;
+                    head=*) merge_head=${1#head=} ;;
+                    method=*) merge_method=${1#method=} ;;
+                    headline=*) merge_title=${1#headline=} ;;
+                    body=*) merge_body=${1#body=} ;;
                     # A branch lookup's names, one per line: git allows no
                     # control character in one.
                     b[0-9]*=*) branches="$branches${1%%=*}	${1#*=}
@@ -950,6 +1014,8 @@ api() {
                 | 'mutation($pullRequest:ID!,$path:String!){unmarkFileAsViewed('* \
                 | 'mutation($pr:ID!){f0:markFileAsViewed('* \
                 | 'mutation($pr:ID!){f0:unmarkFileAsViewed('*) set_viewed ;;
+            'mutation('*'){mergePullRequest('*) merge_pull_request ;;
+            'query('*'){node(id:$pullRequest){... on PullRequest{mergeHeadline:'*) merge_message ;;
             *'pullRequest(number:'*) review_not_found ;;
             *) unsupported api graphql ;;
         esac

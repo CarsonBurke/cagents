@@ -286,6 +286,56 @@ class OfflineReviewCache(unittest.TestCase):
         self.assertEqual([error["path"] for error in answer["errors"]], [["f1"]])
         self.assertEqual(states(), {"docs/caching.md": "VIEWED", "src/cache.rs": "UNVIEWED"})
 
+    def test_a_merge_is_refused_until_it_is_ready_and_then_shows_in_the_review(self):
+        printed = json.loads(self.helper("--live").stdout)
+        source = (GITHUB_SOURCE / "github" / "merging" / "acting.rs").read_text()
+        mutation = re.search(r'"(mutation\(.*?)"', source)[1]
+        query = re.search(r'"(query\(.*?)"', source)[1]
+        seeds = self.fixture / "home" / ".config" / "fixture-forge-prs.json"
+
+        def refresh():
+            answer = json.loads(self.graphql(self.refresh_query()).stdout.split("\n\n", 1)[1])
+            return answer["data"]["repository"]
+
+        def message():
+            run = self.gh_run("api", "graphql", "--include", "--hostname", "github.com",
+                              "-f", f"query={query}", "-f", "pullRequest=PR_fixture57", "-f", "method=SQUASH")
+            return json.loads(run.stdout.split("\n\n", 1)[1])["data"]["node"]
+
+        def merge(head):
+            run = self.gh_run("api", "graphql", "--include", "--hostname", "github.com",
+                              "-f", f"query={mutation}", "-f", "pullRequest=PR_fixture57", "-f", f"head={head}",
+                              "-f", "method=SQUASH", "-f", "headline=Mine", "-f", "body=One\n\nTwo", check=False)
+            return run.returncode, json.loads(run.stdout.split("\n\n", 1)[1])
+
+        def seed(**changes):
+            rows = json.loads(seeds.read_text())
+            for row in rows:
+                if row["id"] == "PR_fixture57":
+                    row.update(changes)
+            seeds.write_text(json.dumps(rows))
+
+        seed(mergeStateStatus="BLOCKED", fixtureViewerPermission="READ")
+        repository = refresh()
+        self.assertEqual((repository["viewerPermission"], repository["viewerDefaultMergeMethod"]), ("READ", "SQUASH"))
+        self.assertEqual(repository["pullRequest"]["mergeStateStatus"], "BLOCKED")
+        self.assertIn("statusCheckRollup", repository["pullRequest"]["commits"]["nodes"][0]["commit"])
+        status, answer = merge(printed["head"])
+        self.assertEqual((status, answer["errors"][0]["type"]), (1, "UNPROCESSABLE"))
+        self.assertRegex(message()["mergeHeadline"], r" \(#57\)$")
+        proposed = {"title": "Proposed (#57)", "body": "* one\n\n* two"}
+        seed(mergeStateStatus="CLEAN", fixtureMergeMessage=proposed)
+        self.assertEqual(message(), {"mergeHeadline": proposed["title"], "mergeBody": proposed["body"]})
+        self.assertEqual(merge("0" * 40)[0], 1, "another commit than the one it is at")
+        self.assertEqual(refresh()["pullRequest"]["state"], "OPEN")
+        status, answer = merge(printed["head"])
+        merged = answer["data"]["mergePullRequest"]["pullRequest"]
+        self.assertEqual((status, merged["id"], merged["state"]), (0, "PR_fixture57", "MERGED"))
+        self.assertEqual(refresh()["pullRequest"]["state"], "MERGED")
+        row = next(row for row in json.loads(seeds.read_text()) if row["id"] == "PR_fixture57")
+        self.assertEqual(row["mergedAt"], merged["mergedAt"])
+        self.assertEqual(row["fixtureMergeMessage"], {"title": "Mine", "body": "One\n\nTwo"})
+
     def test_a_device_review_is_seeded_in_the_device_s_project(self):
         device = self.fixture / "devices" / "fixture-device" / "home"
         refused = self.helper("--live", "--device", "fixture-device", check=False)

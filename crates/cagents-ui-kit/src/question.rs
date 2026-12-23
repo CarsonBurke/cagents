@@ -106,6 +106,9 @@ questions! {
     /// Dismissing the selected candidates, and deleting their worktrees
     /// when asked.
     DismissCandidates,
+    /// Merging a pull request on GitHub, asked for by name but answered only
+    /// once GitHub has said what stands against it.
+    MergePullRequest,
     /// Closing the window with unsaved work.
     CloseWithUnsavedWork,
     /// Discarding an automation's unsaved changes.
@@ -181,6 +184,7 @@ impl Question {
             Self::StopSendingFirstMessage
             | Self::DiscardUnsentMessage
             | Self::LeaveTerminalProcessesRunning
+            | Self::MergePullRequest
             | Self::CloseWithUnsavedWork
             | Self::DiscardAutomationDraft
             | Self::PasteMultipleLines
@@ -219,6 +223,7 @@ impl Question {
             | Self::DeleteSelectedWorktrees
             | Self::DeleteWorktree
             | Self::DismissCandidates
+            | Self::MergePullRequest
             | Self::CloseWithUnsavedWork
             | Self::DiscardAutomationDraft
             | Self::PasteMultipleLines

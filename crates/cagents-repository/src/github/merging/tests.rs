@@ -1,0 +1,461 @@
+use serde_json::{Value, json};
+
+use super::*;
+
+const HEAD: char = 'a';
+
+fn commit(digit: char) -> String {
+    digit.to_string().repeat(40)
+}
+
+fn key() -> PullRequestKey {
+    PullRequestKey::new(
+        GitHubRepoKey::new("merging.invalid", None, "o", "r").unwrap(),
+        1,
+    )
+    .unwrap()
+}
+
+fn run(name: &str, status: &str, conclusion: Option<&str>, started: u8) -> Value {
+    json!({
+        "__typename": "CheckRun", "name": name, "status": status, "conclusion": conclusion,
+        "detailsUrl": null, "startedAt": format!("2026-11-01T00:{started:02}:00Z"),
+        "completedAt": null, "checkSuite": {"workflowRun": {"workflow": {"name": "CI"}}},
+    })
+}
+
+/// What GitHub says of a pull request that is ready, with these `checks` and
+/// their verdict.
+fn repository(status: &str, verdict: Option<&str>, checks: &[Value]) -> Value {
+    let rollup = verdict.map(|verdict| {
+        json!({"state": verdict, "contexts": {"totalCount": checks.len(),
+            "pageInfo": {"hasNextPage": false, "endCursor": null}, "nodes": checks}})
+    });
+    json!({
+        "viewerPermission": "WRITE",
+        "viewerDefaultMergeMethod": "REBASE",
+        "mergeCommitAllowed": false,
+        "squashMergeAllowed": true,
+        "rebaseMergeAllowed": true,
+        "pullRequest": {
+            "id": "PR_1", "number": 1, "title": "Change", "state": "OPEN", "isDraft": false,
+            "headRefName": "feature", "headRefOid": commit(HEAD),
+            "baseRefName": "main", "baseRefOid": commit('b'),
+            "updatedAt": "2026-11-01T00:00:00Z", "url": "https://merging.invalid/o/r/pull/1",
+            "viewerDidAuthor": false,
+            "mergeStateStatus": status,
+            "commits": {"nodes": [{"commit": {"statusCheckRollup": rollup}}]},
+            "latestOpinionatedReviews": {"nodes": [],
+                "pageInfo": {"hasNextPage": false, "endCursor": null}},
+            "recorded": {"nodes": [], "pageInfo": {"hasPreviousPage": false, "startCursor": null}},
+            "history": {"nodes": [{"commit": {"oid": commit(HEAD)}}]},
+            "reviews": {"nodes": [], "pageInfo": {"hasNextPage": false, "endCursor": null}},
+            "files": {"nodes": [], "pageInfo": {"hasNextPage": false, "endCursor": null}},
+        },
+    })
+}
+
+fn standing(repository: &Value) -> Standing {
+    Standing::read(repository, &key().repository, Some(&[])).unwrap()
+}
+
+fn objection(review: &str) -> Objection {
+    Objection {
+        review: review.into(),
+        number: None,
+        by: "Ann".into(),
+        head: Some(commit(HEAD)),
+        commits_since: Some(2),
+    }
+}
+
+#[test]
+fn a_ready_pull_request_has_nothing_against_it() {
+    let read = standing(&repository("CLEAN", None, &[]));
+    assert_eq!(read.head, commit(HEAD));
+    assert_eq!(read.base, "main");
+    assert_eq!(read.methods, [MergeMethod::Rebase, MergeMethod::Squash]);
+    assert!(read.against.is_empty() && read.held.is_none(), "{read:?}");
+}
+
+#[test]
+fn what_github_will_not_merge_is_held_and_says_why() {
+    for (status, held) in [
+        ("DIRTY", Held::Conflicts),
+        ("BEHIND", Held::Behind),
+        ("BLOCKED", Held::Blocked),
+        ("DRAFT", Held::Draft),
+        ("UNKNOWN", Held::Settling),
+        ("SOMETHING_NEW", Held::Settling),
+    ] {
+        let read = standing(&repository(status, None, &[]));
+        assert_eq!(read.held, Some(held), "{status}");
+    }
+    for status in ["CLEAN", "HAS_HOOKS", "UNSTABLE"] {
+        assert_eq!(standing(&repository(status, None, &[])).held, None);
+    }
+    for (state, held) in [("MERGED", Held::Merged), ("CLOSED", Held::Closed)] {
+        let mut repository = repository("UNKNOWN", None, &[]);
+        repository["pullRequest"]["state"] = state.into();
+        assert_eq!(standing(&repository).held, Some(held));
+    }
+    let repository_name = || "o/r".to_owned();
+    for permission in [json!("READ"), json!("TRIAGE"), json!(null)] {
+        let mut repository = repository("CLEAN", None, &[]);
+        repository["viewerPermission"] = permission;
+        let held = Held::NotPermitted {
+            repository: repository_name(),
+        };
+        assert_eq!(standing(&repository).held, Some(held));
+    }
+    let mut none = repository("CLEAN", None, &[]);
+    none["squashMergeAllowed"] = false.into();
+    none["rebaseMergeAllowed"] = false.into();
+    let held = Held::NoMethod {
+        repository: repository_name(),
+    };
+    assert_eq!(standing(&none).held, Some(held));
+}
+
+#[test]
+fn reviews_that_were_not_all_read_hold_it_and_ones_that_object_stand_against_it() {
+    let repository = repository("CLEAN", None, &[]);
+    let key = key().repository;
+    let unread = Standing::read(&repository, &key, None).unwrap();
+    assert_eq!(unread.held, Some(Held::ReviewsUnread));
+    let read = Standing::read(&repository, &key, Some(&[objection("R1")])).unwrap();
+    assert_eq!(read.held, None);
+    assert_eq!(
+        said(&read.against),
+        ["Ann asked for changes at aaaaaaaaaaaa (2 commits since)"]
+    );
+}
+
+#[test]
+fn checks_stand_against_it_by_their_last_run() {
+    let read = standing(&repository(
+        "UNSTABLE",
+        Some("FAILURE"),
+        &[
+            run("build", "COMPLETED", Some("FAILURE"), 1),
+            run("build", "COMPLETED", Some("SUCCESS"), 2),
+            run("lint", "COMPLETED", Some("SUCCESS"), 1),
+            run("lint", "COMPLETED", Some("FAILURE"), 2),
+            run("docs", "COMPLETED", Some("CANCELLED"), 1),
+            run("test", "IN_PROGRESS", None, 1),
+            run("skip", "COMPLETED", Some("SKIPPED"), 1),
+        ],
+    ));
+    assert_eq!(read.held, None);
+    assert_eq!(
+        said(&read.against),
+        [
+            "2 checks didn't pass: docs, lint",
+            "1 check is still running: test"
+        ]
+    );
+    // GitHub's own verdict passes the earlier failure over.
+    let passed = [run("build", "COMPLETED", Some("FAILURE"), 1)];
+    let read = standing(&repository("CLEAN", Some("SUCCESS"), &passed));
+    assert!(read.against.is_empty());
+    // One it doesn't name still counts.
+    for (status, verdict) in [("UNSTABLE", None), ("CLEAN", Some("FAILURE"))] {
+        let read = standing(&repository(status, verdict, &[]));
+        assert_eq!(read.against, [Against::Checks], "{status}");
+    }
+}
+
+#[test]
+fn only_what_was_not_shown_is_new() {
+    let failed = |name: &str| Against::FailedCheck(name.into());
+    let running = |name: &str| Against::RunningCheck(name.into());
+    let mut later = objection("R1");
+    later.commits_since = Some(3);
+    let shown = [Against::Objection(objection("R1")), running("test")];
+    let now = [
+        Against::Objection(later),
+        Against::Objection(objection("R2")),
+        failed("test"),
+        running("test"),
+    ];
+    assert_eq!(
+        unseen(&now, &shown),
+        [Against::Objection(objection("R2")), failed("test")]
+    );
+    let many: Vec<_> = ["a", "b", "c", "d", "e"].map(failed).into();
+    assert_eq!(said(&many), ["5 checks didn't pass: a, b, c and 2 more"]);
+}
+
+#[cfg(feature = "host")]
+mod acting {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// GitHub, with one pull request it can merge.
+    struct Forge {
+        repository: Mutex<Value>,
+        /// How many reads it is still working out whether it can be merged.
+        unsettled: AtomicUsize,
+        /// What it answers a merge.
+        merges: Value,
+        merged: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl Forge {
+        fn new(repository: Value) -> Arc<Self> {
+            Arc::new(Self {
+                repository: Mutex::new(repository),
+                unsettled: AtomicUsize::new(0),
+                merges: json!({"data": {"mergePullRequest": {"pullRequest": {
+                    "id": "PR_1", "state": "MERGED", "updatedAt": "2026-11-02T00:00:00Z",
+                    "mergedAt": "2026-11-02T00:00:00Z"}}}}),
+                merged: Mutex::default(),
+            })
+        }
+
+        fn ask(self: &Arc<Self>, request: Request) -> Reply {
+            GitHubService::new("gh", self.clone()).merging(request, &CancellationToken::new())
+        }
+
+        fn question(self: &Arc<Self>) -> Question {
+            match self.ask(Request::Ask(key())) {
+                Reply::Question(question) => *question,
+                reply => panic!("{reply:?}"),
+            }
+        }
+
+        fn merge(self: &Arc<Self>, confirmed: Confirmed) -> Reply {
+            self.ask(Request::Merge(Box::new(confirmed)))
+        }
+
+        fn merges(&self) -> usize {
+            self.merged.lock().unwrap().len()
+        }
+
+        fn change(&self, change: impl FnOnce(&mut Value)) {
+            change(&mut self.repository.lock().unwrap()["pullRequest"]);
+        }
+    }
+
+    impl ProcessExecutor for Forge {
+        fn execute(
+            &self,
+            command: &CommandSpec,
+            _: &CancellationToken,
+        ) -> Result<ProcessOutput, ProcessFailure> {
+            let arguments: Vec<String> = command
+                .arguments
+                .iter()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect();
+            let query = arguments
+                .iter()
+                .find_map(|argument| argument.strip_prefix("query="))
+                .unwrap();
+            let answer = if query.starts_with("mutation(") {
+                assert!(query.contains("{mergePullRequest("), "{query}");
+                self.merged.lock().unwrap().push(arguments.clone());
+                self.merges.clone()
+            } else if query.contains("viewerMergeHeadlineText") {
+                json!({"data": {"node": {
+                    "mergeHeadline": "Change (#1)",
+                    "mergeBody": "Why\n\nCo-Authored-By: Claude <c@example.com>",
+                }}})
+            } else {
+                let mut repository = self.repository.lock().unwrap().clone();
+                let left = &self.unsettled;
+                if left
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                        left.checked_sub(1)
+                    })
+                    .is_ok()
+                {
+                    repository["pullRequest"]["mergeStateStatus"] = "UNKNOWN".into();
+                }
+                json!({"data": {"viewer": {"login": "me"}, "repository": repository}})
+            };
+            Ok(ProcessOutput {
+                success: true,
+                exit_code: Some(0),
+                signal: None,
+                stdout: format!("HTTP/2.0 200 OK\r\n\r\n{answer}").into_bytes(),
+                stderr: Vec::new(),
+            })
+        }
+    }
+
+    fn squash_only(status: &str, verdict: Option<&str>, checks: &[Value]) -> Value {
+        let mut repository = repository(status, verdict, checks);
+        repository["rebaseMergeAllowed"] = false.into();
+        repository
+    }
+
+    fn confirmed(question: &Question) -> Confirmed {
+        Confirmed {
+            pull_request: key(),
+            head: question.standing.head.clone(),
+            base: question.standing.base.clone(),
+            method: question.standing.methods[0],
+            message: question.message.clone(),
+            despite: question.standing.against.clone(),
+        }
+    }
+
+    fn failure(reply: Reply) -> String {
+        match reply {
+            Reply::Failed(reason) => reason,
+            reply => panic!("{reply:?}"),
+        }
+    }
+
+    #[test]
+    fn a_ready_pull_request_is_merged_with_the_message_that_was_confirmed() {
+        let forge = Forge::new(squash_only("CLEAN", None, &[]));
+        // The read that sets GitHub to working it out isn't the answer.
+        forge.unsettled.store(2, Ordering::Relaxed);
+        let question = forge.question();
+        assert_eq!(question.standing.methods, [MergeMethod::Squash]);
+        assert_eq!(question.message.as_ref().unwrap().title, "Change (#1)");
+        assert_eq!(question.message.as_ref().unwrap().body, "Why");
+        assert_eq!(
+            question.left_out,
+            ["Co-Authored-By: Claude <c@example.com>"]
+        );
+        assert_eq!(forge.merges(), 0, "asking merges nothing");
+
+        let mut confirmed = confirmed(&question);
+        confirmed.message.as_mut().unwrap().body = "Why, in my words".into();
+        let Reply::Merged { pull_request, .. } = forge.merge(confirmed) else {
+            panic!("it wasn't merged");
+        };
+        assert_eq!(pull_request.state.0, "MERGED");
+        assert_eq!(
+            pull_request.merged_at.as_deref(),
+            Some("2026-11-02T00:00:00Z")
+        );
+        let merged = forge.merged.lock().unwrap();
+        let [arguments] = merged.as_slice() else {
+            panic!("it is asked for once");
+        };
+        for argument in [
+            format!("head={}", commit(HEAD)),
+            "method=SQUASH".into(),
+            "headline=Change (#1)".into(),
+            "body=Why, in my words".into(),
+        ] {
+            assert!(arguments.contains(&argument), "{argument}: {arguments:?}");
+        }
+    }
+
+    #[test]
+    fn a_rebase_makes_no_commit_to_give_a_message() {
+        let forge = Forge::new(repository("CLEAN", None, &[]));
+        let question = forge.question();
+        assert_eq!(question.message, None);
+        assert!(matches!(
+            forge.merge(confirmed(&question)),
+            Reply::Merged { .. }
+        ));
+        let merged = forge.merged.lock().unwrap();
+        assert!(!merged[0].iter().any(|it| it.starts_with("headline=")));
+    }
+
+    #[test]
+    fn nothing_is_merged_but_what_the_person_was_shown() {
+        type Change = fn(&mut Value);
+        let changes: [(&str, Change); 7] = [
+            ("other commits", |it| {
+                it["headRefOid"] = commit('c').into();
+            }),
+            ("it now goes into release", |it| {
+                it["baseRefName"] = "release".into();
+            }),
+            ("ann asked for changes", |it| {
+                it["latestOpinionatedReviews"]["nodes"] = json!([{
+                    "id": "R1", "state": "CHANGES_REQUESTED", "author": {"login": "ann"},
+                    "commit": {"oid": commit(HEAD)}}]);
+            }),
+            ("1 check didn't pass: test", |it| {
+                it["commits"] = repository(
+                    "UNSTABLE",
+                    Some("FAILURE"),
+                    &[run("test", "COMPLETED", Some("FAILURE"), 1)],
+                )["pullRequest"]["commits"]
+                    .clone();
+            }),
+            ("conflicts with main", |it| {
+                it["mergeStateStatus"] = "DIRTY".into();
+            }),
+            ("draft", |it| {
+                it["isDraft"] = true.into();
+            }),
+            ("already merged", |it| {
+                it["state"] = "MERGED".into();
+            }),
+        ];
+        for (expected, change) in changes {
+            let forge = Forge::new(squash_only("CLEAN", None, &[]));
+            let question = forge.question();
+            forge.change(change);
+            let reason = failure(forge.merge(confirmed(&question)));
+            assert!(reason.contains(expected), "{expected}: {reason}");
+            assert_eq!(forge.merges(), 0, "{expected}");
+        }
+    }
+
+    #[test]
+    fn what_stands_against_it_is_merged_despite_only_when_the_person_said_so() {
+        let failed = [run("test", "COMPLETED", Some("FAILURE"), 1)];
+        let forge = Forge::new(squash_only("UNSTABLE", Some("FAILURE"), &failed));
+        let question = forge.question();
+        let mut plain = confirmed(&question);
+        plain.despite.clear();
+        let reason = failure(forge.merge(plain));
+        assert!(reason.contains("1 check didn't pass: test"), "{reason}");
+        assert_eq!(forge.merges(), 0);
+        assert!(matches!(
+            forge.merge(confirmed(&question)),
+            Reply::Merged { .. }
+        ));
+    }
+
+    #[test]
+    fn a_method_the_repository_does_not_allow_or_a_commit_without_a_title_is_refused() {
+        let forge = Forge::new(squash_only("CLEAN", None, &[]));
+        let question = forge.question();
+        let mut rebase = confirmed(&question);
+        rebase.method = MergeMethod::Rebase;
+        assert!(failure(forge.merge(rebase)).contains("Rebase and merge"));
+        let mut untitled = confirmed(&question);
+        untitled.message.as_mut().unwrap().title = " ".into();
+        assert!(failure(forge.merge(untitled)).contains("title"));
+        let mut unsaid = confirmed(&question);
+        unsaid.message = None;
+        assert!(failure(forge.merge(unsaid)).contains("title"));
+        assert_eq!(forge.merges(), 0);
+    }
+
+    #[test]
+    fn githubs_refusal_and_its_silence_are_told_apart() {
+        let answers = [
+            (
+                json!({"data": {"mergePullRequest": null}, "errors": [
+                    {"type": "UNPROCESSABLE", "message": "Head branch was modified"}]}),
+                "GitHub refused: Head branch was modified.",
+            ),
+            (
+                json!({"data": {"mergePullRequest": null}, "errors": [
+                    {"message": "Something went wrong"}]}),
+                "It may have merged all the same",
+            ),
+        ];
+        for (answer, expected) in answers {
+            let mut forge = Forge::new(squash_only("CLEAN", None, &[]));
+            Arc::get_mut(&mut forge).unwrap().merges = answer;
+            let question = forge.question();
+            let reason = failure(forge.merge(confirmed(&question)));
+            assert!(reason.contains(expected), "{reason}");
+            assert_eq!(forge.merges(), 1);
+        }
+    }
+}

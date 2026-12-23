@@ -29,6 +29,7 @@ pub mod checkout;
 #[cfg(feature = "host")]
 mod command_context;
 mod conditional;
+pub mod merging;
 mod numbered;
 mod objections;
 pub mod polling;
@@ -1187,6 +1188,7 @@ pub trait GitHubReviewApi: Send + Sync {
             files: self.pull_request_file_page(key, None, cancellation)?,
             metadata: None,
             objections: None,
+            merging: None,
         })
     }
 

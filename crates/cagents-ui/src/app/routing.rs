@@ -217,7 +217,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         ),
         Message::ChannelUi(action) => !action.answers_own_dialog(),
         Message::SidebarSelection(_) => false,
-        Message::CandidatesSelection(_) => false,
+        Message::CandidatesSelection(_) | Message::MergePullRequest(_) => false,
         Message::AccountUi(action) => action.blocked_while_modal(),
         Message::Start(action) => action.is_from_reader(),
         Message::AutomationUi(action) => !action.background() && !action.answers_draft_dialog(),
@@ -402,6 +402,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 )
                 | Message::SidebarSelection(_)
                 | Message::CandidatesSelection(_)
+                | Message::MergePullRequest(_)
         )
 }
 

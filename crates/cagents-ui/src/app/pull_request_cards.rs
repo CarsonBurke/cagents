@@ -322,6 +322,9 @@ impl Cagents {
         });
         let checkout_open = applied.open_checkout;
         let descriptions_open = applied.descriptions_open;
+        if let Some(key) = applied.merge {
+            tasks.push(self.ask_merge(key));
+        }
         if !observed_reads.is_empty() {
             self.observe_pull_requests(|seen| {
                 seen.take_listed(observed_reads.iter().map(|(pr, read)| (pr.as_ref(), *read)))

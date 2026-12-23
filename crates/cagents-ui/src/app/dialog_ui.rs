@@ -270,10 +270,19 @@ pub(super) mod tests {
     /// Feed Enter to the real mounted native control after its focus operation.
     pub(in crate::app) fn enter_control(element: Element<'_, Message>, id: widget::Id) -> Message {
         let (mut messages, _) = key_control(element, id, key_press(keyboard::key::Named::Enter));
+        // Moving focus has a native editor queue this, whatever key follows.
+        messages.retain(|message| {
+            !matches!(
+                message,
+                Message::MergePullRequest(crate::app::merge_pull_request::Action::Body(
+                    iced::widget::text_editor::Action::ClearSelection
+                ))
+            )
+        });
         assert_eq!(
             messages.len(),
             1,
-            "Enter must activate one focused native control"
+            "Enter must activate one focused native control: {messages:?}"
         );
         messages.pop().unwrap()
     }
