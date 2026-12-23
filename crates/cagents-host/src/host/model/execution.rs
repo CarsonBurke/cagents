@@ -2,7 +2,7 @@
 
 mod admission;
 pub(super) mod limits;
-mod saved_conversation;
+pub(super) mod saved_conversation;
 
 pub(crate) use admission::{EARLIER_MESSAGES, QUEUE_FULL};
 pub(super) use admission::{limit_reached, rehome_automation_agent};

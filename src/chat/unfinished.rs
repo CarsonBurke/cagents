@@ -12,6 +12,10 @@ pub const CRASHED: &str = "crashed";
 /// The agent's last turn failed, and nobody asked it to stop. The provider
 /// may still be there, ready for another try.
 pub const FAILED: &str = "failed";
+/// The agent still runs, but the console its pane shows could not reconnect
+/// to it, for the reason in [`Fact::detail`]. It has stopped nothing, so
+/// nobody marks it as done: opening the pane again reconnects it.
+pub const CONSOLE_DISCONNECTED: &str = "console_disconnected";
 
 /// The one thing to know about a chat that has stopped. When several are
 /// true the daemon sends the most important.
@@ -48,6 +52,9 @@ pub struct Chat {
     /// of the same conversation is recognized.
     #[serde(default)]
     pub conversation: Option<String>,
+    /// What the chat is called, where its client may have no pane that says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub fact: Fact,
 }
 
@@ -79,9 +86,105 @@ pub fn still_running(commands: &[String]) -> Option<String> {
     super::running_commands::counted(commands, "was still running", "were still running")
 }
 
+/// What [`disconnected_consoles`] begins with, and says of its agents last.
+const RECONNECT_FAILED: &str = "Couldn't reconnect the console";
+const STILL_RUNNING: &str = "still running.";
+
+/// Says which agents run on without their consoles, by the titles of `chats`,
+/// each a [`CONSOLE_DISCONNECTED`] one. `None` when there are none.
+pub fn disconnected_consoles(chats: &[Chat]) -> Option<String> {
+    /// Agents named before the rest are only counted.
+    const NAMED: usize = 3;
+    const TITLE_CHARS: usize = 60;
+    let named: Vec<_> = chats
+        .iter()
+        .take(NAMED)
+        .map(|chat| match &chat.title {
+            Some(title) => format!("“{}”", one_line(title, TITLE_CHARS)),
+            None => "an untitled agent".to_owned(),
+        })
+        .collect();
+    let (last, before) = named.split_last()?;
+    let more = chats.len() - named.len();
+    let agents = match (before, more) {
+        ([], _) => last.clone(),
+        (before, 0) => format!("{} and {last}", before.join(", ")),
+        (_, more) => format!("{} and {more} more", named.join(", ")),
+    };
+    let (plural, are) = if chats.len() == 1 {
+        ("", "is")
+    } else {
+        ("s", "are")
+    };
+    Some(format!(
+        "{RECONNECT_FAILED}{plural} of {agents}, which {are} {STILL_RUNNING}"
+    ))
+}
+
+/// The sentence of [`disconnected_consoles`] in `message`, which quotes it.
+pub fn quoted_disconnected_consoles(message: &str) -> Option<&str> {
+    let said = &message[message.find(RECONNECT_FAILED)?..];
+    let end = said.find(STILL_RUNNING)? + STILL_RUNNING.len();
+    Some(&said[..end])
+}
+
+/// `text` on one line, cut after `limit` characters.
+pub fn one_line(text: &str, limit: usize) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(limit) {
+        Some((end, _)) => format!("{}…", line[..end].trim_end()),
+        None => line,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agents_without_their_consoles_are_named() {
+        let chat = |title: Option<&str>| Chat {
+            session: TerminalId::new(),
+            provider: Provider::Claude,
+            conversation: None,
+            title: title.map(str::to_owned),
+            fact: Fact {
+                kind: CONSOLE_DISCONNECTED.into(),
+                words: "console disconnected".into(),
+                unfinished: false,
+                at_ms: None,
+                detail: None,
+                pull_request: None,
+            },
+        };
+        let said = |titles: &[Option<&str>]| {
+            disconnected_consoles(&titles.iter().map(|&title| chat(title)).collect::<Vec<_>>())
+        };
+        assert_eq!(said(&[]), None);
+        let one = said(&[Some("Fix\nsign-in")]).unwrap();
+        assert_eq!(
+            one,
+            "Couldn't reconnect the console of “Fix sign-in”, which is still running."
+        );
+        assert_eq!(
+            said(&[None]).unwrap(),
+            "Couldn't reconnect the console of an untitled agent, which is still running."
+        );
+        assert_eq!(
+            said(&[Some("A"), Some("B")]).unwrap(),
+            "Couldn't reconnect the consoles of “A” and “B”, which are still running."
+        );
+        assert_eq!(
+            said(&[Some("A"), Some("B"), Some("C"), None, None]).unwrap(),
+            "Couldn't reconnect the consoles of “A”, “B”, “C” and 2 more, which are still running."
+        );
+        assert_eq!(
+            quoted_disconnected_consoles(&format!("Missing 1. {one} Why: it is still running.")),
+            Some(one.as_str())
+        );
+        assert_eq!(quoted_disconnected_consoles("Missing 1."), None);
+        assert_eq!(one_line("a long title", 6), "a long…");
+    }
 
     #[test]
     fn what_was_still_running_is_said_in_the_past() {

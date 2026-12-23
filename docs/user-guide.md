@@ -851,7 +851,7 @@ is the first of these that applies:
 | **Active** | The last local activity was within three hours |
 | **Stale** | No activity, and no change to its pull request, for `work_stale_after_days` days (default 7) |
 | **In review** | An open pull request that is not a draft; the card shows its checks and review |
-| **In progress** | Everything else: commits, changes, drafts and closed drafts |
+| **Started** | Everything else: commits, changes, drafts and closed drafts |
 
 `cagents work pin BRANCH in-review` overrides the derived column until
 `cagents work unpin BRANCH`; a worktree path names a card too. A branch's pin

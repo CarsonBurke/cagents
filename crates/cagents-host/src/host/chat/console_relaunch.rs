@@ -70,6 +70,7 @@ fn detached(proof: &HostSessionProof) -> TerminalContinuity {
 pub(super) fn hold(
     host: &SharedHost,
     id: TerminalId,
+    owner: &crate::daemon::holder_registry::Record,
     sources: Vec<Session>,
     runs: Option<Vec<crate::model::RunId>>,
     reason: &str,
@@ -84,12 +85,18 @@ pub(super) fn hold(
             .flatten()
     };
     let agent = registry.as_ref().and_then(bound);
+    let title = registry.as_ref().and_then(|registry| {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        registry.saved_names(id).ok()?.name(None)
+    });
     tracing::warn!(session = %id, %reason, "an agent's console could not reconnect; only that agent is held");
     host.lock().unwrap_or_else(|p| p.into_inner()).hold_agent(
         id,
         super::super::state::HeldAgent {
             agent: agent.as_ref().map(|agent| agent.id),
+            title,
             reason: reason.to_owned(),
+            helper: owner.holder.clone(),
             sources,
             runs,
         },
@@ -603,6 +610,7 @@ pub(super) fn prepare(
         hold(
             host,
             requested.id,
+            &identity.record,
             sources,
             Some(handle.retained_runs()),
             error,

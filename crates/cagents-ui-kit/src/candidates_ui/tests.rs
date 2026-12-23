@@ -920,8 +920,14 @@ fn the_selected_work_whose_agents_stopped_is_marked_as_done() {
 
 /// A page on `candidate`, read once.
 fn page_on(candidate: Candidate, events: Vec<Event>) -> State {
-    let id = candidate.id;
     let mut state = listed(vec![candidate.clone()]);
+    show(&mut state, candidate, events);
+    state
+}
+
+/// Opens `candidate`'s page in `state` and answers its read.
+fn show(state: &mut State, candidate: Candidate, events: Vec<Event>) {
+    let id = candidate.id;
     let ticket = state
         .open_page(id)
         .into_iter()
@@ -943,7 +949,6 @@ fn page_on(candidate: Candidate, events: Vec<Event>) -> State {
             revision: None,
         }))),
     )));
-    state
 }
 
 fn write(state: &mut State, text: &str) {
@@ -1398,46 +1403,109 @@ fn feedback_written_and_not_sent_survives_leaving_the_page() {
     assert_eq!(page.composer_text().trim(), "");
 }
 
+/// Only feedback on its way holds the window: what isn't sent is saved with
+/// it, and comes back where it was written.
 #[test]
-fn unsent_feedback_holds_the_window_until_it_is_sent_or_discarded() {
+fn unsent_feedback_comes_back_with_the_window() {
     let first = candidate(1, "First", 100);
+    let second = candidate(2, "Second", 100);
     let mut state = page_on(first.clone(), Vec::new());
-    assert_eq!(state.draft_close_blocker(), None);
     write(&mut state, "Split this function");
-    assert!(state.draft_close_blocker().is_some());
+    state.open_page(second.id);
+    write(&mut state, "Rename this");
+    assert_eq!(state.close_blocker(), None);
 
-    // On its way it can't be taken back, on the page or away from it.
+    let saved = state.unsent_feedback();
+    let mut back = State::with_unsent_feedback(saved.clone());
+    assert_eq!(back.unsent_feedback(), saved);
+    for (id, words) in [
+        (first.id, "Split this function"),
+        (second.id, "Rename this"),
+    ] {
+        back.open_page(id);
+        assert_eq!(back.page().unwrap().composer_text().trim(), words);
+    }
+
     let outgoing = sent(&state.update(Action::Page(page::Action::Send)));
-    assert!(!state.discard_draft_before_close());
+    assert!(state.close_blocker().is_some());
     let left = state.page_visit().expect("a page is open");
     state.update(Action::Back);
-    assert!(state.draft_close_blocker().is_some());
-    assert!(!state.discard_draft_before_close());
-
+    assert!(state.close_blocker().is_some());
     state.update(Action::Answer(
         left,
         page::Action::Sent(outgoing.id, Err("the author stopped".into())),
     ));
-    assert_eq!(state.unsent_candidates().collect::<Vec<_>>(), [first.id]);
-    let one = state.draft_close_blocker();
+    assert_eq!(state.close_blocker(), None);
+    assert_eq!(state.unsent_feedback().len(), 2);
+}
 
-    // Discarding takes what is on every candidate, and the question says so.
+/// A window that won't come back asks about every candidate's feedback, and
+/// can't drop what is on its way.
+#[test]
+fn unsent_feedback_can_be_dropped_unless_it_is_on_its_way() {
+    let first = candidate(1, "First", 100);
     let second = candidate(2, "Second", 100);
+    let mut state = page_on(first.clone(), Vec::new());
+    assert_eq!(state.unsent_blocker(), None);
+    write(&mut state, "Split this function");
+    let one = state.unsent_blocker();
+    assert!(one.is_some());
     state.open_page(second.id);
     write(&mut state, "Rename this");
+    assert_ne!(state.unsent_blocker(), one);
     assert_eq!(
         state.unsent_candidates().collect::<Vec<_>>(),
         [second.id, first.id]
     );
-    assert_ne!(state.draft_close_blocker(), one);
-    assert!(state.discard_draft_before_close());
-    assert_eq!(state.draft_close_blocker(), None);
+
+    let outgoing = sent(&state.update(Action::Page(page::Action::Send)));
+    assert!(!state.discard_unsent());
+    state.update(Action::Page(page::Action::Sent(
+        outgoing.id,
+        Err("the author stopped".into()),
+    )));
+    assert!(state.discard_unsent());
+    assert_eq!(state.unsent_blocker(), None);
     state.open_page(first.id);
     assert_eq!(state.page().unwrap().composer_text().trim(), "");
 }
 
-/// A failed send whose words were then cleared holds nothing up once it is
-/// dismissed; words still there stay.
+/// Feedback on its way when the window went may have arrived. It is sent again
+/// only as the same request, and goes once the timeline shows it.
+#[test]
+fn feedback_nobody_heard_the_end_of_is_settled_by_the_timeline() {
+    let first = candidate(1, "First", 100);
+    let mut state = page_on(first.clone(), Vec::new());
+    write(&mut state, "Split this function");
+    let outgoing = sent(&state.update(Action::Page(page::Action::Send)));
+    let saved = state.unsent_feedback();
+
+    // The words are in the composer too, and sending them from there is the
+    // same request.
+    for again in [page::Action::Retry, page::Action::Send] {
+        let mut back = State::with_unsent_feedback(saved.clone());
+        show(&mut back, first.clone(), Vec::new());
+        assert_eq!(sent(&back.update(Action::Page(again))), outgoing);
+    }
+    let mut back = State::with_unsent_feedback(saved.clone());
+    show(&mut back, first.clone(), Vec::new());
+    write(&mut back, "And that one. ");
+    let other = sent(&back.update(Action::Page(page::Action::Send)));
+    assert_ne!(other.id, outgoing.id, "other words are another request");
+
+    let mut back = State::with_unsent_feedback(saved);
+    back.open_page(first.id);
+    back.update(Action::Page(page::Action::EarlierRead(Ok(TimelinePage {
+        events: vec![receipt(&outgoing).event],
+        earlier: None,
+        through_ms: None,
+    }))));
+    assert_eq!(back.page().unwrap().composer_text().trim(), "");
+    assert!(back.unsent_feedback().is_empty());
+}
+
+/// A failed send whose words were then cleared leaves nothing unsent once it
+/// is dismissed; words still there stay.
 #[test]
 fn a_failed_send_can_be_dismissed_on_its_page() {
     let mut state = page_on(candidate(1, "First", 100), Vec::new());
@@ -1453,14 +1521,14 @@ fn a_failed_send_can_be_dismissed_on_its_page() {
         state.page().unwrap().composer_text().trim(),
         "Split this function"
     );
-    assert!(state.draft_close_blocker().is_some());
+    assert!(!state.unsent_feedback().is_empty());
     for edit in [
         text_editor::Action::SelectAll,
         text_editor::Action::Edit(text_editor::Edit::Delete),
     ] {
         state.update(Action::Page(page::Action::Compose(edit)));
     }
-    assert_eq!(state.draft_close_blocker(), None);
+    assert!(state.unsent_feedback().is_empty());
 }
 
 /// The daemon's word that it took `outgoing` and is delivering it.

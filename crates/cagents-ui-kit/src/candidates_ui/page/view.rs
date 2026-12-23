@@ -11,7 +11,7 @@ use cosmic::{
 
 use super::{
     Action, BACK_ID, COMPOSER_ID, DESTINATION_CONTROL_ID, DISMISS_CONTROL_ID, DRAFT_ID,
-    Destination, FILES_ID, Line, Load, Page, PageTab,
+    Destination, FILES_ID, Line, Load, Page, PageTab, UNHEARD,
 };
 use crate::{
     agent::Provider,
@@ -919,8 +919,13 @@ impl Page {
                 .into(),
         ];
         if let Some((outgoing, error)) = &self.failed {
+            let trouble = if error == UNHEARD {
+                format!("This may have been sent: {UNHEARD}")
+            } else {
+                format!("Not sent: {}", design::failure_cause(error))
+            };
             let mut row = vec![
-                design::caption(format!("Not sent: {}", design::failure_cause(error)))
+                design::caption(trouble)
                     .class(cosmic::theme::Text::Custom(design::warning_text))
                     .width(Length::Fill)
                     .into(),
@@ -1484,7 +1489,7 @@ impl Page {
                         press.key,
                         iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape)
                     ) {
-                        return Some(text_editor::Binding::Custom(Action::CancelDraft));
+                        return Some(text_editor::Binding::Custom(Action::CloseDraft));
                     }
                     text_editor::Binding::from_key_press(press)
                 })

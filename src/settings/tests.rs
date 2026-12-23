@@ -4405,6 +4405,91 @@ fn new_agents_choose_a_harness_and_keep_what_a_newer_build_wrote() {
     );
 }
 
+/// A window from before fixed choices writes the mode picked in a chat to
+/// `chat_permission_modes`, and keeps what it doesn't know of `new_agents`.
+/// The mode the person fixed stays the one everything starts in.
+#[test]
+fn a_mode_an_older_window_saves_leaves_the_fixed_one_alone() {
+    use crate::agent::Provider;
+
+    let older_window_saves = |path: &Path| {
+        let mut file: toml::Table = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        file["chat_permission_modes"] = toml::Value::Table(toml::toml! {
+            claude = "bypassPermissions"
+            codex = "yolo"
+        });
+        fs::write(path, toml::to_string(&file).unwrap()).unwrap();
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let base = AppSettings::default();
+    save(&path, &base).unwrap();
+    let mut fixed = base.clone();
+    fixed.set_new_agents_start_with(StartWith::Fixed);
+    fixed.set_chat_permission_mode(Provider::Claude, "manual");
+    save_merged(&path, &base, &fixed).unwrap();
+
+    older_window_saves(&path);
+    let read = load(&path).unwrap();
+    assert_eq!(read.chat_permission_mode(Provider::Claude), Some("manual"));
+    // Nothing was fixed for Codex, so it stays on its own mode.
+    assert_eq!(read.chat_permission_mode(Provider::Codex), None);
+    let defaults = crate::new_agents::Defaults::of(&read);
+    assert_eq!(
+        defaults.chosen_permission_mode(Provider::Claude),
+        Some("manual")
+    );
+
+    // Changed in Settings, it is what was chosen there, whatever the older
+    // window wrote meanwhile.
+    let mut changed = fixed.clone();
+    changed.set_chat_permission_mode(Provider::Claude, "acceptEdits");
+    let choice = ChatPreference::PermissionMode(Provider::Claude);
+    save_merged_with_chat_preferences(&path, &fixed, &changed, [choice]).unwrap();
+    let read = load(&path).unwrap();
+    assert_eq!(
+        read.chat_permission_mode(Provider::Claude),
+        Some("acceptEdits")
+    );
+    let mut cleared = read.clone();
+    cleared.clear_chat_permission_mode(Provider::Claude);
+    save_merged_with_chat_preferences(&path, &read, &cleared, [choice]).unwrap();
+    let read = load(&path).unwrap();
+    assert_eq!(read.chat_permission_mode(Provider::Claude), None);
+
+    // Going back to what was used last starts from the fixed choices.
+    older_window_saves(&path);
+    let read = load(&path).unwrap();
+    let mut last_used = read.clone();
+    last_used.set_new_agents_start_with(StartWith::LastUsed);
+    save_merged(&path, &read, &last_used).unwrap();
+    let read = load(&path).unwrap();
+    assert!(read.remembers_chat_choices());
+    assert_eq!(read.new_agents.permission_modes, None);
+    assert_eq!(read.chat_permission_mode(Provider::Claude), None);
+    assert_eq!(read.chat_permission_mode(Provider::Codex), None);
+}
+
+/// Choices fixed before they had a table of their own are kept there from the
+/// first time they are read.
+#[test]
+fn modes_fixed_before_their_own_table_are_kept_in_it() {
+    use crate::agent::Provider;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let mut settings = AppSettings::default();
+    settings.set_chat_permission_mode(Provider::Claude, "manual");
+    settings.new_agents.start_with = StartWith::Fixed;
+    save(&path, &settings).unwrap();
+    let read = load(&path).unwrap();
+    assert_eq!(read.chat_permission_mode(Provider::Claude), Some("manual"));
+    assert_eq!(
+        read.new_agents.permission_modes,
+        Some(settings.chat_permission_modes)
+    );
+}
+
 #[test]
 fn chat_model_preferences_merge_by_provider_with_each_choice_intact() {
     use crate::agent::Provider;

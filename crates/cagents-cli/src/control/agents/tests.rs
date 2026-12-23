@@ -2426,6 +2426,46 @@ fn a_shell_s_agent_starts_on_the_default_set_for_new_chats() {
     );
 }
 
+/// A daemon from before `agent.start.v1` reports the fixed mode but starts an
+/// agent that names none in the provider's own, so the command names it.
+#[test]
+fn an_older_daemon_is_told_the_permission_mode_fixed_for_new_chats() {
+    use cagents::agent::Provider;
+    let snapshot = |start_with: &str, codex: &str| {
+        json!({"new_agents": {
+            "start_with": start_with,
+            "choices": {
+                "claude": {"permission_mode": "manual"},
+                "codex": {"permission_mode": codex},
+            },
+        }})
+    };
+    let fixed = snapshot("fixed", "readOnly");
+    for (provider, mode) in [
+        (Provider::Claude, Some("manual")),
+        // As its launch spells it.
+        (Provider::Codex, Some("on-request/read-only")),
+        // Nothing was fixed for it.
+        (Provider::Antigravity, None),
+    ] {
+        assert_eq!(
+            fixed_permission_mode(&fixed, provider).unwrap().as_deref(),
+            mode,
+            "{provider:?}"
+        );
+    }
+    // A mode only used last is none they set for their commands.
+    for unset in [snapshot("last_used", "yolo"), json!({"installed": {}})] {
+        assert_eq!(
+            fixed_permission_mode(&unset, Provider::Codex).unwrap(),
+            None
+        );
+    }
+    // One that can't be named is never left for the provider to choose.
+    let refused = fixed_permission_mode(&snapshot("fixed", "future"), Provider::Codex).unwrap_err();
+    assert!(refused.message.contains("Choose --permission-mode"));
+}
+
 #[test]
 fn a_person_is_told_that_problems_go_back_to_the_agent_they_handed_work() {
     use cagents::agent_execution::Origin;

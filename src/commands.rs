@@ -280,6 +280,24 @@ pub struct RunRequest {
     pub account: Option<AccountId>,
 }
 
+/// What a person typed to run a saved command that has not started, as their
+/// window saves it. The daemon never sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsentRun {
+    /// The pull request or issue they entered, as they typed it.
+    #[serde(default)]
+    pub subject: Option<(SubjectKind, String)>,
+    #[serde(default)]
+    pub input: String,
+    /// The project it was typed in, which a bare number belongs to.
+    #[serde(default)]
+    pub project: Option<PathBuf>,
+    /// The request last sent for it, when nobody has said whether it was
+    /// taken: sent again unchanged, it runs at most once.
+    #[serde(default)]
+    pub unconfirmed: Option<RunRequest>,
+}
+
 mod versioned {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 

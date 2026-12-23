@@ -2010,19 +2010,13 @@ impl Cagents {
                 .collect();
             let message =
                 commands::Outgoing::new(text, attachments, PromptMode::Send, &runtime.snapshot);
-            let task = self.chat_send_step(
+            return self.chat_send_step(
                 target,
                 command,
                 Carrying::Followups(ids, message),
                 None,
                 LatestReader::Follow,
             );
-            // Saved to send on their own, they would go again from the next
-            // window, were this one to close before its next save.
-            if self.durable.chat_update_held.contains_key(&target.card) {
-                self.persist();
-            }
-            return task;
         }
         let provider = runtime.session.launch.provider;
         let Some(queued) = runtime.queued.as_mut() else {
@@ -3265,7 +3259,41 @@ impl Cagents {
         if let Some(service) = handle.as_ref().and_then(|handle| handle.proof()) {
             runtime.commands.goes_to(dispatch.id, service);
         }
-        run_chat_command(target, dispatch, handle)
+        let carries_held = runtime
+            .commands
+            .in_flight()
+            .is_some_and(|pending| !pending.followups.is_empty());
+        let saved = (carries_held && handle.is_some())
+            .then(|| self.save_held_as_going(target.card))
+            .flatten();
+        // A save made while it was written has the message as a draft. The
+        // next window only offers that, so nothing waits for it to be put
+        // right, but it should say that the message may have arrived.
+        if saved.is_none()
+            && dispatch.delivery.is_some()
+            && handle.is_some()
+            && (self.durable.chat_drafts.contains_key(&target.card)
+                || self
+                    .durable
+                    .chat_draft_attachments
+                    .contains_key(&target.card))
+        {
+            self.save_snapshot();
+        }
+        run_chat_command(target, dispatch, handle, saved)
+    }
+
+    /// Saves follow-ups on their way from `card` as such, where storage has
+    /// them to send on their own: the next window would send them again, were
+    /// this one to stop before that is replaced. They go once this has landed.
+    fn save_held_as_going(&mut self, card: CardId) -> Option<GoingSave> {
+        if !self.durable.chat_update_held.contains_key(&card) {
+            return None;
+        }
+        self.persist();
+        self.session
+            .as_ref()
+            .map(|writer| GoingSave(writer.request_pane_flush(card)))
     }
 
     /// Asks the daemon what became of `target`'s messages that it has yet to

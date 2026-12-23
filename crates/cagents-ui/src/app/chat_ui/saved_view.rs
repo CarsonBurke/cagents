@@ -583,6 +583,37 @@ mod tests {
         );
     }
 
+    /// Reading further back holds up neither Send nor Reconnect, and the
+    /// message doesn't wait for a page the closed reader never brings.
+    #[test]
+    fn sending_connects_while_an_earlier_page_loads() {
+        let (mut app, card, target) = unconnected(Provider::Claude);
+        let view = opening(&app, card);
+        let handle = saved(&app, card, page("The shed is tidy."));
+        answer(&mut app, view, Ok(handle));
+        drop(app.chat_send(target, Command::LoadEarlier, false));
+        let runtime = chat_runtime(&app, card);
+        assert!(!runtime.commands.is_idle(), "the page is on its way");
+        assert!(runtime.composer_submit_available());
+        assert_eq!(runtime.send_refusal(false), None);
+        assert!(matches!(
+            runtime.stopped(false, false).primary,
+            Some((_, stopped::Press::Reconnect, true))
+        ));
+
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        let attempt = chat_runtime_attempt(&app, card);
+        let handle = fixture_handle(&app, card, Some(THREAD));
+        answer_start(&mut app, attempt, Ok(handle));
+        assert_eq!(
+            chat_runtime(&app, card)
+                .commands
+                .in_flight()
+                .and_then(|sent| sent.sent.as_deref()),
+            Some("Kept words")
+        );
+    }
+
     /// One that can't connect keeps the message and says so.
     #[test]
     fn a_send_that_could_not_connect_keeps_the_message() {

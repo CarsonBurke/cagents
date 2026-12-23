@@ -2,7 +2,7 @@
 # The scene behind the website's screenshots: the website seed's ten projects,
 # three Claude Code accounts and one Codex account with usage to compare, a
 # channel where Claude Code fixes a token refresh race while Codex adds its
-# regression test, and a Work board with cards in Active, In progress, In
+# regression test, and a Work board with cards in Active, Started, In
 # review and Stale. Every login is an invented example.test address and every
 # path lies under the fixture's HOME, so the app shows it from ~.
 #

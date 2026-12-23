@@ -1106,7 +1106,7 @@ fn standalone_lists_show_headers_or_explicit_empty_states_without_debug_values()
         ),
         (
             Listing::Work,
-            "IN PROGRESS (1)\nCARD ",
+            "STARTED (1)\nCARD ",
             "No cards in project Fixture",
             "fixture/branch",
         ),

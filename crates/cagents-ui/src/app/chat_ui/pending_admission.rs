@@ -652,6 +652,7 @@ impl Cagents {
         runtime.reopening = Some(ReopeningAttachment { scope, source });
         runtime.connection = Connection::Live(handle);
         runtime.set_disconnected(false);
+        runtime.commands.ask_all_unconfirmed_again();
         runtime.error = None;
         runtime.warm = None;
         runtime.release_transcript_caches();
@@ -674,7 +675,7 @@ impl Cagents {
         self.set_residency(card, Residency::Hot);
         self.resolve_notice(NoticeKey::ChatAttach(card));
         self.observe_agent_status_for_card(card, Some(activity), background);
-        Task::none()
+        self.ask_unconfirmed(target)
     }
 
     pub(in crate::app) fn chat_has_reopening_attachment(&self, card: CardId) -> bool {

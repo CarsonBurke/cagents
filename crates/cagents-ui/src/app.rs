@@ -578,6 +578,9 @@ pub struct Cagents {
     work_ui: crate::work_ui::State,
     worktrees_ui: crate::worktrees_ui::State,
     candidates_ui: crate::candidates_ui::State,
+    /// Whether this window opens again by itself once closed, with what it
+    /// saved: see [`instance::window_comes_back`].
+    window_comes_back: bool,
     agents_ui: crate::agents_ui::State,
     automation_approval: automation_approval::State,
     chrome_ui: chrome_ui::State,
@@ -1662,6 +1665,7 @@ impl Application for Cagents {
             work_ui: crate::work_ui::State::default(),
             worktrees_ui: crate::worktrees_ui::State::default(),
             candidates_ui: crate::candidates_ui::State::default(),
+            window_comes_back: instance::window_comes_back(),
             agents_ui: crate::agents_ui::State::default(),
             automation_approval: automation_approval::State::default(),
             chrome_ui: chrome_ui::State::default()
@@ -1790,6 +1794,7 @@ impl Application for Cagents {
         };
         app.sidebar_state
             .restore_unread_updates(app.durable.agent_updates.clone());
+        app.restore_unsent_text(app.durable.unsent_text.clone());
         app.sidebar_model
             .apply_project_order(&app.durable.project_order);
         app.sidebar_state

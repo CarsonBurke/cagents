@@ -13561,7 +13561,7 @@ fn draft_footer_suppresses_catalog_default_but_keeps_high_override() {
         "the default reads as the model it resolves to, as Claude's does"
     );
     for (fit, unknown) in [
-        (FooterFit::Wide, "ChatGPT · Default model"),
+        (FooterFit::Wide, "Codex · Default model"),
         (FooterFit::Narrow, "Default model"),
     ] {
         assert_eq!(
@@ -13764,7 +13764,7 @@ fn every_providers_default_names_the_model_it_resolves_to() {
         let at = texts.iter().position(|text| text == heading).unwrap();
         texts[at + 1..].iter().take(2).cloned().collect::<Vec<_>>()
     };
-    assert_eq!(after("ChatGPT"), ["GPT-5.5", "Default"], "{texts:?}");
+    assert_eq!(after("Codex"), ["GPT-5.5", "Default"], "{texts:?}");
     assert_eq!(after("Claude"), ["Opus 5.5", "Default"], "{texts:?}");
     assert_eq!(
         after("Antigravity"),
@@ -16587,10 +16587,10 @@ fn a_model_search_spans_providers_and_marks_those_with_matches() {
 
     let mut rail = model_rail(target, &offers, Provider::Claude, Some(&matches));
     let rail = PickerLayout::of(&mut rail);
-    assert_eq!(rail.description("ChatGPT"), Some("Has matching models"));
+    assert_eq!(rail.description("Codex"), Some("Has matching models"));
     assert_eq!(rail.description("Claude"), Some("No matching models"));
 
-    // Enter in the field takes the first match, under ChatGPT.
+    // Enter in the field takes the first match, under Codex.
     let rows = model_rows(&offers, "gpt", true);
     assert_eq!(rows[0].0, Provider::Codex);
     assert!(matches!(
@@ -16738,7 +16738,7 @@ fn a_started_conversations_rail_holds_only_its_provider() {
         .model_search(picker_offers(&codex, &claude).into(), None)
         .expect("open model picker");
     let laid = PickerLayout::of(&mut menu);
-    assert!(!laid.names.iter().any(|(name, _)| name == "ChatGPT"));
+    assert!(!laid.names.iter().any(|(name, _)| name == "Codex"));
     let tile = card_control_id(card, "chat-model-rail-Claude");
     assert!(
         !laid.mounts(&tile),

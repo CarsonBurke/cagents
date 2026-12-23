@@ -5,7 +5,7 @@ use super::*;
 use crate::{
     chat::{
         Session,
-        unfinished::{Chat, Fact, Reply, Request},
+        unfinished::{CONSOLE_DISCONNECTED, Chat, Fact, Reply, Request},
     },
     control::ControlError,
 };
@@ -52,12 +52,21 @@ impl Unfinished {
     }
 
     /// What the chat `card` shows left unfinished: itself, or an earlier
-    /// session of its conversation.
+    /// session of its conversation. A terminal has only a disconnected console.
     pub(in crate::app) fn fact(&self, card: &CardState) -> Option<&Fact> {
-        let CardKind::Chat(session) = &card.kind else {
-            return None;
-        };
-        Some(&self.chat(session)?.fact)
+        match &card.kind {
+            CardKind::Chat(session) => Some(&self.chat(session)?.fact),
+            CardKind::Terminal(session) => self.console_disconnected(session.id),
+            _ => None,
+        }
+    }
+
+    /// Why the agent whose console `terminal` is runs on without it.
+    fn console_disconnected(&self, terminal: TerminalId) -> Option<&Fact> {
+        self.sessions
+            .get(&terminal)
+            .map(|&index| &self.chats[index].fact)
+            .filter(|fact| fact.kind == CONSOLE_DISCONNECTED)
     }
 }
 
@@ -106,6 +115,17 @@ impl Cagents {
         self.refresh_sidebar_channels();
         self.refresh_candidate_halts();
         self.sync_decision_inbox_summary();
+    }
+
+    /// What the daemon says of the agent whose console the pane `card` shows,
+    /// while only that console is disconnected from it.
+    pub(in crate::app) fn disconnected_console(&self, card: CardId) -> Option<&Fact> {
+        let CardKind::Terminal(session) = &self.card_state(card)?.kind else {
+            return None;
+        };
+        self.notification_ui
+            .unfinished
+            .console_disconnected(session.id)
     }
 
     /// Every open chat whose last run went wrong, and how, until it is
@@ -158,7 +178,10 @@ impl Cagents {
             .iter()
             .filter(|card| cards.contains(&card.id))
             .filter_map(|card| match &card.kind {
-                CardKind::Chat(session) => Some(unfinished.chat(session)?.session),
+                CardKind::Chat(session) => unfinished
+                    .chat(session)
+                    .filter(|chat| sidebar::can_be_settled(&chat.fact))
+                    .map(|chat| chat.session),
                 _ => None,
             })
             .collect();

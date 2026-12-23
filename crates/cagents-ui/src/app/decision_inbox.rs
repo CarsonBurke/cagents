@@ -2430,6 +2430,7 @@ mod tests {
                 session: failed_session,
                 provider: Provider::Claude,
                 conversation: None,
+                title: None,
                 fact: Fact {
                     kind: FAILED.into(),
                     words: "failed".into(),

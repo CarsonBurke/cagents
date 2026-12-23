@@ -11,6 +11,7 @@ use cagents::{
         directory::{Member, Scope, UsageLimit},
     },
     model::{AgentId, RunId},
+    terminal::ipc::capabilities::Capability,
     workspace_model::primary_checkout,
 };
 mod console;
@@ -42,6 +43,36 @@ fn chosen_harness(
             .stand_in()
             .map(|replaced| replaced.sentence(Subject::ThisOne)),
     ))
+}
+
+/// The permission mode the person fixed for `provider`'s new chats, as a
+/// launch names it, from `snapshot`, the daemon's Accounts. For a daemon that
+/// says what they fixed but doesn't start agents by it. Whether policy allows
+/// the mode is left to that computer, as for one they name themselves.
+fn fixed_permission_mode(
+    snapshot: &serde_json::Value,
+    provider: cagents::agent::Provider,
+) -> Result<Option<String>, AppError> {
+    use cagents::{chat::permission_mode, new_agents::Defaults};
+    let defaults: Option<Defaults> = snapshot
+        .get("new_agents")
+        .and_then(|defaults| serde::Deserialize::deserialize(defaults).ok());
+    let Some(defaults) = defaults.filter(Defaults::are_set) else {
+        return Ok(None);
+    };
+    let Some(mode) = defaults.chosen_permission_mode(provider) else {
+        return Ok(None);
+    };
+    if !permission_mode::spec_takes(provider, mode) {
+        return Err(AppError::new(
+            "agent_request",
+            format!(
+                "{} can't start in {mode}, the permissions set for new chats. Choose --permission-mode",
+                provider.label()
+            ),
+        ));
+    }
+    Ok(Some(permission_mode::spec_mode(provider, mode).to_owned()))
 }
 
 fn read(prompt: PromptArgs) -> Result<String, AppError> {
@@ -1239,6 +1270,11 @@ pub(super) fn execute_with_context(
             let (placement, placement_warning) =
                 spawn_placement(explicit, caller.as_ref(), owner, across);
             let caller_view = caller.as_ref().and_then(|caller| caller.view_scope.clone());
+            // An agent's own mode bounds what it starts, whatever its person
+            // set for their new chats.
+            let from_agent = caller
+                .as_ref()
+                .is_some_and(|caller| caller.provider.is_some());
             // The agent runs as a native conversation, so a provider cagents
             // has no native chat for, named or the caller's own, is refused.
             let (provider, stand_in) = match provider.or(caller.and_then(|caller| caller.provider))
@@ -1256,6 +1292,16 @@ pub(super) fn execute_with_context(
                     return Err(AppError::new("agent_request", CHOOSE_PROVIDER));
                 }
                 None => chosen_harness(&session.accounts()?)?,
+            };
+            // A daemon from before it started agents on the person's defaults
+            // would start this one in the provider's own mode unsaid.
+            let permission_mode = if permission_mode.is_none()
+                && !from_agent
+                && !session.client()?.supports(Capability::StartAgent)
+            {
+                fixed_permission_mode(&session.accounts()?, provider)?
+            } else {
+                permission_mode
             };
             let account = super::accounts::reference::resolve_optional(account, Some(provider))?;
             let request = Submit {

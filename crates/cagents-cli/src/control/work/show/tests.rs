@@ -288,7 +288,7 @@ fn a_card_without_a_pull_request_is_named_by_its_branch_or_worktree() {
     };
     assert!(
         text(&card).starts_with(
-            "fix/login\nin progress, no pull request found, in /work/app/.worktrees/login\n\nSESSION"
+            "fix/login\nstarted, no pull request found, in /work/app/.worktrees/login\n\nSESSION"
         ),
         "{}",
         text(&card)
@@ -298,9 +298,8 @@ fn a_card_without_a_pull_request_is_named_by_its_branch_or_worktree() {
         ..card.clone()
     };
     assert!(
-        text(&detached).starts_with(
-            "/work/app/.worktrees/login\nin progress, no pull request found\n\nSESSION"
-        ),
+        text(&detached)
+            .starts_with("/work/app/.worktrees/login\nstarted, no pull request found\n\nSESSION"),
         "{}",
         text(&detached)
     );

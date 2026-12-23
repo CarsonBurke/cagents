@@ -376,22 +376,29 @@ impl State {
 pub(super) enum Target {
     /// Another window, copying navigation from `source` on the same device.
     NewWindow { source: Option<String> },
-    /// This window, on the other device. Named by its slot on this computer,
-    /// when it has one, so it reopens there after a restart.
-    Switch(Option<String>),
+    /// This window, on the other device, or its counterpart there.
+    Switch(WindowOrigin),
 }
 
-/// This window's slot on this computer: its own on this computer, or the one
-/// a switch to the device it shows came from.
-pub(super) fn window_origin() -> Option<String> {
+/// What this window's counterparts on other devices are known by.
+pub(super) fn window_origin() -> WindowOrigin {
     let slot = crate::instance::window_slot();
     let Some(device) = crate::device::selected() else {
-        return Some(slot.to_owned());
+        return WindowOrigin {
+            name: slot.to_owned(),
+            takes_place: true,
+        };
     };
-    crate::device::placement::origin(&device.name, slot)
-        .inspect_err(|error| tracing::warn!(%error, "could not read which window this is"))
-        .ok()
-        .flatten()
+    let known = |found: std::io::Result<Option<String>>| {
+        found
+            .inspect_err(|error| tracing::warn!(%error, "could not read which window this is"))
+            .ok()
+            .flatten()
+    };
+    let placed = known(crate::device::placement::origin(&device.name, slot));
+    WindowOrigin::of_device_window(slot, placed, || {
+        known(crate::instance::window_beside(&device.name, slot))
+    })
 }
 
 /// Opens the destination through the CLI. The source decides whether it can

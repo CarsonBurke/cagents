@@ -326,7 +326,7 @@ is invented, and their usage and reset times are in
 [`tests/fixtures/website-scene.py`](../tests/fixtures/website-scene.py). Its
 `board` step dates the other worktrees and seeds their pull requests on the
 [offline forge](#an-offline-github), so the Work board has cards in Active,
-In progress, In review and Stale.
+Started, In review and Stale.
 
 ```sh
 export CAGENTS_EVIDENCE_TASK=~/.local/state/cev/website
@@ -444,7 +444,7 @@ makes fourteen under the fixture's `projects/`, each with the remote
 `https://github.com/octo-org/NAME` and a worktree on a pushed branch, and
 turns the [forge](#an-offline-github) on with an open pull request, the
 viewer's, for every other one. It prints the projects' paths as JSON; open
-each, and the board fills its In progress and In review columns. Running it
+each, and the board fills its Started and In review columns. Running it
 again keeps the projects and rewrites their seeds, keeping any other
 repository's.
 

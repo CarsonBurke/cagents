@@ -378,6 +378,30 @@ pub(super) fn load_workspace_manifest_connection(
         readable: device_layouts,
         unread: unread_device_layouts,
     } = load_device_layouts(connection, &id.to_string())?;
+    let mut kept_chat_drafts: HashMap<CardId, KeptChatDraft> = metadata(
+        connection,
+        &format!("workspace:{id}:navigation:kept_chat_drafts"),
+    )?
+    .map(|value| {
+        from_json::<HashMap<CardId, StoredKeptChatDraft>>("workspace closed chat drafts", &value)
+            .map(|drafts| {
+                drafts
+                    .into_iter()
+                    .map(|(card, draft)| (card, draft.restore()))
+                    .collect()
+            })
+    })
+    .transpose()?
+    .unwrap_or_default();
+    if let Some(value) = metadata(
+        connection,
+        &format!("workspace:{id}:navigation:kept_chat_unconfirmed"),
+    )? {
+        StoredKeptUnconfirmed::restore(
+            from_json("workspace closed chats' messages not confirmed", &value)?,
+            &mut kept_chat_drafts,
+        );
+    }
     Ok(Some(WorkspaceManifest {
         id,
         generation: i64_to_u64(generation, "workspace generation")?,
@@ -458,6 +482,13 @@ pub(super) fn load_workspace_manifest_connection(
         .map(|value| from_json("workspace chat draft deliveries", &value))
         .transpose()?
         .unwrap_or_default(),
+        chat_drafts_sending: metadata(
+            connection,
+            &format!("workspace:{id}:navigation:chat_drafts_sending"),
+        )?
+        .map(|value| from_json("workspace chat drafts being sent", &value))
+        .transpose()?
+        .unwrap_or_default(),
         chat_draft_models: metadata(
             connection,
             &format!("workspace:{id}:navigation:chat_draft_models"),
@@ -504,24 +535,16 @@ pub(super) fn load_workspace_manifest_connection(
         .map(|value| from_json("workspace recovered chat prompts", &value))
         .transpose()?
         .unwrap_or_default(),
-        kept_chat_drafts: metadata(
-            connection,
-            &format!("workspace:{id}:navigation:kept_chat_drafts"),
-        )?
-        .map(|value| {
-            from_json::<HashMap<CardId, StoredKeptChatDraft>>(
-                "workspace closed chat drafts",
-                &value,
-            )
-            .map(|drafts| {
-                drafts
-                    .into_iter()
-                    .map(|(card, draft)| (card, draft.restore()))
-                    .collect()
+        kept_chat_drafts,
+        unsent_text: metadata(connection, &unsent_text_key(&id.to_string()))?
+            .and_then(|value| {
+                from_json("workspace unsent text", &value)
+                    .inspect_err(|error| {
+                        tracing::warn!(%error, "kept unsent text this build cannot read");
+                    })
+                    .ok()
             })
-        })
-        .transpose()?
-        .unwrap_or_default(),
+            .unwrap_or_default(),
         stopping_chats: metadata(
             connection,
             &format!("workspace:{id}:navigation:stopping_chats"),
@@ -1049,6 +1072,11 @@ pub(super) fn next_generation(
             format!("{kind} {id} exhausted its generation counter"),
         ))
     })
+}
+
+/// Where a workspace keeps what was typed outside its chats and not sent.
+pub(super) fn unsent_text_key(workspace_id: &str) -> String {
+    format!("workspace:{workspace_id}:navigation:unsent_text")
 }
 
 /// Where a workspace keeps what it shows of other devices.

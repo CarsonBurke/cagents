@@ -578,7 +578,7 @@ pub(super) fn restore(host: &SharedHost) -> Result<Option<recovery::RecoveryReco
     let (terminals, chats, successor, descriptors) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         (
-            state.terminals.keys().copied().collect::<BTreeSet<_>>(),
+            state.listed_terminals().collect::<BTreeSet<_>>(),
             state.chats.keys().copied().collect::<BTreeSet<_>>(),
             state.proof().clone(),
             live_chat_descriptors(&state),

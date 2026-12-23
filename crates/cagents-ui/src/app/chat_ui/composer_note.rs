@@ -12,6 +12,9 @@
 
 use super::*;
 
+/// Said of a draft that was being sent as its chat or window closed.
+pub(super) const MAY_HAVE_ARRIVED: &str = "This was being sent when it was last open, so it may have arrived. Check the chat before you send it again.";
+
 /// The composer's notes: one about the last try, which is shown while it
 /// lasts, and one about a lasting state of the pane, shown otherwise.
 #[derive(Debug, Default)]
@@ -54,6 +57,10 @@ pub(super) enum Standing {
     /// changed under it. The message stays for the reader to send again,
     /// which ends it, as taking the draft away does.
     SendAgain,
+    /// The draft holds a message that was being sent as its chat or window
+    /// closed, which the conversation may have. It ends once the conversation
+    /// shows the message, or the draft is sent or taken away.
+    MayHaveArrived,
     /// What this new chat starts with in place of the person's choices for
     /// new chats. Picking the agent, model or permissions for it ends what
     /// that settles, as does the choice being offered again.
@@ -152,6 +159,14 @@ impl Runtime {
             }
             _ => {}
         }
+        // What is written once that draft is gone was never sent.
+        if matches!(
+            self.composer_notes.standing,
+            Some((Standing::MayHaveArrived, _))
+        ) && !self.composer_has_draft()
+        {
+            self.end_standing(&Standing::MayHaveArrived);
+        }
     }
 
     /// Says what holds of the pane while `state` lasts, unless the reader
@@ -197,6 +212,19 @@ impl Runtime {
             notes.standing = None;
         }
         notes.dismissed.retain(|dismissed| dismissed != state);
+    }
+
+    /// Says that the draft put back here may have been sent already.
+    pub(super) fn note_may_have_arrived(&mut self) {
+        self.note_standing(Standing::MayHaveArrived, MAY_HAVE_ARRIVED);
+    }
+
+    /// Whether the draft is still said to have been sent already, perhaps.
+    pub(super) fn may_have_arrived(&self) -> bool {
+        self.composer_notes
+            .standing
+            .as_ref()
+            .is_some_and(|(state, _)| *state == Standing::MayHaveArrived && self.still(state))
     }
 
     /// Says what stands in here for the person's choices for new chats, or
@@ -343,7 +371,7 @@ impl Runtime {
             }
             // A draft taken away, such as by a side question asked from it,
             // leaves nothing to send again.
-            Standing::SendAgain => self.composer_has_draft(),
+            Standing::SendAgain | Standing::MayHaveArrived => self.composer_has_draft(),
             Standing::Replaced(_) => self.is_draft(),
             Standing::Unlisted {
                 account,
