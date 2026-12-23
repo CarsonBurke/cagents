@@ -1204,7 +1204,15 @@ fn work_alone_lists_the_board_in_its_json_envelope() {
     // One project's cards name it once, with the checkout their worktrees
     // are relative to, and an empty column is no column.
     assert!(
-        human.ends_with("\n(project Fixture at /fixture)\n"),
+        human.ends_with(
+            "\n(project Fixture at /fixture)\n\
+             hint: `cagents --device local work show CARD` shows one and who worked on it\n"
+        ),
+        "{human}"
+    );
+    // The fixture's daemon predates the read of who holds each card.
+    assert!(
+        human.contains("Who holds each card could not be looked up: "),
         "{human}"
     );
     assert!(!human.contains("PROJECT"), "{human}");
@@ -1228,6 +1236,8 @@ fn work_alone_lists_the_board_in_its_json_envelope() {
                 "forge": "not_github"
             }],
             "stale_after_days": 7,
+            "holders_unavailable": "the running daemon is older than this command. \
+                                    Restart cagents to update it",
             "cards": [{
                 "card": "fixture/branch",
                 "project": "Fixture",
@@ -1533,7 +1543,7 @@ fn a_busy_machines_sessions_list_in_a_bounded_page() {
     let human = output(Listing::LargeSessions, true, false);
     let lines: Vec<&str> = human.lines().collect();
     assert!(
-        lines.len() <= 30 && human.len() <= 3_200,
+        lines.len() <= 31 && human.len() <= 3_200,
         "{} lines, {} bytes:\n{human}",
         lines.len(),
         human.len()
