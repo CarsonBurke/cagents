@@ -7887,6 +7887,7 @@ fn find_request(client: &ClientHandle) -> crate::chat::find::Request {
         directory: "/project".into(),
         home: None,
         retry: false,
+        known: None,
     }
 }
 

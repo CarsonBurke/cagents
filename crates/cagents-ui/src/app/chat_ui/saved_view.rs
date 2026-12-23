@@ -357,8 +357,8 @@ impl Cagents {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
-        answer_start, chat_runtime, chat_runtime_attempt, chat_runtime_mut, fixture_handle, item,
-        live_app_for, text, texts, visible_text,
+        answer_start, chat_runtime, chat_runtime_attempt, chat_runtime_mut, fixture_handle,
+        found_before_the_window, item, live_app_for, text, texts, visible_text,
     };
     use super::*;
     use crate::workspace_widget::WorkspaceViewportEvent;
