@@ -63,7 +63,7 @@ class NavigatorTest {
         nav.follow("s1", "s2")
         assertEquals(ConversationRoute("s2"), nav.stacks.getValue(Destination.Projects).last())
         val channel = nav.stacks.getValue(Destination.Attention).last() as ChannelRoute
-        assertEquals(listOf<String?>("channel/c", "s2", "s2"), listOf(channel.place, channel.tab, channel.shown))
+        assertEquals(listOf<String?>("channel/c", "s2", "s2"), listOf(channel.place, channel.tab, channel.marked))
         assertEquals("session/s2", (nav.top as ChannelRoute).place)
     }
 

@@ -57,6 +57,21 @@ class DraftKeeperTest {
     }
 
     @Test
+    fun aMessageDeliveredAfterItsChatMovedIsNoDraftThereEither() = runTest {
+        val drafts = drafts()
+        val screen = screen(drafts)
+        screen.restore()
+        screen.keep(Draft("hello"))
+        drafts.move(DESK, S, "next")
+        advanceUntilIdle()
+        assertNull(kept())
+        assertEquals(Draft("hello"), DraftStore(dir).load(DESK, "next"))
+        screen.delivered(Draft("hello"))
+        advanceUntilIdle()
+        assertNull(DraftStore(dir).load(DESK, "next"))
+    }
+
+    @Test
     fun nothingIsWrittenBeforeTheKeptDraftIsRead() = runTest {
         val drafts = drafts()
         screen(drafts).apply { restore(); keep(Draft("from before")) }
