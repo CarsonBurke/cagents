@@ -2688,6 +2688,7 @@ fn base_choice_view(
                     base_ref: refs[index].clone(),
                 }
             })
+            .name("Base branch")
             .into(),
         );
     }

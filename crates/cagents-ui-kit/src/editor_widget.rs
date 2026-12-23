@@ -1589,8 +1589,11 @@ where
     // The widest line any layout has shaped, plus one caret width past the
     // line. The viewport is kept out of it, so a pane that was once wider
     // leaves no overflow behind. It is measured again from scratch when the
-    // font, its size or the wrapping changes, since those change every width.
+    // font, its size or the wrapping changes, since those change every width,
+    // and when an edit changes the line that set it.
     line_width: f32,
+    // The line that set `line_width`, followed as edits above it move it.
+    widest_line: usize,
     wrapping: Wrapping,
 }
 
@@ -1686,6 +1689,7 @@ where
             reveal_horizontal: true,
             canvas_width: 0.0,
             line_width: 0.0,
+            widest_line: 0,
             wrapping: Wrapping::None,
         }))
     }
@@ -1755,6 +1759,24 @@ where
             .max(first)
             .min(after_count.saturating_sub(1));
         let editor = &internal.editor;
+        if internal.widest_line > last {
+            internal.widest_line =
+                (internal.widest_line + after_count).saturating_sub(before_count);
+        } else if internal.widest_line >= first {
+            // The window reaches past what the edit changed, so look for the
+            // line in it before forgetting its width.
+            let widest = internal.snapshot.line(internal.widest_line);
+            let kept = widest.and_then(|widest| {
+                (first..=after_last)
+                    .find(|&index| editor.buffer().lines[index].text() == widest.text)
+            });
+            match kept {
+                Some(index) => internal.widest_line = index,
+                // The next layout measures the lines on screen, not lines
+                // nobody has looked at.
+                None => internal.line_width = 0.0,
+            }
+        }
         internal.snapshot.replace_lines(
             first,
             last + 1,
@@ -2586,12 +2608,16 @@ where
             // The remembered line width grows only for newly shaped wider
             // lines; never scan/shape the document's unvisited prefix or copy
             // its text to measure it.
-            let width = internal
+            let (widest_line, width) = internal
                 .editor
                 .buffer()
                 .layout_runs()
-                .map(|run| run.line_w + 1.0)
-                .fold(internal.line_width, f32::max);
+                .map(|run| (run.line_i, run.line_w + 1.0))
+                .fold(
+                    (internal.widest_line, internal.line_width),
+                    |widest, run| if run.1 > widest.1 { run } else { widest },
+                );
+            internal.widest_line = widest_line;
             internal.line_width = width;
             // An editor that widened while scrolled right would otherwise keep
             // its old offset as a range with nothing in it. A restored offset

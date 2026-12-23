@@ -1651,10 +1651,17 @@ impl EditBuffer for ProtocolTracked<'_> {
             return false;
         };
         // Measured before the replacement lands, like every other edit the
-        // server is told about.
-        let range = caret_position(self.content, start)
-            .zip(caret_position(self.content, end))
-            .map(|(start, end)| LspRange::new(start, end));
+        // server is told about. An edge right after a `\r` may have no
+        // position of its own.
+        let range = if follows_carriage_return(self.content, start)
+            || follows_carriage_return(self.content, end)
+        {
+            None
+        } else {
+            caret_position(self.content, start)
+                .zip(caret_position(self.content, end))
+                .map(|(start, end)| LspRange::new(start, end))
+        };
         let trailing_cr = trailing_carriage_return(self.content).is_some();
         self.content
             .replace_range_with_breaks(start, end, replacement, replacement_breaks);
@@ -1964,7 +1971,6 @@ fn caret_for_offset(
 /// and the last protocol line ends at the end of the buffer — so a buffer
 /// finishing in a bare `\r` has one byte the protocol does not count. The
 /// editor disagrees: it breaks on that `\r` and will park a caret after it.
-/// This is the one place the two numberings have to be reconciled by hand.
 fn trailing_carriage_return(content: &text_editor::Content<cosmic::Renderer>) -> Option<usize> {
     let last = content.line_count().checked_sub(1)?;
     let previous = last.checked_sub(1)?;
@@ -1978,15 +1984,56 @@ fn trailing_carriage_return(content: &text_editor::Content<cosmic::Renderer>) ->
         .then_some(previous)
 }
 
+/// Whether `position` starts an editor line that a lone `\r` or an `\n\r`
+/// opened.
+///
+/// An edit with an edge there can fall between a `\r` and the `\n` that
+/// follows it, before the edit or after it. The protocol counts those two as
+/// one line ending and has no position between them, so the server gets the
+/// whole document instead of a range.
+fn follows_carriage_return(
+    content: &text_editor::Content<cosmic::Renderer>,
+    position: text_editor::Position,
+) -> bool {
+    position.column == 0
+        && position
+            .line
+            .checked_sub(1)
+            .and_then(|previous| {
+                content.with_line(previous, |_, ending| {
+                    terminator_str(ending, false).ends_with('\r')
+                })
+            })
+            .unwrap_or(false)
+}
+
+/// Whether editor line `index` is only the gap between a `\r` and its
+/// partner: an empty line that a `\r` opened and a `\n`, or the end of the
+/// buffer, closes. [`line_span`] leaves that `\r` out of its protocol line.
+fn splits_carriage_return(content: &text_editor::Content<cosmic::Renderer>, index: usize) -> bool {
+    let last = index + 1 == content.line_count();
+    follows_carriage_return(
+        content,
+        text_editor::Position {
+            line: index,
+            column: 0,
+        },
+    ) && content
+        .with_line(index, |text, ending| {
+            text.is_empty() && (last || terminator_str(ending, false).starts_with('\n'))
+        })
+        .unwrap_or(false)
+}
+
 /// Protocol position of the editor's caret, without serializing the buffer.
 ///
-/// Equivalent to `position_for_offset(&content.text(), caret_offset(..))`,
-/// and deliberately so: a caret always sits inside a line's *content* and
-/// never on the `\r` of a `\r\n` that [`line_span`] excludes, so that clamp
-/// is a no-op here and the walk can accumulate scalars as it goes. Protocol
-/// lines break on `\n` alone while the editor also breaks on a bare `\r`,
-/// so one protocol line can span several editor lines and the scalar count
-/// only resets at a terminator containing `\n`.
+/// Equivalent to `position_for_offset(&content.text(), caret_offset(..))`.
+/// Protocol lines break on `\n` alone while the editor also breaks on a bare
+/// `\r`, so one protocol line can span several editor lines and the scalar
+/// count only restarts at a terminator containing `\n`. It restarts at one
+/// after `\n\r`, whose `\r` is the next protocol line's first character. A
+/// `\r` that [`line_span`] excludes counts for nothing; a caret can follow
+/// one only on a line that [`splits_carriage_return`].
 fn caret_position(
     content: &text_editor::Content<cosmic::Renderer>,
     caret: text_editor::Position,
@@ -2006,20 +2053,21 @@ fn caret_position(
     if caret.line >= lines {
         return None;
     }
-    let trailing_cr = trailing_carriage_return(content);
     let mut line = 0u32;
     let mut scalars = 0usize;
     for index in 0..caret.line {
-        let terminator = content.with_line(index, |text, ending| {
-            scalars += text.chars().count();
-            terminator_str(ending, index + 1 == lines)
+        let (text, terminator) = content.with_line(index, |text, ending| {
+            (text.chars().count(), terminator_str(ending, false))
         })?;
-        if terminator.contains('\n') {
+        if let Some((_, carried)) = terminator.split_once('\n') {
             line = line.saturating_add(1);
-            scalars = 0;
-        } else if trailing_cr != Some(index) {
-            scalars += terminator.chars().count();
+            scalars = carried.len();
+        } else {
+            scalars += text + terminator.len();
         }
+    }
+    if splits_carriage_return(content, caret.line) {
+        scalars -= 1;
     }
     content.with_line(caret.line, |text, _| {
         let column = scalars + text[..char_boundary(text, caret.column)].chars().count();
@@ -2118,7 +2166,6 @@ fn caret_for_position(
         });
     }
     let lines = content.line_count();
-    let trailing_cr = trailing_carriage_return(content);
     let target = usize::try_from(at.character).unwrap_or(usize::MAX);
     let mut line = 0u32;
     let mut consumed = 0usize;
@@ -2150,19 +2197,20 @@ fn caret_for_position(
                 break;
             }
         }
-        if trailing_cr == Some(index) {
-            // The protocol line ends at this `\r`; the empty editor line
-            // after it is not a place a protocol position can name.
-            break;
-        }
-        if terminator.contains('\n') {
+        let excluded = splits_carriage_return(content, index + 1);
+        if let Some((_, carried)) = terminator.split_once('\n') {
             if on_target {
                 break;
             }
             line = line.saturating_add(1);
-            consumed = 0;
+            // The `\r` of `\n\r` is the first character of the line it opens.
+            consumed = if excluded { 0 } else { carried.len() };
+        } else if on_target && excluded {
+            // The protocol line ends at this `\r`; the empty editor line
+            // after it is not a place a protocol position can name.
+            break;
         } else {
-            consumed += scalars + terminator.chars().count();
+            consumed += scalars + terminator.len();
         }
     }
     found
@@ -2177,12 +2225,16 @@ fn caret_for_position(
 /// end is the start advanced over the removed text in protocol terms, where
 /// lines break on `\n` alone.
 ///
-/// `None` where the start has no protocol position; the caller then falls
-/// back to the full document.
+/// `None` where an edge has no protocol position, as beside a `\r` (see
+/// [`follows_carriage_return`]); the caller then falls back to the full
+/// document.
 fn protocol_edit(
     content: &text_editor::Content<cosmic::Renderer>,
     change: &TextChange,
 ) -> Option<LspTextEdit> {
+    if follows_carriage_return(content, change.start) || change.removed.ends_with('\r') {
+        return None;
+    }
     let start = caret_position(content, change.start)?;
     let mut end = start;
     for character in change.removed.chars() {
