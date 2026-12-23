@@ -926,6 +926,8 @@ impl Client {
                 card.events.semantic(BrowserEvent::InputMethod(None));
                 card.events
                     .semantic(BrowserEvent::CursorChanged(Interaction::Idle));
+                // Nor does anything wait on an answer.
+                card.events.semantic(BrowserEvent::Dialog(None));
             }
             card.surface = None;
             if emit_loading {
@@ -1312,6 +1314,18 @@ impl Client {
             }),
             Command::StopFinding => self.send(index, |pane| Request::StopFinding { pane }),
             Command::Zoom(step) => self.send(index, |pane| Request::Zoom { pane, step }),
+            Command::AnswerDialog {
+                id,
+                accept,
+                text,
+                silence,
+            } => self.send(index, |pane| Request::AnswerDialog {
+                pane,
+                id,
+                accept,
+                text,
+                silence,
+            }),
             Command::Hibernate => self.hibernate(index),
             Command::Restore => self.restore(index),
             Command::Import(request) => self.import(index, request),
@@ -2331,6 +2345,9 @@ impl Client {
                         can_cut: edit.cut,
                         can_select_all: edit.select_all,
                     }));
+            }
+            Event::Dialog { dialog, .. } => {
+                card.events.semantic(BrowserEvent::Dialog(dialog));
             }
             Event::ContextMenuGone { id, .. } => {
                 card.events.semantic(BrowserEvent::ContextMenuGone(id));

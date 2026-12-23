@@ -106,10 +106,14 @@ impl Cagents {
     }
 
     /// Browser pane `card`, if it shows its page rather than something in the
-    /// page's place.
+    /// page's place, and the page doesn't wait on a dialog.
     fn page_of(&mut self, card: CardId) -> Option<&mut BrowserRuntime> {
         match self.cards.get_mut(&card) {
-            Some(CardRuntime::Browser(browser)) if browser.document.is_none() => Some(browser),
+            Some(CardRuntime::Browser(browser))
+                if browser.document.is_none() && browser.dialog.is_none() =>
+            {
+                Some(browser)
+            }
             _ => None,
         }
     }
