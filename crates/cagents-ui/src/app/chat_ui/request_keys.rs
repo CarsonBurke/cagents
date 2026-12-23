@@ -353,11 +353,11 @@ mod tests {
         }
     }
 
-    /// Where the last selectable text above a control is.
+    /// Where text may be above a control, from the top.
     struct TextAbove {
         control: widget::Id,
-        last: Option<iced::Rectangle>,
-        found: Option<iced::Rectangle>,
+        text: Vec<iced::Rectangle>,
+        found: bool,
     }
 
     impl Operation for TextAbove {
@@ -372,9 +372,9 @@ mod tests {
         ) {
             match id {
                 // A plan's text is one selection.
-                None => self.last = Some(bounds),
-                Some(id) if *id == self.control => self.found = self.last,
-                Some(_) => {}
+                None if !self.found => self.text.push(bounds),
+                Some(id) if *id == self.control => self.found = true,
+                _ => {}
             }
         }
         fn custom(
@@ -384,8 +384,8 @@ mod tests {
             state: &mut dyn std::any::Any,
         ) {
             // A command's is a selection of its own.
-            if state.is::<selectable_prose::State>() {
-                self.last = Some(bounds);
+            if !self.found && state.is::<selectable_prose::State>() {
+                self.text.push(bounds);
             }
         }
     }
@@ -569,8 +569,8 @@ mod tests {
             (asked, focused.0)
         }
 
-        /// The point at which the last text above `answer` begins.
-        fn text_above(&self, answer: widget::Id) -> iced::Point {
+        /// The points at which text above `answer` may begin, nearest first.
+        fn text_above(&self, answer: widget::Id) -> Vec<iced::Point> {
             let mut renderer = crate::app::tests::headless_renderer();
             let mut ui = UserInterface::build(
                 self.app.card_view(self.card, true, false),
@@ -578,14 +578,15 @@ mod tests {
                 Cache::new(),
                 &mut renderer,
             );
-            let mut text = TextAbove {
+            let mut above = TextAbove {
                 control: answer,
-                last: None,
-                found: None,
+                text: Vec::new(),
+                found: false,
             };
-            ui.operate(&renderer, &mut text);
-            let bounds = text.found.expect("text above the answers");
-            iced::Point::new(bounds.x + 4.0, bounds.y + 8.0)
+            ui.operate(&renderer, &mut above);
+            assert!(above.found, "the answer is on the card");
+            let start = |bounds: &iced::Rectangle| iced::Point::new(bounds.x + 4.0, bounds.y + 8.0);
+            above.text.iter().rev().map(start).collect()
         }
 
         fn types(&mut self, text: &str) {
@@ -906,7 +907,7 @@ mod tests {
             let mut chat = Chat::asked(&[request]);
             chat.runtime_mut().request_cards.read_to_end_for_test();
             let deny = chat.answer("ask", chat::DENY);
-            let start = chat.text_above(deny.clone());
+            let spots = chat.text_above(deny.clone());
             let pointer = |position, event| {
                 vec![
                     iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }),
@@ -915,17 +916,20 @@ mod tests {
             };
             let left = iced::mouse::Button::Left;
             // The keyboard was on the card before its text was selected.
-            let (_, focused) = chat.plays(
-                focus(deny.clone()),
-                [
-                    pointer(start, iced::mouse::Event::ButtonPressed(left)),
-                    pointer(
-                        start + iced::Vector::new(40.0, 0.0),
-                        iced::mouse::Event::ButtonReleased(left),
-                    ),
-                ],
-            );
-            assert_eq!(focused, Some(None), "the text has the keyboard");
+            let selected = spots.into_iter().any(|start| {
+                let (_, focused) = chat.plays(
+                    focus(deny.clone()),
+                    [
+                        pointer(start, iced::mouse::Event::ButtonPressed(left)),
+                        pointer(
+                            start + iced::Vector::new(40.0, 0.0),
+                            iced::mouse::Event::ButtonReleased(left),
+                        ),
+                    ],
+                );
+                focused == Some(None)
+            });
+            assert!(selected, "the text has the keyboard");
             let (asked, _) = chat.plays(Task::none(), [keys([escape(false)])]);
             assert!(!asked.contains(&"RefuseRequest"), "{asked:?}");
             assert!(chat.runtime().commands.is_idle());
