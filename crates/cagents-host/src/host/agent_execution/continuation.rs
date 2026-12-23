@@ -130,6 +130,9 @@ struct State {
     next_start: u64,
     /// When the modes of the agents at work are next read.
     modes_due: u64,
+    /// The conversation a test keeps where it is while it arranges the rest.
+    #[cfg(test)]
+    kept: Option<TerminalId>,
 }
 
 /// A conversation was asked to go on.
@@ -773,7 +776,8 @@ impl Continuations {
     }
 
     /// Whether `chat`, stopped at `stopped_ms`, can go on now. Otherwise when
-    /// to look again: at that time, or at the next edge.
+    /// to look again: at that time, or at the next edge. `limit` is the one
+    /// its account is known to be at.
     fn ready(
         &self,
         courier: &mailbox::Handle,
@@ -781,8 +785,13 @@ impl Continuations {
         chat: TerminalId,
         handle: &runtime::Handle,
         stopped_ms: u64,
+        limit: Option<&UsageLimit>,
         now: u64,
     ) -> Result<(), Option<u64>> {
+        #[cfg(test)]
+        if self.state().kept == Some(chat) {
+            return Err(Some(after(now, RETRY)));
+        }
         if !handle.takes_courier() || !handle.requests().is_empty() {
             // A message the person queued goes first, and a question waits
             // for its answer. Either ends in an edge.
@@ -794,7 +803,12 @@ impl Continuations {
         {
             return Err(Some(after(now, RETRY)));
         }
-        if host.held_followups().is_held(chat)
+        // A window keeps what it holds until the account has usage again, so
+        // while the account has none there is nothing to let go first.
+        let window_waits =
+            limit.is_some_and(|limit| chat::failure::account_wide_limit(&limit.summary));
+        if !window_waits
+            && host.held_followups().is_held(chat)
             && let Some(until) = courier.yields(chat, now)
         {
             return Err(Some(until));
