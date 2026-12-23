@@ -15,6 +15,11 @@ impl Cagents {
             return Task::none();
         };
         let Some(chat) = self.chat_beside(card, &directory) else {
+            // A new chat here wouldn't have that device's folder.
+            if let Some(device) = self.card_elsewhere_device(card) {
+                self.refuse_elsewhere(device);
+                return Task::none();
+            }
             return self.draft_native_thread_at(directory, &quote);
         };
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&chat) {
@@ -41,11 +46,13 @@ impl Cagents {
             Some(CardKind::PullRequests(_))
         );
         let recent = &self.slots_ui.recent_panes;
+        let device = self.card_elsewhere_device(card);
         self.workspace
             .cards()
             .iter()
             .map(|pane| pane.id)
             .filter(|pane| matches!(self.cards.get(pane), Some(CardRuntime::Chat(_))))
+            .filter(|pane| self.card_elsewhere_device(*pane) == device)
             .filter(|pane| {
                 pull_request
                     || self
@@ -71,8 +78,10 @@ mod tests {
 
     /// Shows a diff of `folder` beside whatever the window shows.
     fn diff_of(app: &mut Cagents, folder: &Path) -> CardId {
-        drop(app.add_repository(folder.to_owned()));
-        app.workspace.focused().unwrap()
+        let (card, load) =
+            app.add_repository_card(ProjectId::new(), folder.to_owned(), folder.to_owned(), None);
+        drop(load);
+        card
     }
 
     fn draft(app: &Cagents, card: CardId) -> String {

@@ -1753,6 +1753,11 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   version. **Copy line reference** gives `path:12-18`, and says `(old)` for
   lines the new version doesn't have. **Copy without removed lines** appears
   when a selection has both. **Open in editor** goes to the line in the file.
+  An entry that can't be used says why beneath its name.
+- **Ask an agent** puts the selected lines, and where they
+  are, in the message box of the chat you used last among the panes beside the
+  diff that work in the same folder, after anything already written there. With
+  no such chat it opens a new one. Nothing is sent until you send it.
 - Comparisons load on demand and cancelled jobs stop. Switching files or modes
   keeps bounded in-memory viewport positions without duplicating buffers or
   writing every scroll to disk.
