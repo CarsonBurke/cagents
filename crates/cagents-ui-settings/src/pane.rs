@@ -2950,12 +2950,26 @@ mod keyboard_table_tests {
 
     #[test]
     fn antigravity_default_setting_says_open_chats_keep_their_account() {
+        let found = laid_out_group(settings_group(
+            "Default account",
+            "",
+            vec![default_account_choice(agent::Provider::Antigravity, &[])],
+        ));
+        assert!(found.1.iter().any(|(text, _)| text == "Antigravity"));
+        assert!(
+            found
+                .1
+                .iter()
+                .any(|(text, _)| text.contains("Open chats keep their account."))
+        );
+        assert!(!found.1.iter().any(|(text, _)| text.contains("terminals")));
+    }
+
+    /// The focusable controls and the text runs of `group`.
+    fn laid_out_group(group: SettingsGroup<'_>) -> Focusables {
         use iced::advanced::{Layout, layout, widget::Tree};
 
-        let choice = default_account_choice(agent::Provider::Antigravity, &[]);
-        let mut element = settings_group("Default account", "", vec![choice])
-            .view("Accounts", "")
-            .unwrap();
+        let mut element = group.view("Accounts", "").unwrap();
         let renderer = ui_controls::accessibility_probe::headless_renderer();
         let mut tree = Tree::new(element.as_widget());
         let node = element.as_widget_mut().layout(
@@ -2967,14 +2981,7 @@ mod keyboard_table_tests {
         element
             .as_widget_mut()
             .operate(&mut tree, Layout::new(&node), &renderer, &mut found);
-        assert!(found.1.iter().any(|(text, _)| text == "Antigravity"));
-        assert!(
-            found
-                .1
-                .iter()
-                .any(|(text, _)| text.contains("Open chats keep their account."))
-        );
-        assert!(!found.1.iter().any(|(text, _)| text.contains("terminals")));
+        found
     }
 
     /// The focusable controls and the text runs of a settings page laid out
@@ -3628,12 +3635,12 @@ mod keyboard_table_tests {
     #[test]
     fn automatic_says_what_it_does_for_each_agent() {
         for provider in agent::Provider::ALL {
-            let (_, texts) = laid_out_group(settings_group(
+            let found = laid_out_group(settings_group(
                 "",
                 "",
                 vec![default_account_choice(provider, &[])],
             ));
-            let says = |words: &str| texts.iter().any(|(text, _)| text.contains(words));
+            let says = |words: &str| found.1.iter().any(|(text, _)| text.contains(words));
             let stays = provider == agent::Provider::Antigravity;
             assert_eq!(says("moves to another when one runs out"), !stays);
             assert_eq!(says("Open chats keep their account"), stays);
