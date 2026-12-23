@@ -448,3 +448,131 @@ impl Cagents {
             .map(move |action| Message::FileSearch(card, action))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::tests::{context_inspector_test_app, repository_runtime as runtime};
+    use cosmic::iced::futures::StreamExt;
+
+    async fn settle(app: &mut Cagents, task: Task<Message>) {
+        let mut pending = vec![task];
+        while let Some(task) = pending.pop() {
+            let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+                continue;
+            };
+            while let Some(action) = stream.next().await {
+                if let iced::runtime::Action::Output(cosmic::Action::App(
+                    message @ (Message::Repository(_) | Message::FileSearch(..)),
+                )) = action
+                {
+                    pending.push(app.update(message));
+                }
+            }
+        }
+    }
+
+    fn found(path: &str, line: usize, text: &str) -> Match {
+        Match {
+            path: path.into(),
+            line,
+            range: 0..4,
+            snippet: text.into(),
+            snippet_start: 0,
+        }
+    }
+
+    /// Going from match to match shows each in one pane beside the search,
+    /// and a file with unsaved text keeps both its pane and its text.
+    #[tokio::test]
+    async fn matches_share_one_pane_and_leave_unsaved_text_alone() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        for (name, text) in [
+            ("one.txt", "tide one\n"),
+            ("two.txt", "first\ntide two\n"),
+            ("three.txt", "tide three\n"),
+        ] {
+            std::fs::write(root.join(name), text).unwrap();
+        }
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "--quiet"])
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut app = context_inspector_test_app(true);
+        app.settings.editor_auto_save = false;
+        app.workspace.resize_viewport(1200.0);
+        let from = app.workspace.focused().unwrap();
+        let mut state = State::default();
+        state.search_for("tide".into());
+        state.update(Action::Found(
+            1,
+            vec![
+                found("one.txt", 0, "tide one"),
+                found("two.txt", 1, "tide two"),
+                found("three.txt", 0, "tide three"),
+            ],
+        ));
+        app.file_searches.panes.insert(
+            from,
+            Search {
+                key: ActiveWorktreeKey {
+                    project_id: ProjectId::new(),
+                    worktree_id: sidebar::test_support::main_key().worktree_id,
+                    canonical_path: root.clone(),
+                },
+                state,
+                running: None,
+            },
+        );
+
+        let task = app.show_file_match(from, 0, false);
+        settle(&mut app, task).await;
+        let panes: Vec<_> = app.workspace.order().collect();
+        let [search, preview] = panes[..] else {
+            panic!("the match opens one pane: {panes:?}");
+        };
+        assert_eq!(search, from);
+        assert_eq!(app.workspace.focused(), Some(from));
+        let text = |app: &Cagents, card| runtime(app, card).editor_text();
+        assert_eq!(text(&app, preview).as_deref(), Some("tide one\n"));
+
+        let task = app.show_file_match(from, 1, false);
+        settle(&mut app, task).await;
+        assert_eq!(app.workspace.order().count(), 2);
+        assert_eq!(text(&app, preview).as_deref(), Some("first\ntide two\n"));
+        assert_eq!(
+            runtime(&app, preview).selected_text().as_deref(),
+            Some("tide")
+        );
+
+        drop(
+            app.update(Message::Repository(RepositoryAction::EditorAction {
+                card: preview,
+                action: repository_widget::EditorAction::Edit(
+                    repository_widget::EditorEdit::Insert('T'),
+                ),
+            })),
+        );
+        let task = app.show_file_match(from, 2, false);
+        settle(&mut app, task).await;
+        assert_eq!(app.workspace.order().count(), 3);
+        assert_eq!(text(&app, preview).as_deref(), Some("first\nT two\n"));
+
+        // The match typed over is gone, and saying so moves nothing.
+        app.status = None;
+        let task = app.show_file_match(from, 1, false);
+        settle(&mut app, task).await;
+        assert_eq!(app.workspace.order().count(), 3);
+        assert_eq!(text(&app, preview).as_deref(), Some("first\nT two\n"));
+        assert!(app.status.is_some());
+        assert_eq!(
+            std::fs::read_to_string(root.join("two.txt")).unwrap(),
+            "first\ntide two\n"
+        );
+    }
+}
