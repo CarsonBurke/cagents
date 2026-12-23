@@ -243,10 +243,17 @@ class EvidenceBatch(unittest.TestCase):
         self.change("14", {"d.sh": "# evidence options:\n# evidence sides: x\n"})
         report = self.run_batch("11", "12", "13", "14", "nowhere", status=2)
         self.assertIn("#12 has no steps", report)
-        self.assertRegex(report, r"#13 is at \w+, which After \(\w+\) doesn't contain")
+        self.assertRegex(report, r"#13 is at \w+, and After \(\w+\) has none of it")
         self.assertIn("unknown line `# evidence sides:`", report)
         self.assertIn("nowhere is neither", report)
         self.assertEqual(self.captures(), [])
+
+    def test_a_head_that_moved_on_after_the_build_is_said(self) -> None:
+        built = self.change("11", {"a.sh": "# evidence options:\nshot list $side\n"})
+        self.git("checkout", "--quiet", "feat/11")
+        head = self.commit("a comment")
+        self.git("push", "--quiet", "origin", "HEAD:refs/pull/11/head")
+        self.assertIn(f"After has #11 at {built[:12]}, before its head {head[:12]}", self.run_batch("11"))
 
     def test_fixtures_without_the_shared_slot_are_refused(self) -> None:
         self.change("11", {"a.sh": "# evidence options:\nshot list $side\n", "scripts/native-evidence": "#!/bin/sh\n"})

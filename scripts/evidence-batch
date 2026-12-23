@@ -80,6 +80,7 @@ class Steps:
     body: str
     keys: dict[str, str]
     changes: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
 
     def names(self, key: str) -> set[str]:
         return set(self.keys.get(key, "").split())
@@ -189,6 +190,18 @@ def register(change: str, files: list[Path]) -> None:
     print(f"registered {', '.join(file.name for file in files)} for {title(change)}")
 
 
+def older_than(change: str, head: str, after: str, main: str) -> list[str]:
+    """What to say if After has an earlier head of the change; refuses if it has none of it."""
+    missing = git("rev-list", f"{after}..{head}").split()
+    if not missing:
+        return []
+    held = [each for each in git("rev-list", "--topo-order", f"{main}..{head}").split() if each not in set(missing)]
+    if not held:
+        raise Refused(f"{title(change)} is at {head[:12]}, and After ({after[:12]}) has none of it")
+    return [f"After has {title(change)} at {held[0][:12]}, before its head {head[:12]}: say so with the pictures, or "
+            "take them again if what came since can be seen"]
+
+
 def gather(changes: list[str], main: str, after: str | None = None) -> list[Steps]:
     """Every file to run, once each, with the changes it is for."""
     files: dict[str, Steps] = {}
@@ -196,11 +209,11 @@ def gather(changes: list[str], main: str, after: str | None = None) -> list[Step
     for change in changes:
         try:
             head = head_of(change)
-            if after and subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", head, after],
-                                        capture_output=True).returncode:
-                raise Refused(f"{title(change)} is at {head[:12]}, which After ({after[:12]}) doesn't contain")
+            notes = older_than(change, head, after, main) if after else []
             for steps in steps_of(change, head, main):
-                files.setdefault(steps.body, steps).changes.append(change)
+                steps = files.setdefault(steps.body, steps)
+                steps.changes.append(change)
+                steps.notes += notes
         except Refused as error:
             refused.append(str(error))
     if refused:
@@ -234,7 +247,7 @@ class Pair:
         self.receipt = directory / f"{name}.json"
         self.key = hashlib.sha256("\0".join((self.before, after, tool, steps.body)).encode()).hexdigest()
         self.problems: list[str] = []
-        self.notes: list[str] = []
+        self.notes = list(steps.notes)
         self.sheets: list[Path] = []
         self.pictures = 0
 
@@ -271,6 +284,8 @@ class Pair:
                 (self.task / "shots" / name).unlink(missing_ok=True)
             status = self.capture()
         self.judge(status)
+        if self.sheets and not send(self.settings.host, self.settings.batch, self.sheets):
+            self.notes.append(f"its sheet could not be copied to {self.settings.host}")
         if not self.problems:
             self.receipt.write_text(json.dumps({"key": self.key, "complete": True}))
         return self
@@ -451,15 +466,13 @@ def sheets(target: Path, heading: str, rows: list[Row]) -> list[Path]:
     return made
 
 
-def send(host: str, batch: str, paths: list[Path]) -> str | None:
-    """Puts the sheets on the host too; returns where, or None."""
+def send(host: str, batch: str, paths: list[Path]) -> bool:
+    """Puts the sheets under the same path on the host."""
     directory = f".local/state/cev-batch/{batch}"
     options = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
-    made = subprocess.run(["ssh", *options, host, f"mkdir -p {directory}"], stdin=subprocess.DEVNULL)
-    if made.returncode or subprocess.run(["scp", "-q", *options, *map(str, paths), f"{host}:{directory}/"],
-                                         stdin=subprocess.DEVNULL).returncode:
-        return None
-    return f"{host}:~/{directory}"
+    return not subprocess.run(["ssh", *options, host, f"mkdir -p {directory}"], stdin=subprocess.DEVNULL).returncode \
+        and not subprocess.run(["scp", "-q", *options, *map(str, paths), f"{host}:{directory}/"],
+                               stdin=subprocess.DEVNULL).returncode
 
 
 def run(options: argparse.Namespace, main: str) -> int:
@@ -483,10 +496,6 @@ def run(options: argparse.Namespace, main: str) -> int:
             finished[pair.name] = pair.report()
             print(finished[pair.name], flush=True)
     (directory / "report.txt").write_text("\n".join(finished[pair.name] for pair in pairs) + "\n")
-    made = [sheet for pair in pairs for sheet in pair.sheets]
-    if made:
-        where = send(options.host, options.batch, made)
-        print(f"sheets on the host: {where}" if where else f"the sheets could not be copied to {options.host}")
     incomplete = [pair.title for pair in pairs if pair.problems]
     print(f"not complete: {', '.join(incomplete)}" if incomplete else "every change is complete")
     return 1 if incomplete else 0

@@ -4092,8 +4092,8 @@ that any other missing picture counts as missing. `optional` names pictures that
 may be missing, and `before: REV` gives the file a before revision of its own.
 `scripts/evidence-batch steps CHANGE...` prints what a run would use.
 
-Before anything runs, the command refuses a change with no steps, or whose head
-isn't in the union. It reports each change as it finishes: where a side
+Before anything runs, the command refuses a change with no steps, or that isn't
+in the union, and it says when the union has an earlier head of one. It reports each change as it finishes: where a side
 stopped, which pictures are missing, which pairs show no difference, and
 which may show an identity. It makes a contact sheet for each, Before left and
 After right, in `~/.local/state/cev-batch/BATCH` here and on the build host.
