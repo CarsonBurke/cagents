@@ -662,6 +662,56 @@ class SmokeBoundary(unittest.TestCase):
         self.assertEqual((cache / ".cagents-release-cache").read_text(), EARLIER_BUILD_CACHE_ID)
         self.assertEqual((cache / "target/object").read_text(), "earlier")
 
+    def test_a_renewal_keeps_release_notes_in_an_earlier_run_directory(self):
+        cache = self.earlier_builder_cache()
+        notes = cache / "run.ABC123/notes.md"
+        notes.write_text("Mine\n")
+        smoke_cache = self.directory / "wrong-smoke-cache"
+        smoke_cache.mkdir(mode=0o700)
+        (smoke_cache / ".cagents-release-smoke-cache").write_text("unexpected marker")
+        result = self.invoke(
+            BUILD, ["--ref", "HEAD", "--notes", str(notes), "--output", str(self.directory / "out")],
+            CARGO_BUILD_JOBS="1", CAGENTS_RELEASE_CACHE=str(cache), CAGENTS_RELEASE_SMOKE_CACHE=str(smoke_cache))
+        self.assertIn("cache marker does not match this runtime", result.stderr)
+        self.assertEqual((cache / ".cagents-release-cache").read_text(), BUILD_CACHE_ID)
+        self.assertTrue(notes.is_file(), "the renewal removed the notes it was given")
+
+    def test_a_renewal_does_not_follow_a_symlinked_target(self):
+        cache = self.earlier_builder_cache()
+        outside = self.directory / "outside"
+        (cache / "target").rename(outside)
+        (cache / "target").symlink_to(outside)
+        self.initialize_builder_cache(cache, "--renew")
+        self.assertTrue((cache / "target").is_symlink())
+        self.assertEqual((outside / "object").read_text(), "earlier")
+
+    def test_a_renewal_whose_removal_fails_midway_is_finished_by_the_next_build(self):
+        cache = self.earlier_builder_cache()
+        # Without its permissions restored, the read-only directory cannot be emptied.
+        failed = self.initialize_builder_cache(cache, "--renew", prelude="find() { return 1; }")
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("could not remove the other builder's", failed.stderr)
+        self.assertTrue((cache / "rootfs/usr/packaged").exists())
+        self.assertEqual((cache / ".cagents-release-cache").read_text(), EARLIER_BUILD_CACHE_ID)
+        result = self.initialize_builder_cache(cache, "--renew")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_renewed(cache)
+
+    def test_a_foreign_owned_cache_is_not_renewed(self):
+        # Creating another user's files takes root, so only their owner is faked.
+        for name, owned in (("cache root", "$CACHE"), ("rootfs", "$CACHE/rootfs")):
+            with self.subTest(name):
+                cache = self.earlier_builder_cache()
+                result = self.initialize_builder_cache(cache, "--renew", prelude=f"""
+                    stat() {{
+                        if [[ $2 == %u && ${{*: -1}} == "{owned}" ]]; then echo 4294967294
+                        else command stat "$@"; fi
+                    }}""")
+                self.assertEqual((cache / "rootfs/usr/packaged").read_text(), "earlier")
+                self.assertNotEqual(result.returncode, 0, "it opened a cache with another user's files")
+                self.assertEqual((cache / ".cagents-release-cache").read_text(), EARLIER_BUILD_CACHE_ID)
+                cache.rename(self.directory / f"checked {name}")
+
     def test_builder_cache_leaves_a_foreign_identity_untouched(self):
         cache = self.directory / "foreign-builder-cache"
         cache.mkdir(mode=0o700)

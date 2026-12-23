@@ -90,9 +90,11 @@ Download and build temporary files stay in its private
 disk cache. The next build reclaims recognized scratch left by interrupted
 runs after taking the cache lock. A supervisor keeps that lock through
 sandbox teardown. When the builder's identity changes (its base image, Rust or
-Zig version), the next build empties the cache an earlier builder left and starts
+Zig version), the next build empties the cache the other builder left and starts
 afresh, keeping only timing reports and files it doesn't recognize. It refuses a
-directory marked by anything else. The cache keeps a source-only checkout of the selected
+directory marked by anything else. Building in turn from checkouts with
+different builders therefore starts afresh each time, unless
+`CAGENTS_RELEASE_CACHE` gives each its own directory. The cache keeps a source-only checkout of the selected
 commit. Each build rewrites only changed files so Cargo can reuse unaffected
 crates. Use a full checkout for automatic release notes, or pass
 `--notes FILE` to build from a shallow checkout.
