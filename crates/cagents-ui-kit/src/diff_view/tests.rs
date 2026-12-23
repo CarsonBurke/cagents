@@ -1735,7 +1735,7 @@ fn text_diff(
     path: &str,
     basis: &DiffBasis,
     previous_path: Option<&Path>,
-) -> (DiffModel, String, String) {
+) -> (Arc<DiffModel>, String, String) {
     let content = load_repository_diff(
         worktree,
         Path::new(path),

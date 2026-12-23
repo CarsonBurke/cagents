@@ -1012,3 +1012,126 @@ fn a_single_held_terminal_refuses_only_what_reaches_it() {
         );
     }
 }
+
+fn held_agent(
+    source: Session,
+    title: Option<&str>,
+    agent: Option<crate::model::AgentId>,
+) -> HeldAgent {
+    HeldAgent {
+        agent,
+        title: title.map(str::to_owned),
+        reason: "the console did not start".into(),
+        helper: crate::daemon::holder_registry::Process {
+            pid: i32::MAX - 1,
+            start: 1,
+        },
+        sources: vec![source],
+        runs: None,
+    }
+}
+
+/// The refusal names the agent as its pane does, and only ways on that work:
+/// closing the pane of a held agent is refused.
+#[test]
+fn a_refusal_beside_a_held_agent_names_it_and_what_can_be_done() {
+    let source = claude(Path::new("/"), None);
+    let said = |title, agent| {
+        refusal_beside_held(Hold::Agent(&held_agent(source.clone(), title, agent))).message
+    };
+    let agent = crate::model::AgentId::new();
+    let named = said(Some("Fix sign-in"), Some(agent));
+    assert!(
+        named.starts_with(
+            "The agent “Fix sign-in” may still be working, but its console could not reconnect."
+        ),
+        "{named}"
+    );
+    assert!(
+        named.contains(&format!("run `cagents agent close {agent}`")),
+        "{named}"
+    );
+    assert!(named.ends_with(": the console did not start"), "{named}");
+    let unknown = said(None, None);
+    assert!(
+        unknown.starts_with("An agent may still be working, but its console could not reconnect."),
+        "{unknown}"
+    );
+    assert!(unknown.contains("Use Retry on its pane"), "{unknown}");
+    assert!(!unknown.contains("close"), "{unknown}");
+}
+
+/// An update that couldn't be verified pauses what it lost. A held agent was
+/// not lost: its console is left out of what the daemon records, as it is of
+/// what a client is listed, and Retry can start it another one.
+#[test]
+fn an_incomplete_update_neither_records_nor_pauses_a_held_agents_console() {
+    if isolated(
+        "host::recovery_admission::tests::an_incomplete_update_neither_records_nor_pauses_a_held_agents_console",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, _, registry) = fixture();
+    let root = registry.parent().unwrap().to_owned();
+    host.lock().unwrap().register_client(1);
+    let spawn = |id| {
+        let recipe = LaunchRecipe {
+            program: "/bin/sh".into(),
+            arguments: vec!["-c".into(), "exec sleep 1000".into()],
+            working_directory: root.join("project"),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        };
+        ClientRequest::Spawn {
+            session: TerminalSession {
+                id,
+                launch: recipe.clone(),
+                continuity: TerminalContinuity::RelaunchAvailable {
+                    recipe,
+                    last_exit: None,
+                },
+                resume_hint: None,
+                transcript_path: None,
+                owned_codex_listener: None,
+                recovery_origin: None,
+                predecessor: None,
+            },
+            options: TerminalSpawnOptions::default(),
+        }
+    };
+    let (shell, console, unstarted, lost) = (
+        TerminalId::new(),
+        TerminalId::new(),
+        TerminalId::new(),
+        TerminalId::new(),
+    );
+    process_request(&host, 1, spawn(shell)).unwrap();
+    process_request(&host, 1, spawn(console)).unwrap();
+    {
+        let mut state = host.lock().unwrap();
+        for id in [console, unstarted] {
+            let mut source = claude(&root, None);
+            source.id = id;
+            state.hold_agent(id, held_agent(source, None, None));
+        }
+        let recorded: Vec<_> = state
+            .list_with_lineage(1)
+            .into_iter()
+            .map(|terminal| terminal.session.id)
+            .collect();
+        assert_eq!(recorded, [shell]);
+        state.pause_update_terminals(&[unstarted, lost]);
+        state.settle_native_adoption(unstarted);
+    }
+    process_request(&host, 1, spawn(unstarted)).unwrap();
+    let refused = process_request(&host, 1, spawn(lost)).unwrap_err();
+    assert!(
+        refused
+            .message
+            .contains("paused after an incomplete update"),
+        "{}",
+        refused.message
+    );
+}

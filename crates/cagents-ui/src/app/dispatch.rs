@@ -1690,9 +1690,7 @@ impl Cagents {
                 let Some(window) = self.dialogs.transient_work_close else {
                     return Task::none();
                 };
-                if self.feedback_close_blocker().is_none()
-                    || !self.candidates_ui.discard_draft_before_close()
-                {
+                if self.feedback_close_blocker().is_none() || !self.candidates_ui.discard_unsent() {
                     return Task::none();
                 }
                 self.dialogs.transient_work_close = None;

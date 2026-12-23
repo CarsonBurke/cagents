@@ -1115,11 +1115,14 @@ impl Claude {
                 .is_some()
         {
             // What was queued since the last Stop still waits.
-            let writes = if by.holds_queue() {
+            let mut writes = if by.holds_queue() {
                 self.hold_queue()?
             } else {
                 Vec::new()
             };
+            if by == (StopBy::Owner { subagents: true }) {
+                writes.extend(self.stop_spared_agents(generation)?);
+            }
             return Ok(Step {
                 writes,
                 ..Step::default()
@@ -1170,6 +1173,40 @@ impl Claude {
             self.status(true, WORKING, &mut step);
         }
         Ok(step)
+    }
+
+    /// Stops the background agents that an earlier Stop of `generation`
+    /// left running, each by its own task, as another interrupt has no turn
+    /// left to end.
+    fn stop_spared_agents(&mut self, generation: u64) -> Result<Vec<Value>, String> {
+        let takes_agents = |request: &Value| {
+            interrupt_generation(request) == Some(generation)
+                && request["spare_background_tasks"] != true
+        };
+        if !self.spares_background || self.controls.values().any(takes_agents) {
+            return Ok(Vec::new());
+        }
+        let mut tasks =
+            self.background_agents
+                .iter()
+                .filter(|tool| self.ended_agent(tool).is_none())
+                .filter_map(|tool| self.agent_task(tool))
+                .filter(|task| {
+                    !self.controls.values().any(|request| {
+                        request["subtype"] == "stop_task" && request["task_id"] == *task
+                    })
+                })
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+        tasks.sort_unstable();
+        let mut writes = Vec::new();
+        for task in tasks {
+            // One for each agent at most, so the limit on requests in hand
+            // does not leave some of them running.
+            let stop = self.write_control(json!({"subtype":"stop_task", "task_id":task}))?;
+            writes.extend(stop.writes);
+        }
+        Ok(writes)
     }
 
     pub(super) fn clear_stop(&mut self) {

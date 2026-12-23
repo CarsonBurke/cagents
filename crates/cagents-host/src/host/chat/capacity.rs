@@ -52,12 +52,31 @@ fn reserved(state: &HostState) -> impl Iterator<Item = &TerminalId> {
     })
 }
 
+/// Held agents whose helper still runs their provider with no resident here.
+/// Each keeps its place, so reconnecting its console never waits for someone
+/// to close another chat. One being reconnected or closed is counted by its
+/// reservation, and one whose helper died has no provider left to count.
+fn held(state: &HostState) -> impl Iterator<Item = (TerminalId, &super::super::state::HeldAgent)> {
+    state.held_agents().filter(move |(id, held)| {
+        state.awaiting_console(*id).is_some()
+            && !state.chat_spawning.contains_key(id)
+            && !state.native_actor_startups.contains_key(id)
+            && held.helper.is_current()
+    })
+}
+
 /// Distinct slots in use: residents that can hold provider work, plus each
-/// start, close or startup custody not already counted through its resident.
+/// start, close, startup custody or held agent not already counted through
+/// its resident.
 /// A start that replaces a history reader counts, since it will run.
 /// Closing, releasing or installing a history reader briefly counts too:
 /// those fences share the same `chat_spawning` accounting as writer starts.
 pub(in crate::host) fn usage(state: &HostState) -> usize {
+    occupied(state) + held(state).count()
+}
+
+/// The slots in use without those held agents keep.
+fn occupied(state: &HostState) -> usize {
     holders(state)
         + reserved(state).filter(|id| !holding(state, id)).count()
         + state
@@ -91,7 +110,17 @@ pub(super) fn starting_elsewhere(state: &HostState, session: &Session) -> bool {
 }
 
 pub(super) fn require_available(state: &HostState) -> Result<(), ProtocolError> {
-    let used = usage(state);
+    require_below_limit(state, usage(state))
+}
+
+/// Whether a retained conversation other than a held agent's may be adopted.
+/// Its provider already runs, so the places held agents keep don't stand in
+/// the way of recovering it.
+pub(super) fn require_adoptable(state: &HostState) -> Result<(), ProtocolError> {
+    require_below_limit(state, occupied(state))
+}
+
+fn require_below_limit(state: &HostState, used: usize) -> Result<(), ProtocolError> {
     if used >= state.native_chat_capacity {
         return Err(ProtocolError::new(
             ProtocolErrorCode::ChatCapacity,
@@ -808,15 +837,17 @@ pub(in crate::host) fn status(host: &SharedHost) -> crate::terminal_ipc::ChatCap
 }
 
 pub(super) fn status_from_state(state: &HostState) -> crate::terminal_ipc::ChatCapacity {
+    let held: Vec<_> = held(state).collect();
+    let listed = state.chats.len() + held.len();
     crate::terminal_ipc::ChatCapacity {
-        resident: holders(state) as u32,
+        // A held agent's row stands for a running provider like the others.
+        resident: (holders(state) + held.len()) as u32,
         spawning: pending(state) as u32,
         limit: state.native_chat_capacity as u32,
-        used: usage(state) as u32,
+        used: (occupied(state) + held.len()) as u32,
         residents: state
             .chats
             .iter()
-            .take(4096)
             .map(|(&id, record)| crate::terminal_ipc::ChatCapacityResident {
                 chat_id: id,
                 provider: record.session().launch.provider,
@@ -852,8 +883,19 @@ pub(super) fn status_from_state(state: &HostState) -> crate::terminal_ipc::ChatC
                     None
                 },
             })
+            .chain(held.iter().filter_map(|(id, held)| {
+                Some(crate::terminal_ipc::ChatCapacityResident {
+                    chat_id: *id,
+                    provider: held.sources.last()?.launch.provider,
+                    status: "console disconnected".into(),
+                    release_blocked: Some(
+                        "The agent is still running; use Retry in its pane".into(),
+                    ),
+                })
+            }))
+            .take(4096)
             .collect(),
-        omitted_residents: state.chats.len().saturating_sub(4096) as u32,
+        omitted_residents: listed.saturating_sub(4096) as u32,
     }
 }
 

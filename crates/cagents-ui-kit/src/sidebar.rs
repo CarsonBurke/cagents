@@ -858,6 +858,15 @@ pub enum StandIn<'a> {
 /// itself or waits for the person, so there is nothing to mark as done.
 pub const OUT_OF_USAGE: &str = "out_of_usage";
 
+/// Whether the person can say that `fact` left nothing to do. One without
+/// usage goes on, and so does one that only lost its console.
+pub fn can_be_settled(fact: &crate::chat::unfinished::Fact) -> bool {
+    !matches!(
+        fact.kind.as_str(),
+        OUT_OF_USAGE | crate::chat::unfinished::CONSOLE_DISCONNECTED
+    )
+}
+
 /// What the stopped chats a row speaks for left unfinished, or that they have
 /// no usage left.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -924,7 +933,7 @@ impl Unfinished {
                 .find(|(failure, _)| failure.is_none())
                 .map(|(_, fact)| fact.words.as_str().into()),
             described: described.into(),
-            settles: facts.iter().any(|(_, fact)| fact.kind != OUT_OF_USAGE),
+            settles: facts.iter().any(|(_, fact)| can_be_settled(fact)),
             counted,
         })
     }
@@ -1393,6 +1402,12 @@ impl SidebarProject {
             self.chrome = ProjectChrome::new(self.id, &name, &self.repository);
             self.name = name;
         }
+    }
+
+    /// Whether a device has yet to say where this project's checkouts are. One
+    /// that couldn't says so in `unreachable`.
+    pub fn awaits_device_checkouts(&self) -> bool {
+        self.kind == ProjectKind::Git && self.device_primary.is_none()
     }
 
     pub fn primary_worktree(&self) -> &Path {

@@ -71,6 +71,7 @@ class NewWorkRunTest {
         override fun remove(keys: Collection<String>) = keys.forEach(held::remove)
     }
     private var minted = 0
+    private var optionReads = 0
     private val shown = mutableListOf<String>()
 
     @AfterTest
@@ -86,7 +87,7 @@ class NewWorkRunTest {
             NewWorkRun(
                 target.sheet, DraftKeeper(drafts, DESK, target.draft, scope), scope,
                 WorkStarter(computer, { "id-${++minted}" }, kept?.memory ?: StartMemory()), kept?.error, finished,
-                StartOptions(scope, { _, _ -> WorkOptions() }, { it.message.orEmpty() }), { it.message.orEmpty() },
+                StartOptions(scope, { _, _ -> WorkOptions().also { optionReads++ } }, { it.message.orEmpty() }), { it.message.orEmpty() },
                 { started, _ -> shown += started.agent }, keep,
             )
         }
@@ -165,6 +166,26 @@ class NewWorkRunTest {
         app.runs.close("a")
         settle()
         assertEquals(Draft(PROMPT), kept())
+        app.cancel()
+    }
+
+    /** What it offers may have changed since the sheet opened, which the person has to see to start. */
+    @Test
+    fun aRefusedAgentShowsWhatTheComputerOffersNow() = runTest {
+        val app = app()
+        val run = app.sheet("a")
+        type(run, PROMPT)
+        run.options.load("shop", null)
+        advanceUntilIdle()
+        assertEquals(1, optionReads)
+        run.start(request, "Claude Code")
+        asks(1)
+        asked[0].second.completeExceptionally(RequestFailed(RemoteError(ErrorCode.NotAllowed, "Choose its permissions to start.")))
+        while (run.progress.value.busy) settle()
+        settle()
+        assertEquals(2, optionReads)
+        assertTrue(run.options.state.value.answers("shop", null))
+        assertEquals("Choose its permissions to start.", run.progress.value.error)
         app.cancel()
     }
 

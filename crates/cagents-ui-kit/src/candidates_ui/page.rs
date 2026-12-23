@@ -27,6 +27,7 @@ use crate::{
     candidates::{
         Candidate, CandidateId, Event, EventKind, Feedback, FeedbackDelivery, FeedbackDestination,
         FeedbackReceipt, InlineComment, MAX_TEXT_BYTES, Revision, TimelinePage,
+        UnconfirmedFeedback, UnsentFeedback,
     },
     diff_view::{DiffRowKind, RenderedDiff},
     live_read::{LiveRead, Ticket},
@@ -44,6 +45,10 @@ pub const TIMELINE_PAGE: u16 = 50;
 pub const PAGE_POLL: std::time::Duration = std::time::Duration::from_secs(5);
 /// Unchanged lines kept beside each change when the rest fold away.
 const CONTEXT: usize = 3;
+
+/// Why feedback that was on its way when the window went is held back: it may
+/// have arrived, which the timeline settles once it is read.
+const UNHEARD: &str = "cagents closed before hearing that it arrived";
 
 /// The feedback composer, which `c` focuses.
 pub const COMPOSER_ID: &str = "candidates.composer";
@@ -81,6 +86,13 @@ impl Destination {
             },
         }
     }
+
+    fn from_wire(destination: &FeedbackDestination) -> Self {
+        match destination {
+            FeedbackDestination::Author => Self::Author,
+            FeedbackDestination::NewSession { provider, .. } => Self::New(*provider),
+        }
+    }
 }
 
 /// An inline comment the user has written and not yet sent.
@@ -91,6 +103,17 @@ pub struct Draft {
     pub line: u32,
     pub commit: String,
     pub text: String,
+}
+
+impl Draft {
+    fn comment(&self) -> InlineComment {
+        InlineComment {
+            file: self.file.clone(),
+            line: self.line,
+            commit: self.commit.clone(),
+            text: self.text.clone(),
+        }
+    }
 }
 
 /// What the person wrote on a page and has not sent, kept while they look
@@ -115,11 +138,55 @@ impl Unsent {
         self.sending.is_some()
     }
 
+    /// This as the window saves it.
+    pub(super) fn saved(&self) -> UnsentFeedback {
+        UnsentFeedback {
+            comment: self.composer.clone(),
+            destination: self.destination.map(Destination::wire),
+            review: self.drafts.iter().map(Draft::comment).collect(),
+            unconfirmed: match (&self.sending, &self.failed) {
+                (Some(outgoing), _) => Some(outgoing.unconfirmed(None)),
+                (None, Some((outgoing, error))) => Some(outgoing.unconfirmed(Some(error.clone()))),
+                (None, None) => None,
+            },
+        }
+    }
+
     /// Whether this is the feedback the answer to `id` is for.
     pub(super) fn awaits(&self, id: Uuid) -> bool {
         self.sending
             .as_ref()
             .is_some_and(|outgoing| outgoing.id == id)
+    }
+}
+
+impl From<UnsentFeedback> for Unsent {
+    fn from(saved: UnsentFeedback) -> Self {
+        Self {
+            composer: saved.comment,
+            destination: saved.destination.as_ref().map(Destination::from_wire),
+            drafts: saved
+                .review
+                .into_iter()
+                .map(|comment| Draft {
+                    file: comment.file,
+                    line: comment.line,
+                    commit: comment.commit,
+                    text: comment.text,
+                })
+                .collect(),
+            sending: None,
+            failed: saved.unconfirmed.map(|unconfirmed| {
+                (
+                    Outgoing {
+                        id: unconfirmed.id,
+                        feedback: unconfirmed.feedback,
+                        destination: unconfirmed.destination,
+                    },
+                    unconfirmed.failure.unwrap_or_else(|| UNHEARD.to_owned()),
+                )
+            }),
+        }
     }
 }
 
@@ -139,6 +206,17 @@ pub struct Outgoing {
     pub destination: FeedbackDestination,
 }
 
+impl Outgoing {
+    fn unconfirmed(&self, failure: Option<String>) -> UnconfirmedFeedback {
+        UnconfirmedFeedback {
+            id: self.id,
+            feedback: self.feedback.clone(),
+            destination: self.destination.clone(),
+            failure,
+        }
+    }
+}
+
 /// The comment being written on a line, which it names as its draft will:
 /// the comparison may change before it is saved.
 #[derive(Debug)]
@@ -149,6 +227,30 @@ pub(super) struct Editing {
     content: text_editor::Content,
     /// The draft this edits, if any.
     replaces: Option<usize>,
+}
+
+impl Editing {
+    /// Puts what the comment says among `drafts`. One cleared of its text
+    /// takes its draft with it, whose place is returned.
+    fn keep_in(&self, drafts: &mut Vec<Draft>) -> Option<usize> {
+        let text = self.content.text().trim().to_owned();
+        match self.replaces.filter(|index| *index < drafts.len()) {
+            Some(index) if text.is_empty() => {
+                drafts.remove(index);
+                return Some(index);
+            }
+            Some(index) => drafts[index].text = text,
+            None if text.is_empty() => {}
+            // New, or the draft it edited was sent meanwhile.
+            None => drafts.push(Draft {
+                file: self.file.clone(),
+                line: self.line,
+                commit: self.commit.clone(),
+                text,
+            }),
+        }
+        None
+    }
 }
 
 /// What a page read brings back.
@@ -259,6 +361,10 @@ pub enum Action {
     EditDraft(usize),
     Draft(text_editor::Action),
     SaveDraft,
+    /// Escape in the comment being written closes it. What it says stays, as
+    /// it does on turning to another line.
+    CloseDraft,
+    /// Drops what the comment being written says.
     CancelDraft,
     RemoveDraft(usize),
     DismissMenu(bool),
@@ -815,16 +921,7 @@ impl Page {
                 if self.drafts.is_empty() || self.sending.is_some() {
                     return Vec::new();
                 }
-                let comments = self
-                    .drafts
-                    .iter()
-                    .map(|draft| InlineComment {
-                        file: draft.file.clone(),
-                        line: draft.line,
-                        commit: draft.commit.clone(),
-                        text: draft.text.clone(),
-                    })
-                    .collect();
+                let comments = self.drafts.iter().map(Draft::comment).collect();
                 self.send(Feedback::Review(comments))
             }
             Action::Retry => match self.failed.take() {
@@ -908,24 +1005,7 @@ impl Page {
                 };
                 match result {
                     Ok(receipt) => {
-                        // Only what was sent goes: what was written while it
-                        // was on its way stays.
-                        match &outgoing.feedback {
-                            Feedback::Comment(text) => {
-                                if self.composer.text().trim() == text.as_str() {
-                                    self.composer = text_editor::Content::new();
-                                }
-                            }
-                            Feedback::Review(comments) => {
-                                for comment in comments {
-                                    if let Some(index) =
-                                        self.drafts.iter().position(|draft| sent_as(draft, comment))
-                                    {
-                                        self.remove_draft(index);
-                                    }
-                                }
-                            }
-                        }
+                        self.clear_sent(&outgoing.feedback);
                         self.failed = None;
                         self.notice = match &receipt.delivery {
                             FeedbackDelivery::Failed(reason)
@@ -1014,6 +1094,16 @@ impl Page {
                     return Vec::new();
                 }
                 self.keep_comment();
+                self.relines();
+                self.load_tab(local, false)
+            }
+            Action::CloseDraft => {
+                // Closed with nothing in it, a comment saved before stays as
+                // it was.
+                if self.commenting() {
+                    self.keep_comment();
+                }
+                self.editing = None;
                 self.relines();
                 self.load_tab(local, false)
             }
@@ -1113,9 +1203,8 @@ impl Page {
                 if self.menu.take().is_some() {
                     return vec![Effect::ReturnFocus(opener)];
                 }
-                if self.editing.take().is_some() {
-                    self.relines();
-                    return self.load_tab(local, false);
+                if self.editing.is_some() {
+                    return self.update(Action::CloseDraft, local);
                 }
                 Vec::new()
             }
@@ -1140,27 +1229,11 @@ impl Page {
     /// text takes its draft with it, whose place is returned.
     fn keep_comment(&mut self) -> Option<usize> {
         let editing = self.editing.take()?;
-        let text = editing.content.text().trim().to_owned();
-        match (editing.replaces, text.is_empty()) {
-            (Some(index), true) if index < self.drafts.len() => {
-                self.drafts.remove(index);
-                self.settle_failed_review();
-                return Some(index);
-            }
-            (Some(index), false) if index < self.drafts.len() => {
-                self.drafts[index].text = text;
-                self.settle_failed_review();
-            }
-            (_, true) => {}
-            // The draft it edited was sent meanwhile: this is a new one.
-            (_, false) => self.drafts.push(Draft {
-                file: editing.file,
-                line: editing.line,
-                commit: editing.commit,
-                text,
-            }),
+        let removed = editing.keep_in(&mut self.drafts);
+        if editing.replaces.is_some() {
+            self.settle_failed_review();
         }
-        None
+        removed
     }
 
     /// Whether the changes shown stay as they are while a comment is written
@@ -1199,10 +1272,18 @@ impl Page {
     }
 
     fn send(&mut self, feedback: Feedback) -> Vec<Effect> {
+        let destination = self.destination().wire();
+        // The same words to the same place as what failed may have arrived
+        // then: under the same ID, they arrive once.
+        let id = self
+            .failed
+            .as_ref()
+            .filter(|(failed, _)| failed.feedback == feedback && failed.destination == destination)
+            .map_or_else(Uuid::new_v4, |(failed, _)| failed.id);
         self.dispatch(Outgoing {
-            id: Uuid::new_v4(),
+            id,
             feedback,
-            destination: self.destination().wire(),
+            destination,
         })
     }
 
@@ -1305,6 +1386,7 @@ impl Page {
             }
             self.events.insert(event.sequence, event);
         }
+        self.settle_unheard();
         match (&self.candidate, oids.is_empty()) {
             (Some(candidate), false) => vec![Effect::Describe {
                 project: candidate.project.clone(),
@@ -1426,12 +1508,25 @@ impl Page {
             .is_some_and(|editing| !editing.content.text().trim().is_empty())
     }
 
-    /// Whether the person wrote anything here that is not sent.
-    pub(super) fn has_unsent(&self) -> bool {
-        self.commenting()
-            || !self.drafts.is_empty()
-            || self.failed.is_some()
-            || !self.composer.text().trim().is_empty()
+    /// What the person wrote and has not sent, with the page left as it is.
+    /// A line comment being written counts as the draft it would become.
+    pub(super) fn unsent(&self) -> Option<Unsent> {
+        let mut drafts = self.drafts.clone();
+        if let Some(editing) = &self.editing {
+            editing.keep_in(&mut drafts);
+        }
+        let unsent = Unsent {
+            composer: self.composer.text().trim().to_owned(),
+            destination: self.destination,
+            drafts,
+            sending: self.sending.clone(),
+            failed: self.failed.clone(),
+        };
+        (!unsent.composer.is_empty()
+            || !unsent.drafts.is_empty()
+            || unsent.sending.is_some()
+            || unsent.failed.is_some())
+        .then_some(unsent)
     }
 
     /// Drops what the person wrote and has not sent.
@@ -1448,18 +1543,47 @@ impl Page {
     /// is kept as such, so its answer still settles it.
     pub(super) fn take_unsent(&mut self) -> Option<Unsent> {
         self.keep_comment();
-        let unsent = Unsent {
-            composer: self.composer.text().trim().to_owned(),
-            destination: self.destination,
-            drafts: std::mem::take(&mut self.drafts),
-            sending: self.sending.take(),
-            failed: self.failed.take(),
-        };
-        (!unsent.composer.is_empty()
-            || !unsent.drafts.is_empty()
-            || unsent.sending.is_some()
-            || unsent.failed.is_some())
-        .then_some(unsent)
+        let unsent = self.unsent();
+        self.drafts.clear();
+        self.sending = None;
+        self.failed = None;
+        unsent
+    }
+
+    /// Clears what was sent from where it was written: what was written while
+    /// it was on its way stays.
+    fn clear_sent(&mut self, feedback: &Feedback) {
+        match feedback {
+            Feedback::Comment(text) => {
+                if self.composer.text().trim() == text.as_str() {
+                    self.composer = text_editor::Content::new();
+                }
+            }
+            Feedback::Review(comments) => {
+                for comment in comments {
+                    if let Some(index) =
+                        self.drafts.iter().position(|draft| sent_as(draft, comment))
+                    {
+                        self.remove_draft(index);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Settles feedback nobody heard the end of before the window went, once
+    /// the timeline shows that it arrived.
+    fn settle_unheard(&mut self) {
+        let arrived = self.failed.take_if(|(outgoing, error)| {
+            error.as_str() == UNHEARD
+                && self.events.values().any(
+                    |event| matches!(&event.kind, EventKind::Feedback { id, .. } if *id == outgoing.id),
+                )
+        });
+        if let Some((outgoing, _)) = arrived {
+            self.clear_sent(&outgoing.feedback);
+            self.relines();
+        }
     }
 
     /// Restores what was written on this candidate's page before it was

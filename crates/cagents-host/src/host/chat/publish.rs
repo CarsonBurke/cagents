@@ -6,6 +6,9 @@ pub(super) struct UpgradeRestart<'a> {
     pub(super) queue_budget: &'a UpgradeRestoreQueueBudget,
 }
 
+/// The reader's window can't offer the choice, so this says how to get it.
+pub(super) const PROJECT_NOT_CHOSEN: &str = "This chat needs a project before it can start, and this window is too old to offer one. Reopen cagents, then choose its project. Nothing was started.";
+
 pub(super) fn start_with_execution(
     host: &SharedHost,
     client: ClientId,
@@ -82,6 +85,11 @@ pub(super) fn start_publishing(
     reconnect: Option<&codex_reconnect::Reconnect>,
     direct_resume: Option<(&CloseTarget, &DirectResume, Option<&Origin>)>,
 ) -> Result<StartPublication, ProtocolError> {
+    // Only a window from before this marker sends such a draft: it shows the
+    // placeholder folder as if it were the chat's project.
+    if session.awaits_project() {
+        return Err(error(PROJECT_NOT_CHOSEN));
+    }
     let restart_launch = upgrade_restart.map(|restart| restart.launch);
     let login_resume = direct_resume.is_some_and(|(_, resume, _)| resume.login_refusal);
     let parked_resume =

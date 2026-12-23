@@ -300,6 +300,10 @@ opens in a separate window. Save your work and select **Finish switching** in
 the original window, or choose **Keep both windows**. Each device row also has
 an open-in-a-new-window button for opening a device alongside your current window.
 
+Choosing a device for a new chat keeps both windows open. Choosing again from
+the device's window brings forward the window you came from, or, in a device
+window you opened on its own, the one its first choice opened.
+
 A switched window stays on its device: `cagents ui`, the desktop icon and a
 reopen after a cagents update bring it back connected to that device, until you
 switch it back to **This computer**. This computer records which device each of

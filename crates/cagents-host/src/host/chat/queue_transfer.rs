@@ -884,9 +884,14 @@ impl Archive {
             .remove(&execution);
     }
 
+    /// Lets go of the receipt for the queue `queue_identity` that `source`
+    /// names, or that `execution` wrote, where the queue returned is known to
+    /// be its own: the conversation's description can change in between, as
+    /// when its paired terminal is released.
     pub(super) fn commit(
         &self,
         source: &Session,
+        execution: Option<Uuid>,
         queue_identity: [u8; 32],
     ) -> Result<(), ProtocolError> {
         let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
@@ -894,7 +899,8 @@ impl Archive {
         let matched = {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.entries.iter().position(|entry| {
-                entry.receipt.names(source) && entry.receipt.queue_identity == queue_identity
+                entry.receipt.queue_identity == queue_identity
+                    && (execution == Some(entry.receipt.execution) || entry.receipt.names(source))
             })
         };
         if let Some(index) = matched {

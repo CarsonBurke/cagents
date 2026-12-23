@@ -173,7 +173,7 @@ pub fn unclaimed_key<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     Effect {
         content: content.into(),
-        kind: Kind::UnclaimedKey { focused: false },
+        kind: Kind::UnclaimedKey(Focus::Anywhere),
         tip: None,
         on_focused_key: Some(Box::new(on_key)),
     }
@@ -188,15 +188,111 @@ pub fn focused_unclaimed_key<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     Effect {
         content: content.into(),
-        kind: Kind::UnclaimedKey { focused: true },
+        kind: Kind::UnclaimedKey(Focus::Inside),
         tip: None,
         on_focused_key: Some(Box::new(on_key)),
     }
     .into()
 }
 
+/// As [`focused_unclaimed_key`], but only while the keyboard is on a control
+/// it can stop on. A press anywhere else, such as on text to select it, takes
+/// the keyboard off that control: a key pressed over a selection isn't meant
+/// for the controls beside it.
+pub fn control_unclaimed_key<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    on_key: impl Fn(&cosmic::iced::keyboard::Event) -> Option<Message> + 'a,
+) -> Element<'a, Message> {
+    Effect {
+        content: content.into(),
+        kind: Kind::UnclaimedKey(Focus::Control),
+        tip: None,
+        on_focused_key: Some(Box::new(on_key)),
+    }
+    .into()
+}
+
+/// Takes a key from the focused control inside `content` while some of that
+/// control is scrolled out of view, for `on_key` to show it instead of
+/// letting the key press what can't be seen.
+pub fn key_out_of_view<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    on_key: impl Fn(&cosmic::iced::keyboard::Event) -> Option<Message> + 'a,
+) -> Element<'a, Message> {
+    Effect {
+        content: content.into(),
+        kind: Kind::KeyOutOfView,
+        tip: None,
+        on_focused_key: Some(Box::new(on_key)),
+    }
+    .into()
+}
+
+/// Where the keyboard has to be for a key to be answered.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Focus {
+    Anywhere,
+    /// On anything inside, selected text included.
+    Inside,
+    /// On a control inside that Tab stops on.
+    Control,
+}
+
 #[derive(Default)]
 struct ChildFocus(bool);
+
+/// Where the focused control beneath is, if Tab stops on it.
+#[derive(Default)]
+struct FocusedStop(Option<Rectangle>);
+
+impl Operation for FocusedStop {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+    fn focusable(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        state: &mut dyn operation::Focusable,
+    ) {
+        if state.is_focused() && is_scope_stop(id, state) {
+            self.0 = Some(bounds);
+        }
+    }
+}
+
+/// Takes the keyboard off a control the pointer isn't on. Text without an ID
+/// keeps it, for its selection to be copied.
+struct LeaveStops {
+    cursor: mouse::Cursor,
+    left: bool,
+}
+
+impl Operation for LeaveStops {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+    fn focusable(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        state: &mut dyn operation::Focusable,
+    ) {
+        if state.is_focused() && is_scope_stop(id, state) && !self.cursor.is_over(bounds) {
+            state.unfocus();
+            self.left = true;
+        }
+    }
+}
+
+/// Whether all of `bounds` is in `viewport`, give or take a rounded pixel.
+fn in_view(bounds: Rectangle, viewport: &Rectangle) -> bool {
+    const ROUNDING: f32 = 0.5;
+    bounds.x >= viewport.x - ROUNDING
+        && bounds.y >= viewport.y - ROUNDING
+        && bounds.x + bounds.width <= viewport.x + viewport.width + ROUNDING
+        && bounds.y + bounds.height <= viewport.y + viewport.height + ROUNDING
+}
 
 impl Operation for ChildFocus {
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
@@ -2701,10 +2797,8 @@ enum Kind {
         radio: bool,
     },
     KeyboardModal,
-    /// Answers only while a control inside has the keyboard if `focused`.
-    UnclaimedKey {
-        focused: bool,
-    },
+    UnclaimedKey(Focus),
+    KeyOutOfView,
     /// Keeps focus among its controls; a `form` only for Tab: see
     /// [`form_focus_scope`].
     FocusScope {
@@ -2862,6 +2956,7 @@ struct TabHistoryTag;
 struct KeyboardListTag;
 struct FocusedKeyTag;
 struct UnclaimedKeyTag;
+struct KeyOutOfViewTag;
 struct ListRowTag;
 struct FadeTag;
 struct TooltipTag;
@@ -3172,6 +3267,20 @@ impl<Message> Effect<'_, Message> {
             .operate(&mut tree.children[0], layout, renderer, &mut focus);
         focus.0
     }
+
+    /// Where the focused control inside is, if Tab stops on it.
+    fn focused_stop(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+    ) -> Option<Rectangle> {
+        let mut focus = FocusedStop::default();
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, &mut focus);
+        focus.0
+    }
 }
 
 impl<'a, Message: 'a> Effect<'a, Message> {
@@ -3236,7 +3345,8 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             Kind::A11yTarget => tree::Tag::of::<A11yTargetTag>(),
             Kind::KeyboardList(_) => tree::Tag::of::<KeyboardListTag>(),
             Kind::FocusedKey => tree::Tag::of::<FocusedKeyTag>(),
-            Kind::UnclaimedKey { .. } => tree::Tag::of::<UnclaimedKeyTag>(),
+            Kind::UnclaimedKey(_) => tree::Tag::of::<UnclaimedKeyTag>(),
+            Kind::KeyOutOfView => tree::Tag::of::<KeyOutOfViewTag>(),
             Kind::ListRow | Kind::ListEntry => tree::Tag::of::<ListRowTag>(),
             Kind::TabHistory(_) => tree::Tag::of::<TabHistoryTag>(),
             Kind::Hover => tree::Tag::of::<HoverTag>(),
@@ -3422,6 +3532,21 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                     return;
                 }
             }
+        }
+        if matches!(self.kind, Kind::KeyOutOfView)
+            && !shell.is_event_captured()
+            && let Event::Keyboard(event) = event
+            && let Some(message) = self
+                .on_focused_key
+                .as_ref()
+                .and_then(|on_key| on_key(event))
+            && self
+                .focused_stop(tree, layout, renderer)
+                .is_some_and(|bounds| !in_view(bounds, viewport))
+        {
+            shell.publish(message);
+            shell.capture_event();
+            return;
         }
         if let Kind::KeyboardList(true) = self.kind
             && let Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed {
@@ -3714,7 +3839,30 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             }
             return;
         }
-        if let Kind::UnclaimedKey { focused } = self.kind
+        // Text takes a press for itself, and the control that had the keyboard
+        // never learns of it. A key pressed over the selection isn't for that
+        // control any more.
+        if matches!(self.kind, Kind::UnclaimedKey(Focus::Control))
+            && matches!(
+                event,
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+            )
+        {
+            let mut leave = LeaveStops {
+                cursor,
+                left: false,
+            };
+            self.content.as_widget_mut().operate(
+                &mut tree.children[0],
+                layout,
+                renderer,
+                &mut leave,
+            );
+            if leave.left {
+                shell.request_redraw();
+            }
+        }
+        if let Kind::UnclaimedKey(focus) = self.kind
             && !shell.is_event_captured()
             && let Event::Keyboard(event) = event
             && let Some(message) = self
@@ -3722,16 +3870,12 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 .as_ref()
                 .and_then(|on_key| on_key(event))
         {
-            let mut focus = ChildFocus::default();
-            if focused {
-                self.content.as_widget_mut().operate(
-                    &mut tree.children[0],
-                    layout,
-                    renderer,
-                    &mut focus,
-                );
-            }
-            if !focused || focus.0 {
+            let answers = match focus {
+                Focus::Anywhere => true,
+                Focus::Inside => self.child_focused(tree, layout, renderer),
+                Focus::Control => self.focused_stop(tree, layout, renderer).is_some(),
+            };
+            if answers {
                 shell.publish(message);
                 shell.capture_event();
                 return;
