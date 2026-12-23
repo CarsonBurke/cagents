@@ -255,6 +255,9 @@ fn a_second_press_sends_nothing_while_the_first_is_under_way() {
 
 /// What the page shows can be out of date. Everything it relies on is asked
 /// for again, and nothing is sent once that no longer holds.
+///
+/// Merging one pull request leaves GitHub working out the next one's state. It
+/// may let an administrator past the branch's rules, so that isn't sent either.
 #[test]
 fn a_press_sends_nothing_once_it_is_no_longer_ready() {
     let failed = with(MergeStatus::ChecksUnmet, Some(ChecksOutcome::Failed));
@@ -269,6 +272,17 @@ fn a_press_sends_nothing_once_it_is_no_longer_ready() {
         (
             (pull_request(1), unsettled),
             "#1 wasn't merged: checks are still running.",
+        ),
+        (
+            (pull_request(1), with(MergeStatus::Unknown, None)),
+            "#1 wasn't merged: GitHub is still working out whether it can be.",
+        ),
+        (
+            (
+                pull_request(1),
+                with(MergeStatus::Unknown, Some(ChecksOutcome::Passed)),
+            ),
+            "#1 wasn't merged: GitHub is still working out whether it can be.",
         ),
         (
             (merged, with(MergeStatus::Unknown, None)),
@@ -295,19 +309,6 @@ fn a_press_sends_nothing_once_it_is_no_longer_ready() {
         "{:?}",
         said(&state)
     );
-}
-
-/// Merging one pull request leaves GitHub working out the next one's state.
-/// It finishes that itself before it merges.
-#[test]
-fn a_moved_base_alone_does_not_stop_a_merge() {
-    let (mut state, api) = reviewing(READY);
-    *api.refreshed.lock().unwrap() = Some((
-        pull_request(1),
-        with(MergeStatus::Unknown, Some(ChecksOutcome::Passed)),
-    ));
-    press(&mut state);
-    assert_eq!(api.merges.lock().unwrap().len(), 1);
 }
 
 /// The person presses Merge and goes on to the next pull request.

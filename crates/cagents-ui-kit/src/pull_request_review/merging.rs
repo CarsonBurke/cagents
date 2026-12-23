@@ -256,13 +256,21 @@ fn held_back(pull_request: &PullRequest, merge: Mergeability) -> Option<String> 
             (Some("REVIEW_REQUIRED"), None) => "it needs an approving review".into(),
             _ => format!("the rules for {base} don't allow it yet"),
         }),
-        MergeStatus::Unknown => Some("GitHub is still working out whether it can be".into()),
+        // As it often is right after another merge moved the base. What the
+        // checks say holds it back whatever GitHub finds.
+        MergeStatus::Unknown => Some(
+            checks
+                .unwrap_or("GitHub is still working out whether it can be")
+                .into(),
+        ),
     }
 }
 
 /// Merges the pull request if GitHub still finds it ready at `head`, which
 /// is asked first: what the review shows may be half a minute old, and
-/// GitHub itself refuses nothing over a check its rules don't require.
+/// GitHub itself refuses nothing over a check its rules don't require, and
+/// may let an administrator past the rules it has. So only what it said is
+/// ready is merged, and not what it is still working out.
 fn merge(
     api: &dyn GitHubReviewApi,
     repository: &GitHubRepoKey,
@@ -294,18 +302,7 @@ fn merge(
     let (Some(ready), Some(pull_request)) = (now.merge, &now.metadata) else {
         return refused("GitHub didn't say whether it can be");
     };
-    // It is often still working it out right after another merge moved the
-    // base. It finishes before it merges, and refuses what its rules don't
-    // allow; checks they don't require are left to this.
-    let judged = Mergeability {
-        status: match (ready.status, ready.checks) {
-            (MergeStatus::Unknown, None | Some(ChecksOutcome::Passed)) => MergeStatus::Ready,
-            (MergeStatus::Unknown, Some(_)) => MergeStatus::ChecksUnmet,
-            (status, _) => status,
-        },
-        ..ready
-    };
-    if let Some(reason) = held_back(pull_request, judged) {
+    if let Some(reason) = held_back(pull_request, ready) {
         return Outcome::Refused(reason);
     }
     match api.merge_pull_request(
