@@ -7,7 +7,7 @@ use cagents::control::transcript_output::{ARRIVED, PLACED_IN, PlacedIn};
 use cagents::{
     agent_execution::{
         Accepted, Agent, Authority, Control, Destination, HostedSession, Operation, Placement,
-        Reply, Run, Spec, State, Submit, Summary, Surface, Target,
+        ProviderExit, Reply, Run, Spec, State, Submit, Summary, Surface, Target,
         directory::{Member, Scope, UsageLimit},
     },
     model::{AgentId, RunId},
@@ -17,6 +17,32 @@ mod console;
 
 /// The providers an agent can be spawned with: those with native chat.
 const CHOOSE_PROVIDER: &str = "Choose --provider claude, codex, agy, muse or omp";
+
+/// The harness the person set for new chats, for an agent spawned from no
+/// agent's session, and what is said when another stands in for it. The
+/// provider has to be named where they set none, or `snapshot`, the daemon's
+/// Accounts, doesn't say, as an older daemon's or one whose settings can't be
+/// read.
+fn chosen_harness(
+    snapshot: &serde_json::Value,
+) -> Result<(cagents::agent::Provider, Option<String>), AppError> {
+    use cagents::new_agents::{Computer, Defaults, Subject};
+    let unnamed = || AppError::new("agent_request", CHOOSE_PROVIDER);
+    let defaults: Defaults = snapshot
+        .get("new_agents")
+        .and_then(|defaults| serde::Deserialize::deserialize(defaults).ok())
+        .filter(Defaults::are_set)
+        .ok_or_else(unnamed)?;
+    let computer = Computer::read(snapshot);
+    let harness = defaults.harness(None, |provider| computer.standing(provider));
+    let provider = harness.provider.ok_or_else(unnamed)?;
+    Ok((
+        provider,
+        harness
+            .stand_in()
+            .map(|replaced| replaced.sentence(Subject::ThisOne)),
+    ))
+}
 
 fn read(prompt: PromptArgs) -> Result<String, AppError> {
     if let Some(text) = prompt.flag {
@@ -688,7 +714,7 @@ fn with_placed_in(mut output: CommandOutput, placed: Option<PlacedIn>) -> Comman
 /// the line after the receipt, so that a caller sees a mode that will stop it
 /// for approval before it does. The provider may start it stricter, as Claude
 /// Code does in `default` when `auto` isn't available to it.
-fn with_permission_mode(mut output: CommandOutput) -> CommandOutput {
+fn with_requested_settings(mut output: CommandOutput) -> CommandOutput {
     let spec = &output.data["agent"]["spec"];
     let Ok(provider) = serde_json::from_value::<cagents::agent::Provider>(spec["provider"].clone())
     else {
@@ -704,6 +730,10 @@ fn with_permission_mode(mut output: CommandOutput) -> CommandOutput {
             provider.label()
         ),
     };
+    let line = match spec["model"].as_str() {
+        Some(model) => format!("Model requested: {model}\n{line}"),
+        None => line,
+    };
     output.human = match output.human.split_once('\n') {
         Some((head, tail)) => format!("{head}\n{line}\n{tail}"),
         None => format!("{}\n{line}", output.human),
@@ -711,15 +741,41 @@ fn with_permission_mode(mut output: CommandOutput) -> CommandOutput {
     output
 }
 
-fn with_placement_warning(mut output: CommandOutput, warning: Option<&str>) -> CommandOutput {
-    if let Some(warning) = warning {
-        // Keep the receipt first and the warning outside the agent's result.
-        output.human = match output.human.split_once('\n') {
-            Some((head, tail)) => format!("{head}\nWarning: {warning}\n{tail}"),
-            None => format!("{}\nWarning: {warning}", output.human),
-        };
-        output.data["warnings"] = json!([warning]);
+/// Says, to the person who handed a new chat agent its task, that problems with
+/// its pull request go back to it, where that is `on`.
+fn with_problems_sent_back(mut output: CommandOutput, on: bool) -> CommandOutput {
+    use cagents::agent_execution::Origin;
+    let agent = &output.data["agent"];
+    let is_theirs = serde_json::from_value::<Origin>(agent["origin"].clone())
+        .is_ok_and(|origin| origin == Origin::User);
+    let surface = serde_json::from_value::<Surface>(agent["spec"]["surface"].clone());
+    if !on || !is_theirs || !matches!(surface, Ok(Surface::Chat)) {
+        return output;
     }
+    const LINE: &str =
+        "If its pull request conflicts or a check fails, the agent is told and carries on.";
+    output.human = match output.human.split_once('\n') {
+        Some((head, tail)) => format!("{head}\n{LINE}\n{tail}"),
+        None => format!("{}\n{LINE}", output.human),
+    };
+    output
+}
+
+fn with_warnings(mut output: CommandOutput, warnings: &[String]) -> CommandOutput {
+    if warnings.is_empty() {
+        return output;
+    }
+    // Keep the receipt first and the warnings outside the agent's result.
+    let lines = warnings
+        .iter()
+        .map(|warning| format!("Warning: {warning}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    output.human = match output.human.split_once('\n') {
+        Some((head, tail)) => format!("{head}\n{lines}\n{tail}"),
+        None => format!("{}\n{lines}", output.human),
+    };
+    output.data["warnings"] = json!(warnings);
     output
 }
 
@@ -958,24 +1014,39 @@ impl Session {
             .collect()
     }
 
-    /// Submits once, and once more with the same key if the daemon's answer
-    /// was lost: the key makes the retry return the first acceptance rather
-    /// than start the work twice. Says whether it retried. `operation` makes
-    /// the request's operation, including any acknowledgment.
-    fn submit(
+    /// The daemon's Accounts, which says what new agents start with there.
+    fn accounts(&mut self) -> Result<serde_json::Value, AppError> {
+        use cagents::device_service::{Operation, Reply};
+        match self
+            .client()?
+            .device_operation(Operation::AccountsRead)
+            .map_err(protocol_error)?
+        {
+            Reply::Accounts(snapshot) => Ok(snapshot),
+            _ => Err(AppError::new(
+                "agent_request",
+                "Unexpected account registry response",
+            )),
+        }
+    }
+
+    /// Sends a submission once, and once more if the daemon's answer was
+    /// lost: its key makes the retry return the first acceptance rather than
+    /// start the work twice. Says whether it retried.
+    fn submit<T>(
         &mut self,
-        request: Submit,
-        operation: impl Fn(Submit) -> Operation,
-    ) -> Result<(Reply, bool), AppError> {
+        send: impl Fn(&mut ControlClient, Authority) -> Result<T, ControlError>,
+    ) -> Result<(T, bool), AppError> {
         let authority = self.context.authority.clone();
-        match self.client()?.agent(authority, operation(request.clone())) {
+        match send(self.client()?, authority.clone()) {
             Ok(reply) => Ok((reply, false)),
             Err(
                 ControlError::Frame(_) | ControlError::ConnectionClosed | ControlError::Connect(_),
             ) => {
                 // A new connection, to the daemon that is running now.
                 self.connection = None;
-                Ok((self.call(operation(request))?, true))
+                let reply = send(self.client()?, authority).map_err(protocol_error)?;
+                Ok((reply, true))
             }
             Err(error) => Err(protocol_error(error)),
         }
@@ -1170,17 +1241,21 @@ pub(super) fn execute_with_context(
             let caller_view = caller.as_ref().and_then(|caller| caller.view_scope.clone());
             // The agent runs as a native conversation, so a provider cagents
             // has no native chat for, named or the caller's own, is refused.
-            let provider = match provider.or(caller.and_then(|caller| caller.provider)) {
-                Some(provider) if provider.has_native_chat() => provider,
+            let (provider, stand_in) = match provider.or(caller.and_then(|caller| caller.provider))
+            {
+                Some(provider) if provider.has_native_chat() => (provider, None),
                 Some(provider) => {
                     return Err(AppError::new(
                         "agent_request",
                         format!("{} {CHOOSE_PROVIDER}", provider.native_chat_refusal()),
                     ));
                 }
-                None => {
+                // An account, model or permission mode is one provider's, so
+                // naming one without it asks for no provider in particular.
+                None if account.is_some() || model.is_some() || permission_mode.is_some() => {
                     return Err(AppError::new("agent_request", CHOOSE_PROVIDER));
                 }
+                None => chosen_harness(&session.accounts()?)?,
             };
             let account = super::accounts::reference::resolve_optional(account, Some(provider))?;
             let request = Submit {
@@ -1205,12 +1280,21 @@ pub(super) fn execute_with_context(
                 prompt,
                 idempotency_key: retry_key(retry),
             };
-            let output = submitted(&mut session, "agent.spawn", request, None, None, wait, show)?;
+            let (output, replaced) = spawned(&mut session, request, wait, show)?;
+            let warnings: Vec<_> = placement_warning
+                .map(str::to_owned)
+                .into_iter()
+                .chain(stand_in)
+                .chain(replaced)
+                .collect();
             let placed = placed_in(&mut session, &output, caller_view.as_ref());
-            Ok(with_permission_mode(with_placed_in(
-                with_placement_warning(output, placement_warning),
-                placed,
-            )))
+            Ok(with_problems_sent_back(
+                with_requested_settings(with_placed_in(with_warnings(output, &warnings), placed)),
+                cagents::device::selected().is_none()
+                    && cagents::instance::settings_path().is_some_and(|path| {
+                        cagents::settings::send_problems_back(&path).unwrap_or_default()
+                    }),
+            ))
         }
         AgentCommand::Set { agent, settings } => {
             let Some(settings) = settings.settings() else {
@@ -1276,7 +1360,7 @@ pub(super) fn execute_with_context(
                 &mut session,
                 "agent.send",
                 request,
-                Some(interrupt),
+                interrupt,
                 acknowledge_interrupted,
                 wait,
                 show,
@@ -1888,36 +1972,82 @@ fn submitted(
     session: &mut Session,
     command: &'static str,
     request: Submit,
-    interrupt: Option<bool>,
+    interrupt: bool,
     acknowledge_interrupted: Option<RunId>,
     wait: WaitArgs,
     show: ShowArgs,
 ) -> Result<CommandOutput, AppError> {
-    request
-        .validate_client()
-        .map_err(|e| AppError::new("agent_request", e))?;
-    let key = request.idempotency_key.clone();
-    let device = cagents::device::selected()
-        .map(|device| device.name.as_str())
-        .unwrap_or("local");
-    // Whether a failed submission was accepted is unknown, so the key that
-    // makes retrying it safe goes with the error.
-    let operation = |request| match (acknowledge_interrupted, interrupt) {
-        (Some(interrupted), _) => Operation::ContinueInterrupted {
+    let key = submission_key(&request)?;
+    let operation = |request| match acknowledge_interrupted {
+        Some(interrupted) => Operation::ContinueInterrupted {
             request,
             interrupted,
         },
-        (None, Some(interrupt)) => Operation::Prompt { request, interrupt },
-        (None, None) => Operation::Submit(request),
+        None => Operation::Prompt { request, interrupt },
     };
     let (reply, retried) = session
-        .submit(request, operation)
+        .submit(|client, authority| client.agent(authority, operation(request.clone())))
         .map_err(|error| with_retry_key(limit_holders(session, error), &key))?;
-    let (mut accepted, start) = match reply {
+    let (accepted, start) = match reply {
         Reply::Accepted(accepted) => (accepted, None),
         Reply::Prompted { accepted, start } => (accepted, Some(start)),
         _ => return Err(AppError::new(command, "Unexpected submit response")),
     };
+    acceptance(session, command, accepted, start, retried, key, wait, show)
+}
+
+/// Starts a new agent on what `request` names and, for the rest, the
+/// defaults the person set for new chats. Says what stood in for one that is
+/// gone.
+fn spawned(
+    session: &mut Session,
+    request: Submit,
+    wait: WaitArgs,
+    show: ShowArgs,
+) -> Result<(CommandOutput, Vec<String>), AppError> {
+    let key = submission_key(&request)?;
+    let (started, retried) = session
+        .submit(|client, authority| client.start_agent(authority, request.clone()))
+        .map_err(|error| with_retry_key(limit_holders(session, error), &key))?;
+    let output = acceptance(
+        session,
+        "agent.spawn",
+        started.accepted,
+        None,
+        retried,
+        key,
+        wait,
+        show,
+    )?;
+    Ok((output, started.replaced))
+}
+
+/// The key of a request checked before anything is sent. Whether a failed
+/// submission was accepted is unknown, so the key that makes retrying it
+/// safe goes with the error.
+fn submission_key(request: &Submit) -> Result<String, AppError> {
+    request
+        .validate_client()
+        .map_err(|e| AppError::new("agent_request", e))?;
+    Ok(request.idempotency_key.clone())
+}
+
+/// What a submission the daemon accepted prints, once its run settles where
+/// `wait` asks for that.
+#[allow(clippy::too_many_arguments)]
+fn acceptance(
+    session: &mut Session,
+    command: &'static str,
+    mut accepted: Accepted,
+    start: Option<cagents::agent_execution::Start>,
+    retried: bool,
+    key: String,
+    wait: WaitArgs,
+    show: ShowArgs,
+) -> Result<CommandOutput, AppError> {
+    let device = cagents::device::selected()
+        .map(|device| device.name.as_str())
+        .unwrap_or("local");
     qualify_run_diagnostic(&mut accepted.run);
     let handles = session.handles(&[accepted.agent.id.to_string(), accepted.run.id.to_string()]);
     let program = super::format::program();
@@ -2297,6 +2427,15 @@ impl ObservedStatus {
             "agent {agent_name} ({provider}) run {run_name} {:?}",
             run.state
         );
+        if run.state == State::Failed
+            && let Some(exit) = run
+                .result
+                .diagnostic
+                .as_deref()
+                .and_then(ProviderExit::said_in)
+        {
+            lines.push_str(&format!(" ({exit})"));
+        }
         if timed_out {
             lines.push_str(" (wait timed out)");
         }

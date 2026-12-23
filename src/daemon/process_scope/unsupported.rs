@@ -45,6 +45,10 @@ impl ProviderScope {
         match *self {}
     }
 
+    pub fn streamed(&self) {
+        match *self {}
+    }
+
     pub fn take_command_stops(&self) -> Vec<CommandStop> {
         match *self {}
     }

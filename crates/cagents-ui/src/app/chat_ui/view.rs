@@ -1,8 +1,10 @@
 use super::coordination::Coordinated;
+use super::make_default::DefaultFooter;
 use super::*;
 use iced_accessibility::accesskit::Live;
 
 mod composer_view;
+mod default_footer;
 mod model_picker;
 mod new_chat_row;
 mod request_plan;
@@ -10,8 +12,10 @@ mod runtime_view;
 mod schedule;
 mod transcript_memo;
 mod turn_view;
-pub(super) use model_picker::MODEL_LIST;
 use model_picker::*;
+pub(super) use model_picker::{
+    MODEL_LIST, advertised_default, default_display_parts, effort_label, model_choice_label,
+};
 use request_plan::*;
 pub(super) use request_plan::{PlanView, RequestSurface, pinned_plan, request_view};
 pub(super) use schedule::{ScheduleStop, stop_prompt};
@@ -1476,9 +1480,8 @@ enum QueueTiming {
     Leaving,
     /// On its way back to the composer.
     Returning,
-    /// Sent, without the agent confirming it got it, and whether it can be
-    /// sent again.
-    Unconfirmed(bool),
+    /// Sent, without the agent confirming it got it.
+    Unconfirmed(commands::Standing),
 }
 
 impl QueueTiming {
@@ -1535,7 +1538,10 @@ impl QueueTiming {
             ),
             Self::Leaving => (None, "On its way to the agent"),
             Self::Returning => (None, "On its way back to the composer"),
-            Self::Unconfirmed(retry) => (Some(Icon::Warning), unconfirmed_detail(retry)),
+            Self::Unconfirmed(standing) => (
+                matches!(standing, commands::Standing::Unknown(_)).then_some(Icon::Warning),
+                unconfirmed_detail(standing),
+            ),
         }
     }
 
@@ -1550,7 +1556,7 @@ impl QueueTiming {
             Self::Held => "Waiting for you",
             Self::Leaving => "Sending…",
             Self::Returning => "Taking back…",
-            Self::Unconfirmed(_) => UNCONFIRMED_LABEL,
+            Self::Unconfirmed(standing) => unconfirmed_words(standing),
         }
     }
 
@@ -1578,20 +1584,35 @@ enum LocalStatus {
     Waiting(String),
     /// Taken by the agent, which has yet to show it.
     Sent,
-    /// Sent without the agent confirming it got it, under this key, and
-    /// whether it can be sent again.
-    Unconfirmed(chat::DeliveryKey, bool),
+    /// Sent without the agent confirming it got it, under this key.
+    Unconfirmed(chat::DeliveryKey, commands::Standing),
 }
 
-/// What the reader is told of a message the agent never confirmed.
-pub(super) const UNCONFIRMED_LABEL: &str = "Not confirmed yet";
-/// Why a message reads as not confirmed, and, where it can go again,
-/// that it still goes once.
-fn unconfirmed_detail(retry: bool) -> &'static str {
-    if retry {
-        "The agent hasn't confirmed it got this message, so it may still arrive. Sending it again won't deliver it twice."
-    } else {
-        "The agent hasn't confirmed it got this message, so it may still arrive."
+/// What the reader is told of a message nobody can say arrived.
+pub(super) const UNCONFIRMED_LABEL: &str = "Not confirmed";
+
+fn unconfirmed_words(standing: commands::Standing) -> &'static str {
+    match standing {
+        commands::Standing::Checking => "Checking…",
+        commands::Standing::Delivering => "Still being delivered…",
+        commands::Standing::Unknown(_) => UNCONFIRMED_LABEL,
+    }
+}
+
+/// Why a message reads as not confirmed, and, where it can go again, what
+/// that risks.
+fn unconfirmed_detail(standing: commands::Standing) -> &'static str {
+    match standing {
+        commands::Standing::Checking => "Checking whether the agent got this message",
+        commands::Standing::Delivering => {
+            "The agent was given this message and hasn't answered yet"
+        }
+        commands::Standing::Unknown(true) => {
+            "This may have reached the agent. Check the chat first: sending it again could deliver it twice."
+        }
+        commands::Standing::Unknown(false) => {
+            "This may have reached the agent. Check the chat before writing it again."
+        }
     }
 }
 
@@ -1851,7 +1872,10 @@ fn queue_row<'a>(row: QueueRow<'a>, ends: QueueRowEnds<'a>) -> Element<'a, Messa
             files,
         ));
     }
-    let unconfirmed = matches!(timing, QueueTiming::Unconfirmed(_));
+    let unconfirmed = matches!(
+        timing,
+        QueueTiming::Unconfirmed(commands::Standing::Unknown(_))
+    );
     if let Some(status) = ends.status {
         marks.push(if unconfirmed {
             widget::container(
@@ -3353,6 +3377,7 @@ impl Cagents {
                     !self.workspace_inputs_blocked(),
                     accounts,
                     offers,
+                    self.default_footer(runtime),
                     self.chat_reset_controls(
                         runtime.session.launch.provider,
                         &runtime.session.launch.recipe,

@@ -16,7 +16,8 @@
 //! session changes it. One more thread measures how much each branch would
 //! land, which a board doesn't wait for, and another reads what each session's
 //! conversation did to pull requests and branches, so a card can say who holds
-//! it.
+//! it. Where the person handed the work over, one more tells that session's
+//! agent of conflicts, failed checks and reviews that ask for changes.
 mod board;
 mod census;
 mod conversations;
@@ -28,6 +29,7 @@ mod merges;
 mod own;
 pub(in crate::host) mod removal;
 mod scan;
+mod send_back;
 mod sizes;
 mod store;
 mod tickets;
@@ -989,6 +991,8 @@ struct Inner {
     conversations: conversations::Conversations,
     /// Which session last worked on each pull request and branch.
     holders: holders::Holders,
+    /// Sends problems of pull requests back to the agents that hold them.
+    send_back: send_back::Shared,
     cancellation: CancellationToken,
 }
 
@@ -1050,6 +1054,13 @@ impl Service {
                 .spawn(move || holders.holder_loop())
                 .map_err(|error| error.to_string())?,
         );
+        let send_back = handle.clone();
+        service.threads.push(
+            std::thread::Builder::new()
+                .name("work-send-back".into())
+                .spawn(move || send_back.send_back_loop())
+                .map_err(|error| error.to_string())?,
+        );
         let lookups = handle.clone();
         service.threads.push(
             std::thread::Builder::new()
@@ -1105,6 +1116,7 @@ impl Drop for Service {
         self.handle.0.publisher.stop();
         self.handle.0.conversations.signal.stop();
         self.handle.0.holders.signal.stop();
+        self.handle.0.send_back.signal.stop();
         self.handle.0.conversations.lookups.stop();
         self.handle.0.jobs.stop();
         self.handle.0.unmeasured.stop();
@@ -1390,6 +1402,7 @@ impl Handle {
             jobs: Jobs::default(),
             unmeasured: Jobs::default(),
             holders: holders::Holders::new(store.is_some()),
+            send_back: send_back::Shared::default(),
             store: Mutex::new(store),
             conversations: conversations::Conversations::default(),
             cancellation: CancellationToken::new(),
@@ -1824,6 +1837,7 @@ impl Handle {
     fn changed(&self) {
         self.0.updated.notify_all();
         self.0.publisher.notify();
+        self.0.send_back.signal.notify();
         if let Some(host) = self.0.host.upgrade() {
             super::automations::merges::wake(&host);
             merged_notices::wake(&host);
@@ -2492,6 +2506,7 @@ impl Scanner {
                 drop(shared);
             }
             merged_notices::settings_changed(host);
+            handle.0.send_back.signal.notify();
         }
         self.drain(handle);
         if self

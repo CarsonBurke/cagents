@@ -201,6 +201,17 @@ pub(super) fn save_workspace_transaction(
         &format!("workspace:{workspace_id}:navigation:chat_update_held"),
         &ordered_map_json(&update_held)?,
     )?;
+    let unconfirmed = state
+        .chat_unconfirmed
+        .iter()
+        .filter(|(id, messages)| open_chats.contains_key(*id) && !messages.is_empty())
+        .map(|(id, messages)| (*id, messages.clone()))
+        .collect::<HashMap<_, _>>();
+    set_metadata(
+        transaction,
+        &format!("workspace:{workspace_id}:navigation:chat_unconfirmed"),
+        &ordered_map_json(&unconfirmed)?,
+    )?;
     set_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:recovered_chat_prompts"),

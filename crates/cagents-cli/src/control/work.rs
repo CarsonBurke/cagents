@@ -8,7 +8,7 @@ use cagents::control::grammar::work::*;
 use cagents::work::{
     Board, CheckOutcome, Column, Forge, Item, ItemKey, Keep, PullRequestState, Removal,
     RemovalPlan, Removed, Request, Response, Review, SavedSnapshot, Scope,
-    holders::{Contributor, Holders},
+    holders::{Contributor, Holders, SendBack},
 };
 use cagents_work_client::{self as work_client, BOARD_TIMEOUT, FRESH_BOARD_TIMEOUT};
 
@@ -1022,6 +1022,12 @@ impl Listing<'_> {
         self.holders.of(&item.project, &item.key)
     }
 
+    /// What became of the problems of the pull request of `item`.
+    fn sent_back(&self, item: &Item) -> Option<&SendBack> {
+        let pull_request = item.pull_request.as_ref()?;
+        self.holders.sent_back(&item.project, pull_request.number)
+    }
+
     /// Keep the newest cards of each column and the current checkout's card.
     /// The visible cards stay in board order.
     fn select<'a>(&self, items: &'a [Item]) -> ListedCards<'a> {
@@ -1059,7 +1065,7 @@ impl Listing<'_> {
 /// daemon still reads what earlier sessions did, `reading_holders` says that
 /// a card may miss its holder, and `holders_unavailable` why none is known.
 /// With `selected` fields, only the cards, with only those fields, `omitted`,
-/// and, where `holder` is one of them, what is said of holders.
+/// and, where `holder` or `sent_back` is one of them, what is said of holders.
 fn board_json(
     board: &Board,
     scope: &Scope,
@@ -1081,6 +1087,7 @@ fn board_json(
             card_json(
                 item,
                 listing.holder(item),
+                listing.sent_back(item),
                 bases.get(item.project.as_path()).copied().flatten(),
                 detail,
                 now_ms,
@@ -1088,7 +1095,9 @@ fn board_json(
         })
         .collect();
     if detail == Detail::Complete {
-        let holders = selected.iter().any(|field| field == "holder");
+        let holders = selected
+            .iter()
+            .any(|field| matches!(field.as_str(), "holder" | "sent_back"));
         return Row::new(Detail::Sparse)
             .put("cards", super::fields::select(cards, selected))
             .put("omitted", &listed.omitted)
@@ -1152,12 +1161,15 @@ fn unpushed(
 /// not in it and, while it is open, `unpulled` when it has commits the
 /// local head lacks; neither is said while Git has not answered. Its
 /// `holder` is the session that last opened the pull request, pushed to its
-/// branch or edited files there, wherever it works; its `sessions` are those in its
+/// branch or edited files there, wherever it works; `sent_back` says what became
+/// of the pull request's problems, as the text listing does, and whether they
+/// wait for the user; its `sessions` are those in its
 /// worktree, with their ID and state, which a terminal with no observed agent
 /// does not have. `active_at` is in Unix seconds.
 fn card_json(
     item: &Item,
     holder: Option<&Contributor>,
+    sent_back: Option<&SendBack>,
     project_base: Option<&str>,
     detail: Detail,
     now_ms: u64,
@@ -1259,6 +1271,17 @@ fn card_json(
             "holder",
             holder.map(|holder| holder_json(holder, now_ms, detail)),
         )
+        .put(
+            "sent_back",
+            sent_back
+                .and_then(|state| Some((state, state.label()?)))
+                .map(|(state, label)| {
+                    Row::new(detail)
+                        .put("label", label)
+                        .put("needs_you", state.needs_you())
+                        .into_value()
+                }),
+        )
         .put("sessions", sessions)
         .put(
             "active_at",
@@ -1333,7 +1356,7 @@ fn board_human(board: &Board, listing: &Listing<'_>, now_ms: u64) -> String {
                     let holder = listing
                         .holder(item)
                         .map(|holder| holder_cell(holder, length, now_ms));
-                    let mut row = row(item, holder, root, now_ms);
+                    let mut row = row(item, holder, listing.sent_back(item), root, now_ms);
                     if single.is_some() {
                         row[1].clear();
                     }
@@ -1546,10 +1569,17 @@ fn pull_request_standing(
         .join(", ")
 }
 
-/// A card's cells, with its `holder`'s. `root` is the primary checkout of the
+/// A card's cells, with its `holder`'s and, beside its pull request, what
+/// became of that one's problems. `root` is the primary checkout of the
 /// one project a listing shows, which its worktree is shown relative to;
 /// across projects the worktree is shown in full.
-fn row(item: &Item, holder: Option<String>, root: Option<&Path>, now_ms: u64) -> [String; 10] {
+fn row(
+    item: &Item,
+    holder: Option<String>,
+    sent_back: Option<&SendBack>,
+    root: Option<&Path>,
+    now_ms: u64,
+) -> [String; 10] {
     // A detached worktree's card is named by its path, which its WORKTREE
     // cell already shows.
     let mut card = match &item.key {
@@ -1584,7 +1614,11 @@ fn row(item: &Item, holder: Option<String>, root: Option<&Path>, now_ms: u64) ->
                 pull_request.checks.and_then(|checks| checks.outcome()),
                 pull_request.review,
             );
-            format!("#{} {standing}", pull_request.number)
+            let problems = sent_back
+                .and_then(SendBack::label)
+                .map(|label| format!(". {}", super::format::plain(&label)))
+                .unwrap_or_default();
+            format!("#{} {standing}{problems}", pull_request.number)
         },
     );
     let ticket = item

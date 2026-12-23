@@ -6,6 +6,11 @@ pub struct ReviewRefresh {
     pub context: ReviewContext,
     pub files: PullRequestFilePage,
     pub metadata: Option<PullRequest>,
+    /// The reviews that ask for changes, which GitHub's own answer may leave
+    /// out. `None` when they couldn't all be read. Another computer's answer
+    /// carries none.
+    #[serde(skip)]
+    pub objections: Option<Vec<Objection>>,
 }
 impl<E: ProcessExecutor> GitHubService<E> {
     pub(super) fn review_refresh_snapshot(
@@ -14,10 +19,11 @@ impl<E: ProcessExecutor> GitHubService<E> {
         cancellation: &CancellationToken,
     ) -> Result<ReviewRefresh, GitHubError> {
         key.validate()?;
-        let query = "query($owner:String!,$name:String!,$number:Int!){viewer{login} repository(owner:$owner,name:$name){pullRequest(number:$number){id number title body state isDraft headRefName headRefOid baseRefName baseRefOid author{login} updatedAt url reviewDecision viewerDidAuthor reviews(first:10,states:[PENDING]){nodes{id author{login} commit{oid} comments{totalCount}} pageInfo{hasNextPage endCursor}} files(first:100){nodes{path additions deletions changeType viewerViewedState} pageInfo{hasNextPage endCursor}}}}}";
+        let query = "query($owner:String!,$name:String!,$number:Int!){viewer{login} repository(owner:$owner,name:$name){pullRequest(number:$number){id number title body state isDraft headRefName headRefOid baseRefName baseRefOid author{login} updatedAt url reviewDecision viewerDidAuthor reviews(first:10,states:[PENDING]){nodes{id author{login} commit{oid} comments{totalCount}} pageInfo{hasNextPage endCursor}} files(first:100){nodes{path additions deletions changeType viewerViewedState} pageInfo{hasNextPage endCursor}} ...Reviewed}}}";
+        let query = format!("{query} {}", objections::FRAGMENT);
         let data = self.graphql(
             &key.repository,
-            query,
+            &query,
             Self::pull_request_variables(key),
             cancellation,
         )?;
@@ -69,6 +75,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
             },
             context,
             metadata: Some(metadata),
+            objections: self.standing_objections(key, pr, cancellation).ok(),
         })
     }
 }
@@ -89,6 +96,9 @@ mod tests {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             assert!(command.arguments.iter().any(|arg| arg == "--include"));
             let body = serde_json::json!({"data":{"viewer":{"login":"reviewer"},"repository":{"pullRequest":{
+                "latestOpinionatedReviews":{"nodes":[{"id":"PRR_1","state":"CHANGES_REQUESTED","author":{"login":"ann"},"commit":{"oid":"a".repeat(40)}}],"pageInfo":{"hasNextPage":false,"endCursor":null}},
+                "recorded":{"nodes":[],"pageInfo":{"hasPreviousPage":false,"startCursor":null}},
+                "history":{"nodes":[{"commit":{"oid":"a".repeat(40)}}]},
                 "id":"PR_1","number":1,"title":"Review","state":"OPEN","headRefName":"feature","headRefOid":"a".repeat(40),"baseRefName":"main","baseRefOid":"b".repeat(40),"updatedAt":"2026-10-14T00:00:00Z","url":"https://refresh-test.invalid/o/r/pull/1","viewerDidAuthor":false,
                 "reviews":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}},
                 "files":{"nodes":[{"path":"file.rs","viewerViewedState":"VIEWED"}],"pageInfo":{"hasNextPage":false,"endCursor":null}}
@@ -124,6 +134,10 @@ mod tests {
             FileViewedState::Viewed
         );
         assert_eq!(refresh.metadata.unwrap().updated_at, "2026-10-14T00:00:00Z");
+        assert_eq!(
+            asked_for_changes(&refresh.objections.unwrap()),
+            "ann asked for changes at aaaaaaaaaaaa"
+        );
 
         // Verify review_refresh_snapshot warmed the shared numbered-items cache so
         // a second process resolves PR #1 without making any GitHub request.

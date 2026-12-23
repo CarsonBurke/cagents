@@ -137,15 +137,9 @@ pub(super) struct PendingTail {
     pub(super) shown: bool,
     pub(super) retry_at: Option<Instant>,
     pub(super) retry_delay: Duration,
-    pub(super) watch: Option<FileWatch>,
 }
 
 impl PendingTail {
-    pub(super) fn arm(&mut self, file: &File) {
-        self.watch = None;
-        self.watch = FileWatches::shared().and_then(|watches| watches.watch(file));
-    }
-
     pub(super) fn retry_with_backoff(&mut self) {
         self.retry_at = Some(Instant::now() + self.retry_delay);
         self.retry_delay = (self.retry_delay * 2).min(TRANSCRIPT_RETRY_MAX);

@@ -14,8 +14,10 @@
 //! [`SandboxApprovals`] sits below [`super::state::HostLock`] and
 //! [`super::chat::presentation::ChatStream`] as a leaf [`Mutex`] + [`Condvar`]:
 //! it never acquires `HostMutex`, `ChatStream`, `ChatPresentation`,
-//! `ControlGate`, or SQLite while its internal lock is held. All chat
-//! broadcasts and notification updates happen after releasing the lock.
+//! `ControlGate`, or SQLite while its internal lock is held. Chat broadcasts
+//! happen after releasing the lock. [`SandboxApprovals::settle_provider_waiting`]
+//! queues its notification change while holding it, so an approval beginning or
+//! being answered meanwhile is ordered with it; that queue is a leaf below this.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -144,6 +146,9 @@ struct ChatOverlay {
     /// Last `generation` served to each subscribed client, so any overlay
     /// change forces a full snapshot resync instead of a mismatched delta.
     client_seen: HashMap<ClientId, u64>,
+    /// The agent's own request took the chat's one waiting notice while an
+    /// approval here still waits, so the approval needs it back afterwards.
+    notice_taken: bool,
 }
 
 #[derive(Default)]
@@ -348,6 +353,47 @@ impl SandboxApprovals {
         }
     }
 
+    /// Records that the agent's own request took `chat_id`'s waiting notice,
+    /// which any approval still waiting gets back once that request settles.
+    pub(in crate::host) fn provider_waiting(&self, chat_id: TerminalId) {
+        if let Some(overlay) = self.lock().chats.get_mut(&chat_id)
+            && !overlay.pending.is_empty()
+        {
+            overlay.notice_taken = true;
+        }
+    }
+
+    /// Settles the waiting notice of `session`'s agent, whose own requests are
+    /// answered. A sandbox approval still waiting keeps the chat's notice, or
+    /// is announced again if one of those requests had taken it.
+    pub(in crate::host) fn settle_provider_waiting(
+        &self,
+        session: &chat::Session,
+        notifications: &super::notifications::Handle,
+    ) {
+        let mut inner = self.lock();
+        let Some(overlay) = inner
+            .chats
+            .get_mut(&session.id)
+            .filter(|overlay| !overlay.pending.is_empty())
+        else {
+            notifications.clear_session_waiting(session.id);
+            return;
+        };
+        if !std::mem::take(&mut overlay.notice_taken) {
+            return;
+        }
+        notifications.clear_session_waiting(session.id);
+        let entry = &overlay.pending[0];
+        let summary = entry.request.summary(
+            Some(session.launch.recipe.working_directory.as_path()),
+            Some(&entry.reading),
+        );
+        // The journal drops a key it has seen, so this needs its own.
+        let key = format!("sandbox:{}:{}", entry.id, uuid::Uuid::new_v4());
+        notifications.record(waiting_event(session, key, summary));
+    }
+
     /// Atomically reads `(overlay_generation, has_pending)` for `chat_id`.
     pub(in crate::host) fn activity_overlay(&self, chat_id: TerminalId) -> (u64, bool) {
         let inner = self.lock();
@@ -385,15 +431,15 @@ impl SandboxApprovals {
     /// Atomically reads `(overlay_generation, has_pending, added_summary)` for
     /// broadcasting activity/notification updates under the chat stream lock.
     /// `added_summary` is `Some(_)` only when `added_request_id` is still
-    /// pending.
+    /// pending, and its notice then becomes the chat's.
     fn notification_snapshot(
         &self,
         chat_id: TerminalId,
         added_request_id: Option<&str>,
         directory: Option<&Path>,
     ) -> (u64, bool, Option<Option<RequestSummary>>) {
-        let inner = self.lock();
-        let Some(overlay) = inner.chats.get(&chat_id) else {
+        let mut inner = self.lock();
+        let Some(overlay) = inner.chats.get_mut(&chat_id) else {
             return (0, false, None);
         };
         let has_pending = !overlay.pending.is_empty();
@@ -404,6 +450,9 @@ impl SandboxApprovals {
                 .find(|entry| entry.id == id)
                 .map(|entry| entry.request.summary(directory, Some(&entry.reading)))
         });
+        if added.is_some() {
+            overlay.notice_taken = false;
+        }
         (overlay.generation, has_pending, added)
     }
 
@@ -536,6 +585,29 @@ impl SandboxApprovals {
     }
 }
 
+/// The notice that a sandbox approval waits in `session`.
+fn waiting_event(
+    session: &chat::Session,
+    key: String,
+    summary: Option<RequestSummary>,
+) -> crate::notifications::Event {
+    let mut event = crate::notifications::Event::session(
+        session.id,
+        session.launch.provider,
+        session.launch.recipe.working_directory.clone(),
+        crate::notifications::Evidence {
+            key,
+            kind: crate::notifications::Kind::Waiting,
+        },
+    );
+    event.content = summary.map(|summary| crate::notifications::Content {
+        conversation: String::new(),
+        preview: summary.summary,
+        request: Some(crate::notifications::RequestType::Approval),
+    });
+    event
+}
+
 /// Broadcasts updated chat activity and presentation change notices after a
 /// sandbox approval is added, answered, or withdrawn on `chat_id`.
 ///
@@ -581,21 +653,8 @@ pub(in crate::host) fn notify_chat_changed(
         );
         if let Some(notifications) = host.services().notifications() {
             if let (Some(request_id), Some(summary)) = (added_request_id, added_summary) {
-                let mut event = crate::notifications::Event::session(
-                    chat_id,
-                    stream.session.launch.provider,
-                    stream.session.launch.recipe.working_directory.clone(),
-                    crate::notifications::Evidence {
-                        key: format!("sandbox:{request_id}"),
-                        kind: crate::notifications::Kind::Waiting,
-                    },
-                );
-                event.content = summary.map(|summary| crate::notifications::Content {
-                    conversation: String::new(),
-                    preview: summary.summary,
-                    request: Some(crate::notifications::RequestType::Approval),
-                });
-                notifications.record(event);
+                let key = format!("sandbox:{request_id}");
+                notifications.record(waiting_event(&stream.session, key, summary));
             } else if !has_pending && stream.handle.requests().is_empty() {
                 notifications.clear_session_waiting(chat_id);
             }
