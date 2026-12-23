@@ -16046,7 +16046,8 @@ fn a_queued_message_says_what_follows_a_stop() {
     for (holds, says, title) in [
         (
             true,
-            "Waits for you after the stop. Once this turn has stopped, send a message, or Send now",
+            "Waits for you after the stop. Goes with your next message, even one you write \
+             now, or with Send now once this turn has stopped",
             "Queued · 1 · waits for you after the stop",
         ),
         (
@@ -16494,7 +16495,10 @@ fn send_now_is_offered_only_while_the_running_turn_can_take_the_queue() {
     assert!(runtime.send_now_control(false, 2, 900.0).is_none());
     assert_eq!(
         runtime.send_now_waits().as_deref(),
-        Some("Claude Code is stopping this turn; send them once it has stopped.")
+        Some(
+            "Claude Code is stopping this turn. They go with your next message, even one you \
+             write now, or with Send now once it has stopped."
+        )
     );
     assert_eq!(
         runtime.queue_title(1),

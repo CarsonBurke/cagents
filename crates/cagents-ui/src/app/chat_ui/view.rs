@@ -1714,7 +1714,8 @@ impl QueueTiming {
             Self::AfterStop => (Some(Icon::Pending), "Sent once this turn has stopped"),
             Self::HeldByStop => (
                 Some(Icon::AgentWaiting),
-                "Once this turn has stopped, send a message, or Send now",
+                "Goes with your next message, even one you write now, or with Send now once \
+                 this turn has stopped",
             ),
             Self::Leaving => (None, "On its way to the agent"),
             Self::Returning => (None, "On its way back to the composer"),

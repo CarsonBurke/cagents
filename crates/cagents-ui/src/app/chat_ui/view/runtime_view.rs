@@ -1167,9 +1167,12 @@ impl Runtime {
         };
         let provider = self.session.launch.provider.label();
         Some(match self.snapshot.send_now {
-            _ if self.queue_after_stop() == Some(QueueTiming::HeldByStop) => {
-                format!("{provider} is stopping this turn; send {it} once it has stopped.").into()
-            }
+            _ if self.queue_after_stop() == Some(QueueTiming::HeldByStop) => format!(
+                "{provider} is stopping this turn. {} with your next message, even one you \
+                 write now, or with Send now once it has stopped.",
+                if one { "It goes" } else { "They go" }
+            )
+            .into(),
             _ if self.snapshot.stopping() => format!(
                 "{provider} is stopping this turn; {} once it has stopped.",
                 if one { "it goes" } else { "they go" }
