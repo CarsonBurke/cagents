@@ -686,14 +686,15 @@ fn lists_changed_files(source: &SourceControlModel, tab: ChangesTab) -> bool {
     }
 }
 
-/// Error notices beneath the header. Activity stays in the header's fixed
+/// Notices beneath the header: the last command's error, and the offer to
+/// undo a discard. Activity stays in the header's fixed
 /// icon slot so a background read or mutation cannot move the body. Why a
 /// branch can't be pushed is not one: the push control says so, disabled,
 /// in the views that offer pushing.
 ///
 /// A mutation that is taking a while is one, with its Cancel: it is what the
 /// user is waiting for, and its outcome takes the same place.
-fn source_control_notices<'a>(
+pub(super) fn source_control_notices<'a>(
     state: &'a SidebarState,
     source: &'a SourceControlModel,
     modal_open: bool,
@@ -705,6 +706,71 @@ fn source_control_notices<'a>(
         .push(slot(source.error.as_ref().map(|problem| {
             mutation_problem(state, source, problem, modal_open, scope)
         })))
+        .push(slot(state.discard_undo(&source.key).map(|undo| {
+            discard_undo_offer(undo, source, modal_open, scope)
+        })))
+}
+
+/// The offer stays until it is used, dismissed, or the window closes, since
+/// a mistaken discard is often noticed only later.
+fn discard_undo_offer<'a>(
+    undo: &SavedDiscard,
+    source: &SourceControlModel,
+    modal_open: bool,
+    scope: PanelScope,
+) -> Element<'a, SidebarAction> {
+    let key = &source.key;
+    let said = match undo.paths.as_slice() {
+        [] => "Some files were discarded.".to_owned(),
+        [path] => format!(
+            "Discarded {}.",
+            path.as_path()
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+        ),
+        paths => format!("Discarded {} files.", paths.len()),
+    };
+    widget::row::with_children(vec![
+        design::caption(said)
+            .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+            .width(Length::Fill)
+            .into(),
+        crate::ui_controls::button::secondary("Undo")
+            .compact()
+            .name("Undo discard")
+            .id(discard_undo_id(scope, key))
+            .on_press_maybe(
+                (!source.busy())
+                    .then(|| SidebarAction::UndoDiscard { key: key.clone() })
+                    .and_then(|action| gated(action, modal_open)),
+            )
+            .into(),
+        icon_action(
+            Icon::Close,
+            "Dismiss",
+            gated(
+                SidebarAction::DismissDiscardUndo { key: key.clone() },
+                modal_open,
+            ),
+            scope.id(
+                &Id::new(format!("panel.discard-undo.dismiss.{}", key.worktree_id)),
+                "panel.discard-undo.dismiss",
+                key.worktree_id,
+            ),
+        ),
+    ])
+    .spacing(space::XS)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+pub fn discard_undo_id(scope: PanelScope, key: &ActiveWorktreeKey) -> Id {
+    scope.id(
+        &Id::new(format!("panel.discard-undo.{}", key.worktree_id)),
+        "panel.discard-undo",
+        key.worktree_id,
+    )
 }
 
 /// The running mutation and its Cancel, once it has kept the user waiting.
@@ -870,7 +936,8 @@ fn panel_parts<'a>(
     let chrome = &source.chrome;
     let key = &source.key;
     let mut notices = source_control_notices(state, source, modal_open, scope);
-    let has_notices = source.error.is_some()
+    let has_notices = state.discard_undo(key).is_some()
+        || source.error.is_some()
         || (source.busy() && source.mutation_wait != MutationWait::Brief)
         || matches!(source.data_state, SidebarDataState::Error(_));
     let content = match (&source.data_state, view) {
@@ -1690,6 +1757,10 @@ fn files_section_parts<'a>(
                         .width(Length::Fill)
                         .into()
                 },
+                slot(
+                    row.git_status
+                        .map(|status| tree_git_mark(status, row.directory)),
+                ),
             ])
             .align_y(Alignment::Center)
             .spacing(space::XS),
@@ -1750,6 +1821,57 @@ fn files_section_parts<'a>(
         },
     }
 }
+
+/// A Files row's Git status: the mark and color Changes gives the file, or for
+/// a folder a dot in the color of what it holds. Changes tells an added file
+/// from an untracked one by the section it is in, which the tree lacks, so
+/// here the added one has its letter.
+fn tree_git_mark<'a>(status: TreeGitStatus, directory: bool) -> Element<'a, SidebarAction> {
+    let tone = status.tone();
+    let mark: Element<'a, SidebarAction> = if directory {
+        widget::container(widget::Space::new())
+            .width(FOLDER_MARK_SIZE)
+            .height(FOLDER_MARK_SIZE)
+            .class(theme::Container::custom(move |theme| {
+                let cosmic = theme.cosmic();
+                let color: cosmic::iced::Color = match tone {
+                    BadgeTone::Success => cosmic.success.base.into(),
+                    BadgeTone::Warning => cosmic.warning.base.into(),
+                    BadgeTone::Danger => cosmic.destructive.base.into(),
+                    BadgeTone::Neutral => design::muted_icon_color(theme),
+                };
+                cosmic::iced::widget::container::Style {
+                    background: Some(cosmic::iced::Background::Color(color)),
+                    border: cosmic::iced::Border {
+                        radius: (FOLDER_MARK_SIZE / 2.0).into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            }))
+            .into()
+    } else {
+        match status {
+            TreeGitStatus::Untracked => super::chrome::toned_icon(Icon::AddedFile, tone),
+            TreeGitStatus::Modified => semantic_caption("M", tone),
+            TreeGitStatus::TypeChanged => semantic_caption("T", tone),
+            TreeGitStatus::Renamed => semantic_caption("R", tone),
+            TreeGitStatus::Copied => semantic_caption("C", tone),
+            TreeGitStatus::Added => semantic_caption("A", tone),
+            TreeGitStatus::Deleted => semantic_caption("D", tone),
+            TreeGitStatus::Conflicted => semantic_caption("U", tone),
+        }
+    };
+    crate::interaction::tooltip(
+        // As tall as the row, so its meaning isn't hidden behind a tiny dot.
+        widget::container(mark)
+            .center_x(Length::Fixed(ROW_ICON_WIDTH))
+            .center_y(Length::Fixed(PANEL_ROW_HEIGHT)),
+        crate::interaction::TipBody::Text(status.describe(directory).into()),
+    )
+}
+
+const FOLDER_MARK_SIZE: f32 = 6.0;
 
 /// What the search can say about its results, beside the filter.
 fn search_notice(
@@ -3915,7 +4037,7 @@ pub fn discard_confirmation_dialog(
     }
     if untracked > 0 {
         detail.push(format!(
-            "{untracked} untracked {} will be deleted from the worktree",
+            "{untracked} untracked {} will be removed from the worktree",
             if untracked == 1 { "file" } else { "files" }
         ));
     }
@@ -3926,7 +4048,7 @@ pub fn discard_confirmation_dialog(
             design::body(detail.join(". "))
                 .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                 .into(),
-            design::caption("Discarded work is not recoverable from Git.").into(),
+            design::caption("You can undo this from the Changes panel.").into(),
         ])
         .spacing(space::M),
         crate::dialog_ui::confirmation_actions(

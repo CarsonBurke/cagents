@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::{forge, scan, store::Ticket};
+use super::{forge, scan, sizes::Sizes, store::Ticket};
 use crate::{
     agent::{ActivityState, Provider},
     model::TerminalId,
@@ -39,6 +39,8 @@ pub(super) struct Context<'a> {
     pub stale_after_days: u16,
     pub pins: &'a BTreeMap<(PathBuf, String), Column>,
     pub session_activity: &'a HashMap<PathBuf, u64>,
+    /// How much the branches measured so far would land.
+    pub sizes: &'a Sizes,
     pub sessions: &'a [LiveSession],
     pub tickets: &'a BTreeMap<String, Ticket>,
     pub linear_unavailable: Option<&'a str>,
@@ -138,6 +140,9 @@ fn project_items(
         derived: Column::InProgress,
         pinned: false,
         head_comparison: None,
+        subject: None,
+        summary: None,
+        size: None,
     };
 
     if let Some(local) = project.local {
@@ -186,9 +191,13 @@ fn project_items(
             item.comparison = worktree.comparison.clone();
             item.dirty = worktree.dirty.clone();
             item.error = worktree.error.clone();
-            item.pull_request = worktree.branch.as_deref().and_then(|branch| {
-                pull_request_for(project, local, branch, worktree.head.as_ref())
-            });
+            let (pull_request, summary) = worktree
+                .branch
+                .as_deref()
+                .and_then(|branch| pull_request_for(project, local, branch, worktree.head.as_ref()))
+                .unzip();
+            item.pull_request = pull_request;
+            describe(&mut item, local, summary.flatten(), context.sizes);
             item.head_comparison =
                 head_comparison(local, item.head.as_ref(), item.pull_request.as_ref());
             item.linear = match &worktree.link {
@@ -237,7 +246,8 @@ fn project_items(
                 oid: branch.oid.clone(),
                 committed_at_unix_ms: branch.committed_at_unix_ms,
             };
-            let pull_request = pull_request_for(project, local, name, Some(&head));
+            let (pull_request, summary) =
+                pull_request_for(project, local, name, Some(&head)).unzip();
             let keep = pull_request.as_ref().is_some_and(|pull_request| {
                 pull_request.state == PullRequestState::Open
                     || (pull_request.state == PullRequestState::Closed && pull_request.draft)
@@ -253,6 +263,7 @@ fn project_items(
             item.comparison = branch.comparison.clone();
             item.head = Some(head);
             item.pull_request = pull_request;
+            describe(&mut item, local, summary.flatten(), context.sizes);
             item.head_comparison =
                 head_comparison(local, item.head.as_ref(), item.pull_request.as_ref());
             item.linear = branch_ticket(name, context.tickets);
@@ -292,6 +303,7 @@ fn project_items(
                 Some(crate::work::branch_display(&crate::work::branch_name(name))),
             );
             item.pull_request = Some(board_pull_request(project, snapshot, pull_request, false));
+            item.summary = pull_request.summary.clone();
             item.linear = branch_ticket(name, context.tickets);
             item.last_activity = pull_request_activity(item.pull_request.as_ref());
             let pinned = pin(&item.key);
@@ -307,12 +319,22 @@ fn project_items(
     items
 }
 
+/// Says what `item` does and how much it would land, from the commits it adds
+/// to the default branch. `summary` is what its pull request says of it.
+fn describe(item: &mut Item, local: &scan::Local, summary: Option<String>, sizes: &Sizes) {
+    let own = item.head.as_ref().and_then(|head| local.own.of(&head.oid));
+    item.subject = own.and_then(|own| own.subject.clone());
+    item.summary = summary.or_else(|| own?.summary.clone());
+    item.size = own.and_then(|own| sizes.get(&own.span)?.size());
+}
+
+/// The pull request of `branch`, with the first sentence of its description.
 fn pull_request_for(
     project: &ProjectView<'_>,
     local: &scan::Local,
     branch: &str,
     head: Option<&Head>,
-) -> Option<PullRequest> {
+) -> Option<(PullRequest, Option<String>)> {
     let name = crate::work::branch_name(branch);
     let branch = name.to_str()?;
     let oid = head.map(|head| head.oid.as_str());
@@ -326,11 +348,9 @@ fn pull_request_for(
                 .copied()
                 .unwrap_or(false)
     });
-    Some(board_pull_request(
-        project,
-        snapshot,
-        pull_request,
-        contains,
+    Some((
+        board_pull_request(project, snapshot, pull_request, contains),
+        pull_request.summary.clone(),
     ))
 }
 
@@ -379,9 +399,8 @@ fn head_comparison(
 
 /// A card with no local activity at all is dated by its pull request.
 fn pull_request_activity(pull_request: Option<&PullRequest>) -> Option<Activity> {
-    let updated = pull_request?.updated_at.parse::<jiff::Timestamp>().ok()?;
     Some(Activity {
-        at_unix_ms: u64::try_from(updated.as_millisecond()).ok()?,
+        at_unix_ms: pull_request?.updated_at_unix_ms()?,
         source: ActivitySource::PullRequest,
     })
 }
@@ -424,8 +443,12 @@ fn short_ref(refname: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{
+        own::{Commit, OwnCommits},
+        sizes::Measured,
+    };
     use super::*;
-    use crate::work::{Checks, Review};
+    use crate::work::{Checks, Review, Size};
     use crate::{github::GitHubRepoKey, work::Comparison};
 
     #[test]
@@ -513,6 +536,7 @@ mod tests {
         snapshot: forge::Snapshot,
         pins: BTreeMap<(PathBuf, String), Column>,
         activity: HashMap<PathBuf, u64>,
+        sizes: Sizes,
         sessions: Vec<LiveSession>,
     }
 
@@ -536,6 +560,7 @@ mod tests {
                     stale_after_days: 7,
                     pins: &self.pins,
                     session_activity: &self.activity,
+                    sizes: &self.sizes,
                     sessions: &self.sessions,
                     tickets: &BTreeMap::new(),
                     linear_unavailable: None,
@@ -617,6 +642,7 @@ mod tests {
             ]),
             pins: BTreeMap::new(),
             activity: HashMap::new(),
+            sizes: Sizes::new(),
             sessions: Vec::new(),
         }
     }
@@ -648,6 +674,87 @@ mod tests {
             "no worktree and no pull request"
         );
         assert_eq!(board.projects[0].name, "repo");
+    }
+
+    #[test]
+    fn a_card_says_what_it_does_in_the_best_words_there_are() {
+        let mut fixture = fixture();
+        fixture
+            .local
+            .worktrees
+            .push(worktree("/repo/.worktrees/unsent", Some("unsent"), false));
+        let heads = ["feature-oid", "landed-oid", "unsent-oid"];
+        fixture.local.own = OwnCommits::read(
+            None,
+            "main-oid",
+            heads.map(|head| (head, true)).into(),
+            |heads| {
+                Ok::<_, String>(
+                    heads
+                        .iter()
+                        .map(|head| {
+                            let commit = Commit {
+                                parents: vec!["main-oid".into()],
+                                subject: format!("Commit {head}"),
+                                summary: Some(format!("Why {head}.")),
+                            };
+                            ((*head).to_owned(), commit)
+                        })
+                        .collect(),
+                )
+            },
+        );
+        let said = |fixture: &Fixture, branch: &str| {
+            let board = fixture.board();
+            let item = board
+                .items
+                .iter()
+                .find(|item| item.branch.as_deref() == Some(branch))
+                .unwrap();
+            (
+                item.title().into_owned(),
+                item.summary.clone(),
+                item.size().map(|size| size.additions),
+            )
+        };
+        let words = |title: &str, summary: Option<&str>, additions| {
+            (title.to_owned(), summary.map(str::to_owned), additions)
+        };
+
+        // A branch nobody opened a pull request for goes by its first commit,
+        // and shows its size once that has been measured.
+        let unsent = words("Commit unsent-oid", Some("Why unsent-oid."), None);
+        assert_eq!(said(&fixture, "unsent"), unsent);
+        let span = |fixture: &Fixture, head| fixture.local.own.of(head).unwrap().span.clone();
+        for (head, additions) in [("unsent-oid", 12), ("feature-oid", 34)] {
+            let size = Size {
+                additions,
+                ..Size::default()
+            };
+            let span = span(&fixture, head);
+            fixture.sizes.insert(span, Measured::Size(size));
+        }
+        assert_eq!(said(&fixture, "unsent").2, Some(12));
+        // One Git could not measure goes without.
+        let span = span(&fixture, "landed-oid");
+        fixture.sizes.insert(span, Measured::Impossible);
+        assert_eq!(said(&fixture, "landed").2, None);
+
+        // A pull request speaks for its branch, and what it leaves out its
+        // commits still say.
+        let commits_say = words("Seven", Some("Why feature-oid."), Some(34));
+        assert_eq!(said(&fixture, "feature"), commits_say);
+        let listed = &mut fixture.snapshot.pull_requests[0];
+        listed.summary = Some("What seven does.".into());
+        (listed.additions, listed.deletions, listed.changed_files) = (Some(5), Some(6), Some(7));
+        let it_says = words("Seven", Some("What seven does."), Some(5));
+        assert_eq!(said(&fixture, "feature"), it_says);
+
+        // One whose branch is only on GitHub has nothing else to say.
+        assert_eq!(said(&fixture, "remote-only"), words("Seven", None, None));
+        fixture.snapshot.pull_requests[4].summary = Some("What ten does.".into());
+        let remote = words("Seven", Some("What ten does."), None);
+        assert_eq!(said(&fixture, "remote-only"), remote);
     }
 
     #[test]

@@ -114,7 +114,13 @@ pub(super) struct BrowserRuntime {
     pub(super) ime: Option<InputMethodState>,
     pub(super) lifecycle: BrowserLifecycle,
     pub(super) address: BrowserAddress,
-    pub(super) address_focused: bool,
+    /// Which of the pane's own controls has the keyboard, or `None` while its
+    /// page may take the typing. What moves the keyboard says so here at
+    /// once, and [`browser_view::reports_typing`] corrects it with what the
+    /// toolbar finds focused.
+    ///
+    /// [`browser_view::reports_typing`]: super::browser_view::reports_typing
+    pub(super) typing: Option<ChromeControl>,
     pub(super) address_error: bool,
     /// The pointer's shape over the page, from engines that report it.
     pub(super) cursor: Option<cosmic::iced::mouse::Interaction>,
@@ -122,12 +128,32 @@ pub(super) struct BrowserRuntime {
     /// A page the browser loaded and couldn't show, such as a PDF, which the
     /// pane shows in its place.
     pub(super) document: Option<Box<browser_document::BrowserDocument>>,
+    /// The find bar, while it is open over the page.
+    pub(super) find: Option<super::browser_view::Find>,
+    /// The dialog the page waits on.
+    pub(super) dialog: Option<super::browser_dialog::Asked>,
+    /// How large the page shows, in percent of its own size.
+    pub(super) zoom: u32,
     /// The agent profile the page runs in, or `None` for the person's.
     pub(super) profile: Option<crate::browser::Profile>,
     /// Its agent controls it, as the engine was last told.
     pub(super) driven: bool,
     /// An agent's DevTools connection is on the page now.
     pub(super) agent_connected: bool,
+    /// The pane whose page opened this one's as a window.
+    pub(super) opener: Option<CardId>,
+}
+
+/// A control of a browser pane's toolbar or find bar.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChromeControl {
+    /// The address field.
+    Address,
+    /// The find bar's field.
+    Find,
+    /// Any other, such as a button reached with Tab.
+    Other,
 }
 
 pub(super) enum CardRuntime {
@@ -380,27 +406,32 @@ impl PullRequestPane {
     }
 }
 
-/// Whether a pull request card `width` wide hides its side panel: the
-/// person's choice, or else whether a narrow card needs the room for a file's
-/// diff. Until a file is chosen the panel holds what to choose from, the
-/// pull requests or the review's files, and the rest of the card is empty, so
-/// it is never folded away unasked.
-pub(super) fn review_files_collapsed(pane: &PullRequestPane, width: f32) -> bool {
-    pane.file_panel_collapsed
-        .unwrap_or(width < 640.0 && pane.review.selected().is_some())
+/// Whether a pull request card is too narrow to show its side panel beside
+/// what is being read.
+pub(super) fn narrow_review(width: f32) -> bool {
+    width < 640.0
 }
 
-/// What a pull request pane with no file selected says in place of the
-/// diff, and the page it offers. With `explain`, a pane that can't list pull
-/// requests says why here, since the side panel that says so is folded away.
-/// Without a stated reason (a restored pane whose source is still being
-/// found) it keeps the ordinary prompt.
+/// Whether a pull request card `width` wide hides its side panel: the
+/// person's choice, or else whether a narrow card needs the room for the
+/// pull request's description or a file's diff. Until one is chosen the panel
+/// holds the pull requests to choose from, and the rest of the card is empty,
+/// so it is never folded away unasked.
+pub(super) fn review_files_collapsed(pane: &PullRequestPane, width: f32) -> bool {
+    pane.file_panel_collapsed
+        .unwrap_or(narrow_review(width) && pane.review.is_open())
+}
+
+/// What a pull request pane with no review open says in place of one, and
+/// the page it offers. With `explain`, a pane that can't list pull requests
+/// says why here, since the side panel that says so is folded away. Without
+/// a stated reason (a restored pane whose source is still being found) it
+/// keeps the ordinary prompt.
 pub(super) fn review_placeholder(
     review: &pull_request_review::State,
     explain: bool,
 ) -> (&str, Option<&Url>) {
     match review.unavailable() {
-        _ if review.is_open() => ("Select a file", None),
         (Some(reason), link) if explain && review.source().is_none() => (reason, link),
         _ => ("Select a pull request", None),
     }

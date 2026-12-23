@@ -5,6 +5,31 @@ use crate::app::tests::context_inspector_test_app;
 const NOW: Millis = 1_790_000_000_000;
 
 #[test]
+fn accounts_that_share_a_home_each_get_its_models() {
+    let provider = Provider::Claude;
+    let system = Account::system(provider).id();
+    let managed = Account::managed(provider, uuid::Uuid::from_u128(1), "/shared".into()).id();
+    let listed = CatalogObservation::from(crate::account::cache::Catalog {
+        models: Vec::new(),
+        observed_at: 10,
+        default_model: None,
+        reasoning_defaults: Default::default(),
+    });
+    let cached = BTreeMap::from([("claude:/shared".to_owned(), listed.clone())]);
+    let catalogs = account_catalogs(
+        &cached,
+        [
+            (provider, system.clone(), Some("claude:/shared")),
+            (provider, managed.clone(), Some("claude:/shared")),
+        ],
+    );
+    assert_eq!(
+        catalogs[&provider],
+        BTreeMap::from([(system, listed.clone()), (managed, listed)])
+    );
+}
+
+#[test]
 fn hidden_explicit_account_policy_waits_for_the_authoritative_startup_read() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::at(directory.path());
@@ -49,6 +74,7 @@ fn hidden_explicit_account_policy_waits_for_the_authoritative_startup_read() {
                 })
                 .collect(),
             catalogs: BTreeMap::new(),
+            account_catalogs: BTreeMap::new(),
             installed: BTreeMap::new(),
             provisional: false,
         })))),
@@ -302,6 +328,7 @@ fn a_successful_empty_registry_read_releases_normal_automatic_probes() {
             registry: Ok(registry),
             restored: Vec::new(),
             catalogs: BTreeMap::new(),
+            account_catalogs: BTreeMap::new(),
             installed: BTreeMap::new(),
             provisional: false,
         })))),
@@ -355,6 +382,7 @@ fn a_startup_read_finishing_after_newer_discovery_still_releases_probes() {
             registry: Ok(store.load().unwrap()),
             restored: Vec::new(),
             catalogs: BTreeMap::new(),
+            account_catalogs: BTreeMap::new(),
             installed: BTreeMap::new(),
             provisional: false,
         })))),
@@ -387,6 +415,7 @@ fn failed_initial_registry_reads_stay_unready_until_a_successful_retry() {
             registry: Err("registry unreadable".into()),
             restored: Vec::new(),
             catalogs: BTreeMap::new(),
+            account_catalogs: BTreeMap::new(),
             installed: BTreeMap::new(),
             provisional: false,
         })))),
@@ -570,7 +599,7 @@ fn provider_status_does_not_treat_retained_signed_out_identity_as_available() {
 }
 
 #[test]
-fn automatic_defaults_use_a_fresh_signed_in_plan_and_explicit_defaults_pin() {
+fn new_work_leaves_an_account_that_is_signed_out_for_a_fresh_signed_in_plan() {
     let mut app = context_inspector_test_app(false);
     let system = Account::system(Provider::Codex);
     let managed = app.account_ui.add_managed_fixture(Provider::Codex, 101);
@@ -603,8 +632,9 @@ fn automatic_defaults_use_a_fresh_signed_in_plan_and_explicit_defaults_pin() {
         now,
     ));
     assert_eq!(app.default_account(Provider::Codex).id(), managed);
+    // The reader's default comes first, and is left just the same.
     app.account_ui.registry.set_default(&system);
-    assert_eq!(app.default_account(Provider::Codex), system);
+    assert_eq!(app.default_account(Provider::Codex).id(), managed);
     app.account_ui.registry.set_automatic(Provider::Codex);
     app.account_ui
         .account_mut(&managed)
@@ -617,9 +647,8 @@ fn automatic_defaults_use_a_fresh_signed_in_plan_and_explicit_defaults_pin() {
     assert_eq!(app.default_account(Provider::Codex), system);
 }
 
-/// The status bar reports the account new conversations use: in
-/// Automatic mode, the signed-in plan they switch to while the default
-/// is signed out; once an account is pinned, that one, whatever it says.
+/// The status bar reports the account new conversations use: the default,
+/// or while it is signed out, the signed-in plan they start on instead.
 #[test]
 fn the_status_bar_reports_the_account_new_work_uses() {
     let mut app = context_inspector_test_app(false);
@@ -657,6 +686,16 @@ fn the_status_bar_reports_the_account_new_work_uses() {
     ));
     assert_eq!(lead(&app), (managed.clone(), 1));
     app.account_ui.registry.set_default(&system);
+    assert_eq!(lead(&app), (managed.clone(), 1));
+    // Signed in again, the default leads again.
+    app.account_ui
+        .account_mut(&system.id())
+        .unwrap()
+        .usage_for_test()
+        .snapshot = Some(account::codex::parse_rate_limits(
+        &serde_json::json!({"ordinaryUsageAllowed": true}),
+        now,
+    ));
     assert_eq!(lead(&app), (system.id(), 1));
 }
 

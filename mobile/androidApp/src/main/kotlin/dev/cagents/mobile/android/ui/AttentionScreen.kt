@@ -41,7 +41,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -63,6 +66,7 @@ import dev.cagents.mobile.client.AgentAlerts
 import dev.cagents.mobile.client.Ask
 import dev.cagents.mobile.client.AttentionAside
 import dev.cagents.mobile.client.AttentionEntry
+import dev.cagents.mobile.client.ChannelPlace
 import dev.cagents.mobile.protocol.QuickAnswer
 import dev.cagents.mobile.protocol.Surface as SessionSurface
 import kotlin.time.TimeSource
@@ -77,6 +81,8 @@ fun AttentionScreen(
     snackbar: SnackbarHostState,
     selected: String?,
     onOpen: (String) -> Unit,
+    /** Opens a channel a chat was just started in, by its [ChannelPlace] key. */
+    onOpenChannel: (place: String) -> Unit,
     onSettings: () -> Unit,
 ) {
     val shown by vm.attention.collectAsStateWithLifecycle()
@@ -84,7 +90,15 @@ fun AttentionScreen(
     val now = rememberNow()
     val answering by vm.answering.collectAsStateWithLifecycle()
     val deciding by vm.deciding.collectAsStateWithLifecycle()
-    DestinationScaffold("Attention", vm, snackbar, onSettings) { remote, padding ->
+    val link by vm.link.collectAsStateWithLifecycle()
+    var newWork by rememberSaveable(stateSaver = NewWorkTarget.Saver) { mutableStateOf<NewWorkTarget?>(null) }
+    newWork?.let { target ->
+        NewWorkSheet(vm, target, onStarted = { onOpenChannel(ChannelPlace.channelKey(it.channel)) }, onDismiss = { newWork = null })
+    }
+    DestinationScaffold(
+        "Attention", vm, snackbar, onSettings,
+        onNewChat = ({ newWork = NewWorkTarget.of(vm.projectToStartIn()) }).takeIf { link.canStartChat },
+    ) { remote, padding ->
         // Showing, the news in it is seen, and so is news that arrives while
         // it shows; but not while a conversation opened from it holds the
         // person's eye beside it, as on a tablet.
@@ -117,7 +131,7 @@ fun AttentionScreen(
             val list = rememberLazyListState()
             LazyColumn(
                 state = list,
-                contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding() + 16.dp),
+                contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding() + if (link.canStartChat) NewChatRoom else 16.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
                 section(list, shown.computerChanges, vm::alertSeen, "Needs you", inbox.needsYou, channels, selected, now, live = remote.live, answering, acts, onClearAll = null)

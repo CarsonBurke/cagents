@@ -1008,8 +1008,10 @@ class StandInHost(unittest.TestCase):
         """))
         (self.crate / "src/main.rs").write_text('fn main() { println!("probe"); }\n')
         (self.crate / ".gitignore").write_text("/target\n")
-        # A host's default toolchain may predate CARGO_BUILD_BUILD_DIR.
-        shutil.copy2(ROOT / "rust-toolchain.toml", self.crate)
+        # A host's default toolchain may predate CARGO_BUILD_BUILD_DIR. Only
+        # its channel: the stand-in host's rustup would download a component
+        # that is missing into the toolchain other tests are using.
+        (self.crate / "rust-toolchain.toml").write_text(f'[toolchain]\nchannel = "{TOOLCHAIN}"\n')
         self.scope.run(["git", "init", "-q"], cwd=self.crate, check=True)
         home = Path.home()
         # rustup's proxies, which find the toolchains through RUSTUP_HOME.
@@ -2325,13 +2327,15 @@ fn bounded_allocation() {
         self.assertTrue((slots / "slot-1/src/src/main.rs").exists())
 
     def test_a_build_of_a_running_train_says_so_to_the_build_host(self):
-        merge_train = script_loader.load_repo_script(ROOT, "scripts/merge-train", name="merge_train",
-                                                     register=False)
         for command in (["add", "--all"],
                         ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "crate"],
                         ["worktree", "add", "-q", "--detach", ".worktrees/merge-train"]):
             self.scope.run(["git", *command], cwd=self.crate, check=True)
-        with merge_train.only_train(self.crate / ".git/merge-train"):
+        # As a running train does; tests/merge_train.py checks that with the train's own lock.
+        held = self.crate / ".git/merge-train/lock"
+        held.parent.mkdir()
+        with open(held, "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
             for checkout in (self.crate / ".worktrees/merge-train", self.crate):
                 result = self.scope.run([str(self.gate), "check"], cwd=checkout, env=self.remote_env(),
                                         capture_output=True, text=True, timeout=60)
@@ -2756,6 +2760,9 @@ class RemoteRun(unittest.TestCase):
             cargo.write_text(f"#!/bin/sh\ntest \"$1\" = metadata\necho >>'{described}'\n"
                              f"printf '%s\\n' '{json.dumps(metadata)}'\n")
             cargo.chmod(0o755)
+            # The description depends on these homes, which others change.
+            homes = {"HOME": scope.name, "CARGO_HOME": str(Path(scope.name, "cargo-home")),
+                     "RUSTUP_HOME": str(Path(scope.name, "rustup-home"))}
             host = ("import json, os\n"
                     f"assert os.environ['CAGENTS_BUILD_OFFLOAD_BUILD_DIR'] == {str(target)!r}\n"
                     "assert json.loads(os.environ['CAGENTS_BUILD_OFFLOAD_WORKSPACE_DIRS']) == "
@@ -2764,7 +2771,7 @@ class RemoteRun(unittest.TestCase):
             def run(manifests, environment=None):
                 agent = self.agent(scope, "run", str(slot), ".", str(cargo), "check",
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                request = {"environment": environment or {}, "tools": {"build-host": host},
+                request = {"environment": homes | (environment or {}), "tools": {"build-host": host},
                            "metadata": [[], []], "manifests": manifests, "report_directories": True}
                 agent.stdin.write(json.dumps(request).encode() + b"\n")
                 agent.stdin.flush()
@@ -3746,23 +3753,6 @@ class RemoteRun(unittest.TestCase):
             self.assertLess(train.since, short.since)
             for one in (long, short, train):
                 one.step_out()
-
-    def test_only_a_build_of_a_running_train_is_one(self):
-        merge_train = script_loader.load_repo_script(ROOT, "scripts/merge-train", name="merge_train",
-                                                     register=False)
-        with tempfile.TemporaryDirectory() as root:
-            root = os.path.realpath(root)
-            common, own = Path(root, ".git"), os.path.join(root, ".worktrees/merge-train")
-            common.mkdir()
-            os.makedirs(own)
-            build = offload.Offload("stand-in", None, {})
-            self.assertFalse(build.in_train(own))
-            build.common_directory = str(common)
-            self.assertFalse(build.in_train(own))
-            with merge_train.only_train(common / "merge-train"):
-                self.assertTrue(build.in_train(own))
-                self.assertFalse(build.in_train(root))
-            self.assertFalse(build.in_train(own))
 
     def places(self):
         """The agent's Place."""

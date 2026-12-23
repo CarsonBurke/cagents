@@ -83,6 +83,11 @@ const EXIT_READS: usize = 2;
 /// only slower.
 const UNSETTLED_PASSES: usize = 8;
 
+/// How many walks may look for a running family that holds still for two of
+/// them. One that keeps changing, or that the deadline leaves no time to walk
+/// again, is reported as last seen.
+const OBSERVED_WALKS: usize = 5;
+
 /// Why a pass gave up after `UNSETTLED_PASSES`.
 const UNSETTLED: &str = "the terminal's process tree kept changing";
 
@@ -1058,12 +1063,12 @@ fn capture_orphaned_family(
     }
 }
 
-/// The root's family, its root first, as one walk of its holder's tree
-/// finds it while it runs, or `None` when the census has to tell. It admits
-/// what a capture stops: the root's session, and every descendant of a
-/// member, walking young foreign session leaders for the members below them.
-/// Nothing is stopped, so a member can fork or leave during the walk: this
-/// predicts what a capture finds, reading only the family.
+/// The root's family, its root first, as its holder's tree shows it while it
+/// runs, or `None` when the census has to tell. It admits what a capture
+/// stops: the root's session, and every descendant of a member, walking young
+/// foreign session leaders for the members below them. Nothing is stopped, so
+/// a member can fork or leave at any time: this predicts what a capture
+/// finds, reading only the family.
 pub(super) fn observe(
     root: &CloseProcess,
     holder: &FamilyReaper,
@@ -1076,7 +1081,42 @@ pub(super) fn observe(
     observe_with(&procfs, root, holder.pid, this_daemon(), deadline)
 }
 
+/// Walks until two walks in a row find the same family. When a member exits,
+/// its children move to the holder, whose list the walk has already read, and
+/// the walk can miss them without meeting anything out of place. The next one
+/// finds them there.
 fn observe_with(
+    procfs: &impl Procfs,
+    root: &CloseProcess,
+    holder_pid: libc::pid_t,
+    daemon: libc::pid_t,
+    deadline: Instant,
+) -> Result<Option<Vec<CloseProcess>>, String> {
+    let walk = || observe_once(procfs, root, holder_pid, daemon, deadline);
+    let Some(mut family) = walk()? else {
+        return Ok(None);
+    };
+    for _ in 1..OBSERVED_WALKS {
+        let again = match walk() {
+            Ok(Some(again)) => again,
+            Ok(None) => return Ok(None),
+            Err(_) if Instant::now() >= deadline => break,
+            Err(error) => return Err(error),
+        };
+        let settled = again.len() == family.len()
+            && again
+                .iter()
+                .zip(&family)
+                .all(|(again, before)| same_identity(again, before));
+        family = again;
+        if settled {
+            break;
+        }
+    }
+    Ok(Some(family))
+}
+
+fn observe_once(
     procfs: &impl Procfs,
     root: &CloseProcess,
     holder_pid: libc::pid_t,
@@ -2306,6 +2346,38 @@ mod tests {
             Ok(Some(SessionStatus::Empty))
         ));
         assert!(read_process(escaped).is_ok_and(|process| process.state != b'Z'));
+    }
+
+    #[test]
+    fn observe_finds_an_orphan_adopted_during_the_walk() {
+        const SUBSHELL: libc::pid_t = 300;
+        const ORPHAN: libc::pid_t = 301;
+        const JOB: libc::pid_t = 302;
+        // The subshell exits once the holder's list was read: before the
+        // root's list is, before its own stat is, or before its lists are.
+        for read in [
+            format!("children {HOLDER}/{HOLDER}"),
+            format!("children {ROOT}/{ROOT}"),
+            format!("stat {SUBSHELL}"),
+        ] {
+            let fake = Fake::terminal();
+            fake.add(SUBSHELL, ROOT, ROOT, ROOT_START + 1, b'S');
+            fake.add(ORPHAN, SUBSHELL, ROOT, ROOT_START + 2, b'S');
+            fake.add(JOB, ROOT, ROOT, ROOT_START + 3, b'S');
+            let root = fake.stat(ROOT).unwrap();
+            fake.after(&read, |processes| {
+                move_child(processes, ORPHAN, HOLDER);
+                processes.remove(&SUBSHELL).unwrap();
+                let shell = processes.get_mut(&ROOT).unwrap();
+                shell.threads[0].children.retain(|&pid| pid != SUBSHELL);
+            });
+            let family = observe_with(&fake, &root, HOLDER, DAEMON, deadline())
+                .unwrap()
+                .expect("holder tree observed");
+            let mut pids: Vec<_> = family.iter().map(|process| process.pid).collect();
+            pids.sort_unstable();
+            assert_eq!(pids, [ROOT, ORPHAN, JOB], "exiting after {read}");
+        }
     }
 
     #[test]

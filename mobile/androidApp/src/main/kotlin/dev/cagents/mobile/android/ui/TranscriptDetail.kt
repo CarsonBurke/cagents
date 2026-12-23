@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
@@ -48,11 +49,13 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
@@ -222,10 +225,11 @@ internal fun TranscriptDetailDialog(
  * Saved output or a patch, a line each, kept as written: the whole scrolls
  * sideways together, as a code view does, so long lines never wrap, and
  * only the lines on screen are laid out. A patch, which has [headers] for
- * its lines, takes its colours.
+ * its lines, takes its colours. [onEnd] is told as the last lines near, to
+ * bring more.
  */
 @Composable
-private fun DetailLines(text: List<String>, headers: BooleanArray?) {
+internal fun DetailLines(text: List<String>, headers: BooleanArray?, onEnd: (() -> Unit)? = null) {
     val patch = headers != null
     // Tabs as four columns, and a line past what a layout can be as wide as
     // split over several, so every line's width is its length in advances;
@@ -255,11 +259,20 @@ private fun DetailLines(text: List<String>, headers: BooleanArray?) {
         measurer.measure("0000000000", TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp)).size.width / 10f
     }
     val widest = remember(lines) { lines.maxOfOrNull { it.length } ?: 0 }
+    val list = rememberLazyListState()
+    if (onEnd != null) {
+        val near by remember(list) {
+            derivedStateOf { list.layoutInfo.let { info -> (info.visibleItemsInfo.lastOrNull()?.index ?: 0) >= info.totalItemsCount - NEAR_END } }
+        }
+        val latest by rememberUpdatedState(onEnd)
+        LaunchedEffect(near, lines.size) { if (near) latest() }
+    }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val width = maxOf(maxWidth, with(density) { (advance * widest).toDp() } + 48.dp)
         SelectionContainer {
             LazyColumn(
                 Modifier.fillMaxSize().horizontalScroll(horizontal).width(width),
+                state = list,
                 contentPadding = PaddingValues(vertical = 8.dp),
             ) {
                 items(lines.size) { index ->
@@ -347,6 +360,9 @@ internal fun patchHeaders(lines: List<String>, withinHunk: Boolean = false): Boo
 }
 
 private val HUNK = Regex("""^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@""")
+
+/** How many lines from the end more are asked for. */
+private const val NEAR_END = 60
 
 /** The longest line the detail lays out as one; longer ones continue on the next. */
 private const val DETAIL_LINE_MAX = 2000

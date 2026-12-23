@@ -310,6 +310,23 @@ fn the_fixture_forge_answers_with_a_seeded_pull_request() {
         .to_string(),
     )
     .unwrap();
+    // With checks, the same request lists each of them, however many.
+    std::fs::write(&forge.seed, matrix.to_string()).unwrap();
+    let (numbered, failure) =
+        service.view_numbered_with_checks(&key, &[7, 8, 9], Duration::from_secs(30), &cancellation);
+    assert!(failure.is_none(), "{failure:?}");
+    let [
+        Numbered::PullRequest(worked_on),
+        Numbered::Missing,
+        Numbered::Issue(_),
+    ] = &numbered[..]
+    else {
+        panic!("{numbered:?}");
+    };
+    let checks = worked_on.check_summaries();
+    assert_eq!(checks.len(), 230);
+    assert_eq!(checks[170].state.0, "FAILURE");
+    std::fs::write(&forge.seed, seeded_checks.to_string()).unwrap();
     let (numbered, failure) =
         service.view_numbered(&key, &[7, 8, 9], Duration::from_secs(30), &cancellation);
     assert!(failure.is_none(), "{failure:?}");

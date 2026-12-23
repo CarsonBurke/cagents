@@ -34,15 +34,14 @@ restart the UI while your agents keep working.
 
 - **Several accounts per provider.** Add each Claude Code and Codex login, see
   how much of every allowance is left and when one will run out, and choose an
-  account per conversation or let Automatic move to another plan when one runs
-  out.
+  account per conversation or let work move to another plan when one runs out.
 - **Terminal or native chat.** Switch a supported agent session between a real
   terminal and a native chat view of the same conversation. Speak messages with
   local, on-device [dictation](docs/user-guide.md#dictation) (`Ctrl+Shift+Space`
   on Linux, `Cmd+Shift+Space` on macOS) powered by `cagents-dictate`.
 - **Parallel worktrees and candidates.** Create a worktree from a branch name or
   Linear issue. See which agents are working, waiting, or have unread output,
-  and review work agents file for review in
+  and go through every branch and pull request they leave you in
   [Candidates](docs/user-guide.md#candidates) (`Ctrl+Shift+K` / `Cmd+Shift+K`).
 - **Review in place.** Read diffs, stage changes, commit, browse branch history,
   and review pull requests with GitHub's viewed marks kept in sync.
@@ -95,7 +94,9 @@ Applications on a Mac, or run:
 cagents ui
 ```
 
-Add a repository in **Projects**, select a worktree, and open a terminal with
+[Getting started](https://cagents.carsonburke.com/docs/getting-started/) goes from
+here to a first finished piece of work. In short: add a repository in
+**Projects**, select a worktree, and open a terminal with
 `Ctrl+Shift+T` on Linux or `Cmd+Shift+T` on a Mac. Start your agent there, or
 choose **New tab → New thread** for a native chat.
 
@@ -109,7 +110,7 @@ On a Mac, move between panes with `Cmd+Option+Left` and `Cmd+Option+Right`,
 change the focused pane's width with `Cmd+Option+R`, and fit the panes to the
 window with `Cmd+Option+Shift+R`. The command palette
 shows each action's shortcut, and the
-[user guide](https://cagents.carsonburke.com/docs/workspace/#navigation) covers the rest of the workspace
+[user guide](https://cagents.carsonburke.com/docs/shortcuts/) covers the rest of the workspace
 and its shortcuts.
 
 To inspect the daemon and its terminals:
@@ -148,8 +149,9 @@ options.
 The user documentation is at [cagents.carsonburke.com/docs](https://cagents.carsonburke.com/docs/), built from
 the guides in [`docs/`](docs/):
 
+- [Getting started](https://cagents.carsonburke.com/docs/getting-started/): from nothing to a first finished piece of work
 - [Installation](https://cagents.carsonburke.com/docs/installation/): packages, updates, and uninstalling
-- [The workspace](https://cagents.carsonburke.com/docs/workspace/), [native chat](https://cagents.carsonburke.com/docs/chat/), [review](https://cagents.carsonburke.com/docs/review/) and the [editor](https://cagents.carsonburke.com/docs/editor/)
+- [Projects and panes](https://cagents.carsonburke.com/docs/workspace/), [chats](https://cagents.carsonburke.com/docs/chat/), [review](https://cagents.carsonburke.com/docs/review/) and the [editor](https://cagents.carsonburke.com/docs/editor/)
 - [Configuration](https://cagents.carsonburke.com/docs/configuration/): settings and data locations
 - [Remote devices](https://cagents.carsonburke.com/docs/devices/): work on remote machines over SSH
 - [Command line](https://cagents.carsonburke.com/docs/cli/): hosted prompts, results, and messaging

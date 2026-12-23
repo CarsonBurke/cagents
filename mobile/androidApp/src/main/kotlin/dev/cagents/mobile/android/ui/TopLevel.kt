@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
@@ -22,6 +23,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -64,6 +66,8 @@ fun DestinationScaffold(
     vm: MainViewModel,
     snackbar: SnackbarHostState,
     onSettings: () -> Unit,
+    /** Starts a new chat, from a button over the content; null where none can start. */
+    onNewChat: (() -> Unit)? = null,
     content: @Composable (link: Link, padding: PaddingValues) -> Unit,
 ) {
     val remote by vm.link.collectAsStateWithLifecycle()
@@ -74,6 +78,17 @@ fun DestinationScaffold(
         Scaffold(
             modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
             snackbarHost = { SnackbarHost(snackbar) },
+            floatingActionButton = {
+                if (onNewChat != null) {
+                    ExtendedFloatingActionButton(
+                        text = { Text("New chat") },
+                        // The button leaves its text out of what it is called, so the icon says it.
+                        icon = { Icon(Icons.Outlined.Add, "New chat") },
+                        onClick = onNewChat,
+                        modifier = Modifier.clearOfSides(),
+                    )
+                }
+            },
             topBar = {
                 Column {
                     TopAppBar(
@@ -121,6 +136,12 @@ fun DestinationScaffold(
     }
 }
 
+/** Room at the end of a list for the button over it, so its last row can scroll clear. */
+internal val NewChatRoom = 88.dp
+
+/** Whether a new chat can start: the computer lets the phone start work, and has a project open. */
+internal val Link.canStartChat: Boolean get() = startWork && !projects.isNullOrEmpty()
+
 /** What a destination's frame and lists need of [RemoteState], and no more. */
 data class Link(
     val connection: ConnectionState,
@@ -137,6 +158,8 @@ data class Link(
     val startWork: Boolean,
     /** Whether the computer could start work but this phone's pairing doesn't allow it; pairing again does. */
     val startWorkWithheld: Boolean,
+    /** Whether the computer lists its work in progress. */
+    val work: Boolean,
 ) {
     constructor(remote: RemoteState) : this(
         remote.connection,
@@ -148,6 +171,7 @@ data class Link(
         remote.welcome?.host,
         remote.supports(Feature.StartWork) && remote.projects != null,
         remote.withholds(Feature.StartWork),
+        remote.supports(Feature.Work),
     )
 }
 

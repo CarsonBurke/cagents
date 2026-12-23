@@ -43,7 +43,9 @@ pub use list_navigation::{
 mod reveal_focus;
 pub use reveal_focus::{focus_group, reveal_focus};
 mod focus_fallback;
-pub use focus_fallback::{focus_fallbacks, region_focus_fallback};
+pub use focus_fallback::{Watch, focus_fallbacks, region_focus_fallback};
+mod focus_report;
+pub use focus_report::{FocusedControl, focus_reported};
 mod reveal_start;
 pub use reveal_start::reveal_start;
 mod keycap;
@@ -1070,6 +1072,19 @@ pub fn focus_stepped_last() -> bool {
 /// Shift of Shift+Tab, does not.
 pub fn continue_tab_from(control: Id) {
     TAB_START.set(Some(control));
+}
+
+/// Leaves the keyboard on `control`, which the person's press acted on or
+/// moved to. After a key, that focuses it. After the pointer, which draws
+/// no ring, nothing holds focus any more, and the next Tab goes on from it
+/// as with [`continue_tab_from`].
+pub fn leave_keyboard_on<T: Send + 'static>(control: Id) -> cosmic::iced::Task<T> {
+    if pointer_pressed_last() {
+        continue_tab_from(control);
+        cosmic::iced::advanced::widget::operate(operation::focusable::unfocus())
+    } else {
+        cosmic::iced::widget::operation::focus(control)
+    }
 }
 
 /// Counts the stops Tab visits, as [`operation::focusable::focus_next`]

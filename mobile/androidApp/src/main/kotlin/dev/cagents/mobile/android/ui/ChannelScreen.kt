@@ -2,7 +2,6 @@
 
 package dev.cagents.mobile.android.ui
 
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -13,24 +12,19 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import kotlinx.coroutines.flow.combine
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -42,14 +36,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.adaptive.currentWindowAdaptiveInfoV2
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -72,14 +63,10 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
@@ -90,7 +77,6 @@ import androidx.window.core.layout.WindowSizeClass
 import dev.cagents.mobile.client.ChannelPlace
 import dev.cagents.mobile.client.RowMark
 import dev.cagents.mobile.client.RowState
-import dev.cagents.mobile.client.TerminalView
 import dev.cagents.mobile.client.computerName
 import dev.cagents.mobile.client.pairAgainToStartWork
 import dev.cagents.mobile.client.place
@@ -122,6 +108,8 @@ fun ChannelScreen(
     onSettings: () -> Unit,
     /** The person settled on a tab; the route keeps it, for the list's selection and Back. */
     onShown: (session: String) -> Unit,
+    /** Opens a branch or pull request in progress, by its item. */
+    onOpenWork: (item: String) -> Unit,
     /** Opens the place on [session]'s tab, once it is open, as for an agent just started. */
     onOpenTab: (session: String) -> Unit,
 ) {
@@ -138,7 +126,7 @@ fun ChannelScreen(
     val computer = computerName(settings.name, link.host, settings.host).ifBlank { "your computer" }
     // A short window, as a phone on its side, keeps the chrome to a line each.
     val short = !currentWindowAdaptiveInfoV2().windowSizeClass.isHeightAtLeastBreakpoint(WindowSizeClass.HEIGHT_DP_MEDIUM_LOWER_BOUND)
-    val frame = PlaceFrame(vm, link, computer, snackbar, onBack, onSettings, onShown, short)
+    val frame = PlaceFrame(vm, link, computer, snackbar, onBack, onSettings, onShown, onOpenWork, short)
     // A closed tab's conversation is no longer followed, even when it was the place's last.
     val stores = viewModel { TabStores() }
     val open = place?.tabs?.map { it.id }.orEmpty()
@@ -164,11 +152,8 @@ fun ChannelScreen(
         NewWorkSheet(
             vm,
             target,
-            projectName = place?.project?.name?.ifBlank { null } ?: "Untitled project",
             channelTitle = place?.let(::placeTitle),
             channelWorktree = place?.channel?.worktree,
-            computer = computerName(settings.name, link.host, settings.host),
-            live = link.live,
             onStarted = {},
             onDismiss = { newWork = null },
         )
@@ -221,6 +206,7 @@ private class PlaceFrame(
     val onBack: (() -> Unit)?,
     val onSettings: () -> Unit,
     val onShown: (session: String) -> Unit,
+    val onOpenWork: (item: String) -> Unit,
     /** The window is short: the bar leaves out its second line, and a tab's header its name. */
     val short: Boolean,
 )
@@ -291,7 +277,7 @@ private fun Tabs(
     stores: TabStores,
     /** An agent started here that has no tab yet. */
     pending: PendingStart?,
-    /** Opens the New tab sheet, when work can start here. */
+    /** Opens the New chat sheet, when work can start here. */
     onNewTab: (() -> Unit)?,
 ) {
     val vm = frame.vm
@@ -365,6 +351,9 @@ private fun Tabs(
     val showingView by remember(vm, showing.id) {
         combine(vm.remote, vm.settings) { remote, settings -> ConversationView.of(remote, settings, showing.id) }.distinctUntilChanged()
     }.collectAsStateWithLifecycle(remember(showing.id) { ConversationView.of(vm.remote.value, vm.settings.value, showing.id) })
+    FollowWork(vm)
+    val work by vm.work.collectAsStateWithLifecycle()
+    val changes = remember(work, showing.id) { work.work?.items?.firstOrNull { showing.id in it.sessions }?.id }
     // The sheet has something to offer beyond the tab showing.
     val switchable = tabs.size > 1 || onNewTab != null || pending != null || place.channel != null
     if (showingTabs) {
@@ -400,6 +389,7 @@ private fun Tabs(
                 live = if (conversation != null) showingView.live && !conversation.stale else frame.link.live,
                 plan = conversation?.state?.plan.orEmpty(),
                 onSettings = { asks.settingsFor = showing.id }.takeIf { conversation != null && showingView.settingsOpen },
+                onChanges = changes?.let { item -> { frame.onOpenWork(item) } },
                 tabs = TabsBadge(
                     // A tab still starting counts, as the strip of tabs showed it.
                     count = tabs.size + (if (pending?.takeIf { !it.late && tabs.none(it::isOf) } != null) 1 else 0),
@@ -644,96 +634,6 @@ private fun TabsSheet(
         }
     }
 }
-
-/**
- * A terminal agent's tab: its screen as the computer last sent it, in a
- * fixed-width font fitted to the width where it can be read, else scrolling
- * sideways. Followed while it is the tab showing; the phone can't type into
- * it.
- */
-@Composable
-private fun TerminalPane(vm: MainViewModel, session: Session, following: Boolean) {
-    DisposableEffect(session.id, following) {
-        if (following) vm.watchTerminal(session.id)
-        onDispose { if (following) vm.unwatchTerminal(session.id) }
-    }
-    LaunchedEffect(session.id, following) { if (following) vm.sawSession(session.id) }
-    val view: TerminalView? by remember(vm, session.id) {
-        vm.remote.map { remote -> remote.terminal?.takeIf { it.session == session.id } }.distinctUntilChanged()
-    }.collectAsStateWithLifecycle(null)
-    val live = LocalLive.current
-    val now = rememberNow()
-    val screen = view?.screen
-    Column(Modifier.fillMaxSize().navigationBarsPadding()) {
-        view?.ended?.let { message ->
-            Surface(
-                color = MaterialTheme.colorScheme.secondaryContainer,
-                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
-            ) {
-                Row(Modifier.padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(message, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f).padding(vertical = 8.dp))
-                    if (!session.exited) TextButton(onClick = { vm.watchTerminal(session.id) }) { Text("Try again") }
-                }
-            }
-        }
-        Surface(
-            color = MaterialTheme.colorScheme.surfaceContainer,
-            contentColor = MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-        ) {
-            when {
-                screen != null -> TerminalText(screen.lines, screen.columns, Modifier.alpha(if (live && view?.ended == null) 1f else 0.6f))
-                view?.ended == null && live -> Box(Modifier.fillMaxSize(), Alignment.Center) { CircularProgressIndicator() }
-            }
-        }
-        Text(
-            listOfNotNull(
-                if (screen?.clipped == true) "Read-only, and only part of the screen fits." else "Read-only.",
-                screen?.lastOutputAt?.let { relativeAge(it, now) }?.let { if (it == "now") "Output just now." else "Last output $it ago." },
-                "Answer it in its terminal on the computer.",
-            ).joinToString(" "),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-        )
-    }
-}
-
-/**
- * A terminal's [lines], [columns] wide, newest at the bottom: in a font
- * small enough for all of them to fit the width, down to the smallest that
- * still reads, past which it scrolls sideways.
- */
-@Composable
-private fun TerminalText(lines: List<String>, columns: Int, modifier: Modifier = Modifier) {
-    val measurer = rememberTextMeasurer()
-    val base = remember { TextStyle(fontFamily = FontFamily.Monospace, fontSize = TERMINAL_LARGEST) }
-    // How wide one cell is at the largest size, which the others scale from.
-    val cell = remember(measurer) { measurer.measure("0".repeat(64), base).size.width / 64f }
-    BoxWithConstraints(modifier.fillMaxSize().padding(horizontal = 8.dp, vertical = 8.dp)) {
-        val width = constraints.maxWidth.toFloat()
-        val fit = TERMINAL_LARGEST.value * width / (cell * columns.coerceAtLeast(1))
-        val size = fit.coerceIn(TERMINAL_SMALLEST.value, TERMINAL_LARGEST.value).sp
-        SelectionContainer {
-            Text(
-                lines.joinToString("\n"),
-                style = base.copy(fontSize = size, lineHeight = size * 1.25f),
-                softWrap = false,
-                modifier = Modifier
-                    .fillMaxSize()
-                    // Scrolled to the bottom, where the newest rows are, from the start.
-                    .verticalScroll(rememberScrollState(), reverseScrolling = true)
-                    .horizontalScroll(rememberScrollState()),
-            )
-        }
-    }
-}
-
-/** The largest and smallest a terminal's text is set, to fit its width. */
-private val TERMINAL_LARGEST = 12.sp
-private val TERMINAL_SMALLEST = 8.sp
 
 /** A tab the phone can't show, saying why and where it can be used. */
 @Composable

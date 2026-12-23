@@ -605,6 +605,13 @@ impl Cagents {
             Message::DeviceGitHubRead { project_id, result } => {
                 self.device_github_read(project_id, result)
             }
+            Message::RepositoryIdentified {
+                project_id,
+                repository,
+            } => {
+                self.repository_load.identify(project_id, repository);
+                Task::none()
+            }
             Message::RepositoryLoaded {
                 open_cards,
                 project_id,
@@ -988,6 +995,7 @@ impl Cagents {
             }
             Message::PaneWidgetFocused(id) => {
                 self.set_terminal_review_owner(None);
+                self.type_in_page(id);
                 self.focus_workspace_card(id)
             }
             Message::HoverKeyboardHeldOutside(card) => {
@@ -2050,6 +2058,14 @@ impl Cagents {
                 ])
             }
             Message::OpenBrowserFromPage(url) => self.add_browser(url),
+            #[cfg(target_os = "linux")]
+            Message::OpenPageWindow {
+                opener,
+                url,
+                window,
+            } => self.add_browser_pane(url, Some((opener, window))),
+            #[cfg(target_os = "linux")]
+            Message::PageClosed(card) => self.page_closed(card),
             Message::OpenBrowserInSystem(card) => self.open_browser_in_system(card),
             Message::BrowserSystemOpened {
                 card,
@@ -2175,12 +2191,16 @@ impl Cagents {
             #[cfg(target_os = "linux")]
             Message::FocusBrowserAddress(card) => {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) {
-                    browser.address_focused = true;
+                    browser.typing = Some(ChromeControl::Address);
                 }
                 iced::widget::operation::focus(card_control_id(card, "browser.address")).chain(
                     iced::widget::operation::select_all(card_control_id(card, "browser.address")),
                 )
             }
+            #[cfg(target_os = "linux")]
+            Message::BrowserView(card, action) => self.update_browser_view(card, action),
+            #[cfg(target_os = "linux")]
+            Message::BrowserDialog(card, action) => self.update_browser_dialog(card, action),
             Message::RetryCard(card) => self.retry_card(card),
             Message::RelaunchFromEndedScreen(card) => self.relaunch_from_ended_screen(card),
             #[cfg(target_os = "linux")]
@@ -2192,9 +2212,9 @@ impl Cagents {
                 Task::none()
             }
             #[cfg(target_os = "linux")]
-            Message::BrowserAddressFocus { card, focused } => {
+            Message::BrowserTyping { card, control } => {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) {
-                    browser.address_focused = focused;
+                    browser.typing = control;
                 }
                 Task::none()
             }
@@ -2242,7 +2262,7 @@ impl Cagents {
                         // opened, as in other browsers, so Space or Page
                         // Down scrolls it rather than editing the address.
                         if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) {
-                            browser.address_focused = false;
+                            browser.typing = None;
                         }
                         Task::batch([
                             navigate,
@@ -3152,8 +3172,18 @@ impl Cagents {
                 result,
             } => {
                 let read = key.clone();
-                let loaded = handled!(self.source_control_loaded(key, request, result));
-                Task::batch([loaded, self.review_read_changes(&read)])
+                let answered = result.is_ok();
+                let loaded = self.source_control_loaded(key, request, result);
+                if loaded.is_break() {
+                    self.drop_unread_review(&read);
+                }
+                let loaded = handled!(loaded);
+                let found = if answered {
+                    self.find_lost_discards(&read)
+                } else {
+                    Task::none()
+                };
+                Task::batch([loaded, found, self.review_read_changes(&read)])
             }
             Message::SecondarySourceControlLoaded {
                 key,
@@ -3161,8 +3191,18 @@ impl Cagents {
                 result,
             } => {
                 let read = key.clone();
-                let loaded = handled!(self.secondary_source_control_loaded(key, request, result));
-                Task::batch([loaded, self.review_read_changes(&read)])
+                let answered = result.is_ok();
+                let loaded = self.secondary_source_control_loaded(key, request, result);
+                if loaded.is_break() {
+                    self.drop_unread_review(&read);
+                }
+                let loaded = handled!(loaded);
+                let found = if answered {
+                    self.find_lost_discards(&read)
+                } else {
+                    Task::none()
+                };
+                Task::batch([loaded, found, self.review_read_changes(&read)])
             }
             Message::SecondaryDirectoryFilesLoaded {
                 key,
@@ -3185,6 +3225,62 @@ impl Cagents {
             Message::SourceControlMutationSlow { key, operation } => {
                 self.source_control_mutation_slow(&key, operation);
                 Task::none()
+            }
+            Message::SourceControlDiscarded {
+                key,
+                operation,
+                report,
+                undo,
+            } => {
+                match undo {
+                    Ok(Some(undo)) => self.sidebar_state.offer_discard_undo(&key, undo),
+                    Ok(None) => {}
+                    Err(mut lost) => {
+                        lost.problem = report.as_ref().map(sidebar::MutationReport::problem);
+                        self.lost_discards
+                            .entry(key.clone())
+                            .or_default()
+                            .push(*lost);
+                    }
+                }
+                handled!(self.index_mutation_settled(key, operation, report, false))
+            }
+            Message::LostDiscardsRead { key, lost, result } => {
+                match result {
+                    Ok(saved) => {
+                        for lost in lost {
+                            let Some(undo) = lost.find(&saved) else {
+                                continue;
+                            };
+                            self.sidebar_state.offer_discard_undo(&key, undo);
+                            // The panel said these files weren't discarded.
+                            if let Some(source) = self.source_control_model_mut(&key)
+                                && source.error == lost.problem
+                            {
+                                source.set_error(None);
+                            }
+                        }
+                    }
+                    // The next read of the worktree asks again.
+                    Err(_) => self.lost_discards.entry(key).or_default().extend(lost),
+                }
+                Task::none()
+            }
+            Message::SourceControlDiscardUndone {
+                key,
+                operation,
+                recovery,
+                outcome,
+            } => {
+                if let Ok(outcome) = &outcome {
+                    self.sidebar_state
+                        .settle_discard_undo(&key, &recovery, outcome);
+                }
+                let report = sidebar::mutation_report(
+                    sidebar::MutationOperation::RestoreDiscarded,
+                    outcome.map(|undone| undone.outcome),
+                );
+                handled!(self.index_mutation_settled(key, operation, report, false))
             }
             Message::StageNeedsConfirmation {
                 key,
@@ -3408,6 +3504,7 @@ impl Cagents {
         // mounted visible chats are inspected by this bounded handoff.
         let limit_usage =
             projection_stage!("chat_limit_accounts", self.refresh_chat_limit_accounts());
+        let signed_in = projection_stage!("chat_sign_ins", self.check_signed_in_chats());
         // After everything above that may open, end or close a terminal or
         // change the accounts, so the frame looks the sign-ins up.
         projection_stage!("sign_ins", self.sync_sign_ins());
@@ -3426,6 +3523,7 @@ impl Cagents {
             keyboard,
             preview,
             limit_usage,
+            signed_in,
         ])
     }
 }

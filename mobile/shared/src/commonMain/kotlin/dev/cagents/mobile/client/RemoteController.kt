@@ -16,8 +16,12 @@ import dev.cagents.mobile.protocol.Project
 import dev.cagents.mobile.protocol.SendMode
 import dev.cagents.mobile.protocol.ServerLine
 import dev.cagents.mobile.protocol.Session
+import dev.cagents.mobile.protocol.TerminalHistory
 import dev.cagents.mobile.protocol.TerminalScreen
 import dev.cagents.mobile.protocol.Welcome
+import dev.cagents.mobile.protocol.PullRequestPage
+import dev.cagents.mobile.protocol.Work
+import dev.cagents.mobile.protocol.WorkChanges
 import dev.cagents.mobile.protocol.WorkOptions
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -34,6 +38,7 @@ import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -115,6 +120,13 @@ data class RemoteState(
     val computerChanges: Int = 0,
     /** The terminal agent the app follows, one at a time as the computer allows; null when none. */
     val terminal: TerminalView? = null,
+    /**
+     * The branches and pull requests in progress, as of when the app last
+     * followed them; null until they first arrive.
+     */
+    val work: Work? = null,
+    /** Why the computer won't list its work, once it has refused to. */
+    val workFailure: String? = null,
 ) {
     /**
      * Whether what is shown is up to date and an action reaches the
@@ -143,6 +155,8 @@ data class TerminalView(
     val session: String,
     /** The latest screen the computer sent; null until the first arrives. */
     val screen: TerminalScreen? = null,
+    /** Whether the computer follows it now, and so can read what is above [screen]. */
+    val followed: Boolean = false,
     /** Why it can no longer be followed, once it can't; the last screen stays beside it. */
     val ended: String? = null,
 )
@@ -169,6 +183,8 @@ data class ControllerConfig(
     val backgroundGrace: Duration = 30.seconds,
     /** A connection that lasted this long starts the backoff over when it drops. */
     val stableAfter: Duration = 10.seconds,
+    /** How long after the computer couldn't list its work to ask again. */
+    val workRetry: Duration = 10.seconds,
     /**
      * How long reaching the computer and starting the bridge may take,
      * whatever it waits on, such as a name lookup that never answers.
@@ -189,7 +205,7 @@ class RemoteController(
     private val config: ControllerConfig = ControllerConfig(),
     private val random: Random = Random.Default,
     private val timeSource: TimeSource = TimeSource.Monotonic,
-) {
+) : StartRemote {
     private val _state = MutableStateFlow(RemoteState())
     val state: StateFlow<RemoteState> = _state.asStateFlow()
 
@@ -221,6 +237,9 @@ class RemoteController(
     private var terminalAsks = 0
 
     private data class TerminalWant(val session: String, val ask: Int)
+
+    /** How many of the app's screens show work in progress; it is followed while any does. */
+    private val workWanted = MutableStateFlow(0)
     private val wake = Channel<Unit>(Channel.CONFLATED)
 
     /** Wakes the current socket's keepalive when the person returns. Guarded by [locked]. */
@@ -445,6 +464,26 @@ class RemoteController(
         _state.update { state -> if (state.terminal?.session == session) state.copy(terminal = null) else state }
     }
 
+    /**
+     * Reads what the terminal the app follows printed: its newest rows, its
+     * screen's included, or those [above] a page read before. Only while the
+     * terminal is [followed][TerminalView.followed].
+     */
+    suspend fun readTerminalHistory(session: String, above: String?): TerminalHistory {
+        val bridge = current ?: throw ConnectionLost("Not connected to the computer.")
+        return bridge.call(Call.ReadTerminalHistory(session, above)).history
+            ?: throw RequestFailed(RemoteError(ErrorCode.Internal, "The computer sent no terminal output."))
+    }
+
+    /**
+     * Follows the computer's work in progress ([RemoteState.work]) while the
+     * app is in the foreground, now and after every reconnect, until
+     * [unwatchWork] has been called as many times.
+     */
+    fun watchWork() = workWanted.update { it + 1 }
+
+    fun unwatchWork() = workWanted.update { maxOf(0, it - 1) }
+
     private fun sync(session: String, kind: SyncKind) {
         syncs?.trySend(Sync(session, kind))
     }
@@ -544,19 +583,31 @@ class RemoteController(
     suspend fun workOptions(project: String, worktree: String? = null): WorkOptions =
         answer(Call.ReadWorkOptions(project, worktree)).start ?: throw unexpected("what can start there")
 
-    /** Makes a worktree of [project] on the new [branch], and says its name. */
-    suspend fun createWorktree(project: String, branch: String): String =
+    override suspend fun createWorktree(project: String, branch: String): String =
         answer(Call.CreateWorktree(project, branch)).worktree ?: throw unexpected("the worktree it made")
 
-    /** Adds [request]'s channel, and says its ID. */
-    suspend fun createChannel(request: Call.CreateChannel): String =
+    override suspend fun createChannel(request: Call.CreateChannel): String =
         answer(request).channel ?: throw unexpected("the channel it made")
 
-    /** Starts [request]'s agent, and says which it is. */
-    suspend fun startSession(request: Call.StartSession): StartedAgent {
+    override suspend fun startSession(request: Call.StartSession): StartedAgent {
         val ok = answer(request)
         // It answered ok: the agent started, though which isn't known.
         return StartedAgent(ok.agent ?: throw unexpected("the agent it started", ErrorCode.OutcomeUnknown), ok.session)
+    }
+
+    /** The pull request of the work [item] as GitHub has it now. */
+    suspend fun pullRequest(item: String): PullRequestPage =
+        answer(Call.ReadPullRequest(item)).pullRequest ?: throw unexpected("what its pull request says")
+
+    /** What the work [item] changes: the commits of [range], else what its branch has on the computer. */
+    suspend fun workChanges(item: String, range: String? = null): WorkChanges =
+        answer(Call.ReadWorkChanges(item, range)).changes ?: throw unexpected("what it changes")
+
+    /** One page of a changed file's patch, or of why it has none. */
+    suspend fun workFile(request: Call.ReadWorkFile): DetailPage {
+        val page = answer(request).page ?: throw unexpected("what changed in it")
+        if (page.next != null && page.next == request.cursor) throw unexpected("what changed in it")
+        return page
     }
 
     private fun unexpected(what: String, code: ErrorCode = ErrorCode.Internal) =
@@ -670,7 +721,7 @@ class RemoteController(
                 _state.update { it.copy(connection = ConnectionState.Connected, welcome = welcome) }
                 launch(start = CoroutineStart.UNDISPATCHED) {
                     watchOverview(
-                        bridge, Call.WatchSessions, Call.UnwatchSessions,
+                        bridge, foreground, Call.WatchSessions, Call.UnwatchSessions,
                         // Let go, the list no longer hears what changes there.
                         lettingGo = { outOfDate(bridge) },
                         // Without a list to wait for, there is nothing more to catch up on.
@@ -678,7 +729,17 @@ class RemoteController(
                     )
                 }
                 launch(start = CoroutineStart.UNDISPATCHED) {
-                    watchOverview(bridge, Call.WatchNotifications, Call.UnwatchNotifications, lettingGo = {}, refused = {})
+                    watchOverview(bridge, foreground, Call.WatchNotifications, Call.UnwatchNotifications)
+                }
+                if (welcome.supports(Feature.Work)) {
+                    launch(start = CoroutineStart.UNDISPATCHED) {
+                        val wanted = combine(workWanted, foreground) { screens, looking -> screens > 0 && looking }
+                        watchOverview(
+                            bridge, wanted, Call.WatchWork, Call.UnwatchWork,
+                            refused = { failure -> _state.update { it.copy(workFailure = failure.message ?: "The computer couldn't list its work.") } },
+                            retry = config.workRetry,
+                        )
+                    }
                 }
                 launch {
                     // Opened before this connection, or while it was being made.
@@ -709,20 +770,34 @@ class RemoteController(
         }
     }
 
-    private suspend fun watchOverview(bridge: BridgeSession, watch: Call, unwatch: Call, lettingGo: () -> Unit, refused: () -> Unit) {
+    private suspend fun watchOverview(
+        bridge: BridgeSession,
+        wanted: Flow<Boolean>,
+        watch: Call,
+        unwatch: Call,
+        lettingGo: () -> Unit = {},
+        refused: (RequestFailed) -> Unit = {},
+        /** How long after a refusal to ask again while it is still wanted; null not to. */
+        retry: Duration? = null,
+    ) {
         var requested = false
         try {
-            foreground.collectLatest { looking ->
+            wanted.collectLatest { looking ->
                 if (looking == requested) return@collectLatest
-                // A new foreground state supersedes a reply still in flight.
+                // Whether it is wanted now supersedes a reply still in flight.
                 // Unwatch is sent even if the original watch has not answered.
                 requested = looking
                 if (!looking) lettingGo()
-                try {
-                    bridge.call(if (looking) watch else unwatch)
-                } catch (_: RequestFailed) {
-                    // The other subscription and conversation watches can continue.
-                    if (looking) refused()
+                while (true) {
+                    try {
+                        bridge.call(if (looking) watch else unwatch)
+                        break
+                    } catch (e: RequestFailed) {
+                        // The other subscriptions and conversation watches can continue.
+                        if (looking) refused(e)
+                        if (!looking || retry == null) break
+                        delay(retry)
+                    }
                 }
             }
         } catch (_: ConnectionLost) {
@@ -744,6 +819,7 @@ class RemoteController(
                 if (wanted == watching) return@collectLatest
                 val previous = watching
                 watching = wanted
+                terminalLetGo()
                 try {
                     when {
                         wanted != null -> bridge.call(Call.WatchTerminal(wanted.session))
@@ -756,7 +832,13 @@ class RemoteController(
             }
         } catch (_: ConnectionLost) {
             // The next connection watches it again.
+        } finally {
+            terminalLetGo()
         }
+    }
+
+    private fun terminalLetGo() = _state.update { state ->
+        if (state.terminal?.followed == true) state.copy(terminal = state.terminal.copy(followed = false)) else state
     }
 
     /**
@@ -766,7 +848,7 @@ class RemoteController(
     private fun terminalEnded(session: String, message: String) {
         _state.update { state ->
             val held = state.terminal?.takeIf { it.session == session } ?: return@update state
-            state.copy(terminal = held.copy(ended = message))
+            state.copy(terminal = held.copy(ended = message, followed = false))
         }
         terminalWanted.update { wanted -> wanted?.takeIf { it.session != session } }
     }
@@ -1002,6 +1084,7 @@ class RemoteController(
                     _state.update { it.copy(sessions = event.sessions, projects = event.projects) }
                 }
             is Event.Notifications -> _state.update { it.copy(notices = event.notices) }
+            is Event.WorkUpdated -> _state.update { it.copy(work = event.work, workFailure = null) }
             is Event.Conversation -> {
                 val update = event.update
                 val session = update.session
@@ -1038,7 +1121,7 @@ class RemoteController(
             // A screen from a watch since replaced is no longer wanted.
             is Event.TerminalScreenUpdated -> _state.update { state ->
                 val held = state.terminal?.takeIf { it.session == event.screen.session && it.ended == null } ?: return@update state
-                state.copy(terminal = held.copy(screen = event.screen))
+                state.copy(terminal = held.copy(screen = event.screen, followed = true))
             }
             is Event.TerminalWatchEnded -> terminalEnded(event.ending.session, event.ending.message)
             is Event.Closing, is Event.Unknown -> Unit

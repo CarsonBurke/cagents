@@ -7,6 +7,7 @@
 //! decides how a phone sees it.
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
@@ -19,6 +20,7 @@ use cagents::{
     agent_execution::{State, directory},
     chat::{
         self,
+        claude_login::ClaudeLogin,
         command_reading::{self, Reading},
         edit_preview,
         step_title::{self, Tally},
@@ -272,6 +274,34 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
     }
 }
 
+/// A conversation's failure as the phone says it. A phone can't sign in to an
+/// account, so a rejected Claude login names where to, in place of the
+/// provider's terminal commands.
+fn failure_text(provider: Provider, message: &str) -> Cow<'_, str> {
+    let login = (provider == Provider::Claude)
+        .then(|| ClaudeLogin::parse(message))
+        .flatten();
+    let Some(login) = login else {
+        return Cow::Borrowed(message);
+    };
+    let action = match login {
+        ClaudeLogin::Expired | ClaudeLogin::SignedOut | ClaudeLogin::Refused => {
+            "Sign in to the account on your computer to continue."
+        }
+        ClaudeLogin::External => login.action(),
+        ClaudeLogin::Unrenewed => "Try again, or open this chat on your computer.",
+    };
+    Cow::Owned(format!("{}. {action}", login.summary()))
+}
+
+/// The login `item` is Claude's own report of having refused.
+fn refused_login(provider: Provider, item: &chat::Item) -> Option<ClaudeLogin> {
+    (provider == Provider::Claude)
+        .then(|| chat::failure::provider_error_text(provider, item))
+        .flatten()
+        .and_then(ClaudeLogin::parse)
+}
+
 /// How a settled conversation's last turn ended, `outcome` as kept since
 /// it did, said as the desktop's closing stamp says it. Nothing while the
 /// conversation is still at work or the turn's end is unknown.
@@ -342,6 +372,7 @@ pub fn catalog(snapshot: &chat::Snapshot, provider: Provider) -> api::Catalog {
                     // Each model's own levels: whether the current model
                     // has any says nothing of another's.
                     reasoning: model.reasoning.clone(),
+                    default_reasoning: None,
                 })
                 .collect()
         } else {
@@ -841,6 +872,9 @@ impl Mirror {
         reset: bool,
     ) -> Option<api::ConversationUpdate> {
         let mut state = conversation_state(snapshot);
+        if let Some(message) = snapshot.error.as_deref() {
+            state.error = Some(failure_text(self.provider, message).into_owned());
+        }
         self.ended = snapshot.finished_at.map(|at| match self.ended {
             Some((held, outcome)) if held == at => (at, outcome.since(snapshot)),
             _ => (at, TurnOutcome::of(snapshot)),
@@ -868,7 +902,12 @@ impl Mirror {
                 next.insert(source.id.clone(), (source.clone(), held.clone()));
                 continue;
             }
-            let current = item(source, &self.place);
+            let mut current = item(source, &self.place);
+            if let (Some(login), api::ItemBody::Delivery { body, .. }) =
+                (refused_login(self.provider, source), &mut current.body)
+            {
+                *body = format!("{}.", login.summary());
+            }
             match held {
                 Some((_, held)) if !reset => {
                     if held != current {

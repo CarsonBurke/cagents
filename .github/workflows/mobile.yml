@@ -4,11 +4,6 @@ name: Mobile app
 # bridge's recording of every mobile API message, so a change to either side
 # that would break the app fails here.
 on:
-  pull_request:
-    paths:
-      - "mobile/**"
-      - "crates/mobile-api/**"
-      - ".github/workflows/mobile.yml"
   push:
     branches:
       - main
@@ -21,8 +16,8 @@ permissions:
   contents: read
 
 concurrency:
+  # A push made while a run is going waits for it, and only the newest one waits.
   group: mobile-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:

@@ -3,7 +3,10 @@
 //! https://github.com/openai/codex/tree/rust-v0.153.4/codex-rs/app-server-protocol
 //! Pending requests are replayed to joining connections with the original ID;
 //! the first answer wins (app-server/src/outgoing_message.rs). Never auto-answer.
-use super::{Adapter, EmbeddedFrame, HeldStop, ProcessSpec, ServerIdentity, Step, TransportSpec};
+use super::{
+    Adapter, EmbeddedFrame, HeldStop, ProcessSpec, PromptAcknowledgement, ServerIdentity, Step,
+    TransportSpec,
+};
 use crate::account::{self, LiveReport};
 use crate::chat::activity::{NamedTurnBoundary, ParentActivity, RunActivity, TurnBoundary};
 use crate::chat::json_size::encoded_len;
@@ -25,6 +28,7 @@ mod images;
 mod reports;
 pub mod rollout;
 mod session;
+mod terms;
 
 /// The Codex configuration key for a thread's reasoning effort. A launch
 /// recipe names it as `--config model_reasoning_effort=<effort>`, the way the
@@ -886,6 +890,9 @@ enum Pending {
     Other,
     /// A `thread/settings/update` for permissions, until Codex answers.
     PermissionMode,
+    /// The person's steer of the turn, whose answer says whether Codex took
+    /// the message.
+    Steer,
     /// The courier's steer of the turn, whose answer says whether Codex took
     /// it into that turn.
     CourierSteer {
@@ -906,7 +913,11 @@ enum Pending {
         model: Option<String>,
         reasoning: Option<String>,
     },
+    /// The person's message for Codex's queue, whose answer says whether the
+    /// queue took it.
     QueueAdd,
+    /// Starting the turn of a message the queue already holds.
+    QueueStart,
     /// The effective configuration, for where the conversation compacts.
     Config,
     /// Removing the named entry, whose answer says whether it left the queue
@@ -1704,6 +1715,15 @@ fn plan_steps(value: &Value) -> Vec<PlanStep> {
         })
         .collect()
 }
+/// The ID of the request for `method` that `step` sends.
+fn sent_request(step: &Step, method: &str) -> Result<String, String> {
+    step.writes
+        .iter()
+        .find(|frame| frame["method"] == method)
+        .and_then(|frame| frame["id"].as_str())
+        .map(str::to_owned)
+        .ok_or_else(|| format!("Codex did not create the {method} request"))
+}
 fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
     value[key]
         .as_str()
@@ -1739,47 +1759,6 @@ fn unique_answer<'a>(answers: &'a [Answer], field: &str) -> Result<&'a Answer, S
         return Err(format!("Duplicate answer for {field}"));
     }
     Ok(answer)
-}
-fn decision_label(id: &str, value: &Value) -> String {
-    // A decision with terms is an object keyed by its name.
-    let name = value.as_str().unwrap_or_else(|| {
-        value
-            .as_object()
-            .filter(|decision| decision.len() == 1)
-            .and_then(|decision| decision.keys().next())
-            .map_or(id, String::as_str)
-    });
-    match name {
-        "accept" => "Allow once",
-        "acceptForSession" => "Allow for session",
-        "decline" | "deny" => "Deny",
-        "cancel" => "Deny and cancel",
-        "grant-turn" => "Grant for this turn",
-        "grant-session" => "Grant for session",
-        "submit" => "Submit answers",
-        "acceptWithExecpolicyAmendment" => "Allow and remember",
-        // A decision this version doesn't know is named by its own words:
-        // `{"acceptWithNetworkPolicy": …}` is offered as Accept with network
-        // policy.
-        other => return words(other),
-    }
-    .into()
-}
-/// A camelCase protocol name as words: `acceptForSession` reads as Accept
-/// for session.
-fn words(name: &str) -> String {
-    let mut words = String::with_capacity(name.len() + 4);
-    for (index, c) in name.chars().enumerate() {
-        if index == 0 {
-            words.extend(c.to_uppercase());
-        } else if c.is_uppercase() {
-            words.push(' ');
-            words.extend(c.to_lowercase());
-        } else {
-            words.push(c);
-        }
-    }
-    words
 }
 fn item_key(turn: &str, item: &str) -> String {
     format!("{turn}/{item}")
@@ -2292,6 +2271,7 @@ fn parse_item_with_windows(
                                 reference,
                                 path,
                                 description,
+                                steered: false,
                             },
                             started_at: None,
                             at: None,
@@ -2447,6 +2427,7 @@ fn parse_item_with_windows(
                     reference: None,
                     path: path.into(),
                     description: image_file_name(path).unwrap_or_default().into(),
+                    steered: false,
                 },
                 started_at: None,
                 at: None,
@@ -2483,6 +2464,7 @@ fn parse_item_with_windows(
                             reference: None,
                             path,
                             description: "Generated image".into(),
+                            steered: false,
                         },
                     }]
                 }

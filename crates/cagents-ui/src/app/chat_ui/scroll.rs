@@ -384,9 +384,9 @@ impl Memory {
         saved.shown_rows().any(|row| pending(&row.id))
     }
 
-    /// The rows the saved reading window showed, which a returning reader
-    /// sees first. There are none without saved geometry, such as at the
-    /// latest edge.
+    /// The rows in `context`'s viewport as it was last laid out: those the
+    /// reader sees, or that a returning reader sees first. There are none
+    /// before a first layout.
     pub(super) fn reading_rows(&self, context: Option<&str>) -> std::collections::HashSet<String> {
         self.0
             .borrow()
@@ -422,6 +422,26 @@ impl Memory {
                 placeholder: false,
             })
             .collect();
+    }
+
+    /// Where each item the reader sees in `context` is, from the viewport's
+    /// top, and how tall its row is.
+    #[cfg(test)]
+    pub(super) fn places(&self, context: Option<&str>) -> Vec<(String, f32, f32)> {
+        let anchor = self.0.borrow();
+        let Some(saved) = anchor
+            .contexts
+            .iter()
+            .find(|saved| saved.subagent.as_deref() == context)
+        else {
+            return Vec::new();
+        };
+        let top = saved.top.unwrap_or_default();
+        saved
+            .shown_rows()
+            .filter(|row| !row.placeholder && !row.id.starts_with("virtual-chunk-"))
+            .map(|row| (row.id.clone(), row.bounds.y - top, row.bounds.height))
+            .collect()
     }
 
     #[cfg(test)]

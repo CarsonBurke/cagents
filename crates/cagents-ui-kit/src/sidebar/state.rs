@@ -789,23 +789,38 @@ impl SidebarState {
     }
 
     /// The schedules of the idle chats each row outside the channels speaks
-    /// for: a chat's worktree or checkout row, the folded Worktrees row over
-    /// a linked worktree's, its pane's own row, and its project's header,
-    /// which also speaks for its channels' chats. A chat is placed where its
-    /// activity shows: its recorded checkout, or else the one its agent
-    /// reported from, or else the one the workspace files its pane under.
+    /// for; see [`Self::chat_rows`].
     pub fn scheduled_rows(
         &self,
         durable: &crate::model::WorkspaceState,
         projects: &[SidebarProject],
-    ) -> BTreeMap<ScheduledRow, Vec<&crate::chat::Schedule>> {
+    ) -> BTreeMap<ChatRow, Vec<&crate::chat::Schedule>> {
+        self.chat_rows(
+            durable,
+            projects,
+            self.card_schedules
+                .keys()
+                .filter_map(|&card| Some((card, self.card_schedule(card)?))),
+        )
+    }
+
+    /// What is told of `chats` by each row outside the channels that speaks
+    /// for them: a chat's worktree or checkout row, the folded Worktrees row
+    /// over a linked worktree's, its pane's own row, and its project's
+    /// header, which also speaks for its channels' chats. A chat is placed
+    /// where its activity shows: its recorded checkout, or else the one its
+    /// agent reported from, or else the one the workspace files its pane
+    /// under.
+    pub fn chat_rows<T: Copy>(
+        &self,
+        durable: &crate::model::WorkspaceState,
+        projects: &[SidebarProject],
+        chats: impl IntoIterator<Item = (CardId, T)>,
+    ) -> BTreeMap<ChatRow, Vec<T>> {
         let mut rows = BTreeMap::<_, Vec<_>>::new();
-        for &card in self.card_schedules.keys() {
-            let Some(schedule) = self.card_schedule(card) else {
-                continue;
-            };
-            // Only a chat's connection reports a schedule, so one left from
-            // a chat since handed to a terminal is stale.
+        for (card, told) in chats {
+            // Only a chat is told of here, so a card since handed to a
+            // terminal is stale.
             if !durable.cards.iter().any(|open| {
                 open.id == card
                     && open.existence.is_open()
@@ -815,8 +830,8 @@ impl SidebarState {
             }
             // As the attention fold counts a conversation once, a chat whose
             // conversation any channel holds, through this card or another,
-            // shows on that channel's row, which words its own schedule; no
-            // worktree row shows it. Channels of two projects place it
+            // shows on that channel's row, which words its own; no worktree
+            // row shows it. Channels of two projects place it
             // nowhere, as the fold refuses to.
             let session = durable
                 .cards
@@ -853,9 +868,9 @@ impl SidebarState {
             match channels.len() {
                 0 => {}
                 1 => {
-                    rows.entry(ScheduledRow::Project(*channels.first().unwrap()))
+                    rows.entry(ChatRow::Project(*channels.first().unwrap()))
                         .or_default()
-                        .push(schedule);
+                        .push(told);
                     continue;
                 }
                 _ => continue,
@@ -885,21 +900,19 @@ impl SidebarState {
             let Some((_, root)) = attention_roots(entity).find(|(id, _)| *id == worktree) else {
                 continue;
             };
-            rows.entry(ScheduledRow::Worktree(project, worktree))
+            rows.entry(ChatRow::Worktree(project, worktree))
                 .or_default()
-                .push(schedule);
+                .push(told);
             if entity.kind == ProjectKind::Git && !entity.is_primary_worktree(root) {
-                rows.entry(ScheduledRow::Worktrees(project))
+                rows.entry(ChatRow::Worktrees(project))
                     .or_default()
-                    .push(schedule);
+                    .push(told);
             }
-            rows.entry(ScheduledRow::Project(project))
+            rows.entry(ChatRow::Project(project))
                 .or_default()
-                .push(schedule);
+                .push(told);
             if let Some(row) = self.attention_card_row(card) {
-                rows.entry(ScheduledRow::Card(row))
-                    .or_default()
-                    .push(schedule);
+                rows.entry(ChatRow::Card(row)).or_default().push(told);
             }
         }
         rows
@@ -907,7 +920,7 @@ impl SidebarState {
 
     /// Replaces what each row says of its scheduled chats, worded from
     /// [`Self::scheduled_rows`]. Returns whether any row's changed.
-    pub fn set_row_schedules(&mut self, schedules: BTreeMap<ScheduledRow, Arc<str>>) -> bool {
+    pub fn set_row_schedules(&mut self, schedules: BTreeMap<ChatRow, Arc<str>>) -> bool {
         if self.nav.row_schedules == schedules {
             return false;
         }
@@ -915,9 +928,22 @@ impl SidebarState {
         true
     }
 
+    /// Replaces what each row outside the channels says its chats left
+    /// unfinished, from [`Self::chat_rows`].
+    pub fn set_row_unfinished(&mut self, unfinished: BTreeMap<ChatRow, Unfinished>) {
+        if self.nav.row_unfinished != unfinished {
+            self.nav.row_unfinished = unfinished;
+        }
+    }
+
+    /// What `row`'s stopped chats left unfinished, if anything.
+    pub fn row_unfinished(&self, row: ChatRow) -> Option<&Unfinished> {
+        self.nav.row_unfinished(row)
+    }
+
     /// What `row`'s idle chats will run by themselves, if anything, as its
     /// tooltip names it after "Scheduled: ".
-    pub fn row_schedule(&self, row: ScheduledRow) -> Option<&str> {
+    pub fn row_schedule(&self, row: ChatRow) -> Option<&str> {
         self.nav.row_schedule(row)
     }
 
@@ -1639,6 +1665,45 @@ impl SidebarState {
         self.discard.as_ref()
     }
 
+    /// The latest discard in this worktree that can still be undone.
+    pub fn discard_undo(&self, key: &ActiveWorktreeKey) -> Option<&SavedDiscard> {
+        self.discard_undos.get(key)?.last()
+    }
+
+    /// Offers to undo a finished discard. An earlier one is offered again
+    /// once this one is undone or dismissed.
+    pub fn offer_discard_undo(&mut self, key: &ActiveWorktreeKey, undo: SavedDiscard) {
+        let undos = self.discard_undos.entry(key.clone()).or_default();
+        undos.retain(|offered| offered.recovery != undo.recovery);
+        undos.push(undo);
+    }
+
+    /// Records what undoing the discard `recovery` names put back. What it
+    /// refused stays on offer while its copies are kept.
+    pub fn settle_discard_undo(
+        &mut self,
+        key: &ActiveWorktreeKey,
+        recovery: &str,
+        undone: &Discarded,
+    ) {
+        let Some(undos) = self.discard_undos.get_mut(key) else {
+            return;
+        };
+        if undone.recovery.is_none() {
+            undos.retain(|undo| undo.recovery != recovery);
+        } else if let Some(undo) = undos.iter_mut().find(|undo| undo.recovery == recovery) {
+            let restored = undone
+                .outcome
+                .applied_paths()
+                .iter()
+                .collect::<HashSet<_>>();
+            undo.paths.retain(|path| !restored.contains(path));
+        }
+        if undos.is_empty() {
+            self.discard_undos.remove(key);
+        }
+    }
+
     /// The Git command awaiting confirmation, which the application mounts
     /// with [`git_confirmation_dialog`].
     pub fn pending_git_confirmation(&self) -> Option<&GitConfirmation> {
@@ -2282,6 +2347,11 @@ impl SidebarState {
             SidebarAction::ConfirmDiscard { .. } | SidebarAction::CancelDiscard => {
                 self.discard = None;
             }
+            SidebarAction::DismissDiscardUndo { key } => {
+                if let Some(undos) = self.discard_undos.get_mut(key) {
+                    undos.pop();
+                }
+            }
             SidebarAction::RequestStageConflictMarkers {
                 key,
                 selection,
@@ -2377,6 +2447,7 @@ impl SidebarState {
             | SidebarAction::Stage { .. }
             | SidebarAction::ContinueOperation { .. }
             | SidebarAction::SkipOperation { .. }
+            | SidebarAction::UndoDiscard { .. }
             | SidebarAction::ChangeGroup { .. }
             | SidebarAction::Unstage { .. }
             | SidebarAction::Commit { .. }
@@ -2394,6 +2465,7 @@ impl SidebarState {
             | SidebarAction::ToggleProjects
             | SidebarAction::RenameChannel(_)
             | SidebarAction::MarkChannelRead(_)
+            | SidebarAction::MarkDone(_)
             | SidebarAction::DeleteRow(_)
             | SidebarAction::DeleteSelectedRows
             | SidebarAction::ClearRowSelection => {}

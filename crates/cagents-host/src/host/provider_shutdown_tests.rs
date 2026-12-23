@@ -1460,7 +1460,9 @@ fn a_chat_reopened_in_place_after_a_reboot_keeps_its_agent_and_pane() {
         ..session.clone()
     };
     assert!(
-        registry.adopt_successor(&session, &same_boot).is_err(),
+        registry
+            .adopt_successor(&session, &same_boot, None)
+            .is_err(),
         "within one boot the process it replaces may still be running"
     );
 
@@ -1603,7 +1605,7 @@ fn a_chat_reopened_in_place_after_a_recorded_stop_keeps_its_agent() {
             .unwrap()
             .lock()
             .unwrap()
-            .adopt_successor(&session, &reopened)
+            .adopt_successor(&session, &reopened, None)
             .is_err(),
         "nothing yet proves the running process ended"
     );
@@ -2125,7 +2127,10 @@ fn assert_close_after_work_before_adoption(accepted: bool, keyed: bool) {
     if accepted {
         assert!(matches!(outcome.unwrap(), ServerResponse::Accepted));
     } else {
-        assert_eq!(outcome.unwrap_err().message, "Prompt refused");
+        let refusal = outcome.unwrap_err();
+        assert_eq!(refusal.message, "Prompt refused");
+        // Only a key proves that nothing sent under it was delivered.
+        assert_eq!(refusal.code == ProtocolErrorCode::NotAdmitted, keyed);
     }
     let registry = agent_execution::registry(&host).unwrap();
     assert_eq!(
@@ -2145,6 +2150,189 @@ fn assert_close_after_work_before_adoption(accepted: bool, keyed: bool) {
     if !accepted {
         assert!(store.agent_process_ended(agent.id).unwrap());
     }
+}
+
+/// Codex can take seconds to say whether its running turn took a message.
+/// The window that sent it reads the transcript and stops the turn on the
+/// same connection meanwhile, and still hears what became of the message.
+#[test]
+fn stop_and_the_transcript_pass_a_message_the_provider_has_yet_to_answer() {
+    use crate::{
+        terminal_ipc::{ClientEnvelope, ClientRequest, ServerResponse, read_frame},
+        test_timing::EVENTUALLY,
+    };
+
+    struct Unanswering;
+    impl Adapter for Unanswering {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn command(&mut self, command: chat::Command) -> Result<Step, String> {
+            use chat::protocol::PromptAcknowledgement::{Pending, Settled};
+            let prompt_acknowledgement = match command {
+                chat::Command::Prompt { text, .. } => Some(Pending(text)),
+                chat::Command::Interrupt => None,
+                // The provider's answer to the message `model` names.
+                chat::Command::SetModel { model, reasoning } => Some(Settled {
+                    request: model,
+                    result: reasoning.map_or(Ok(()), Err),
+                }),
+                other => panic!("unexpected command {other:?}"),
+            };
+            Ok(Step {
+                prompt_acknowledgement,
+                ..Step::default()
+            })
+        }
+        fn receive(&mut self, _: serde_json::Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let (mut registry, _, previous, _) = reopenable_codex_agent(directory.path());
+    let proof = previous.proof.clone().unwrap();
+    let running = chat::Session {
+        id: TerminalId::new(),
+        ..previous.clone()
+    };
+    registry
+        .stop_agent_process(
+            &crate::agent_execution::HostedSession::Chat(previous.clone()),
+            4,
+        )
+        .unwrap();
+    drop(
+        registry
+            .succeed(running.id, previous.id, None, |_| false)
+            .unwrap(),
+    );
+    let handle = fixture_chat(
+        directory.path(),
+        TransportSpec::JsonLines,
+        Unanswering,
+        None,
+    );
+    let client = 17;
+    let hosted = record(running.clone(), handle.clone());
+    hosted.stream().subscribers.insert(client, true);
+    let mut state = HostState::new(proof.clone());
+    state.install_model(registry);
+    state.services.set_chat_deliveries(Some(Arc::new(
+        chat::runtime::Deliveries::in_memory().unwrap(),
+    )));
+    state.chats.insert(running.id, hosted);
+    let host = Arc::new(state::HostLock::new(state));
+    // The agent runs in this chat, so each request takes the agent's turn.
+    assert!(agent_execution::follow_restart(&host, &running));
+
+    let (mut window, server) = UnixStream::pair().unwrap();
+    window.set_read_timeout(Some(EVENTUALLY)).unwrap();
+    let serving = std::thread::spawn({
+        let host = Arc::clone(&host);
+        move || client::serve_fixture_user(server, client, host)
+    });
+    let mut reader = window.try_clone().unwrap();
+    let mut sent = 0;
+    let mut send = |proof: Option<HostSessionProof>, request| {
+        sent += 1;
+        let envelope = ClientEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: sent,
+            proof,
+            request,
+        };
+        write_frame(&mut window, &envelope).unwrap();
+        sent
+    };
+    // The next answer to come, whichever request it is for.
+    let mut answer = || {
+        loop {
+            let envelope: ServerEnvelope = read_frame(&mut reader).unwrap().unwrap();
+            let Some(id) = envelope.request_id else {
+                continue;
+            };
+            return match envelope.message {
+                ServerMessage::Response { response } => (id, Ok(response)),
+                ServerMessage::Error(error) => (id, Err(error)),
+                other => panic!("unexpected answer {other:?}"),
+            };
+        }
+    };
+    let connect = send(
+        None,
+        ClientRequest::Connect {
+            expected_host: None,
+            resume: Vec::new(),
+        },
+    );
+    let (id, connected) = answer();
+    assert_eq!(id, connect);
+    assert!(matches!(connected, Ok(ServerResponse::Connected { .. })));
+    let mut send = |request| send(Some(proof.clone()), request);
+    let authenticate = send(ClientRequest::Authenticate {
+        authority: crate::agent_execution::Authority::default(),
+    });
+    let (id, authenticated) = answer();
+    assert_eq!(id, authenticate);
+    assert!(matches!(authenticated, Ok(ServerResponse::Accepted)));
+
+    for (mode, refusal) in [
+        (chat::PromptMode::Steer, None),
+        (chat::PromptMode::Steer, Some("no active turn")),
+        (chat::PromptMode::Queue, Some("the queue is full")),
+    ] {
+        let message = send(ClientRequest::ChatDeliver {
+            chat_id: running.id,
+            command: chat::Command::Prompt {
+                text: "And the docs".into(),
+                mode,
+                attachments: Vec::new(),
+            },
+            delivery: Uuid::new_v4(),
+        });
+        let read = send(ClientRequest::ChatRead {
+            chat_id: running.id,
+            after_generation: None,
+        });
+        let stop = send(ClientRequest::ChatCommand {
+            chat_id: running.id,
+            command: chat::Command::Interrupt,
+        });
+        let (id, transcript) = answer();
+        assert_eq!(id, read, "the transcript waited for {message}");
+        assert!(matches!(
+            transcript,
+            Ok(ServerResponse::ChatSnapshot {
+                snapshot: Some(_),
+                ..
+            })
+        ));
+        let (id, stopped) = answer();
+        assert_eq!(id, stop, "Stop waited for {message}");
+        assert!(matches!(stopped, Ok(ServerResponse::Accepted)));
+
+        handle
+            .command(chat::Command::SetModel {
+                model: "And the docs".into(),
+                reasoning: refusal.map(Into::into),
+            })
+            .unwrap();
+        let (id, outcome) = answer();
+        assert_eq!(id, message);
+        match refusal {
+            None => assert!(matches!(outcome, Ok(ServerResponse::Accepted))),
+            Some(refusal) => {
+                let error = outcome.unwrap_err();
+                assert_eq!(error.code, ProtocolErrorCode::NotAdmitted);
+                assert_eq!(error.message, refusal);
+            }
+        }
+    }
+
+    reader.shutdown(std::net::Shutdown::Both).unwrap();
+    serving.join().unwrap();
+    handle.close().unwrap();
 }
 
 /// A window that is not attached to the restarted chat neither moves its

@@ -45,6 +45,8 @@ mod antigravity_usage;
 pub mod conversations;
 mod inputs;
 pub mod login_path;
+mod models;
+pub use models::read_models;
 mod muse;
 mod reset_consume;
 #[cfg(test)]
@@ -298,14 +300,15 @@ async fn run_reading(
         })
         .await
     };
-    let (program, key, mut lock, fingerprint) = match setup {
+    let (program, key, mut lock, fingerprint, ran) = match setup {
         Ok(Prepared::Done(outcome)) => return outcome,
         Ok(Prepared::Probe {
             program,
             key,
             lock,
             fingerprint,
-        }) => (program, key, lock, fingerprint),
+            ran,
+        }) => (program, key, lock, fingerprint, ran),
         Err(_) => return Outcome::Failed("The probe could not be prepared".into()),
     };
     let timeout = probe_timeout(account.provider, reuse);
@@ -426,6 +429,7 @@ async fn run_reading(
                     &key,
                     entry.snapshot.observed_at,
                     entry.snapshot.plan_display_name.clone(),
+                    ran.as_deref(),
                     catalog.clone(),
                 )
             });
@@ -443,7 +447,15 @@ async fn run_reading(
                                 .unwrap_or_default(),
                         })
                     });
-                cache.store_probe(&key, entry, fingerprint, &account, catalog, quota);
+                cache.store_probe(
+                    &key,
+                    entry,
+                    fingerprint,
+                    ran.as_deref(),
+                    &account,
+                    catalog,
+                    quota,
+                );
                 if reuse == Reuse::Routing
                     && let Some(lock) = &lock
                     && let Err(error) = lock.routing_answered(now_ms())
@@ -471,7 +483,31 @@ enum Prepared {
         /// What the answer depends on, taken before the probe starts, so a
         /// change during it makes the next one ask again.
         fingerprint: Option<String>,
+        /// The CLI it runs, taken before it starts for the same reason.
+        ran: Option<String>,
     },
+}
+
+/// Identifies the file `program` runs, through any links to it, so that
+/// replacing or repointing it reads as another program.
+pub(super) fn program_fingerprint(program: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+
+    let program = std::fs::canonicalize(program).ok()?;
+    let metadata = std::fs::metadata(&program).ok()?;
+    let mut digest = Sha256::new();
+    digest.update(program.as_os_str().as_bytes());
+    for value in [
+        metadata.dev(),
+        metadata.ino(),
+        metadata.len(),
+        metadata.mtime() as u64,
+        metadata.mtime_nsec() as u64,
+    ] {
+        digest.update(value.to_le_bytes());
+    }
+    Some(crate::digest::hex(&digest.finalize()[..16]))
 }
 
 fn prepare(
@@ -500,6 +536,7 @@ fn prepare(
     let Some(program) = find_executable(account.provider.executable(), search_path) else {
         return unavailable(format!("{} is not installed", cli_name(account.provider)));
     };
+    let ran = program_fingerprint(&program);
     let key = account.cache_key();
     // An ACP agent writes that home the first time it runs, so one
     // installed without it has never been signed in, which is what the
@@ -528,11 +565,12 @@ fn prepare(
             key,
             lock: None,
             fingerprint: None,
+            ran,
         };
     };
     #[cfg(feature = "host")]
     if reuse == Reuse::Background {
-        return background::prepare(account, cache, program, key, now);
+        return background::prepare(account, cache, program, key, ran, now);
     }
     let lock = match cache.try_account_probe_lock(account, key.as_deref()) {
         Ok(Some(lock)) => Some(lock),
@@ -609,6 +647,7 @@ fn prepare(
         key,
         lock,
         fingerprint,
+        ran,
     }
 }
 
@@ -679,9 +718,11 @@ struct Observed<T> {
     observed_at: u64,
 }
 
+/// What the installed CLI, run by a probe, listed at `observed_at`.
 fn observed_catalog(models: Vec<Model>, observed_at: u64) -> Option<CatalogObservation> {
-    (!models.is_empty()).then(|| {
-        Catalog {
+    (!models.is_empty()).then(|| CatalogObservation {
+        probed: true,
+        ..Catalog {
             models,
             observed_at,
             default_model: None,
@@ -1933,13 +1974,12 @@ pub async fn refresh_claude_catalog(
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
-        let mut session =
-            Session::spawn(claude_usage_command(account, program, search_path)).await?;
-        let catalog = claude_initialize(&mut session).await;
-        let (_, catalog) = after_close(catalog, session.close()).await?;
-        let catalog = catalog.ok_or("Claude Code did not list available models")?;
+        let ran = program_fingerprint(program);
+        let catalog = models::claude(account, program, search_path)
+            .await?
+            .ok_or("Claude Code did not list available models")?;
         cache
-            .store_managed_claude_catalog(catalog, version)
+            .store_managed_claude_catalog(key.as_deref(), ran.as_deref(), catalog, version)
             .map_err(|error| error.to_string())
     })
     .await;
@@ -2422,10 +2462,7 @@ struct CodexSession {
     config: Option<Observed<RpcResult>>,
 }
 
-async fn codex_exchange(
-    session: &mut Session,
-    refresh_login: bool,
-) -> Result<CodexSession, String> {
+async fn codex_initialize(session: &mut Session) -> Result<(), String> {
     session
         .send(&json!({"id": 1, "method": "initialize", "params": {
             "clientInfo": {"name": "cagents", "title": "cagents", "version": env!("CARGO_PKG_VERSION")},
@@ -2434,7 +2471,25 @@ async fn codex_exchange(
     codex_response(session, 1)
         .await?
         .map_err(|_| "Codex refused to start".to_owned())?;
-    session.send(&json!({"method": "initialized"})).await?;
+    session.send(&json!({"method": "initialized"})).await
+}
+
+/// Asks for the models and for the configuration that picks among them,
+/// which [`CodexAnswers`] keeps.
+async fn codex_request_models(session: &mut Session) -> Result<(), String> {
+    session
+        .send(&json!({"id": 4, "method": "model/list", "params": {"limit": 100}}))
+        .await?;
+    session
+        .send(&json!({"id": 5, "method": "config/read", "params": {}}))
+        .await
+}
+
+async fn codex_exchange(
+    session: &mut Session,
+    refresh_login: bool,
+) -> Result<CodexSession, String> {
+    codex_initialize(session).await?;
     let params = if refresh_login {
         json!({"refreshToken": true})
     } else {
@@ -2466,12 +2521,7 @@ async fn codex_exchange(
     session
         .send(&json!({"id": 3, "method": "account/rateLimits/read"}))
         .await?;
-    session
-        .send(&json!({"id": 4, "method": "model/list", "params": {"limit": 100}}))
-        .await?;
-    session
-        .send(&json!({"id": 5, "method": "config/read", "params": {}}))
-        .await?;
+    codex_request_models(session).await?;
     while answers.account.is_none() || answers.limits.is_none() {
         answers.take(session.next().await?, now_ms);
     }

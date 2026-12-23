@@ -645,6 +645,10 @@ pub(super) fn prepare_upgrade_with_carry_policy(
         continuing,
         prepared_input,
     });
+    // The capability is the person's word on the review it came from.
+    if let Some(unfinished) = state.services.unfinished() {
+        unfinished.exit_confirmed();
+    }
     state.begin_shutdown();
     state.shutdown_capabilities.clear();
     Ok(counts)
@@ -1239,6 +1243,23 @@ pub(super) fn restore_terminal_execution_authority(
     Ok(())
 }
 
+/// [`restore_terminal_execution_authority`] for a terminal whose adoption its
+/// holder confirmed. Its process and screen are this daemon's whatever becomes
+/// of its agent, so a refusal is that agent's problem alone, as it is for a
+/// relaunched conversation: the agent keeps its previous descriptor and
+/// refuses new prompts. The holder keeps the terminal's lineage, so the next
+/// daemon to adopt it tries again.
+fn restore_adopted_authority(
+    host: &SharedHost,
+    source: &TerminalSession,
+    previous: &[TerminalSession],
+) {
+    if let Err(error) = restore_terminal_execution_authority(host, source, previous) {
+        tracing::warn!(terminal = %source.id, %error,
+            "adopted a terminal, but its agent could not be moved to this daemon; the agent keeps its previous descriptor and refuses new prompts");
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(in crate::host) fn reconcile_reopened_terminal_authority(
     host: &SharedHost,
@@ -1473,39 +1494,31 @@ pub(in crate::host) fn restore_orphaned_holders_preserving(
                     recovery.source.resume_hint.as_deref(),
                 )
                 .map_err(|error| error.message)?;
-            restore_terminal_execution_authority(
-                host,
-                &recovery.source,
-                &recovery.previous_sources,
-            )?;
+            restore_adopted_authority(host, &recovery.source, &recovery.previous_sources);
             Ok::<_, String>(())
         })();
         if let Err(error) = restored {
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-            // A failed source publication returns before the inheritance is
-            // recorded. Record it on the worker this attempt installed, live
-            // or already completed, so it keeps the lineage and recovery facts
-            // of an original whose later restoration failed. Recording it
-            // also releases client 0.
-            let inherited = match unrecorded.take() {
-                Some((recovery, screen_lost)) if state.terminals.contains_key(&record.terminal) => {
-                    Some(state.record_adopted_original(
+            if state.terminals.contains_key(&record.terminal) {
+                // A failed source publication returns before the inheritance
+                // is recorded. Record it on the worker this attempt installed,
+                // live or already completed, so it keeps the lineage and
+                // recovery facts of an original whose later restoration
+                // failed. Recording it also releases client 0.
+                let inherited = unrecorded.take().map(|(recovery, screen_lost)| {
+                    state.record_adopted_original(
                         &recovery,
                         screen_lost,
                         recovery.source.resume_hint.as_deref(),
-                    ))
-                }
-                _ => None,
-            };
-            if state
-                .terminals
-                .get(&record.terminal)
-                .is_some_and(|terminal| !terminal.handle.is_completed())
-            {
+                    )
+                });
                 // Adoption may already have committed and activated the
-                // reader before lineage/Registry restoration failed. Keep that
-                // exact live owner and forbid automatic execution; this does
-                // not claim its already-active prefix is still unparsed.
+                // reader before its publication or lineage failed. Hold that
+                // exact owner alone and forbid automatic execution; this
+                // does not claim its already-active prefix is still unparsed.
+                // Nothing about it affects the originals after it. One that
+                // has exited keeps its custody too, and startup would wait
+                // for that without a hold.
                 let mut message = format!(
                     "Orphan terminal {} retained its original owner after restore failed: {error}",
                     record.terminal
@@ -1521,13 +1534,9 @@ pub(in crate::host) fn restore_orphaned_holders_preserving(
                         detach.message
                     ));
                 }
-                state.retain_startup_recovery(message.clone());
-                tracing::warn!(terminal = %record.terminal, %error, "orphan adoption retained original ownership; recovery-only startup required");
-                return Err(message);
-            }
-            if let Some(Err(lineage)) = inherited {
-                tracing::warn!(terminal = %record.terminal, error = %lineage.message,
-                    "completed orphan could not record its lineage");
+                state.hold_original(record.terminal, message);
+                tracing::warn!(terminal = %record.terminal, %error, "orphan adoption retained original ownership; the terminal is held until it is closed");
+                continue;
             }
             drop(state);
             tracing::warn!(terminal = %record.terminal, %error, "could not adopt orphaned terminal; preserved its holder");
@@ -1968,10 +1977,12 @@ pub(in crate::host) fn stage_installed_carried_terminals(
                 terminal.source.id
             ));
         }
-        if let Some(error) = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        // Nothing is promoted yet, so one original that did not park cleanly
+        // still stops the whole update.
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(error) = state
             .startup_recovery()
+            .or_else(|| state.original_hold(terminal.source.id))
         {
             return Err(error.to_owned());
         }
@@ -2068,13 +2079,24 @@ pub(in crate::host) fn finish_installed_carried_terminals(host: &SharedHost) -> 
             .collect::<Result<Vec<_>, String>>()?
     };
     for (id, handle, options, source, previous) in publications {
-        publish_installed_terminal(host, None, id, &handle, &options)
-            .map_err(|error| error.message)?;
+        // Every original is promoted, so one that cannot be published is held
+        // alone, as when an ordinary restore adopts it.
+        if let Err(error) = publish_installed_terminal(host, None, id, &handle, &options) {
+            tracing::warn!(terminal = %id, error = %error.message,
+                "promoted a carried terminal whose source publication failed; it is held until it is closed");
+            host.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .hold_original(
+                    id,
+                    format!("Terminal {id} adoption retained its original owner but its source publication failed: {}", error.message),
+                );
+            continue;
+        }
         if handle
             .holder_identity()
             .is_some_and(|record| record.root.is_current())
         {
-            restore_terminal_execution_authority(host, &source, &previous)?;
+            restore_adopted_authority(host, &source, &previous);
         }
     }
     Ok(())
@@ -2981,7 +3003,7 @@ pub(super) fn adopt_carried_terminal(
                     ) {
                         tracing::warn!(terminal = %id, error = %error.message,
                             "adopted a carried terminal but could not record its lineage");
-                        state.retain_startup_recovery(format!("Terminal {id} adoption retained its original owner but lineage restoration failed: {}", error.message));
+                        state.hold_original(id, format!("Terminal {id} adoption retained its original owner but lineage restoration failed: {}", error.message));
                     } else {
                         tracing::info!(terminal = %id, "adopted a terminal carried across the upgrade");
                     }
@@ -2991,33 +3013,22 @@ pub(super) fn adopt_carried_terminal(
                         // after every parked worker confirms promotion.
                         return true;
                     }
-                    if let Err(error) = restore_terminal_execution_authority(
-                        host,
-                        &previous.source,
-                        &previous.previous_sources,
-                    ) {
-                        tracing::warn!(terminal = %id, %error, "terminal survived but execution authority could not be restored");
-                        host.lock().unwrap_or_else(|p| p.into_inner()).retain_startup_recovery(format!("Terminal {id} adoption retained its original owner but execution authority restoration failed: {error}"));
-                    }
+                    restore_adopted_authority(host, &previous.source, &previous.previous_sources);
                     return true;
                 }
                 Err(failure) => {
                     error = failure.message;
                     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-                    if !hosted_before
-                        && state
-                            .terminals
-                            .get(&id)
-                            .is_some_and(|record| !record.handle.is_completed())
-                    {
-                        // This attempt installed a live worker before failing:
-                        // the holder committed to it, or its commit is
+                    if !hosted_before && state.terminals.contains_key(&id) {
+                        // This attempt installed a worker before failing, even
+                        // if its program has exited since: the holder
+                        // committed to it, or its commit is
                         // ambiguous. Either way, never adopt again or retry
                         // its source publication automatically. Keep this
                         // exact original for inspection and explicit Close,
-                        // with everything a successful adoption records, and
-                        // stop the restore without restoring its execution
-                        // authority.
+                        // with everything a successful adoption records but
+                        // its execution authority. The rest of the restore
+                        // does not depend on it.
                         let mut message = format!(
                             "Terminal {id} adoption retained its original owner but its source publication failed: {error}"
                         );
@@ -3032,24 +3043,11 @@ pub(super) fn adopt_carried_terminal(
                             ));
                         }
                         tracing::warn!(terminal = %id, %error,
-                            "adopted a carried terminal whose source publication failed; recovery-only startup required");
-                        state.retain_startup_recovery(message);
+                            "adopted a carried terminal whose source publication failed; it is held until it is closed");
+                        state.hold_original(id, message);
                         return true;
                     }
-                    // A worker this attempt installed that already completed
-                    // keeps its final screen; it still inherits the lineage.
-                    if !hosted_before
-                        && state.terminals.contains_key(&id)
-                        && let Err(lineage) = state.record_adopted_original(
-                            &previous,
-                            screen_lost,
-                            terminal.source.resume_hint.as_deref(),
-                        )
-                    {
-                        tracing::warn!(terminal = %id, error = %lineage.message,
-                            "completed carried terminal could not record its lineage");
-                    }
-                    if state.startup_recovery().is_some() {
+                    if state.startup_recovery().is_some() || state.original_hold(id).is_some() {
                         return false; // never re-adopt an ACK-ambiguous original
                     }
                 }

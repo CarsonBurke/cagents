@@ -20,23 +20,6 @@ on:
       - "mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/Theme.kt"
       - "mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/Navigation.kt"
       - "mobile/androidApp/src/main/res/drawable/**"
-  pull_request:
-    paths:
-      - ".github/workflows/pages.yml"
-      - "website/**"
-      # The docs pages are the guides in docs/, and the download page shows
-      # the installation guide's commands.
-      - "docs/*.md"
-      # The home page draws the app's window with the app's palettes and
-      # icons, and the README's renders of it must keep up with them.
-      - "src/terminal/theme.rs"
-      - "crates/cagents-ui-kit/src/icons/**"
-      - "vendor/libcosmic/cosmic-icons/**"
-      # The phone beside it, and the Android app's page, draw the app with
-      # its own palettes, places and marks.
-      - "mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/Theme.kt"
-      - "mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/Navigation.kt"
-      - "mobile/androidApp/src/main/res/drawable/**"
   # The site links each download only once a release has it, so a published
   # release rebuilds the site from main.
   release:
@@ -46,11 +29,9 @@ on:
 permissions:
   contents: read
 
-# Pull requests only build and test the site; a newer push to the same pull
-# request replaces its run. Deployments from main queue rather than cancel.
+# Deployments queue rather than cancel.
 concurrency:
-  group: pages-${{ github.event_name == 'pull_request' && github.ref || 'deploy' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: pages-deploy
 
 jobs:
   # A release event runs on its tag, which the Pages environment doesn't
@@ -104,7 +85,7 @@ jobs:
       # the announcement doesn't hold up the site.
       - name: List the pages this deployment changes
         id: indexnow
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main'
         continue-on-error: true
         run: |
           submission="$(node scripts/indexnow.mjs)"
@@ -112,7 +93,6 @@ jobs:
         working-directory: website
 
       - name: Upload website artifact
-        if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
         with:
           path: website/dist
@@ -120,7 +100,7 @@ jobs:
   deploy:
     name: Deploy website
     needs: build
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main'
     permissions:
       pages: write
       id-token: write

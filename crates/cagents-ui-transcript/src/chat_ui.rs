@@ -27,7 +27,7 @@ pub mod retained;
 pub mod revised;
 pub mod row_owners;
 pub mod syntax_fences;
-pub mod table_layout;
+pub use cagents_ui_kit::table_layout;
 pub mod text_copy;
 pub use cagents::chat::tool_title;
 pub mod unloaded;

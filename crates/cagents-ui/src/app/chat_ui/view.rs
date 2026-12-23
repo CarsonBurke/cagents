@@ -1807,8 +1807,8 @@ fn queue_row<'a>(row: QueueRow<'a>, ends: QueueRowEnds<'a>) -> Element<'a, Messa
     }
     let (glyph, detail) = timing.mark();
     let detail = ends.reason.unwrap_or(Cow::Borrowed(detail));
-    // The controls take the place of the words on when it goes, for a screen
-    // reader too, so the glyph says them.
+    // The controls take the place of the words on when it goes and of the
+    // files' count, for a screen reader too, so the glyph says them.
     let said: Cow<'_, str> = match &ends.status {
         Some(status) => format!("{status}. {detail}").into(),
         None => detail.clone(),
@@ -1816,6 +1816,17 @@ fn queue_row<'a>(row: QueueRow<'a>, ends: QueueRowEnds<'a>) -> Element<'a, Messa
     let said = match ends.place {
         Some(place) => format!("{place}. {said}").into(),
         None => said,
+    };
+    // A message of files alone is titled by them.
+    let marks_files = !attachments.is_empty() && !text.is_empty();
+    let said = if marks_files {
+        let count = attachments.len();
+        let noun = if count == 1 { "file" } else { "files" };
+        // Some of the reasons are whole sentences.
+        let said = said.trim_end_matches('.');
+        format!("{said}. With {count} {noun}: {files}").into()
+    } else {
+        said
     };
     let glyph: Element<'_, Message> = match (ends.place, glyph) {
         (Some(place), Some(_)) => design::caption(place.to_string()).into(),
@@ -1828,7 +1839,7 @@ fn queue_row<'a>(row: QueueRow<'a>, ends: QueueRowEnds<'a>) -> Element<'a, Messa
     let lead = crate::interaction::tooltip(crate::ui_controls::labelled(glyph, said), detail);
     debug_assert!(text.len() <= QUEUE_PREVIEW_BYTES);
     let mut marks: Vec<Element<'_, Message>> = Vec::new();
-    if !attachments.is_empty() && !text.is_empty() {
+    if marks_files {
         marks.push(crate::interaction::tooltip(
             widget::row::with_children(vec![
                 crate::ui_controls::passive_icon(Icon::Attachment, design::COMPACT_ICON_SIZE),
@@ -2951,11 +2962,19 @@ fn mentions(choice: &chat::Choice, needle: &str) -> bool {
 
 fn stake(choice: &chat::Choice) -> Stake {
     const REFUSALS: [&str; 5] = ["deny", "decline", "reject", "cancel", "abort"];
-    // Codex's "Allow and remember" keeps a rule past the session.
     const BREADTH: [&str; 4] = ["session", "always", "every", "remember"];
+    // What follows names the rule, and a command or a host can hold any of
+    // the words below.
+    if choice.label.starts_with(chat::DENY_AND_REMEMBER) {
+        return Stake::Refuse;
+    }
+    if choice.label.starts_with(chat::ALLOW_AND_REMEMBER) {
+        return Stake::Session;
+    }
     if REFUSALS.iter().any(|word| mentions(choice, word)) {
         Stake::Refuse
-    } else if BREADTH.iter().any(|word| mentions(choice, word)) {
+    } else if chat::decides_with_terms(choice) || BREADTH.iter().any(|word| mentions(choice, word))
+    {
         Stake::Session
     } else {
         Stake::Once
@@ -2998,6 +3017,26 @@ fn keep_planning(request: &chat::Request) -> Option<&chat::Choice> {
         .actions
         .iter()
         .find(|choice| stake(choice) == Stake::Refuse)
+}
+
+/// The answer that sends the note a refusal can carry.
+fn noted_refusal(request: &chat::Request) -> Option<&chat::Choice> {
+    request
+        .actions
+        .iter()
+        .find(|choice| choice.id == chat::DENY && request.takes_denial_note())
+}
+
+/// Whether the reader has written the note only a refusal sends.
+fn denial_noted(request: &chat::Request, answers: &Answers) -> bool {
+    answers
+        .get(&(request.id.clone(), chat::DENIAL_NOTE.to_owned()))
+        .is_some_and(|values| values.iter().any(|value| !value.trim().is_empty()))
+}
+
+/// The box a refusal's note is written in.
+pub(super) fn denial_note_id(target: Target, request: &str) -> widget::Id {
+    card_control_id(target.card, &format!("chat-denial-note-{request}"))
 }
 
 /// Enter submits a question form, never a permission, consent, or fieldless
@@ -3221,6 +3260,29 @@ impl Cagents {
         }
     }
 
+    /// The models of `provider` that `runtime`'s model picker lists, and the
+    /// default it tags: those of the account the conversation runs on, or of
+    /// the one a draft moved to `provider` would start on.
+    pub(super) fn offered_catalog(
+        &self,
+        runtime: &Runtime,
+        provider: Provider,
+    ) -> Option<&crate::account::cache::Catalog> {
+        let recipe = &runtime.session.launch.recipe;
+        let account = if provider == runtime.session.launch.provider {
+            self.chat_account(provider, recipe)
+        } else {
+            // Only an open picker shows another provider's models.
+            runtime.model_picker.as_ref().map(|_| {
+                self.default_account_for_directory(provider, &recipe.working_directory)
+                    .id()
+            })
+        };
+        self.account_ui
+            .catalog_for(provider, account.as_ref())
+            .map(|listed| &listed.catalog)
+    }
+
     pub(in crate::app) fn chat_view(&self, card: CardId) -> Element<'_, Message> {
         let trailing_clearance = if self.pane_shows_inspector_toggle(card) {
             crate::app::pane_inspector::TOGGLE_CLEARANCE
@@ -3252,7 +3314,7 @@ impl Cagents {
                                 && self.account_ui.offers(*provider)
                         }))
                         .map(|provider| {
-                            let catalog = self.account_ui.catalog(provider);
+                            let catalog = self.offered_catalog(runtime, provider);
                             Offer {
                                 provider,
                                 models: catalog
@@ -3265,7 +3327,7 @@ impl Cagents {
                     vec![Offer {
                         provider: current,
                         models: &runtime.snapshot.models,
-                        catalog: self.account_ui.catalog(current),
+                        catalog: self.offered_catalog(runtime, current),
                     }]
                 };
                 runtime.show_agents_beside(self.inspector_lists_agents(card));
@@ -4016,6 +4078,69 @@ fn feedback_view<'a>(
         .into()
 }
 
+/// The note a refusal carries: why, or what to do instead. Enter refuses with
+/// it and never allows, and does nothing while there is nothing to send.
+fn denial_note_view<'a>(
+    target: Target,
+    context: &AnswerContext,
+    request: &'a chat::Request,
+    field: &'a chat::Field,
+    answers: &'a Answers,
+    available: bool,
+) -> Element<'a, Message> {
+    let typed = answers
+        .get(&(request.id.clone(), field.id.clone()))
+        .and_then(|values| values.first())
+        .map(String::as_str)
+        .unwrap_or("");
+    let (request_id, field_id) = (request.id.clone(), field.id.clone());
+    let refuse = noted_refusal(request)
+        .filter(|_| available && denial_noted(request, answers))
+        .map(|choice| {
+            let refuse = action(Action::Answer(Box::new(AnswerSubmission {
+                target,
+                host: context.host.clone(),
+                session: context.session,
+                request: request.clone(),
+                action: choice.id.clone(),
+            })));
+            move |_: String| refuse.clone()
+        });
+    widget::column::with_children(vec![
+        design::caption(field.label.as_str())
+            .class(cosmic::theme::Text::Custom(design::muted_text))
+            .into(),
+        widget::row::with_children(vec![
+            crate::ui_controls::field::text(field.description.as_str(), typed)
+                .id(denial_note_id(target, &request.id))
+                .name(field.label.as_str())
+                .width(Length::Fill)
+                .on_input_maybe(available.then_some(move |value| {
+                    action(Action::Field(
+                        target,
+                        request_id.clone(),
+                        field_id.clone(),
+                        value,
+                    ))
+                }))
+                .on_submit_maybe(refuse)
+                .into(),
+            crate::ui_controls::button::quiet("Remove note")
+                .on_press_maybe(
+                    available
+                        .then(|| action(Action::DenialNote(target, request.id.clone(), false))),
+                )
+                .into(),
+        ])
+        .spacing(step::GAP_S)
+        .align_y(Alignment::Center)
+        .into(),
+    ])
+    .spacing(step::GAP_XS)
+    .width(Length::Fill)
+    .into()
+}
+
 /// Whether `press` sends what should change about a plan: as Enter sends
 /// from the composer, Ctrl+Enter always and Enter alone when `enter_sends`;
 /// Shift+Enter is always a new line.
@@ -4402,6 +4527,7 @@ fn answers_view<'a>(
     context: &AnswerContext,
     request: &'a chat::Request,
     answers: &Answers,
+    noting: bool,
     available: bool,
     surface: RequestSurface,
 ) -> Element<'a, Message> {
@@ -4417,18 +4543,38 @@ fn answers_view<'a>(
         .into();
     }
     // Once the reader says what a plan should change, keeping it planning
-    // is what sends that, and approving it would drop it.
+    // is what sends that, and approving it would drop it. A note written for
+    // a refusal makes that the answer Enter gives; allowing sends no note.
     let revised = plan_revised(request, answers);
     let primary = if revised {
         keep_planning(request)
+    } else if noting && denial_noted(request, answers) {
+        noted_refusal(request)
     } else {
         primary_answer(request)
     }
     .map(|choice| &choice.id);
-    widget::row::with_children(
-        ordered_answers(request)
+    // Beside the refusal it extends. The permissions popover has keys of its
+    // own for moving between answers, so a note is written here, in the
+    // conversation, which stays in view beneath it.
+    let note = noted_refusal(request)
+        .filter(|_| !noting && surface != RequestSurface::Permissions)
+        .map(|choice| &choice.id);
+    let ordered = ordered_answers(request);
+    let terms: Vec<_> = ordered
+        .iter()
+        .filter(|choice| lists_terms(request, choice))
+        .map(|choice| {
+            design::caption(format!("{}: {}", choice.label, choice.description))
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .width(Length::Fill)
+                .into()
+        })
+        .collect();
+    let answers = widget::row::with_children(
+        ordered
             .into_iter()
-            .map(|choice| {
+            .flat_map(|choice| {
                 let dropped = revised && chat::plan_approval_mode(&choice.id).is_some();
                 let message = (available && !dropped).then_some(action(Action::Answer(Box::new(
                     AnswerSubmission {
@@ -4456,16 +4602,20 @@ fn answers_view<'a>(
                         control.into()
                     }
                 };
-                if choice.description.is_empty() {
+                let control = if choice.description.is_empty() || lists_terms(request, choice) {
                     control
                 } else {
-                    // Providers put the whole payload a decision sends in
-                    // its description, which is a paragraph of JSON on a
-                    // button. Held here it stays available to a reader who
-                    // wants it without being in the way of one who does
-                    // not.
                     crate::interaction::tooltip(control, choice.description.as_str())
-                }
+                };
+                let note =
+                    (note == Some(&choice.id)).then(|| {
+                        crate::ui_controls::button::quiet("Deny with a note")
+                            .on_press_maybe(available.then(|| {
+                                action(Action::DenialNote(target, request.id.clone(), true))
+                            }))
+                            .into()
+                    });
+                std::iter::once(control).chain(note)
             })
             .collect::<Vec<_>>(),
     )
@@ -4473,8 +4623,34 @@ fn answers_view<'a>(
     .align_y(Alignment::Center)
     // Answers wrap rather than run off the edge of a narrow pane: an
     // answer a reader cannot see is an answer they do not have.
-    .wrap()
+    .wrap();
+    if terms.is_empty() {
+        return answers.into();
+    }
+    // Beneath the answers, so that long terms never push them out of view.
+    widget::column::with_children(vec![
+        answers.into(),
+        widget::column::with_children(terms)
+            .spacing(step::GAP_XS)
+            .into(),
+    ])
+    .spacing(step::GAP_S)
     .into()
+}
+
+/// Whether an answer's description is written out beneath the answers rather
+/// than held in a tooltip: what an approval would allow beyond this request
+/// has to be readable before it is given, with a keyboard as with a pointer.
+fn lists_terms(request: &chat::Request, choice: &chat::Choice) -> bool {
+    matches!(
+        request.kind,
+        chat::RequestKind::Approval | chat::RequestKind::Consent
+    ) && !choice.description.is_empty()
+        && ![
+            chat::ACP_ALLOW_ONCE_DESCRIPTION,
+            chat::ACP_REJECT_ONCE_DESCRIPTION,
+        ]
+        .contains(&choice.description.as_str())
 }
 
 pub(super) fn ordered_answers(request: &chat::Request) -> Vec<&chat::Choice> {

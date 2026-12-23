@@ -1795,6 +1795,43 @@ fn unloaded_catalog_rows_do_not_take_followed_history_slots() {
     assert!(state.subagents.last().unwrap().last_seen_running());
 }
 
+/// An older subagent of a fleet keeps only the start of its task. A code
+/// span that start ends within stays one, rather than opening with a
+/// backtick nothing closes (#8816).
+#[test]
+fn the_start_of_a_trimmed_task_leaves_no_marker_open() {
+    let events = (0..40)
+        .flat_map(|index| {
+            let id = format!("child-{index}");
+            [
+                Event::Subagent {
+                    id: id.clone(),
+                    kind: String::new(),
+                    description: format!("Run `cargo test {}` now", "--quiet ".repeat(100)),
+                    model: None,
+                    status: Some(ToolStatus::Succeeded),
+                    waiting: None,
+                    detail: None,
+                    background: None,
+                },
+                Event::SubagentItem {
+                    id,
+                    item: text(&format!("step-{index}"), "Checked the diff"),
+                },
+            ]
+        })
+        .collect();
+    let mut state = Snapshot::default();
+    project_events_for_test(&mut state, events);
+    let (oldest, newest) = (&state.subagents[0], &state.subagents[39]);
+    assert!(oldest.items.is_empty());
+    // The 512 bytes kept of it, and the backtick that closes them.
+    assert_eq!(oldest.description.len(), 513);
+    assert!(oldest.description.starts_with("Run `cargo test --quiet"));
+    assert!(oldest.description.ends_with('`'), "{}", oldest.description);
+    assert!(newest.description.starts_with("Run `cargo test"));
+}
+
 /// A fleet's finished subagents stay listed, and counted, though only the
 /// newest keep their transcripts. Past that, a provider can still say more
 /// of one it trimmed: a late step, its final status, a late merge. Each
@@ -2312,7 +2349,9 @@ fn queued_interrupt_rechecks_background_tasks_at_provider_dispatch() {
         handle.check_update_readiness().unwrap(),
         UpdateReadiness::Busy
     );
-    let refused = handle.interrupt_owned(None, false).unwrap_err();
+    let Rejection::Refused(refused) = handle.interrupt_owned(None, false).unwrap_err() else {
+        panic!("nothing was stopped");
+    };
     assert!(
         refused.contains("8 running background subagents")
             && refused.contains("\u{201c}Started after the caller observed idle\u{201d}"),
@@ -6335,6 +6374,7 @@ fn real_unix_websocket_preserves_hidden_history_pongs_and_interrupts_before_clos
             | Update::TurnStarted { .. }
             | Update::SideAnswer(_)
             | Update::Schedule { .. }
+            | Update::BackgroundCommands(_)
             | Update::LoginVerificationFinished { .. }
             | Update::Execution { .. } => None,
         })
@@ -9627,7 +9667,7 @@ fn an_active_runs_stop_keeps_its_identity_at_adapter_dispatch() {
         handle
             .interrupt_owned(Some(RunId::new()), false)
             .unwrap_err(),
-        RUN_NO_LONGER_ACTIVE
+        Rejection::Refused(RUN_NO_LONGER_ACTIVE.into())
     );
     handle.interrupt_owned(Some(run), false).unwrap();
     assert_eq!(received.try_recv().unwrap(), run);
@@ -11007,6 +11047,126 @@ fn repeated_failed_verifications_keep_only_bounded_latest_detail_and_history() {
     );
     assert_eq!(state.error, None);
     assert_eq!(state.items, retained);
+}
+
+/// A provider can take a message off cagents' hands and refuse it afterwards,
+/// as Codex can a steer. Each sender waits for the answer to its own message,
+/// also behind another, while the conversation goes on taking commands.
+#[test]
+fn each_message_the_provider_answers_later_is_answered_by_itself() {
+    struct Answers(crossbeam_channel::Sender<()>);
+    impl Adapter for Answers {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            Ok(match command {
+                Command::Compact => Step {
+                    events: vec![
+                        Event::Ready(true),
+                        Event::Status {
+                            busy: true,
+                            detail: String::new(),
+                        },
+                    ],
+                    ..Step::default()
+                },
+                Command::Prompt { text, .. } => {
+                    self.0.send(()).unwrap();
+                    Step {
+                        prompt_acknowledgement: Some(PromptAcknowledgement::Pending(text)),
+                        ..Step::default()
+                    }
+                }
+                // The provider's answer to the message `model` names.
+                Command::SetModel { model, .. } => Step {
+                    prompt_acknowledgement: Some(PromptAcknowledgement::Settled {
+                        result: if model.starts_with("refused") {
+                            Err(format!("fixture refuses {model}"))
+                        } else {
+                            Ok(())
+                        },
+                        request: model,
+                    }),
+                    ..Step::default()
+                },
+                _ => return Err("unsupported fixture command".into()),
+            })
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: std::env::temp_dir(),
+        environment: BTreeMap::new(),
+    };
+    let mut initial = Step::default();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let (taken, submitted) = crossbeam_channel::unbounded();
+    let handle =
+        LocalHandle::start(spec, Box::new(Answers(taken)), initial, store, None, |_| {}).unwrap();
+    handle.command(Command::Compact).unwrap();
+    for mode in [
+        super::super::PromptMode::Steer,
+        super::super::PromptMode::Queue,
+    ] {
+        let send = |text: &str| {
+            let (handle, text) = (handle.clone(), text.to_owned());
+            let sender = thread::spawn(move || {
+                handle.try_command(Command::Prompt {
+                    text,
+                    attachments: Vec::new(),
+                    mode,
+                })
+            });
+            submitted.recv_timeout(Duration::from_secs(5)).unwrap();
+            sender
+        };
+        let answer = |message: &str| {
+            handle
+                .command(Command::SetModel {
+                    model: message.into(),
+                    reasoning: None,
+                })
+                .unwrap();
+        };
+        let refused = send("refused");
+        let kept = send("kept");
+        answer("kept");
+        assert_eq!(kept.join().unwrap(), Ok(()));
+        assert!(!refused.is_finished(), "its own answer is still to come");
+        answer("refused");
+        assert_eq!(
+            refused.join().unwrap(),
+            Err(Rejection::Refused("fixture refuses refused".into()))
+        );
+    }
+    // One the provider never answers may have been taken.
+    let unanswered = thread::spawn({
+        let handle = handle.clone();
+        move || {
+            handle.try_command(Command::Prompt {
+                text: "unanswered".into(),
+                attachments: Vec::new(),
+                mode: super::super::PromptMode::Steer,
+            })
+        }
+    });
+    submitted.recv_timeout(Duration::from_secs(5)).unwrap();
+    handle.close().unwrap();
+    assert!(matches!(
+        unanswered.join().unwrap(),
+        Err(Rejection::Unacknowledged(_))
+    ));
 }
 
 #[test]

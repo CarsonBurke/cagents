@@ -72,7 +72,7 @@ function colour(expression, named = {}) {
 }
 
 // The app's colours, by Material role,
-// with its status colours as attention, onAttention, working and success.
+// with its status colours as attention, onAttention, working, success and merged.
 export function phoneSchemes(source = readFileSync(new URL("Theme.kt", UI), "utf8")) {
   const named = Object.fromEntries([...source.matchAll(/private val (\w+) = (Color\(0x[0-9a-fA-F]{8}\))/g)]
     .map(([, name, value]) => [name, colour(value)]));
@@ -90,13 +90,13 @@ export function phoneSchemes(source = readFileSync(new URL("Theme.kt", UI), "utf
   if (!status) throw new Error("Theme.kt has no status colours for dark and light");
   const statusColours = (args, roles) => {
     const values = args.split(/,(?![^(]*\))/).map((value) => value.trim());
-    if (values.length !== 4) throw new Error(`Theme.kt: StatusColors takes 4 colours, not ${values.length}`);
-    const [attention, onAttention, working, success] = values.map((value) => {
+    if (values.length !== 5) throw new Error(`Theme.kt: StatusColors takes 5 colours, not ${values.length}`);
+    const [attention, onAttention, working, success, merged] = values.map((value) => {
       const role = value.match(/^scheme\.(\w+)$/)?.[1];
       if (role && !roles[role]) throw new Error(`Theme.kt: no colour for scheme.${role}`);
       return role ? roles[role] : colour(value, named);
     });
-    return { attention, onAttention, working, success };
+    return { attention, onAttention, working, success, merged };
   };
   const light = { ...BASELINE.light, ...scheme("LightScheme") };
   const dark = { ...BASELINE.dark, ...scheme("DarkScheme") };

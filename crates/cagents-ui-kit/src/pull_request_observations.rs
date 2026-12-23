@@ -14,7 +14,8 @@
 //! Checks and reviews are read in different detail by each reader, and checks
 //! move without `updatedAt`, so each surface keeps the ones it read for as
 //! long as they are of the head and of the open or finished pull request it
-//! shows.
+//! shows. So it does with the lines a pull request changes and whether it
+//! still merges.
 
 use crate::{
     github_identity::PullRequestKey,
@@ -195,6 +196,8 @@ impl Observations {
             checks: row.checks.filter(|_| same_head && same_phase),
             review: row.review.filter(|_| same_phase),
             read: Some(seen.read),
+            size: row.size.filter(|_| same_head),
+            mergeable: row.mergeable.filter(|_| same_head && same_phase),
             ..row.clone()
         })
     }
@@ -435,6 +438,9 @@ mod tests {
             review: None,
             updated_at: format!("2026-12-01T00:00:{updated:02}Z"),
             read: Some(Read::new("me", at)),
+            size: None,
+            created_at: None,
+            mergeable: None,
         }
     }
 
@@ -507,6 +513,12 @@ mod tests {
                 ..Default::default()
             }),
             review: Some(Review::Approved),
+            size: Some(crate::work::Size {
+                additions: 3,
+                deletions: 1,
+                files: 4,
+            }),
+            mergeable: Some(true),
             ..row(URL, PullRequestState::Open, 1, 1)
         };
         let listed = conversation_row(own.clone(), detail.to_vec());
@@ -547,6 +559,8 @@ mod tests {
             let board = shown(&seen, &own);
             assert_eq!(board.checks, own.checks.filter(|_| checks));
             assert_eq!(board.review, own.review.filter(|_| review));
+            assert_eq!(board.size, own.size.filter(|_| lines));
+            assert_eq!(board.mergeable, own.mergeable.filter(|_| checks));
             let inspector = seen.conversation_row(&listed).unwrap();
             assert_eq!(
                 inspector.checks.as_slice(),
@@ -639,6 +653,9 @@ mod tests {
                 derived: crate::work::Column::InReview,
                 pinned: false,
                 head_comparison: None,
+                subject: None,
+                summary: None,
+                size: None,
             }],
             linear_unavailable: None,
         });
@@ -685,6 +702,9 @@ mod tests {
                     derived: crate::work::Column::InReview,
                     pinned: false,
                     head_comparison,
+                    subject: None,
+                    summary: None,
+                    size: None,
                 }],
                 linear_unavailable: None,
             })

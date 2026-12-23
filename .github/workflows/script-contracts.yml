@@ -1,7 +1,8 @@
 name: Script contracts
 
+# The first job of the suites' plan, with the source checks.
+# script-contracts-more.yml has the plan's other jobs.
 on:
-  pull_request:
   push:
     branches:
       - main
@@ -11,9 +12,8 @@ permissions:
 
 concurrency:
   group: script-contracts-${{ github.ref }}
-  # A newer push supersedes a pull request's run. A started main run finishes;
-  # GitHub still replaces a main run that is only queued with the newest one.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # A started run finishes. Pushes made meanwhile share the next one: GitHub
+  # replaces a run that is only queued with the newest.
 
 env:
   RUSTUP_TOOLCHAIN: 1.93.0
@@ -21,23 +21,17 @@ env:
   PYTHONDONTWRITEBYTECODE: "1"
   CARGO_NET_OFFLINE: "true"
 
-# Every job checks out the event's own commit: for a pull request, its merge
-# result, which is also where GitHub reads this workflow from. Suites and the
-# sources they test therefore never come from different revisions.
+# Every job checks out the pushed commit, which is also where GitHub reads this
+# workflow from. Suites and the sources they test therefore never come from
+# different revisions.
 #
 # Each job works out its own part of the plan, which is the same in all of them.
-# A job to plan and another to sum up would each wait for a runner of their own,
-# and every job the workflow lists here is a check that GitHub shows as pending
-# until it ends.
+# A job to plan and another to sum up would each wait for a runner of their own.
 jobs:
   contracts:
-    name: Script contracts ${{ matrix.job }}
+    name: Script contracts 1
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        job: [1, 2, 3, 4]
     defaults:
       run:
         shell: bash
@@ -48,39 +42,29 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
 
-      # A pull request that changes only Rust sources or Markdown, which
-      # nothing here compiles or renders, runs just the suites that read a
-      # changed file; any other change runs them all, as every main push does.
-      # A job with no units is done, except the first, which always makes the
-      # source checks.
       - name: Plan this job
         id: plan
         run: |
-          units=$(python3 -I -B scripts/script-contracts plan --event "$GITHUB_EVENT_NAME" --job "${{ matrix.job }}")
+          units=$(python3 -I -B scripts/script-contracts plan --job 1)
           printf 'units=%s\n' "$units" >> "$GITHUB_OUTPUT"
 
       - name: Refuse missing, symlinked or unlisted suites and bad shell syntax
-        if: matrix.job == 1
         run: python3 -I -B scripts/script-contracts verify
 
       # The selection above can skip the suite that tests it, so it is tested
       # here on every event.
       - name: Test the suite planner
-        if: matrix.job == 1
-        run: python3 -I -B tests/script_contracts.py
+        run: python3 -I -B tests/script_contracts.py -v
 
       - uses: ./.github/actions/script-contracts-setup
         id: setup
-        if: matrix.job == 1 || steps.plan.outputs.units != '[]'
 
       - name: Check repository formatting
-        if: matrix.job == 1
         run: |
           python3 -I -B tests/check_format.py FormatCheck.test_workspace_inventory
           scripts/check-format
 
       - name: Check selected IPC source contract
-        if: matrix.job == 1
         env:
           PUSH_BEFORE: ${{ github.event.before }}
         run: |
@@ -90,13 +74,11 @@ jobs:
           python3 -I -B scripts/check-protocol-contract --base-ref "$base"
 
       - name: Check older clients are proven at the merged protocol
-        if: matrix.job == 1
         run: |
           python3 -I -B tests/check_older_clients.py -v
           python3 -I -B scripts/check-older-clients
 
       - name: Check every protocol main served is a live-update source or retired
-        if: matrix.job == 1
         run: |
           python3 -I -B tests/check_update_sources.py -v
           python3 -I -B scripts/check-update-sources
@@ -106,13 +88,11 @@ jobs:
       # install of that release unable to update live, and a release tag cut
       # from this source would be refused at admission.
       - name: Check every published release can update live to this source
-        if: matrix.job == 1
         env:
           GH_TOKEN: ${{ github.token }}
         run: scripts/release-actions require-live-sources "$(git rev-parse HEAD)"
 
       - name: Check every bundled asset's current hash is recorded last
-        if: matrix.job == 1
         run: |
           python3 -I -B tests/check_bundled_assets.py -v
           python3 -I -B scripts/check-bundled-assets

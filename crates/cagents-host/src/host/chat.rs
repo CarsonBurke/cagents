@@ -1,10 +1,12 @@
 use super::{
-    control_gate::Shared,
+    control_gate::{self, ControlGate, Shared},
     lock::HostGuard,
     state::{ClientId, HostLock, HostState, SharedHost},
 };
 #[cfg(test)]
 mod account_isolation_tests;
+#[cfg(test)]
+mod account_move_tests;
 #[cfg(test)]
 mod account_recovery_target_tests;
 pub(super) mod background_close;
@@ -19,16 +21,16 @@ mod account_recovery;
 pub(in crate::host) use account_recovery::BEFORE_RETAINED_UPGRADE_CONFIRMATION;
 use account_recovery::*;
 pub(in crate::host) use account_recovery::{
-    DirectResume, can_resume_parked_direct, can_resume_stopped_login, reopened_unnamed_login,
-    resume_direct,
+    AutomaticSwitch, DirectResume, can_resume_parked_direct, can_resume_stopped_login,
+    recover_account, reopened_unnamed_login, resume_direct,
 };
 mod lost_execution;
 pub(in crate::host) use lost_execution::lost_processes;
 use lost_execution::*;
 mod upgrade;
 pub(super) use commands::answer_pending;
-pub(in crate::host) use commands::prepare_ordinary_pane_resume;
 use commands::*;
+pub(in crate::host) use commands::{Begun, Unanswered, prepare_ordinary_pane_resume};
 #[cfg(target_os = "macos")]
 pub(super) use upgrade::record_agent_login_path;
 #[cfg(target_os = "linux")]
@@ -48,6 +50,8 @@ mod console_relaunch_tests;
 #[cfg(test)]
 mod failed_upgrade_stop_tests;
 pub(super) mod floor_history;
+#[cfg(test)]
+mod hidden_observation_tests;
 pub(super) mod history_retirement;
 #[cfg(test)]
 mod lost_agent_close_tests;
@@ -95,6 +99,8 @@ mod start_retryability_tests;
 mod startup_tests;
 #[cfg(test)]
 mod transcript_retention_tests;
+#[cfg(test)]
+mod unfinished_tests;
 #[cfg(test)]
 mod unserved_resume_tests;
 pub(super) mod upgrade_resolution;
@@ -817,10 +823,25 @@ fn changed_for_instance(
             return;
         }
         if matches!(update, Update::TurnStarted { .. }) {
+            if let Some(unfinished) = host.services().unfinished() {
+                unfinished.not_stopping(id);
+            }
             if let Some(notifications) = host.services().notifications() {
                 notifications.session_started_turn(id, predecessors);
             }
             return;
+        }
+        match &update {
+            Update::Activity { state, .. } if !stream.handle.is_ending() => {
+                super::unfinished::activity(&host, &stream.current_session(), *state);
+            }
+            Update::BackgroundCommands(commands) => {
+                if !stream.handle.is_ending() {
+                    super::unfinished::commands(&host, &stream.current_session(), commands);
+                }
+                return;
+            }
+            _ => {}
         }
         if matches!(update, Update::Activity { .. }) {
             host.tally_updates().notify_one();
@@ -878,6 +899,7 @@ fn changed_for_instance(
             host.watchers().mobile_sessions_changed();
         }
         if matches!(update, Update::ConversationNameChanged) {
+            super::unfinished::named(&host, id, stream.handle.session_id());
             if let Some(work) = host.services().work() {
                 work.conversation_identity_changed(id);
             }
@@ -1010,6 +1032,7 @@ fn changed_for_instance(
         chats,
         clients,
         claude_settings,
+        unconfirmed_deliberate_closes,
         ..
     } = &mut *state;
     let Some(record) = chats.get_mut(&id) else {
@@ -1019,8 +1042,10 @@ fn changed_for_instance(
     // Check the exact current producer under HostState; a failed/retained owner
     // must not masquerade as released work. Remote proxies publish Resident
     // metadata before this callback, so this reads no helper or transcript.
-    let completed = record.handle().is_completed();
-    if completed && !record.handle().provider_running() {
+    let handle = record.handle();
+    let completed = handle.is_completed();
+    let provider_ended = completed && !handle.provider_running();
+    if provider_ended {
         claude_settings.unwatch(id);
     }
     let released = completed && !record.handle().owns_work();
@@ -1069,16 +1094,38 @@ fn changed_for_instance(
         // An old producer callback can consume the shared rearm after an ACK
         // but arrive here with a pre-ACK generation. Keep waiting subscribers
         // armed; only successful delivery in their own epoch coalesces future
-        // output.
-        if stream.subscribers.iter().any(|(client, visible)| {
+        // output. The daemon's own subscription has no delivery to coalesce
+        // into, and would otherwise rearm after every update of an agent's
+        // conversation for as long as it works. A close whose outcome is
+        // unknown waits for a newer generation the same way.
+        let unsettled = unconfirmed_deliberate_closes.get(&id).is_some_and(
+            |&(recorded_instance, recorded_gen)| {
+                recorded_instance == stream.execution_instance && *generation <= recorded_gen
+            },
+        );
+        let waiting = stream.subscribers.iter().any(|(client, visible)| {
             !visible
+                && clients.contains_key(client)
                 && stream
                     .observations
                     .get(client)
                     .is_none_or(|observation| !observation.notified)
-        }) {
+        });
+        if unsettled || waiting {
             stream.handle.observe_next_update();
         }
+    }
+    // Whatever closes a chat fences it first, so a provider that ends
+    // without that ended by itself. One goes with the helper that ran it.
+    if (provider_ended || handle.lost_helper())
+        && let Some(unfinished) = state.services.unfinished()
+        && unfinished.ended(
+            id,
+            state.chat_spawning.contains_key(&id) || state.native_closing.contains_key(&id),
+            super::unfinished::AtExit::of(&handle),
+        )
+    {
+        state.watchers_state.notifications_changed();
     }
     // The completion flag is published after the final Activity event.
     // An overview read triggered only by Activity can still see the old row.
@@ -1329,7 +1376,7 @@ fn resolve_source(
         let message = match provider {
         // Only a CLI view of a thread this daemon serves can switch, and the
         // window doesn't offer it otherwise; this answers one that asks anyway.
-        Provider::Codex => "Chat can't take over Codex while it runs in this terminal. To continue in chat, quit Codex, close this tab, and open the conversation from Resume conversation.",
+        Provider::Codex => "Chat can't take over Codex while it runs in this terminal. To continue in chat, quit Codex and open the conversation from Resume conversation.",
         Provider::Claude => "Claude has not published an exact live conversation yet. Retry once its live session is available; the terminal has not been stopped.",
         Provider::Omp => "OMP has not published an exact live conversation or fresh-session boundary for this terminal. The terminal has not been stopped; no recent history will be selected.",
         // Antigravity holds its conversation from the first message on, which
@@ -3060,6 +3107,20 @@ pub(super) fn process_admitted(
     request: ClientRequest,
     shared: &mut Option<Shared<'_>>,
 ) -> Result<ServerResponse, ProtocolError> {
+    match begin_admitted(host, client, request, shared)? {
+        Begun::Done(response) => Ok(response),
+        Begun::Unanswered(unanswered) => unanswered.settle(),
+    }
+}
+
+/// As [`process_admitted`], but returns a message its provider answers later
+/// as soon as the provider has it, with the agent's gate released.
+pub(super) fn begin_admitted(
+    host: &SharedHost,
+    client: ClientId,
+    request: ClientRequest,
+    shared: &mut Option<Shared<'_>>,
+) -> Result<Begun, ProtocolError> {
     let request = match request {
         ClientRequest::ChatCommand { chat_id, command }
         | ClientRequest::ChatDeliver {
@@ -3067,7 +3128,7 @@ pub(super) fn process_admitted(
         } if reads_chat_cache(&command) => {
             // Cache reads leave agent ownership unchanged. They also must not
             // hold an agent's dispatch lock while an exclusive request runs.
-            return chat_command(host, client, chat_id, command, None, shared.take());
+            return begin_chat_command(host, client, chat_id, command, None, shared.take());
         }
         request => request,
     };
@@ -3078,11 +3139,26 @@ pub(super) fn process_admitted(
     } = &request
         && defer_interactive_claim(host, client, *chat_id, command)
     {
-        return process_inner(host, client, request);
+        return begin_inner(host, client, request);
     }
     super::agent_execution::interactive(host, client, request, |request| {
-        process_inner(host, client, request)
+        begin_inner(host, client, request)
     })
+}
+
+fn begin_inner(
+    host: &SharedHost,
+    client: ClientId,
+    request: ClientRequest,
+) -> Result<Begun, ProtocolError> {
+    match request {
+        ClientRequest::ChatDeliver {
+            chat_id,
+            command,
+            delivery,
+        } => begin_chat_command(host, client, chat_id, command, Some(delivery), None),
+        request => process_inner(host, client, request).map(Begun::Done),
+    }
 }
 
 #[cfg(target_os = "linux")]

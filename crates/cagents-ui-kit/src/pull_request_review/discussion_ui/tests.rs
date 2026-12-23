@@ -790,6 +790,39 @@ fn resolve_and_reply_controls_remain_usable_during_background_refresh() {
     assert!(!state.refreshing);
 }
 
+/// A review with a write under way isn't left, and says why.
+#[test]
+fn a_pull_request_that_cannot_open_yet_says_why() {
+    let mut state = ready();
+    assert_eq!(state.refused(1), None);
+    state.discussion.busy = true;
+    drop(state.update(super::super::Action::Open(target(2))));
+    assert!(
+        state
+            .refused(2)
+            .is_some_and(|reason| reason.contains("Wait for the GitHub write"))
+    );
+    state.discussion.busy = false;
+    drop(state.update(super::super::Action::Open(target(2))));
+    assert_eq!(state.refused(2), None);
+}
+
+/// A remote can name the repository in another case than GitHub does later.
+/// What was being written comes back all the same.
+#[test]
+fn a_parked_draft_returns_however_its_repository_is_spelled() {
+    let mut state = ready();
+    state.discussion.summary = text_editor::Content::with_text("half a thought");
+    drop(state.update(super::super::Action::Close));
+    let mut respelled = target(1);
+    respelled.repository.owner.make_ascii_uppercase();
+    respelled.repository.name.make_ascii_uppercase();
+    assert_ne!(respelled.repository, target(1).repository);
+    drop(state.update(super::super::Action::Open(respelled)));
+    assert_eq!(state.discussion.summary.text(), "half a thought");
+    assert!(state.parked_discussions.is_empty());
+}
+
 #[test]
 fn review_navigation_preserves_drafts_and_blocks_unresolved_writes() {
     let mut state = ready();
@@ -835,6 +868,26 @@ fn review_navigation_preserves_drafts_and_blocks_unresolved_writes() {
     assert_eq!(state.generation, generation);
     assert_eq!(state.discussion.unknown.as_deref(), Some("lost receipt"));
     assert!(!state.can_mutate_discussion());
+}
+
+/// A write under way keeps its review open, and what was asked of the one
+/// that didn't open must not move it either.
+#[test]
+fn a_review_that_stays_open_for_its_write_keeps_its_file() {
+    use crate::pull_request_review::Action as ReviewAction;
+
+    let mut state = ready().with_descriptions(false);
+    state.discussion.busy = true;
+    for action in [
+        ReviewAction::ShowDescription(2),
+        ReviewAction::ReviewChanges(2),
+        ReviewAction::ResumeReview(2),
+    ] {
+        drop(state.update(ReviewAction::Open(target(2))));
+        drop(state.update(action));
+        assert_eq!(state.target.as_ref().unwrap().pull_request.number, 1);
+        assert_eq!(state.selected(), Some(&RepoPath::parse("file.rs").unwrap()));
+    }
 }
 
 #[test]
@@ -1175,6 +1228,20 @@ fn thread_index_keeps_sides_and_outdated_discussions_separate() {
     drop(state.update_discussion(Action::Reply("right".into())));
     assert!(state.composer_at("file.rs", None, None, true, Some([0, 0])));
     assert!(!state.composer_at("file.rs", None, None, true, Some([7, 7])));
+    assert_eq!(state.draft_path(), Some("file.rs"));
+}
+
+/// A comment stays where it was started while the review shows another file
+/// or its description, so the list of files says where that is.
+#[test]
+fn a_comment_not_sent_stays_with_its_file() {
+    let mut state = ready();
+    assert_eq!(state.draft_path(), None);
+    drop(state.update_discussion(Action::Begin(anchor())));
+    state.selected = None;
+    assert_eq!(state.draft_path(), Some("file.rs"));
+    drop(state.update_discussion(Action::Cancel));
+    assert_eq!(state.draft_path(), None);
 }
 
 #[test]

@@ -67,6 +67,10 @@ fn event(event: Event) -> (Direction, Value) {
     server(ServerLine::Event(event))
 }
 
+fn work_range() -> String {
+    format!("{}..{}", "a".repeat(40), "b".repeat(40))
+}
+
 fn choice(id: &str) -> Choice {
     Choice {
         id: id.into(),
@@ -381,27 +385,16 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         ),
         (
             "ok output page",
-            server(ServerLine::Ok {
-                id: 20,
-                page: Some(DetailPage {
+            server(ServerLine::Ok { id: 20, reply: Reply { page: Some(Box::new(DetailPage {
                     body: DetailBody::Output {
                         text: "Done\n".into(),
                     },
                     next: Some("next".into()),
-                }),
-                commands: None,
-                session: None,
-                start: None,
-                worktree: None,
-                channel: None,
-                agent: None,
-            }),
+                })), ..Reply::default() } }),
         ),
         (
             "ok diff page",
-            server(ServerLine::Ok {
-                id: 21,
-                page: Some(DetailPage {
+            server(ServerLine::Ok { id: 21, reply: Reply { page: Some(Box::new(DetailPage {
                     body: DetailBody::Diff {
                         patches: vec![DiffPart {
                             item: "edit".into(),
@@ -410,32 +403,16 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         }],
                     },
                     next: None,
-                }),
-                commands: None,
-                session: None,
-                start: None,
-                worktree: None,
-                channel: None,
-                agent: None,
-            }),
+                })), ..Reply::default() } }),
         ),
         (
             "ok image page",
-            server(ServerLine::Ok {
-                id: 22,
-                page: Some(DetailPage {
+            server(ServerLine::Ok { id: 22, reply: Reply { page: Some(Box::new(DetailPage {
                     body: DetailBody::Image {
                         base64: "aW1hZ2U=".into(),
                     },
                     next: None,
-                }),
-                commands: None,
-                session: None,
-                start: None,
-                worktree: None,
-                channel: None,
-                agent: None,
-            }),
+                })), ..Reply::default() } }),
         ),
         (
             "conversation.interrupt",
@@ -515,36 +492,18 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         ),
         (
             "ok command list",
-            server(ServerLine::Ok {
-                id: 28,
-                page: None,
-                commands: Some(vec![CommandSummary {
+            server(ServerLine::Ok { id: 28, reply: Reply { commands: Some(vec![CommandSummary {
                     id: command(),
                     revision: 2,
                     name: "Review changes".into(),
                     description: Some("Review a pull request".into()),
                     accepts: CommandAccepts::PullRequest,
                     input: Some("What to focus on".into()),
-                }]),
-                session: None,
-                start: None,
-                worktree: None,
-                channel: None,
-                agent: None,
-            }),
+                }]), ..Reply::default() } }),
         ),
         (
             "ok command run started",
-            server(ServerLine::Ok {
-                id: 29,
-                page: None,
-                commands: None,
-                session: Some(session()),
-                start: None,
-                worktree: None,
-                channel: None,
-                agent: None,
-            }),
+            server(ServerLine::Ok { id: 29, reply: Reply { session: Some(session()), ..Reply::default() } }),
         ),
         (
             "error command already running",
@@ -685,16 +644,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         ),
         (
             "ok",
-            server(ServerLine::Ok {
-                id: 7,
-                page: None,
-                commands: None,
-                session: None,
-                start: None,
-                worktree: None,
-                channel: None,
-                agent: None,
-            }),
+            server(ServerLine::Ok { id: 7, reply: Reply::default() }),
         ),
         (
             "error",
@@ -799,6 +749,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         id: "opus".into(),
                         label: "Opus".into(),
                         reasoning: vec!["low".into(), "high".into()],
+                        default_reasoning: None,
                     }],
                     permission_modes: vec![PermissionMode {
                         id: "default".into(),
@@ -1323,6 +1274,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 rows: 2,
                 lines: vec!["Running tests".into(), "  3 passed".into()],
                 clipped: false,
+                earlier: false,
             })),
         ),
         (
@@ -1404,69 +1356,63 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         ),
         (
             "ok work options",
-            server(ServerLine::Ok {
-                id: 50,
-                page: None,
-                commands: None,
-                session: None,
-                start: Some(Box::new(StartOptions {
+            server(ServerLine::Ok { id: 50, reply: Reply { start: Some(Box::new(StartOptions {
                     providers: vec![
                         StartProvider {
                             id: "claude".into(),
                             label: "Claude Code".into(),
                             surfaces: vec![Surface::Chat, Surface::Terminal],
-                            permission_modes: vec![
-                                PermissionMode {
-                                    id: "manual".into(),
-                                    label: "Ask before edits".into(),
-                                    description: "Review tool requests before allowing them".into(),
-                                },
-                                PermissionMode {
-                                    id: "acceptEdits".into(),
-                                    label: "Auto-accept edits".into(),
-                                    description: "Allow file edits; review other tool requests".into(),
-                                },
-                            ],
-                            default_permission_mode: Some("acceptEdits".into()),
-                            model: None,
-                            reasoning: None,
+                            offer: StartOffer {
+                                permission_modes: vec![
+                                    PermissionMode {
+                                        id: "manual".into(),
+                                        label: "Ask before edits".into(),
+                                        description: "Review tool requests before allowing them".into(),
+                                    },
+                                    PermissionMode {
+                                        id: "acceptEdits".into(),
+                                        label: "Auto-accept edits".into(),
+                                        description: "Allow file edits; review other tool requests".into(),
+                                    },
+                                ],
+                                default_permission_mode: Some("acceptEdits".into()),
+                                model: None,
+                                reasoning: None,
+                                ..StartOffer::default()
+                            },
+                            accounts: Vec::new(),
+                            default_account: None,
+                            preferred_account: None,
                         },
                         StartProvider {
                             id: "omp".into(),
                             label: "Oh My Pi".into(),
                             surfaces: vec![Surface::Chat, Surface::Terminal],
-                            permission_modes: Vec::new(),
-                            default_permission_mode: None,
-                            model: None,
-                            reasoning: None,
+                            offer: StartOffer {
+                                permission_modes: Vec::new(),
+                                default_permission_mode: None,
+                                model: None,
+                                reasoning: None,
+                                ..StartOffer::default()
+                            },
+                            accounts: Vec::new(),
+                            default_account: None,
+                            preferred_account: None,
                         },
                     ],
                     default_provider: Some("claude".into()),
                     can_create_worktrees: true,
                     worktrees: vec!["feature/invoices".into()],
-                })),
-                worktree: None,
-                channel: None,
-                agent: None,
-            }),
+                })), ..Reply::default() } }),
         ),
         (
             "ok work options for a folder with no provider",
-            server(ServerLine::Ok {
-                id: 51,
-                page: None,
-                commands: None,
-                session: None,
-                start: Some(Box::new(StartOptions {
+            server(ServerLine::Ok { id: 51, reply: Reply { start: Some(Box::new(StartOptions {
                     providers: Vec::new(),
                     default_provider: None,
                     can_create_worktrees: false,
                     worktrees: Vec::new(),
-                })),
-                worktree: None,
-                channel: None,
-                agent: None,
-            }),
+                })), ..Reply::default() } }),
         ),
         (
             "worktree.create",
@@ -1480,16 +1426,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         ),
         (
             "ok worktree",
-            server(ServerLine::Ok {
-                id: 52,
-                page: None,
-                commands: None,
-                session: None,
-                start: None,
-                worktree: Some("fix/totals".into()),
-                channel: None,
-                agent: None,
-            }),
+            server(ServerLine::Ok { id: 52, reply: Reply { worktree: Some("fix/totals".into()), ..Reply::default() } }),
         ),
         (
             "channel.create",
@@ -1517,16 +1454,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         ),
         (
             "ok channel",
-            server(ServerLine::Ok {
-                id: 53,
-                page: None,
-                commands: None,
-                session: None,
-                start: None,
-                worktree: None,
-                channel: Some("6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a44".into()),
-                agent: None,
-            }),
+            server(ServerLine::Ok { id: 53, reply: Reply { channel: Some("6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a44".into()), ..Reply::default() } }),
         ),
         (
             "session.start",
@@ -1539,6 +1467,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     permission_mode: Some("acceptEdits".into()),
                     model: None,
                     reasoning: None,
+                    account: None,
                     prompt: "Fix the invoice totals.".into(),
                     idempotency_key: "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e92".into(),
                 },
@@ -1555,6 +1484,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     permission_mode: None,
                     model: None,
                     reasoning: None,
+                    account: None,
                     prompt: "Run the tests.".into(),
                     idempotency_key: "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e93".into(),
                 },
@@ -1562,29 +1492,11 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         ),
         (
             "ok session started",
-            server(ServerLine::Ok {
-                id: 55,
-                page: None,
-                commands: None,
-                session: None,
-                start: None,
-                worktree: None,
-                channel: None,
-                agent: Some("0f5c9d1e-2a3b-4c5d-8e6f-7a8b9c0d1e2f".into()),
-            }),
+            server(ServerLine::Ok { id: 55, reply: Reply { agent: Some("0f5c9d1e-2a3b-4c5d-8e6f-7a8b9c0d1e2f".into()), ..Reply::default() } }),
         ),
         (
             "ok session started with its session",
-            server(ServerLine::Ok {
-                id: 56,
-                page: None,
-                commands: None,
-                session: Some(session()),
-                start: None,
-                worktree: None,
-                channel: None,
-                agent: Some("0f5c9d1e-2a3b-4c5d-8e6f-7a8b9c0d1e30".into()),
-            }),
+            server(ServerLine::Ok { id: 56, reply: Reply { session: Some(session()), agent: Some("0f5c9d1e-2a3b-4c5d-8e6f-7a8b9c0d1e30".into()), ..Reply::default() } }),
         ),
         (
             "error session.start outcome unknown",
@@ -1622,33 +1534,30 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         ),
         (
             "ok work options with the remembered model",
-            server(ServerLine::Ok {
-                id: 59,
-                page: None,
-                commands: None,
-                session: None,
-                start: Some(Box::new(StartOptions {
+            server(ServerLine::Ok { id: 59, reply: Reply { start: Some(Box::new(StartOptions {
                     providers: vec![StartProvider {
                         id: "codex".into(),
                         label: "Codex".into(),
                         surfaces: vec![Surface::Chat, Surface::Terminal],
-                        permission_modes: vec![PermissionMode {
-                            id: "workspaceWrite".into(),
-                            label: "Workspace write".into(),
-                            description: "Allow changes inside the workspace".into(),
-                        }],
-                        default_permission_mode: None,
-                        model: Some("gpt-5.5".into()),
-                        reasoning: Some("high".into()),
+                        offer: StartOffer {
+                            permission_modes: vec![PermissionMode {
+                                id: "workspaceWrite".into(),
+                                label: "Workspace write".into(),
+                                description: "Allow changes inside the workspace".into(),
+                            }],
+                            default_permission_mode: None,
+                            model: Some("gpt-5.5".into()),
+                            reasoning: Some("high".into()),
+                            ..StartOffer::default()
+                        },
+                        accounts: Vec::new(),
+                        default_account: None,
+                        preferred_account: None,
                     }],
                     default_provider: Some("codex".into()),
                     can_create_worktrees: true,
                     worktrees: Vec::new(),
-                })),
-                worktree: None,
-                channel: None,
-                agent: None,
-            }),
+                })), ..Reply::default() } }),
         ),
         (
             "session.start with a model and reasoning",
@@ -1661,8 +1570,133 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     permission_mode: Some("workspaceWrite".into()),
                     model: Some("gpt-5.5".into()),
                     reasoning: Some("high".into()),
+                    account: None,
                     prompt: "Fix the invoice totals.".into(),
                     idempotency_key: "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e94".into(),
+                },
+            ),
+        ),
+        (
+            "welcome start choices",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.2.20".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                features: vec![
+                    Feature::ConversationDetails,
+                    Feature::StartWork,
+                    Feature::StartChoices,
+                ],
+                push: None,
+                withheld: Vec::new(),
+            })),
+        ),
+        (
+            "ok work options with models and accounts",
+            server(ServerLine::Ok {
+                id: 62,
+                reply: Reply {
+                    start: Some(Box::new(StartOptions {
+                        providers: vec![StartProvider {
+                            id: "codex".into(),
+                            label: "Codex".into(),
+                            surfaces: vec![Surface::Chat, Surface::Terminal],
+                            offer: StartOffer {
+                                models: vec![
+                                    ModelChoice {
+                                        id: "gpt-5.5".into(),
+                                        label: "GPT-5.5".into(),
+                                        reasoning: vec!["low".into(), "high".into()],
+                                        default_reasoning: Some("low".into()),
+                                    },
+                                    ModelChoice {
+                                        id: "gpt-5.5-mini".into(),
+                                        label: "GPT-5.5 mini".into(),
+                                        reasoning: Vec::new(),
+                                        default_reasoning: None,
+                                    },
+                                ],
+                                default_model: Some("gpt-5.5".into()),
+                                ..StartOffer::default()
+                            },
+                            accounts: vec![
+                                StartAccount {
+                                    id: "codex/system".into(),
+                                    label: "Personal".into(),
+                                    plan: Some("Pro".into()),
+                                    allowance: Some(Allowance {
+                                        label: "Weekly".into(),
+                                        left_percent: 57,
+                                        resets_at: Some(1700000000000),
+                                    }),
+                                    limited: false,
+                                    signed_out: false,
+                                    offer: None,
+                                },
+                                StartAccount {
+                                    id: "codex/6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a46".into(),
+                                    label: "work@example.com".into(),
+                                    plan: None,
+                                    allowance: None,
+                                    limited: true,
+                                    signed_out: true,
+                                    offer: Some(StartOffer {
+                                        models: vec![ModelChoice {
+                                            id: "gpt-5.5-mini".into(),
+                                            label: "GPT-5.5 mini".into(),
+                                            reasoning: Vec::new(),
+                                            default_reasoning: None,
+                                        }],
+                                        ..StartOffer::default()
+                                    }),
+                                },
+                            ],
+                            default_account: Some("codex/system".into()),
+                            preferred_account: None,
+                        }, StartProvider {
+                            id: "claude".into(),
+                            label: "Claude Code".into(),
+                            surfaces: vec![Surface::Chat],
+                            offer: StartOffer::default(),
+                            accounts: ["claude/system", "claude/6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a47"]
+                                .into_iter()
+                                .zip(["Personal", "Work"])
+                                .map(|(id, label)| StartAccount {
+                                    id: id.into(),
+                                    label: label.into(),
+                                    plan: None,
+                                    allowance: None,
+                                    limited: false,
+                                    signed_out: false,
+                                    offer: None,
+                                })
+                                .collect(),
+                            default_account: None,
+                            preferred_account: Some("claude/system".into()),
+                        }],
+                        default_provider: Some("codex".into()),
+                        can_create_worktrees: false,
+                        worktrees: Vec::new(),
+                    })),
+                    ..Reply::default()
+                },
+            }),
+        ),
+        (
+            "session.start on an account",
+            request(
+                63,
+                Call::StartSession {
+                    channel: "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a44".into(),
+                    surface: Surface::Chat,
+                    provider: "codex".into(),
+                    permission_mode: None,
+                    model: Some("gpt-5.5-mini".into()),
+                    reasoning: None,
+                    account: Some("codex/6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a46".into()),
+                    prompt: "Fix the invoice totals.".into(),
+                    idempotency_key: "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e95".into(),
                 },
             ),
         ),
@@ -1788,6 +1822,336 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 ],
                 appends: Vec::new(),
             }))),
+        ),
+        (
+            "welcome terminal history",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.2.20".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                features: vec![Feature::ConversationDetails, Feature::TerminalHistory],
+                push: None,
+                withheld: Vec::new(),
+            })),
+        ),
+        (
+            "event terminal_screen with rows above it",
+            event(Event::TerminalScreen(TerminalScreen {
+                session: session(),
+                activity: Activity::Idle,
+                last_output_at: Some(1_700_000_000_000),
+                columns: 80,
+                rows: 1,
+                lines: vec!["  3 passed".into()],
+                clipped: false,
+                earlier: true,
+            })),
+        ),
+        (
+            "terminal.history",
+            request(
+                67,
+                Call::ReadTerminalHistory {
+                    session: session(),
+                    above: None,
+                },
+            ),
+        ),
+        (
+            "terminal.history above",
+            request(
+                68,
+                Call::ReadTerminalHistory {
+                    session: session(),
+                    above: Some("412-80-8-9f86d081884c7d65".into()),
+                },
+            ),
+        ),
+        (
+            "ok terminal history",
+            server(ServerLine::Ok {
+                id: 68,
+                reply: Reply {
+                    history: Some(Box::new(TerminalHistory {
+                        columns: 80,
+                        lines: vec!["Running tests".into(), "".into()],
+                        above: Some("412-80-8-9f86d081884c7d65".into()),
+                    })),
+                    ..Reply::default()
+                },
+            }),
+        ),
+        (
+            "welcome work",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.2.20".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                features: vec![Feature::ConversationDetails, Feature::Work],
+                push: None,
+                withheld: Vec::new(),
+            })),
+        ),
+        ("work.watch", request(70, Call::WatchWork {})),
+        ("work.unwatch", request(71, Call::UnwatchWork {})),
+        (
+            "work.pull_request",
+            request(
+                72,
+                Call::ReadPullRequest {
+                    item: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                },
+            ),
+        ),
+        (
+            "work.changes",
+            request(
+                73,
+                Call::ReadWorkChanges {
+                    item: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                    range: None,
+                },
+            ),
+        ),
+        (
+            "work.changes of a range",
+            request(
+                74,
+                Call::ReadWorkChanges {
+                    item: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                    range: Some(work_range()),
+                },
+            ),
+        ),
+        (
+            "work.file",
+            request(
+                75,
+                Call::ReadWorkFile {
+                    item: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                    path: "src/totals.rs".into(),
+                    from: Some("src/sum.rs".into()),
+                    range: Some(work_range()),
+                    cursor: Some("9d2a1f0c6b7e5a10:65536".into()),
+                },
+            ),
+        ),
+        (
+            "work.file uncommitted",
+            request(
+                76,
+                Call::ReadWorkFile {
+                    item: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                    path: "src/totals.rs".into(),
+                    from: None,
+                    range: None,
+                    cursor: None,
+                },
+            ),
+        ),
+        (
+            "ok pull request",
+            server(ServerLine::Ok {
+                id: 72,
+                reply: Reply {
+                    pull_request: Some(Box::new(PullRequestPage {
+                        number: 12,
+                        url: "https://github.com/acme/shop/pull/12".into(),
+                        title: "Total invoices by currency".into(),
+                        body: "Invoices in two currencies no longer add up as one.".into(),
+                        state: PullRequestState::Open,
+                        draft: true,
+                        conflicts: true,
+                        review: Some(ReviewState::ChangesRequested),
+                        author: Some("ada".into()),
+                        head: "invoice-totals".into(),
+                        base: "main".into(),
+                        range: Some(work_range()),
+                        checks: vec![
+                            Check {
+                                name: "test".into(),
+                                workflow: Some("CI".into()),
+                                state: CheckState::Failed,
+                                url: Some("https://github.com/acme/shop/actions/runs/1".into()),
+                            },
+                            Check {
+                                name: "deploy".into(),
+                                workflow: None,
+                                state: CheckState::Pending,
+                                url: None,
+                            },
+                        ],
+                    })),
+                    ..Default::default()
+                },
+            }),
+        ),
+        (
+            "ok pull request with nothing to say",
+            server(ServerLine::Ok {
+                id: 72,
+                reply: Reply {
+                    pull_request: Some(Box::new(PullRequestPage {
+                        number: 13,
+                        url: "https://github.com/acme/shop/pull/13".into(),
+                        title: "Name the totals".into(),
+                        body: String::new(),
+                        state: PullRequestState::Merged,
+                        draft: false,
+                        conflicts: false,
+                        review: None,
+                        author: None,
+                        head: "names".into(),
+                        base: "main".into(),
+                        range: None,
+                        checks: Vec::new(),
+                    })),
+                    ..Default::default()
+                },
+            }),
+        ),
+        (
+            "ok changes",
+            server(ServerLine::Ok {
+                id: 73,
+                reply: Reply {
+                    changes: Some(Box::new(WorkChanges {
+                        range: Some(work_range()),
+                        commits: vec![WorkCommit {
+                            id: "b".repeat(40),
+                            subject: "Total invoices by currency".into(),
+                            body: "Adding them as one was wrong.".into(),
+                            author: "Ada".into(),
+                            at: 1700000000000,
+                        }],
+                        more_commits: true,
+                        files: vec![FileChange {
+                            path: "src/totals.rs".into(),
+                            change: ChangeKind::Renamed,
+                            from: Some("src/sum.rs".into()),
+                            added_lines: 14,
+                            removed_lines: 3,
+                            preview: Vec::new(),
+                        }],
+                        uncommitted: vec![FileChange {
+                            path: "notes.md".into(),
+                            change: ChangeKind::Added,
+                            from: None,
+                            added_lines: 2,
+                            removed_lines: 0,
+                            preview: Vec::new(),
+                        }],
+                        more_files: 40,
+                    })),
+                    ..Default::default()
+                },
+            }),
+        ),
+        (
+            "ok changes with none",
+            server(ServerLine::Ok {
+                id: 73,
+                reply: Reply {
+                    changes: Some(Box::default()),
+                    ..Default::default()
+                },
+            }),
+        ),
+        (
+            "ok page note",
+            server(ServerLine::Ok {
+                id: 75,
+                reply: Reply {
+                    page: Some(Box::new(DetailPage {
+                        body: DetailBody::Note {
+                            text: "This file isn't text.".into(),
+                        },
+                        next: None,
+                    })),
+                    ..Default::default()
+                },
+            }),
+        ),
+        (
+            "event work",
+            event(Event::Work(Work {
+                projects: vec![
+                    WorkProject {
+                        id: "/home/person/shop/.git".into(),
+                        name: "shop".into(),
+                        reading: true,
+                        problem: None,
+                    },
+                    WorkProject {
+                        id: "/home/person/site/.git".into(),
+                        name: "site".into(),
+                        reading: false,
+                        problem: Some("Couldn't read its pull requests: no network".into()),
+                    },
+                ],
+                items: vec![
+                    WorkItem {
+                        id: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                        project: "/home/person/shop/.git".into(),
+                        title: "Total invoices by currency".into(),
+                        summary: Some(
+                            "Invoices in two currencies no longer add up as one.".into(),
+                        ),
+                        branch: Some("invoice-totals".into()),
+                        pull_request: Some(WorkPullRequest {
+                            number: 12,
+                            url: "https://github.com/acme/shop/pull/12".into(),
+                            state: PullRequestState::Open,
+                            draft: true,
+                            review: Some(ReviewState::Required),
+                            checks: Some(CheckCounts {
+                                passed: 3,
+                                failed: 1,
+                                pending: 2,
+                                cancelled: 1,
+                                skipped: 4,
+                            }),
+                            conflicts: true,
+                            updated_at: Some(1700000041000),
+                        }),
+                        size: Some(WorkSize {
+                            added_lines: 14,
+                            removed_lines: 3,
+                            files: 1,
+                        }),
+                        uncommitted: 1,
+                        unpushed: true,
+                        touched_at: Some(1700000040000),
+                        stale: true,
+                        sessions: vec![session()],
+                    },
+                    WorkItem {
+                        id: "0c6b7e5a108d4f2a8e3c554b8e9d2a5f".into(),
+                        project: "/home/person/shop/.git".into(),
+                        title: "names".into(),
+                        summary: None,
+                        branch: None,
+                        pull_request: Some(WorkPullRequest {
+                            number: 13,
+                            url: "https://github.com/acme/shop/pull/13".into(),
+                            state: PullRequestState::Open,
+                            draft: false,
+                            review: Some(ReviewState::Approved),
+                            checks: None,
+                            conflicts: false,
+                            updated_at: None,
+                        }),
+                        size: None,
+                        uncommitted: 0,
+                        unpushed: false,
+                        touched_at: None,
+                        stale: false,
+                        sessions: Vec::new(),
+                    },
+                ],
+            })),
         ),
         (
             "event closing",

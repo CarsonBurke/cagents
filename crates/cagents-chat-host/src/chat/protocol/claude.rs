@@ -375,6 +375,7 @@ fn create_inner(
             forced_history,
             turn_unsupported_content: false,
             turn_visible_content: false,
+            login: login::Login::new(&launch.recipe),
             cwd: launch.recipe.working_directory.clone(),
             history,
             history_error,
@@ -1557,6 +1558,11 @@ struct Claude {
     /// The live background task count last published; see
     /// [`Self::background_tasks`].
     published_background_tasks: usize,
+    /// The commands in the background level that are not watchers, by what
+    /// each does, oldest first.
+    background_commands: Vec<String>,
+    /// Those last published.
+    published_background_commands: Vec<String>,
     /// What Claude Code will run in this conversation by itself.
     schedule: schedule::Tracker,
     restore_durable_schedule: bool,
@@ -1627,6 +1633,7 @@ struct Claude {
     turn_unsupported_content: bool,
     /// The running main turn produced something the transcript can show.
     turn_visible_content: bool,
+    login: login::Login,
 }
 
 impl Claude {
@@ -2368,6 +2375,15 @@ fn opens_turn(frame: &Value) -> bool {
             || !delivery(frame).is_empty())
 }
 
+/// Whether a saved prompt opens as a message cagents delivers from another
+/// session. Its seal is checked once the conversation is read.
+fn delivered_by_cagents(content: &Value) -> bool {
+    content
+        .as_str()
+        .or_else(|| content.as_array()?.first()?["text"].as_str())
+        .is_some_and(crate::agent_execution::mailbox::opens_as_frame)
+}
+
 /// Name the opening from human text on the saved chain, using images
 /// from the same submission to recognize a short attachment question.
 fn opening_title(frame: &Value) -> Option<crate::chat::OpeningTitle> {
@@ -2937,6 +2953,7 @@ impl Claude {
                 // own, which never names this; only `system/init` speaks for
                 // the input transport.
                 if subtype == "init" {
+                    self.login.keyed_by(string(frame, "apiKeySource"));
                     self.send_now_advertised =
                         frame["capabilities"]
                             .as_array()
@@ -3526,6 +3543,7 @@ mod history;
 mod history_branches;
 #[cfg(test)]
 mod history_tests;
+mod login;
 mod narration;
 mod oversized_result;
 mod plan;

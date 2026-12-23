@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use super::*;
 
-const IDENTITY: &str = "number title state isDraft headRefName headRefOid headRepository{name} headRepositoryOwner{login} baseRefName updatedAt mergedAt closedAt url additions deletions changedFiles";
+const IDENTITY: &str = "number title state isDraft headRefName headRefOid headRepository{name} headRepositoryOwner{login} baseRefName createdAt updatedAt mergedAt closedAt url additions deletions changedFiles";
 /// A check run or status context, in the shape gh's rollup gives it.
 macro_rules! context {
     () => {
@@ -13,11 +13,12 @@ macro_rules! context {
     };
 }
 /// Review and check state, which GitHub computes per pull request (a hundred
-/// rollups can time out a query), so it is asked for open ones alone. A
-/// rollup lists a hundred checks at a time; its own state and count say what
-/// all of them come to.
-const REVIEW: &str = concat!(
-    "reviewDecision commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{",
+/// rollups can time out a query), so it is asked for open ones alone, as is
+/// the description, of which only its first sentence is kept. A rollup lists
+/// a hundred checks at a time; its own state and count say what all of them
+/// come to.
+pub(super) const REVIEW: &str = concat!(
+    "body mergeable reviewDecision commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{",
     context!(),
     "}}}}}}"
 );
@@ -97,7 +98,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
             self.read_open_pages(repository, &open_query, open, &viewer, data, cancellation)?;
         let mut failed_check_pages = HashSet::new();
         for node in &mut open {
-            if let Err(error) = self.read_more_checks(repository, node, cancellation) {
+            if let Err(error) = self.read_more_checks(repository, node, None, cancellation) {
                 let number = node["number"].as_u64();
                 tracing::debug!(target: "cagents::github::authored", %error, ?number, "further checks could not be read");
                 failed_check_pages.extend(number);
@@ -202,12 +203,14 @@ impl<E: ProcessExecutor> GitHubService<E> {
 
 impl<E: ProcessExecutor> GitHubService<E> {
     /// Appends the checks past a rollup's first page to `node`, while they
-    /// belong to its head commit. A page that can't be read leaves the rest
-    /// unlisted, which the rollup's own state still accounts for.
-    fn read_more_checks(
+    /// belong to its head commit. A page that can't be read, or not by
+    /// `deadline`, leaves the rest unlisted, which the rollup's own state
+    /// still accounts for.
+    pub(super) fn read_more_checks(
         &self,
         repository: &GitHubRepoKey,
         node: &mut serde_json::Value,
+        deadline: Option<Instant>,
         cancellation: &CancellationToken,
     ) -> Result<(), GitHubError> {
         const ROLLUP: &str = "/commits/nodes/0/commit/statusCheckRollup/contexts";
@@ -233,7 +236,11 @@ impl<E: ProcessExecutor> GitHubService<E> {
             else {
                 return Ok(());
             };
-            let page = self.graphql(
+            let left = deadline.map(|at| at.saturating_duration_since(Instant::now()));
+            if left.is_some_and(|left| left.is_zero()) {
+                return Ok(());
+            }
+            let page = self.graphql_within(
                 repository,
                 MORE_CHECKS,
                 vec![
@@ -242,6 +249,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                     ("number", GraphQlValue::Int(number)),
                     ("cursor", cursor.into()),
                 ],
+                left,
                 cancellation,
             )?;
             let Some(commit) = page.pointer("/repository/pullRequest/commits/nodes/0/commit")
@@ -274,6 +282,44 @@ fn viewer_login(data: &serde_json::Value) -> Result<&str, GitHubError> {
         .ok_or_else(|| GitHubError::Inspection("GitHub did not say who is signed in".into()))
 }
 
+/// Gives a row read with [`REVIEW`] its checks in gh's shape. One with no
+/// checks has an empty rollup, which the board reads as known, not unknown.
+pub(super) fn list_checks(node: &mut serde_json::Value) {
+    let mut rollup = node
+        .pointer_mut("/commits/nodes/0/commit/statusCheckRollup")
+        .map(serde_json::Value::take)
+        .unwrap_or_default();
+    let mut contexts = rollup
+        .pointer_mut("/contexts/nodes")
+        .map(serde_json::Value::take)
+        .unwrap_or_else(|| serde_json::json!([]));
+    if let Some(state) = rollup.get("state").filter(|state| state.is_string()) {
+        node["statusCheckState"] = state.clone();
+    }
+    if let Some(count) = rollup
+        .pointer("/contexts/totalCount")
+        .filter(|count| count.is_u64())
+    {
+        node["statusCheckCount"] = count.clone();
+    }
+    // gh's shape names a check run's workflow beside it.
+    for context in contexts.as_array_mut().into_iter().flatten() {
+        let Some(suite) = context
+            .as_object_mut()
+            .and_then(|context| context.remove("checkSuite"))
+        else {
+            continue;
+        };
+        if let Some(workflow) = suite.pointer("/workflowRun/workflow/name") {
+            context["workflowName"] = workflow.clone();
+        }
+    }
+    node["statusCheckRollup"] = contexts;
+    if let Some(object) = node.as_object_mut() {
+        object.remove("commits");
+    }
+}
+
 fn decode_authored(
     nodes: Vec<serde_json::Value>,
     review: bool,
@@ -285,43 +331,10 @@ fn decode_authored(
         .filter(|node| node.get("number").is_some())
         .map(|mut node| {
             if review {
-                // gh's shape: a pull request with no checks has an empty
-                // rollup, which the board reads as known, not unknown.
-                let mut rollup = node
-                    .pointer_mut("/commits/nodes/0/commit/statusCheckRollup")
-                    .map(serde_json::Value::take)
-                    .unwrap_or_default();
-                let mut contexts = rollup
-                    .pointer_mut("/contexts/nodes")
-                    .map(serde_json::Value::take)
-                    .unwrap_or_else(|| serde_json::json!([]));
-                if let Some(state) = rollup.get("state").filter(|state| state.is_string()) {
-                    node["statusCheckState"] = state.clone();
-                }
-                if let Some(count) = rollup
-                    .pointer("/contexts/totalCount")
-                    .filter(|count| count.is_u64())
-                {
-                    node["statusCheckCount"] = count.clone();
-                }
-                // gh's shape names a check run's workflow beside it.
-                for context in contexts.as_array_mut().into_iter().flatten() {
-                    let Some(suite) = context
-                        .as_object_mut()
-                        .and_then(|context| context.remove("checkSuite"))
-                    else {
-                        continue;
-                    };
-                    if let Some(workflow) = suite.pointer("/workflowRun/workflow/name") {
-                        context["workflowName"] = workflow.clone();
-                    }
-                }
-                node["statusCheckRollup"] = contexts;
+                list_checks(&mut node);
             }
-            if let Some(object) = node.as_object_mut() {
-                object.remove("commits");
-            }
-            let pull_request: PullRequest = decode_value(&node)?;
+            let mut pull_request: PullRequest = decode_value(&node)?;
+            pull_request.summarize();
             validate_pull_request(&pull_request, repository)?;
             Ok(pull_request)
         })
@@ -376,7 +389,11 @@ mod tests {
         let mut checked = node(2, "OPEN");
         checked["reviewDecision"] = "APPROVED".into();
         checked["additions"] = 7.into();
+        checked["deletions"] = 2.into();
         checked["changedFiles"] = 3.into();
+        checked["createdAt"] = "2026-11-10T00:00:00Z".into();
+        checked["mergeable"] = "CONFLICTING".into();
+        checked["body"] = "## Summary\n\nSays what broke. And why.\n\nMore.".into();
         checked["commits"] = serde_json::json!({"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": [
             {"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "FAILURE",
              "checkSuite": {"workflowRun": {"workflow": {"name": "Build"}}}},
@@ -426,6 +443,23 @@ mod tests {
         );
         assert_eq!(listing.open[0].additions, Some(7));
         assert_eq!(listing.open[0].changed_files, Some(3));
+        // Of its description, only what that says first is kept.
+        assert_eq!(listing.open[0].summary.as_deref(), Some("Says what broke."));
+        assert_eq!(listing.open[0].body, None);
+        assert_eq!(listing.open[1].summary, None);
+        let carded = listing.open[0].to_work(true);
+        assert_eq!(
+            carded.size,
+            Some(crate::work::Size {
+                additions: 7,
+                deletions: 2,
+                files: 3,
+            })
+        );
+        assert_eq!(carded.created_at.as_deref(), Some("2026-11-10T00:00:00Z"));
+        assert_eq!(carded.mergeable, Some(false));
+        let carded = listing.open[1].to_work(true);
+        assert_eq!((carded.size, carded.mergeable), (None, None));
         assert_eq!(listing.open[1].status_check_rollup, Some(vec![]));
         assert_eq!(
             listing.all.iter().map(|pr| pr.number).collect::<Vec<_>>(),

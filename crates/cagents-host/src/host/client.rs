@@ -170,6 +170,15 @@ impl From<ProtocolError> for WireFailure {
     }
 }
 
+impl From<WaitFailure> for WireFailure {
+    fn from(failure: WaitFailure) -> Self {
+        match failure {
+            WaitFailure::Busy => control_gate::busy().into(),
+            WaitFailure::Abandoned => Self::Abandoned,
+        }
+    }
+}
+
 impl From<crate::agent_execution::AcceptanceError> for WireFailure {
     fn from(error: crate::agent_execution::AcceptanceError) -> Self {
         agent_acceptance_refusal(error).into()
@@ -206,11 +215,7 @@ impl WireFailure {
     fn reply(self) -> ProtocolError {
         match self {
             Self::Refused(error) => error,
-            Self::Abandoned => ProtocolError::new(
-                ProtocolErrorCode::NotAdmitted,
-                "The client withdrew the request while it was waiting for the daemon",
-                false,
-            ),
+            Self::Abandoned => control_gate::withdrawn(),
         }
     }
 }
@@ -221,7 +226,7 @@ pub(crate) fn serve(stream: UnixStream, client_id: ClientId, host: SharedHost) {
         client_id,
         host,
         |host, client, request, stream, transcript| {
-            process_wire_request(host, client, request, Some(stream), transcript)
+            answer_wire_request(host, client, request, Some(stream), transcript)
         },
     );
 }
@@ -290,7 +295,7 @@ fn peer_runs_cli(pid: u32) -> bool {
 }
 
 #[cfg(test)]
-fn serve_with<R: Into<crate::terminal_ipc::PreparedResponse>>(
+fn serve_with<R: Into<Answer>>(
     stream: UnixStream,
     client_id: ClientId,
     host: SharedHost,
@@ -301,7 +306,7 @@ fn serve_with<R: Into<crate::terminal_ipc::PreparedResponse>>(
     });
 }
 
-fn serve_connection<R: Into<crate::terminal_ipc::PreparedResponse>>(
+fn serve_connection<R: Into<Answer>>(
     stream: UnixStream,
     client_id: ClientId,
     host: SharedHost,
@@ -344,13 +349,13 @@ pub(super) fn serve_with_fixture_user(
         client_id,
         host,
         |host, client, request, reader, transcript| {
-            process_wire_request(host, client, request, Some(reader), transcript)
+            answer_wire_request(host, client, request, Some(reader), transcript)
         },
         fixture_user,
     );
 }
 
-fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
+fn serve_connection_inner<R: Into<Answer>>(
     stream: UnixStream,
     client_id: ClientId,
     host: SharedHost,
@@ -755,8 +760,15 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
                     // stream before its acknowledgement is queued.
                     break;
                 }
-                let proof = current_proof(&host);
                 let response = match response.into() {
+                    Answer::Now(response) => response,
+                    Answer::Later(unanswered) => {
+                        answer_later(&host, client_id, &delivery, request_id, unanswered);
+                        continue;
+                    }
+                };
+                let proof = current_proof(&host);
+                let response = match response {
                     crate::terminal_ipc::PreparedResponse::Decoded(
                         ServerResponse::ChatListed { sessions },
                     ) => match super::chat::inventory::reply(
@@ -988,6 +1000,38 @@ fn disconnect_client(host: &SharedHost, client_id: ClientId) {
     if let Some(work) = work {
         work.unwatch(client_id);
         work.unwatch_conversation(client_id);
+    }
+}
+
+/// What a connection answers a request with.
+// Never stored: the connection unpacks each at once, so boxing would only add
+// an allocation.
+#[allow(clippy::large_enum_variant)]
+pub(in crate::host) enum Answer {
+    Now(crate::terminal_ipc::PreparedResponse),
+    /// A message its provider answers later, while the connection takes its
+    /// next requests.
+    Later(super::chat::Unanswered),
+}
+
+impl From<crate::terminal_ipc::PreparedResponse> for Answer {
+    fn from(response: crate::terminal_ipc::PreparedResponse) -> Self {
+        Self::Now(response)
+    }
+}
+
+impl From<ServerResponse> for Answer {
+    fn from(response: ServerResponse) -> Self {
+        Self::Now(response.into())
+    }
+}
+
+impl From<super::chat::Begun> for Answer {
+    fn from(begun: super::chat::Begun) -> Self {
+        match begun {
+            super::chat::Begun::Done(response) => response.into(),
+            super::chat::Begun::Unanswered(unanswered) => Self::Later(unanswered),
+        }
     }
 }
 
@@ -1523,9 +1567,8 @@ fn finish_terminal_close(
                     .into(),
             ));
         }
-        // Released was proved outside both locks. Clear only this original's
-        // startup slot while its exact record still exists, then compact it.
-        state.startup_closed(close.terminal, &close.handle);
+        // Released was proved outside both locks. Retiring the exact record
+        // settles this original's startup slot, and no other's.
         state.retire_terminal_if_current(close.terminal, &close.handle)
     };
     let retired =
@@ -1606,14 +1649,14 @@ fn exclusive_patience(request: &ClientRequest) -> Option<Duration> {
         ClientRequest::PrepareConfirmedUpgrade { .. } => Some(Duration::from_secs(30)),
         // The chat connection's `return_terminal` waits forty seconds.
         ClientRequest::ChatReturnTerminal { .. } => Some(Duration::from_secs(20)),
-        // An account switch reads its attach connection for seventy seconds.
-        ClientRequest::ChatRecoverAccount {
-            idle_generation: Some(_),
-            ..
-        } => Some(Duration::from_secs(35)),
         _ => None,
     }
 }
+
+/// How long an automatic account switch keeps trying to be admitted, at first
+/// and again before it closes the original: half of the seventy seconds its
+/// client reads the attach connection for.
+const ACCOUNT_SWITCH_PATIENCE: Duration = Duration::from_secs(35);
 
 /// Requests answered from HostState and a send to the terminal worker. They
 /// launch nothing and change no ownership, so they are admitted beside a
@@ -1914,6 +1957,7 @@ fn hosted_native_provider(
             .hosts_other_live_native_provider(terminal, &provider)
 }
 
+/// Runs `request` and waits for all of its answer.
 pub(in crate::host) fn process_wire_request(
     host: &SharedHost,
     client_id: ClientId,
@@ -1921,6 +1965,24 @@ pub(in crate::host) fn process_wire_request(
     stream: Option<&UnixStream>,
     transcript: Option<&std::path::Path>,
 ) -> Result<RequestOutcome<crate::terminal_ipc::PreparedResponse>, WireFailure> {
+    let (answer, extras, shutdown) =
+        answer_wire_request(host, client_id, request, stream, transcript)?;
+    let response = match answer {
+        Answer::Now(response) => response,
+        Answer::Later(unanswered) => unanswered.settle()?.into(),
+    };
+    Ok((response, extras, shutdown))
+}
+
+/// Runs `request`, holding neither admission nor its connection for a
+/// message the provider answers later.
+fn answer_wire_request(
+    host: &SharedHost,
+    client_id: ClientId,
+    request: ClientRequest,
+    stream: Option<&UnixStream>,
+    transcript: Option<&std::path::Path>,
+) -> Result<RequestOutcome<Answer>, WireFailure> {
     admission(&request, || {
         ensure_request_open(host, &request)?;
         ensure_startup_recovery_request(host, &request)
@@ -1995,6 +2057,49 @@ pub(in crate::host) fn process_wire_request(
             Vec::new(),
             false,
         ));
+    }
+    // Moving an idle conversation to another account copies its history,
+    // closes it and waits for the provider to open it there, which takes
+    // seconds. The switch fences that conversation and leaves the gate for the
+    // slow parts, so nothing else waits for it. Its client can take it back
+    // until the original closes.
+    if let ClientRequest::ChatRecoverAccount {
+        source,
+        replacement,
+        idle_generation: Some(generation),
+        execution_environment,
+    } = &request
+    {
+        // Compiled only into debug builds, and inert outside a native-evidence
+        // fixture that asks for it.
+        #[cfg(debug_assertions)]
+        super::fixture_hold::hold_from_switch(&gate);
+        let until = Instant::now() + ACCOUNT_SWITCH_PATIENCE;
+        let withdrawn = || stream.is_some_and(|stream| request_abandoned(stream, true));
+        let shared = gate.shared_until_while_connected(until, withdrawn)?;
+        admission(&request, || admit_shared_request(host, client_id, &request))?;
+        let response = super::chat::recover_account(
+            host,
+            client_id,
+            source.clone(),
+            replacement.clone(),
+            Some(super::chat::AutomaticSwitch {
+                generation: *generation,
+                shared: Some(shared),
+                until,
+                withdrawn: &withdrawn,
+            }),
+            execution_environment.clone(),
+        )
+        .map_err(|failure| {
+            if failure.code == ProtocolErrorCode::NotAdmitted && withdrawn() {
+                WireFailure::Abandoned
+            } else {
+                failure.into()
+            }
+        })?;
+        let extras = dispatch::chat_attachment_extras(host, &response);
+        return Ok((response.into(), extras, false));
     }
     // Install only the physical token under a short writer. Provider and
     // registry work runs outside global admission while related starts refuse.
@@ -2078,20 +2183,7 @@ pub(in crate::host) fn process_wire_request(
         Some(patience) => {
             let deadline = Instant::now() + patience;
             let exclusive = if let Some(stream) = stream {
-                let automatic_switch = matches!(
-                    request,
-                    ClientRequest::ChatRecoverAccount {
-                        idle_generation: Some(_),
-                        ..
-                    }
-                );
-                gate.exclusive_until_while_connected(deadline, || {
-                    request_abandoned(stream, automatic_switch)
-                })
-                .map_err(|failure| match failure {
-                    WaitFailure::Busy => control_gate::busy().into(),
-                    WaitFailure::Abandoned => WireFailure::Abandoned,
-                })?
+                gate.exclusive_until_while_connected(deadline, || request_abandoned(stream, false))?
             } else {
                 gate.exclusive_until(deadline)
                     .ok_or_else(control_gate::busy)?
@@ -2124,9 +2216,7 @@ pub(in crate::host) fn process_wire_request(
         None => (None, Some(gate.shared())),
     };
     let mut sandbox_approval = None;
-    match admission(&request, || {
-        admit_shared_request_or_challenge(host, client_id, &request)
-    })? {
+    match admit_shared_request_or_challenge(host, client_id, &request)? {
         super::agent_execution::terminals::AdmissionOutcome::Admitted => {}
         super::agent_execution::terminals::AdmissionOutcome::AdmittedOutsideSandbox => {
             // The calling process was proved unconfined outside its provider's
@@ -2148,9 +2238,7 @@ pub(in crate::host) fn process_wire_request(
             if stream.is_some_and(|stream| request_abandoned(stream, false)) {
                 return Err(WireFailure::Abandoned);
             }
-            admission(&request, || {
-                admit_shared_request_after_sandbox_approval(host, client_id, &request)
-            })?;
+            admit_shared_request_after_sandbox_approval(host, client_id, &request)?;
             sandbox_approval = Some(uuid::Uuid::new_v4());
         }
     }
@@ -2308,8 +2396,12 @@ pub(in crate::host) fn process_wire_request(
     } = request
     {
         return super::chat::read_presentation(host, client_id, chat_id, after_generation, shared)
-            .map(|response| (response, Vec::new(), false))
+            .map(|response| (response.into(), Vec::new(), false))
             .map_err(WireFailure::from);
+    }
+    if matches!(request, ClientRequest::ChatDeliver { .. }) {
+        let begun = super::chat::begin_admitted(host, client_id, request, &mut shared)?;
+        return Ok((begun.into(), Vec::new(), false));
     }
     if let Some(approval) = sandbox_approval
         && let ClientRequest::Browser(browser_req) = request
@@ -2746,6 +2838,44 @@ fn push_error(
             message: ServerMessage::Error(error),
         })
         .map_err(|_| ())
+}
+
+/// Answers a message once its provider has, on a thread of its own. Stop, an
+/// approval and the transcript share this connection, and a provider that is
+/// slow to answer must not hold them. Each such message keeps its place in
+/// the delivery ledger until then, which bounds how many a conversation has.
+fn answer_later(
+    host: &SharedHost,
+    client_id: ClientId,
+    delivery: &Arc<DeliveryQueue>,
+    request_id: u64,
+    unanswered: super::chat::Unanswered,
+) {
+    let answering = {
+        let (host, delivery) = (Arc::clone(host), Arc::clone(delivery));
+        // A connection that closed meanwhile hears nothing. The outcome is
+        // saved all the same, for whoever asks for the message next.
+        move || {
+            let _ = match unanswered.settle() {
+                Ok(response) => {
+                    push_response(&delivery, &current_proof(&host), request_id, response)
+                }
+                Err(error) => push_error(&delivery, &host, request_id, error),
+            };
+        }
+    };
+    if let Err(error) = thread::Builder::new()
+        .name(format!("cagentsd-answer-{client_id}"))
+        .spawn(answering)
+    {
+        tracing::warn!(client_id, %error, "cannot wait for a message's answer");
+        let _ = push_error(
+            delivery,
+            host,
+            request_id,
+            super::chat::Unanswered::unknown(),
+        );
+    }
 }
 
 fn writer_loop(mut stream: UnixStream, delivery: Arc<DeliveryQueue>) {
