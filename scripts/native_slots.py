@@ -34,6 +34,7 @@ import subprocess
 import sys
 import time
 
+# What the build host has memory for beside its builds; see docs/development.md.
 DEFAULT_SLOTS = 5
 # The slots every checkout with a line knows; see above.
 LINED_SLOTS = 3

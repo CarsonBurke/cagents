@@ -3612,6 +3612,10 @@ harness, it provides:
   native slots, `CAGENTS_EVIDENCE_NATIVE_SLOTS` of them (default 5, at most 8; `--remote` passes it on):
   slot 0 is `/var/tmp/cagents-fw16-native.lock` (override with
   `CAGENTS_EVIDENCE_NATIVE_LOCK`) and slot N is that path with `.N` added.
+  Five fit fw16: builds may take 35 of its 46 GiB, and a busy session takes
+  under 1 GiB. The user's 256 inotify instances are the scarcer limit, since
+  every agent takes two, so a session waits up to five minutes for 16 of them
+  to be free before it starts anything.
   Waiters take slots in about the order they arrived, through `LOCK.queue`; update
   rehearsals' desktops take the same slots, and tools from before slots wait
   for slot 0 alone. Older checkouts, which know only slots 0 to 2, wait in the
@@ -4056,12 +4060,13 @@ which pairs show no difference, and which may show an identity. It makes a
 contact sheet for each, Before left and After right, with anything wrong in red
 at the top, in `~/.local/state/cev-batch/BATCH` here and on the build host.
 Running it again takes only what wasn't complete, or everything with `--again`.
+Runs with the same BATCH share their files, so pick a name nobody else uses.
 `scripts/evidence-batch cancel BATCH` ends the pairs under way and starts no
 more.
 
 Look at every sheet before publishing: the command can't tell whether a picture
 shows the change. Then publish the pictures themselves, from
-`~/.local/state/cev/BATCH-CHANGE/shots`, with `scripts/pr-screenshots publish`.
+the `pairs:` directory its report names, with `scripts/pr-screenshots publish`.
 A sheet isn't for publishing: one that isn't complete may show where a side
 stopped, which isn't checked for identities. Say in each pull request that its
 After images show the union, and what is in it.

@@ -156,9 +156,9 @@ class EvidenceBatch(unittest.TestCase):
         self.assertIn("feat/12: complete, 2 pictures", report)
         self.assertIn("every change is complete", report)
         first, second = sorted(self.captures())
-        for capture, task in ((first, "b1-11"), (second, "b1-12")):
-            self.assertIn(f"--remote builder --task {self.state}/cev/{task} pair --together "
-                          f"--before {self.base} --after {union} --after-from train1", capture)
+        for capture, task in ((first, "b1-11"), (second, "b1-12-")):
+            self.assertIn(f"--remote builder --task {self.state}/cev/{task}", capture)
+            self.assertIn(f" pair --together --before {self.base} --after {union} --after-from train1", capture)
         self.assertTrue(first.endswith(" --width 1200"), first)
         self.assertEqual(set((self.log / "tool").read_text().split()), {union})
         sheet = self.sheet("b1-11")
@@ -263,7 +263,19 @@ class EvidenceBatch(unittest.TestCase):
         self.assertIn("#11 #12: complete", report)
         self.assertEqual(len(self.captures()), 2)
         self.assertIn("new", self.sheet("b1-11"))
-        self.assertIn(f"Before: {self.git('rev-parse', 'feat/11')[:10]}", self.sheet("b1-11-2"))
+        second_task, = {path.stem for path in (self.state / "cev-batch/b1").glob("*.webp")} - {"b1-11"}
+        self.assertIn(f"Before: {self.git('rev-parse', 'feat/11')[:10]}", self.sheet(second_task))
+
+    def test_changes_with_like_names_keep_their_own_pictures_across_runs(self) -> None:
+        names = ("fix/a-long-shared-start-one", "fix/a-long-shared-start-two", "feat/like", "fix/like")
+        for number, name in enumerate(names, 11):
+            self.change(str(number), {f"{number}.sh": f"# evidence options:\nshot list {name}$side\n"})
+            self.git("branch", "-m", f"feat/{number}", name)
+            self.run_batch(name)
+        tasks = [path.name for path in (self.state / "cev").iterdir()]
+        self.assertEqual(len(tasks), len(names))
+        self.assertLessEqual(max(map(len, tasks)), 18)
+        self.assertFalse(list((self.state / "cev").glob("*/earlier")))
 
     def test_nothing_runs_when_a_change_cannot(self) -> None:
         self.change("11", {"a.sh": "# evidence options:\nshot list $side\n"})

@@ -33,9 +33,12 @@ again takes only what wasn't complete; --again takes everything.
 
 BATCH is 1-8 letters, digits or hyphens. Everything is under
 ~/.local/state/cev-batch/BATCH: each pair's sheet, report and log. The pairs
-themselves are in ~/.local/state/cev/BATCH-CHANGE/shots, and those of earlier
-runs beside it in earlier/. Stopping run starts no more and leaves its running
-pairs going, and the same command follows them; cancel ends them too.
+themselves are in ~/.local/state/cev/TASK/shots, and those of earlier runs
+beside it in earlier/. TASK is BATCH-NUMBER for a pull request's first file and
+has a suffix for any other; the report names it. Batches with one name share
+their files, so give yours a name nobody else uses. Stopping run starts no more
+and leaves its running pairs going, and the same command follows them; cancel
+ends them too.
 
 register keeps copies of a change's files, replacing those it had. steps
 prints what run would use.
@@ -84,6 +87,7 @@ class Steps:
     name: str
     body: str
     keys: dict[str, str]
+    first: bool = False  # Of its change's files.
     changes: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
@@ -217,7 +221,8 @@ def gather(changes: list[str], main: str, after: str | None = None) -> list[Step
         try:
             head = head_of(change)
             notes = older_than(change, head, after, main) if after else []
-            for steps in steps_of(change, head, main):
+            for index, steps in enumerate(steps_of(change, head, main)):
+                steps.first = index == 0
                 steps = files.setdefault(steps.body, steps)
                 steps.changes.append(change)
                 steps.notes += notes
@@ -228,17 +233,14 @@ def gather(changes: list[str], main: str, after: str | None = None) -> list[Step
     return list(files.values())
 
 
-def task_names(batch: str, files: list[Steps]) -> list[str]:
-    names: list[str] = []
-    for steps in files:
-        last = slug(steps.changes[0].rsplit("/", 1)[-1])
-        name = f"{batch}-{last}"[:TASK_LENGTH].rstrip("-")
-        number = 1
-        while name in names:
-            number += 1
-            name = f"{f'{batch}-{last}'[:TASK_LENGTH - 2].rstrip('-')}-{number}"
-        names.append(name)
-    return names
+def task_name(batch: str, steps: Steps) -> str:
+    """The same in every run of the batch, and no other file's, whichever changes a run names."""
+    change = steps.changes[0]
+    if change.isdigit() and steps.first and len(f"{batch}-{change}") <= TASK_LENGTH:
+        return f"{batch}-{change}"
+    digest = hashlib.sha256(f"{change}\0{steps.name}".encode()).hexdigest()[:6]
+    readable = f"{batch}-{slug(change.rsplit('/', 1)[-1])}"[:TASK_LENGTH - 7].rstrip("-")
+    return f"{readable}-{digest}"
 
 
 class Pair:
@@ -521,8 +523,7 @@ def run(options: argparse.Namespace, main: str) -> int:
     files = gather(options.changes, main, after)
     directory = STATE / "cev-batch" / options.batch
     directory.mkdir(parents=True, exist_ok=True)
-    pairs = [Pair(steps, name, directory, options, after, before, tool)
-             for steps, name in zip(files, task_names(options.batch, files))]
+    pairs = [Pair(steps, task_name(options.batch, steps), directory, options, after, before, tool) for steps in files]
     (directory / CANCELLED).unlink(missing_ok=True)
     # With those of another run of the batch, which may still be going.
     with (directory / "tasks").open("a+") as tasks:
