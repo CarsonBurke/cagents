@@ -10558,6 +10558,34 @@ mod repository_clone_navigation {
         assert!(app.return_to_review_row().is_none(), "opened from a chat");
     }
 
+    /// The palette goes to the line a query names, and back undoes it.
+    #[tokio::test]
+    async fn a_line_named_in_the_palette_is_gone_to_and_back_from() {
+        let fixture = Fixture::new().await;
+        let (mut app, first) = fixture.app(false, false).await;
+        let key = bind_sidebar(&mut app, &fixture, first);
+        let task = open_file(&mut app, &key, "current.txt");
+        settle(&mut app, task).await;
+        let card = app.workspace.focused().unwrap();
+        let caret = |app: &Cagents| runtime(app, card).caret_status().unwrap().label();
+        assert!(!app.can_travel(repository_widget::Travel::Back));
+        for action in [
+            palette_ui::Action::OpenGoToLine,
+            palette_ui::Action::Query(":42:3".into()),
+            palette_ui::Action::Submit,
+        ] {
+            let task = app.update(Message::Palette(action));
+            settle(&mut app, task).await;
+        }
+        assert_eq!(caret(&app), "Ln 42, Col 3");
+        let task = app.travel(repository_widget::Travel::Back);
+        settle(&mut app, task).await;
+        assert_eq!(caret(&app), "Ln 1, Col 1");
+        let task = app.travel(repository_widget::Travel::Forward);
+        settle(&mut app, task).await;
+        assert_eq!(caret(&app), "Ln 42, Col 3");
+    }
+
     /// Four panes, none of them a repository browser, with the first focused
     /// and Source control bound to the fixture worktree showing other.txt
     /// modified.

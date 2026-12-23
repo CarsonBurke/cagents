@@ -198,6 +198,8 @@ last column.
 | Stage / unstage the open file | `Ctrl+Shift+S` | `Cmd+Shift+S` |
 | Save file | `Ctrl+S` | `Cmd+S` |
 | Make Tab move focus out of file editors, or indent again | `Ctrl+Shift+M` | `Cmd+Ctrl+M` |
+| Go to a line of the open file | `Ctrl+G` | `Cmd+L` |
+| Go back to where you were before a jump / forward again | `Alt+Left` / `Alt+Right` | `Cmd+Ctrl+Left` / `Cmd+Ctrl+Right` |
 
 These act only while the experiment they name is on:
 
@@ -1932,6 +1934,10 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   palette offers the same actions. **Ctrl+Space** requests completion; arrow keys choose a
   result and **Tab** or **Enter** applies it. Hover over a symbol for details,
   use **Ctrl+click** or **F12** for its definition, and **Shift+F12** for references.
+- **Alt+Left**, or the mouse's back button, returns to where you were before a
+  definition, a line or another file took you away, and **Alt+Right** goes forward
+  again. **Ctrl+G**, or a press on the line and column in the toolbar, asks for a
+  line to go to; `:42:7` in the command palette goes to line 42, column 7.
 
 ### Images and diffs in the editor
 

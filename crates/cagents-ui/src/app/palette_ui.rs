@@ -197,6 +197,10 @@ pub enum Action {
     Open,
     /// Opens on the saved commands, as Ctrl+P and the header's Commands do.
     OpenCommands,
+    /// Opens on `:`, for the number of a line to go to.
+    OpenGoToLine,
+    /// Goes to a line of the file in the pane.
+    GoToLine(CardId, crate::line_target::LineTarget),
     SavedCommand(command_run::Action),
     MovePane(CardId),
     /// The move picker on other projects' channels alone.
@@ -271,6 +275,7 @@ enum EntryIdentity {
     NewCommand,
     ManageCommands,
     Commit(CardId),
+    GoToLine,
     Accounts,
     SettingsPage(SettingsCategory),
 }
@@ -307,6 +312,7 @@ impl EntryIdentity {
                 Self::ManageCommands
             }
             Message::ContextSection(context_sections::Action::Commit(card)) => Self::Commit(*card),
+            Message::Palette(Action::GoToLine(..)) => Self::GoToLine,
             Message::AccountUi(account_ui::Action::OpenPane) => Self::Accounts,
             Message::Palette(Action::OpenSettingsPage(page)) => Self::SettingsPage(*page),
             _ => return None,
@@ -360,6 +366,7 @@ impl EntryIdentity {
                 Message::ContextSection(context_sections::Action::Commit(actual)),
             ) => expected == actual,
             (Self::Accounts, Message::AccountUi(account_ui::Action::OpenPane)) => true,
+            (Self::GoToLine, Message::Palette(Action::GoToLine(..))) => true,
             (Self::SettingsPage(expected), Message::Palette(Action::OpenSettingsPage(actual))) => {
                 expected == actual
             }
@@ -409,7 +416,7 @@ const REASSIGN_BUTTON: &str = "palette.recording.reassign";
 fn palette_query(query: &str) -> (Option<char>, &str) {
     let query = query.trim();
     match query.chars().next() {
-        Some(prefix @ ('>' | '@' | '#' | '/')) => (Some(prefix), query[1..].trim_start()),
+        Some(prefix @ ('>' | '@' | '#' | '/' | ':')) => (Some(prefix), query[1..].trim_start()),
         _ => (None, query),
     }
 }
@@ -447,6 +454,7 @@ fn entry_category(message: &Message) -> char {
         }
         Message::Sidebar(SidebarAction::ActivateRow(_)) => '#',
         Message::Palette(Action::SavedCommand(_)) => '/',
+        Message::Palette(Action::GoToLine(..)) => ':',
         _ => '>',
     }
 }
@@ -750,6 +758,9 @@ fn command_icon(command: Command) -> crate::ui_controls::Icon {
         Command::CycleWorkspace(_) => Icon::Repeat,
         Command::ReviewToggleViewed => Icon::Check,
         Command::ToggleTabFocus => Icon::Keyboard,
+        Command::GoBack => Icon::ChevronLeft,
+        Command::GoForward => Icon::ChevronRight,
+        Command::GoToLine => Icon::Jump,
         command if command.assigned_slot().is_some() => Icon::Grid,
         Command::ToggleWorkspace => Icon::Grid,
         _ => Icon::Jump,
@@ -948,6 +959,13 @@ impl Cagents {
                 };
                 Task::batch([focus, read])
             }
+            Action::OpenGoToLine => {
+                if self.workspace_inputs_blocked() || self.line_count_in_front().is_none() {
+                    return Task::none();
+                }
+                self.show_palette_page(":".into())
+            }
+            Action::GoToLine(card, target) => self.go_to_line(card, target),
             Action::SavedCommand(action) => self.update_command_run(action),
             Action::MovePane(card) | Action::MovePaneElsewhere(card) => {
                 if self.workspace_inputs_blocked() || !self.pane_has_move_destination(card) {
@@ -1894,6 +1912,13 @@ impl Cagents {
 
     /// Matches the results already built against the query.
     fn filter_palette(&mut self) {
+        // The line the query names is a result of its own, not one of those
+        // built when the palette opened.
+        self.palette.entries.retain(|entry| entry.category != ':');
+        if let Some(entry) = self.queried_line() {
+            let entry = self.palette_entry(entry, false, true, &RecentRanks::from_recents(&[]));
+            self.palette.entries.push(entry);
+        }
         let matches = self.palette_matches(&self.palette.entries);
         // With nothing to list, the results' scrollable goes, and comes back
         // at the top.
@@ -1901,6 +1926,15 @@ impl Cagents {
             self.palette.results.reset();
         }
         self.palette.matches = matches;
+    }
+
+    /// The result for a query that names a line, as `:42` does.
+    fn queried_line(&self) -> Option<(String, Detail, Message)> {
+        if self.palette_is_picker() {
+            return None;
+        }
+        let (label, detail, message) = self.palette_line_result(self.palette.query.as_deref()?)?;
+        Some((label, detail.into(), message))
     }
 
     /// Whether the palette is a picker, the move picker or the slot
@@ -1956,6 +1990,13 @@ impl Cagents {
         let moving = self.palette_is_picker();
         let (category, query) =
             palette_mode_query(self.palette.query.as_deref().unwrap_or(""), moving);
+        if category == Some(':') {
+            return entries
+                .iter()
+                .position(|entry| entry.category == ':')
+                .into_iter()
+                .collect();
+        }
         let query = matching::lowercase(query);
         let picked = moving.then(|| crate::search_match::PreparedQuery::new(&query));
         let ranked = ranking::Query::new(&query);
@@ -2237,7 +2278,9 @@ impl Cagents {
     /// The results the query matches, best first, built afresh from the
     /// workspace rather than read from what the palette keeps.
     pub(super) fn palette_entries(&self) -> Vec<(String, String, Message)> {
-        self.filter_palette_entries(self.palette_candidates(false))
+        let mut candidates = self.palette_candidates(false);
+        candidates.extend(self.queried_line());
+        self.filter_palette_entries(candidates)
     }
 
     /// Everything the palette can offer, unranked.
@@ -2494,6 +2537,9 @@ impl Cagents {
                 places.sum::<usize>() > 1
             }
             Command::FindInPane => self.focused_pane_can_find(),
+            Command::GoBack => self.can_travel(repository_widget::Travel::Back),
+            Command::GoForward => self.can_travel(repository_widget::Travel::Forward),
+            Command::GoToLine => self.line_count_in_front().is_some(),
             _ => true,
         }
     }
@@ -3049,6 +3095,12 @@ impl Cagents {
             }
         } else if palette_query(query).0 == Some('/') {
             "No matching commands"
+        } else if palette_query(query).0 == Some(':') {
+            if self.line_count_in_front().is_some() {
+                "Type a line, or a line and column such as 42:7"
+            } else {
+                "The pane in front doesn't show a file's text"
+            }
         } else {
             "No matching results"
         }
@@ -3367,6 +3419,9 @@ impl Cagents {
             }
             Command::ToggleWorkspace => Task::none(),
             Command::ToggleTabFocus => self.toggle_tab_focus(),
+            Command::GoBack => self.travel(repository_widget::Travel::Back),
+            Command::GoForward => self.travel(repository_widget::Travel::Forward),
+            Command::GoToLine => self.update_palette(Action::OpenGoToLine),
             Command::AssignSlot1
             | Command::AssignSlot2
             | Command::AssignSlot3
