@@ -907,6 +907,36 @@ entry and shortcut then go away, and the window stops checking the daemon for
 candidates. Agents can still file work with the `cagents` CLI, and it is there
 when you turn the setting back on.
 
+### Agents
+
+The Work pane's last view lists every chat and agent the daemon runs, one line
+each, so you can see what each is doing and which one needs you without opening
+any. The robot button in the view switch and the command palette's **Open
+Agents** open it.
+
+- **Needs you**: an agent asks a question or wants an approval or a plan
+  reviewed. The line is what it asks.
+- **Not finished**: it failed, ran out of usage or was cut off, and the line
+  says why.
+- **Working**: the line is what the agent last said, or what it waits for when
+  only a command it left in the background is still going.
+- **Done**: how its answer opens, and the pull request the work is in. Answers
+  you haven't read are bold and always listed; past ten, the rest wait behind
+  one line at the end.
+
+An agent's helpers fold into its row, which counts them. One that needs you is
+listed by itself instead, naming the agent it helps. Marks are the
+[sidebar's](#sidebar-marks), and a row's tooltip has what a narrow pane leaves
+out.
+
+`↑` and `↓` move through the list, `→` and `←` show and hide an agent's
+helpers, and `Enter` opens the agent. Typing searches names, projects and what
+the lines say; `Esc` clears it.
+
+The daemon keeps the last line each agent was asked and said, beside its other
+chat records on this computer, so the view reads the same after a restart. An
+agent in a terminal shows its state and name only.
+
 ## Preparing a worktree (`.cagents/worktree.toml`)
 
 If a repository's primary checkout defines `.cagents/worktree.toml` (for copying
