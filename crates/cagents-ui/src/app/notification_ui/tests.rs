@@ -2595,7 +2595,7 @@ fn exact_notice_page(id: uuid::Uuid, sequence: u64) -> crate::automations::Lifec
 }
 
 #[test]
-fn no_run_notice_opens_only_exact_read_only_receipt_and_keeps_unavailable_attention() {
+fn a_pause_notice_opens_its_automation_and_ends_once_that_is_shown() {
     for available in [true, false] {
         let (mut app, id, sequence, notice) = lifecycle_notice_fixture();
         let original = app.durable.cards.clone();
@@ -2647,6 +2647,8 @@ fn no_run_notice_opens_only_exact_read_only_receipt_and_keeps_unavailable_attent
                 .filter(|c| matches!(c.kind, CardKind::Chat(_) | CardKind::Terminal(_)))
                 .count()
         );
+        super::activation_tests::show_automation(&mut app, id);
+        assert!(app.notification_ui.acknowledged_for_test(notice));
     }
 }
 

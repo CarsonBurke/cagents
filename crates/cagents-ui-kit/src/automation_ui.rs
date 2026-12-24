@@ -1476,19 +1476,12 @@ pub fn section_tabs<A: Clone>(
 /// at, in the words the Automations control counts it in.
 const UNSEEN_PAUSE: &str = "Paused until you act";
 
-struct LifecycleNotice {
-    id: Uuid,
-    sequence: u64,
-    event: Option<crate::automations::LifecycleEvent>,
-}
-
 #[derive(Default)]
 pub struct State {
     /// The clock and zone a test reads the pane against, in place of the
     /// computer's.
     #[cfg(test)]
     calendar: Option<Calendar>,
-    lifecycle_notice: Option<LifecycleNotice>,
     manual_requests: std::collections::BTreeMap<Uuid, (u64, Uuid)>,
     sequence: u64,
     pending: Option<(u64, Pending)>,
@@ -1930,73 +1923,13 @@ impl State {
                 .is_none_or(|(_, pending)| pending.background_read())
     }
 
-    /// Closes a receipt that covers the pane, which holds back what would open
-    /// an automation behind it.
-    pub fn close_receipt(&mut self) {
-        self.lifecycle_notice = None;
-    }
-
-    /// Makes way for a notice that opens an automation itself: what was being
-    /// read behind it is let go, and so is an open receipt.
+    /// Makes way for a notice that opens an automation: what was being read
+    /// behind it is let go.
     pub fn make_way(&mut self) {
         self.sequence = self.sequence.wrapping_add(1);
         self.pending = None;
         self.history_refresh = None;
-        self.lifecycle_notice = None;
         self.clear_error();
-    }
-
-    /// Adopt only the exact authorized historical receipt. No definition or
-    /// latest-row fallback is needed, including for a removed automation.
-    pub fn show_lifecycle_receipt(
-        &mut self,
-        id: Uuid,
-        sequence: u64,
-        result: Result<crate::automations::LifecyclePage, ()>,
-    ) -> bool {
-        if !self.can_open_lifecycle() || id.is_nil() || sequence == 0 || sequence > i64::MAX as u64
-        {
-            return false;
-        }
-        let event = result.ok().and_then(|mut page| {
-            if page.events.len() != 1 || page.next.is_some_and(|next| next != sequence) {
-                return None;
-            }
-            let event = page.events.pop()?;
-            (event.automation == id
-                && event.sequence == sequence
-                && event.actor == crate::automations::LifecycleActor::System
-                && matches!(
-                    event.cause,
-                    crate::automations::LifecycleCause::ProjectClosed
-                        | crate::automations::LifecycleCause::ProjectUnavailable
-                        | crate::automations::LifecycleCause::StartPaused
-                        | crate::automations::LifecycleCause::PrecheckInterrupted
-                        | crate::automations::LifecycleCause::PrecheckPaused
-                        | crate::automations::LifecycleCause::ReleaseBlocked
-                )
-                && !event.enabled
-                && event.revision > 0
-                && event.revision <= i64::MAX as u64
-                && event.occurred_ms <= i64::MAX as u64
-                && !event.firing.is_some_and(|id| id.is_nil()))
-            .then_some(event)
-        });
-        self.sequence = self.sequence.wrapping_add(1);
-        self.pending = None;
-        self.history_refresh = None;
-        self.selected = None;
-        self.run = None;
-        self.forget_lifecycle();
-        self.set_section(Section::Automations);
-        self.clear_error();
-        self.notice = None;
-        self.lifecycle_notice = Some(LifecycleNotice {
-            id,
-            sequence,
-            event,
-        });
-        true
     }
 
     pub fn set_choices(
@@ -2711,11 +2644,7 @@ impl State {
     /// poll's other reads of the open automation.
     fn read_lifecycle(&mut self) -> Option<Effect> {
         let id = self.selected.as_ref()?.id;
-        if self.lifecycle_open != Some(id)
-            || self.lifecycle_notice.is_some()
-            || self.draft.is_some()
-            || self.confirmation.is_some()
-        {
+        if self.lifecycle_open != Some(id) || self.draft.is_some() || self.confirmation.is_some() {
             return None;
         }
         self.request(
@@ -2998,7 +2927,6 @@ impl State {
     /// leave only in the Lifecycle list (#7955).
     fn read_pause_cause(&mut self) -> Option<Effect> {
         if self.shows_commands()
-            || self.lifecycle_notice.is_some()
             || self.discard_draft.is_some()
             || self.draft.is_some()
             || self.confirmation.is_some()
@@ -3106,15 +3034,6 @@ impl State {
                 self.changed = true;
             }
         }
-        if self.lifecycle_notice.is_some() {
-            // This surface is historical only. Retained callbacks from the
-            // previous editor cannot mutate or open a different run behind it.
-            if !matches!(action, Action::Browse | Action::InspectRun(_)) {
-                return None;
-            }
-            self.lifecycle_notice = None;
-        }
-
         if self.discard_draft.is_some() && !action.background() && !action.answers_draft_dialog() {
             return None;
         }
@@ -4463,42 +4382,6 @@ impl State {
                 .get(&selected.definition.when.schedule()?.timezone)
                 .ok()
         });
-        if let Some(receipt) = &self.lifecycle_notice {
-            let mut content = widget::column::with_children(vec![
-                button("Back to automations", Action::Browse, true),
-                crate::design::title("Change to an automation").into(),
-                crate::design::body(format!(
-                    "Automation {} · Receipt {}",
-                    receipt.id, receipt.sequence
-                ))
-                .into(),
-            ])
-            .spacing(space::M)
-            .width(Length::Fill);
-            if let Some(event) = &receipt.event {
-                content = content
-                    .push(crate::design::heading(event.cause.label()))
-                    .push(crate::design::body(format!("{} · {} · Revision {}",
-                        moment(calendar, event.occurred_ms), event.actor.label(), event.revision)))
-                    .push(crate::design::body("This records a past system event. It does not describe the automation's current status."));
-            } else {
-                content = content
-                    .push(crate::design::heading("This exact receipt is unavailable"))
-                    .push(crate::design::body("It may have expired from retained history or no longer be available on this backend. The automation's current state is in the Automations list."));
-            }
-            return crate::interaction::overflow_fade_y(
-                widget::scrollable(content.padding(crate::design::with_vertical_rail(
-                    cosmic::iced::Padding::from(space::L),
-                )))
-                .direction(cosmic::iced::widget::scrollable::Direction::Vertical(
-                    crate::design::scrollbar(),
-                ))
-                .width(Length::Fill)
-                .height(Length::Fill),
-                crate::design::base,
-            );
-        }
-
         let width = size.width;
         let busy = self
             .pending

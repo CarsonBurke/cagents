@@ -212,7 +212,11 @@ impl Untold {
         format!(
             "automation:{}:{what}:{}:{}",
             self.automation, self.firing, self.since_ms
-        )
+        ) + if self.missed == Some(Missed::Failed) {
+            crate::notifications::FAILED_RUN
+        } else {
+            ""
+        }
     }
 }
 
