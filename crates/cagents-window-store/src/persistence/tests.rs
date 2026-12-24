@@ -2186,6 +2186,58 @@ fn unsent_feedback_and_command_text_survive_a_restart() {
     assert!(restored.unsent_text.is_empty());
 }
 
+/// A message waiting in a chat goes by itself, so only the window it was
+/// written in keeps it waiting. A copy that had it too would send what that
+/// window's reader took back.
+#[test]
+fn a_copied_window_leaves_waiting_messages_to_the_window_they_were_written_in() {
+    use crate::model::{HeldFor, HeldPromptAnchor, UpdateHeldPrompt};
+
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("source.sqlite3");
+    let store = StateStore::open(&path, boot("chat-boot")).unwrap();
+    let (mut workspace, source) = agent_workspace(crate::agent::Provider::Claude);
+    let chat = workspace.cards[0].id;
+    let anchor = HeldPromptAnchor::new(&source, Some("u-1".into()));
+    assert!(anchor.is_some());
+    workspace.cards[0].kind = CardKind::Chat(source);
+    let prompt = |text: &str, anchor| UpdateHeldPrompt {
+        text: text.into(),
+        anchor,
+        held_for: HeldFor::Turn,
+        unsent: true,
+        ..Default::default()
+    };
+    let queue = vec![
+        prompt("then run the tests", anchor),
+        prompt("place unknown", None),
+    ];
+    workspace.chat_update_held.insert(chat, queue.clone());
+    workspace.chat_drafts.insert(chat, "typed since".into());
+    SaveLane::default().save(&store, &workspace).unwrap();
+
+    let copy = directory.path().join("window/copy.sqlite3");
+    StateStore::copy_snapshot(&path, &copy).unwrap();
+    let copied = StateStore::open(&copy, boot("chat-boot"))
+        .unwrap()
+        .load_workspace(workspace.id, None)
+        .unwrap()
+        .unwrap();
+    assert!(
+        copied.chat_update_held.is_empty(),
+        "{:?}",
+        copied.chat_update_held
+    );
+    assert_eq!(
+        copied.chat_drafts[&chat], "place unknown\ntyped since",
+        "a draft goes only when its reader sends it"
+    );
+
+    let kept = store.load_workspace(workspace.id, None).unwrap().unwrap();
+    assert_eq!(kept.chat_update_held[&chat], queue);
+    assert_eq!(kept.chat_drafts[&chat], "typed since");
+}
+
 /// Unsent text in a form this build doesn't know costs the window nothing
 /// else, and stays for the build that wrote it.
 #[test]

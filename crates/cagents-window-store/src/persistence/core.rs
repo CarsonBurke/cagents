@@ -1061,7 +1061,10 @@ impl StateStore {
     /// Copies a live store through SQLite's transactionally consistent VACUUM
     /// snapshot. The source is never startup-reconciled or checkpointed here.
     /// What was typed and not sent stays with the window it was typed in: in
-    /// both, it could be sent from both.
+    /// both, it could be sent from both. So does a message waiting in a chat,
+    /// which goes by itself: the copy would send it after this window had, or
+    /// after its reader took it back here. One stored in the chat's draft (see
+    /// `held_queue`) is copied as that draft, which only its reader sends.
     pub fn copy_snapshot(source: &Path, destination: &Path) -> Result<()> {
         enforce_private_database(source)?;
         let parent = destination
@@ -1088,8 +1091,12 @@ impl StateStore {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?
         .execute(
-            "DELETE FROM metadata WHERE key LIKE ?1",
-            [unsent_text_key("%")],
+            "DELETE FROM metadata WHERE key LIKE ?1 OR key LIKE ?2 OR key LIKE ?3",
+            [
+                unsent_text_key("%"),
+                "workspace:%:navigation:chat_update_held".into(),
+                "workspace:%:navigation:chat_reader_held".into(),
+            ],
         )?;
         temporary.as_file().sync_all()?;
         temporary
