@@ -2000,6 +2000,7 @@ impl RepositoryRuntime {
                 let task = self.open_file_entry(card, file);
                 self.set_source_surface(SourceSurface::Diff);
                 self.diff_basis = basis;
+                self.start_opened_comparison();
                 Task::batch([
                     task,
                     self.ensure_current_diff(card),
@@ -2160,6 +2161,7 @@ impl RepositoryRuntime {
                 self.set_source_surface(SourceSurface::Diff);
                 self.diff_basis = basis;
                 self.reset_diff_viewports();
+                self.start_opened_comparison();
                 let load = self.ensure_current_diff(card);
                 let working = self.trigger_diff_surface_working_diff(card);
                 self.restore_native_viewport();

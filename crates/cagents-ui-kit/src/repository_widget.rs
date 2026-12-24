@@ -2898,6 +2898,15 @@ impl DiffViewportAnchor {
     };
 }
 
+/// Where a comparison opens, whatever place the file was left at before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffStart {
+    FirstChange,
+    LastChange,
+    /// This line of the new side, counted from one.
+    Line(u32),
+}
+
 /// A position in the new-side source, shared by the editor and the diff.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct SourceLineAnchor {
@@ -3323,6 +3332,10 @@ pub struct RepositoryRuntime {
     /// the current buffer place it: a stale working comparison's rows cannot
     /// name that line after edits above it.
     pending_diff_source: Option<SourceLineAnchor>,
+    /// Where the comparison of this file about to be opened starts.
+    opens_at: Option<(PathBuf, DiffStart)>,
+    /// Where the comparison on screen starts, until its rows exist.
+    pending_start: Option<DiffStart>,
     diff_layout_revision: u64,
     review_line_anchor: Option<(
         AsyncIdentity,

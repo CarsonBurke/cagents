@@ -1340,30 +1340,6 @@ pub(super) fn numbered(lines: std::ops::RangeInclusive<u32>) -> String {
     lines.map(|line| format!("line {line}\n")).collect()
 }
 
-/// Scrolls the comparison so that new-side `line` is the first row, as the
-/// reader would.
-pub(super) fn read_line(runtime: &mut RepositoryRuntime, card: CardId, line: u32) {
-    let row = runtime
-        .diff_model()
-        .unwrap()
-        .inline_rows
-        .iter()
-        .position(|row| row.new_line == Some(line))
-        .unwrap();
-    runtime.reveal_diff_row(row);
-    let layout = runtime.diff_layout().unwrap();
-    let offset = layout
-        .rows(DiffMode::Inline)
-        .offset(layout.folded(DiffMode::Inline).display(row));
-    drop(runtime.update(RepositoryAction::DiffViewport {
-        card,
-        offset,
-        height: 100.0,
-        horizontal: 0.0,
-        user_initiated: true,
-    }));
-}
-
 /// The text of the first row on screen.
 pub(super) fn top_text(runtime: &RepositoryRuntime) -> String {
     let Some(diff_layout::Anchor::Row { row, .. }) = runtime.current_diff_viewport().row else {
@@ -1406,7 +1382,7 @@ fn another_head_of_the_file_on_screen_keeps_the_line() {
     ] {
         let (mut runtime, _) = diff_runtime(card);
         read_committed(&mut runtime, card, "read.txt", &head(1, 9), (before, &new));
-        read_line(&mut runtime, card, 120);
+        super::test_support::read_line(&mut runtime, card, 120);
         assert_eq!(top_text(&runtime), "line 120");
 
         drop(runtime.update(RepositoryAction::OpenCommittedFile {
@@ -1445,7 +1421,7 @@ fn another_file_of_a_comparison_opens_on_its_own_place() {
     let (mut runtime, _) = diff_runtime(card);
     read_committed(&mut runtime, card, "one.txt", &basis(1), (&old, &new));
     let first = runtime.diff_viewport.offset;
-    read_line(&mut runtime, card, 120);
+    super::test_support::read_line(&mut runtime, card, 120);
     let read = runtime.diff_viewport.offset;
     assert_ne!(first, read);
 
@@ -1459,6 +1435,51 @@ fn another_file_of_a_comparison_opens_on_its_own_place() {
         top_text(&runtime),
         "line 120",
         "one read before where it was"
+    );
+}
+
+/// A comparison starts where it was asked to, whatever place the file was left
+/// at, and a step from there goes to the change after or before it.
+#[test]
+fn a_comparison_opens_at_the_change_or_line_asked_for() {
+    let card = CardId::new();
+    let basis = DiffBasis::CommitToParent {
+        oid: fixture_oid(1),
+        parent: None,
+    };
+    let new = numbered(1..=200);
+    let old = [90, 120, 160].iter().fold(new.clone(), |old, line| {
+        old.replace(&format!("line {line}\n"), &format!("was {line}\n"))
+    });
+    let (mut runtime, _) = diff_runtime(card);
+    let mut open = |start: Option<DiffStart>, read: bool| {
+        if let Some(start) = start {
+            runtime.open_at("one.txt".into(), start);
+        }
+        if read {
+            read_committed(&mut runtime, card, "one.txt", &basis, (&old, &new));
+        } else {
+            drop(runtime.update(RepositoryAction::OpenCommittedFile {
+                card,
+                path: RepoPath::parse("one.txt").unwrap(),
+                old_path: None,
+                basis: basis.clone(),
+            }));
+        }
+        let ends = [false, true].map(|forward| runtime.ends_changes(forward));
+        let steps = [false, true].map(|forward| runtime.change_target(forward));
+        (runtime.diff_change, ends, steps)
+    };
+    let first = (0, [true, false], [None, Some(1)]);
+    assert_eq!(open(None, true), first);
+    let last = (2, [false, true], [Some(1), None]);
+    assert_eq!(open(Some(DiffStart::LastChange), true), last);
+    assert_eq!(open(Some(DiffStart::FirstChange), true), first);
+    assert_eq!(open(Some(DiffStart::Line(120)), true).0, 1);
+    assert_eq!(
+        open(Some(DiffStart::FirstChange), false).1,
+        [false; 2],
+        "one still loading may have more changes"
     );
 }
 

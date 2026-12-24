@@ -2220,7 +2220,7 @@ async fn reading_change(root: &Path, staged: bool) -> (CardId, RepositoryRuntime
     };
     let task = runtime.update(RepositoryAction::OpenWorkingDiff { card, file, basis });
     settle(&mut runtime, task).await;
-    tests::read_line(&mut runtime, card, 120);
+    test_support::read_line(&mut runtime, card, 120);
     assert_eq!(tests::top_text(&runtime), "line 120");
     (card, runtime)
 }

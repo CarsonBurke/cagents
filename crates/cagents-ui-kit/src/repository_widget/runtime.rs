@@ -142,6 +142,8 @@ impl RepositoryRuntime {
             diff_viewport: ListViewport::default(),
             pending_diff_anchor: None,
             pending_diff_source: None,
+            opens_at: None,
+            pending_start: None,
             diff_layout_revision: 0,
             review_line_anchor: None,
             diff_horizontal: 0.0,
@@ -4765,6 +4767,23 @@ impl RepositoryRuntime {
         self.can_change_diff_layout()
             && self.change_count() != 0
             && (!self.editable_working_diff() || self.working_model_current())
+    }
+
+    /// Whether the comparison on screen is read and has no change to step to
+    /// after the reader's place, or with `forward` false before it. One that
+    /// is still loading may have some.
+    pub fn ends_changes(&self, forward: bool) -> bool {
+        if !self.shows_diff() || self.is_saving() || self.basis_resolution.is_some() {
+            return false;
+        }
+        match self.diff_state(&self.diff_basis) {
+            Some(DiffState::Ready(..)) => {
+                self.change_count() == 0
+                    || (self.can_navigate_diff() && self.change_target(forward).is_none())
+            }
+            Some(DiffState::Loading { .. }) => false,
+            None => self.lost_change() || self.keeps_comparison(),
+        }
     }
 
     pub(super) fn can_retry_diff(&self) -> bool {

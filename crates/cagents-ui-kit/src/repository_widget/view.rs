@@ -581,7 +581,7 @@ pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'a>(
         }
         if runtime.source_surface == SourceSurface::Diff {
             controls.push(
-                widget::row::with_children(diff_review_controls(card, runtime, chords))
+                widget::row::with_children(diff_review_controls(card, runtime, chords, [false; 2]))
                     .spacing(crate::design::TOOLBAR_GROUP_SPACING)
                     .align_y(Alignment::Center)
                     .into(),
@@ -800,7 +800,11 @@ pub(super) fn diff_header<'a, M: Clone + 'a>(
         if !runtime.directory_only && !runtime.reviews_pull_request() {
             comparison.push(diff_basis_controls(card, runtime));
         }
-        comparison.extend(diff_review_controls(card, runtime, &chords));
+        // Past the file's last change is the next file.
+        let files = (review.stepper.as_ref()).map_or([false; 2], |files| {
+            [files.previous.is_some(), files.next.is_some()]
+        });
+        comparison.extend(diff_review_controls(card, runtime, &chords, files));
         let comparison = widget::row::with_children(comparison)
             .spacing(crate::design::TOOLBAR_GROUP_SPACING)
             .align_y(Alignment::Center);
@@ -2718,7 +2722,12 @@ fn diff_review_controls<'a>(
     card: CardId,
     runtime: &'a RepositoryRuntime,
     chords: &crate::shortcut_hints::EditorChords,
+    [previous_file, next_file]: [bool; 2],
 ) -> Vec<Element<'a, RepositoryAction>> {
+    let steps = |forward: bool, file: bool| {
+        (runtime.can_navigate_diff() && runtime.change_target(forward).is_some())
+            || (file && runtime.ends_changes(forward))
+    };
     let model = match runtime.displayed_diff_state() {
         Some(DiffState::Ready(RenderedDiff::Text { model, .. }, _)) => Some(model),
         _ => None,
@@ -2780,8 +2789,7 @@ fn diff_review_controls<'a>(
             icon_button(Icon::ChevronUp, "Previous change")
                 .chord(chords.previous_change.clone())
                 .on_press_maybe(
-                    (runtime.can_navigate_diff() && runtime.change_target(false).is_some())
-                        .then(|| RepositoryAction::PreviousChange { card }),
+                    steps(false, previous_file).then(|| RepositoryAction::PreviousChange { card }),
                 )
                 .into(),
             crate::interaction::tooltip(
@@ -2804,8 +2812,7 @@ fn diff_review_controls<'a>(
             icon_button(Icon::ChevronDown, "Next change")
                 .chord(chords.next_change.clone())
                 .on_press_maybe(
-                    (runtime.can_navigate_diff() && runtime.change_target(true).is_some())
-                        .then(|| RepositoryAction::NextChange { card }),
+                    steps(true, next_file).then(|| RepositoryAction::NextChange { card }),
                 )
                 .into(),
         ]),
