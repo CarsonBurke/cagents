@@ -303,8 +303,8 @@ keeps the update in the notices list.
 
 Terminals and Codex chats that support it keep running through an update. If other
 chats are working, choose **Update when idle** to let them finish, or **Update now** to
-stop them and resume them afterwards. Windows save and reopen. Unsaved files, unsent messages or work in progress on a
-repository hold the update until you deal with them.
+stop them and resume them afterwards. Windows save and reopen. Unsaved files, unsent
+messages or work in progress on a repository hold the update until you deal with them.
 
 If an update fails, the notice says why and offers **Try again**, and About offers
 **Open update log**. A build that can't update itself, such as a Debian package, says
@@ -330,7 +330,7 @@ On a Mac, the installer doesn't replace a running installation. Finish or close 
 chat and terminal, quit cagents, and stop the background service before you run it:
 
 ```sh
-cagents --no-start daemon stop --require-empty
+"$HOME/.local/bin/cagents" --no-start daemon stop --require-empty
 ```
 
 ## Uninstall or purge

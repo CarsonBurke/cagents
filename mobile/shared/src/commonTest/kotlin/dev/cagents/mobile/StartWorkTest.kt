@@ -941,6 +941,37 @@ class StartWorkTest {
     }
 
     @Test
+    fun aChoiceThatIsGoneIsNeverSwappedInSilence() {
+        val before = WorkOptions(listOf(claude.copy(models = listOf(opus))), defaultProvider = "claude")
+        val chosen = StartChoices(model = ModelPick("opus", null))
+        assertEquals(emptyList(), chosen.resolve(before).replaced)
+        val renewed = WorkOptions(listOf(claude.copy(models = emptyList())), defaultProvider = "claude")
+        assertEquals(listOf("The model you chose isn't offered here now."), chosen.resolve(renewed).replaced)
+        assertEquals(
+            listOf("The permissions you chose aren't offered here now.", "The account you chose isn't offered here now."),
+            StartChoices(permissionMode = ModePick("gone"), account = "gone").resolve(before).replaced,
+        )
+        // Not even for the one used last, where the computer's own words are of another.
+        val sonnet = ModelChoice("sonnet", "Sonnet 5.6")
+        val said = WorkOptions(listOf(claude.copy(models = listOf(opus, sonnet), modelReplaced = "No haiku.")), defaultProvider = "claude")
+        val last = LastStart().then(AgentChoice(Surface.Chat, "claude", null, "sonnet", null), said)
+        val swapped = StartChoices(model = ModelPick("gone", null)).resolve(said, last)
+        assertEquals("sonnet", swapped.model)
+        assertEquals(listOf("The model you chose isn't offered here now."), swapped.replaced)
+        // The default is what starts, whatever an account without a list calls it.
+        val default = StartChoices(model = ModelPick("default", null)).resolve(said, last)
+        assertNull(default.model)
+        assertEquals(emptyList(), default.replaced)
+        val gone = StartChoices("codex", ModePick("gone"), account = "gone", model = ModelPick(null, null))
+        val shown = gone.resolve(before)
+        assertEquals(listOf("The agent you chose isn't offered here now."), shown.replaced)
+        // Choosing again settles it.
+        val again = gone.withModel(shown.offer.modelRow("opus"), shown)
+        assertEquals(StartChoices(provider = "claude", model = ModelPick("opus", null)), again)
+        assertEquals(emptyList(), again.resolve(before).replaced)
+    }
+
+    @Test
     fun nothingStartsWhileOnlyFreerPermissionsAreLeft() {
         val freer = WorkOptions(listOf(claude.copy(defaultPermissionMode = null, permissionModeReplaced = "Choose.", mustChoosePermissionMode = true)))
         val shown = StartChoices().resolve(freer)

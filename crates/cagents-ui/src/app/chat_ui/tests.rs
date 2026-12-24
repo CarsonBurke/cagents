@@ -17757,7 +17757,7 @@ pub(super) fn open_session_at(app: &mut Cagents, path: PathBuf, boot: &str) {
 }
 
 /// Waits up to ten seconds for `app`'s session writer to save what it holds.
-fn flush_session(app: &Cagents) {
+pub(super) fn flush_session(app: &Cagents) {
     app.session
         .as_ref()
         .unwrap()
@@ -17898,7 +17898,7 @@ fn an_open_chat_menu_holds_focus_against_the_hovering_pointer() {
     assert_eq!(app.workspace.focused(), Some(second));
 }
 
-fn account_commit_reply(task: Task<Message>) -> Message {
+pub(super) fn account_commit_reply(task: Task<Message>) -> Message {
     use cosmic::iced::futures::StreamExt;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -33113,7 +33113,7 @@ fn a_chat_switch_names_the_unsent_attachment_blocker_before_clicking() {
     runtime
         .attachments
         .push(malformed_image("/tmp/unsent-attachment.png"));
-    let reason = "Send or remove the attached images before leaving the chat.";
+    let reason = "Send or remove the attached images first.";
     assert_eq!(app.chat_switch_blocker(card).as_deref(), Some(reason));
     assert!(!app.chat_switch_ready(card));
     let _ = app.update(Message::ChatUi(Action::Switch(card)));
