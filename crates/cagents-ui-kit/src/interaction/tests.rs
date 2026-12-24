@@ -2254,6 +2254,74 @@ fn focused_escape_answers_before_the_native_field_blurs() {
     );
 }
 
+/// A menu open on what a panel holds takes the first Escape, and the panel
+/// the second.
+#[test]
+fn escape_closes_a_menu_open_in_a_panel_before_the_panel() {
+    use cosmic::iced::keyboard::{Event as Key, key::Named};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Point, Size, keyboard};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Entry;
+    impl widget::menu::Action for Entry {
+        type Message = u8;
+        fn message(&self) -> u8 {
+            2
+        }
+    }
+
+    let id = Id::from("panel.control");
+    let panel = focused_escape(
+        context_menu(
+            widget::button::custom(cosmic::iced::widget::Space::new().width(100).height(40))
+                .id(id.clone())
+                .on_press(0_u8),
+            widget::menu::items(
+                &std::collections::HashMap::new(),
+                vec![widget::menu::Item::Button("Copy", None, Entry)],
+            ),
+        ),
+        || 1_u8,
+    );
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut ui = UserInterface::build(panel, Size::new(400.0, 400.0), Cache::new(), &mut renderer);
+    ui.operate(
+        &renderer,
+        &mut operation::focusable::focus::<()>(id.clone()),
+    );
+    let mut send = |event: Event| {
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[event],
+            mouse::Cursor::Available(Point::new(20.0, 20.0)),
+            &mut renderer,
+            &mut cosmic::iced::advanced::clipboard::Null,
+            &mut messages,
+        );
+        messages
+    };
+    let escape = || {
+        Event::Keyboard(Key::KeyPressed {
+            key: keyboard::Key::Named(Named::Escape),
+            modified_key: keyboard::Key::Named(Named::Escape),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })
+    };
+    send(Event::Mouse(mouse::Event::ButtonPressed(
+        mouse::Button::Right,
+    )));
+    send(Event::Mouse(mouse::Event::ButtonReleased(
+        mouse::Button::Right,
+    )));
+    assert!(send(escape()).is_empty(), "the menu closes, not the panel");
+    assert_eq!(send(escape()), [1]);
+}
+
 #[test]
 fn list_arrows_move_native_focus_and_enter_activates_only_the_destination() {
     use cosmic::iced::{
