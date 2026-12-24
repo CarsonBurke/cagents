@@ -2652,16 +2652,17 @@ fn branch_changes_section<'a>(
             };
         }
     };
+    if branch.rows.is_empty() {
+        return column
+            .push(design::caption(format!(
+                "No committed changes since branching from {}.",
+                branch.base_ref.short_name()
+            )))
+            .into();
+    }
     // The tab above already names the view and counts its rows; the body
     // says only what the rows were measured against.
     column = column.push(design::caption(&*branch.base_label));
-    if branch.rows.is_empty() {
-        return column
-            .push(design::caption(
-                "No committed changes relative to this base.",
-            ))
-            .into();
-    }
     let flat = state.change_list_mode() == FileListMode::Flat;
     let scope = ChangeTreeScope::Branch;
     let collapsed = state.collapsed_change_directories.get(&scope);
