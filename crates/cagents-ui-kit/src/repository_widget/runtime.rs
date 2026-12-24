@@ -904,6 +904,13 @@ impl RepositoryRuntime {
         runtime
     }
 
+    /// The change at `index` of the comparison on screen, as its controls
+    /// name it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn shown_hunk(&self, index: usize) -> Option<HunkRef> {
+        self.current_diff_model()?.hunk_ref(index)
+    }
+
     /// Whether the comparison on screen has been requested again: from Git,
     /// or, for one retained only for a restyle, rebuilt from the live buffer,
     /// which then asks Git nothing. A cancelled or differently styled rebuild
@@ -4025,10 +4032,28 @@ impl RepositoryRuntime {
         }
     }
 
+    /// Whether the comparison on screen is of the open buffer, whose history
+    /// has a step for Undo, or for Redo (`redo`), to take there. Any other
+    /// comparison would not show what the step changed.
+    pub fn steps_history_in_diff(&self, redo: bool) -> bool {
+        let DocumentState::Editable(document) = &self.document else {
+            return false;
+        };
+        let has_step = if redo {
+            document.history.can_redo()
+        } else {
+            document.history.can_undo()
+        };
+        has_step
+            && self.shows_diff()
+            && self.editable_working_diff()
+            && self.current_disk_comparison().is_none()
+    }
+
     /// Undoes or redoes one step in the open buffer.
     pub(super) fn step_history(&mut self, card: CardId, redo: bool) -> Task<RepositoryAction> {
         // A history step edits the mounted source buffer, including while Find is open.
-        if self.source_surface != SourceSurface::Editor {
+        if self.source_surface != SourceSurface::Editor && !self.steps_history_in_diff(redo) {
             return Task::none();
         }
         let DocumentState::Editable(document) = &mut self.document else {
@@ -4039,9 +4064,13 @@ impl RepositoryRuntime {
         };
         self.language.context_menu_at = None;
         self.push_lsp_edits(edits);
+        let markdown = self.markdown_task(card);
+        if self.shows_diff() {
+            return Task::batch([markdown, self.working_diff_task(card)]);
+        }
         // Undo from the context menu leaves the keyboard on the menu; the
         // restored caret is only visible in a focused buffer.
-        Task::batch([self.markdown_task(card), self.focus_editor(card)])
+        Task::batch([markdown, self.focus_editor(card)])
     }
 
     /// Reports a run of replacements, in the order they were applied, and

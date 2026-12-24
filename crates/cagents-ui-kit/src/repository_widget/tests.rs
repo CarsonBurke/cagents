@@ -15125,7 +15125,7 @@ fn a_toolbar_says_that_whitespace_is_ignored_with_its_overflow_closed() {
 }
 
 /// Reverting one hunk edits the buffer, CR and missing final newline
-/// included, and one Undo in the editor brings the change back.
+/// included, and one Undo, there or in the editor, brings the change back.
 #[test]
 fn reverting_a_hunk_is_one_undoable_buffer_edit() {
     let card = CardId::new();
@@ -15150,7 +15150,16 @@ fn reverting_a_hunk_is_one_undoable_buffer_edit() {
         // The comparison now lags the buffer, so nothing else can revert
         // against it until it is rebuilt.
         assert!(!runtime.can_revert_hunks());
-        // History steps belong to the editor, where the revert is undone.
+        drop(runtime.update(RepositoryAction::Undo { card }));
+        assert_eq!(buffer_text(&runtime), after, "{after:?}");
+        assert!(!runtime.is_dirty());
+        drop(runtime.update(RepositoryAction::Redo { card }));
+        assert_eq!(buffer_text(&runtime), expected, "{after:?}");
+        // The staged comparison doesn't show the buffer a step would change.
+        runtime.diff_basis = DiffBasis::HeadToIndex;
+        drop(runtime.update(RepositoryAction::Undo { card }));
+        assert_eq!(buffer_text(&runtime), expected, "{after:?}");
+        runtime.diff_basis = DiffBasis::IndexToWorktree;
         runtime.source_surface = SourceSurface::Editor;
         drop(runtime.update(RepositoryAction::Undo { card }));
         assert_eq!(buffer_text(&runtime), after, "{after:?}");
