@@ -431,8 +431,8 @@ impl Cagents {
                 self.handle_chat_ui(chat_ui::Action::OpenSession(chat.to_string()))
             }
             Effect::Settle(chats) => self.mark_chats_done(&chats),
-            Effect::Opened(read) => remember_read(read).discard(),
-            Effect::MarkRead(read) => remember_read(read),
+            Effect::Opened(read) => remember_read(read, Action::LookKept),
+            Effect::MarkRead(read) => remember_read(read, Action::MarkedRead),
             Effect::Steward(command) => {
                 self.steward_command(command, steward_ui::Place::Candidates)
             }
@@ -560,14 +560,14 @@ impl Cagents {
         };
         pane.read = Some(now);
         self.candidates_ui.take_read(&read);
-        remember_read(read).discard()
+        remember_read(read, Action::LookKept)
     }
 
     /// Opens a pull request where no pane here shows it.
     pub(super) fn open_pull_request_on_github(&mut self, url: Url) -> Task<Message> {
         let read = self.candidates_ui.opened_on_github(url.as_str());
         Task::batch([
-            read.map_or_else(Task::none, |read| remember_read(read).discard()),
+            read.map_or_else(Task::none, |read| remember_read(read, Action::LookKept)),
             self.open_clicked_link(url),
         ])
     }
@@ -892,7 +892,7 @@ fn looks(
 }
 
 /// Has the daemon remember that the person has seen this work.
-fn remember_read(read: Read) -> Task<Message> {
+fn remember_read(read: Read, answer: fn(Result<(), String>) -> Action) -> Task<Message> {
     candidates_request(
         false,
         transport::Purpose::Mutation,
@@ -911,7 +911,7 @@ fn remember_read(read: Read) -> Task<Message> {
             }
             Ok(())
         },
-        Action::MarkedRead,
+        answer,
     )
 }
 

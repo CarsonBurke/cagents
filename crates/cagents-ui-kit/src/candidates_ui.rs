@@ -368,6 +368,8 @@ pub enum Action {
     ReadSelected,
     /// The daemon's answer to that.
     MarkedRead(Result<(), String>),
+    /// Whether the daemon remembered a look at work the person opened.
+    LookKept(Result<(), String>),
     /// Puts the selected rows in the steward queue.
     StewardSelected(steward::Mode),
     /// What a row's menu offers for the steward queue.
@@ -408,7 +410,11 @@ impl Action {
     pub fn is_reply(&self) -> bool {
         matches!(
             self,
-            Self::Listed(..) | Self::Answer(..) | Self::Dismissed { .. } | Self::MarkedRead(..)
+            Self::Listed(..)
+                | Self::Answer(..)
+                | Self::Dismissed { .. }
+                | Self::MarkedRead(..)
+                | Self::LookKept(..)
         ) || matches!(self, Self::Page(action) if action.is_reply())
     }
 
@@ -417,8 +423,10 @@ impl Action {
     /// deleting a dismissed candidate's worktree or saying a dismissal
     /// failed, follows even once the view that asked is gone.
     pub fn answers_change(&self) -> bool {
-        matches!(self, Self::Dismissed { .. } | Self::MarkedRead(..))
-            || matches!(self, Self::Page(action) | Self::Answer(_, action) if action.answers_change())
+        matches!(
+            self,
+            Self::Dismissed { .. } | Self::MarkedRead(..) | Self::LookKept(..)
+        ) || matches!(self, Self::Page(action) | Self::Answer(_, action) if action.answers_change())
     }
 }
 
@@ -877,8 +885,14 @@ impl State {
     /// Shows `read` as read at once. The daemon's own account of it follows.
     pub fn take_read(&mut self, read: &Read) {
         if let Some(looks) = &mut self.looks {
-            let read = read.items.iter().cloned();
-            looks.extend(read.map(|(item, look)| (item, Some(look))));
+            // As the daemon does, it keeps the later of two looks: a pull
+            // request can open on an older one than was marked as read.
+            for (item, look) in &read.items {
+                let known = looks.entry(item.clone()).or_default();
+                if (known.as_ref()).is_none_or(|known| known.at_unix_ms <= look.at_unix_ms) {
+                    *known = Some(look.clone());
+                }
+            }
         }
         for (id, through_ms) in &read.filed {
             if let Some(candidate) = self.candidates.iter_mut().find(|filed| filed.id == *id) {
@@ -1463,7 +1477,12 @@ impl State {
                 effects.extend(self.left_on());
                 effects
             }
-            Action::MarkedRead(Ok(())) => Vec::new(),
+            Action::MarkedRead(Ok(())) | Action::LookKept(Ok(())) => Vec::new(),
+            // The work opened all the same. Its title goes back to bold.
+            Action::LookKept(Err(_)) => {
+                self.look_refused = true;
+                self.update(Action::Refresh)
+            }
             Action::MarkedRead(Err(error)) => {
                 self.look_refused = true;
                 let mut effects = self.update(Action::Refresh);

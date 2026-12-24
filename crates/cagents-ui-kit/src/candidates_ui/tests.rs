@@ -1575,6 +1575,37 @@ fn a_selection_is_marked_as_read() {
     );
 }
 
+/// A look the daemon didn't keep leaves the work unread, without a notice about
+/// something the person never asked for. One older than the last changes nothing.
+#[test]
+fn a_look_that_was_not_kept_leaves_the_work_unread() {
+    let items = vec![branch("atlas", "a", "First", 1)];
+    let mut scanned = board(&["atlas"], items.clone());
+    scanned.projects[0].scanned_at_unix_ms = Some(SCANNED);
+    let mut state = viewing(scanned, Vec::new());
+    let unopened = || HashMap::from([(named(&items[0]), None)]);
+    read_looks(&mut state, Vec::new(), unopened());
+    let read = |head: &str, at_unix_ms| Read {
+        items: vec![(
+            named(&items[0]),
+            Look {
+                at_unix_ms,
+                head: Some(head.repeat(40)),
+            },
+        )],
+        filed: Vec::new(),
+    };
+    state.take_read(&read("a", SCANNED));
+    assert!(unread(&state).is_empty());
+    state.take_read(&read("b", SCANNED - 1));
+    assert!(unread(&state).is_empty(), "the later look stands");
+
+    let effects = state.update(Action::LookKept(Err("gone".into())));
+    assert!(matches!(effects[..], [Effect::List(..)]), "{effects:?}");
+    read_looks(&mut state, Vec::new(), unopened());
+    assert_eq!(unread(&state), ["First"]);
+}
+
 /// A scan that began before the person last opened the work can be what shows
 /// its new commit, and the daemon keeps only a later look.
 #[test]
