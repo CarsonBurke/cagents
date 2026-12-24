@@ -63,8 +63,9 @@ pub(super) struct State {
     covers: f32,
     /// Whether the reader moved on from the match they were last brought to.
     moved: Arc<AtomicBool>,
-    /// How large the transcript was when last drawn with Find open.
-    room: Option<iced::Size>,
+    /// How large the transcript was when last drawn with Find open, and how
+    /// much height the list took from it.
+    room: Option<(iced::Size, f32)>,
     /// The wait for it to stop changing.
     settling: Option<iced::task::Handle>,
     /// How far the wheel turned over the list towards its next row.
@@ -123,6 +124,7 @@ impl State {
         )
     }
     pub(super) fn cancel(&mut self) {
+        self.moved.store(true, Ordering::Release);
         self.cancel_navigation();
         self.whole.stay();
     }
@@ -145,6 +147,17 @@ impl State {
     /// measured anew before they come to it.
     fn under_way(&self) -> bool {
         (self.pending.as_ref()).is_some_and(|pending| pending.intent.current())
+    }
+    /// How much height the transcript and the list had between them when last
+    /// drawn, whatever else the pane holds. Nothing where the rest of the pane
+    /// left the transcript none, as it may have been squeezed itself.
+    pub(super) fn height_left(&self) -> Option<f32> {
+        let (transcript, list) = self.room?;
+        Some(if transcript.height < 1.0 {
+            0.0
+        } else {
+            transcript.height + list
+        })
     }
     /// Has the match the reader is at brought in view again, unless they moved
     /// on from it or are still on the way.
@@ -870,7 +883,12 @@ impl Cagents {
     /// The transcript is drawn at another size, as when its window, the list
     /// or the message box is resized, which can leave the match the reader is
     /// at out of view. It is seen to once the size has held for a moment.
-    pub(super) fn find_room_changed(&mut self, target: Target, room: iced::Size) -> Task<Message> {
+    pub(super) fn find_room_changed(
+        &mut self,
+        target: Target,
+        room: iced::Size,
+        list: f32,
+    ) -> Task<Message> {
         let Some(runtime) = self
             .chat_runtime_mut(target)
             .filter(|runtime| runtime.find.is_some())
@@ -879,7 +897,8 @@ impl Cagents {
         };
         let navigation = &mut runtime.find_navigation;
         // Nothing was brought in view in a transcript not drawn before.
-        if navigation.room.replace(room).is_none_or(|was| was == room) {
+        let was = navigation.room.replace((room, list));
+        if was.is_none_or(|(was, _)| was == room) {
             return Task::none();
         }
         let (settled, handle) = cosmic::task::future(async move {

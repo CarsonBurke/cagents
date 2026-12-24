@@ -2048,8 +2048,8 @@ impl Cagents {
                     runtime.scroll_find_list(delta);
                 }
             }
-            Action::FindRoomChanged(target, room) => {
-                return self.find_room_changed(target, room);
+            Action::FindRoomChanged(target, room, list) => {
+                return self.find_room_changed(target, room, list);
             }
             Action::FindRoomSettled(target) => return self.find_room_settled(target),
             Action::FindRetry(target) => return self.retry_find(target),

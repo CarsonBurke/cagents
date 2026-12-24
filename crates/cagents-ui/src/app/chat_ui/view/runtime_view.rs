@@ -2936,7 +2936,7 @@ impl Runtime {
                         .width(Length::Fill)
                         .height(Length::Fill),
                 )
-                .on_resize(move |room| action(Action::FindRoomChanged(target, room)))
+                .on_resize(move |room| action(Action::FindRoomChanged(target, room, covered)))
                 .into(),
                 jump,
             )

@@ -590,7 +590,7 @@ pub enum Action {
     FindSteps(Target),
     FindListScrolled(Target, iced::mouse::ScrollDelta),
     /// The transcript under Find is drawn at another size.
-    FindRoomChanged(Target, iced::Size),
+    FindRoomChanged(Target, iced::Size, f32),
     /// It has kept that size for a moment.
     FindRoomSettled(Target),
     FindAvailable,

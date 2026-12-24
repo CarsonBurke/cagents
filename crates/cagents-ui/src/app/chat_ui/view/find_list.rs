@@ -19,12 +19,16 @@ const COMPOSER_AND_FIELD: f32 = 220.0;
 const TIMED: f32 = 460.0;
 const SIGNED: f32 = 320.0;
 
-/// What a pane `height` tall has room for.
-fn room(height: f32) -> Fits {
+/// What a pane `height` tall has room for, where the list and the transcript
+/// were last drawn with `left` between them. A long draft or a request to
+/// answer leaves them less than the composer alone does.
+fn room(height: f32, left: Option<f32>) -> Fits {
     if !height.is_finite() {
         return Fits::default();
     }
-    let room = (height * SHARE).min((height - COMPOSER_AND_FIELD) * SHARE_LEFT) - 2.0 * PADDING;
+    let usual = height - COMPOSER_AND_FIELD;
+    let left = left.map_or(usual, |left| left.min(usual));
+    let room = (height * SHARE).min(left * SHARE_LEFT) - 2.0 * PADDING;
     let rows = |room: f32| ((room / design::ROW_HEIGHT).max(0.0) as usize).min(ROWS);
     match rows(room - RULE - LAST_LINE) {
         0 => Fits {
@@ -74,7 +78,7 @@ impl Runtime {
         self.find.as_ref()?;
         let target = self.target;
         let whole = &self.find_navigation.whole;
-        whole.fit(room(pane_height));
+        whole.fit(room(pane_height, self.find_navigation.height_left()));
         let (rows, more) = self.find_list()?;
         let height = height(rows, more.is_some());
         let calendar = Calendar::now();

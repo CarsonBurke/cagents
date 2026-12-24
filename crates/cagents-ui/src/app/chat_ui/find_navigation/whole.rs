@@ -414,6 +414,17 @@ impl Whole {
                 self.listed.push(*at);
             }
         }
+        self.keep_row();
+    }
+    /// Has the current match stay in the row it is shown in. A short list
+    /// shows it further down than `slot` says once newer matches arrive, and
+    /// would take it back up when older ones do.
+    fn keep_row(&mut self) {
+        if self.top.is_none()
+            && let Some(index) = self.index()
+        {
+            self.slot = self.slot.max(index - self.shown().start);
+        }
     }
     /// The listed match at `at` or the nearest before it, and the nearest
     /// after it.
@@ -500,6 +511,7 @@ impl Whole {
             return;
         }
         self.again = None;
+        self.keep_row();
     }
     /// Forgets the matches. Where a reader it moved was is still kept up to
     /// date, until [`Self::leave`] forgets that as well, and what is listed is

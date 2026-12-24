@@ -661,6 +661,22 @@ fn rows_arrive_around_the_row_the_reader_is_at() {
     assert_eq!((whole.rank(), whole.len()), (Some(4), 8));
 }
 
+/// A list too short to fill its rows can't hold the reader's row still while
+/// newer matches arrive above it, but does from then on.
+#[test]
+fn a_row_that_newer_matches_pushed_down_stays_there() {
+    let mut whole = typed(&[85]);
+    whole.fit(rows_fit(8));
+    assert_eq!(whole.go(), Some(85));
+    assert_eq!(slot(&whole), Some(0));
+    show(&mut whole, 80..103, 103, &[85, 91, 93, 95, 97, 99]);
+    assert_eq!(slot(&whole), Some(5));
+    let older: Vec<u64> = (41..51).rev().collect();
+    reply(&mut whole, answer(100, 40, &older, false));
+    assert_eq!((slot(&whole), rows(&whole).len()), (Some(5), 8));
+    assert_eq!(whole.current().unwrap().item, name(85));
+}
+
 #[test]
 fn the_list_follows_the_reader_a_row_at_a_time() {
     let mut whole = typed(&[81, 83, 85, 87, 90, 97]);

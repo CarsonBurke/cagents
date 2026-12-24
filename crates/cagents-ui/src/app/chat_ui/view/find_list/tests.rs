@@ -179,6 +179,53 @@ fn the_list_never_covers_the_transcript_and_leaves_it_room() {
     }
 }
 
+/// A request to answer or a long draft takes room from the list first, so
+/// that the match stays in view under it.
+#[test]
+fn the_list_gives_way_to_what_the_pane_holds_below() {
+    let rows = |left| room(900.0, left).rows;
+    assert_eq!(rows(None), 8);
+    assert_eq!(rows(Some(2000.0)), 8, "never more than the pane has");
+    assert_eq!(rows(Some(0.0)), 0);
+
+    let (mut app, target, _handle) = searched(12);
+    let shown = |app: &Cagents| {
+        let runtime = app.chat_runtime(target).unwrap();
+        runtime.find_list_view(900.0, 900.0).map(|(_, tall)| tall)
+    };
+    let full = shown(&app).unwrap();
+    // The same request each time: the list settles at a height and keeps it.
+    let left = 300.0;
+    let mut heights = vec![];
+    for _ in 0..4 {
+        let list = shown(&app).unwrap_or(0.0);
+        let transcript = iced::Size::new(900.0, (left - list).max(0.0));
+        drop(app.handle_chat_ui(Action::FindRoomChanged(target, transcript, list)));
+        heights.push(shown(&app).unwrap_or(0.0));
+    }
+    assert_eq!(heights[1], heights[3], "{heights:?}");
+    assert!(heights[3] > 0.0 && heights[3] <= left * SHARE_LEFT && heights[3] < full);
+}
+
+/// Scrolling by the keyboard leaves the match as the wheel does.
+#[test]
+fn a_resize_leaves_a_reader_who_went_on_by_the_keyboard() {
+    let (mut app, target, _handle) = searched(12);
+    fn navigation(app: &mut Cagents, target: Target) -> &mut find_navigation::State {
+        &mut app.chat_runtime_mut(target).unwrap().find_navigation
+    }
+    navigation(&mut app, target).land_for_test();
+    navigation(&mut app, target).cancel();
+    drop(app.find_steps(target));
+    let was = navigation(&mut app, target).intent_epoch();
+    for height in [600.0, 300.0] {
+        let size = iced::Size::new(900.0, height);
+        drop(app.handle_chat_ui(Action::FindRoomChanged(target, size, 0.0)));
+    }
+    drop(app.handle_chat_ui(Action::FindRoomSettled(target)));
+    assert_eq!(navigation(&mut app, target).intent_epoch(), was);
+}
+
 /// A transcript drawn at another size, as in a smaller window or under a
 /// longer list, has the reader brought to their match again, once, unless they
 /// moved on from it.
