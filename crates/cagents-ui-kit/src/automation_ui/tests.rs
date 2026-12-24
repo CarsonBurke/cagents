@@ -4572,7 +4572,7 @@ fn loaded_automation_pages_refresh_outcomes_without_moving_native_search_or_pagi
     let _ = ui.into_cache();
     state.update(messages.remove(0));
     state.update(Action::Search("Job 0051".into()));
-    Outline::of(&state, 900.0, 700.0).text("Last: Succeeded");
+    Outline::of(&state, 900.0, 700.0).text("Last: Finished");
     let Some(Effect::Request { sequence, .. }) = state.update(Action::Refresh) else {
         panic!()
     };
@@ -6553,6 +6553,21 @@ fn exact_no_run_receipt_is_read_only_even_without_a_current_definition_and_at_na
         })
     ));
     assert!(state.lifecycle_notice.is_none());
+}
+
+#[test]
+fn a_notice_of_a_chat_that_could_not_be_closed_opens_its_receipt() {
+    let id = Uuid::new_v4();
+    let mut page = notice_page(id, 42);
+    page.events[0].cause = crate::automations::LifecycleCause::ReleaseBlocked;
+    let mut state = State::default();
+    assert!(state.show_lifecycle_receipt(id, 42, Ok(page)));
+    let texts = Outline::of(&state, 280.0, 600.0).texts;
+    assert!(
+        texts
+            .iter()
+            .any(|(text, _)| text == crate::automations::LifecycleCause::ReleaseBlocked.label())
+    );
 }
 
 #[test]

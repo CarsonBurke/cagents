@@ -198,7 +198,7 @@ fn selection_and_find_paint_only_the_hit_testable_part_of_a_ligature() {
             );
             let pixels = renderer.screenshot(Size::new(400, 100), 1.0, iced::Color::WHITE);
             let color = if find {
-                design::accent_wash(&cosmic::theme::active())
+                design::find_match_wash(&cosmic::theme::active())
             } else {
                 design::selection_wash(&cosmic::theme::active())
             }
@@ -279,7 +279,7 @@ fn assert_bidirectional_paint(find: bool) {
     );
     let pixels = renderer.screenshot(Size::new(400, 100), 1.0, iced::Color::WHITE);
     let selected = if find {
-        design::accent_wash(&cosmic::theme::active())
+        design::find_match_wash(&cosmic::theme::active())
     } else {
         design::selection_wash(&cosmic::theme::active())
     }

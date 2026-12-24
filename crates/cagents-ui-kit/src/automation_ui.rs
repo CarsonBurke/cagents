@@ -1760,6 +1760,7 @@ impl State {
                         | crate::automations::LifecycleCause::StartPaused
                         | crate::automations::LifecycleCause::PrecheckInterrupted
                         | crate::automations::LifecycleCause::PrecheckPaused
+                        | crate::automations::LifecycleCause::ReleaseBlocked
                 )
                 && !event.enabled
                 && event.revision > 0

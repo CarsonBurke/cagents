@@ -1,15 +1,28 @@
-//! Automation firings that wait for a sign-in, and which accounts the reader
-//! was told of. Every automation of a signed-out account waits for the same
-//! one thing, so they make one notice between them, and the next only after
-//! none waits for it.
+//! Automation firings that wait for the reader to do something, and what the
+//! reader was told of: an account to sign in to, or what keeps an automation
+//! from starting a run at all. Every automation of a signed-out account waits
+//! for the same one thing, so they make one notice between them, and the next
+//! only after none waits for it. A refused start is one automation's own, and
+//! makes a notice for each thing that stops it.
+//!
+//! The tables are named for the sign-ins they first held. Their `account` is
+//! the account to sign in to, or for a refused start, a key of what stops it
+//! that opens with [`START`].
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
 use super::Registry;
 use crate::{
     account::AccountId,
-    automations::{AWAITING_SIGN_IN, Firing},
+    automations::{AWAITING_RETRY, AWAITING_SIGN_IN, Firing},
 };
+
+/// What opens the key of a refused start. No account's identity does.
+const START: &str = "start:";
+
+/// How long a start is refused before the reader is told: what passes by
+/// itself, as a chat finishing other work does, needs nobody.
+const START_GRACE_MS: u64 = 60_000;
 
 pub(super) fn migrate(tx: &Transaction<'_>) -> Result<(), String> {
     tx.execute_batch(
@@ -41,6 +54,21 @@ pub(super) fn waits(
     account: &AccountId,
     now_ms: u64,
 ) -> Result<(), String> {
+    waits_on(tx, firing, &account.to_string(), now_ms)
+}
+
+/// The saved `firing` was refused its run for `why`, and is tried again.
+pub(super) fn start_refused(
+    tx: &Transaction<'_>,
+    firing: &Firing,
+    why: &str,
+    now_ms: u64,
+) -> Result<(), String> {
+    let key = format!("{START}{}:{why}", firing.automation);
+    waits_on(tx, firing.id, &key, now_ms)
+}
+
+fn waits_on(tx: &Transaction<'_>, firing: Uuid, account: &str, now_ms: u64) -> Result<(), String> {
     tx.execute(
         "INSERT INTO automation_sign_in_waits(firing, account, since_ms, told)
          VALUES (?1, ?2, ?3,
@@ -48,13 +76,13 @@ pub(super) fn waits(
          ON CONFLICT(firing) DO UPDATE
              SET account = excluded.account, since_ms = excluded.since_ms, told = excluded.told
              WHERE account <> excluded.account",
-        params![firing.to_string(), account.to_string(), now_ms],
+        params![firing.to_string(), account, now_ms],
     )
     .map_err(|error| error.to_string())?;
     end_notices(tx)
 }
 
-/// Ends each notice of an account nothing waits for any more.
+/// Ends each notice of something nothing waits for any more.
 fn end_notices(tx: &Transaction<'_>) -> Result<(), String> {
     tx.execute(
         "UPDATE automation_sign_in_notices AS n SET over = 1
@@ -66,7 +94,7 @@ fn end_notices(tx: &Transaction<'_>) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
-/// Whether the notice sent of `automation` at `sequence` asked for a sign-in
+/// Whether the notice sent of `automation` at `sequence` asked for something
 /// that nothing waits for any more.
 pub(super) fn notice_is_over(
     db: &rusqlite::Connection,
@@ -84,7 +112,13 @@ pub(super) fn notice_is_over(
 
 /// Ends the wait of `firing`, as saved now, where it no longer has one.
 pub(super) fn settle(tx: &Transaction<'_>, firing: &Firing) -> Result<(), String> {
-    if firing.waits_for_account() == Some(AWAITING_SIGN_IN) {
+    let waits = match firing.waits_for() {
+        Some(AWAITING_SIGN_IN) => true,
+        // One that has its run tells of that instead.
+        Some(AWAITING_RETRY) => firing.awaits_start(),
+        _ => false,
+    };
+    if waits {
         return Ok(());
     }
     let ended = tx
@@ -99,8 +133,8 @@ pub(super) fn settle(tx: &Transaction<'_>, firing: &Firing) -> Result<(), String
     end_notices(tx)
 }
 
-/// A signed-out account the reader has yet to be told of, and the first
-/// automation that waits for it.
+/// A signed-out account or a refused start the reader has yet to be told of,
+/// and the first automation that waits for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::host) struct Untold {
     account: String,
@@ -113,17 +147,28 @@ pub(in crate::host) struct Untold {
 }
 
 impl Untold {
+    /// Whether a run can't start, rather than an account being signed out.
+    pub fn is_refused_start(&self) -> bool {
+        self.account.starts_with(START)
+    }
+
     /// The same for each try at telling of one wait.
     pub fn evidence_key(&self) -> String {
+        let what = if self.is_refused_start() {
+            "start"
+        } else {
+            "sign-in"
+        };
         format!(
-            "automation:{}:sign-in:{}:{}",
+            "automation:{}:{what}:{}:{}",
             self.automation, self.firing, self.since_ms
         )
     }
 }
 
 impl Registry {
-    pub(in crate::host) fn untold_sign_in(&self) -> Result<Option<Untold>, String> {
+    /// What to tell the reader of next, at `now_ms`.
+    pub(in crate::host) fn untold_wait(&self, now_ms: u64) -> Result<Option<Untold>, String> {
         self.db
             .prepare_cached(
                 "SELECT w.account, w.firing, w.since_ms, f.automation,
@@ -134,19 +179,23 @@ impl Registry {
                  WHERE sequence IS NOT NULL AND NOT EXISTS(
                      SELECT 1 FROM automation_sign_in_waits t
                      WHERE t.account = w.account AND t.told)
+                 AND (substr(w.account, 1, length(?1)) <> ?1 OR w.since_ms <= ?2)
                  ORDER BY w.rowid LIMIT 1",
             )
             .and_then(|mut query| {
                 query
-                    .query_row([], |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get::<_, String>(3)?,
-                            row.get(4)?,
-                        ))
-                    })
+                    .query_row(
+                        params![START, now_ms.saturating_sub(START_GRACE_MS)],
+                        |row| {
+                            Ok((
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get::<_, String>(3)?,
+                                row.get(4)?,
+                            ))
+                        },
+                    )
                     .optional()
             })
             .map_err(|error| error.to_string())?
@@ -166,7 +215,7 @@ impl Registry {
 
     /// The notice of `told` is in the notification journal. It is over
     /// already where the wait ended meanwhile.
-    pub(in crate::host) fn told_of_sign_in(&mut self, told: &Untold) -> Result<(), String> {
+    pub(in crate::host) fn told_of_wait(&mut self, told: &Untold) -> Result<(), String> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -186,8 +235,21 @@ impl Registry {
         tx.commit().map_err(|error| error.to_string())
     }
 
-    /// The notices whose account nothing waits for any more, by automation.
-    pub(in crate::host) fn sign_in_notices_over(&self) -> Result<Vec<(String, u64)>, String> {
+    /// Forgets the notice of `automation` that is over, once it is withdrawn.
+    /// Runs don't advance an automation's lifecycle, so its next notice can
+    /// have the same sequence, and would be taken for over as well.
+    pub(in crate::host) fn forget_wait_notice(&mut self, automation: Uuid) -> Result<(), String> {
+        self.db
+            .execute(
+                "DELETE FROM automation_sign_in_notices WHERE automation = ?1 AND over",
+                [automation.to_string()],
+            )
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
+    /// The notices of what nothing waits for any more, by automation.
+    pub(in crate::host) fn wait_notices_over(&self) -> Result<Vec<(String, u64)>, String> {
         self.db
             .prepare_cached(
                 "SELECT automation, sequence FROM automation_sign_in_notices

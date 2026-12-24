@@ -1894,6 +1894,7 @@ mod tests {
         let place = Place {
             item: -7,
             inside: Some((1, 4096)),
+            seen: 0,
         };
         let newest = ChatFind(Request {
             chat: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
@@ -1903,6 +1904,7 @@ mod tests {
             home: Some("/home/person".into()),
             retry: false,
             known: Some("item".into()),
+            words: false,
         });
         let framed =
             NamedEnvelope::new(319, 46, proof.clone(), ChatFind::CAPABILITY, &newest).unwrap();
@@ -1916,6 +1918,7 @@ mod tests {
                 item: "item".into(),
                 index: 3,
                 hidden: Some("… the linker exited …".into()),
+                ..Match::default()
             }],
             start: 5,
             end: 3,
@@ -1925,6 +1928,7 @@ mod tests {
             since: Some(1_700_000_000_000),
             done: false,
             earlier: Earlier::Loading,
+            words: false,
         }));
         let mut frames = serde_json::Map::new();
         frames.insert("feature".into(), ChatFind::CAPABILITY.name().into());

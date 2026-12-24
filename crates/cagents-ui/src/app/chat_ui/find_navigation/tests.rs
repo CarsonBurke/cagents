@@ -17,8 +17,10 @@ fn a_tool_input_is_found_as_its_detail_reads() {
         started_at: None,
     };
     let found = |query: &str| {
-        let pattern = find::Pattern::prepare(query, &|| true).unwrap();
-        chat::find::item_holds(&tool, std::path::Path::new("/"), None, &pattern, &|| true).unwrap()
+        let query = find::Query::phrase(query, &|| true).unwrap();
+        let seen =
+            chat::find::look_in_item(&tool, std::path::Path::new("/"), None, &query, &|| true);
+        seen.unwrap() == query.everything()
     };
     assert!(found(r#"67218a1b "lead"#));
     assert!(!found(r#"\"lead"#));
@@ -1037,7 +1039,7 @@ fn retained_flow_draw_paints_late_async_find_marks_without_element_rebuild() {
             .any(|node| node.node().value() == Some(notice) || node.node().label() == Some(notice))
     );
     let theme = cosmic::theme::active();
-    let wash = iced::Background::Color(design::accent_wash(&theme));
+    let wash = iced::Background::Color(design::find_match_wash(&theme));
     let quads = |renderer: &mut cosmic::Renderer| {
         let cosmic::Renderer::Secondary(renderer) = renderer else {
             panic!("headless renderer must use tiny-skia")
@@ -1192,6 +1194,119 @@ fn retained_flow_draw_paints_late_async_find_marks_without_element_rebuild() {
     );
 }
 
+#[test]
+fn the_match_the_reader_is_at_is_painted_apart_from_the_others() {
+    use iced::advanced::{Layout, layout, renderer::Renderer as _, widget::Tree};
+    let (mut app, target, _) = runtime("needle");
+    drop(find_for_test(&mut app, target, "needle".into()));
+    let theme = cosmic::theme::active();
+    let mut renderer = crate::app::tests::headless_renderer();
+    let viewport = iced::Rectangle::with_size(iced::Size::new(400.0, 100.0));
+    // Kept from one draw to the next, as a transcript row is: what says which
+    // match the reader is at is read as it is painted.
+    let mut leaves: Vec<_> = ["source", "another"]
+        .into_iter()
+        .map(|item| {
+            let mut element = selectable_prose::logical_text(
+                vec![iced::widget::text::Span::new("a needle")].into(),
+                iced::Pixels(14.0),
+                iced::Font::default(),
+                target,
+                Some("needle"),
+                selectable_prose::Logical::new(1, 0).of(item),
+            );
+            let mut tree = Tree::new(&element);
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, viewport.size()),
+            );
+            (element, tree, node)
+        })
+        .collect();
+    let mut strong = |index: usize| {
+        let (element, tree, node) = &mut leaves[index];
+        renderer.reset(viewport);
+        element.as_widget().draw(
+            tree,
+            &mut renderer,
+            &theme,
+            &iced::advanced::renderer::Style::default(),
+            Layout::new(node),
+            iced::mouse::Cursor::Unavailable,
+            &viewport,
+        );
+        let cosmic::Renderer::Secondary(renderer) = &mut renderer else {
+            panic!("headless renderer must use tiny-skia")
+        };
+        let marks: Vec<_> = renderer
+            .layers()
+            .iter()
+            .flat_map(|layer| layer.quads.iter())
+            .map(|(quad, background)| (*background, quad.border.width))
+            .collect();
+        let [mark] = marks[..] else {
+            panic!("one word is marked: {marks:?}")
+        };
+        assert!(
+            mark == (design::find_current_wash(&theme).into(), 1.0)
+                || mark == (design::find_match_wash(&theme).into(), 0.0)
+        );
+        mark.1 > 0.0
+    };
+    let marked = &app.chat_runtime(target).unwrap().find_navigation.marked;
+    marked.land(&[(1, 2..8)].into());
+    assert!(strong(0), "the match the reader was brought to");
+    assert!(!strong(1), "a match in another message");
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .find_navigation
+        .marked
+        .owner
+        .store(owner("another"), Ordering::Release);
+    assert!(!strong(0), "the reader has gone on from it");
+    assert!(strong(1));
+    assert_eq!(
+        owner("another"),
+        owner("another:native-part:1:layout:0-9:0-0"),
+        "every part of a long message reads as one"
+    );
+}
+/// A match's row leads to the words it quotes, those that stand closest
+/// together, and only they are marked as the ones the reader is at.
+#[test]
+fn a_row_leads_to_the_passage_it_quotes() {
+    let far = format!("The linker {} needs memory.", "and so on ".repeat(30));
+    let other = ["Nothing of it is said here."; 7].join("\n\n");
+    let near = "Then linker memory grew.";
+    let (mut app, target, _) = runtime(&format!("{far}\n\n{other}\n\n{near}"));
+    drop(find_for_test(&mut app, target, "linker memory".into()));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let row = runtime.find_navigation.whole.current().unwrap().row.clone();
+    let quote = &row.passage.as_ref().unwrap().text;
+    assert!(quote.contains(near), "{quote}");
+    let intent = runtime.find_navigation.guard();
+    let task = app.resume_find_navigation(target, intent, false);
+    let reply = finish_indexing_for_test(&mut app, task);
+    drop(app.handle_chat_ui(reply));
+
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let pending = runtime.find_navigation.pending.as_ref().unwrap();
+    let hit = pending.hit.clone().unwrap();
+    let (catalog, _) = runtime.selection_document();
+    assert_eq!(catalog.text(hit.identity).as_deref(), Some(near));
+    assert_eq!(hit.byte, "Then ".len());
+    let query = find::Query::prepare("linker memory", &|| true).unwrap();
+    for (identity, text) in catalog.search_blocks() {
+        let found = query.highlights(&text, 100, &|| true).unwrap().ranges;
+        let strong = quoted(target, (identity, 0), &found);
+        let wanted = if &*text == near { 0..2 } else { 0..0 };
+        assert_eq!(strong, wanted, "{text}");
+    }
+    // A text drawn from further on in the same source.
+    let leaf = [0..6, 40..46];
+    assert_eq!(quoted(target, (hit.identity, 12), &leaf), 0..1);
+}
 #[test]
 fn two_mounted_common_match_leaves_keep_full_per_leaf_budget_and_refuse_stale_source() {
     let (mut app, target, _) = runtime("needle");

@@ -250,8 +250,12 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
         match step {
             // An older daemon knows no steward queue.
             71 => super::steward_queue::downgrade(&tx)?,
-            // An older daemon lets no automation's run wait for a sign-in.
-            70 => super::automation_sign_ins::downgrade(&tx)?,
+            // An older daemon lets no automation's run wait for a sign-in, and
+            // sends no notice of a session that can't be released.
+            70 => {
+                super::automation_sign_ins::downgrade(&tx)?;
+                super::automation_notifications::downgrade(&tx)?;
+            }
             // An older daemon carries on no run that was cut off.
             69 => super::execution::limits::downgrade_cuts(&tx)?,
             // An older daemon carries on no conversation a limit stopped, and

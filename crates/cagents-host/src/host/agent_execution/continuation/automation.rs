@@ -559,6 +559,24 @@ impl Attempt<'_> {
         }
     }
 
+    /// Has an automation's run go on in a new channel where its own was
+    /// deleted while it waited: nothing is sent to an agent without one. What
+    /// is left of the attempt where that failed.
+    pub(super) fn lacks_channel(&self) -> Option<Outcome> {
+        let run = self.wait.run?;
+        match with_registry(self.host, |registry| registry.rehome_automation_run(run)) {
+            Ok(Some(_)) => {
+                change(self.host, run, |_| Ok(true));
+                None
+            }
+            Ok(None) => None,
+            Err(error) => {
+                tracing::warn!(%run, %error, "cannot give an automation's run a new channel");
+                Some(Outcome::refused())
+            }
+        }
+    }
+
     fn say_that(&self, said: Result<AccountWait, String>) {
         let Some(run) = self.wait.run else { return };
         let said = said.and_then(|said| {

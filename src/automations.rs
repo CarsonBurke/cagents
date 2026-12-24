@@ -1105,14 +1105,16 @@ impl FiringState {
     }
 
     /// How the state reads to a person. A firing's own
-    /// [`Firing::state_label`] also says what it waits for.
+    /// [`Firing::state_label`] also says what it waits for. One that succeeded
+    /// reads as finished: its turn ended, which says nothing of whether the
+    /// agent did what it was asked.
     pub fn label(self) -> &'static str {
         match self {
             Self::Prechecking => "Checking",
             Self::Accepted => "Queued",
             Self::Running => "Running",
             Self::Waiting => "Waiting for input",
-            Self::Succeeded => "Succeeded",
+            Self::Succeeded => "Finished",
             Self::Failed => "Failed",
             Self::Skipped => "Skipped",
             Self::Cancelled => "Cancelled",
@@ -1345,6 +1347,15 @@ impl Firing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_whose_turn_ended_reads_as_finished_and_keeps_its_saved_state() {
+        assert_eq!(FiringState::Succeeded.label(), "Finished");
+        assert_eq!(
+            serde_json::to_value(FiringState::Succeeded).unwrap(),
+            "succeeded"
+        );
+    }
 
     #[test]
     fn a_scheduled_definition_keeps_its_saved_shape_and_an_event_names_itself() {

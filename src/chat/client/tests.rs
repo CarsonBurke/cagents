@@ -7894,6 +7894,7 @@ fn find_request(client: &ClientHandle) -> crate::chat::find::Request {
         home: None,
         retry: false,
         known: None,
+        words: false,
     }
 }
 
@@ -7991,13 +7992,14 @@ fn find_is_answered_on_the_chats_own_connection() {
         end: 0,
         next: Place {
             item: 1,
-            inside: None,
+            ..Place::default()
         },
         known: None,
         newest: None,
         since: None,
         done: true,
         earlier: Earlier::None,
+        words: false,
     };
     let answer = found.clone();
     let (client, peer) = attached_for_find(true, move |server, codec| {

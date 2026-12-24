@@ -1421,6 +1421,17 @@ fn execution_reconciliation_keeps_waiting_active_and_uses_exact_durable_outcome(
     );
     let blocked_audit = registry.automation_audit(automation.id, None, 100).unwrap();
     let blocked_receipt = &blocked_audit.events[0];
+    // The reader hears of it once, however the reason is worded later.
+    let notices = registry.pending_automation_notifications(100).unwrap();
+    let [notice] = notices.as_slice() else {
+        panic!("one notice: {notices:?}");
+    };
+    assert_eq!(notice.event(), blocked_receipt);
+    assert!(
+        registry
+            .acknowledge_automation_notification(notice)
+            .unwrap()
+    );
     assert_eq!(blocked_receipt.cause, LifecycleCause::ReleaseBlocked);
     assert_eq!(
         blocked_receipt.actor,
@@ -1443,6 +1454,15 @@ fn execution_reconciliation_keeps_waiting_active_and_uses_exact_durable_outcome(
     assert_eq!(
         registry.automation_audit(automation.id, None, 100).unwrap(),
         blocked_audit
+    );
+    registry
+        .block_automation_release(done.id, "Provider cleanup failed again".into(), 278)
+        .unwrap();
+    assert!(
+        registry
+            .pending_automation_notifications(100)
+            .unwrap()
+            .is_empty()
     );
     let closed = registry.close_agent(&agent.origin, agent.id).unwrap();
     registry

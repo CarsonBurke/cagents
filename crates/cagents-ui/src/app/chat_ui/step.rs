@@ -483,7 +483,8 @@ impl Runtime {
                 },
             ),
             0,
-        );
+        )
+        .of(&item.id);
         // Where the detail reads a call's input or result as lines, the JSON
         // stays a click away, exact.
         let raw = match (&part, &item.content) {

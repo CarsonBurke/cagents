@@ -2606,7 +2606,14 @@ impl Runtime {
                 .into(),
             );
         }
+        // The bar's field names the row the list is at, so the list says
+        // first how many it has room for.
+        let find_list = self.find_list_view(pane_height, content_width);
         content.extend(self.find_bar());
+        let covered = find_list.map_or(0.0, |(list, height)| {
+            content.push(list);
+            height + space::S
+        });
         // The scroll viewport spans the pane, so its scrollbar follows the
         // pane edge, while the rows keep the reading column the composer
         // shares and its leading inset. The trailing side keeps extra
@@ -2755,6 +2762,7 @@ impl Runtime {
                         history_earlier_failure,
                         history_window_layout,
                         history_awaiting_navigation,
+                        history_covered_bits: covered.to_bits(),
                         scroll_memory_revision,
                         selection_catalog: catalog.as_ref().map(|cat| ArcIdentity(Arc::clone(cat))),
                         selection_document: self.find_navigation.document_epoch(),
@@ -2784,6 +2792,7 @@ impl Runtime {
                             earlier_failure: history_earlier_failure,
                             window_layout: history_window_layout,
                             awaiting_navigation: history_awaiting_navigation,
+                            covered,
                         },
                         catalog,
                         request_context,
@@ -2872,7 +2881,10 @@ impl Runtime {
                                     restoration_pending,
                                     preparing,
                                     Some(self.find_navigation.guard()),
-                                    scroll::History::default(),
+                                    scroll::History {
+                                        covered,
+                                        ..scroll::History::default()
+                                    },
                                 ),
                                 target,
                                 self.selected_subagent.as_deref().map(Cow::Borrowed),
@@ -2911,11 +2923,27 @@ impl Runtime {
         // than taking a row of its own, so neither the transcript nor the
         // strip below it moves when it comes and goes. Its slot is always
         // there, empty while it is not, so the transcript's tree never moves.
-        let transcript_layer = crate::interaction::layer(
-            transcript_layer,
-            self.latest_jump(selected.is_some())
-                .unwrap_or_else(|| widget::Space::new().into()),
-        );
+        let jump = self
+            .latest_jump(selected.is_some())
+            .unwrap_or_else(|| widget::Space::new().into());
+        // Only drawing the transcript tells how much of it the window, the
+        // list of matches and the message box leave, and Find keeps its match
+        // within that.
+        let front = if self.find.is_some() {
+            crate::interaction::layer(
+                iced::widget::sensor(
+                    widget::Space::new()
+                        .width(Length::Fill)
+                        .height(Length::Fill),
+                )
+                .on_resize(move |room| action(Action::FindRoomChanged(target, room, covered)))
+                .into(),
+                jump,
+            )
+        } else {
+            jump
+        };
+        let transcript_layer = crate::interaction::layer(transcript_layer, front);
         // Keep the transcript mounted in its original layer slot while the
         // image viewer covers it, preserving its native scroll and selection
         // state, and what arrives meanwhile, such as a message sent while

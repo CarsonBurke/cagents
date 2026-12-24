@@ -306,7 +306,7 @@ impl Draft {
             .into(),
             crate::design::caption(match self.account {
                 DraftAccount::Auto => {
-                    "cagents picks each run's account by the usage each has left. Your default account, if you set one, comes first while it has usage. An account set for the project is always used."
+                    "cagents picks each run's account by the usage each has left. Your default account, if you set one, comes first while it has usage. New chats always use an account set for the project; a chat that continues keeps its own."
                 }
                 DraftAccount::Listed(_) if self.may_leave_account() => {
                     "Runs may move to another account when this one is out of usage. Choose it again to keep them on it."
