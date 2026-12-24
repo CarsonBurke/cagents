@@ -587,3 +587,142 @@ fn a_new_chat_does_not_take_the_title_an_earlier_one_gave_its_channel() {
         Some("Paging in long histories")
     );
 }
+
+fn reports(workspace: &Workspace, terminal: TerminalId, event: crate::terminal::TerminalEvent) {
+    crate::host::state::record_event(&Arc::downgrade(&workspace.host), terminal, event);
+}
+
+fn calls_its_work(workspace: &Workspace, terminal: TerminalId, title: &str) {
+    let title = crate::terminal::TerminalEvent::ConversationTitleChanged(title.into());
+    reports(workspace, terminal, title);
+}
+
+/// Claude starts working in `terminal`, or whatever agent was there leaves.
+fn agent_runs(workspace: &Workspace, terminal: TerminalId, runs: bool) {
+    let activity = runs.then(|| {
+        crate::agent::Activity::new(
+            crate::agent::Provider::Claude,
+            crate::agent::ActivityState::Working,
+        )
+    });
+    let event = crate::terminal::TerminalEvent::AgentActivityChanged(activity);
+    reports(workspace, terminal, event);
+}
+
+/// Waits for the titler to name `id`, then for it to have nothing left.
+fn settled_name(workspace: &Workspace, id: crate::model::ChannelId) -> String {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !workspace.host.services().channel_titles().unwrap().idle() {
+        assert!(Instant::now() < deadline, "the titler never caught up");
+        thread::sleep(Duration::from_millis(5));
+    }
+    workspace.name(id).0
+}
+
+/// A channel without a chat is named by the first of its terminals whose
+/// agent has a name for its work, and follows that agent. A plain shell
+/// names nothing, and an agent further along renames nothing.
+#[test]
+fn an_agent_in_a_terminal_names_a_channel_without_a_chat() {
+    let workspace = Workspace::new();
+    let (shell, _shell) = terminal(&workspace.host, &workspace.root, "sleep 30");
+    let (first, _first) = terminal(&workspace.host, &workspace.root, "sleep 30");
+    let (second, _second) = terminal(&workspace.host, &workspace.root, "sleep 30");
+    let panes = [&shell, &first, &second]
+        .map(|session| {
+            pane(
+                "Terminal",
+                CardKind::Terminal(session.clone()),
+                &workspace.root,
+            )
+        })
+        .to_vec();
+    let id = workspace.channel("", Manual, panes);
+    let given = workspace.channel("Release", Manual, Vec::new());
+    workspace.start_titler();
+    reports(
+        &workspace,
+        shell.id,
+        crate::terminal::TerminalEvent::TitleChanged("vim notes.txt".into()),
+    );
+    assert_eq!(settled_name(&workspace, id), "");
+
+    agent_runs(&workspace, first.id, true);
+    agent_runs(&workspace, second.id, true);
+    calls_its_work(&workspace, first.id, "Fix the parser");
+    assert_eq!(settled_name(&workspace, id), "Fix the parser");
+    calls_its_work(&workspace, second.id, "Write the notes");
+    assert_eq!(settled_name(&workspace, id), "Fix the parser");
+    calls_its_work(&workspace, first.id, "Fix the lexer");
+    assert_eq!(settled_name(&workspace, id), "Fix the lexer");
+    // The provider names no conversation for a moment, as after `/clear`.
+    calls_its_work(&workspace, first.id, "");
+    assert_eq!(settled_name(&workspace, id), "Fix the lexer");
+
+    // Its agent leaves its shell open, and the next one along takes over.
+    calls_its_work(&workspace, first.id, "Fix the lexer");
+    agent_runs(&workspace, first.id, false);
+    assert_eq!(settled_name(&workspace, id), "Fix the lexer");
+    calls_its_work(&workspace, second.id, "Send the notes");
+    assert_eq!(settled_name(&workspace, id), "Send the notes");
+
+    // A person's name stays.
+    edit_delta(
+        &workspace.host,
+        1,
+        ModelEdit::RetitleChannel {
+            id,
+            title: "Parsing".into(),
+        },
+    )
+    .unwrap();
+    calls_its_work(&workspace, second.id, "Print the notes");
+    assert_eq!(settled_name(&workspace, id), "Parsing");
+    assert_eq!(settled_name(&workspace, given), "Release");
+}
+
+/// An agent the person started in a shell has only its terminal's title. The
+/// channel follows it, but never takes what the shell had set before, and a
+/// name from the provider outranks it.
+#[test]
+fn a_terminals_own_title_names_its_channel() {
+    let workspace = Workspace::new();
+    let (session, _terminal) = terminal(&workspace.host, &workspace.root, "sleep 30");
+    let (other, _other) = terminal(&workspace.host, &workspace.root, "sleep 30");
+    let (terminal, second) = (session.id, other.id);
+    let panes = [session, other]
+        .map(|session| pane("Terminal", CardKind::Terminal(session), &workspace.root))
+        .to_vec();
+    let id = workspace.channel("", Manual, panes);
+    workspace.start_titler();
+    let titled = |title: &str| crate::terminal::TerminalEvent::TitleChanged(title.to_owned());
+    reports(&workspace, terminal, titled("bash · elsewhere"));
+    agent_runs(&workspace, terminal, true);
+    agent_runs(&workspace, second, true);
+    assert_eq!(settled_name(&workspace, id), "", "the shell's own title");
+    reports(&workspace, terminal, titled("✳ Fix the parser"));
+    assert_eq!(settled_name(&workspace, id), "Fix the parser");
+    reports(&workspace, second, titled("✳ Write the notes"));
+    assert_eq!(settled_name(&workspace, id), "Fix the parser");
+    reports(&workspace, terminal, titled("✳ Fix the lexer"));
+    assert_eq!(settled_name(&workspace, id), "Fix the lexer");
+
+    // The name the person gave the conversation stands until it is left.
+    calls_its_work(&workspace, terminal, "Lexer");
+    assert_eq!(settled_name(&workspace, id), "Lexer");
+    reports(&workspace, terminal, titled("✳ Fix the scanner"));
+    assert_eq!(settled_name(&workspace, id), "Lexer");
+    calls_its_work(&workspace, terminal, "");
+    reports(&workspace, terminal, titled("✳ Plan the release"));
+    assert_eq!(settled_name(&workspace, id), "Plan the release");
+
+    // The next agent in the same terminal withdraws the last one's name, and
+    // finds the title it left.
+    calls_its_work(&workspace, terminal, "Lexer");
+    assert_eq!(settled_name(&workspace, id), "Lexer");
+    reports(&workspace, terminal, titled("✳ Fix the lexer"));
+    agent_runs(&workspace, terminal, false);
+    agent_runs(&workspace, terminal, true);
+    calls_its_work(&workspace, terminal, "");
+    assert_eq!(settled_name(&workspace, id), "Lexer");
+}

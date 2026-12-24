@@ -586,11 +586,13 @@ impl Cagents {
                 let Ok(url) = Url::from_file_path(&*path) else {
                     return Task::none();
                 };
-                let opened = self.system_url_opener.open_tracked(url);
+                let name = super::file_ui::file_name(path);
+                let opened = self.system_url_opener.open_item(url);
                 cosmic::task::future(async move {
-                    Message::BrowserDocumentOpened(
-                        opened.await.map(drop).map_err(|error| error.into_message()),
-                    )
+                    Message::BrowserDocumentOpened {
+                        name,
+                        result: opened.await,
+                    }
                 })
             }
             Action::ShowSaved(id) => {
@@ -1181,9 +1183,10 @@ mod tests {
         let action = stream.next().await.expect("open output");
         assert!(matches!(
             action,
-            iced::runtime::Action::Output(cosmic::Action::App(Message::BrowserDocumentOpened(Ok(
-                ()
-            ))))
+            iced::runtime::Action::Output(cosmic::Action::App(Message::BrowserDocumentOpened {
+                result: Ok(file_manager::Opened::WithApplication),
+                ..
+            }))
         ));
         assert_eq!(
             *opened.lock().unwrap(),
@@ -1204,9 +1207,10 @@ mod tests {
         let action = stream.next().await.expect("open second output");
         assert!(matches!(
             action,
-            iced::runtime::Action::Output(cosmic::Action::App(Message::BrowserDocumentOpened(Ok(
-                ()
-            ))))
+            iced::runtime::Action::Output(cosmic::Action::App(Message::BrowserDocumentOpened {
+                result: Ok(file_manager::Opened::WithApplication),
+                ..
+            }))
         ));
         assert_eq!(
             *opened.lock().unwrap(),

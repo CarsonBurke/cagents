@@ -30,9 +30,13 @@ data class SentMessage(
     /** Whether the person has been told, on opening the app, that it may not have arrived. */
     val told: Boolean = false,
 ) {
-    /** Whether [draft] is this message, unchanged since. Digests its photos: call it off the main thread. */
-    fun isOf(draft: Draft): Boolean = draft.text.trim() == text.trim() && draft.files == files &&
-        draft.images.size == photos.size && draft.images.map(::photoDigest) == photos
+    /**
+     * This message as [draft] still begins with it, whatever was written
+     * since; null when it doesn't. Digests its photos: call it off the main
+     * thread.
+     */
+    fun partOf(draft: Draft): Draft? = Draft(text, draft.images.take(photos.size), files = files)
+        .takeIf { draft.after(it) != null && it.images.map(::photoDigest) == photos }
 }
 
 /** Tells [photo] from any other. */

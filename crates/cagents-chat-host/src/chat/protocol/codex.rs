@@ -20,7 +20,8 @@ use serde_json::{Value, json};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
-    path::PathBuf,
+    ffi::OsString,
+    path::{Path, PathBuf},
 };
 
 mod adapter;
@@ -295,6 +296,11 @@ pub fn align_resume_identity(arguments: &mut [String], id: &str) -> Result<(), S
 /// Where an account's shared Codex daemon listens, relative to its home.
 const SHARED_CONTROL_SOCKET: &str = "app-server-control/app-server-control.sock";
 
+/// Why a new chat can't start on an account Codex has never run with. Worded
+/// so [`crate::chat::requires_sign_in`] offers the sign-in for it.
+const NEVER_SIGNED_IN: &str =
+    "Codex is not logged in on this account. Sign in to it, then send your message again.";
+
 /// The account home a Codex process launched from `spec` keeps its state in.
 fn account_home(spec: &ProcessSpec) -> Result<PathBuf, &'static str> {
     let home = spec
@@ -314,6 +320,15 @@ fn account_home(spec: &ProcessSpec) -> Result<PathBuf, &'static str> {
     } else {
         spec.working_directory.join(home)
     })
+}
+
+/// Whether `home` is the one Codex uses when nobody chose another.
+fn is_default_home(spec: &ProcessSpec, home: &Path) -> bool {
+    spec.environment
+        .get("HOME")
+        .map(OsString::from)
+        .or_else(|| std::env::var_os("HOME"))
+        .is_some_and(|user| home == Path::new(&user).join(".codex"))
 }
 
 /// The account's shared daemon endpoint, when `launch` would join it.
@@ -580,10 +595,22 @@ fn create_inner(
         identity.canonical_home.clone()
     } else {
         std::fs::canonicalize(&home).map_err(|e| {
-            super::SetupError::Unavailable(format!(
-                "Cannot verify Codex account directory {}: {e}",
-                home.display()
-            ))
+            // Without the default folder Codex has never run here, so a new
+            // chat needs a sign-in first. A saved chat had a folder, and a
+            // linked account names one: those are missing, not unmade.
+            super::SetupError::Unavailable(
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && launch.session_id.is_none()
+                    && is_default_home(&spec, &home)
+                {
+                    NEVER_SIGNED_IN.into()
+                } else {
+                    format!(
+                        "Cannot verify Codex account directory {}: {e}",
+                        home.display()
+                    )
+                },
+            )
         })?
     };
     // Joining a thread that already exists means joining whichever process

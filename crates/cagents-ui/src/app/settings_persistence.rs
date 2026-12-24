@@ -1172,6 +1172,7 @@ impl Cagents {
             }
             tasks.push(self.chat_ui.set_parked_syntax_theme(syntax_theme));
             self.device_ui.set_syntax_theme(syntax_theme);
+            self.automation_ui.set_syntax_theme(syntax_theme);
         }
         if previous.diff_hide_unchanged != self.settings.diff_hide_unchanged {
             for runtime in self.cards.values_mut() {

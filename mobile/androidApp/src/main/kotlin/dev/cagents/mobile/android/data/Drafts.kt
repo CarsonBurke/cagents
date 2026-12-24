@@ -41,6 +41,33 @@ data class Draft(
     val files: List<DraftFile> = emptyList(),
 ) {
     val isEmpty: Boolean get() = text.isEmpty() && images.isEmpty() && files.isEmpty()
+
+    /** This, on its way or sent for nothing, with what was written [since] after it, a blank line between their words. */
+    fun followedBy(since: Draft): Draft {
+        val words = listOf(text, since.text).filter { it.isNotBlank() }
+        return copy(
+            text = if (words.size == 2) text.trimEnd() + BETWEEN + since.text else words.firstOrNull() ?: text + since.text,
+            images = images + since.images,
+            files = files + since.files,
+        )
+    }
+
+    /** What was written since [sent], as [followedBy] put it after; null when this doesn't begin with [sent]. */
+    fun after(sent: Draft): Draft? {
+        val before = sent.text.trimEnd() + BETWEEN
+        val since = when {
+            text.trim() == sent.text.trim() -> ""
+            sent.text.isBlank() -> text
+            text.startsWith(before) -> text.removePrefix(before)
+            else -> return null
+        }
+        if (sentAs != sent.sentAs || images.take(sent.images.size) != sent.images || files.take(sent.files.size) != sent.files) return null
+        return Draft(since, images.drop(sent.images.size), files = files.drop(sent.files.size))
+    }
+
+    private companion object {
+        const val BETWEEN = "\n\n"
+    }
 }
 
 /**
@@ -136,10 +163,10 @@ class DraftStore(
         prune()
     }
 
-    /** Forgets the draft for [session] on [computer] if it is still [sent], as once that is delivered. */
+    /** Takes [sent], once that is delivered, off the draft for [session] on [computer] that begins with it. */
     @Synchronized
     fun forget(computer: String, session: String, sent: Draft) {
-        if (load(computer, session) == sent) forget(keyFor(computer, session))
+        save(computer, session, load(computer, session)?.after(sent) ?: return)
     }
 
     /** Forgets every draft for [computer], as once it is removed from the phone. */
@@ -343,12 +370,12 @@ class Drafts(
         override suspend fun read(offset: Long, count: Int) = withContext(Dispatchers.IO) { store.read(file, offset, count) }
     }
 
-    /** Each draft the computer has had, so a screen open on it since it was sent can let it go too. */
+    /** Each draft the computer has had, for every [DraftKeeper] of its conversation. */
     val deliveries: SharedFlow<Delivery> get() = delivered
 
     private val delivered = MutableSharedFlow<Delivery>(extraBufferCapacity = 16)
 
-    /** Forgets the draft for [session] if it is still [sent]: one written since is kept. */
+    /** Takes [sent] off the draft for [session]: what was written since is kept. */
     fun delivered(computer: String, session: String, sent: Draft) {
         // Also where it went on while the message was on its way.
         for (id in generateSequence(session) { moved[computer to it] }) {
