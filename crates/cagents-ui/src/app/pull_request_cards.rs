@@ -1310,7 +1310,10 @@ mod tests {
                 );
                 let answers = nodes
                     .iter()
-                    .filter(|node| node.node().label() == Some("It's there"))
+                    .filter(|node| {
+                        node.node().role() == iced_accessibility::accesskit::Role::Button
+                            && node.node().label() == Some("It's there")
+                    })
                     .count();
                 assert_eq!(answers, 1, "{file:?}, hidden: {collapsed}");
             }

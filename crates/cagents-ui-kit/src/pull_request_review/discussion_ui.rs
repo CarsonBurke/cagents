@@ -237,9 +237,12 @@ pub(super) struct DiscussionState {
     fences: crate::code_fence::Fences,
     expanded: BTreeSet<String>,
     composer: Option<Composer>,
-    cancelled: Option<Cancelled>,
+    /// The last one is the first taken up again.
+    cancelled: Vec<Cancelled>,
     /// The comment being deleted, with a draft of its text.
     deleting: Option<(String, Composer)>,
+    /// Whether the write being sent, or last sent, is that deletion.
+    delete_sent: bool,
     /// The submission surface is disclosed on demand rather than parked
     /// under every diff.
     review_open: bool,
@@ -292,8 +295,9 @@ impl Default for DiscussionState {
             fences: crate::code_fence::Fences::default(),
             expanded: BTreeSet::new(),
             composer: None,
-            cancelled: None,
+            cancelled: Vec::new(),
             deleting: None,
+            delete_sent: false,
             review_open: false,
             discard_confirmation: None,
             submit_error: None,
@@ -387,6 +391,14 @@ impl State {
         if version.is_some() {
             self.discussion.cache_version = version.filter(|_| self.discussion.has_draft());
         }
+    }
+
+    /// Another window has saved over the drafts at `basis`, and may have sent
+    /// them, so a copy cancelled here isn't offered back.
+    pub(super) fn drafts_superseded(&mut self, basis: &str) {
+        self.discussion
+            .cancelled
+            .retain(|cancelled| cancelled.basis.as_deref() != Some(basis));
     }
 
     pub(super) fn local_drafts(&self) -> Option<cache::Drafts> {
@@ -729,6 +741,7 @@ impl State {
             Mutation::OnPullRequest { .. } | Mutation::Resolve { .. }
         );
         self.discussion.discarding = matches!(mutation, Mutation::Discard { .. });
+        self.discussion.delete_sent = matches!(mutation, Mutation::Delete { .. });
         self.discussion.write = Write::from(&mutation);
         // A load started before this write must not install an older pending count.
         self.load_generation = self.load_generation.wrapping_add(1);
@@ -828,6 +841,8 @@ impl State {
                     Ok(conversation) => {
                         self.force_conversation = false;
                         self.discussion.rewritten = false;
+                        let truncated = conversation.threads_truncated
+                            || conversation.threads.iter().any(|thread| thread.truncated);
                         self.discussion.threads.clear();
                         for (index, thread) in conversation.threads.iter().enumerate() {
                             let file = self
@@ -862,10 +877,11 @@ impl State {
                         self.discussion.conversation = Some(conversation);
                         // GitHub never said whether this one was deleted.
                         if !self.discussion.busy
+                            && !truncated
                             && let Some((id, composer)) = self.discussion.deleting.take()
                             && self.comment(&id).is_none()
                         {
-                            self.discussion.cancelled = Some(Cancelled {
+                            self.discussion.cancelled.push(Cancelled {
                                 composer,
                                 basis: None,
                             });
@@ -908,9 +924,11 @@ impl State {
                             self.discussion.event = ReviewEvent::Comment;
                             self.discussion.review_open = false;
                             Some("Review submitted to GitHub.".into())
-                        } else if let Some((_, composer)) = self.discussion.deleting.take() {
+                        } else if self.discussion.delete_sent
+                            && let Some((_, composer)) = self.discussion.deleting.take()
+                        {
                             // The offer to undo it says so.
-                            self.discussion.cancelled = Some(Cancelled {
+                            self.discussion.cancelled.push(Cancelled {
                                 composer,
                                 basis: None,
                             });
@@ -945,7 +963,9 @@ impl State {
                         if self.discussion.discarding {
                             self.discussion.review_open = false;
                         }
-                        self.discussion.deleting = None;
+                        if self.discussion.delete_sent {
+                            self.discussion.deleting = None;
+                        }
                         self.notice = Some(message)
                     }
                     // Every review write is blocked until this is resolved,
@@ -1079,12 +1099,14 @@ impl State {
                 if let Some(composer) = self.discussion.composer.take()
                     && self.is_written(&composer)
                 {
-                    self.discussion.cancelled = Some(Cancelled {
+                    self.discussion.cancelled.push(Cancelled {
                         composer,
                         basis: self.discussion.cache_version.clone(),
                     });
                 }
             }
+            // An answer still to come is about the comment that is open.
+            Action::Undo if !self.can_discard_draft() => {}
             Action::Undo => {
                 if (self.discussion.composer.as_ref())
                     .is_some_and(|composer| self.is_written(composer))
@@ -1092,7 +1114,7 @@ impl State {
                     self.notice = Some("Save or cancel the open comment first.".into());
                     return ActionTask::none();
                 }
-                let Some(Cancelled { composer, basis }) = self.discussion.cancelled.take() else {
+                let Some(Cancelled { composer, basis }) = self.discussion.cancelled.pop() else {
                     return ActionTask::none();
                 };
                 if basis.is_some() {
@@ -1111,7 +1133,7 @@ impl State {
                 }
                 return self.focus_composer();
             }
-            Action::Forget => self.discussion.cancelled = None,
+            Action::Forget => self.discussion.cancelled.clear(),
             Action::OpenLink(raw) => {
                 if let Ok(url) = Url::parse(&raw)
                     && matches!(url.scheme(), "https" | "http")
@@ -2076,11 +2098,13 @@ impl State {
 
     /// Offers the comment last cancelled or deleted back.
     pub(super) fn cancelled_notice(&self, modal_open: bool) -> Option<Element<'_, super::Action>> {
-        self.discussion.cancelled.as_ref()?;
+        if self.discussion.cancelled.is_empty() {
+            return None;
+        }
         let ready = |action| (!modal_open).then(|| self.review_action(action));
         let ways_out: Element<'_, super::Action> = widget::row::with_children(vec![
             crate::ui_controls::button::quiet("Undo")
-                .on_press_maybe(ready(Action::Undo))
+                .on_press_maybe(ready(Action::Undo).filter(|_| self.can_discard_draft()))
                 .into(),
             icon_button(Icon::Close, "Dismiss")
                 .on_press_maybe(ready(Action::Forget))

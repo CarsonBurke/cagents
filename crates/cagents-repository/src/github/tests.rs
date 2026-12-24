@@ -1497,6 +1497,10 @@ fn a_mutation_answered_with_a_4xx_was_not_applied() {
             failed(1, b"HTTP/2.0 502 Bad Gateway\r\nRetry-After: 60\r\n\r\n{}"),
         ),
         (
+            "mutation-timed-out.invalid",
+            failed(1, b"HTTP/2.0 408 Request Timeout\r\n\r\n{}"),
+        ),
+        (
             "mutation-last-of-budget.invalid",
             success(b"HTTP/2.0 200 OK\r\nX-RateLimit-Remaining: 0\r\n\r\n{}"),
         ),

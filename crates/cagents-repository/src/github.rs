@@ -2879,10 +2879,10 @@ impl<E: ProcessExecutor> GitHubService<E> {
     /// `payload` is the JSON pointer, under `data`, of the mutation's payload
     /// object. A payload that arrived is proof the mutation applied even if
     /// the response also carries errors for some field of it; a response
-    /// with errors and no payload, or a 4xx status, which GitHub answers before
-    /// it runs the mutation, is proof it did not; anything else after
-    /// the process started is unknown, because the request may have reached
-    /// the forge before the failure.
+    /// with errors and no payload, or a 4xx status other than a timeout, which
+    /// GitHub answers before it runs the mutation, is proof it did not;
+    /// anything else after the process started is unknown, because the request
+    /// may have reached the forge before the failure.
     fn mutate(
         &self,
         repository: &GitHubRepoKey,
@@ -2964,7 +2964,8 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 .map(|errors| errors.iter().collect())
                 .unwrap_or_default();
             if errors.is_empty() {
-                let refusal = http_status(headers).filter(|status| (400..500).contains(status));
+                let refusal = http_status(headers)
+                    .filter(|status| (400..500).contains(status) && *status != 408);
                 if let Some(status) = refusal {
                     if let Some(limit) = limit {
                         return Err(GitHubError::RateLimited { limit });

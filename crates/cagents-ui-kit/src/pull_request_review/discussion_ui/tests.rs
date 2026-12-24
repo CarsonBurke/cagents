@@ -701,6 +701,7 @@ fn successful_latest_cache_write_allows_saved_drafts_to_survive_restart() {
         generation: state.generation,
         order: 4,
         draft_version: None,
+        superseded: None,
         result: Ok(()),
     }));
     assert!(state.restart_blocker().is_none());
@@ -721,6 +722,7 @@ fn failed_or_conflicted_cache_write_keeps_the_local_draft_and_restart_fence() {
         generation: state.generation,
         order: 4,
         draft_version: Some("new-version".into()),
+        superseded: None,
         result: Err("Draft changed in another window".into()),
     }));
     assert_eq!(
@@ -772,6 +774,7 @@ fn failed_or_conflicted_cache_write_keeps_the_local_draft_and_restart_fence() {
         generation: state.generation,
         order: 5,
         draft_version: Some("newer-version".into()),
+        superseded: None,
         result: Ok(()),
     }));
     assert_eq!(state.refused(2), None);
@@ -794,6 +797,7 @@ fn discarding_an_unsaved_draft_takes_its_notice_along() {
             generation: state.generation,
             order: state.cache_order,
             draft_version: None,
+            superseded: None,
             result: Err("No space left on device".into()),
         }));
     };
@@ -1404,9 +1408,6 @@ fn submission_requires_the_open_draft_to_be_saved_or_cancelled() {
     assert!(state.notice.as_deref().unwrap().contains("Save or cancel"));
 }
 
-/// A draft comment's Edit and Delete are icons in its card that say,
-/// while disabled, why: GitHub's own refusal, or the review write that
-/// has to finish first.
 /// One pending comment of the viewer's, "Rename this", on line 7 of `file.rs`.
 fn pending_comment() -> PullRequestConversation {
     use crate::github::{PullRequestComment, RemoteValue};
@@ -1509,6 +1510,60 @@ fn a_cancelled_comment_can_be_taken_up_again() {
     assert!(!offers_undo(&state));
 }
 
+/// Cancelling or deleting one comment leaves those before it to be taken up
+/// again, and none takes the place of one GitHub hasn't answered for.
+#[test]
+fn every_cancelled_comment_can_be_taken_up_again() {
+    let mut state = ready();
+    for text in ["First", "Second"] {
+        drop(state.update_discussion(Action::Begin(anchor())));
+        write_draft(&mut state, text);
+        drop(state.update_discussion(Action::Cancel));
+    }
+    state.discussion.unknown = Some("The connection was lost.".into());
+    drop(state.update_discussion(Action::Undo));
+    assert_eq!(draft(&state), None);
+    state.discussion.unknown = None;
+    drop(state.update_discussion(Action::Undo));
+    assert_eq!(draft(&state).unwrap().1, "Second");
+    state.discussion.composer = None;
+    drop(state.update_discussion(Action::Undo));
+    assert_eq!(draft(&state).unwrap().1, "First");
+}
+
+/// What another window saved over may have been sent from there.
+#[tokio::test]
+async fn a_cancelled_copy_of_another_windows_draft_is_not_offered_back() {
+    let directory = tempfile::tempdir().unwrap();
+    let store: Arc<dyn cache::Store> =
+        Arc::new(cache::JsonStore::new(directory.path().join("cache")));
+    let save = async |state: &mut State| {
+        state.cache_dirty = true;
+        let task = state.persist_cache();
+        for action in reanchor_receipt_tests::outputs(task).await {
+            drop(state.update_inner(action));
+        }
+    };
+    for elsewhere in [false, true] {
+        let mut state = ready();
+        state.cache = Some(store.clone());
+        drop(state.update_discussion(Action::Begin(anchor())));
+        write_draft(&mut state, "Why twice?");
+        save(&mut state).await;
+        let mut other = ready();
+        other.cache = Some(store.clone());
+        if elsewhere {
+            other.discussion.cache_version = state.discussion.cache_version.clone();
+            other.discussion.drafts_saved = false;
+            save(&mut other).await;
+        }
+        drop(state.update_discussion(Action::Cancel));
+        assert!(offers_undo(&state));
+        save(&mut state).await;
+        assert_eq!(offers_undo(&state), !elsewhere);
+    }
+}
+
 #[test]
 fn a_cancelled_edit_is_kept_only_when_it_changed_something() {
     let mut state = ready();
@@ -1581,6 +1636,9 @@ fn a_deleted_comment_comes_back_as_a_new_draft() {
     }
 }
 
+/// A draft comment's Edit and Delete are icons in its card that say,
+/// while disabled, why: GitHub's own refusal, or the review write that
+/// has to finish first.
 #[test]
 fn a_draft_comments_disabled_actions_say_why() {
     use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
