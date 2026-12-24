@@ -4394,6 +4394,18 @@ fn control(
                     actions.join(", ")
                 ));
             }
+            let caller = caller_ceiling(host, authority)?;
+            // What is kept past the child's conversation also holds for the
+            // person's own, so no agent decides it, whatever it may do itself.
+            if caller.is_some()
+                && request.actions.iter().any(|choice| {
+                    choice.id == action && crate::automations::prompts::outlasts_chat(choice)
+                })
+            {
+                return Err(format!(
+                    "Only a person can give the answer {action}, which is kept for later chats too. Choose one that ends with this chat, or ask the person to answer it in the child's pane in cagents; the child stays yours."
+                ));
+            }
             // Only an agent that runs with nothing asking may grant what its
             // child asked for. Any agent may refuse it, as the provider's
             // adapter reads the action. A plan approved into a mode the agent
@@ -4403,7 +4415,7 @@ fn control(
                 .then(|| chat::plan_approval_mode(&action).map(str::to_owned))
                 .flatten();
             let ceiling = if answer_grants(provider, request.kind) {
-                caller_ceiling(host, authority)?.filter(|ceiling| {
+                caller.filter(|ceiling| {
                     !ceiling.may_approve()
                         && !plan_mode
                             .as_deref()

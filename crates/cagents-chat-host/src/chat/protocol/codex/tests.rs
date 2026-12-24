@@ -10241,6 +10241,17 @@ fn an_mcp_tool_can_be_allowed_for_as_long_as_codex_offers() {
     }
     assert!(!adapter.answer_lasts(&request.id, "accept"));
 
+    // One whose words leave out the server they come from has it added.
+    assert!(!request.description.contains("Asked for by"));
+    let mut frame = mcp_elicitation("approve", bare());
+    frame["params"]["_meta"] = tool(json!("always"));
+    frame["params"]["message"] = json!("Continue?");
+    let step = self::adapter().receive(frame).unwrap();
+    assert_eq!(
+        offered(&step).unwrap().description,
+        "Continue?\nAsked for by the MCP server fixture."
+    );
+
     // Nothing more is offered than Codex does, nor for any other form.
     let (_, request) = asked(tool(json!("session")), bare());
     assert_eq!(labels(&request).len(), once.len() + 1);

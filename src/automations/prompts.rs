@@ -742,6 +742,32 @@ pub fn may_choose(request: &chat::Request, action: &chat::Choice) -> bool {
     }
 }
 
+/// Whether `action` is kept past the conversation that asked, as a rule its
+/// provider saves is. Only a person gives such an answer. One this version
+/// can't read counts as kept.
+pub fn outlasts_chat(action: &chat::Choice) -> bool {
+    if action
+        .description
+        .starts_with(chat::ACP_LASTING_DESCRIPTION)
+    {
+        return true;
+    }
+    let ends_with_it = matches!(
+        action.id.as_str(),
+        "allow_session" | "acceptForSession" | "grant-session" | chat::ALLOW_TOOL_IN_CHAT
+    ) || action.label.ends_with(chat::FOR_THIS_CHAT)
+        || matches!(
+            action.label.as_str(),
+            "Allow once" | "Allow for session" | "Grant for session"
+        );
+    !ends_with_it
+        && (LASTING_ACTIONS.contains(&action.id.as_str())
+            || LASTING_WORDS
+                .iter()
+                .any(|words| action.label.starts_with(words))
+            || chat::decides_with_terms(action))
+}
+
 /// The permission mode an agent of `provider` answers prompts in: one that
 /// never stops to ask, since nobody would answer it, and that reads rather
 /// than writes, since what it reads is untrusted. `None` for a provider that

@@ -2412,7 +2412,16 @@ impl Codex {
                                 fields = value;
                                 actions.insert("accept".into(), json!("accept"));
                                 if fields.is_empty() {
+                                    let lasting = actions.len();
                                     actions.extend(terms::lasting_tool_approvals(&params["_meta"]));
+                                    // A server can send the same marks itself, so what is
+                                    // allowed to last says whose request it is.
+                                    if actions.len() > lasting
+                                        && let Some(server) = params["serverName"].as_str()
+                                        && !description.contains(server)
+                                    {
+                                        description.push_str(&format!("\nAsked for by the MCP server {server}."));
+                                    }
                                 }
                             }
                             Err(error) => description.push_str(&format!("\nCannot safely render this form: {error}. Decline/cancel remain available.")),
