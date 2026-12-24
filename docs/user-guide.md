@@ -494,8 +494,9 @@ shown, says so and links to GitHub.
 The box beneath a description takes a comment, or what an agent should do. Once
 the pull request has loaded, typing while the pane is focused goes into it, so
 nothing needs pressing first. **Ask an
-agent** puts the text in a chat, where you send it, and **Comment on GitHub**
-posts it.
+agent**, or `Ctrl+Enter`, puts the text in a chat, where you send it, and
+**Comment on GitHub** posts it. A comment you start on a line of the diff has
+the keyboard, and `Ctrl+Enter` there does what its first button does.
 
 A pull request pane stays in the worktree or channel where you opened it.
 Worktree discovery and background GitHub refreshes update metadata without
