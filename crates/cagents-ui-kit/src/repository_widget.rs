@@ -36,8 +36,8 @@ mod view;
 pub use device_host::{EarlierSaves, SelectedDevice, UnreachableDevice};
 pub use file_host::{DeviceFiles, FileHost};
 pub use match_target::{MatchMiss, MatchTarget};
-pub use refactor::{FileChange, RefactorAction, RefactorPurpose};
-use refactor::{RefactorNotice, RefactorPopup, Refactors};
+use refactor::{Done, RefactorNotice, RefactorPopup, Refactors};
+pub use refactor::{FilesRead, RefactorAction, RefactorPurpose};
 pub use trail::Travel;
 pub use typing::LineEdit;
 #[cfg(test)]
@@ -508,6 +508,9 @@ pub enum LspIntent {
     Save { text: String },
     /// Files other than the buffer's were written, which no document says.
     FilesChanged(Vec<PathBuf>),
+    /// Asks again for the edits this is for, now that the server knows how
+    /// the files they reach read.
+    ConfirmRefactor(RefactorPurpose),
     /// The buffer is gone: another file was opened over it, or the card
     /// returned to its file list.
     Close,
@@ -875,7 +878,7 @@ pub enum RepositoryAction {
     WorkspaceEditRead {
         card: CardId,
         ticket: u64,
-        result: Result<Arc<[FileChange]>, String>,
+        result: Result<FilesRead, String>,
     },
     /// Those files were written, or put back.
     WorkspaceEditWritten {

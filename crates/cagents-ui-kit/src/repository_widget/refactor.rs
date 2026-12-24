@@ -4,6 +4,7 @@
 
 use super::view::rename_focus_id;
 use super::*;
+use crate::editor::retained_save;
 use crate::lsp::{LspCodeAction, LspCoordinates, LspDiagnostic, LspError, LspWorkspaceEdit};
 
 /// A step of renaming a symbol or taking a fix.
@@ -54,7 +55,7 @@ fn counted_files(files: usize) -> String {
     format!("{files} {}", if files == 1 { "file" } else { "files" })
 }
 
-/// What stands over the text while the reader decides.
+/// What stands over the text while the reader decides, or waits.
 pub(super) enum RefactorPopup {
     Naming {
         old: String,
@@ -68,6 +69,16 @@ pub(super) enum RefactorPopup {
         items: Vec<LspCodeAction>,
         selected: usize,
     },
+    /// The server is looking for fixes, or for what one changes.
+    Working(String),
+}
+
+impl RefactorPopup {
+    /// Whether the server's answer is still wanted: closing the popup is how
+    /// the reader stops waiting for it.
+    fn waits(&self) -> bool {
+        matches!(self, Self::Naming { asked: true, .. } | Self::Working(_))
+    }
 }
 
 /// One file before and after a change, by its path in the worktree.
@@ -76,6 +87,14 @@ pub struct FileChange {
     path: PathBuf,
     before: String,
     after: String,
+}
+
+/// The files a change reaches beyond the buffer, as they were read, and the
+/// folder they were read in, which any write is held to.
+#[derive(Debug, Clone)]
+pub struct FilesRead {
+    root: Arc<crate::fs_safety::Root>,
+    changes: Arc<[FileChange]>,
 }
 
 /// The open buffer's part of a change, which goes through the buffer: it may
@@ -94,73 +113,117 @@ pub(super) struct WorkspaceChange {
     /// The row that was open, whose pane says what happened.
     path: Option<PathBuf>,
     own: Option<OwnChange>,
-    others: Arc<[FileChange]>,
+    others: FilesRead,
 }
 
 impl WorkspaceChange {
     pub(super) fn files(&self) -> usize {
-        self.others.len() + usize::from(self.own.is_some())
+        self.others.changes.len() + usize::from(self.own.is_some())
     }
 }
 
-pub(super) enum RefactorNotice {
-    /// Why nothing happened, until the caret next moves.
-    Said {
-        heading: String,
-        detail: String,
-        caret: Option<LspPosition>,
-    },
-    /// What was changed, until the reader closes it or takes it back.
-    Done {
-        change: WorkspaceChange,
-        problem: Option<String>,
-    },
+/// Why nothing happened, or that it was undone, until the caret next moves.
+pub(super) struct Said {
+    pub(super) heading: String,
+    pub(super) detail: String,
+    caret: Option<LspPosition>,
 }
+
+/// What was changed, until the reader closes it, takes it back or makes
+/// another change.
+pub(super) struct Done {
+    pub(super) change: WorkspaceChange,
+    pub(super) problem: Option<String>,
+}
+
+/// What stands under the editor about changes across files.
+pub(super) enum RefactorNotice<'a> {
+    Said(&'a Said),
+    Done(&'a Done),
+}
+
+/// An answer that reaches other files, on its way to being made.
+///
+/// Agents write files no server is told about, so its places may be those of
+/// an older version. The files are read, the server is told of them and asked
+/// again, and the edits are made only once it gives the same answer twice: it
+/// then holds for the text that was read, which the writes are held to.
+struct Asking {
+    ticket: u64,
+    edit: LspWorkspaceEdit,
+    purpose: RefactorPurpose,
+    round: u8,
+    read: Option<Result<FilesRead, String>>,
+}
+
+/// How many different answers are followed before the reader is told that
+/// the files won't hold still.
+const ROUNDS: u8 = 3;
 
 /// The change being written, or undone, by a worker.
 struct Running {
     ticket: u64,
     change: WorkspaceChange,
     back: bool,
+    /// The buffer took its part, and gives it back if the files can't.
+    put: bool,
+    /// The reader asked to save meanwhile.
+    save_asked: bool,
 }
 
 /// This pane's changes across files.
 #[derive(Default)]
 pub(super) struct Refactors {
-    notice: Option<RefactorNotice>,
+    said: Option<Said>,
+    done: Option<Done>,
+    asking: Option<Asking>,
     running: Option<Running>,
     next_ticket: u64,
 }
 
 impl RepositoryRuntime {
     /// What to say under the editor about the last change, if anything.
-    pub(super) fn refactor_notice(&self) -> Option<&RefactorNotice> {
+    pub(super) fn refactor_notice(&self) -> Option<RefactorNotice<'_>> {
+        if let Some(said) = &self.refactors.said
+            && said.caret == self.cursor_position()
+        {
+            return Some(RefactorNotice::Said(said));
+        }
         self.refactors
-            .notice
+            .done
             .as_ref()
-            .filter(|notice| match notice {
-                RefactorNotice::Said { caret, .. } => *caret == self.cursor_position(),
-                RefactorNotice::Done { change, .. } => {
-                    change.path.as_deref() == self.selected_path()
-                }
-            })
+            .filter(|done| done.change.path.as_deref() == self.selected_path())
+            .map(RefactorNotice::Done)
     }
 
+    /// Whether files are being written for a change made here, which ends
+    /// like a save: until then the pane, its file and the window stay.
     pub(super) const fn refactor_running(&self) -> bool {
         self.refactors.running.is_some()
     }
 
+    /// Notes a save asked for while files are being written for a change
+    /// made here, which it follows. Whether one is.
+    pub(super) fn save_follows_refactor(&mut self) -> bool {
+        let Some(running) = &mut self.refactors.running else {
+            return false;
+        };
+        running.save_asked = true;
+        true
+    }
+
     /// Says something that stands until the caret moves.
     pub fn say_refactor(&mut self, heading: impl Into<String>, detail: impl Into<String>) {
-        self.refactors.notice = Some(RefactorNotice::Said {
+        self.refactors.said = Some(Said {
             heading: heading.into(),
             detail: detail.into(),
             caret: self.cursor_position(),
         });
     }
 
+    /// Gives up the way back from the last change.
     pub fn close_refactor_notice(&mut self) {
-        self.refactors.notice = None;
+        self.refactors.done = None;
     }
 
     /// Opens the field for a new name over the symbol at `at` or the caret.
@@ -186,7 +249,7 @@ impl RepositoryRuntime {
         // Also drops a selection, which the field would otherwise take the
         // highlight from.
         self.move_cursor_to(at);
-        self.close_refactor_notice();
+        self.refactors.said = None;
         self.language.refactor = Some(RefactorPopup::Naming {
             new: old.clone(),
             old,
@@ -265,7 +328,9 @@ impl RepositoryRuntime {
         }
         *asked = true;
         *problem = None;
-        Some((at, old.clone(), wanted.to_owned()))
+        let request = (at, old.clone(), wanted.to_owned());
+        self.refactors.asking = None;
+        Some(request)
     }
 
     /// Whether the rename field holds the name the symbol already has.
@@ -284,11 +349,14 @@ impl RepositoryRuntime {
         if !self.editable_surface_visible() {
             return None;
         }
-        if let Some(at) = at {
+        // A right click inside the selection asks about the selection.
+        if let Some(at) = at
+            && !self.selection_holds(at)
+        {
             self.move_cursor_to(at);
         }
         self.dismiss_editor_results();
-        self.close_refactor_notice();
+        self.refactors.said = None;
         let DocumentState::Editable(document) = &self.document else {
             return None;
         };
@@ -324,7 +392,26 @@ impl RepositoryRuntime {
         })
     }
 
+    fn selection_holds(&self, at: LspPosition) -> bool {
+        let DocumentState::Editable(document) = &self.document else {
+            return false;
+        };
+        let cursor = document.content.selected_cursor();
+        cursor
+            .selection
+            .and_then(|other| caret_position(&document.content, other))
+            .zip(caret_position(&document.content, cursor.position))
+            .is_some_and(|(other, caret)| caret.min(other) <= at && at <= caret.max(other))
+    }
+
+    /// Shows that the server is at work, until it answers or the reader
+    /// closes it.
+    pub fn wait_for_refactor(&mut self, doing: impl Into<String>) {
+        self.language.refactor = Some(RefactorPopup::Working(doing.into()));
+    }
+
     pub fn show_fixes(&mut self, items: Vec<LspCodeAction>) {
+        self.language.refactor = None;
         if items.is_empty() {
             self.say_refactor(
                 "No fixes here",
@@ -351,6 +438,14 @@ impl RepositoryRuntime {
         }
     }
 
+    /// The fix Enter takes, while fixes are listed.
+    pub fn selected_fix(&self) -> Option<(usize, CompletionEpoch)> {
+        match &self.language.refactor {
+            Some(RefactorPopup::Fixes { list, selected, .. }) => Some((*selected, *list)),
+            _ => None,
+        }
+    }
+
     /// Takes the fix chosen from `list`, if that list is still on screen.
     pub fn take_fix(&mut self, index: usize, list: CompletionEpoch) -> Option<LspCodeAction> {
         let Some(RefactorPopup::Fixes {
@@ -363,13 +458,18 @@ impl RepositoryRuntime {
             return None;
         }
         let item = items.get(index)?.clone();
-        self.language.refactor = None;
+        self.refactors.asking = None;
+        self.wait_for_refactor(format!("Applying \u{201c}{}\u{201d}\u{2026}", item.title));
         Some(item)
     }
 
     /// Says why the server didn't do as asked, in the field where the reader
     /// is still typing a name and under the editor otherwise.
     pub fn refactor_failed(&mut self, heading: String, error: &LspError) {
+        self.refactors.asking = None;
+        if matches!(self.language.refactor, Some(RefactorPopup::Working(_))) {
+            self.language.refactor = None;
+        }
         let detail = match error {
             // Typed over, or closed: nobody is waiting for this.
             LspError::Cancelled | LspError::UnknownDocument(_) => return,
@@ -389,10 +489,10 @@ impl RepositoryRuntime {
 
     /// Makes `edit` here and in the other files it names, or nowhere.
     ///
-    /// The buffer takes its part as one undo step. The other files are read
-    /// first, and written only where they still hold what was read. `unsaved`
-    /// names the files other panes hold unsaved edits of, which a write would
-    /// put at odds with their file.
+    /// The buffer takes its part as one undo step. An answer that reaches
+    /// other files is confirmed first, as [`Asking`] has it. `unsaved` names
+    /// the files other panes hold unsaved edits of, which a write would put
+    /// at odds with their file.
     pub fn apply_workspace_edit(
         &mut self,
         card: CardId,
@@ -400,72 +500,132 @@ impl RepositoryRuntime {
         purpose: RefactorPurpose,
         unsaved: Vec<PathBuf>,
     ) -> Task<RepositoryAction> {
-        self.dismiss_editor_results();
-        self.close_refactor_notice();
+        self.refactors.said = None;
         if self.refactors.running.is_some() {
-            self.say_refactor(
-                purpose.failed(),
+            return self.refuse_refactor(
+                card,
+                &purpose,
                 "The change before it is still being written. Try again.",
             );
-            return Task::none();
         }
+        let asking = self
+            .refactors
+            .asking
+            .take()
+            .filter(|asking| asking.purpose == purpose && asking.read.is_some());
         self.flush_lsp_change();
-        let worktree = self.descriptor.worktree.clone();
         let DocumentState::Editable(document) = &self.document else {
             return Task::none();
         };
         let source = document.source.clone();
-        // Only the buffer's own edits are counted in its characters: the
-        // manager converts those against the text it shares with the server.
-        let (own, others): (Vec<_>, Vec<_>) = edit
+        if edit
             .files
-            .into_iter()
-            .partition(|file| file.coordinates == LspCoordinates::Scalar);
-        let own = match own.into_iter().next() {
-            None => None,
-            Some(file) => {
-                let before = document.content.text();
-                let Some(after) = with_edits(&before, &file.edits, |line, text| {
-                    document.with_buffer_endings(line, text)
-                }) else {
-                    self.say_refactor(
-                        purpose.failed(),
-                        "The language server's answer doesn't fit this file.",
+            .iter()
+            .any(|file| file.coordinates != LspCoordinates::Scalar)
+        {
+            let round = match asking {
+                Some(Asking {
+                    edit: before,
+                    read: Some(read),
+                    ..
+                }) if before == edit => {
+                    return match read {
+                        Ok(files) => self.make_workspace_edit(card, edit, purpose, files, unsaved),
+                        Err(problem) => self.refuse_refactor(card, &purpose, problem),
+                    };
+                }
+                Some(asking) if asking.round == ROUNDS => {
+                    return self.refuse_refactor(
+                        card,
+                        &purpose,
+                        "The files it reaches keep changing. Try again when they hold still.",
                     );
-                    return Task::none();
-                };
-                (before != after).then(|| OwnChange {
-                    change: FileChange {
-                        path: source.clone(),
-                        before,
-                        after,
-                    },
-                    save: !document.dirty,
-                })
-            }
-        };
-        if others.is_empty() {
-            // One undo step in the text on screen: nothing to explain, and
-            // saving it is the reader's as after any edit.
-            if let Some(own) = own {
-                self.put_text(&own.change.after);
-            }
-            return Task::batch([self.markdown_task(card), self.focus_editor(card)]);
+                }
+                asking => asking.map_or(1, |asking| asking.round + 1),
+            };
+            return self.read_workspace_edit(card, edit, purpose, round, source);
         }
-        let ticket = self.next_refactor_ticket();
-        self.refactors.running = Some(Running {
-            ticket,
-            change: WorkspaceChange {
-                purpose: purpose.clone(),
-                path: self.selected_path().map(Path::to_path_buf),
-                own,
-                others: Arc::from([]),
+        // One undo step in the text on screen: nothing to explain, and saving
+        // it is the reader's as after any edit.
+        match self.own_change(&edit) {
+            Ok(own) => {
+                self.dismiss_editor_results();
+                if let Some(own) = own {
+                    self.put_text(&own.change.after);
+                }
+                Task::batch([self.markdown_task(card), self.focus_editor(card)])
+            }
+            Err(problem) => self.refuse_refactor(card, &purpose, problem),
+        }
+    }
+
+    fn refuse_refactor(
+        &mut self,
+        card: CardId,
+        purpose: &RefactorPurpose,
+        problem: impl Into<String>,
+    ) -> Task<RepositoryAction> {
+        self.dismiss_editor_results();
+        self.say_refactor(purpose.failed(), problem);
+        self.focus_editor(card)
+    }
+
+    /// The buffer's part of `edit`. Only the buffer's own edits are counted
+    /// in its characters: the manager converts those against the text it
+    /// shares with the server.
+    fn own_change(&self, edit: &LspWorkspaceEdit) -> Result<Option<OwnChange>, String> {
+        let DocumentState::Editable(document) = &self.document else {
+            return Ok(None);
+        };
+        let Some(file) = edit
+            .files
+            .iter()
+            .find(|file| file.coordinates == LspCoordinates::Scalar)
+        else {
+            return Ok(None);
+        };
+        let before = document.content.text();
+        let after = with_edits(&before, &file.edits, |line, text| {
+            document.with_buffer_endings(line, text)
+        })
+        .ok_or("The language server's answer doesn't fit this file.")?;
+        Ok((before != after).then(|| OwnChange {
+            change: FileChange {
+                path: document.source.clone(),
+                before,
+                after,
             },
-            back: false,
+            save: !document.dirty,
+        }))
+    }
+
+    /// Reads the files `edit` reaches beyond the buffer.
+    fn read_workspace_edit(
+        &mut self,
+        card: CardId,
+        edit: LspWorkspaceEdit,
+        purpose: RefactorPurpose,
+        round: u8,
+        source: PathBuf,
+    ) -> Task<RepositoryAction> {
+        let ticket = self.next_refactor_ticket();
+        let worktree = self.descriptor.worktree.clone();
+        let others: Vec<_> = edit
+            .files
+            .iter()
+            .filter(|file| file.coordinates != LspCoordinates::Scalar)
+            .cloned()
+            .collect();
+        self.refactors.asking = Some(Asking {
+            ticket,
+            edit,
+            purpose: purpose.clone(),
+            round,
+            read: None,
         });
-        let read = cosmic::task::future(async move {
+        cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                read_changes(&worktree, &source, others, &purpose, &unsaved)
+                read_changes(&worktree, &source, others, &purpose)
             })
             .await
             .unwrap_or_else(|error| Err(error.to_string()));
@@ -474,8 +634,71 @@ impl RepositoryRuntime {
                 ticket,
                 result,
             }
-        });
-        Task::batch([read, self.focus_editor(card)])
+        })
+    }
+
+    /// The files were read: has the server told of them and asked again.
+    pub(super) fn workspace_edit_read(&mut self, ticket: u64, result: Result<FilesRead, String>) {
+        let waits = self
+            .language
+            .refactor
+            .as_ref()
+            .is_some_and(RefactorPopup::waits);
+        let Some(asking) = self
+            .refactors
+            .asking
+            .as_mut()
+            .filter(|asking| asking.ticket == ticket)
+        else {
+            return;
+        };
+        if !waits {
+            // The reader closed it, or went on with something else.
+            self.refactors.asking = None;
+            return;
+        }
+        let paths = asking
+            .edit
+            .files
+            .iter()
+            .filter(|file| file.coordinates != LspCoordinates::Scalar)
+            .map(|file| file.path.clone())
+            .collect();
+        asking.read = Some(result);
+        let purpose = asking.purpose.clone();
+        self.lsp_intents.push(LspIntent::FilesChanged(paths));
+        self.lsp_intents.push(LspIntent::ConfirmRefactor(purpose));
+    }
+
+    /// Makes a confirmed change: in the buffer now, and in `others` by a
+    /// worker.
+    fn make_workspace_edit(
+        &mut self,
+        card: CardId,
+        edit: LspWorkspaceEdit,
+        purpose: RefactorPurpose,
+        others: FilesRead,
+        unsaved: Vec<PathBuf>,
+    ) -> Task<RepositoryAction> {
+        let own = match self.own_change(&edit) {
+            Ok(own) => own,
+            Err(problem) => return self.refuse_refactor(card, &purpose, problem),
+        };
+        let change = WorkspaceChange {
+            purpose,
+            path: self.selected_path().map(Path::to_path_buf),
+            own,
+            others,
+        };
+        self.dismiss_editor_results();
+        let written = self
+            .write_refactor(card, change, false, unsaved)
+            .unwrap_or_else(|refused| {
+                let (change, problem) = *refused;
+                self.say_refactor(change.purpose.failed(), problem);
+                Task::none()
+            });
+        Task::batch([written, self.focus_editor(card)])
     }
 
     /// Puts back what the change under the editor did, in every file.
@@ -487,88 +710,124 @@ impl RepositoryRuntime {
         if self.refactors.running.is_some() {
             return Task::none();
         }
-        let Some(RefactorNotice::Done { change, .. }) = self.refactors.notice.take() else {
+        let Some(Done { mut change, .. }) = self.refactors.done.take() else {
             return Task::none();
         };
-        if let Some(own) = &change.own
-            && !self.holds(&own.change, &own.change.after)
-        {
-            self.refactors.notice = Some(RefactorNotice::Done {
-                change,
-                problem: Some(
-                    "This file was edited since. Undo those edits first, then undo this.".into(),
-                ),
-            });
-            return Task::none();
-        }
-        if let Some(own) = change.own.clone() {
+        self.refactors.said = None;
+        let save = !self.is_dirty();
+        let stepped_back = change
+            .own
+            .as_ref()
+            .is_some_and(|own| self.holds(&own.change, &own.change.before));
+        if let Some(own) = &mut change.own {
             // Read now: the file may have been saved, or edited back, since.
-            let save = !self.is_dirty();
-            self.put_text(&own.change.before);
-            return self.write_refactor(card, change, true, Some(save), unsaved);
+            // One the reader has undone by hand is saved if the change was.
+            own.save = save || (stepped_back && own.save);
         }
-        self.write_refactor(card, change, true, None, unsaved)
+        self.write_refactor(card, change, true, unsaved)
+            .unwrap_or_else(|refused| {
+                let (change, problem) = *refused;
+                self.refactors.done = Some(Done {
+                    change,
+                    problem: Some(problem),
+                });
+                Task::none()
+            })
     }
 
-    /// The other files were read: changes the buffer and writes them.
-    pub(super) fn workspace_edit_read(
-        &mut self,
-        card: CardId,
-        ticket: u64,
-        result: Result<Arc<[FileChange]>, String>,
-    ) -> Task<RepositoryAction> {
-        let Some(Running { mut change, .. }) = self
-            .refactors
-            .running
-            .take_if(|running| running.ticket == ticket)
-        else {
-            return Task::none();
-        };
-        match result {
-            Err(problem) => {
-                self.say_refactor(change.purpose.failed(), problem);
-                return Task::none();
-            }
-            Ok(others) => change.others = others,
-        }
-        if let Some(own) = &change.own {
-            if !self.holds(&own.change, &own.change.before) {
-                self.say_refactor(
-                    change.purpose.failed(),
-                    "This file was edited meanwhile, so nothing was changed. Try again.",
-                );
-                return Task::none();
-            }
-            let after = own.change.after.clone();
-            self.put_text(&after);
-        }
-        self.write_refactor(card, change, false, None, Vec::new())
-    }
-
-    /// Hands the other files to a worker, with the buffer already changed.
+    /// Changes the buffer and hands the other files to a worker, or gives
+    /// the change back with why nothing was done.
     fn write_refactor(
         &mut self,
         card: CardId,
-        mut change: WorkspaceChange,
+        change: WorkspaceChange,
         back: bool,
-        save: Option<bool>,
         unsaved: Vec<PathBuf>,
-    ) -> Task<RepositoryAction> {
-        if let (Some(own), Some(save)) = (&mut change.own, save) {
-            own.save = save;
+    ) -> Result<Task<RepositoryAction>, Box<(WorkspaceChange, String)>> {
+        let refused = |change, problem: &str| Err(Box::new((change, problem.to_owned())));
+        let put = match &change.own {
+            None => None,
+            Some(own) => {
+                let (from, to) = own.change.sides(back);
+                if self.holds(&own.change, from) {
+                    Some(to.to_owned())
+                } else if self.holds(&own.change, to) {
+                    None
+                } else {
+                    return refused(
+                        change,
+                        "This file was edited since. Undo those edits first, then undo this.",
+                    );
+                }
+            }
+        };
+        let own_file = if change.own.as_ref().is_some_and(|own| own.save) {
+            let file = match &self.document {
+                DocumentState::Editable(document) if document.active_save.is_none() => self
+                    .original_editor_root
+                    .clone()
+                    .filter(|_| self.original_read_attested)
+                    .map(|root| OwnFile {
+                        root,
+                        path: document.source.clone(),
+                        hash: document.disk_hash,
+                        ask: document.write_protection != WriteProtection::Allowed,
+                    }),
+                _ => None,
+            };
+            let Some(file) = file else {
+                return refused(
+                    change,
+                    "This file can't be saved right now. Save it, then try again.",
+                );
+            };
+            Some(file)
+        } else {
+            None
+        };
+        let Some((window, known)) = self
+            .save_recovery_window
+            .clone()
+            .zip(self.known_checkout_paths.clone())
+        else {
+            return refused(change, "These files can't be changed safely right now.");
+        };
+        let worktree = self.descriptor.worktree.clone();
+        let operation = match crate::operation_recovery::begin_operation(
+            &window,
+            worktree.clone(),
+            Arc::clone(&change.others.root),
+        ) {
+            Ok(operation) => operation,
+            Err(problem) => return refused(change, &problem),
+        };
+        if let Some(text) = &put {
+            self.put_text(text);
         }
         let ticket = self.next_refactor_ticket();
-        let others = Arc::clone(&change.others);
+        let own_path = change.own.as_ref().map(|own| own.change.path.clone());
+        let writer = Writer {
+            files: change.others.clone(),
+            own: own_file,
+            window,
+            scope: worktree.clone(),
+            known,
+        };
         self.refactors.running = Some(Running {
             ticket,
             change,
             back,
+            put: put.is_some(),
+            save_asked: false,
         });
-        let worktree = self.descriptor.worktree.clone();
         let written = cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                refuse_unsaved(&worktree, others.iter().map(|file| &file.path), &unsaved)?;
-                write_changes(&worktree, &others, back)
+                operation.start();
+                let paths = writer.files.changes.iter().map(|file| &file.path);
+                let result = refuse_unsaved(&worktree, paths.chain(&own_path), &unsaved)
+                    .and_then(|()| writer.write(back));
+                operation.finish(None);
+                result
             })
             .await
             .unwrap_or_else(|error| Err(error.to_string()));
@@ -578,7 +837,7 @@ impl RepositoryRuntime {
                 result,
             }
         });
-        Task::batch([written, self.markdown_task(card)])
+        Ok(Task::batch([written, self.markdown_task(card)]))
     }
 
     /// The other files were written, or none of them was.
@@ -588,74 +847,88 @@ impl RepositoryRuntime {
         ticket: u64,
         result: Result<(), String>,
     ) -> Task<RepositoryAction> {
-        let Some(Running { change, back, .. }) = self
+        let Some(Running {
+            change,
+            back,
+            put,
+            save_asked,
+            ..
+        }) = self
             .refactors
             .running
             .take_if(|running| running.ticket == ticket)
         else {
             return Task::none();
         };
-        let own = change.own.as_ref().map(|own| {
-            let (from, to) = if back {
-                (&own.change.after, &own.change.before)
-            } else {
-                (&own.change.before, &own.change.after)
-            };
-            (from.clone(), self.holds(&own.change, to))
-        });
+        let mut save = save_asked;
+        let mut tasks = Vec::new();
         match result {
             Ok(()) => {
                 let worktree = &self.descriptor.worktree;
                 let paths = change
                     .others
+                    .changes
                     .iter()
                     .map(|file| worktree.join(&file.path))
                     .collect();
                 self.lsp_intents.push(LspIntent::FilesChanged(paths));
-                let save = change.own.as_ref().is_some_and(|own| own.save)
-                    && own.is_some_and(|(_, unedited)| unedited)
-                    && self.is_dirty();
-                self.refactors.notice = if back {
-                    let files = counted_files(change.files());
-                    Some(RefactorNotice::Said {
-                        heading: format!("Undone in {files}"),
-                        detail: change.purpose.undone(),
-                        caret: self.cursor_position(),
-                    })
+                save |= change.own.as_ref().is_some_and(|own| {
+                    own.save && self.holds(&own.change, own.change.sides(back).1)
+                });
+                if back {
+                    self.say_refactor(
+                        format!("Undone in {}", counted_files(change.files())),
+                        change.purpose.undone(),
+                    );
                 } else {
-                    Some(RefactorNotice::Done {
+                    self.refactors.done = Some(Done {
                         change,
                         problem: None,
-                    })
-                };
-                if save {
-                    // As the reader's own save, so that the shell prepares it.
-                    Task::done(RepositoryAction::Save {
-                        card,
-                        overwrite: false,
-                    })
-                } else {
-                    Task::none()
+                    });
                 }
             }
             Err(mut problem) => {
-                match own {
-                    Some((from, true)) => self.put_text(&from),
-                    Some((_, false)) => {
+                if put && let Some(own) = &change.own {
+                    let (from, to) = own.change.sides(back);
+                    if self.holds(&own.change, to) {
+                        self.put_text(from);
+                    } else {
                         problem.push_str(" This file was edited meanwhile and keeps its part.");
                     }
-                    None => {}
                 }
                 if back {
-                    self.refactors.notice = Some(RefactorNotice::Done {
+                    self.refactors.done = Some(Done {
                         change,
                         problem: Some(problem),
                     });
                 } else {
                     self.say_refactor(change.purpose.failed(), problem);
                 }
-                self.markdown_task(card)
+                tasks.push(self.markdown_task(card));
             }
+        }
+        if save && self.is_dirty() {
+            // The shell readied saves before the files were written.
+            tasks.push(self.request_save(card, false));
+        }
+        Task::batch(tasks)
+    }
+
+    /// Undo and Redo in the buffer step over its part of the last change and
+    /// leave the other files: says so, beside the way to take those along.
+    pub(super) fn note_refactor_stepped(&mut self) {
+        let Some(done) = &self.refactors.done else {
+            return;
+        };
+        let back = done
+            .change
+            .own
+            .as_ref()
+            .is_some_and(|own| self.holds(&own.change, &own.change.before));
+        if let Some(done) = &mut self.refactors.done {
+            done.problem = back.then(|| {
+                "Only this file has its old text again. Undo puts the others back too.".into()
+            });
         }
     }
 
@@ -720,15 +993,15 @@ fn read_changes(
     own: &Path,
     files: Vec<crate::lsp::LspFileEdits>,
     purpose: &RefactorPurpose,
-    unsaved: &[PathBuf],
-) -> Result<Arc<[FileChange]>, String> {
+) -> Result<FilesRead, String> {
+    let root = crate::editor::open_read_root(worktree).map_err(|error| error.to_string())?;
     let mut changes: BTreeMap<PathBuf, FileChange> = BTreeMap::new();
     for file in files {
         let relative = within(worktree, &file.path)
             .ok_or_else(|| format!("{} is outside this folder.", file.path.display()))?;
         let name = relative.display().to_string();
         let loaded =
-            crate::editor::load_file(worktree, &relative, crate::editor::PdfTone::Original)
+            crate::editor::load_file_at(&root, &relative, crate::editor::PdfTone::Original)
                 .map_err(|error| format!("{name}: {error}."))?;
         let FileContent::Editable { text, .. } = loaded.content else {
             return Err(format!("{name} isn't a text file that can be edited here."));
@@ -739,8 +1012,8 @@ fn read_changes(
             )
         };
         let edits = crate::lsp::scalar_edits(&text, file.edits).map_err(|_| doesnt_fit())?;
-        if let RefactorPurpose::Rename { old, new } = purpose
-            && !names_replaced(&text, &edits, old, new)
+        if let RefactorPurpose::Rename { old, .. } = purpose
+            && !names_replaced(&text, &edits, old)
         {
             return Err(doesnt_fit());
         }
@@ -759,6 +1032,9 @@ fn read_changes(
             })
         })
         .ok_or_else(doesnt_fit)?;
+        if retained_save::write_protected(&root, &loaded.source) {
+            return Err(format!("{name} is read-only."));
+        }
         // One file under two names would be written twice, the second time
         // over what the first wrote.
         if loaded.source == own
@@ -776,22 +1052,23 @@ fn read_changes(
             return Err(format!("{name} is reached under two names."));
         }
     }
-    let changes: Arc<[FileChange]> = changes
-        .into_values()
-        .filter(|change| change.before != change.after)
-        .collect();
-    refuse_unsaved(worktree, changes.iter().map(|file| &file.path), unsaved)?;
-    Ok(changes)
+    Ok(FilesRead {
+        root: Arc::new(root),
+        changes: changes
+            .into_values()
+            .filter(|change| change.before != change.after)
+            .collect(),
+    })
 }
 
-/// Whether what a rename puts the new name in place of is the old name, in
-/// the file as it is on disk now. A server that hasn't noticed an agent's
-/// change to the file answers with places that hold something else.
-fn names_replaced(text: &str, edits: &[LspTextEdit], old: &str, new: &str) -> bool {
+/// Whether what a rename replaces is the old name, in the file as it is on
+/// disk now. A server that hasn't noticed an agent's change to the file
+/// answers with places that hold something else.
+fn names_replaced(text: &str, edits: &[LspTextEdit], old: &str) -> bool {
     let lines: Vec<&str> = text.split('\n').collect();
     edits
         .iter()
-        .filter(|edit| edit.new_text == new && edit.range.start != edit.range.end)
+        .filter(|edit| edit.range.start != edit.range.end)
         .all(|edit| {
             let (start, end) = (edit.range.start, edit.range.end);
             if start.line != end.line {
@@ -838,47 +1115,138 @@ fn refuse_unsaved<'a>(
     Ok(())
 }
 
-/// Writes every file, or puts back those already written: each only where it
-/// still holds the text it is changed from.
-fn write_changes(worktree: &Path, changes: &[FileChange], back: bool) -> Result<(), String> {
-    let write = |change: &FileChange, back: bool| -> Result<(), String> {
-        let (from, to) = if back {
-            (&change.after, &change.before)
+/// The buffer's file, which is saved once the others are written and so has
+/// to be one a save would take.
+struct OwnFile {
+    root: Arc<crate::fs_safety::Root>,
+    path: PathBuf,
+    /// What the buffer knows the file to hold.
+    hash: blake3::Hash,
+    /// The reader hasn't said to write it although it is read-only.
+    ask: bool,
+}
+
+impl OwnFile {
+    fn check(&self) -> Result<(), String> {
+        let name = self.path.display();
+        if retained_save::content_hash(&self.root, &self.path) != Some(self.hash) {
+            return Err(format!("{name} has changed since."));
+        }
+        if self.ask && retained_save::write_protected(&self.root, &self.path) {
+            return Err(format!("{name} is read-only."));
+        }
+        Ok(())
+    }
+}
+
+impl FileChange {
+    /// The text a step replaces and the one it writes.
+    fn sides(&self, back: bool) -> (&str, &str) {
+        if back {
+            (&self.after, &self.before)
         } else {
-            (&change.before, &change.after)
-        };
+            (&self.before, &self.after)
+        }
+    }
+}
+
+/// Writes the files of a change the way an ordinary save writes one: each
+/// only while it holds the text it is changed from, up to the moment it is
+/// replaced.
+struct Writer {
+    files: FilesRead,
+    own: Option<OwnFile>,
+    window: crate::operation_recovery::Shared,
+    scope: PathBuf,
+    known: Vec<PathBuf>,
+}
+
+impl Writer {
+    /// Writes every file, or puts back those already written.
+    fn write(&self, back: bool) -> Result<(), String> {
+        if let Some(own) = &self.own {
+            own.check()
+                .map_err(|problem| format!("{problem} No other file was changed."))?;
+        }
+        let changes = &self.files.changes;
+        for (index, change) in changes.iter().enumerate() {
+            if let Err(problem) = self.write_one(change, back) {
+                // A write may fail after its text is in place.
+                let landed = retained_save::content_hash(&self.files.root, &change.path)
+                    == Some(blake3::hash(change.sides(back).1.as_bytes()));
+                let written = &changes[..index + usize::from(landed)];
+                return Err(self.put_back(written, back, problem));
+            }
+        }
+        match self.own.as_ref().map_or(Ok(()), OwnFile::check) {
+            Ok(()) => Ok(()),
+            Err(problem) => Err(self.put_back(changes, back, problem)),
+        }
+    }
+
+    fn put_back(&self, written: &[FileChange], back: bool, problem: String) -> String {
+        let stuck: Vec<String> = written
+            .iter()
+            .rev()
+            .filter(|change| self.write_one(change, !back).is_err())
+            .map(|change| change.path.display().to_string())
+            .collect();
+        if stuck.is_empty() {
+            format!("{problem} No other file was changed.")
+        } else {
+            format!(
+                "{problem} These were changed and couldn't be put back: {}.",
+                stuck.join(", ")
+            )
+        }
+    }
+
+    fn write_one(&self, change: &FileChange, back: bool) -> Result<(), String> {
+        use crate::filesystem_recovery_context::FilesystemRecoveryContext;
+        let root = &self.files.root;
         let name = change.path.display();
-        match crate::editor::save_file(
-            worktree,
+        let (from, to) = change.sides(back);
+        if retained_save::write_protected(root, &change.path) {
+            return Err(format!("{name} is read-only."));
+        }
+        // What couldn't be cleaned up after stays in the window's custody, as
+        // after a save.
+        let retain = |authority| {
+            crate::operation_recovery::retain_shared(
+                &self.window,
+                Some(self.scope.clone()),
+                authority,
+            );
+        };
+        let context = FilesystemRecoveryContext::acquire_for_save(root, &change.path, &self.known)
+            .map_err(|error| {
+                if let Some(authority) = error.authority {
+                    retain(authority);
+                }
+                format!("{name}: {}.", error.message)
+            })?;
+        let written = retained_save::save_file_at(
+            root,
             &change.path,
             to,
             blake3::hash(from.as_bytes()),
             false,
-        ) {
+            &context,
+        );
+        let written = retained_save::finish_context(&context, written);
+        let authority = match &written {
+            Ok(outcome) => outcome.recovery_authority(),
+            Err(error) => error.recovery_authority(),
+        };
+        if let Some(authority) = authority {
+            retain(authority.clone());
+        }
+        match written.as_ref().map(|outcome| outcome.outcome()) {
             Ok(SaveOutcome::Saved { .. }) => Ok(()),
             Ok(SaveOutcome::Conflict { .. }) => Err(format!("{name} has changed since.")),
-            Err(error) => Err(format!("{name}: {error}.")),
-        }
-    };
-    for (index, change) in changes.iter().enumerate() {
-        if let Err(problem) = write(change, back) {
-            let stuck: Vec<String> = changes[..index]
-                .iter()
-                .rev()
-                .filter(|written| write(written, !back).is_err())
-                .map(|written| written.path.display().to_string())
-                .collect();
-            return Err(if stuck.is_empty() {
-                format!("{problem} No other file was changed.")
-            } else {
-                format!(
-                    "{problem} These were changed and couldn't be put back: {}.",
-                    stuck.join(", ")
-                )
-            });
+            Err(error) => Err(format!("{name}: {error}")),
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]

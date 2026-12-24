@@ -779,3 +779,142 @@ async fn typed_completion_is_deferred_against_the_version_and_caret() {
     assert!(!state.wants_completion_at(&manager, &runtime, LspDocumentId(2), version, at));
     manager.shutdown();
 }
+
+/// An agent puts a line into a file no document holds open, so the server
+/// offers a fix for the version before. It is told, asked again, and the fix
+/// lands where it belongs.
+#[tokio::test]
+async fn a_fix_that_reaches_a_file_the_server_has_not_read_lands_in_the_right_place() {
+    use crate::lsp::test_support::{
+        handle_of, incremental_capabilities, install_fake, next_matching, rust_language,
+        rust_manager, workspace,
+    };
+    use crate::repository_widget::{
+        RepositoryView,
+        test_support::{finish, isolated_test},
+    };
+    use serde_json::json;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    if isolated_test(
+        "editor_assistance::tests::a_fix_that_reaches_a_file_the_server_has_not_read_lands_in_the_right_place",
+    ) {
+        return;
+    }
+    let (_guard, worktree, file) = workspace();
+    let other = worktree.join("other.rs");
+    std::fs::write(&other, "// theirs\nmain();\n").unwrap();
+    let card = CardId::new();
+    let mut runtime = RepositoryRuntime::new_directory(RepositoryView {
+        project: crate::model::ProjectId::new(),
+        repository: worktree.clone(),
+        worktree: worktree.clone(),
+        selected_file: Some("main.rs".into()),
+        reveal: None,
+    });
+    let task = runtime.open_file(card, "main.rs".into());
+    drop(finish(&mut runtime, task).await);
+    assert!(runtime.configure_save_recovery(Default::default(), vec![worktree.clone()]));
+    drop(runtime.take_lsp_intents());
+
+    let target = url::Url::from_file_path(&other).unwrap().to_string();
+    let line = AtomicU32::new(0);
+    let mut manager = rust_manager();
+    let slot = install_fake(&mut manager, incremental_capabilities(), move |incoming| {
+        let result = match incoming.method.as_str() {
+            "workspace/didChangeWatchedFiles" => {
+                line.store(1, Ordering::SeqCst);
+                return Vec::new();
+            }
+            "textDocument/codeAction" => {
+                json!([{ "title": "Call start", "kind": "quickfix", "data": 1 }])
+            }
+            "codeAction/resolve" => {
+                let line = line.load(Ordering::SeqCst);
+                let mut action = incoming.params.clone();
+                action["edit"] = json!({ "changes": { target.as_str(): [{
+                    "range": {
+                        "start": { "line": line, "character": 0 },
+                        "end": { "line": line, "character": 4 },
+                    },
+                    "newText": "start",
+                }] } });
+                action
+            }
+            _ => return Vec::new(),
+        };
+        vec![json!({ "jsonrpc": "2.0", "id": incoming.id, "result": result })]
+    });
+    let events = manager.events();
+    let doc = LspDocumentId(1);
+    manager.open_for_test(doc, &file, &worktree, rust_language(), 1, "fn main() {}\n");
+    let handle = handle_of(&slot).await;
+    next_matching(&events, |event| match event {
+        LspEvent::Status { status, .. } if status.is_ready() => Some(()),
+        _ => None,
+    })
+    .await;
+    let mut attachment = AttachmentState {
+        document: Some(doc),
+        ..Default::default()
+    };
+    let policy = RuntimeEventPolicy {
+        clear_diagnostics_on_desync: false,
+    };
+
+    drop(attachment.refactor(
+        card,
+        &mut manager,
+        &mut runtime,
+        RefactorAction::ListFixes(None),
+        Vec::new(),
+    ));
+    let mut answers = 0;
+    while std::fs::read_to_string(&other).unwrap() != "// theirs\nstart();\n" {
+        let event = next_matching(&events, |event| match event {
+            LspEvent::CodeActions { .. }
+            | LspEvent::WorkspaceEdit { .. }
+            | LspEvent::RequestFailed { .. } => Some(event.clone()),
+            _ => None,
+        })
+        .await;
+        match attachment.apply_runtime_event(card, &mut manager, event, policy, Some(&mut runtime))
+        {
+            RuntimeEventOutcome::FixesListed => {
+                let task = runtime.update(RepositoryAction::Language {
+                    card,
+                    action: EditorLspAction::Next(true),
+                });
+                drop(finish(&mut runtime, task).await);
+                let (index, list) = runtime.selected_fix().expect("a fix to take");
+                drop(attachment.refactor(
+                    card,
+                    &mut manager,
+                    &mut runtime,
+                    RefactorAction::TakeFix { index, list },
+                    Vec::new(),
+                ));
+            }
+            RuntimeEventOutcome::WorkspaceEdit { edit, purpose } => {
+                answers += 1;
+                assert!(answers <= 3, "the server gave the same answer twice");
+                let task = runtime.apply_workspace_edit(card, edit, purpose, Vec::new());
+                drop(finish(&mut runtime, task).await);
+            }
+            RuntimeEventOutcome::Ignored => {}
+            outcome => panic!("{outcome:?}"),
+        }
+        for intent in runtime.take_lsp_intents() {
+            match intent {
+                LspIntent::FilesChanged(paths) => manager.files_changed(&paths),
+                LspIntent::ConfirmRefactor(purpose) => {
+                    attachment.confirm_refactor(&mut manager, &mut runtime, purpose);
+                }
+                _ => {}
+            }
+        }
+    }
+    // For the version before, for the one it was told of, and the same again.
+    assert_eq!(answers, 3);
+    assert_eq!(handle.entries("textDocument/codeAction").len(), 3);
+    manager.shutdown();
+}

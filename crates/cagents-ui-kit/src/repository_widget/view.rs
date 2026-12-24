@@ -244,11 +244,8 @@ pub(super) fn editor_context_menu(
         entries.push((
             "Rename symbol",
             EditorMenuCommand::Rename(card, lsp_target),
-            if cfg!(target_os = "macos") {
-                named(&[Modifier::Shift], iced::keyboard::key::Named::F6)
-            } else {
-                named(&[], iced::keyboard::key::Named::F2)
-            },
+            // F2 does it too, except where that renames the pane.
+            named(&[Modifier::Shift], iced::keyboard::key::Named::F6),
             !reading,
         ));
         entries.push((
@@ -1891,6 +1888,11 @@ fn refactor_popup(card: CardId, popup: &RefactorPopup) -> Element<'_, Repository
                 .width(320),
             )
         }
+        RefactorPopup::Working(doing) => editor_popup(
+            crate::design::caption(doing.as_str())
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .width(320),
+        ),
         RefactorPopup::Fixes {
             list,
             items,
@@ -1931,15 +1933,13 @@ fn refactor_notice(
 ) -> Option<Element<'_, RepositoryAction>> {
     use crate::ui_controls::button;
     Some(match runtime.refactor_notice()? {
-        RefactorNotice::Said {
-            heading, detail, ..
-        } => notice(
-            Some(heading.as_str()),
-            detail.as_str().into(),
+        RefactorNotice::Said(said) => notice(
+            Some(said.heading.as_str()),
+            said.detail.as_str().into(),
             None,
             Vec::new(),
         ),
-        RefactorNotice::Done { change, problem } => notice(
+        RefactorNotice::Done(Done { change, problem }) => notice(
             None,
             change.purpose.done(change.files()).into(),
             problem.as_deref(),
@@ -2526,11 +2526,7 @@ pub(super) fn editable_document_view<'a>(
         )
     } else {
         let has_completions = !runtime.language.completions.is_empty();
-        // The fix Enter takes, while fixes are listed.
-        let selected_fix = match &runtime.language.refactor {
-            Some(RefactorPopup::Fixes { list, selected, .. }) => Some((*list, *selected)),
-            _ => None,
-        };
+        let selected_fix = runtime.selected_fix();
         let has_choices = has_completions || selected_fix.is_some();
         let popup: Option<Element<'a, RepositoryAction>> = if has_completions {
             let selected = runtime.language.selected;
@@ -2773,15 +2769,11 @@ pub(super) fn editable_document_view<'a>(
                     {
                         Some(EditorLspAction::Diagnostic(!press.modifiers.shift()))
                     }
-                    Key::Named(Named::F2)
-                        if !cfg!(target_os = "macos") && press.modifiers.is_empty() =>
-                    {
+                    Key::Named(Named::F2) if press.modifiers.is_empty() => {
                         Some(EditorLspAction::Refactor(RefactorAction::StartRename(None)))
                     }
-                    // F2 renames the pane there.
                     Key::Named(Named::F6)
-                        if cfg!(target_os = "macos")
-                            && press.modifiers == iced::keyboard::Modifiers::SHIFT =>
+                        if press.modifiers == iced::keyboard::Modifiers::SHIFT =>
                     {
                         Some(EditorLspAction::Refactor(RefactorAction::StartRename(None)))
                     }
@@ -2807,7 +2799,7 @@ pub(super) fn editable_document_view<'a>(
                     }
                     Key::Named(Named::ArrowUp) if has_choices => Some(EditorLspAction::Next(false)),
                     Key::Named(Named::Tab | Named::Enter) if selected_fix.is_some() => selected_fix
-                        .map(|(list, index)| {
+                        .map(|(index, list)| {
                             EditorLspAction::Refactor(RefactorAction::TakeFix { index, list })
                         }),
                     Key::Named(Named::Tab | Named::Enter) if has_completions => {

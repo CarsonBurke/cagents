@@ -1436,6 +1436,12 @@ impl Editor {
                     }
                 }
                 LspIntent::FilesChanged(paths) => self.lsp.files_changed(&paths),
+                LspIntent::ConfirmRefactor(purpose) => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+                        tab.attachment
+                            .confirm_refactor(&mut self.lsp, &mut tab.runtime, purpose);
+                    }
+                }
                 LspIntent::Close => {
                     self.close_document(id);
                     if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)

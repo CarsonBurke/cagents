@@ -299,6 +299,17 @@ impl Cagents {
                     }
                 }
                 LspIntent::FilesChanged(paths) => self.lsp_ui.manager.files_changed(&paths),
+                LspIntent::ConfirmRefactor(purpose) => {
+                    if let Some(state) = self.lsp_ui.contexts.get_mut(&card)
+                        && let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card)
+                    {
+                        state.context.attachment.confirm_refactor(
+                            &mut self.lsp_ui.manager,
+                            runtime,
+                            purpose,
+                        );
+                    }
+                }
                 LspIntent::Close => self.close_lsp_document(card),
             }
         }
@@ -973,6 +984,12 @@ impl Cagents {
         edit: crate::lsp::LspWorkspaceEdit,
         purpose: repository_widget::RefactorPurpose,
     ) -> Task<Message> {
+        if !self.prepare_editor_save(card) {
+            if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
+                runtime.dismiss_editor_results();
+            }
+            return Task::none();
+        }
         let unsaved = self.unsaved_editor_files(card);
         let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) else {
             return Task::none();
@@ -1066,6 +1083,11 @@ impl Cagents {
                 Task::none()
             }
             Action::Refactor(step) => {
+                if matches!(step, repository_widget::RefactorAction::Undo)
+                    && !self.prepare_editor_save(card)
+                {
+                    return Task::none();
+                }
                 let unsaved = self.unsaved_editor_files(card);
                 let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) else {
                     return Task::none();

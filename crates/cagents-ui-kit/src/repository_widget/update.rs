@@ -26,7 +26,9 @@ impl RepositoryRuntime {
         }
         let save_finished = matches!(
             action,
-            RepositoryAction::SaveFinished { .. } | RepositoryAction::RetainedSaveFinished { .. }
+            RepositoryAction::SaveFinished { .. }
+                | RepositoryAction::RetainedSaveFinished { .. }
+                | RepositoryAction::WorkspaceEditWritten { .. }
         );
         let over_diff = self.find_open && self.diff_text_visible();
         let task = self.update_inner(action);
@@ -1255,7 +1257,10 @@ impl RepositoryRuntime {
                 self.language.context_menu_at = None;
                 // Giving the keyboard to the rename field clears the editor's
                 // selection, which isn't the reader leaving the name.
-                let naming = matches!(self.language.refactor, Some(RefactorPopup::Naming { .. }));
+                let naming = matches!(
+                    self.language.refactor,
+                    Some(RefactorPopup::Naming { .. } | RefactorPopup::Working(_))
+                );
                 if !matches!(action, text_editor::Action::Scroll { .. })
                     && !(naming && matches!(action, text_editor::Action::ClearSelection))
                 {
@@ -1325,11 +1330,10 @@ impl RepositoryRuntime {
                     Task::none()
                 }
             }
-            RepositoryAction::WorkspaceEditRead {
-                card,
-                ticket,
-                result,
-            } => self.workspace_edit_read(card, ticket, result),
+            RepositoryAction::WorkspaceEditRead { ticket, result, .. } => {
+                self.workspace_edit_read(ticket, result);
+                Task::none()
+            }
             RepositoryAction::WorkspaceEditWritten {
                 card,
                 ticket,
@@ -1774,8 +1778,16 @@ impl RepositoryRuntime {
                 document.resolve_disk_state();
                 self.update_inner(RepositoryAction::Reload { card })
             }
-            RepositoryAction::Undo { card } => self.step_history(card, false),
-            RepositoryAction::Redo { card } => self.step_history(card, true),
+            RepositoryAction::Undo { card } => {
+                let task = self.step_history(card, false);
+                self.note_refactor_stepped();
+                task
+            }
+            RepositoryAction::Redo { card } => {
+                let task = self.step_history(card, true);
+                self.note_refactor_stepped();
+                task
+            }
             RepositoryAction::BackToFiles { card } => {
                 if self.descriptor.selected_file.is_some() || self.blocks_navigation() {
                     return Task::none();

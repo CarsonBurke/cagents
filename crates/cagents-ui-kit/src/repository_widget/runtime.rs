@@ -4666,7 +4666,8 @@ impl RepositoryRuntime {
     }
 
     pub fn is_saving(&self) -> bool {
-        matches!(&self.document, DocumentState::Editable(document) if document.active_save.is_some())
+        self.refactor_running()
+            || matches!(&self.document, DocumentState::Editable(document) if document.active_save.is_some())
     }
 
     pub fn blocks_navigation(&self) -> bool {

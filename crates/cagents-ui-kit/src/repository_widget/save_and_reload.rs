@@ -76,7 +76,7 @@ impl RepositoryRuntime {
     }
 
     pub(super) fn auto_save_revision(&self) -> Option<u64> {
-        if self.has_editor_recovery() {
+        if self.has_editor_recovery() || self.refactor_running() {
             return None;
         }
         match &self.document {
@@ -218,7 +218,7 @@ impl RepositoryRuntime {
                 if !document.conflict
                     && document.error.is_none()
                     && document.durability_warning().is_none()
-                    && (document.active_save.is_some() || (self.auto_save && document.dirty)))
+                    && (self.is_saving() || (self.auto_save && document.dirty)))
     }
 
     pub fn request_save(&mut self, card: CardId, overwrite: bool) -> Task<RepositoryAction> {
@@ -284,7 +284,7 @@ impl RepositoryRuntime {
         + 'static,
     ) -> Task<RepositoryAction> {
         self.clear_resolved_operation_recovery();
-        if self.has_editor_recovery() {
+        if self.has_editor_recovery() || self.save_follows_refactor() {
             return Task::none();
         }
         if let FileHost::Device(device) = &self.host {

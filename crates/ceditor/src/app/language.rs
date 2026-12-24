@@ -10,7 +10,7 @@ use super::*;
 use cagents_ui_kit::lsp::{
     LocationKind, LspCoordinates, LspLocation, LspStatus, LspTarget, LspTextEdit, shift_range,
 };
-use cagents_ui_kit::repository_widget::EditorLspAction;
+use cagents_ui_kit::repository_widget::{EditorLspAction, RefactorAction};
 use std::collections::BTreeMap;
 
 /// Maximum Unicode scalars kept in a single-line location preview.
@@ -143,11 +143,22 @@ impl Editor {
             RuntimeEventOutcome::WorkspaceEdit { edit, purpose } => {
                 tab.lsp_error = None;
                 // Git is rewriting the files the answer was about.
-                if tab.mutation.is_some_and(MutationKind::rewrites_files) {
+                let rewritten = tab.mutation.is_some_and(MutationKind::rewrites_files);
+                if rewritten || self.saves_held(id) {
+                    let Some(tab) = self.tab_mut(id) else {
+                        return Task::none();
+                    };
+                    tab.runtime.dismiss_editor_results();
                     tab.runtime.say_refactor(
                         purpose.failed(),
                         "Something else is changing these files. Try again when it's done.",
                     );
+                    return Task::none();
+                }
+                if !self.prepare_editor_save(id) {
+                    if let Some(tab) = self.tab_mut(id) {
+                        tab.runtime.dismiss_editor_results();
+                    }
                     return Task::none();
                 }
                 let unsaved = self.unsaved_elsewhere(id);
@@ -249,6 +260,11 @@ impl Editor {
                 Task::none()
             }
             Action::Refactor(step) => {
+                if matches!(step, RefactorAction::Undo)
+                    && (self.saves_held(card) || !self.prepare_editor_save(card))
+                {
+                    return Task::none();
+                }
                 let unsaved = self.unsaved_elsewhere(card);
                 let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == card) else {
                     return Task::none();

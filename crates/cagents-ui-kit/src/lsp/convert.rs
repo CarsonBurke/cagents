@@ -221,8 +221,11 @@ fn convert_workspace_edit(
     let files = files
         .into_iter()
         .filter(|(_, edits)| !edits.is_empty())
-        .map(|(path, edits)| {
+        .map(|(path, mut edits)| {
             let known = own.as_ref() == Some(&path);
+            // The order servers list places in is no part of the answer.
+            // Edits at one place keep theirs, which is what it means there.
+            edits.sort_by_key(|edit| (edit.range.start.line, edit.range.start.character));
             let edits = edits
                 .into_iter()
                 .map(|edit| {
