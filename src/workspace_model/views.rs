@@ -505,6 +505,19 @@ pub(crate) fn managed_pane_matches(agent: &crate::agent_execution::Agent, pane: 
     {
         return true;
     }
+    // A finished run's pane reads its saved transcript, under the proof of
+    // the daemon that opened it. Its agent keeps the proof of the one that ran
+    // it, so the two differ from then on. A reader starts nothing.
+    if matches!(
+        agent.origin,
+        crate::agent_execution::Origin::Automation { .. }
+    ) && let (Some(HostedSession::Chat(original)), HostedSession::Chat(reader)) =
+        (&agent.session, &current)
+        && original.native_continuity.retains_provider()
+        && reader.is_saved_history_projection_of(original)
+    {
+        return true;
+    }
     // A stopped pane retains its managed identity while paging the captured
     // transcript under the successor. This grants display membership only;
     // the agent's execution descriptor and accepted run remain unchanged.
@@ -2240,6 +2253,45 @@ mod managed_display_tests {
         assert!(
             managed_display(&model, &agent).is_none(),
             "live actor lookup always requires its exact live proof"
+        );
+    }
+
+    #[test]
+    fn a_finished_run_read_under_a_later_daemon_is_still_its_agents_pane() {
+        use crate::{agent_execution::HostedSession, chat::NativeContinuity};
+        let (mut agent, mut pane, _) = fixture();
+        agent.origin = Origin::Automation {
+            id: uuid::Uuid::new_v4(),
+        };
+        let retained = NativeContinuity::retained_actor_for(crate::agent::Provider::Claude);
+        let Some(HostedSession::Chat(original)) = agent.session.as_mut() else {
+            unreachable!()
+        };
+        original.native_continuity = retained.clone();
+        let mut reader = original.clone();
+        reader.native_continuity = NativeContinuity::ReconnectOnly;
+        reader.proof.as_mut().unwrap().host_incarnation = HostIncarnation::new("later-daemon");
+        let model = super::super::WorkspaceModel::default();
+        let index = ManagedDisplayIndex::new(&model);
+        let mut shows = |agent: &crate::agent_execution::Agent, session: &crate::chat::Session| {
+            pane.kind = CardKind::Chat(session.clone());
+            index.permits_projection(agent, &pane)
+        };
+        assert!(shows(&agent, &reader));
+
+        let mut live = reader.clone();
+        live.native_continuity = retained;
+        assert!(
+            !shows(&agent, &live),
+            "a later daemon's live conversation is not the run's reader"
+        );
+        let mut other = reader.clone();
+        other.launch.recipe.working_directory = "/different".into();
+        assert!(!shows(&agent, &other));
+        agent.origin = Origin::User;
+        assert!(
+            !shows(&agent, &reader),
+            "only a run's pane is read this way"
         );
     }
 

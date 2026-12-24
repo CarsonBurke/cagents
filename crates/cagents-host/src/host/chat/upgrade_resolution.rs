@@ -190,21 +190,54 @@ enum MissingProvider {
     LeaveStopped,
 }
 
-/// A finished automation run opens as its saved transcript. When that fails,
-/// the window must not take the refusal for leave to resume the conversation:
-/// that starts a provider nobody asked for and marks an unread result read.
-/// `TerminalNotFound` with a retry says the conversation stopped and only the
-/// person starts it again.
-fn finished_run_unopened(source: &Session, failure: ProtocolError) -> ProtocolError {
-    tracing::warn!(session = %source.id, code = ?failure.code, error = %failure.message, "a finished run did not open from its transcript");
-    ProtocolError::new(
-        ProtocolErrorCode::TerminalNotFound,
-        format!(
-            "This run finished, but its transcript could not be opened. {}",
-            failure.message
-        ),
-        true,
-    )
+/// How long a finished run waits for whatever keeps its transcript from
+/// opening right after a restart, such as another window opening it.
+const FINISHED_RUN_WAIT: Duration = Duration::from_secs(2);
+
+/// Opens a finished automation run as its saved transcript. False when
+/// `source` is no such run.
+///
+/// A window takes most refusals for leave to resume the conversation, which
+/// here would start a provider nobody asked for and mark an unread result
+/// read. `TerminalNotFound` with a retry instead says the conversation
+/// stopped, and only the person starts it again.
+fn open_finished_run(host: &SharedHost, source: &Session) -> Result<bool, ProtocolError> {
+    let deadline = Instant::now() + FINISHED_RUN_WAIT;
+    loop {
+        let failure = match super::capacity::restore_automation_history(host, 0, source) {
+            Ok(opened) => return Ok(opened.is_some()),
+            Err(failure) => failure,
+        };
+        let resident = host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .chats
+            .contains_key(&source.id);
+        if resident {
+            return Ok(true);
+        }
+        let finished = super::super::agent_execution::registry(host)
+            .map_err(retryable_unavailable)?
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .stopped_automation_history(source)
+            .map_err(retryable_unavailable)?;
+        if !finished {
+            return Ok(false);
+        }
+        if !failure.retryable || Instant::now() >= deadline {
+            tracing::warn!(chat = %source.id, code = ?failure.code, error = %failure.message, "a finished run did not open from its transcript");
+            return Err(ProtocolError::new(
+                ProtocolErrorCode::TerminalNotFound,
+                format!(
+                    "This run finished, but its transcript could not be opened. {}",
+                    failure.message
+                ),
+                true,
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 fn resolve_with_policy(
@@ -250,11 +283,7 @@ fn resolve_with_policy(
         && crate::upgrade::floor::load().is_ok_and(|ledger| ledger.resume_source(source).is_some())
     {
         super::floor_history::recover(host, source).map_err(unavailable)?;
-    } else if missing
-        && super::capacity::restore_automation_history(host, 0, source)
-            .map_err(|failure| finished_run_unopened(source, failure))?
-            .is_none()
-    {
+    } else if missing && !open_finished_run(host, source)? {
         // Client zero is the existing unattached startup-adoption mode.
         // Resolve must not subscribe this connection before its Attach.
         if let Err(native_error) = super::native_recovery::restore_for_start(host, 0, source) {
