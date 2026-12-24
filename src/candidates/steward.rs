@@ -71,7 +71,7 @@ impl State {
             Self::Queued => "Queued",
             Self::Running => "Running",
             Self::NeedsMe => "Needs you",
-            Self::Done => "Done",
+            Self::Done => "Finished",
             Self::Failed => "Failed",
         }
     }

@@ -433,7 +433,7 @@ mod tests {
             .collect();
         assert_eq!(
             said,
-            ["Running", "Queued 1", "Queued 2", "Needs you", "Done"]
+            ["Running", "Queued 1", "Queued 2", "Needs you", "Finished"]
         );
         assert_eq!(line(&queue, &queue.entries[2]), "Steward: Queued 2");
     }

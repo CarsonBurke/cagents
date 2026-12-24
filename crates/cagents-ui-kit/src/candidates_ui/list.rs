@@ -22,7 +22,7 @@ use super::{
 };
 use crate::{
     agent::Provider,
-    candidates::{Candidate, State as CandidateState, items::ItemRef, steward::Mode},
+    candidates::{Candidate, items::ItemRef, steward::Mode},
     design::{self, space},
     interaction::{RichTip, context_menu_lazy, tooltip},
     model::TerminalId,
@@ -780,11 +780,6 @@ impl<'a> View<'a> {
                 "You have feedback you haven’t sent"
             };
             (words.into(), design::accent_text)
-        } else if matches!(
-            entry.filed.map(|candidate| &candidate.state),
-            Some(CandidateState::Queued { .. })
-        ) {
-            ("Queued for stewarding".into(), design::muted_text)
         } else {
             let filed = row
                 .filed

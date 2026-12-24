@@ -663,10 +663,10 @@ pub const TERMINAL_LINEAGE_PROTOCOL: u16 = 250;
 pub const TERMINAL_ID_BATCH_SIZE: usize = 8;
 /// The refusal of the retired Permission reviewer request.
 pub const RETIRED_PERMISSION_REVIEWER: &str = "The Permission reviewer is an automation now: turn it on or edit it with `cagents automations`";
-/// The refusal of a request to queue a candidate for stewarding, or to finish
-/// that, since the steward queue was removed. Only a window or command from
-/// before that sends one.
-pub const RETIRED_STEWARD_QUEUE: &str = "Candidates are no longer queued for stewarding. Ask an agent to steward the candidate's branch instead";
+/// The refusal of a request to queue a candidate for stewarding as part of the
+/// candidate, or to finish that. Only a window or command from before the
+/// steward queue held any branch or pull request sends one.
+pub const RETIRED_STEWARD_QUEUE: &str = "This window or command is from an older cagents, which can't change the steward queue. Update it, then mark the work again";
 /// The refusal of a retired channel-work request or workspace edit.
 pub const RETIRED_CHANNEL_WORK: &str =
     "Channel work was removed; the Work board (`cagents work`) tracks pull requests";

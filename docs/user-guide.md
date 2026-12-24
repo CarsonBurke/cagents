@@ -1672,12 +1672,12 @@ folder.
 One item is taken at a time unless you raise **At once**, to at most 8. An
 automation for one project takes that project's items before one for every
 project does, and each run uses an account as the automation's other runs would.
-An item's row shows whether it is queued, running, done, failed or needs you:
+An item's row shows whether it is queued, running, finished, failed or needs you:
 because its run asks something, or was cut off and may have left work half done.
 While it waits you can move it or take it off the queue; while an agent works on
 it, stop its run first. The queue is kept when cagents restarts, and no item is
 given to two runs. An item whose pull request merged or closed before its turn is
-marked done without a run. Finished items stay listed for 30 days.
+marked finished without a run. Finished items stay listed for 30 days.
 
 Turning the automation off, or changing it, leaves what waits in the queue. Like
 others that something starts, it can't be run by hand, and only you can set one
