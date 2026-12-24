@@ -898,7 +898,8 @@ impl Cagents {
                 Some(
                     tokio::task::spawn_blocking(move || handle.find(&request))
                         .await
-                        .unwrap_or_else(|error| Err(error.to_string())),
+                        .unwrap_or_else(|error| Err(error.to_string()))
+                        .map(|found| found.map(Box::new)),
                 )
             } else {
                 None
@@ -911,7 +912,7 @@ impl Cagents {
         target: Target,
         epoch: u64,
         ask: whole::Ask,
-        found: Option<Result<Option<chat::find::Found>, String>>,
+        found: Option<Result<Option<Box<chat::find::Found>>, String>>,
     ) -> Task<Message> {
         if let Some(runtime) = self.chat_runtime_mut(target) {
             let current = runtime.find_navigation.search.load(Ordering::Acquire);
@@ -924,8 +925,13 @@ impl Cagents {
                 .find
                 .as_deref()
                 .is_some_and(|query| find::terms(query).len() > 1);
-            let found =
-                found.map(|found| found.map(|found| found.filter(|found| found.words || !several)));
+            let found = found.map(|found| {
+                found.map(|found| {
+                    found
+                        .map(|found| *found)
+                        .filter(|found| found.words || !several)
+                })
+            });
             runtime
                 .find_navigation
                 .whole

@@ -4709,7 +4709,12 @@ fn found_by_the_daemon(
         earlier: Earlier::None,
         words: false,
     };
-    app.handle_chat_ui(Action::FindWhole(target, epoch, ask, Some(Ok(Some(found)))))
+    app.handle_chat_ui(Action::FindWhole(
+        target,
+        epoch,
+        ask,
+        Some(Ok(Some(Box::new(found)))),
+    ))
 }
 
 #[test]

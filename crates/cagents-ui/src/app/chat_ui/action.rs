@@ -599,7 +599,7 @@ pub enum Action {
         Target,
         u64,
         find_navigation::whole::Ask,
-        Option<Result<Option<chat::find::Found>, String>>,
+        Option<Result<Option<Box<chat::find::Found>>, String>>,
     ),
     /// The first and last item on screen, where a search starts from.
     FindFrom(Target, Option<(String, String)>),
