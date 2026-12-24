@@ -242,6 +242,16 @@ class TimelineTest {
             listOf(TimelineRow.Prose(other), TimelineRow.Ended(TurnOutcome.Stopped, 1)),
             conversationTimeline(rows(user("Go"), other), state).drop(1),
         )
+        // One that came after the stop doesn't make it say so twice.
+        assertEquals(
+            listOf(TimelineRow.Prose(other), TimelineRow.Ended(TurnOutcome.Stopped, 1, "You stopped this turn")),
+            conversationTimeline(rows(user("Go"), stopped, other), state).drop(1),
+        )
+        // Nor does an earlier turn's stop say how this one ended.
+        assertEquals(
+            listOf(TimelineRow.Prose(stopped), TimelineRow.Ended(TurnOutcome.Stopped, 1)),
+            conversationTimeline(rows(user("Go"), stopped, user("Again")), state).filterNot { it is TimelineRow.Prompt },
+        )
     }
 
     @Test

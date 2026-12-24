@@ -95,10 +95,15 @@ fun conversationTimeline(rows: List<TranscriptRow>, state: ConversationState): L
         working(out, rows.lastOrNull())?.let { out += TimelineRow.Working(it) }
     }
     val finished = state.finished
-    // The computer marks a stop where it happened; the closing row says it, with its time, instead.
-    val stop = (out.lastOrNull() as? TimelineRow.Prose)?.item?.stopNotice
-        ?.takeIf { !state.busy && finished?.at != null && finished.outcome == TurnOutcome.Stopped }
-    if (stop != null) out.removeAt(out.lastIndex)
+    // The computer marks a stop where it happened, which other notices can follow; the closing row says it, with its
+    // time, instead.
+    val stop = if (!state.busy && finished?.at != null && finished.outcome == TurnOutcome.Stopped) {
+        val lastTurn = out.indexOfLast { it is TimelineRow.Prompt } + 1
+        (lastTurn..out.lastIndex).lastOrNull { (out[it] as? TimelineRow.Prose)?.item?.stopNotice != null }
+            ?.let { (out.removeAt(it) as TimelineRow.Prose).item.stopNotice }
+    } else {
+        null
+    }
     state.error?.takeIf { it.isNotBlank() }?.let { out += TimelineRow.Failure(it) }
     // The computer has already told a failure from a notice, such as a
     // message that wasn't sent, in the outcome; an error standing beside it

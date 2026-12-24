@@ -902,12 +902,16 @@ val ResolvedStart.modelLabel: String
 /** The one of these a chat on [model] runs on: the provider's default where it names none. */
 fun Catalog.current(model: String?): ModelChoice? = models.firstOrNull { it.id == (model ?: DEFAULT_ALIAS) }
 
-/** What a list calls "Default (Opus 5.6)", by the model it stands for. */
+/** What a list calls "Default (Opus 5.6)", by the model it stands for; "Default (recommended)" doesn't say which. */
 private val DEFAULT_OF = Regex("""Default \((.+)\)""", RegexOption.IGNORE_CASE)
+private fun modelName(name: String): String = when (val of = DEFAULT_OF.matchEntire(name)?.groupValues?.get(1)) {
+    null -> name
+    else -> if (of.equals("recommended", ignoreCase = true)) UNNAMED_DEFAULT else of
+}
 
 /** A model's button: its [name], a default's being the model it stands for, and [effort] unless that is its [usual] one. */
 fun modelLabel(name: String, effort: String?, usual: String?, fast: Boolean = false): String =
-    listOfNotNull(DEFAULT_OF.matchEntire(name)?.groupValues?.get(1) ?: name, effort?.takeIf { it.isNotBlank() && it != usual }?.let(::reasoningLabel), "Fast".takeIf { fast }).joinToString(" · ")
+    listOfNotNull(modelName(name), effort?.takeIf { it.isNotBlank() && it != usual }?.let(::reasoningLabel), "Fast".takeIf { fast }).joinToString(" · ")
 
 /** What [this] row's own effort is called: "Default (High)" where the provider says what it is. */
 val ModelRow.defaultReasoningLabel: String

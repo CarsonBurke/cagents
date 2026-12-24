@@ -1020,7 +1020,7 @@ internal fun NewWorkSheet(
                 },
                 model = {
                     if (resolved?.provider != null) {
-                        ModelButton(resolved.provider?.id, resolved.modelLabel, enabled = !agentFixed) { pick(Picking.Model) }
+                        ModelButton(resolved.provider?.id, resolved.modelLabel, enabled = !agentFixed, agent = resolved.provider?.label?.takeIf { resolved.modelRow.unnamed }) { pick(Picking.Model) }
                     }
                 },
                 send = {

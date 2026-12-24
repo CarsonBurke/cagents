@@ -58,6 +58,8 @@ class ConversationChromeTest {
         assertEquals("Opus 5.6", chatModelLabel(named, ConversationState()))
         assertEquals("Opus 5.6", chatModelLabel(named, ConversationState(model = "default")))
         assertEquals("Default model", chatModelLabel(catalog, ConversationState()))
+        val unsaid = catalog.copy(models = listOf(ModelChoice("default", "Default (recommended)")))
+        assertEquals("Default model", chatModelLabel(unsaid, ConversationState()))
         assertNull(chatModelLabel(Catalog(), ConversationState()))
     }
 

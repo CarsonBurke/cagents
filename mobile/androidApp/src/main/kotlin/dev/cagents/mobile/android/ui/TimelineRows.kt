@@ -605,7 +605,7 @@ private fun EndedRow(row: TimelineRow.Ended) {
     val (icon, tint, label) = when (row.outcome) {
         TurnOutcome.Finished -> Triple(Icons.Outlined.Check, LocalStatusColors.current.success, "Finished $`when`")
         TurnOutcome.FinishedWithError -> Triple(Icons.Outlined.ErrorOutline, colors.error, "Finished with error $`when`")
-        TurnOutcome.Stopped -> Triple(Icons.Outlined.StopCircle, timelineInk(), "${row.stop ?: "Stopped"} $`when`")
+        TurnOutcome.Stopped -> Triple(Icons.Outlined.StopCircle, timelineInk(), row.stop?.let { "$it · $`when`" } ?: "Stopped $`when`")
         TurnOutcome.Failed -> Triple(Icons.Outlined.ErrorOutline, colors.error, "Failed $`when`")
         TurnOutcome.Unknown -> Triple(Icons.AutoMirrored.Outlined.HelpOutline, timelineInk(), "Ended $`when` · outcome unknown")
     }
