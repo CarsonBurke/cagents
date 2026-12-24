@@ -1685,6 +1685,7 @@ async fn a_read_from_before_a_save_never_replaces_what_was_saved() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("a.txt"), "before").unwrap();
     let (card, mut runtime) = opened(root.path(), "a.txt").await;
+    assert!(runtime.configure_save_recovery(Default::default(), vec![root.path().to_owned()]));
     let identity = runtime.current_identity(card, "a.txt".into());
     let read = crate::editor::read_file_at(
         root.path(),
