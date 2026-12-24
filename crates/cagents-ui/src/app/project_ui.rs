@@ -329,9 +329,20 @@ impl State {
         target
     }
 
-    /// Answers the question about `worktree`, as the daemon would.
+    /// Lets the open question about a deletion have been up for long enough to
+    /// be answered.
+    #[cfg(test)]
+    pub(super) fn let_deletion_question_be_read(&mut self) {
+        if let Some(dialog) = &mut self.dialog {
+            dialog.opened -= super::branch_ui::DOUBLE_PRESS;
+        }
+    }
+
+    /// Answers the question about `worktree`, as the daemon would, for a person
+    /// who then reads it.
     #[cfg(test)]
     pub(super) fn answer_deletion_check(&mut self, worktree: WorktreeId, answer: Answer) {
+        self.let_deletion_question_be_read();
         let check = self.deletion_checks.ask(worktree);
         self.deletion_checks.answered(worktree, check, answer);
     }
@@ -473,9 +484,17 @@ struct Dialog {
     /// if there is nothing to show first; see
     /// [`Cagents::settle_deletion_press`].
     delete_when_answered: Option<u64>,
+    /// When the question came up.
+    opened: Instant,
 }
 
 impl Dialog {
+    /// Whether a press now can still belong to the double click, or the two
+    /// quick Enters, that opened the question, which nobody has read yet.
+    fn just_opened(&self) -> bool {
+        self.opened.elapsed() < super::branch_ui::DOUBLE_PRESS
+    }
+
     /// `project` knows the pull requests that would lose the branch they merge
     /// into here, so such a branch goes only when the person says so.
     fn deletes_branch(
@@ -2116,6 +2135,9 @@ impl Cagents {
                 let Some(dialog) = &self.project_ui.dialog else {
                     return Task::none();
                 };
+                if dialog.just_opened() {
+                    return Task::none();
+                }
                 let target = dialog.target.clone();
                 // Git here would remove this computer's checkout at that path.
                 if self.refuse_project_elsewhere(target.project) {
@@ -2453,6 +2475,7 @@ impl Cagents {
             changed,
             delete_branch,
             delete_when_answered: None,
+            opened: Instant::now(),
         });
         let focus =
             iced::widget::operation::focus(self.project_dialog_focus()).map(cosmic::Action::App);

@@ -1912,6 +1912,7 @@ fn press_delete_early(app: &mut Cagents, project: ProjectId, worktree: WorktreeI
         command: ProjectCommand::Delete,
     }));
     let check = app.project_ui.deletion_checks.pending(worktree).unwrap();
+    app.project_ui.let_deletion_question_be_read();
     drop(app.handle_project_action(Action::ConfirmDelete));
     assert!(
         !app.project_ui.is_deleting(worktree),
@@ -1979,6 +1980,39 @@ fn a_delete_pressed_during_the_check_goes_ahead_when_nothing_would_be_lost() {
             Some(&app.project_ui.deletions[&first.id].consent),
             answer.consent(false).as_ref()
         );
+    }
+}
+
+/// The second half of the double click, or of the two quick Enters, that opened
+/// the question deletes nothing, whether the check has been answered or not.
+#[test]
+fn a_delete_pressed_as_the_question_opens_is_not_taken_for_an_answer() {
+    for answered_first in [false, true] {
+        let (mut app, _directory, project, [first, _]) = two_worktrees();
+        drop(app.handle_project_action(Action::Command {
+            project_id: project,
+            worktree_id: Some(first.id),
+            command: ProjectCommand::Delete,
+        }));
+        // Ahead of the clock, so that however slowly this runs it is new.
+        app.project_ui.dialog.as_mut().unwrap().opened = Instant::now() + Duration::from_secs(3600);
+        let check = app.project_ui.deletion_checks.pending(first.id).unwrap();
+        if answered_first {
+            drop(answer_to(&mut app, first.id, check, Answer::clean()));
+            drop(app.handle_project_action(Action::ConfirmDelete));
+        } else {
+            drop(app.handle_project_action(Action::ConfirmDelete));
+            drop(answer_to(&mut app, first.id, check, Answer::clean()));
+        }
+        assert!(!app.project_ui.is_deleting(first.id));
+
+        // Read, it is answered as ever.
+        let dialog = app.project_ui.dialog.as_mut().unwrap();
+        assert_eq!(dialog.delete_when_answered, None);
+        dialog.opened = Instant::now();
+        app.project_ui.let_deletion_question_be_read();
+        drop(app.handle_project_action(Action::ConfirmDelete));
+        assert!(app.project_ui.is_deleting(first.id));
     }
 }
 
@@ -2119,6 +2153,7 @@ fn a_delete_pressed_during_the_check_stops_at_unsaved_edits_and_changes() {
     }));
     app.project_ui.dialog.as_mut().unwrap().changed = true;
     let check = app.project_ui.deletion_checks.pending(first.id).unwrap();
+    app.project_ui.let_deletion_question_be_read();
     drop(app.handle_project_action(Action::ConfirmDelete));
     drop(answer_to(&mut app, first.id, check, Answer::clean()));
     assert!(!app.project_ui.is_deleting(first.id));
@@ -2226,6 +2261,7 @@ fn checking_again_lifts_a_blocker_that_ended() {
     app.session = session;
     drop(app.handle_project_action(Action::CheckDeletionAgain));
     assert_eq!(blocker(&app), None);
+    app.project_ui.let_deletion_question_be_read();
     drop(app.handle_project_action(Action::ConfirmDelete));
     assert!(!app.project_ui.is_deleting(first.id), "not reviewed yet");
     app.project_ui
@@ -4203,6 +4239,7 @@ fn a_confirmation_waits_for_the_review_and_carries_it() {
         worktree_id: Some(id),
         command: ProjectCommand::Delete,
     }));
+    app.project_ui.let_deletion_question_be_read();
     drop(app.handle_project_action(Action::ConfirmDelete));
     assert!(!app.project_ui.is_deleting(id), "the review is still due");
 

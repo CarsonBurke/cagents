@@ -875,6 +875,7 @@ mod tests {
         })));
         assert!(app.project_ui.modal_open());
         app.project_devices.assign(project, away());
+        app.project_ui.let_deletion_question_be_read();
         drop(app.update(Message::ProjectUi(project_ui::Action::ConfirmDelete)));
         assert!(refused(&app));
         assert!(!app.project_ui.modal_open());
