@@ -1,6 +1,10 @@
 //! One bounded Find intent, from rendered source matching to mounted geometry.
 use super::*;
-use std::sync::Weak;
+use std::{
+    cell::RefCell,
+    ops::Range,
+    sync::{PoisonError, Weak},
+};
 
 pub(super) mod whole;
 
@@ -37,8 +41,7 @@ pub(super) struct State {
     search: Arc<AtomicU64>,
     pending: Option<Pending>,
     raw: RawState,
-    /// The [`owner`] of the match the reader is at, or zero.
-    marked: Arc<AtomicU64>,
+    marked: Arc<Marked>,
     pub(super) whole: whole::Whole,
     /// Where the reader was before the search first moved them.
     left: Option<scroll::Reading>,
@@ -124,8 +127,10 @@ impl State {
     }
     /// Has the match the reader is at painted apart from the others.
     fn mark(&self) {
-        let current = self.whole.current().map_or(0, |hit| owner(&hit.item));
-        self.marked.store(current, Ordering::Release);
+        match self.whole.current() {
+            Some(hit) => self.marked.go_to(owner(&hit.item), &hit.row),
+            None => self.marked.go_to(0, &Arc::default()),
+        }
     }
     /// Resumes the pending navigation in a frame's time, once however many
     /// ask for it.
@@ -163,6 +168,97 @@ impl State {
             document: self.document.clone(),
             epoch: IntentEpoch(self.clock.load(Ordering::Acquire)),
         }
+    }
+}
+/// The match the reader is at, as text is painted.
+#[derive(Default)]
+struct Marked {
+    /// Its [`owner`], or zero.
+    owner: AtomicU64,
+    /// Changes with either of `words`, and is no other chat's.
+    stamp: AtomicU64,
+    words: Mutex<Words>,
+}
+/// Which words of its item the match's row stands for.
+#[derive(Default)]
+struct Words {
+    row: Arc<whole::Row>,
+    /// The text the reader was brought to and the byte in it, for where the
+    /// row's passage is not found.
+    landed: Option<(u64, usize)>,
+}
+impl Marked {
+    fn go_to(&self, owner: u64, row: &Arc<whole::Row>) {
+        let mut words = self.words.lock().unwrap_or_else(PoisonError::into_inner);
+        let moved = self.owner.swap(owner, Ordering::AcqRel) != owner;
+        if moved {
+            words.landed = None;
+        } else if words.row == *row {
+            return;
+        }
+        words.row = row.clone();
+        self.changed();
+    }
+    fn land(&self, identity: u64, byte: usize) {
+        let mut words = self.words.lock().unwrap_or_else(PoisonError::into_inner);
+        if words.landed.replace((identity, byte)) != Some((identity, byte)) {
+            self.changed();
+        }
+    }
+    fn changed(&self) {
+        static STAMP: AtomicU64 = AtomicU64::new(1);
+        let stamp = STAMP.fetch_add(1, Ordering::Relaxed);
+        self.stamp.store(stamp, Ordering::Release);
+    }
+}
+/// Which of the matches in one drawn text the row the reader is at stands
+/// for, kept until the row, the text or its matches change.
+#[derive(Default)]
+pub(super) struct RowMarks(RefCell<Option<KnownMarks>>);
+struct KnownMarks {
+    stamp: u64,
+    text: Weak<str>,
+    count: usize,
+    marks: Range<usize>,
+}
+impl RowMarks {
+    /// The indexes among `matches` in `text`, which is drawn from `start` of
+    /// the source `identity` names and is of the item Find is at.
+    pub(super) fn of(
+        &self,
+        target: Target,
+        (identity, start): (u64, usize),
+        text: &Arc<str>,
+        matches: &[Range<usize>],
+    ) -> Range<usize> {
+        let Some(context) = highlight_context(target) else {
+            return 0..0;
+        };
+        let stamp = context.marked.stamp.load(Ordering::Acquire);
+        let mut known = self.0.borrow_mut();
+        if let Some(known) = known.as_ref().filter(|known| {
+            known.stamp == stamp
+                && known.count == matches.len()
+                && std::ptr::eq(known.text.as_ptr(), Arc::as_ptr(text))
+        }) {
+            return known.marks.clone();
+        }
+        let words = (context.marked.words.lock()).unwrap_or_else(PoisonError::into_inner);
+        let shown = (words.row.passage.as_ref()).and_then(|passage| passage.among(text, matches));
+        let landed = || {
+            let (_, byte) = words.landed.filter(|(landed, _)| *landed == identity)?;
+            let byte = byte.checked_sub(start)?;
+            let at = matches.partition_point(|place| place.end <= byte);
+            (matches.get(at)?.start <= byte).then_some(at..at + 1)
+        };
+        let marks = shown.or_else(landed).unwrap_or(0..0);
+        *known = Some(KnownMarks {
+            stamp,
+            text: Arc::downgrade(text),
+            count: matches.len(),
+            marks: marks.clone(),
+        });
+        marks
     }
 }
 impl Drop for State {
@@ -255,7 +351,7 @@ pub(super) fn marking(target: Target, owner: u64) -> Option<bool> {
     {
         return None;
     }
-    Some(context.marked.load(Ordering::Acquire) == owner)
+    Some(context.marked.owner.load(Ordering::Acquire) == owner)
 }
 /// The launch whose row holds the report `item`.
 fn report_holder(runtime: &Runtime, item: &str) -> Option<String> {
@@ -998,7 +1094,12 @@ impl Cagents {
         pending.worker_alive = None;
         if epoch == now && intent.current() {
             match hit.and_then(Ready::take).unwrap_or(Err(RawFailure::Worker)) {
-                Ok(hit) => pending.hit = hit,
+                Ok(hit) => {
+                    if let Some(hit) = &hit {
+                        runtime.find_navigation.marked.land(hit.identity, hit.byte);
+                    }
+                    pending.hit = hit;
+                }
                 Err(RawFailure::Canceled) => {
                     pending.hit = None;
                     pending.document = None;
@@ -2595,7 +2696,7 @@ struct HighlightContext {
     clock: Arc<AtomicU64>,
     epoch: u64,
     /// [`State::marked`], read as text is painted.
-    marked: Arc<AtomicU64>,
+    marked: Arc<Marked>,
     render_revision: u64,
     plan: RawOutput,
     tools: Vec<(u64, Weak<str>)>,

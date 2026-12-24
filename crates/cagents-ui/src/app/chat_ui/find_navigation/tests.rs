@@ -1260,6 +1260,7 @@ fn the_match_the_reader_is_at_is_painted_apart_from_the_others() {
         .unwrap()
         .find_navigation
         .marked
+        .owner
         .store(owner("another"), Ordering::Release);
     assert!(!strong(0), "the reader has gone on from it");
     assert!(strong(1));
@@ -1268,6 +1269,39 @@ fn the_match_the_reader_is_at_is_painted_apart_from_the_others() {
         owner("another:native-part:1:layout:0-9:0-0"),
         "every part of a long message reads as one"
     );
+}
+/// Of the matches in one message, the words its row shows are told from the
+/// others, in whichever of its texts they are.
+#[test]
+fn only_the_words_the_row_stands_for_are_marked_as_the_current_ones() {
+    let (mut app, target, _) = runtime("needle");
+    drop(find_for_test(&mut app, target, "needle".into()));
+    let marked = &app.chat_runtime(target).unwrap().find_navigation.marked;
+    let row = |text: &str, mark: Range<usize>| {
+        Arc::new(whole::Row {
+            passage: Some(find::Passage {
+                text: text.to_owned(),
+                marks: vec![mark],
+            }),
+            ..whole::Row::default()
+        })
+    };
+    let text: Arc<str> = "a needle, then the needle, and a needle".into();
+    let matches = [2..8, 19..25, 33..39];
+    let known = RowMarks::default();
+    let strong = |identity| known.of(target, (identity, 100), &text, &matches);
+    marked.go_to(owner("source"), &row("… then the needle, and …", 13..19));
+    assert_eq!(strong(1), 1..2);
+    marked.go_to(owner("source"), &row("… and a needle", 10..16));
+    assert_eq!(strong(1), 2..3, "another row of it");
+
+    // Where its words are drawn in another way, the place it led to counts.
+    marked.go_to(owner("source"), &row("the best needle | a", 9..15));
+    assert_eq!(strong(1), 0..0);
+    marked.land(1, 119);
+    assert_eq!(strong(1), 1..2);
+    marked.land(2, 119);
+    assert_eq!(strong(1), 0..0, "in another text of the message");
 }
 #[test]
 fn two_mounted_common_match_leaves_keep_full_per_leaf_budget_and_refuse_stale_source() {

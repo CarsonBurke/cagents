@@ -60,6 +60,8 @@ pub(super) struct State {
             flow_layout::Projection,
         )>,
     >,
+    /// Which of Find's matches here the row the reader is at stands for.
+    row_marks: find_navigation::RowMarks,
     #[cfg(test)]
     paragraph_builds: std::cell::Cell<usize>,
     pub(super) anchor: usize,
@@ -108,6 +110,7 @@ impl Default for State {
             stand_in: None,
             relayout_stand_in: RelayoutStandIn::default(),
             flow_projection: std::cell::RefCell::new(None),
+            row_marks: find_navigation::RowMarks::default(),
             #[cfg(test)]
             paragraph_builds: std::cell::Cell::new(0),
             anchor: 0,
@@ -1027,19 +1030,39 @@ impl Selectable {
         state.hit(position)
     }
 
-    /// Those of `matches` to draw, and whether Find is at the message or step
-    /// this text belongs to. Read as it is painted, so stepping to another
-    /// match rebuilds nothing.
+    /// Those of `matches`, which are in `text`, to draw, and which of them
+    /// Find is at. Read as it is painted, so stepping to another match
+    /// rebuilds nothing.
     fn marks<'a>(
         &self,
+        state: &State,
+        text: &Arc<str>,
         matches: &'a [std::ops::Range<usize>],
-    ) -> (&'a [std::ops::Range<usize>], bool) {
-        let owner = self.logical.as_ref().and_then(|logical| logical.owner);
-        let Some(owner) = owner.filter(|_| self.find_enabled && !matches.is_empty()) else {
-            return (matches, false);
+    ) -> Matches<'a> {
+        let all = Matches {
+            ranges: matches,
+            current: 0..0,
         };
-        find_navigation::marking(self.target, owner)
-            .map_or((&[], false), |at_match| (matches, at_match))
+        let logical = self.logical.as_ref();
+        let Some((logical, owner)) = logical
+            .and_then(|logical| Some((logical, logical.owner?)))
+            .filter(|_| self.find_enabled && !matches.is_empty())
+        else {
+            return all;
+        };
+        match find_navigation::marking(self.target, owner) {
+            None => Matches::default(),
+            Some(false) => all,
+            Some(true) => Matches {
+                current: state.row_marks.of(
+                    self.target,
+                    (logical.identity, logical.start),
+                    text,
+                    matches,
+                ),
+                ..all
+            },
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1056,7 +1079,7 @@ impl Selectable {
         selection: std::ops::Range<usize>,
         clip_to_bounds: bool,
     ) {
-        let (matches, at_match) = self.marks(matches);
+        let matches = self.marks(state, &prepared.plain, matches);
         let clip = if clip_to_bounds
             && (prepared.bounds.width > layout.bounds().width + 0.5
                 || prepared.bounds.height > layout.bounds().height + 0.5)
@@ -1101,8 +1124,7 @@ impl Selectable {
                     state
                         .shape
                         .map_or(f32::INFINITY, |shape| shape.bounds.width),
-                    matches,
-                    at_match,
+                    &matches,
                     selection,
                     self.size,
                     layout.position(),
@@ -1117,6 +1139,22 @@ impl Selectable {
                 paint(renderer);
             }
         }
+    }
+}
+
+/// The matches to paint in a text, in order, and which of them Find is at.
+#[derive(Clone, Default)]
+pub(super) struct Matches<'a> {
+    pub ranges: &'a [std::ops::Range<usize>],
+    pub current: std::ops::Range<usize>,
+}
+impl<'a> Matches<'a> {
+    /// The matches in the runs that are painted alike, and whether Find is at
+    /// those.
+    pub(super) fn apart(&self) -> [(&'a [std::ops::Range<usize>], bool); 3] {
+        let (before, rest) = self.ranges.split_at(self.current.start);
+        let (current, after) = rest.split_at(self.current.len());
+        [(before, false), (current, true), (after, false)]
     }
 }
 
@@ -1190,8 +1228,7 @@ fn paint_shaped(
     paragraph: &ParagraphBuffer,
     spans: &[Span<'static, markdown::Uri>],
     inlines: Option<&markdown::Inlines>,
-    matches: &[std::ops::Range<usize>],
-    at_match: bool,
+    matches: &Matches<'_>,
     selection: std::ops::Range<usize>,
     size: iced::Pixels,
     shape: Option<Shape>,
@@ -1221,14 +1258,16 @@ fn paint_shaped(
         }
     }
     let formulas = formula_bytes(spans, inlines);
-    paint_find_marks(
-        renderer,
-        theme,
-        paragraph,
-        &whole_formulas(matches, &formulas),
-        translation,
-        at_match,
-    );
+    for (ranges, current) in matches.apart() {
+        paint_find_marks(
+            renderer,
+            theme,
+            paragraph,
+            &whole_formulas(ranges, &formulas),
+            translation,
+            current,
+        );
+    }
     if !selection.is_empty() {
         paint_ranges(
             renderer,
@@ -1712,7 +1751,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             return;
         }
         let paragraph = state.paragraph();
-        let (matches, at_match) = self.marks(&self.matches);
+        let matches = self.marks(state, &self.plain, &self.matches);
         paint_shaped(
             renderer,
             theme,
@@ -1722,8 +1761,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             paragraph,
             &self.spans,
             self.inlines.as_deref(),
-            matches,
-            at_match,
+            &matches,
             state.anchor.min(state.end)..state.anchor.max(state.end),
             self.size,
             state.shape,

@@ -11,6 +11,9 @@ const LEAD: usize = 24;
 const LENGTH: usize = 160;
 /// How far apart, in bytes, words are shown together.
 const CLOSE: usize = 110;
+/// What a passage begins and ends with where there is more.
+const CUT_BEFORE: &str = "… ";
+const CUT_AFTER: &str = " …";
 /// The most words marked in one passage.
 const MARKS: usize = 16;
 /// The most places of each word that are weighed for the passage to show.
@@ -97,6 +100,79 @@ impl Passage {
         });
         self
     }
+    /// Which of `found`, the places in `text` that hold what was looked for,
+    /// lie in this passage, where it is found in `text`. That is a part of
+    /// what the passage was read from, and can begin or end inside it.
+    pub fn among(&self, text: &str, found: &[Range<usize>]) -> Option<Range<usize>> {
+        let start = if self.text.starts_with(CUT_BEFORE) {
+            CUT_BEFORE.len()
+        } else {
+            0
+        };
+        let end = (self.text.strip_suffix(CUT_AFTER))
+            .map_or(self.text.len(), str::len)
+            .max(start);
+        let marks = (self.marks.iter()).filter(|mark| mark.start >= start && mark.end <= end);
+        // How much reads alike, and from where to where in `text`.
+        let mut best: Option<(usize, usize, usize)> = None;
+        for mark in marks {
+            let (before, after) = (&self.text[start..mark.start], &self.text[mark.start..end]);
+            for place in found {
+                let (above, below) = text.split_at_checked(place.start)?;
+                let Some((below, last)) = along(below.char_indices(), after.char_indices()) else {
+                    continue;
+                };
+                let Some((above, first)) =
+                    along(above.char_indices().rev(), before.char_indices().rev())
+                else {
+                    continue;
+                };
+                let alike = above + below;
+                if best.is_none_or(|(most, ..)| alike > most) {
+                    let first = first.unwrap_or(place.start);
+                    best = Some((alike, first, place.start + last.unwrap_or(0)));
+                }
+            }
+        }
+        let (_, first, last) = best?;
+        Some(
+            found.partition_point(|found| found.start < first)
+                ..found.partition_point(|found| found.start <= last),
+        )
+    }
+}
+
+/// How many characters `text` and `passage` share until one of them ends, and
+/// where the last of those is in `text`. `None` where they differ.
+fn along(
+    text: impl Iterator<Item = (usize, char)>,
+    passage: impl Iterator<Item = (usize, char)>,
+) -> Option<(usize, Option<usize>)> {
+    let mut shared = (0, None);
+    for ((at, character), (_, wanted)) in on_one_line(text).zip(on_one_line(passage)) {
+        if character != wanted {
+            return None;
+        }
+        shared = (shared.0 + 1, Some(at));
+    }
+    Some(shared)
+}
+
+/// The characters [`line`] keeps, with one space for any run of them.
+fn on_one_line(
+    characters: impl Iterator<Item = (usize, char)>,
+) -> impl Iterator<Item = (usize, char)> {
+    let mut spaced = false;
+    characters.filter_map(move |(at, character)| {
+        if character.is_whitespace() {
+            (!std::mem::replace(&mut spaced, true)).then_some((at, ' '))
+        } else if takes_room(character) {
+            spaced = false;
+            Some((at, character))
+        } else {
+            None
+        }
+    })
 }
 
 /// Picks the passage to show of an item, from its texts in the order they are
@@ -316,9 +392,9 @@ fn crop(
         end = start + space;
     }
     let shown = line[start..end].trim_end();
-    let before = if cut.0 || start > 0 { "… " } else { "" };
+    let before = if cut.0 || start > 0 { CUT_BEFORE } else { "" };
     let after = if cut.1 || end < line.len() {
-        " …"
+        CUT_AFTER
     } else {
         ""
     };
@@ -332,6 +408,18 @@ fn crop(
     })
 }
 
+/// Whether `character` shows, and turns none of the text around it.
+fn takes_room(character: char) -> bool {
+    !character.is_control()
+        && !matches!(
+            character,
+            WORD_JOINER
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+                | char::REPLACEMENT_CHARACTER
+        )
+}
+
 /// `text` on one line, without what takes no room or turns the text around.
 fn line(text: &str) -> String {
     let mut line = String::with_capacity(text.len());
@@ -341,16 +429,7 @@ fn line(text: &str) -> String {
             line.push(' ');
         }
         let started = line.len();
-        line.extend(word.chars().filter(|character| {
-            !character.is_control()
-                && !matches!(
-                    *character,
-                    WORD_JOINER
-                        | '\u{202a}'..='\u{202e}'
-                        | '\u{2066}'..='\u{2069}'
-                        | char::REPLACEMENT_CHARACTER
-                )
-        }));
+        line.extend(word.chars().filter(|character| takes_room(*character)));
         if line.len() == started {
             line.truncate(before);
         }
@@ -396,6 +475,36 @@ mod tests {
             .iter()
             .map(|mark| &passage.text[mark.clone()])
             .collect()
+    }
+
+    /// The words of a passage are told from the same ones elsewhere in what
+    /// it was read from, in each block that draws some of it.
+    #[test]
+    fn a_passage_is_found_again_in_the_text_it_is_from() {
+        let among = |passage: &Passage, text: &str, query: &str| {
+            let query = Query::prepare(query, &|| true).unwrap();
+            let found = query.highlights(text, 100, &|| true).unwrap().ranges;
+            passage.among(text, &found)
+        };
+        let filler = "and so on ".repeat(40);
+        let text =
+            format!("One needle\u{2060} here.\n{filler}\nAnother  needle there.\n{filler}needle");
+        let first = read(&text, Reading::Written, "needle").unwrap();
+        assert_eq!(among(&first, &text, "needle"), Some(0..1));
+
+        // The words that stand together are the ones shown.
+        let text = format!("The memory. {filler} The linker ran out of memory. {filler} memory");
+        let both = read(&text, Reading::Written, "memory linker").unwrap();
+        assert_eq!(among(&both, &text, "memory linker"), Some(1..3));
+
+        // Each paragraph is drawn by itself.
+        let blocks = ["Memory of **old**", "The linker ran", "No linker here"];
+        let both = read(&blocks.join("\n\n"), Reading::Prose, "memory linker").unwrap();
+        assert_eq!(among(&both, "Memory of old", "memory linker"), Some(0..1));
+        assert_eq!(among(&both, "The linker ran", "memory linker"), Some(0..1));
+        assert_eq!(among(&both, "Some linker ran", "memory linker"), None);
+        assert_eq!(among(&both, "", "memory linker"), None);
+        assert_eq!(among(&Passage::default(), "memory", "memory"), None);
     }
 
     #[test]
