@@ -6,6 +6,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import dev.cagents.mobile.android.ui.ConversationView
 import dev.cagents.mobile.android.ui.DictationSplice
 import dev.cagents.mobile.android.ui.SessionHeading
+import dev.cagents.mobile.android.ui.chatModelLabel
 import dev.cagents.mobile.android.ui.dictationError
 import dev.cagents.mobile.android.ui.headingStatus
 import dev.cagents.mobile.android.ui.heardSoFar
@@ -14,7 +15,9 @@ import dev.cagents.mobile.android.ui.planProgress
 import dev.cagents.mobile.android.ui.subagentsLabel
 import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.protocol.Activity
+import dev.cagents.mobile.protocol.Catalog
 import dev.cagents.mobile.protocol.ConversationState
+import dev.cagents.mobile.protocol.ModelChoice
 import dev.cagents.mobile.protocol.PlanStatus
 import dev.cagents.mobile.protocol.PlanStep
 import dev.cagents.mobile.protocol.Session
@@ -41,6 +44,18 @@ class ConversationChromeTest {
             "Working · 3 subagents working · opus",
             headingStatus("Working", List(3) { subagent("a$it") }, "opus", provider = null),
         )
+    }
+
+    @Test
+    fun theMessageBoxSaysTheModelTheChatIsOn() {
+        val catalog = Catalog(models = listOf(ModelChoice("opus", "Opus 4", listOf("low", "high"), defaultReasoning = "low")))
+        assertEquals("Opus 4", chatModelLabel(catalog, ConversationState(model = "opus"), "Claude Code"))
+        assertEquals("Opus 4 · High", chatModelLabel(catalog, ConversationState(model = "opus", reasoning = "high"), "Claude Code"))
+        // One the computer doesn't list goes by its ID.
+        assertEquals("sonnet", chatModelLabel(catalog, ConversationState(model = "sonnet"), "Claude Code"))
+        // On the default, the agent says what runs.
+        assertEquals("Claude Code", chatModelLabel(catalog, ConversationState(), "Claude Code"))
+        assertNull(chatModelLabel(Catalog(), ConversationState(), "Claude Code"))
     }
 
     @Test

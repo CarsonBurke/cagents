@@ -954,6 +954,7 @@ impl Cagents {
                 self.handle_pull_request_review(card, action)
             }
             Message::Repository(RepositoryAction::ToggleTabFocus { .. }) => self.toggle_tab_focus(),
+            Message::Travel(travel) => self.travel(travel),
             Message::Repository(RepositoryAction::ZoomFont { card, delta }) => {
                 self.dispatch(Message::ZoomFont {
                     card,
@@ -2929,6 +2930,13 @@ impl Cagents {
             Message::AgentAsked { card, ask, workers } => {
                 self.put_in_agents_chat(card, *ask, &workers)
             }
+            Message::ReviewStepFile { card, forward } => {
+                if self.modal_is_open() {
+                    return Task::none();
+                }
+                self.step_review_file(card, forward)
+            }
+            Message::ReviewFinishFile { card } => self.finish_review_file(card),
             Message::ReviewFilePanelToggle { card, collapsed } => {
                 if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
                     pane.file_panel_collapsed = Some(collapsed);

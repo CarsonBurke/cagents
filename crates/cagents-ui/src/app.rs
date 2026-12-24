@@ -82,6 +82,7 @@ mod card_helpers;
 mod card_runtime;
 mod card_views;
 mod chat_activity;
+mod file_navigation;
 mod file_ui;
 #[cfg(any(debug_assertions, feature = "development"))]
 mod fixture_seed;
@@ -648,6 +649,10 @@ pub struct Cagents {
     /// list and performed when the list arrives. One slot: the last press is
     /// the one the user is waiting on.
     pending_panel_open: Option<PendingPanelOpen>,
+    /// Diff panes whose "Save and stage" is waiting on its save.
+    stage_after_save: HashMap<CardId, branch_ui::StageAfterSave>,
+    /// When a diff's header last staged a file and went on to the next.
+    review_advanced: Option<Instant>,
     deferred_navigation: VecDeque<Message>,
     /// What the messages dispatched since the last projection owe it; see
     /// [`Cagents::dispatch`].
@@ -1789,6 +1794,8 @@ impl Application for Cagents {
             preparing_pr_checkouts: HashMap::new(),
             tab_moves_focus: false,
             pending_panel_open: None,
+            stage_after_save: HashMap::new(),
+            review_advanced: None,
             deferred_navigation: VecDeque::new(),
             owed_projection: None,
             attention_scope_changed: false,
@@ -2135,6 +2142,21 @@ impl Application for Cagents {
                 iced::Event::Window(event) => window_geometry_message(&event, event_window),
                 event @ iced::Event::PlatformSpecific(_) => {
                     window_edge_message(&event, event_window)
+                }
+                // What shows the event first may take it, as a page in the
+                // browser does.
+                iced::Event::Mouse(iced::mouse::Event::ButtonPressed(button))
+                    if status == event::Status::Ignored =>
+                {
+                    match button {
+                        iced::mouse::Button::Back => {
+                            Some(Message::Travel(repository_widget::Travel::Back))
+                        }
+                        iced::mouse::Button::Forward => {
+                            Some(Message::Travel(repository_widget::Travel::Forward))
+                        }
+                        _ => None,
+                    }
                 }
                 _ => None,
             }),

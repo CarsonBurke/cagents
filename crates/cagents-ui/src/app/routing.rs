@@ -190,12 +190,15 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::NewBrowser
         | Message::RetryCard(_)
         | Message::FocusAdjacent(_)
+        | Message::Travel(_)
         | Message::FocusProjectSearch
         | Message::ToggleContextInspector
         | Message::ToggleAllInspectors
         | Message::TogglePaneInspector(_)
         | Message::ClosePaneInspector(_)
         | Message::ReviewFilePanelToggle { .. }
+        | Message::ReviewStepFile { .. }
+        | Message::ReviewFinishFile { .. }
         | Message::ReviewFilePanelResize { .. }
         | Message::ReviewFilePanelResizeFinished
         | Message::ContextSection(_)

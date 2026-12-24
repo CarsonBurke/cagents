@@ -2704,7 +2704,9 @@ impl Cagents {
             .is_some_and(|current| current.same_process(&session))
             || agent.console.as_ref().is_some_and(|current| {
                 HostedSession::Terminal(current.clone()).same_process(&session)
-            });
+            })
+            || matches!(&session, HostedSession::Chat(reader)
+                if crate::workspace_model::views::reads_finished_run(agent, reader));
         let saved_matches = match display.pane.as_ref().map(|pane| &pane.kind) {
             Some(CardKind::Chat(current)) => {
                 HostedSession::Chat(current.clone()).same_process(&session)

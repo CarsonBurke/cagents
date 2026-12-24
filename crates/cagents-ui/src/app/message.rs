@@ -14,6 +14,17 @@ pub enum Message {
         card: CardId,
         collapsed: bool,
     },
+    /// A diff pane's header steps to the file after (`forward`) or before
+    /// its own among the changes it belongs to.
+    ReviewStepFile {
+        card: CardId,
+        forward: bool,
+    },
+    /// A diff pane's header stages or unstages its file and goes on to the
+    /// next one.
+    ReviewFinishFile {
+        card: CardId,
+    },
     ReviewFilePanelResize {
         card: CardId,
         width: f32,
@@ -636,6 +647,8 @@ pub enum Message {
         message: String,
     },
     ClipboardReadFailed,
+    /// The mouse's back or forward button, for the editor in front.
+    Travel(repository_widget::Travel),
     #[cfg(target_os = "linux")]
     ClipboardRead {
         card: CardId,

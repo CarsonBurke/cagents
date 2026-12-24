@@ -1802,7 +1802,7 @@ impl Cagents {
         let body = match body {
             Some(body) => Some(body),
             None => open.then(|| match scope {
-                pull_request_ui::WorkScope::Removed(missing) => self.removed_body(&missing),
+                pull_request_ui::WorkScope::Removed(missing) => self.removed_body(card, &missing),
                 pull_request_ui::WorkScope::Focus | pull_request_ui::WorkScope::Worktree { .. } => {
                     iced::widget::Space::new().into()
                 }
@@ -1918,6 +1918,7 @@ impl Cagents {
     /// to commit until the worktree is back.
     pub(super) fn removed_body(
         &self,
+        card: CardId,
         missing: &super::channel_ui::missing_checkout::Missing,
     ) -> Element<'_, Message> {
         let (heading, caption) = missing.explanation();
@@ -1942,7 +1943,7 @@ impl Cagents {
                     "Recreate worktree"
                 })
                 .keep_room_for(["Recreating worktree…"])
-                .id(widget::Id::new("inspector.missing-checkout.recreate"))
+                .id(card_control_id(card, "inspector.missing-checkout.recreate"))
                 .name(if recreating {
                     format!("Recreating {}", missing.label())
                 } else {
