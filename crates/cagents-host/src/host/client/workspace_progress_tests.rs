@@ -18,7 +18,7 @@ fn terminal_inventory_progresses_while_workspace_commit_is_paused() {
 /// workspace is locked while the commit reaches the disk.
 #[test]
 fn workspace_and_inventory_progress_while_an_edit_waits_for_the_disk() {
-    for request in [ClientRequest::List, ClientRequest::WorkspaceModel] {
+    for request in [ClientRequest::List, ClientRequest::ReadWorkspaceModel] {
         other_requests_progress_at(crate::host::model::Pause::BeforeSync, request);
     }
 }
