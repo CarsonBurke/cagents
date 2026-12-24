@@ -33,7 +33,7 @@ pub struct KeptOnFailure(Option<tempfile::TempDir>);
 const KEPT_FAILURES: usize = 8;
 
 /// Marks a directory as a failed test's, so that later failures may remove it.
-/// A directory in use never has it.
+/// It holds the directory's name, so a copy that a person saved doesn't count.
 const KEPT_MARKER: &str = ".cagents-kept-failure";
 
 impl KeptOnFailure {
@@ -82,7 +82,10 @@ impl Drop for KeptOnFailure {
 /// Marks `kept` as a failed test's directory, then removes the oldest marked
 /// ones beside it until `KEPT_FAILURES` remain, `kept` among them.
 fn retire_older_failures(kept: &Path) -> io::Result<()> {
-    fs::write(kept.join(KEPT_MARKER), "")?;
+    let name = kept
+        .file_name()
+        .ok_or_else(|| io::Error::other("the kept directory has no name"))?;
+    fs::write(kept.join(KEPT_MARKER), name.as_bytes())?;
     let parent = kept
         .parent()
         .ok_or_else(|| io::Error::other("the kept directory has no parent"))?;
@@ -102,10 +105,15 @@ fn retire_older_failures(kept: &Path) -> io::Result<()> {
         if !directory.is_dir() || directory.uid() != owner {
             continue;
         }
-        let Ok(marker) = fs::symlink_metadata(path.join(KEPT_MARKER)) else {
+        let marker_path = path.join(KEPT_MARKER);
+        let Ok(marker) = fs::symlink_metadata(&marker_path) else {
             continue;
         };
-        if marker.is_file() && marker.uid() == owner {
+        if marker.is_file()
+            && marker.uid() == owner
+            && fs::read(&marker_path)
+                .is_ok_and(|name| path.file_name().is_some_and(|own| own.as_bytes() == name))
+        {
             older.push(((marker.mtime(), marker.mtime_nsec()), path));
         }
     }
@@ -389,11 +397,17 @@ mod tests {
             assert!(failure.is_err());
             path
         };
+        let first = fail();
+        let saved = fixture.path().join("saved");
+        fs::create_dir(&saved).unwrap();
+        fs::copy(first.join(KEPT_MARKER), saved.join(KEPT_MARKER)).unwrap();
         let failed: Vec<_> = (0..KEPT_FAILURES + 3).map(|_| fail()).collect();
+        assert!(!first.exists());
         assert!(failed.last().unwrap().is_dir());
         let kept = failed.iter().filter(|path| path.exists()).count();
         assert_eq!(kept, KEPT_FAILURES);
         assert!(unrelated.is_dir());
+        assert!(saved.is_dir());
         assert!(running.path().is_dir());
 
         let passed = running.path().to_owned();
