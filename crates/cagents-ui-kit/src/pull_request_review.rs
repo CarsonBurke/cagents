@@ -57,6 +57,8 @@ struct QuestionIds {
     discard_in_composer: widget::Id,
     /// The comment being written beside the code.
     composer: widget::Id,
+    /// The review popover's summary, and what submits it.
+    summary: widget::Id,
     submit: widget::Id,
     /// Review / Finish review, which opens the review popover.
     review: widget::Id,
@@ -80,6 +82,7 @@ impl Default for QuestionIds {
             discard_in_review: widget::Id::unique(),
             discard_in_composer: widget::Id::unique(),
             composer: widget::Id::unique(),
+            summary: widget::Id::unique(),
             submit: widget::Id::unique(),
             review: widget::Id::unique(),
             review_popup: widget::Id::unique(),
