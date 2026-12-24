@@ -12,6 +12,7 @@ import dev.cagents.mobile.protocol.MergeOffer
 import dev.cagents.mobile.protocol.WorkDone
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -19,6 +20,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlin.time.Duration.Companion.seconds
+
+/** How long after a lost answer the computer is known to be away or back. */
+private val CONNECTION_SETTLES = 1.seconds
 
 /**
  * Merging the pull request of [item]: what the person is asked, and the merge
@@ -97,6 +102,8 @@ internal class PullRequestMerge(
             }
             // The sheet asks again by itself once the computer is back.
             _question.value?.takeIf { !seen && it.lost && it.doing == Doing.Unanswered }?.let { lost ->
+                // A connection that just ended may still look live.
+                delay(CONNECTION_SETTLES)
                 live.first { it }
                 askAboutMerge(lost, ask, explain, ::show)
             }

@@ -8,6 +8,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
@@ -15,6 +16,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class PullRequestMergeTest {
@@ -22,13 +24,16 @@ class PullRequestMergeTest {
     private var offer = MergeOffer(seen = "one", number = 12, base = "main", commit = "a", verb = "Merge")
     private var answer = CompletableDeferred<WorkDone>()
     private var sent = 0
+
+    /** The computer can't be asked, which `live` says a moment later. */
+    private var away = false
     private val told = mutableListOf<String>()
 
     private fun TestScope.confirmed(): PullRequestMerge {
         val merge = PullRequestMerge(
             "item", backgroundScope, live,
             take = { sent++; answer.await() },
-            ask = { if (live.value) offer else throw ConnectionLost("Not connected.", unsent = true) },
+            ask = { if (!away) offer else throw ConnectionLost("Not connected.", unsent = true) },
             explain = { it.message.orEmpty() },
             tell = { told += it },
         )
@@ -93,10 +98,13 @@ class PullRequestMergeTest {
     fun `after a lost answer it waits for the computer to say whether it merged`() = runTest {
         val merge = confirmed()
         merge.putAway()
-        live.value = false
+        away = true
         answer.completeExceptionally(ConnectionLost("Lost.", unsent = false))
         runCurrent()
+        live.value = false
+        advanceTimeBy(10.seconds)
         assertEquals(emptyList(), told)
+        away = false
         offer = offer.copy(seen = null, merged = true)
         live.value = true
         runCurrent()

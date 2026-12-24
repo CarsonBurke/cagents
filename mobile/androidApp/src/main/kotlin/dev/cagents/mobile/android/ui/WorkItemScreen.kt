@@ -227,6 +227,11 @@ internal class WorkItemModel(private val vm: MainViewModel, id: String) : ViewMo
     /** Asks the person about merging the commit the page shows. */
     fun openMerge() = merge.open(_reading.value.pullRequest?.range?.substringAfter("..", "")?.ifEmpty { null })
 
+    /** The page is gone: coming back to it later mustn't open the sheet unasked. */
+    override fun onCleared() {
+        merge.open = false
+    }
+
     fun refresh() {
         refresh = true
         item?.let(::follow)
