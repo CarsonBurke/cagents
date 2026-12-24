@@ -57,7 +57,8 @@ impl RepositoryRuntime {
         self.measuring_wrap = None;
         let anchor = self.current_diff_viewport();
         let mut changed = false;
-        for (_, state) in &mut self.diffs {
+        let kept = self.stale_diff.as_mut().map(|kept| &mut kept.state);
+        for state in self.diffs.iter_mut().map(|(_, state)| state).chain(kept) {
             if let DiffState::Ready(_, layout) = state {
                 for mode in [DiffMode::Inline, DiffMode::Split] {
                     if layout.wrapped(mode).is_some() {

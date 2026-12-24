@@ -359,15 +359,17 @@ where
         }
         if let Some(mark) = &mark {
             let length = state.text.plain.len();
+            let place = |byte| {
+                caret_bounds(paragraph, &state.text.plain, byte, bounds.height) + translation
+            };
             if mark.line_end {
                 let size = self.size.unwrap_or_else(|| renderer.default_size());
                 renderer.fill_quad(
                     renderer::Quad {
-                        bounds: Rectangle::new(
-                            bounds.position()
-                                + Vector::new(caret_x(paragraph, &state.text.plain, length), 0.0),
-                            Size::new(size.0 / 2.0, bounds.height),
-                        ),
+                        bounds: Rectangle {
+                            width: size.0 / 2.0,
+                            ..place(length)
+                        },
                         ..Default::default()
                     },
                     crate::design::selection_wash(theme),
@@ -376,11 +378,10 @@ where
             if let Some(caret) = mark.caret {
                 renderer.fill_quad(
                     renderer::Quad {
-                        bounds: Rectangle::new(
-                            bounds.position()
-                                + Vector::new(caret_x(paragraph, &state.text.plain, caret), 0.0),
-                            Size::new(CARET_WIDTH, bounds.height),
-                        ),
+                        bounds: Rectangle {
+                            width: CARET_WIDTH,
+                            ..place(caret)
+                        },
                         ..Default::default()
                     },
                     ink,
@@ -1308,33 +1309,35 @@ pub fn hit(paragraph: &Paragraph, plain: &str, position: Point) -> usize {
     (prefix + cursor.index).min(plain.len())
 }
 
-/// How far along the one line of `paragraph`, shaped from `plain`, the caret
-/// before `byte` stands.
-fn caret_x(paragraph: &Paragraph, plain: &str, byte: usize) -> f32 {
+/// Where the caret before `byte` stands in `paragraph`, shaped from `plain`:
+/// as tall as the one line of a wrapped paragraph it is on, or, without any
+/// text, as `height`.
+fn caret_bounds(paragraph: &Paragraph, plain: &str, byte: usize, height: f32) -> Rectangle {
     let byte = byte.min(plain.len());
-    let mut x = 0.0_f32;
-    let mut found = false;
+    let mut caret = None;
     if let Some(grapheme) = plain
         .get(byte..)
         .and_then(|rest| rest.graphemes(true).next())
     {
         let after = byte..byte + grapheme.len();
         visit_range_bounds(paragraph, std::slice::from_ref(&after), |bounds| {
-            x = bounds.x;
-            found = true;
+            caret = Some((bounds.x, bounds));
         });
     }
-    if !found
+    if caret.is_none()
         && let Some((start, _)) = plain
             .get(..byte)
             .and_then(|before| before.grapheme_indices(true).next_back())
     {
         let before = start..byte;
         visit_range_bounds(paragraph, std::slice::from_ref(&before), |bounds| {
-            x = bounds.x + bounds.width;
+            caret = Some((bounds.x + bounds.width, bounds));
         });
     }
-    x
+    caret.map_or(
+        Rectangle::new(Point::ORIGIN, Size::new(0.0, height)),
+        |(x, line)| Rectangle::new(Point::new(x, line.y), Size::new(0.0, line.height)),
+    )
 }
 
 /// The span whose glyph is under `position`. Unlike iced's `hit_span`, this

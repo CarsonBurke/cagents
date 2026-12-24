@@ -288,10 +288,10 @@ impl RepositoryRuntime {
     }
 
     /// Changes presentation without replacing the open buffer or its edit history.
-    pub fn set_wrap(&mut self, wrap: crate::settings::EditorWrap) {
+    /// A diff that no longer wraps scrolls to where the reader was.
+    pub fn set_wrap(&mut self, wrap: crate::settings::EditorWrap) -> Task<RepositoryAction> {
         self.wrap = wrap;
-        // The scrollable clamps itself to the shorter comparison.
-        drop(self.unwrap_diffs());
+        self.unwrap_diffs()
     }
 
     /// Changes the editor's relative line height without replacing the buffer.

@@ -35,6 +35,8 @@ impl EditorProjectionInputs {
                 | RepositoryAction::ContextMenuAt { .. }
                 | RepositoryAction::ClipboardPasteRead { .. }
                 | RepositoryAction::DiffViewport { .. }
+                | RepositoryAction::MeasureDiffWrap { .. }
+                | RepositoryAction::DiffWrapMeasured { .. }
                 | RepositoryAction::DiskComparisonViewport { .. }
                 | RepositoryAction::EditorFocus { .. }
         )

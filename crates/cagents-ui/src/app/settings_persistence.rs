@@ -919,7 +919,7 @@ impl Cagents {
                     }
                     _ => continue,
                 };
-                runtime.set_wrap(wrap);
+                tasks.push(repository_task(runtime.set_wrap(wrap)));
                 runtime.set_syntax_theme(syntax_theme);
                 // A comparison recoloured in the new palette is requested
                 // again rather than left empty until the next refresh.

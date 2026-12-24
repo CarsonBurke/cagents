@@ -5,6 +5,8 @@ use std::cell::Cell;
 struct Page {
     lines: Vec<Option<&'static str>>,
     folded: Range<usize>,
+    /// How many lines each row wraps onto; one for those past the end.
+    wrapped: Vec<u16>,
     selection: Cell<Option<Selection>>,
 }
 
@@ -13,6 +15,7 @@ impl Page {
         Self {
             lines: lines.to_vec(),
             folded: 0..0,
+            wrapped: Vec::new(),
             selection: Cell::new(None),
         }
     }
@@ -47,7 +50,8 @@ impl Document for Page {
     }
 
     fn extent(&self, row: usize) -> (f32, f32) {
-        (row as f32 * 10.0, 10.0)
+        let height = |row: usize| 10.0 * f32::from(self.wrapped.get(row).copied().unwrap_or(1));
+        ((0..row).map(height).sum(), height(row))
     }
 
     fn selection(&self) -> Option<Selection> {
@@ -167,4 +171,28 @@ fn a_match_scrolls_its_line_no_further_than_it_needs() {
     // Wider than the column: it shows from where it begins.
     assert_eq!(offset_showing(500.0, 1200.0, 400.0), 476.0);
     assert_eq!(offset_showing(0.0, 1200.0, 400.0), 0.0);
+}
+
+/// A page goes as far as the screen shows, however its rows wrap.
+#[test]
+fn a_page_is_as_long_as_the_screen_whatever_its_rows_wrap_onto() {
+    let mut page = Page::new(&[Some("text"); 40]);
+    assert_eq!(page_rows(&page, 0, 0, 100.0, true), 9);
+    assert_eq!(page_rows(&page, 0, 20, 100.0, false), 9);
+    page.wrapped = [1, 4].repeat(20);
+    // The tops of rows 2 and 4 are 50 and 100 down, and 90 is as far as it goes.
+    assert_eq!(page_rows(&page, 0, 0, 100.0, true), 3);
+    assert_eq!(page_rows(&page, 0, 1, 100.0, true), 3);
+    assert_eq!(page_rows(&page, 0, 5, 100.0, false), 3);
+}
+
+/// A row taller than the screen has no place where all of it shows, so it is
+/// left where the reader has it.
+#[test]
+fn a_row_scrolls_into_view_and_a_taller_one_stays_once_there() {
+    assert_eq!(row_scroll(50.0, 10.0, 0.0, 100.0), 0.0);
+    assert_eq!(row_scroll(20.0, 10.0, 50.0, 100.0), -30.0);
+    assert!(row_scroll(200.0, 10.0, 50.0, 100.0) > 60.0 - 0.1);
+    assert_eq!(row_scroll(0.0, 900.0, 300.0, 100.0), 0.0);
+    assert_eq!(row_scroll(500.0, 900.0, 300.0, 100.0), 200.0);
 }

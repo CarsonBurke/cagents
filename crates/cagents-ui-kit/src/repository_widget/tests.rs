@@ -10358,7 +10358,7 @@ fn assert_wrap_reflows(name: &str, steps: &[(crate::settings::EditorWrap, u32)])
 
     for &(wrap, expected_line) in steps {
         let cursor = runtime.cursor_position();
-        runtime.set_wrap(wrap);
+        drop(runtime.set_wrap(wrap));
         assert_eq!(runtime.cursor_position(), cursor);
         drop(runtime.update(RepositoryAction::EditorAction {
             card,
@@ -15421,7 +15421,6 @@ fn wrapping_keeps_the_line_the_reader_is_on() {
     runtime.diff_viewport = ListViewport {
         offset: 30.0 * line_height,
         height: 200.0,
-        ..runtime.diff_viewport
     };
     assert!(!runtime.needs_diff_wrap(300.0), "code is left unwrapped");
 

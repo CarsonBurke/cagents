@@ -493,6 +493,43 @@ fn offset_showing(from: f32, to: f32, width: f32) -> f32 {
         .max(0.0)
 }
 
+/// How far down to scroll for a row `height` tall at `top` to show in the
+/// `room` from `shown`: not at all while it does, or while one that is taller
+/// than the room fills some of it.
+fn row_scroll(top: f32, height: f32, shown: f32, room: f32) -> f32 {
+    let bottom = shown + room - crate::design::SCROLLBAR_GUTTER;
+    if height > bottom - shown && top < bottom && top + height > shown {
+        0.0
+    } else if top < shown || height > bottom - shown {
+        top - shown
+    } else {
+        (top + height - bottom).max(0.0)
+    }
+}
+
+/// How many rows a page of `height` moves from `row`: as far as leaves one
+/// line of what was on screen, by how tall each row on the way is.
+fn page_rows<D: Document + ?Sized>(
+    document: &D,
+    side: Side,
+    row: usize,
+    height: f32,
+    forward: bool,
+) -> usize {
+    let (from, mut line) = document.extent(row);
+    let (mut row, mut rows) = (row, 0);
+    while let Some(next) = next_line(document, side, row, forward) {
+        let (top, tall) = document.extent(next);
+        line = line.min(tall);
+        if (top - from).abs() > height - line {
+            break;
+        }
+        row = next;
+        rows += 1;
+    }
+    rows
+}
+
 struct BodyState {
     identity: u64,
     focused: bool,
@@ -576,7 +613,8 @@ struct FindRow {
     side: Side,
     level: Option<Place>,
     below: Option<Place>,
-    last: Option<Place>,
+    /// The last row whose text ends above the point, and where it starts.
+    last: Option<(Place, f32)>,
 }
 
 impl Operation for FindRow {
@@ -623,7 +661,7 @@ impl Operation for FindRow {
                 self.below = Some(place(0, false));
             }
         } else {
-            self.last = Some(place(text.plain.len(), false));
+            self.last = Some((place(text.plain.len(), false), bounds.y));
         }
     }
 }
@@ -633,7 +671,7 @@ struct FindCaret {
     frame: Frame,
     side: Side,
     at: At,
-    found: Option<Point>,
+    found: Option<Rectangle>,
 }
 
 impl Operation for FindCaret {
@@ -663,10 +701,8 @@ impl Operation for FindCaret {
             && text.row == Some((self.side, self.at.row))
         {
             let bounds = self.frame.bounds(bounds);
-            self.found = Some(Point::new(
-                bounds.x + caret_x(&text.paragraph, &text.plain, self.at.byte),
-                bounds.center_y(),
-            ));
+            let caret = caret_bounds(&text.paragraph, &text.plain, self.at.byte, bounds.height);
+            self.found = Some(caret + (bounds.position() - Point::ORIGIN));
         }
     }
 }
@@ -759,7 +795,15 @@ impl<'a, Message: 'a> Body<'a, Message> {
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, &mut find);
-        let mut place = find.level.or(find.below).or(find.last)?;
+        // Beside a line that wraps, the shorter side has room under its text.
+        let last = find.last.map(|(mut place, top)| {
+            place.level = point.y < top + self.document.extent(place.row).1;
+            place
+        });
+        let mut place = match last {
+            Some(place) if find.level.is_none() && place.level => place,
+            last => find.level.or(find.below).or(last)?,
+        };
         // A drawn line can end in a mark, such as [CRLF], that isn't its text.
         let length = self.document.line(side, place.row)?.len();
         place.byte = place.byte.min(length);
@@ -774,7 +818,7 @@ impl<'a, Message: 'a> Body<'a, Message> {
         renderer: &Renderer,
         side: Side,
         at: At,
-    ) -> Option<Point> {
+    ) -> Option<Rectangle> {
         let mut find = FindCaret {
             frame: Frame::default(),
             side,
@@ -800,7 +844,7 @@ impl<'a, Message: 'a> Body<'a, Message> {
         head.map(|at| {
             Point::new(
                 at.x.clamp(shown.x, shown.x + shown.width),
-                at.y.clamp(shown.y, shown.y + shown.height),
+                at.center_y().clamp(shown.y, shown.y + shown.height),
             )
         })
     }
@@ -842,16 +886,7 @@ impl<'a, Message: 'a> Body<'a, Message> {
         };
         let (top, height) = self.document.extent(selection.head.row);
         let moved = self.scroll(tree, layout, renderer, |shown| {
-            Vector::new(
-                0.0,
-                if top < shown.y {
-                    top - shown.y
-                } else if top + height > shown.y + shown.height - crate::design::SCROLLBAR_GUTTER {
-                    top + height - shown.y - shown.height + crate::design::SCROLLBAR_GUTTER
-                } else {
-                    0.0
-                },
-            )
+            Vector::new(0.0, row_scroll(top, height, shown.y, shown.height))
         });
         let head = self.drawn(tree, layout, renderer, selection.side, selection.head);
         let column = self
@@ -859,9 +894,17 @@ impl<'a, Message: 'a> Body<'a, Message> {
             .iter()
             .find(|column| column.side == selection.side)
             .copied();
-        let (Some(Point { x, .. }), Some(column)) = (head, column) else {
+        let (Some(line), Some(column)) = (head, column) else {
             return false;
         };
+        // The line of a wrapped row the caret is on, which of a row taller
+        // than the screen is all that has to show.
+        let bounds = layout.bounds();
+        let down = row_scroll(line.y - bounds.y, line.height, 0.0, bounds.height);
+        if down != 0.0 {
+            self.scroll(tree, layout, renderer, |_| Vector::new(0.0, down));
+        }
+        let x = line.x;
         let x = x - layout.bounds().x;
         if tree.state.downcast_ref::<BodyState>().reveal_whole {
             let (start, _) = selection.ends();
@@ -1433,14 +1476,22 @@ impl<'a, Message: 'a> Body<'a, Message> {
                 .filter(|_| motion.vertical())
                 .unwrap_or_else(|| column_of(line, selection.head.byte));
             state.column = motion.vertical().then_some(column);
-            let (_, height) = self.document.extent(selection.head.row);
-            let page = (layout.bounds().height / height.max(1.0)) as usize;
+            let page = match motion {
+                Motion::PageUp | Motion::PageDown => page_rows(
+                    &*self.document,
+                    selection.side,
+                    selection.head.row,
+                    layout.bounds().height,
+                    motion.forward(),
+                ),
+                _ => 0,
+            };
             motion.apply(
                 &*self.document,
                 selection.side,
                 selection.head,
                 column,
-                page.saturating_sub(1),
+                page,
             )
         };
         state.reveal = REVEAL_FRAMES;
