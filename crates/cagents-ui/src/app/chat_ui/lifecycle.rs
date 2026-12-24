@@ -3148,7 +3148,8 @@ impl Cagents {
     }
     /// The conversation a close of `card` would stop while it is working, or
     /// while something it left running goes on, and whether that is known.
-    /// This window may be unable to tell: it is still attaching, failed to
+    /// This window may be unable to tell: it is still attaching, lost the
+    /// connection and is getting it back, can't reach the daemon, failed to
     /// attach to a start made elsewhere, or still holds the draft that start
     /// came from.
     pub(in crate::app) fn chat_working_session(&self, card: CardId) -> Option<(TerminalId, bool)> {
@@ -3198,8 +3199,10 @@ impl Cagents {
                     }
                 }
             }
-            // A pane that lost its connection or provider says so already, and
-            // closing is how the reader clears it.
+            _ if self.chat_out_of_reach(card) => false,
+            // A pane whose provider stopped, or whose connection nothing is
+            // bringing back, says so already, and closing is how the reader
+            // clears it.
             Some(CardRuntime::Chat(runtime))
                 if runtime.disconnected
                     || runtime
@@ -3214,6 +3217,15 @@ impl Cagents {
             _ => return None,
         };
         Some((session.id, certain))
+    }
+
+    /// Whether `card`'s agent is held up until the person answers it.
+    pub(in crate::app) fn chat_waits_on_person(&self, card: CardId) -> bool {
+        matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime))
+            if runtime.connected()
+                && runtime
+                    .handle()
+                    .is_some_and(|handle| handle.snapshot().activity().waits_on_user()))
     }
 
     /// What `card`'s agent has going in the background while it does nothing
