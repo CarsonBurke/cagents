@@ -169,8 +169,9 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
   after 300 milliseconds.
 - Deleting a worktree warns about uncommitted files and unsaved editor changes.
   Confirming discards those changes and removes the worktree, while retaining
-  its branch. Primary and locked worktrees cannot be deleted; pending editor
-  saves must finish first.
+  its branch. The primary worktree cannot be deleted, nor one locked with
+  `git worktree lock`; a lock that an interrupted creation left behind is
+  cleared for you. Pending editor saves must finish first.
 - Contextual external-editor icons open the current project, worktree, or file
   in your external editor.
 
@@ -225,7 +226,7 @@ last column.
 | Next / previous review file | `Alt+Down` / `Alt+Up` | `Cmd+Option+Down` / `Cmd+Option+Up` |
 | Next / previous pull request, in the list the open one was opened from | `Alt+PageDown` / `Alt+PageUp` | `Cmd+Option+Shift+PageDown` / `Cmd+Option+Shift+PageUp` |
 | Next unviewed review file | `Alt+Shift+Down` | `Cmd+Option+Shift+Down` |
-| Next / previous changed hunk in a diff | `Alt+J` / `Alt+K` | `Cmd+Option+J` / `Cmd+Option+K` |
+| Next / previous change in a diff, going on to the next file's in a repository pane | `Alt+J` / `Alt+K` | `Cmd+Option+J` / `Cmd+Option+K` |
 | Stage / unstage the open file | `Ctrl+Shift+S` | `Cmd+Shift+S` |
 | Save file | `Ctrl+S` | `Cmd+S` |
 | Make Tab move focus out of file editors, or indent again | `Ctrl+Shift+M` | `Cmd+Ctrl+M` |
@@ -288,6 +289,12 @@ determine which models and permissions are available.
   pane that is out of view.
 - A menu or dialog opened from the keyboard takes it, and gives it back to
   where it was opened from when it closes.
+- **Space** or **Enter** presses the control that has the keyboard. On a pane's
+  tab, **Down** or **Enter** goes into the pane. A page of controls, such as
+  **Pull requests**, **Worktrees** or **Accounts**, then starts on its first
+  one.
+- In the sidebar, **Left** on a channel or worktree goes to its heading. On a
+  project's, another **Left** folds it.
 - **Ctrl+Tab** previews recently used panes. Release **Ctrl** to focus the
   highlighted pane, or press **Escape** to cancel.
 
@@ -434,6 +441,16 @@ is in the list, arrows to the files before and after it, and **Stage file**, or
 there, the button is **Save and stage**. New files come after the changed ones,
 and after the last file the diff stays open. For a file with conflicts the button
 is **Mark resolved**, and in a diff opened from **Staged** it is **Unstage file**.
+
+`Alt+J` and `Alt+K` go to the next and previous change, and past a file's last or
+first change to the file after or before it. With no file open, `Alt+Down` opens
+the first one there is to review.
+
+What you are reading stays where it is while agents work. If one stages or
+commits the change, its diff goes on as **Staged** or **Committed**, on the line
+you were on, and the next file is still the one that followed it. A file opened
+from **Branch** goes on to the branch's new commits. If the change is discarded,
+the pane says **No changes left**.
 
 The Source control, Files and Search views:
 
@@ -1468,6 +1485,15 @@ automation will do, with the settings it was saved with, before confirmation; ch
 pauses future runs until you confirm again. Renaming preserves the existing
 execution settings.
 
+When cagents pauses an automation itself, it says why and what to do next: on
+the automation's page, in its row under **Automations**, in the notification,
+and in `cagents automation list` and `cagents automation show`. The notification
+opens the automation. If a run was cut off or its agent never started, the run's
+own notification says that the automation is paused. Once a stuck run is seen to,
+the page says that nothing holds the automation up any more, and **Enable…**
+carries on. The reason goes away once a later run gets to work. An automation
+that was off already isn't reported as paused.
+
 ### Where an automation's runs appear
 
 Unless an existing channel was explicitly chosen and approved, the first accepted run creates the automation’s own channel, named after the
@@ -1507,10 +1533,11 @@ repeated local minutes run once. Each automation has one active run, and an
 overlapping deadline is skipped rather than queued behind it.
 
 You get a notification on this computer when a scheduled run is skipped, whether
-cagents could not start it in time or the run before it hadn't finished. It opens
+cagents could not start it in time or the run before it hadn't finished. If that
+run was waiting for your answer, the notification and the history say so. It opens
 the automation, whose history says why, and where **Run now** makes up for it.
 A scheduled run that fails before its agent starts, as when its first command
-times out, is told of the same way. There is at most one a day for each
+times out, is told of the same way, as **Scheduled run failed**. There is at most one a day for each
 automation; its history lists every such run. A precheck that says no is not a
 skipped run in this sense, and sends nothing.
 
@@ -1557,7 +1584,9 @@ and pauses the automation, also with a notification.
 
 The automation's directory and account are checked before anything is created
 for a run. If the directory or the account is gone, the run fails without a new
-agent or channel, and the automation is paused until you fix it.
+agent or channel, and the automation is paused until you fix it. Its page says
+which of the two to check. After a folder was moved or replaced, save the
+automation again under **Edit** before you enable it.
 
 A run moves to another account only where the automation's account is **Auto**,
 or one saved before Auto was offered is on your default account, and its project
@@ -1938,9 +1967,14 @@ or run on the account whose usage resets soonest.
 **New command…** and **Manage commands** in the palette open the **Commands**
 view of the Automations pane. There you write a command's name, instructions
 and what it runs on, and choose its agents in order of preference, each
-with its own model, reasoning effort and permissions. **Automatic**
+with its own model, reasoning effort and permissions. The instructions can be
+plain words: the agent is also given the pull request or issue it runs on and
+what you typed for it. To place those yourself, as a slash command needs,
+write a name such as `{{pr.url}}` or `{{input}}`; the editor lists the ones a
+command can use. **Automatic**
 accounts lets the daemon pick the account with the most usage to spare for
 the time left in its window; you can pin it to chosen accounts instead.
+A command's page lists its recent runs; press one to open its agent.
 Commands an agent asks to save wait under **Waiting for approval** until you
 approve or decline them.
 
@@ -2733,7 +2767,9 @@ across native and CLI views automatically.
 - **OMP and Claude** use a stop-and-resume handoff: active work is interrupted,
   the CLI stops, and the chat goes on in the chat view. Returning to
   the terminal interrupts active work and stops the native writer before
-  resuming the CLI, preserving the confirmed Claude permission mode. Unsent drafts,
+  resuming the CLI, preserving the confirmed Claude permission mode. Every chat whose
+  work would stop asks first, whether a turn is running, waiting for your answer,
+  or has left something running in the background. Unsent drafts,
   attachments, and pending commands block the return so they are not lost.
   This is a handoff, not a simultaneous live view: only one side runs at a
   time, and available history depends on the provider. The original launch

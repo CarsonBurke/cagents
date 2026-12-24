@@ -48,6 +48,7 @@ use crate::{
     host::{
         chat::Availability,
         model::{Cause, HeldRun, KeptSettings as Kept, LimitWait, Registry, WaitPhase, WaitsFor},
+        state::LinedUp,
         unfinished::{self, Who},
     },
     model::{AgentId, RunId, TerminalId},
@@ -109,6 +110,10 @@ const TURN_TO_MOVE: Duration = Duration::from_secs(30);
 /// while it was carried out, as one does that was just opened again, or whose
 /// subagents were stopped for the move.
 const TRIES: u8 = 3;
+/// How long the request to go on waits for a window to send what the person
+/// lined up, once nothing else keeps it. One that can't send it, as one whose
+/// person has to act first, doesn't keep the work stopped for good.
+const FOLLOW_UP_FIRST: Duration = Duration::from_secs(5 * 60);
 
 /// What the person is told where they chose an account for a conversation.
 const NOT_OPEN: &str = "This chat isn't open any more. Open it again, then try again.";
@@ -488,7 +493,8 @@ impl Continuations {
 
     /// Whether the person wrote to `chat` since `stop`. That message comes
     /// instead of what was stopped, even while their window can't send it yet.
-    /// One lined up before the stop was to follow the turn, and still does.
+    /// One lined up before the stop goes first too, but only for so long; see
+    /// [`Self::gives_way`].
     fn wrote_since(&self, chat: TerminalId, stop: &Stop) -> bool {
         self.state().wrote_since(chat, stop)
     }
@@ -676,6 +682,10 @@ impl Continuations {
                         Some(u64::MAX)
                     } else if now < sure {
                         Some(sure)
+                    } else if let Some(at) =
+                        self.run_gives_way(host, *chat, held.stopped_ms, now)
+                    {
+                        Some(at)
                     } else if handle.takes_courier() {
                         if !go_on(host, held.run, *chat, chat::CONTINUE_PAST_LIMIT) {
                             due = sooner(due, after(now, RETRY));
@@ -880,16 +890,15 @@ impl Continuations {
         Ok(Verdict::GoesOn)
     }
 
-    /// Whether `chat`, stopped at `stopped_ms`, can go on now. Otherwise when
-    /// to look again: at that time, or at the next edge. `limit` is the one
-    /// its account is known to be at.
+    /// Whether the conversation of `wait`, in `chat`, can go on now. Otherwise
+    /// when to look again: at that time, or at the next edge. `limit` is the
+    /// one its account is known to be at.
     fn ready(
         &self,
-        courier: &mailbox::Handle,
         host: &SharedHost,
+        wait: &LimitWait,
         chat: TerminalId,
         handle: &runtime::Handle,
-        stopped_ms: u64,
         limit: Option<&UsageLimit>,
         now: u64,
     ) -> Result<(), Option<u64>> {
@@ -904,7 +913,7 @@ impl Continuations {
         }
         if !handle.background_subagents().is_empty()
             || handle.background_tasks().is_some_and(|tasks| tasks > 0)
-                && now < after(stopped_ms, BACKGROUND_WORK)
+                && now < after(wait.stopped_ms, BACKGROUND_WORK)
         {
             return Err(Some(after(now, RETRY)));
         }
@@ -912,10 +921,7 @@ impl Continuations {
         // while the account has none there is nothing to let go first.
         let window_waits =
             limit.is_some_and(|limit| chat::failure::account_wide_limit(&limit.summary));
-        if !window_waits
-            && host.held_followups().is_held(chat)
-            && let Some(until) = courier.yields(chat, now)
-        {
+        if !window_waits && let Some(until) = self.gives_way(host, wait.lineage, chat, now) {
             return Err(Some(until));
         }
         Ok(())
@@ -1764,6 +1770,13 @@ impl<'a> Attempt<'a> {
         }
         let ended_commands = original.background_tasks().unwrap_or(0);
         let successor = replacement.id;
+        // A window says again what it holds once it shows the next process,
+        // which it can from before this has it.
+        let followups = self.host.held_followups();
+        let lined_up = followups.lined_up(chat) == LinedUp::Held || followups.expects(chat);
+        if lined_up {
+            followups.expect(successor, PATIENCE + READY);
+        }
         // Mail for the conversation waits for the prompt that carries it on,
         // as it would for the person's own message.
         self.hold_mail(successor);
@@ -1780,6 +1793,9 @@ impl<'a> Attempt<'a> {
                 return *outcome;
             }
         };
+        if lined_up {
+            followups.expect(successor, READY);
+        }
         choice.reservation.bind_chat(successor);
         match registry(self.host) {
             Ok(registry) => {
@@ -2143,6 +2159,14 @@ impl<'a> Attempt<'a> {
             if self.ended() || self.wrote() || handle.turn_generation() != turn {
                 return Ok(After::Over);
             }
+            if !self.begin.pressed
+                && self
+                    .continuations
+                    .gives_way(self.host, self.wait.lineage, started.id, now())
+                    .is_some()
+            {
+                return self.give_way(started, turn, here);
+            }
             if let Some(run) = self.wait.run {
                 if !self.is_current()? {
                     return Ok(After::Look);
@@ -2414,8 +2438,9 @@ fn carry_picked(
             }
             // Someone went on with it, or it was put away.
             After::Over => Ok(withdrawn),
-            // Only an automation's run waits for a slot, and this is none.
-            After::Look | After::Refused | After::Stays | After::Slot => {
+            // Only an automation's run waits for a slot, and this is none. Nor
+            // does what the person chose give way to what they lined up.
+            After::Look | After::Refused | After::Stays | After::Slot | After::Holds => {
                 Err(COULD_NOT_MOVE.into())
             }
         };
@@ -2989,6 +3014,24 @@ pub(in crate::host) fn wrote(host: &SharedHost, chat: TerminalId) -> bool {
     host.services()
         .mailbox()
         .is_some_and(|courier| courier.continuations().write(chat, Turn::of(host, chat)))
+}
+
+/// A window says that it holds what the person wrote for `chat`: from now on
+/// where that is `newly` so, or one message more. Written since a limit stopped
+/// the conversation, that comes instead of its turn.
+pub(in crate::host) fn lined_up(host: &SharedHost, chat: TerminalId, newly: bool) {
+    // A window that shows where the conversation moved to says again what it
+    // held before.
+    if newly && host.held_followups().expects(chat) {
+        return;
+    }
+    // Once the person has the turn go on now, what they line up follows it.
+    let pressed = host.services().mailbox().is_some_and(|courier| {
+        lineage_of(host, chat).is_ok_and(|lineage| courier.continuations().pressed(lineage))
+    });
+    if !pressed {
+        wrote(host, chat);
+    }
 }
 
 /// The provider in `chat` reported `update` of `run` at the end of `turn`, and

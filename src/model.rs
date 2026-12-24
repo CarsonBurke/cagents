@@ -2575,6 +2575,9 @@ pub struct UnsentText {
     /// Pull requests, one for each checkout and branch.
     #[serde(default)]
     pub pull_requests: Vec<UnsentPullRequest>,
+    /// Answers begun to the questions agents ask in chats.
+    #[serde(default)]
+    pub answers: Vec<UnsentAnswer>,
     /// The chat being written over the window, in no channel yet.
     #[serde(default)]
     pub chat: Option<UnsentChat>,
@@ -2592,6 +2595,7 @@ impl UnsentText {
             && self.commits.is_empty()
             && self.device_commits.is_empty()
             && self.pull_requests.is_empty()
+            && self.answers.is_empty()
             && self.chat.is_none()
     }
 }
@@ -2631,6 +2635,18 @@ pub struct UnsentDeviceCommit {
     /// The folder that was open there, the only one it is put back in.
     pub directory: PathBuf,
     pub message: String,
+}
+
+/// An answer a person began to one field of an agent's question and has not
+/// sent. A secret one is never kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsentAnswer {
+    pub chat: TerminalId,
+    pub request: String,
+    pub field: String,
+    /// A digest of what was asked, the only question it is put back to.
+    pub asked: String,
+    pub values: Vec<String>,
 }
 
 /// A pull request a person wrote and has not created.

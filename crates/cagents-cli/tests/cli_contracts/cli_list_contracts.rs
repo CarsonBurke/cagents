@@ -425,6 +425,7 @@ impl Listing {
                         last_state: None,
                         waiting: None,
                         blocked: None,
+                        paused_because: None,
                         visibility: automations::Visibility::Headless,
                         event: None,
                         builtin: None,
@@ -463,6 +464,7 @@ impl Listing {
                         skipped_occurrences: None,
                         account: None,
                         said: None,
+                        stopped_by: None,
                     }]
                 } else {
                     vec![]

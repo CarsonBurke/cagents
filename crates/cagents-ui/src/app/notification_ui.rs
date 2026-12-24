@@ -75,8 +75,8 @@ pub enum Action {
     Failed(String),
 }
 
-/// Unavailable receipts retain the existing historical fallback. A permission
-/// refusal instead explains why this window cannot read the notice.
+/// Why the pause a notice is about couldn't be read: it is no longer kept, or
+/// this window may not read it, which the refusal explains.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LifecycleReadError {
     Unavailable,
@@ -956,7 +956,7 @@ impl Cagents {
     /// list marks the paused ones. The daemon retires the first once the
     /// automation is edited, enabled or removed, and opening the automation in
     /// the list acknowledges them; see [`Self::acknowledge_automation_pauses`].
-    /// Opening a historical receipt doesn't. It retires a failed run once a
+    /// It retires a failed run once a
     /// later one of the same work ends, and seeing the run listed or opening
     /// it acknowledges it; see [`Self::acknowledge_listed_failures`].
     fn refresh_automation_attention(&mut self) {
@@ -1441,38 +1441,14 @@ impl Cagents {
                 {
                     return Task::none();
                 }
-                let result = match result {
-                    Err(LifecycleReadError::Refused(failure)) => {
-                        self.status = Some(failure.into_notice(Raised::Asked));
-                        return self.activate_main_window(None);
-                    }
-                    result => result.map_err(|_| ()),
-                };
-                // What was sent while nothing paused the automation is about
-                // the automation as it is now, such as that it waits for a
-                // sign-in, so that is what opens.
-                if let Ok(page) = &result
-                    && let [event] = page.events.as_slice()
-                    && event.automation == activation.id
-                    && event.sequence == activation.sequence
-                    && event.cause.pause_reason().is_none()
-                {
-                    self.automation_ui.make_way();
-                    let open = self.open_utility_card(CardKind::Automations);
-                    let read = self
-                        .update_automation_ui(crate::automation_ui::Action::Select(activation.id));
-                    return Task::batch([open, read, self.activate_main_window(None)]);
+                if let Err(LifecycleReadError::Refused(failure)) = result {
+                    self.status = Some(failure.into_notice(Raised::Asked));
+                    return self.activate_main_window(None);
                 }
-                if !self.automation_ui.show_lifecycle_receipt(
-                    activation.id,
-                    activation.sequence,
-                    result,
-                ) {
-                    return Task::none();
-                }
-                // Reading a historical receipt is not run attention retirement
-                // or a claim that this system condition still holds now.
-                let open = self.open_utility_card(CardKind::Automations);
+                // Its page says why it is paused, or what it waits for, as it
+                // stands now. A receipt that is gone changes nothing of that.
+                self.automation_ui.make_way();
+                let open = self.open_automation(activation.id);
                 Task::batch([open, self.activate_main_window(None)])
             }
             Action::AutomationRequestsChanged(repository) => {

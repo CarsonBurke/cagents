@@ -1895,7 +1895,7 @@ has since compiled something.
 | Setting | Default | Effect |
 | --- | --- | --- |
 | `CAGENTS_UNIT_STORE` | `1` | `0` compiles everything. `verify` also compiles what the store has, and notes in `unit-store.jsonl` whether the outputs agree. |
-| `CAGENTS_UNIT_STORE_GIB` | `40` | Size at which units used longest ago go; a quarter of it below 80 GiB free. |
+| `CAGENTS_UNIT_STORE_GIB` | `40` | Size at which units of the repository's own crates used longest ago go. Crates from outside it, `vendor/` included, have 10 GiB of their own. Both are a quarter of that below 80 GiB free. |
 
 To turn it off for everyone on the build host, create a file named `off` in the store's
 directory.

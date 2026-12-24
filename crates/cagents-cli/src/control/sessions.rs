@@ -405,7 +405,11 @@ fn format_member_line(member: &Member) -> String {
         .session
         .provider
         .map_or("shell", |provider| provider.executable());
-    let state = member.state_label().unwrap_or("unknown").replace(' ', "_");
+    // A plain shell has no state to name.
+    let state = member
+        .state_label()
+        .map(|state| format!("{}  ", state.replace(' ', "_")))
+        .unwrap_or_default();
     let title = member
         .session
         .title
@@ -429,10 +433,10 @@ fn format_member_line(member: &Member) -> String {
     }
     extras.extend(left_going(member, now_ms()));
     if extras.is_empty() {
-        format!("{short}  {provider}  {state}  {title}")
+        format!("{short}  {provider}  {state}{title}")
     } else {
         format!(
-            "{short}  {provider}  {state}  {title}  [{}]",
+            "{short}  {provider}  {state}{title}  [{}]",
             extras.join(", ")
         )
     }
@@ -475,25 +479,23 @@ fn topology_human(topology: &cagents::agent_execution::topology::Topology) -> St
     if topology.rate_limited_sessions > 0 {
         flags.push(format!("{} limited", topology.rate_limited_sessions));
     }
+    let states = counted(&[
+        (topology.active_sessions, "working", true),
+        (topology.waiting_sessions, "waiting", true),
+        (topology.failed_sessions, "failed", false),
+        (topology.starting_sessions, "starting", false),
+        (topology.stopping_sessions, "stopping", false),
+        (topology.background_sessions, "background", false),
+        (topology.left_running_sessions, "left running", false),
+        (topology.scheduled_sessions, "scheduled", false),
+        (topology.idle_sessions, "idle", true),
+        (topology.unknown_sessions, "unknown", false),
+        (topology.shell_sessions, "shell", false),
+        (topology.exited_sessions, "exited", true),
+    ]);
     let mut lines = vec![format!(
-        "Chats and terminals: {} total ({} working, {} waiting, {}{}{}{} idle, {} exited; {})",
+        "Chats and terminals: {} total ({states}; {})",
         topology.total_sessions,
-        topology.active_sessions,
-        topology.waiting_sessions,
-        match topology.background_sessions {
-            0 => String::new(),
-            count => format!("{count} background, "),
-        },
-        match topology.left_running_sessions {
-            0 => String::new(),
-            count => format!("{count} left running, "),
-        },
-        match topology.scheduled_sessions {
-            0 => String::new(),
-            count => format!("{count} scheduled, "),
-        },
-        topology.idle_sessions,
-        topology.exited_sessions,
         flags.join(", "),
     )];
     for root in &topology.roots {
@@ -516,34 +518,37 @@ fn topology_human(topology: &cagents::agent_execution::topology::Topology) -> St
     lines.join("\n")
 }
 
+/// Each count with its word, leaving out those of none unless they are
+/// `always` said.
+fn counted(states: &[(usize, &str, bool)]) -> String {
+    states
+        .iter()
+        .filter(|(count, _, always)| *always || *count > 0)
+        .map(|(count, word, _)| format!("{count} {word}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn format_scope_summary(rollup: &cagents::agent_execution::topology::ScopeRollup) -> String {
     let mut parts = vec![cagents::control::chats_and_terminals(
         rollup.total_sessions as u64,
     )];
-    let mut states = Vec::new();
-    if rollup.active_sessions > 0 {
-        states.push(format!("{} working", rollup.active_sessions));
-    }
-    if rollup.waiting_sessions > 0 {
-        states.push(format!("{} waiting", rollup.waiting_sessions));
-    }
-    if rollup.background_sessions > 0 {
-        states.push(format!("{} background", rollup.background_sessions));
-    }
-    if rollup.left_running_sessions > 0 {
-        states.push(format!("{} left running", rollup.left_running_sessions));
-    }
-    if rollup.scheduled_sessions > 0 {
-        states.push(format!("{} scheduled", rollup.scheduled_sessions));
-    }
-    if rollup.idle_sessions > 0 {
-        states.push(format!("{} idle", rollup.idle_sessions));
-    }
-    if rollup.exited_sessions > 0 {
-        states.push(format!("{} exited", rollup.exited_sessions));
-    }
+    let states = counted(&[
+        (rollup.active_sessions, "working", false),
+        (rollup.waiting_sessions, "waiting", false),
+        (rollup.failed_sessions, "failed", false),
+        (rollup.starting_sessions, "starting", false),
+        (rollup.stopping_sessions, "stopping", false),
+        (rollup.background_sessions, "background", false),
+        (rollup.left_running_sessions, "left running", false),
+        (rollup.scheduled_sessions, "scheduled", false),
+        (rollup.idle_sessions, "idle", false),
+        (rollup.unknown_sessions, "unknown", false),
+        (rollup.shell_sessions, "shell", false),
+        (rollup.exited_sessions, "exited", false),
+    ]);
     if !states.is_empty() {
-        parts.push(format!("({})", states.join(", ")));
+        parts.push(format!("({states})"));
     }
     if rollup.delegated_agents > 0 {
         parts.push(format!("{} delegated", rollup.delegated_agents));

@@ -264,6 +264,7 @@ internal data class ConversationView(
     val connection: ConnectionState,
     val capabilities: Capabilities,
     val live: Boolean,
+    /** When what is shown of the conversation dates from, once it isn't [live]. */
     val lastHeard: TimeMark?,
     /** The request the lists name for the session, which the decision sheet opens on. */
     val leadingRequest: String? = null,
@@ -291,7 +292,8 @@ internal data class ConversationView(
             val listed = remote.sessions?.firstOrNull { it.id == session }
             return ConversationView(
                 remote.conversations[session], listed?.let(::sessionName), listed?.providerLabel, listed?.directory,
-                remote.connection, Capabilities.of(remote, computer), remote.live, remote.lastHeard,
+                remote.connection, Capabilities.of(remote, computer), remote.live,
+                remote.conversations[session]?.staleSince ?: remote.lastHeard,
                 leadingRequest = listed?.request?.id,
                 provider = listed?.provider,
                 limit = listed?.limit,

@@ -511,15 +511,8 @@ impl Cagents {
                     // daemon's in-memory receipts.
                     self.terminal_recovery
                         .pending_handoffs
-                        .retain(|_, pending| {
-                            pending
-                                .continuity
-                                .live_proof()
-                                .is_none_or(|stored| stored == proof)
-                        });
-                    self.terminal_recovery
-                        .pending_handoffs
-                        .insert(started.session.id, started.session.clone());
+                        .retain(|_, host| host.as_ref().is_none_or(|stored| *stored == proof));
+                    self.terminal_recovery.owe_handoff(&started.session);
                 }
                 self.terminal_recovery.recovery_attempts.remove(&terminal);
                 self.terminal_recovery
@@ -1202,14 +1195,13 @@ impl Cagents {
         let (index, durable_index) = self.pane_insertion_indices_after(source_id);
         let id = card.id;
         let update = match self.workspace.add_card(
-            WorkspaceCard::new(
+            WorkspaceCard::from_saved(
                 id,
                 user_title
                     .as_deref()
                     .unwrap_or_else(|| browser_host::presentation_title(&card.kind, &card.title)),
-                CardWidth::Fraction(card.width_fraction),
-            )
-            .expect("cloned pane has valid width"),
+                card.width_fraction,
+            ),
             index,
             true,
         ) {
