@@ -10289,6 +10289,45 @@ fn an_empty_file_says_whether_it_was_added_or_deleted() {
     }
 }
 
+/// Writing about an empty file in a pull request doesn't hide what became of
+/// it.
+#[test]
+fn an_empty_file_under_discussion_still_says_it_was_added() {
+    use crate::pull_request_review::{
+        Action, discussion_ui::Action as Discuss, test_support as review_support,
+    };
+    use crate::repository::DiffSide;
+    let card = CardId::new();
+    let (mut runtime, _) = diff_runtime(card);
+    let (mut review, _) = review_support::state();
+    drop(review.update(Action::Open(review_support::target(1))));
+    let loaded = review_support::loaded(
+        vec![review_support::entry("a.rs", ChangeKind::Added)],
+        vec![],
+    );
+    let basis = loaded.range.basis();
+    review_support::finish_load(&mut review, loaded);
+    let path = RepoPath::parse("a.rs").unwrap();
+    drop(review.update(Action::SelectFile(path.clone())));
+    drop(runtime.update(RepositoryAction::OpenCommittedFile {
+        card,
+        path,
+        old_path: None,
+        basis,
+    }));
+    show_sides(&mut runtime, DiffSide::Absent, text_side("", false));
+    let says_added = |review| {
+        element_labels(diff_surface(card, &runtime, Some(review)))
+            .iter()
+            .any(|label| label == "Empty file added")
+    };
+    assert!(says_added(&review));
+    let begin = review.review_action(Discuss::BeginFile("a.rs".into()));
+    drop(review.update(begin));
+    assert!(review.has_leading_annotation("a.rs", [0; 2]));
+    assert!(says_added(&review));
+}
+
 /// A file with the same text under another name says which, and calls only a
 /// rename one.
 #[test]

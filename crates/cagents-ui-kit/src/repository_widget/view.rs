@@ -780,11 +780,11 @@ const DIFF_HEADER_ONE_LINE: f32 = 910.0;
 
 /// The comparison whose notes belong beside its controls. Without lines to
 /// show, the pane says it in their place, except in a pull request, where
-/// they can be there for their discussions.
+/// a file that has any keeps them on screen for its discussions.
 fn noted_diff(runtime: &RepositoryRuntime) -> Option<&DiffModel> {
-    runtime
-        .diff_model()
-        .filter(|model| !model.is_empty() || runtime.reviews_pull_request())
+    runtime.diff_model().filter(|model| {
+        !model.is_empty() || (runtime.reviews_pull_request() && model.line_counts != [0; 2])
+    })
 }
 
 /// How many changes in whitespace a comparison leaves out of its counts.
@@ -3141,47 +3141,59 @@ pub(super) fn diff_surface<'a>(
                 },
                 _,
             )) => {
-                // An empty file has no lines for a review to keep on screen,
-                // so what became of it is said unless it is discussed.
-                let review = review.filter(|review| {
-                    model.line_counts != [0; 2]
-                        || runtime
-                            .selected
-                            .as_ref()
-                            .and_then(|file| file.path.to_str())
-                            .is_some_and(|path| review.has_leading_annotation(path, [0; 2]))
-                });
-                diff_model_view(card, runtime, model, old_label, new_label, review)
+                if model.line_counts == [0; 2] {
+                    // An empty file has no line a review could keep on screen.
+                    runtime.diff_page_shown.set(true);
+                    let (title, detail) = same_text_summary(runtime, model, old_label, new_label);
+                    under_discussion(card, runtime, review, |height| {
+                        information_state_height(title, detail, height)
+                    })
+                } else {
+                    diff_model_view(card, runtime, model, old_label, new_label, review)
+                }
             }
             Some(DiffState::Ready(RenderedDiff::NoText(content), _)) => {
-                let leading = review.and_then(|review| {
-                    let path = runtime.selected.as_ref()?.path.to_str()?;
-                    review
-                        .has_leading_annotation(path, [0; 2])
-                        .then_some((review, path))
-                });
-                if let Some((review, path)) = leading {
-                    widget::scrollable(
-                        widget::column::with_children([
-                            review
-                                .leading_annotation(path, [0; 2])
-                                .map(move |action| RepositoryAction::Review { card, action }),
-                            no_text_view_height(content, Length::Shrink),
-                        ])
-                        .width(Length::Fill),
-                    )
-                    .height(Length::Fill)
-                    .width(Length::Fill)
-                    .into()
-                } else {
-                    no_text_view(content)
-                }
+                under_discussion(card, runtime, review, |height| {
+                    no_text_view_height(content, height)
+                })
             }
             Some(DiffState::Ready(RenderedDiff::Error(error), _)) => {
                 information_state("Could not compute diff", error.clone())
             }
         },
     }
+}
+
+/// What stands in for the lines of a file that has none, under the discussion
+/// or the open draft about the whole file if there is one. `page` is given the
+/// height it takes.
+fn under_discussion<'a>(
+    card: CardId,
+    runtime: &'a RepositoryRuntime,
+    review: Option<&'a crate::pull_request_review::State>,
+    page: impl FnOnce(Length) -> Element<'a, RepositoryAction>,
+) -> Element<'a, RepositoryAction> {
+    let discussed = review.and_then(|review| {
+        let path = runtime.selected.as_ref()?.path.to_str()?;
+        review
+            .has_leading_annotation(path, [0; 2])
+            .then_some((review, path))
+    });
+    let Some((review, path)) = discussed else {
+        return page(Length::Fill);
+    };
+    widget::scrollable(
+        widget::column::with_children([
+            review
+                .leading_annotation(path, [0; 2])
+                .map(move |action| RepositoryAction::Review { card, action }),
+            page(Length::Shrink),
+        ])
+        .width(Length::Fill),
+    )
+    .height(Length::Fill)
+    .width(Length::Fill)
+    .into()
 }
 
 /// A comparison with no text rows, reported as the fact it is.
