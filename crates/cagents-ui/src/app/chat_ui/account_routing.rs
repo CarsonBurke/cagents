@@ -1756,21 +1756,19 @@ impl Cagents {
         }
         // Where a project has an account of its own, only that one is left to
         // go to, which the window finds by itself.
-        self.account_held_by(provider, &launch.recipe).is_none()
+        self.account_held_by(&runtime.session).is_none()
     }
 
     /// Whether `runtime`'s conversation stays on its account while that
     /// account is out.
     pub(super) fn chat_holds_account(&self, runtime: &Runtime) -> bool {
-        let launch = &runtime.session.launch;
-        self.account_reach(launch.provider, &launch.recipe) == Reach::Stays
+        self.account_reach(&runtime.session) == Reach::Stays
     }
 
     /// The one account `runtime`'s conversation can go to once its own is
     /// out, where someone chose it for the project.
     pub(super) fn chat_account_limited_to(&self, runtime: &Runtime) -> Option<AccountId> {
-        let launch = &runtime.session.launch;
-        match self.account_reach(launch.provider, &launch.recipe) {
+        match self.account_reach(&runtime.session) {
             Reach::Only(account) => Some(account.id()),
             Reach::Stays | Reach::Anywhere => None,
         }

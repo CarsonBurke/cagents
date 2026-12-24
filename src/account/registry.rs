@@ -563,8 +563,9 @@ impl Registry {
         recorded: Option<Hold>,
     ) -> Hold {
         recorded.unwrap_or_else(|| {
-            // Launched before cagents kept this. Only the reader's default
-            // can be told from an account picked for the conversation.
+            // An agent whose launch doesn't say, such as an automation's.
+            // Only the reader's default can be told from an account settled
+            // for it.
             if !self.automatic(provider) && account.is_some_and(|account| self.is_default(account))
             {
                 Hold::Preferred

@@ -3594,8 +3594,7 @@ impl Cagents {
     /// The accounts the composer of `runtime`'s chat shows. Its ring makes
     /// way while the line above the composer says the account is out.
     pub(super) fn composer_accounts(&self, runtime: &Runtime) -> Option<ChatAccounts<'_>> {
-        let launch = &runtime.session.launch;
-        let mut accounts = self.chat_accounts(launch.provider, &launch.recipe)?;
+        let mut accounts = self.session_accounts(&runtime.session)?;
         if runtime.said_out_of_usage().is_some() {
             accounts.gauge = accounts.gauge.filter(|gauge| !gauge.out);
         }
