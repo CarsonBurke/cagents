@@ -6,7 +6,7 @@
 //! and what the view mounts; anchors that outlive a layout are kept in model
 //! rows so that expanding a fold, or rebuilding the model, cannot move them.
 
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 use super::FoldExpansion;
 use crate::diff_view::{DiffMode, DiffModel};
@@ -17,6 +17,8 @@ pub(super) struct RowOffsets {
     line_height: f32,
     leading: f32,
     annotations: std::collections::BTreeMap<usize, f32>,
+    /// The lines a wrapped row takes beyond its first.
+    wrapped: std::collections::BTreeMap<usize, u16>,
     offsets: Vec<f64>,
 }
 
@@ -44,6 +46,7 @@ impl RowOffsets {
             line_height,
             leading: 0.0,
             annotations: Default::default(),
+            wrapped: Default::default(),
             offsets: Vec::new(),
         }
     }
@@ -75,6 +78,18 @@ impl RowOffsets {
             return self.line_height;
         }
         (self.position(row + 1) - self.position(row)) as f32
+    }
+
+    /// How many lines the code of display row `row` takes.
+    pub fn lines(&self, row: usize) -> u16 {
+        self.wrapped
+            .get(&row)
+            .map_or(1, |extra| extra.saturating_add(1))
+    }
+
+    /// The height of row `row`'s code, without the annotation under it.
+    pub fn code_height(&self, row: usize) -> f32 {
+        self.line_height * f32::from(self.lines(row))
     }
 
     pub fn total_height(&self) -> f32 {
@@ -159,27 +174,74 @@ impl RowOffsets {
         if self.leading == leading && self.annotations == extra {
             return false;
         }
-        let offsets = if extra.is_empty() {
-            Vec::new()
-        } else {
-            let mut offsets = Vec::with_capacity(self.rows + 1);
-            let mut sum = f64::from(leading);
-            offsets.push(sum);
-            let mut extra = extra.iter().peekable();
-            for row in 0..self.rows {
-                sum += f64::from(self.line_height);
-                if extra.peek().is_some_and(|(index, _)| **index == row) {
-                    sum += f64::from(*extra.next().expect("measured row").1);
-                }
-                offsets.push(sum);
-            }
-            offsets
-        };
         self.leading = leading;
         self.annotations = extra;
-        self.offsets = offsets;
+        self.place();
         true
     }
+
+    /// Replaces the lines rows take beyond their first.
+    fn wrap(&mut self, wrapped: std::collections::BTreeMap<usize, u16>) {
+        self.wrapped = wrapped;
+        self.place();
+    }
+
+    fn place(&mut self) {
+        self.offsets.clear();
+        if self.annotations.is_empty() && self.wrapped.is_empty() {
+            return;
+        }
+        self.offsets.reserve(self.rows + 1);
+        let line_height = f64::from(self.line_height);
+        let mut sum = f64::from(self.leading);
+        self.offsets.push(sum);
+        let mut annotations = self.annotations.iter().peekable();
+        let mut wrapped = self.wrapped.iter().peekable();
+        for row in 0..self.rows {
+            sum += line_height;
+            if let Some((_, extra)) = wrapped.next_if(|(index, _)| **index == row) {
+                sum += line_height * f64::from(*extra);
+            }
+            if let Some((_, extra)) = annotations.next_if(|(index, _)| **index == row) {
+                sum += f64::from(*extra);
+            }
+            self.offsets.push(sum);
+        }
+    }
+}
+
+/// What a comparison's wrapping was measured for. Text drawn for another key
+/// can break elsewhere.
+#[derive(Debug, Clone)]
+pub(super) struct WrapKey {
+    pub model: Arc<DiffModel>,
+    pub mode: DiffMode,
+    pub width: f32,
+    pub size: f32,
+    pub font: cosmic::iced::Font,
+    pub dark: bool,
+}
+
+impl PartialEq for WrapKey {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.model, &other.model)
+            && self.mode == other.mode
+            && self.width == other.width
+            && self.size == other.size
+            && self.font == other.font
+            && self.dark == other.dark
+    }
+}
+
+/// Where a layout's lines wrap: the width the code is drawn at, and the model
+/// rows that take more than one line there, with how many more.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Wrapped {
+    pub width: f32,
+    pub rows: Vec<(usize, u16)>,
+    /// `None` for rows carried over from an earlier comparison, until they
+    /// are measured themselves.
+    pub key: Option<WrapKey>,
 }
 
 pub(super) use crate::diff_view::{FOLD_CONTEXT, FOLD_MIN_HIDDEN};
@@ -473,6 +535,7 @@ pub(super) struct DiffLayout {
     reveals: FoldReveals,
     folded: [FoldedRows; 2],
     offsets: [RowOffsets; 2],
+    wrapped: [Option<Wrapped>; 2],
     row_height: f32,
 }
 
@@ -495,8 +558,64 @@ impl DiffLayout {
             reveals,
             folded,
             offsets,
+            wrapped: [None, None],
             row_height,
         }
+    }
+
+    /// Where long lines wrap in `mode`, once that was measured.
+    pub fn wrapped(&self, mode: DiffMode) -> Option<&Wrapped> {
+        self.wrapped[layout_index(mode)].as_ref()
+    }
+
+    /// Lays `mode` out with `wrapped`, or one line to a row without it.
+    pub fn set_wrapped(&mut self, mode: DiffMode, wrapped: Option<Wrapped>) {
+        self.wrapped[layout_index(mode)] = wrapped;
+        self.place_wrapped(layout_index(mode));
+    }
+
+    /// Keeps the wrapping of the lines `previous` also has, so a comparison
+    /// read again doesn't unwrap until it is measured.
+    pub fn carry_wrapping(&mut self, model: &DiffModel, previous: (&DiffModel, &DiffLayout)) {
+        let (previous_model, previous) = previous;
+        for mode in [DiffMode::Inline, DiffMode::Split] {
+            let Some(wrapped) = previous.wrapped(mode) else {
+                continue;
+            };
+            let lines: std::collections::HashMap<_, _> = wrapped
+                .rows
+                .iter()
+                .map(|(row, extra)| (previous_model.row_texts(mode, *row), *extra))
+                .collect();
+            let rows = if lines.is_empty() {
+                Vec::new()
+            } else {
+                (0..model.row_count(mode))
+                    .filter_map(|row| Some((row, *lines.get(&model.row_texts(mode, row))?)))
+                    .collect()
+            };
+            self.set_wrapped(
+                mode,
+                Some(Wrapped {
+                    width: wrapped.width,
+                    rows,
+                    key: None,
+                }),
+            );
+        }
+    }
+
+    fn place_wrapped(&mut self, index: usize) {
+        let folded = &self.folded[index];
+        let rows = self.wrapped[index]
+            .iter()
+            .flat_map(|wrapped| &wrapped.rows)
+            .filter_map(|(row, extra)| {
+                let display = folded.display(*row);
+                matches!(folded.row(display), DisplayRow::Code(_)).then_some((display, *extra))
+            })
+            .collect();
+        self.offsets[index].wrap(rows);
     }
 
     fn fold(model: Option<&DiffModel>, mode: DiffMode, reveals: &FoldReveals) -> FoldedRows {
@@ -527,6 +646,7 @@ impl DiffLayout {
             let folded = Self::fold(Some(model), mode, &self.reveals);
             self.offsets[layout_index(mode)] = RowOffsets::uniform(folded.len(), self.row_height);
             self.folded[layout_index(mode)] = folded;
+            self.place_wrapped(layout_index(mode));
         }
     }
 
@@ -546,6 +666,9 @@ impl DiffLayout {
             let leading = offsets.leading_height();
             *offsets = RowOffsets::uniform(folded.len(), height);
             offsets.annotate(leading, &annotations);
+        }
+        for index in 0..self.offsets.len() {
+            self.place_wrapped(index);
         }
     }
 
@@ -621,6 +744,7 @@ impl DiffLayout {
             offsets.annotate(leading, &annotations);
             self.folded[index] = folded;
             self.offsets[index] = offsets;
+            self.place_wrapped(index);
         }
         changed
     }

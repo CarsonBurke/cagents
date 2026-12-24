@@ -123,6 +123,8 @@ impl RepositoryRuntime {
             basis_resolution: None,
             auto_save: true,
             wrap: crate::settings::EditorWrap::default(),
+            wrap_diff: None,
+            measuring_wrap: None,
             line_height: 1.5,
             syntax_theme: crate::settings::SyntaxTheme::Auto,
             listed_directories: BTreeSet::new(),
@@ -287,6 +289,8 @@ impl RepositoryRuntime {
     /// Changes presentation without replacing the open buffer or its edit history.
     pub fn set_wrap(&mut self, wrap: crate::settings::EditorWrap) {
         self.wrap = wrap;
+        // The scrollable clamps itself to the shorter comparison.
+        drop(self.unwrap_diffs());
     }
 
     /// Changes the editor's relative line height without replacing the buffer.

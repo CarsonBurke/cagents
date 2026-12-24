@@ -30,6 +30,9 @@ impl RepositoryRuntime {
         {
             // What the reader unfolded survives whatever the viewport awaits.
             layout.carry_reveals(model, (previous, previous_layout));
+            if self.wraps_diff() {
+                layout.carry_wrapping(model, (previous, previous_layout));
+            }
             self.carry_diff_selection(previous, model);
             // A pending anchor is logical and is applied below as it stands.
             if self.pending_diff_anchor.is_none() {

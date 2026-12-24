@@ -18,6 +18,7 @@ mod diff_layout;
 pub mod diff_menu;
 pub mod diff_quote;
 mod diff_selection;
+mod diff_wrap;
 mod diff_viewport;
 mod document;
 mod document_watch;
@@ -993,6 +994,20 @@ pub enum RepositoryAction {
         card: CardId,
         split: bool,
     },
+    /// Wraps the comparison's long lines in this pane, or stops.
+    ToggleDiffWrap {
+        card: CardId,
+    },
+    /// The comparison is shown with `available` pixels for its code, which
+    /// its lines aren't broken for yet.
+    MeasureDiffWrap {
+        card: CardId,
+        available: f32,
+    },
+    DiffWrapMeasured {
+        card: CardId,
+        measured: Box<diff_wrap::DiffWrapMeasured>,
+    },
     SelectCommittedBasis {
         card: CardId,
         choice: CommittedChoice,
@@ -1239,6 +1254,9 @@ impl RepositoryAction {
             | Self::ApplySourceSurface { card, .. }
             | Self::ApplyMarkdownMode { card, .. }
             | Self::ApplyDiffMode { card, .. }
+            | Self::ToggleDiffWrap { card }
+            | Self::MeasureDiffWrap { card, .. }
+            | Self::DiffWrapMeasured { card, .. }
             | Self::SelectCommittedBasis { card, .. }
             | Self::ApplyDiffBasis { card, .. }
             | Self::RetryDiff { card }
@@ -3159,6 +3177,9 @@ pub struct RepositoryRuntime {
     basis_resolution: Option<BasisResolution>,
     auto_save: bool,
     wrap: crate::settings::EditorWrap,
+    /// Whether comparisons wrap in this pane, once the reader chose.
+    wrap_diff: Option<bool>,
+    measuring_wrap: Option<diff_wrap::Measuring>,
     line_height: f32,
     syntax_theme: crate::settings::SyntaxTheme,
     listed_directories: BTreeSet<PathBuf>,
