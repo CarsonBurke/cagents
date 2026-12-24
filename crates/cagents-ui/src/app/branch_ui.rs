@@ -596,11 +596,41 @@ impl Cagents {
         let Some((key, scope, position)) = self.review_position(card) else {
             return Task::none();
         };
-        let Some(file) = position.neighbor(forward).map(ReviewFile::from) else {
+        let Some((scope, file)) = self.review_neighbor(&scope, &position, forward) else {
             return Task::none();
         };
         self.review_advanced = None;
         self.go_to_review_file(key, scope, file, card)
+    }
+
+    /// The file before or after a pane's in what it reviews. New files come
+    /// after the changed ones: they are the rest of what there is to stage.
+    fn review_neighbor(
+        &self,
+        scope: &ReviewScope,
+        position: &ReviewPosition<'_>,
+        forward: bool,
+    ) -> Option<(ReviewScope, ReviewFile)> {
+        if let Some(file) = position.neighbor(forward) {
+            return Some((scope.clone(), file.into()));
+        }
+        let area = match (scope, forward) {
+            (ReviewScope::Changes(ChangeArea::Unstaged), true) => ChangeArea::Untracked,
+            (ReviewScope::Changes(ChangeArea::Untracked), false) => ChangeArea::Unstaged,
+            _ => return None,
+        };
+        let mut listed = (self.sidebar_model.source_control.as_ref()?)
+            .group(area)?
+            .listed();
+        let row = if forward {
+            listed.next()
+        } else {
+            listed.last()
+        }?;
+        Some((
+            ReviewScope::Changes(area),
+            ReviewEntry::from(&row.entry).into(),
+        ))
     }
 
     /// Opens another file of the review `card` was opened for, which it stays
@@ -678,8 +708,10 @@ impl Cagents {
                 description.push_str(". Save or discard your edits to move to another file");
             }
             let step = |forward: bool| {
-                (!blocked && !modal_open && position.neighbor(forward).is_some())
-                    .then_some(Message::ReviewStepFile { card, forward })
+                (!blocked
+                    && !modal_open
+                    && self.review_neighbor(scope, position, forward).is_some())
+                .then_some(Message::ReviewStepFile { card, forward })
             };
             Some(repository_widget::FileStepper {
                 position: label,
@@ -725,7 +757,7 @@ impl Cagents {
         } else if runtime.is_saving() {
             Some("Waiting for the save to finish")
         } else if save_first {
-            (!runtime.can_save()).then_some("Resolve the file's save problem first")
+            (!saves_as_read(runtime)).then_some("Resolve the file's save problem first")
         } else if runtime.is_dirty() {
             Some("Save or discard your edits first")
         } else if runtime.blocks_navigation() {
@@ -804,24 +836,11 @@ impl Cagents {
             if scope == ReviewScope::Changes(ChangeArea::Conflict) {
                 return None;
             }
-            if let Some(file) = position.neighbor(true) {
-                return Some((key, scope, file.into()));
-            }
-            // New files are the rest of what there is to stage.
-            if scope != ReviewScope::Changes(ChangeArea::Unstaged) {
-                return None;
-            }
-            let source = self.sidebar_model.source_control.as_ref()?;
-            let new = source.group(ChangeArea::Untracked)?.listed().next()?;
-            Some((
-                key,
-                ReviewScope::Changes(ChangeArea::Untracked),
-                ReviewEntry::from(&new.entry).into(),
-            ))
+            let (scope, file) = self.review_neighbor(&scope, &position, true)?;
+            Some((key, scope, file))
         });
         if stage && runtime.is_dirty() {
-            let Some(selection) = runtime
-                .can_save()
+            let Some(selection) = saves_as_read(runtime)
                 .then(|| runtime.subject_selection(true))
                 .flatten()
             else {
@@ -899,9 +918,19 @@ impl Cagents {
     }
 
     /// Stages the file a "Save and stage" saved, now that the save has
-    /// finished, and goes on to the next one. A failed save leaves the file
-    /// unstaged, with its edits and the failure on screen.
-    pub(super) fn stage_after_save_finished(&mut self, card: CardId, saved: bool) -> Task<Message> {
+    /// finished, and goes on to the next one. Unless the save `landed`, the
+    /// file is left unstaged, with its edits and the failure on screen: on
+    /// disk is then what someone else wrote.
+    pub(super) fn stage_after_save_finished(
+        &mut self,
+        card: CardId,
+        landed: bool,
+    ) -> Task<Message> {
+        // An earlier save's answer says nothing of the one it waits for.
+        if matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime)) if runtime.is_saving())
+        {
+            return Task::none();
+        }
         let Some(StageAfterSave {
             key,
             selection,
@@ -910,7 +939,7 @@ impl Cagents {
         else {
             return Task::none();
         };
-        if !saved {
+        if !landed {
             return Task::none();
         }
         // What was typed since, or a file opened since, stays on screen.
@@ -1064,6 +1093,12 @@ impl Cagents {
         let open = cosmic::task::message(Message::Repository(open(card)));
         (Task::batch([prepare, open]), Some(card))
     }
+}
+
+/// Whether saving the open file would write what is on screen over the
+/// version it was read from, with nothing to settle first.
+fn saves_as_read(runtime: &RepositoryRuntime) -> bool {
+    runtime.can_save() && !runtime.has_save_conflict() && !runtime.has_editor_recovery()
 }
 
 #[cfg(test)]

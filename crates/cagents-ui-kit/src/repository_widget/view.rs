@@ -766,11 +766,11 @@ pub(super) fn diff_header<'a, M: Clone + 'a>(
                 stepper.description.clone(),
             );
             crate::ui_controls::toolbar_actions(vec![
-                icon_button(Icon::ChevronUp, "Previous changed file")
+                icon_button(Icon::ChevronLeft, "Previous changed file")
                     .chord(stepper.previous_chord.clone())
                     .on_press_maybe(stepper.previous.clone())
                     .into(),
-                icon_button(Icon::ChevronDown, "Next changed file")
+                icon_button(Icon::ChevronRight, "Next changed file")
                     .chord(stepper.next_chord.clone())
                     .on_press_maybe(stepper.next.clone())
                     .into(),

@@ -3491,7 +3491,12 @@ impl RepositoryRuntime {
     /// successor is read, or one that has yet to be chosen. Behind what is
     /// being typed it lags for a moment, which the person wrote themselves.
     pub fn shows_comparison(&self) -> bool {
+        // The file has changed on disk, and is being read.
+        let behind = self.document_reading
+            || self.document_reload_pending
+                && (self.document_watch.is_some() || !self.host.is_local());
         self.shows_diff()
+            && !behind
             && self.basis_resolution.is_none()
             && (self.working_diff_failure().is_some()
                 || matches!(

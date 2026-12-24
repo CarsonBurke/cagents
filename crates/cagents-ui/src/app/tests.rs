@@ -10762,6 +10762,25 @@ mod repository_clone_navigation {
         read(&mut app);
         let stepper = app.diff_review(card, &chords).stepper.unwrap();
         assert_eq!(stepper.position, "1 of 1 untracked");
+
+        // A save refused because an agent has rewritten the file doesn't
+        // stage what the agent wrote.
+        edit_in_editor(&mut app, card).await;
+        let task = app.update(Message::Repository(RepositoryAction::ApplySourceSurface {
+            card,
+            diff: true,
+        }));
+        settle(&mut app, task).await;
+        std::fs::write(fixture.root.join("new.txt"), "an agent's\n").unwrap();
+        app.review_advanced = None;
+        let task = app.update(Message::ReviewFinishFile { card });
+        finish(&mut app, task).await;
+        assert!(runtime(&app, card).has_save_conflict());
+        assert!(runtime(&app, card).is_dirty());
+        assert!(!staged().contains("new.txt"));
+        let action = app.diff_review(card, &chords).action.unwrap();
+        assert_eq!(action.label, "Save and stage");
+        assert!(action.message.is_none());
     }
 
     /// Four panes, none of them a repository browser, with the first focused

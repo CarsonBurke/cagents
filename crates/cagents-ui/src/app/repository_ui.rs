@@ -136,6 +136,23 @@ impl Cagents {
                 | RepositoryAction::DeviceSaveFinished { result: Ok(_), .. }
                 | RepositoryAction::RetainedSaveFinished { result: Ok(_), .. }
         );
+        // A refused save is answered too: the file holds what someone else
+        // wrote.
+        let landed = match &action {
+            RepositoryAction::SaveFinished {
+                result: Ok(outcome),
+                ..
+            }
+            | RepositoryAction::DeviceSaveFinished {
+                result: Ok(outcome),
+                ..
+            } => matches!(outcome, crate::editor::SaveOutcome::Saved { .. }),
+            RepositoryAction::RetainedSaveFinished {
+                result: Ok(outcome),
+                ..
+            } => matches!(outcome.outcome(), crate::editor::SaveOutcome::Saved { .. }),
+            _ => false,
+        };
         // A parked source-control navigation is answered by the very
         // file list it is waiting on, and only after the card has taken
         // that list.
@@ -276,7 +293,7 @@ impl Cagents {
             tasks.push(self.reload_source_control(&key));
         }
         if save_finished {
-            tasks.push(self.stage_after_save_finished(card, saved));
+            tasks.push(self.stage_after_save_finished(card, landed));
         }
         if save_finished && closing_card == Some(card) {
             tasks.push(self.advance_dirty_close());

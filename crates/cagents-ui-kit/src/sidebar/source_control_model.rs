@@ -542,13 +542,26 @@ pub(super) fn tree_position(listed: &[&RepoPath], path: &RepoPath) -> Result<usi
     if let Some(index) = listed.iter().position(|listed| *listed == path) {
         return Ok(index);
     }
-    let mut paths: Vec<RepoPath> = listed.iter().map(|path| (*path).clone()).collect();
-    paths.push(path.clone());
-    Err(file_rows(&paths)
-        .iter()
-        .filter(|row| !row.directory)
-        .position(|row| row.path == *path)
-        .unwrap_or(listed.len()))
+    Err(listed.partition_point(|listed| tree_order(listed, path).is_lt()))
+}
+
+/// How a file tree orders two files: in each folder, its folders before its
+/// files.
+fn tree_order(left: &RepoPath, right: &RepoPath) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let mut left = left.components().peekable();
+    let mut right = right.components().peekable();
+    loop {
+        let (a, b) = match (left.next(), right.next()) {
+            (Some(a), Some(b)) => (a, b),
+            (a, b) => return a.is_some().cmp(&b.is_some()),
+        };
+        let order = (left.peek().is_none().cmp(&right.peek().is_none()))
+            .then_with(|| crate::repository::natural_name_order(a, b));
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
