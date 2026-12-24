@@ -416,6 +416,10 @@ const fn default_chat_enter_sends() -> bool {
     true
 }
 
+const fn default_usage_history_days() -> u32 {
+    3
+}
+
 const fn default_show_status_bar() -> bool {
     true
 }
@@ -1219,6 +1223,11 @@ pub struct AppSettings {
     /// What account allowance labels and gauges show throughout the app.
     #[serde(default)]
     pub account_usage_display: AccountUsageDisplay,
+    /// How many days back and ahead the Accounts pane's usage charts reach,
+    /// as last picked there. One this build doesn't offer reads as its own
+    /// default.
+    #[serde(default = "default_usage_history_days")]
+    pub usage_history_days: u32,
     /// What a conversation's context figure and gauge show: the context
     /// used, or the room left before auto-compaction (or a full window).
     #[serde(default = "default_context_usage_display")]
@@ -1625,6 +1634,7 @@ impl Default for AppSettings {
             panes_side_by_side: default_panes_side_by_side(),
             show_status_bar: default_show_status_bar(),
             account_usage_display: AccountUsageDisplay::default(),
+            usage_history_days: default_usage_history_days(),
             context_usage_display: default_context_usage_display(),
             composer_status_bar: ComposerStatusBar::default(),
             usage_preview_rows: HashMap::new(),

@@ -526,6 +526,10 @@ impl Cagents {
                 })
                 .collect(),
             Some(NoticeKey::PaneMoved) => self.moved_pane_action().into_iter().collect(),
+            Some(NoticeKey::WorktreeRestore(offer)) => self
+                .worktree_restore_action(*offer, chrome_ui::notice_restore_id(entry.id))
+                .into_iter()
+                .collect(),
             Some(NoticeKey::DiskFull) if self.offers_finished_worktrees() => {
                 vec![NoticeAction::new(
                     "Open settings",

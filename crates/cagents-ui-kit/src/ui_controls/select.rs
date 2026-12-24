@@ -260,6 +260,9 @@ where
             .ne(self.options.iter().map(AsRef::as_ref));
         let metrics_changed = (state.text_size - self.text_size).abs() > f32::EPSILON;
         if options_changed || state.selected != self.selected || metrics_changed {
+            // An option whose words changed is still the one at its place, as
+            // when a figure in it moves, so an open menu stays open.
+            let count_changed = state.source.len() != self.options.len();
             if options_changed || metrics_changed {
                 state.source = self
                     .options
@@ -278,7 +281,7 @@ where
             if self.options.is_empty() {
                 state.focused = false;
                 state.close();
-            } else if options_changed {
+            } else if count_changed {
                 state.close();
             }
         }
@@ -1187,6 +1190,24 @@ mod tests {
             announced(themes(Some(1))),
             (Some("Dark".into()), Some("Dark".into()))
         );
+    }
+
+    /// A figure in an option moves while the menu is open.
+    #[test]
+    fn an_open_menu_outlasts_a_change_of_its_options_words() {
+        let build = |options: &'static [&'static str]| -> Element<'static, usize> {
+            select(options, Some(0), |index| index).into()
+        };
+        let mut element = build(&["Home", "Work · 43% left"]);
+        let mut tree = Tree::new(element.as_widget());
+        tree.diff(element.as_widget_mut());
+        tree.state.downcast_mut::<State>().open(2, Some(0));
+        let mut moved = build(&["Home", "Work · 42% left"]);
+        tree.diff(moved.as_widget_mut());
+        assert!(tree.state.downcast_ref::<State>().is_open);
+        let mut shorter = build(&["Home"]);
+        tree.diff(shorter.as_widget_mut());
+        assert!(!tree.state.downcast_ref::<State>().is_open);
     }
 
     #[test]

@@ -324,7 +324,7 @@ fn destination_status(
     }) {
         Ok(mut file) => match overlap(&mut file, &mut history.read()?)? {
             Overlap::Same => Ok(Destination::Complete(file)),
-            // A pending archive may accept an exact copy that the target has
+            // An archive accepts an exact copy that the target has
             // extended.
             Overlap::Extended if accept_extension => Ok(Destination::Complete(file)),
             Overlap::Start(_) => Ok(Destination::Prefix),
@@ -369,7 +369,7 @@ fn stage_transcript(source: PathBuf, destination: PathBuf, staging: Staging) -> 
     Ok(Staged {
         source,
         decode: None,
-        // A complete destination on a pending retry may hold newer work.
+        // A complete destination of an archive may hold newer work.
         // If it changes format before commit, never recreate an older copy.
         verify_only: complete && accept_extension,
         destination,

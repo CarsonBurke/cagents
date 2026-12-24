@@ -456,8 +456,7 @@ fn a_service_from_before_reviews_is_asked_what_it_understands() {
     assert_eq!(refused.consent(false), None);
 }
 
-/// Applying the snapshot brings no commits back, and the person was promised
-/// only what the review said would be saved.
+/// The person was promised only what the review said would be saved.
 #[test]
 fn the_notice_says_how_to_get_back_what_was_saved() {
     let saved = |review: Review| Saved::from_review(&review, Some("refs/snapshot".into()));
@@ -483,17 +482,12 @@ fn the_notice_says_how_to_get_back_what_was_saved() {
             inspection.untracked = files;
         })
     };
-    let commits = details(saved(detached(0)).unwrap());
-    assert!(
-        commits.contains("feature: git branch NAME refs/snapshot^1"),
-        "{commits}"
-    );
-    assert!(!commits.contains("stash"), "{commits}");
-    let both = details(saved(detached(1)).unwrap());
-    assert!(
-        both.contains("git branch") && both.contains("git stash apply"),
-        "{both}"
-    );
+    for files in [0, 1] {
+        assert_eq!(
+            details(saved(detached(files)).unwrap()),
+            "To bring a worktree back with its work, run:\nfeature: cagents work restore snapshot"
+        );
+    }
 
     let discarded = unsaved(|inspection| {
         inspection.verdict = Verdict::Unsaved {
