@@ -855,6 +855,9 @@ provider does with what the person writes while a turn runs:
 | `send_queued_now` | `conversation.send_queued_now` can be asked for now: something is queued, and the provider takes it into the running turn or, holding it after a stop, starts the next one with it. It is false while an earlier request is under way or was declined, and while a stop settles. |
 | `compact` | `conversation.compact` can summarise the history between turns. |
 
+A message in `state.queued` names the files that go with it in `files`, absent
+when there are none; its `text` names its images.
+
 Offer only what the conversation's controls allow. `send_queued_now` sends
 every queued message, not one, so label it that way. `state.send_now` then says
 how it went: `requested`, `delivering` (the turn takes them in without
