@@ -1297,8 +1297,13 @@ impl Client {
             }
             Command::Back => self.traverse(index, -1),
             Command::Forward => self.traverse(index, 1),
-            Command::Reload | Command::FreshReload => {
-                self.send(index, |pane| Request::Reload { pane, fresh })
+            Command::Reload | Command::ReloadPastCache | Command::FreshReload => {
+                let past_cache = matches!(command, Command::ReloadPastCache);
+                self.send(index, |pane| Request::Reload {
+                    pane,
+                    fresh,
+                    past_cache,
+                })
             }
             Command::Stop => self.send(index, |pane| Request::Stop { pane }),
             Command::Find {
@@ -3593,6 +3598,7 @@ mod tests {
         let opened = wire::Opened {
             pane: waiting,
             window: true,
+            background: false,
         };
         client.windows.opened(page, opened, false);
         let handle = client.windows.handle(waiting);
@@ -3648,6 +3654,7 @@ mod tests {
                 opened: Some(wire::Opened {
                     pane: window,
                     window: true,
+                    background: false,
                 }),
             },
             Vec::new(),

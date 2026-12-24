@@ -488,7 +488,7 @@ wrap_life_span_handler! {
             popup_id: ::std::os::raw::c_int,
             target_url: Option<&CefString>,
             _target_frame_name: Option<&CefString>,
-            _target_disposition: WindowOpenDisposition,
+            target_disposition: WindowOpenDisposition,
             user_gesture: ::std::os::raw::c_int,
             popup_features: Option<&PopupFeatures>,
             window_info: Option<&mut WindowInfo>,
@@ -508,7 +508,9 @@ wrap_life_span_handler! {
                     return 1;
                 };
                 let is_window = popup_features.is_some_and(|features| features.is_popup != 0);
-                *client = host::popup_opening(self.pane.0, popup_id, url, is_window, window, settings);
+                let background = target_disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB;
+                let placed = (is_window, background);
+                *client = host::popup_opening(self.pane.0, popup_id, url, placed, window, settings);
                 return i32::from(client.is_none());
             }
             // An agent's page opens no window it couldn't navigate to. A

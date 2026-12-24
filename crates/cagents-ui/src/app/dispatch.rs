@@ -2287,14 +2287,21 @@ impl Cagents {
                 self.browser_toolbar_action(card, task)
             }
             #[cfg(target_os = "linux")]
-            Message::BrowserReload(card) => {
+            Message::BrowserReload(card) | Message::BrowserReloadPastCache(card) => {
+                let past_cache = matches!(message, Message::BrowserReloadPastCache(_));
                 if self.browser_input_waits_for_workspace(card) && self.refuse_workspace_write() {
                     return Task::none();
                 }
                 let task = self.person_load(
                     card,
                     crate::browser::DocumentArrival::Reload,
-                    |handle| handle.reload(),
+                    |handle| {
+                        if past_cache {
+                            handle.reload_past_cache()
+                        } else {
+                            handle.reload()
+                        }
+                    },
                     |handle| handle.reload_fresh(),
                 );
                 self.browser_toolbar_action(card, task)

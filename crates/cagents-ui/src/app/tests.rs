@@ -1176,6 +1176,18 @@ fn the_browser_answers_the_chords_its_toolbar_shows() {
         ),
         Some(Message::BrowserReload(_))
     ));
+    for (key, modifiers) in [
+        (keyboard::Key::Character("R".into()), primary),
+        (
+            keyboard::Key::Named(Named::F5),
+            keyboard::Modifiers::empty(),
+        ),
+    ] {
+        assert!(matches!(
+            browser_shortcut(card, &press(key, modifiers | keyboard::Modifiers::SHIFT)),
+            Some(Message::BrowserReloadPastCache(_))
+        ));
+    }
     assert!(matches!(
         browser_shortcut(card, &press(keyboard::Key::Character("l".into()), primary)),
         Some(Message::FocusBrowserAddress(_))

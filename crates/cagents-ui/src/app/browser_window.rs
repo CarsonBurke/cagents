@@ -158,6 +158,21 @@ mod tests {
         assert_eq!(app.workspace.focused(), Some(ids[3]));
     }
 
+    /// A link opened behind its page waits there, and the person reads on.
+    #[test]
+    fn a_link_opened_behind_its_page_leaves_the_keyboard_there() {
+        let (mut app, ids) = super::super::tests::four_terminals();
+        let page = ids[0];
+        drop(app.update(Message::FocusCard(page)));
+        drop(app.update(Message::OpenPageWindow {
+            opener: page,
+            url: blank(),
+            window: PageWindow::fixture_opened(true),
+        }));
+        assert_eq!(app.durable.cards.len(), ids.len() + 1);
+        assert_eq!(app.workspace.focused(), Some(page));
+    }
+
     #[test]
     fn a_window_whose_page_closed_opens_nothing() {
         let (mut app, ids) = super::super::tests::four_terminals();

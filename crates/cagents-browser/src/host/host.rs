@@ -213,6 +213,7 @@ struct Opening {
     popup: i32,
     url: Option<String>,
     window: bool,
+    background: bool,
 }
 
 impl Pane {
@@ -921,12 +922,22 @@ pub fn handle(request: Option<Request>) {
                 browser.go_forward();
             }
         }
-        Request::Reload { pane, fresh: false } => {
+        Request::Reload {
+            pane,
+            fresh: false,
+            past_cache,
+        } => {
             if let Some(browser) = browser(pane) {
-                browser.reload();
+                if past_cache {
+                    browser.reload_ignore_cache();
+                } else {
+                    browser.reload();
+                }
             }
         }
-        Request::Reload { pane, fresh: true } => {
+        Request::Reload {
+            pane, fresh: true, ..
+        } => {
             let origin = browser(pane)
                 .and_then(|browser| browser.main_frame())
                 .and_then(|frame| page_origin(&CefString::from(&frame.url()).to_string()));
@@ -2421,7 +2432,7 @@ pub fn popup_opening(
     opener: PaneId,
     popup: i32,
     url: Option<String>,
-    is_window: bool,
+    (is_window, background): (bool, bool),
     window: &mut WindowInfo,
     settings: &mut BrowserSettings,
 ) -> Option<Client> {
@@ -2443,6 +2454,7 @@ pub fn popup_opening(
                     popup,
                     url,
                     window: is_window,
+                    background,
                 }),
                 ..Pane::new(size, scale)
             },
@@ -3639,6 +3651,7 @@ pub fn created(pane: PaneId, created: Browser) {
         opener,
         url,
         window,
+        background,
         ..
     }) = opening
     {
@@ -3646,7 +3659,11 @@ pub fn created(pane: PaneId, created: Browser) {
             Event::Popup {
                 pane: opener,
                 url,
-                opened: Some(wire::Opened { pane, window }),
+                opened: Some(wire::Opened {
+                    pane,
+                    window,
+                    background,
+                }),
             },
             Vec::new(),
         );

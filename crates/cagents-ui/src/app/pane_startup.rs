@@ -1605,10 +1605,13 @@ impl Cagents {
         }
         let shown = opener.is_none_or(|opener| self.workspace.card(opener).is_some());
         // A pane being renamed, or what the palette searches, keeps the
-        // keyboard from a window the page opens meanwhile.
-        let focus = opener.is_none_or(|opener| {
-            self.workspace.focused() == Some(opener) && !self.workspace_inputs_blocked()
-        });
+        // keyboard from a window the page opens meanwhile, as the page does
+        // from a link the person opened behind it.
+        let background = window.as_ref().is_some_and(|window| window.background());
+        let focus = !background
+            && opener.is_none_or(|opener| {
+                self.workspace.focused() == Some(opener) && !self.workspace_inputs_blocked()
+            });
         let scope = self
             .active_workspace
             .clone()
@@ -1709,7 +1712,7 @@ impl Cagents {
                 Some(self.fail_runtime_notice(Raised::Asked, card_id, error, PaneFailure::Open));
         }
         if !shown {
-            if let Some(opener) = opener {
+            if let Some(opener) = opener.filter(|_| !background) {
                 self.hand_filed_focus(opener, card_id);
             }
             self.persist();

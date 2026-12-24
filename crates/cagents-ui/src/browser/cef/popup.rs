@@ -29,6 +29,7 @@ pub struct PageWindow(Arc<Handle>);
 #[derive(Debug)]
 struct Handle {
     serial: u64,
+    background: bool,
     dropped: Arc<Dropped>,
 }
 
@@ -51,13 +52,28 @@ impl PartialEq for PageWindow {
 
 impl Eq for PageWindow {}
 
+impl PageWindow {
+    /// Whether the person asked for it behind the page they are on.
+    pub fn background(&self) -> bool {
+        self.0.background
+    }
+}
+
 #[cfg(test)]
 impl PageWindow {
     /// A window no host has open.
     pub(crate) fn fixture() -> Self {
+        Self::fixture_opened(false)
+    }
+
+    pub(crate) fn fixture_opened(background: bool) -> Self {
         let (opener, pane) = (PaneId(1), PaneId::opened(1));
         let mut windows = Windows::new(Arc::new(Wake::new().unwrap()));
-        let opened = Opened { pane, window: true };
+        let opened = Opened {
+            pane,
+            window: !background,
+            background,
+        };
         windows.opened(opener, opened, false);
         windows.handle(pane).unwrap()
     }
@@ -82,6 +98,7 @@ pub(super) struct Waiting {
     /// The page that opened it, if they are to stay open together: see
     /// [`Opened::window`].
     pub opener: Option<PaneId>,
+    background: bool,
     /// Its frames are drawn in software, as its opener's are.
     pub software: bool,
     pub events: Vec<Received>,
@@ -112,6 +129,7 @@ impl Windows {
             serial: self.last,
             pane: opened.pane,
             opener: opened.window.then_some(opener),
+            background: opened.background,
             software,
             events: Vec::new(),
         });
@@ -135,6 +153,7 @@ impl Windows {
         let waiting = self.waiting.iter().find(|waiting| waiting.pane == pane)?;
         Some(PageWindow(Arc::new(Handle {
             serial: waiting.serial,
+            background: waiting.background,
             dropped: self.dropped.clone(),
         })))
     }
@@ -232,7 +251,11 @@ mod tests {
     }
 
     fn opened(pane: PaneId, window: bool) -> Opened {
-        Opened { pane, window }
+        Opened {
+            pane,
+            window,
+            background: false,
+        }
     }
 
     fn title(pane: PaneId) -> Received {

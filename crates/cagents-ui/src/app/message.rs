@@ -566,6 +566,9 @@ pub enum Message {
     BrowserForward(CardId),
     #[cfg(target_os = "linux")]
     BrowserReload(CardId),
+    /// Reloads from the page's servers rather than the cache.
+    #[cfg(target_os = "linux")]
+    BrowserReloadPastCache(CardId),
     #[cfg(target_os = "linux")]
     BrowserStop(CardId),
     #[cfg(target_os = "linux")]

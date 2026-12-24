@@ -1997,8 +1997,12 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
 The address bar keeps the complete URL and accepts local addresses such as
 `localhost:3000`. Failed navigation keeps your input available to correct.
 **Ctrl+L** focuses the address bar; **Ctrl+R** or **F5** reloads, and **Alt+Left**
-and **Alt+Right** navigate history. The loading indicator reserves its space,
-and Stop cancels navigation. Search input uses the configured search URL.
+and **Alt+Right** navigate history. **Ctrl+Shift+R** or **Shift+F5** reloads past
+the browser's cache. The loading indicator reserves its space, and Stop cancels
+navigation. Search input uses the configured search URL.
+
+A middle click or **Ctrl**+click on a link opens it in a pane beside the page and
+leaves you where you are.
 
 **Ctrl+F** finds text in the page: **Enter** and **Shift+Enter** go to the next
 and previous match, and **Escape** closes the find bar with the match still

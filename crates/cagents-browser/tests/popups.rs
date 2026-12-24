@@ -45,6 +45,9 @@ const TAB: &str = "<title>opening</title><p>Show the rows</p><form method=post a
     }, {once: true});\
     </script>";
 
+const LINK: &str = "<title>link</title><body style='margin:0'>\
+    <a href=/signin style='display:block;height:300px'>Read on</a>";
+
 fn answer(mut stream: TcpStream) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut line = String::new();
@@ -69,6 +72,7 @@ fn answer(mut stream: TcpStream) {
         Some("/app") => APP,
         Some("/signin") => SIGNIN,
         Some("/tab") => TAB,
+        Some("/link") => LINK,
         Some("/posted") if body == b"rows=all" => "<title>posted</title>",
         _ => "<title>not found</title>",
     };
@@ -90,19 +94,15 @@ fn serve() -> String {
     base
 }
 
-/// Clicks the page, which opens a window at the first click it takes, and
+/// Clicks the page with `button`, which opens a window at the first click it takes, and
 /// returns that window's address and where it is open. Chromium drops
 /// clicks until it has drawn the page, so it is clicked until it answers.
-fn popup(host: &Host) -> (Option<String>, Option<Opened>) {
+fn popup(host: &Host, button: MouseButton) -> (Option<String>, Option<Opened>) {
     for _ in 0..30 {
         for action in [
             Pointer::Move,
-            Pointer::Press {
-                button: MouseButton::Left,
-            },
-            Pointer::Release {
-                button: MouseButton::Left,
-            },
+            Pointer::Press { button },
+            Pointer::Release { button },
         ] {
             host.send(Request::Pointer {
                 pane: PANE,
@@ -134,10 +134,11 @@ fn a_sign_ins_window_answers_the_page_that_opened_it_and_closes_itself() {
     let base = serve();
     let host = Host::start("signin");
     host.open(format!("{base}/app"), None);
-    let (url, opened) = popup(&host);
+    let (url, opened) = popup(&host, MouseButton::Left);
     assert_eq!(url, Some(format!("{base}/signin")));
     let opened = opened.expect("the window is open");
     assert!(opened.window, "it asked for a size, so for a window");
+    assert!(!opened.background);
     assert_ne!(opened.pane, PANE);
     let (mut answered, mut closed) = (false, false);
     host.until(|event| {
@@ -148,11 +149,22 @@ fn a_sign_ins_window_answers_the_page_that_opened_it_and_closes_itself() {
 }
 
 #[test]
+fn a_link_clicked_with_the_middle_button_opens_behind_its_page() {
+    let base = serve();
+    let host = Host::start("behind");
+    host.open(format!("{base}/link"), None);
+    let (url, opened) = popup(&host, MouseButton::Middle);
+    assert_eq!(url, Some(format!("{base}/signin")));
+    let opened = opened.expect("the link is open");
+    assert!(opened.background && !opened.window);
+}
+
+#[test]
 fn a_tab_keeps_the_form_posted_to_it_and_is_closed_to_its_page_once_the_ui_closes_it() {
     let base = serve();
     let host = Host::start("tab");
     host.open(format!("{base}/tab"), None);
-    let (_, opened) = popup(&host);
+    let (_, opened) = popup(&host, MouseButton::Left);
     let opened = opened.expect("the tab is open");
     assert!(!opened.window, "it asked for no window of its own");
     host.until(|event| titled(event, opened.pane, "posted").then_some(()));
@@ -171,7 +183,7 @@ fn an_agents_page_has_no_window_opened_for_it() {
     let host = Host::start("agent");
     let profile = agent::Profile::new("popups-test").expect("a profile name");
     host.open(format!("{base}/app"), Some(profile));
-    let (url, opened) = popup(&host);
+    let (url, opened) = popup(&host, MouseButton::Left);
     assert_eq!(url, Some(format!("{base}/signin")));
     assert_eq!(opened, None);
     host.until(|event| titled(event, PANE, "blocked").then_some(()));

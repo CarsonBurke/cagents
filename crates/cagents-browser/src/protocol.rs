@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped with every incompatible change. The UI and host are built together,
 /// so a mismatch means a stale executable, which the UI refuses.
-pub const PROTOCOL_VERSION: u32 = 26;
+pub const PROTOCOL_VERSION: u32 = 27;
 
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
@@ -142,6 +142,9 @@ pub struct Opened {
     /// The page asked for a window of its own rather than a tab, as sign-ins
     /// do, and most likely waits for its answer.
     pub window: bool,
+    /// The person asked for it behind the page, as a middle click on a link
+    /// does, and goes on reading there.
+    pub background: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -407,6 +410,9 @@ pub enum Request {
         /// one there to serve the page again as the agent chose.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         fresh: bool,
+        /// Load past the cache, as the person asked.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        past_cache: bool,
     },
     Stop {
         pane: PaneId,
@@ -1634,6 +1640,7 @@ mod tests {
         let reload = Request::Reload {
             pane: PaneId(7),
             fresh: false,
+            past_cache: false,
         };
         assert_eq!(serde_json::to_string(&reload).unwrap(), plain);
         assert_eq!(serde_json::from_str::<Request>(plain).unwrap(), reload);
