@@ -340,6 +340,7 @@ while IFS= read -r frame; do
         *'"behavior":"allow"'*) printf 'allow\n' >> "$HOME/../decisions" ;;
         *) printf 'deny\n' >> "$HOME/../decisions" ;;
       esac
+      held=0
       printf '{"type":"assistant","uuid":"message-%s","message":{"id":"message-%s","role":"assistant","content":[{"type":"text","text":"SERVICE_RESULT_%s"}],"usage":{"input_tokens":7,"output_tokens":3}}}\n' "$n" "$n" "$n"
       printf '{"type":"result","uuid":"result-%s","subtype":"success","is_error":false,"session_id":"%s","usage":{"input_tokens":7,"output_tokens":3}}\n' "$n" "$session"
       ;;
@@ -514,10 +515,12 @@ while IFS= read -r frame; do
       esac
       case "$frame" in
         *ASK_PERMISSION*)
+          held=1
           printf '{"type":"control_request","request_id":"permission-%s","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-%s","input":{"command":"true"}}}\n' "$n" "$n"
           continue
           ;;
         *ASK_PLAN*)
+          held=1
           printf '{"type":"control_request","request_id":"plan-%s","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","tool_use_id":"tool-%s","requires_user_interaction":true,"input":{"plan":"1. Edit"}}}\n' "$n" "$n"
           continue
           ;;
@@ -6558,10 +6561,20 @@ impl chat::protocol::Adapter for Delegating {
         })
     }
     fn command(&mut self, command: Command) -> Result<chat::protocol::Step, String> {
-        if let Command::StopSubagent { id } = command {
-            self.stopped.lock().unwrap().push(id);
+        let mut events = Vec::new();
+        match command {
+            Command::StopSubagent { id } => self.stopped.lock().unwrap().push(id),
+            // Closing the conversation waits for its turn to stop.
+            Command::Interrupt => events.push(chat::Event::Status {
+                busy: false,
+                detail: "Stopped".into(),
+            }),
+            _ => {}
         }
-        Ok(Default::default())
+        Ok(chat::protocol::Step {
+            events,
+            ..Default::default()
+        })
     }
     fn receive(&mut self, _: serde_json::Value) -> Result<chat::protocol::Step, String> {
         Ok(Default::default())
