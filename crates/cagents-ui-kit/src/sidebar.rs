@@ -1199,9 +1199,12 @@ impl SidebarChannel {
         // The members already say who is working, waiting, failed or out of
         // usage, so the attention line adds only what they don't: unread
         // news, or an agent the members leave out.
-        let described = self.members.summary();
-        let attention =
-            Unfinished::news(self.unfinished.as_ref(), self.attention.without(described));
+        // The line on what stopped them says some of the same again.
+        let mut described = self.members.summary();
+        if let Some(left) = &self.unfinished {
+            described.union(left.counted);
+        }
+        let attention = self.attention.without(described).description();
         let scheduled = self.scheduled.as_deref().map(scheduled_line);
         let branch = self
             .branch

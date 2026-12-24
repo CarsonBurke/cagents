@@ -20,24 +20,30 @@ impl Cagents {
         let reported = self.sidebar_state.card_activity(card.id);
         let (provider, evidence) = match &card.kind {
             CardKind::Chat(session) => {
-                let starting = self.chat_start_pending(card.id)
-                    || matches!(self.cards.get(&card.id), Some(CardRuntime::Loading));
+                let runtime = self.cards.get(&card.id);
+                // An automatic attempt to reconnect starts nothing: until it
+                // succeeds, nobody can say what the agent does.
+                let lost = self.chat_out_of_reach(card.id);
                 // A chat reports an unknown state once its provider ended,
                 // and before it started. Its last snapshot still says so once
                 // the connection went too.
                 let ended = session.is_unstarted()
                     || known.activity == Some(ActivityState::Unknown)
-                    || matches!(self.cards.get(&card.id), Some(CardRuntime::Chat(runtime))
+                    || matches!(runtime, Some(CardRuntime::Chat(runtime))
                         if runtime.latest_snapshot().exited);
+                // One this window has yet to open says nothing either way.
+                let opening = !ended
+                    && (self.chat_awaiting_admission(card.id)
+                        || matches!(runtime, None | Some(CardRuntime::Loading)));
+                let starting = !lost && (opening || self.chat_start_pending(card.id));
+                let connected = matches!(runtime, Some(CardRuntime::Chat(runtime))
+                    if runtime.is_connected_live());
                 (
                     session.launch.provider,
                     Evidence {
                         starting,
                         ended,
-                        // One that reported nothing here is one this window
-                        // has no connection to.
-                        out_of_reach: self.chat_out_of_reach(card.id)
-                            || known.activity.is_none() && !ended,
+                        out_of_reach: lost || known.activity.is_none() && !ended && !connected,
                         ..known
                     },
                 )
@@ -50,10 +56,17 @@ impl Cagents {
                     }
                     None => return None,
                 };
+                // One saved by an earlier window is looked for first, and
+                // runs nothing unless it is found.
+                let looked_for = self.saved_terminal_status(card.id).map(|(_, busy)| busy);
                 (
                     provider,
                     Evidence {
-                        starting: self.pending_terminal_spawn(card.id),
+                        starting: self.pending_terminal_spawn(card.id) || looked_for == Some(true),
+                        out_of_reach: self.terminal_rejoin_state(card.id).is_some()
+                            || looked_for == Some(false),
+                        ended: looked_for.is_none()
+                            && self.saved_terminal_current(card.id).is_some(),
                         ..known
                     },
                 )
@@ -65,27 +78,25 @@ impl Cagents {
 
     /// Who a channel's row counts for `card`: its agent, a shell, or nobody.
     pub(super) fn channel_member(&self, card: &CardState) -> Option<sidebar::ChannelMember> {
-        match &card.kind {
+        match (self.card_agent(card), &card.kind) {
             // A chat whose provider has not started, or has ended, has no one
-            // to show. One whose connection is being restored may be at work.
-            CardKind::Chat(_)
+            // to show, unless something is left to say of how it ended.
+            (Some((_, Standing::NotRunning)), CardKind::Chat(_)) => None,
+            (Some((_, Standing::Starting)), CardKind::Chat(_))
                 if self
                     .sidebar_state
                     .card_activity(card.id)
-                    .is_none_or(|activity| activity.state == ActivityState::Unknown)
-                    && !self.chat_out_of_reach(card.id) =>
+                    .is_none_or(|activity| activity.state == ActivityState::Unknown) =>
             {
                 None
             }
-            CardKind::Terminal(session) => match self.card_agent(card) {
-                Some((provider, standing)) => {
-                    Some(sidebar::ChannelMember::Agent(provider, standing))
-                }
-                None => terminal_occupied(session).then_some(sidebar::ChannelMember::Terminal),
-            },
-            _ => self
-                .card_agent(card)
-                .map(|(provider, standing)| sidebar::ChannelMember::Agent(provider, standing)),
+            (Some((provider, standing)), _) => {
+                Some(sidebar::ChannelMember::Agent(provider, standing))
+            }
+            (None, CardKind::Terminal(session)) => {
+                terminal_occupied(session).then_some(sidebar::ChannelMember::Terminal)
+            }
+            (None, _) => None,
         }
     }
 }

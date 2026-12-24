@@ -83,4 +83,15 @@ fn a_chat_that_reported_nothing_is_not_called_idle() {
     assert_eq!(standing(&app, card), Standing::NotRunning);
     assert_eq!(app.channel_member(app.card_state(card).unwrap()), None);
     assert_eq!(palette_says(&app, card), "");
+
+    // How it ended is still shown, as its row's mark does.
+    app.sidebar_state
+        .set_failures([(card, Failure::Crashed)].into());
+    assert_eq!(
+        app.channel_member(app.card_state(card).unwrap()),
+        Some(sidebar::ChannelMember::Agent(
+            Provider::Codex,
+            Standing::Failed(Failure::Crashed)
+        ))
+    );
 }

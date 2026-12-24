@@ -3833,6 +3833,31 @@ fn a_row_says_until_when_its_agent_is_out_of_usage() {
     );
 }
 
+/// A failure that both the members and the line on what stopped them tell is
+/// taken off the row's count once, so another chat's stays told.
+#[test]
+fn a_failure_told_twice_hides_no_other() {
+    use crate::agent::{Provider, standing::Failure};
+    let mut fact = left_fact("the agent stopped", None);
+    fact.kind = crate::chat::unfinished::FAILED.into();
+    let failing = |count| AttentionSummary {
+        failed: count,
+        ..AttentionSummary::default()
+    };
+    let row = |count| {
+        channel_with(
+            "Release prep",
+            &[(Provider::Claude, Standing::Failed(Failure::Failed))],
+            0,
+        )
+        .with_unfinished(Unfinished::of([&fact]))
+        .with_attention(failing(count))
+        .tooltip
+    };
+    assert!(!row(1).contains("1 chat failed"), "{}", row(1));
+    assert!(row(2).contains("1 chat failed"), "{}", row(2));
+}
+
 /// `channel` with a stopped chat that `words` say was left unfinished.
 fn left_unfinished(channel: SidebarChannel, words: &str, detail: Option<&str>) -> SidebarChannel {
     channel.with_unfinished(left_words(words, detail))
