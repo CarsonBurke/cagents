@@ -21,6 +21,7 @@ pub fn message(event: &super::Event, previews: bool) -> Message {
         .filter(|value| !value.is_empty());
     let outcome = match event.evidence.kind {
         Kind::Succeeded => "Response ready",
+        Kind::Failed if matches!(event.target, Target::Automation { .. }) => "Run skipped",
         Kind::Failed => "Run failed",
         // A turn the person stopped, in the words the transcript uses.
         Kind::Cancelled => "Run stopped",
@@ -494,6 +495,14 @@ mod tests {
         let start = message(&event, false);
         assert_eq!(start.title, "Could not start");
         assert!(start.needs_input);
+        event.evidence.key = format!("automation:{id}:skipped:firing:1");
+        assert!(event.validate().is_err());
+        event.evidence.kind = Kind::Failed;
+        event.validate().unwrap();
+        let skipped = message(&event, false);
+        assert_eq!(skipped.title, "Run skipped");
+        assert_eq!(skipped.action, "Open history");
+        assert!(!skipped.needs_input);
         event.evidence.key = format!("automation:{id}:lifecycle:17");
         assert!(event.validate().is_err());
     }

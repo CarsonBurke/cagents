@@ -248,9 +248,10 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     checkpoint("commands_preserved")?;
     for step in (target + 1..=version).rev() {
         match step {
-            // An older daemon lets no automation's run wait for a sign-in, and
-            // sends no notice of a session that can't be released.
+            // An older daemon lets no automation's run wait for a sign-in, or
+            // unsent, and sends no notice of a session that can't be released.
             70 => {
+                super::automations::settle_unsent(&tx)?;
                 super::automation_sign_ins::downgrade(&tx)?;
                 super::automation_notifications::downgrade(&tx)?;
             }

@@ -1356,6 +1356,12 @@ deadlines as skipped. Nonexistent local times during a clock change are skipped;
 repeated local minutes run once. Each automation has one active run, and an
 overlapping deadline is skipped rather than queued behind it.
 
+You get a notification when a scheduled run is skipped, whether cagents could
+not start it in time or the run before it was still going. It says which, and
+opens the automation, where **Run now** makes up for it. There is at most one a
+day for each automation; its history lists every skipped run. A precheck that
+says no is not a skipped run in this sense, and sends nothing.
+
 **Run a command first** runs a shell command, the precheck, in the chosen
 directory with a bounded timeout.
 Exit zero permits the prompt; another exit skips it. Cancellation and timeout

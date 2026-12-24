@@ -729,6 +729,32 @@ fn a_signed_out_account_makes_one_notice() {
     fixture.handle.tick(&fixture.host).unwrap();
     assert_eq!(fixture.untold(), None);
 
+    // Going back a release forgets who was told of what, and the runs still
+    // say the same: they are told of again.
+    fixture
+        .handle
+        .0
+        .registry
+        .lock()
+        .unwrap()
+        .fixture_connection()
+        .execute_batch(
+            "DELETE FROM automation_sign_in_waits; DELETE FROM automation_sign_in_notices;",
+        )
+        .unwrap();
+    by_hand(&fixture.host, &fixture.root)
+        .tick(&fixture.host)
+        .unwrap();
+    let told = fixture.untold().expect("the reader is told again");
+    fixture
+        .handle
+        .0
+        .registry
+        .lock()
+        .unwrap()
+        .told_of_wait(&told)
+        .unwrap();
+
     // Both go on once it is signed in, and it is said again if it is signed
     // out another time.
     fixture.has_room(default);

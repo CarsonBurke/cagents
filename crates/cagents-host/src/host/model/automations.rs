@@ -7,9 +7,11 @@ use uuid::Uuid;
 
 use super::{Registry, automation_audit, automation_notifications};
 
+mod going_back;
 mod history;
 mod unsent;
 
+pub(super) use going_back::settle_unsent;
 pub(crate) use unsent::Unsent as UnsentRun;
 
 pub(super) fn workspace_title(name: &str) -> String {
@@ -992,58 +994,7 @@ impl Registry {
             &mut diagnostic,
             crate::agent_execution::MAX_DIAGNOSTIC_BYTES,
         );
-        if let Some(run_id) = firing.run {
-            let claimed: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM agent_dispatches WHERE run=?1)",
-                    [run_id.to_string()],
-                    |row| row.get(0),
-                )
-                .map_err(|e| e.to_string())?;
-            if claimed {
-                return Err("The execution service already owns this launch".into());
-            }
-            let mut run: crate::agent_execution::Run = decode(
-                &tx.query_row(
-                    "SELECT record FROM agent_runs WHERE id=?1",
-                    [run_id.to_string()],
-                    |row| row.get::<_, String>(0),
-                )
-                .map_err(|e| e.to_string())?,
-            )?;
-            if run.state != crate::agent_execution::State::Accepted {
-                return Err("The accepted run changed before start failure was recorded".into());
-            }
-            run.state = crate::agent_execution::State::Failed;
-            run.revision = run.revision.checked_add(1).ok_or("Run revision overflow")?;
-            run.finished_ms = Some(now_ms);
-            run.result.diagnostic = Some(diagnostic.clone());
-            tx.execute(
-                "UPDATE agent_runs SET state='failed',revision=?2,record=?3 WHERE id=?1",
-                params![run_id.to_string(), run.revision, encode(&run)?],
-            )
-            .map_err(|e| e.to_string())?;
-            super::automation_attention::stage(&tx, &run)?;
-            let mut agent: crate::agent_execution::Agent = decode(
-                &tx.query_row(
-                    "SELECT record FROM agents WHERE id=?1",
-                    [run.agent.to_string()],
-                    |row| row.get::<_, String>(0),
-                )
-                .map_err(|e| e.to_string())?,
-            )?;
-            if agent.session.is_none() {
-                agent.closed = true;
-                tx.execute(
-                    "UPDATE agents SET closed=1,record=?2 WHERE id=?1",
-                    params![agent.id.to_string(), encode(&agent)?],
-                )
-                .map_err(|e| e.to_string())?;
-                if automation.reuse_agent == Some(agent.id) {
-                    automation.reuse_agent = None;
-                }
-            }
-        }
+        fail_unsent_run(&tx, &mut automation, &firing, None, &diagnostic, now_ms)?;
         firing.state = FiringState::Failed;
         firing.finished_ms = Some(now_ms);
         firing.diagnostic = Some(diagnostic);
@@ -1751,6 +1702,10 @@ impl Registry {
             &key,
             Some(automation.definition.visibility.unwrap_or_default() == Visibility::Headfull),
         )?;
+        // Where the latest can still run, the reader has that run instead.
+        if next.due_ms > now_ms {
+            super::automation_sign_ins::skipped(&tx, &firing, now_ms)?;
+        }
         automation.next = Some(next);
         automation.updated_ms = now_ms;
         write_automation(&tx, &automation)?;
@@ -2893,6 +2848,11 @@ impl Registry {
             &key,
             definition.visibility.unwrap_or_default() == Visibility::Headfull,
         )?;
+        if firing.state == FiringState::Skipped
+            && matches!(firing.trigger, Trigger::Scheduled { .. })
+        {
+            super::automation_sign_ins::skipped(&tx, &firing, now_ms)?;
+        }
         if let Some(input) = input {
             tx.execute(
                 "UPDATE automation_firings SET input=?2 WHERE id=?1",
@@ -3173,7 +3133,9 @@ impl Registry {
             None
         };
         if firing.awaits_start() && firing.diagnostic == waiting {
-            // Refused as before: leave the saved rows as they are.
+            // Refused as before: leave the saved rows as they are. What it
+            // waits for may not be saved yet, as after going back a release.
+            tx.commit().map_err(|error| error.to_string())?;
             return Ok(SlotRetry::Waiting);
         }
         if !firing.state.is_active() {
@@ -3513,6 +3475,76 @@ fn keep_channel(
         .map_err(|error| error.to_string())?;
     }
     automation.channel = agent.channel();
+    Ok(())
+}
+
+/// Fails the run of `firing`, where it has one that was never dispatched, for
+/// `diagnostic`, with what it did before in `result`. An agent that never had
+/// a conversation ends with it.
+fn fail_unsent_run(
+    tx: &Transaction<'_>,
+    automation: &mut Automation,
+    firing: &Firing,
+    result: Option<crate::agent_execution::ResultSummary>,
+    diagnostic: &str,
+    now_ms: u64,
+) -> Result<(), String> {
+    let Some(run_id) = firing.run else {
+        return Ok(());
+    };
+    let claimed: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_dispatches WHERE run=?1)",
+            [run_id.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if claimed {
+        return Err("The execution service already owns this launch".into());
+    }
+    let mut run: crate::agent_execution::Run = decode(
+        &tx.query_row(
+            "SELECT record FROM agent_runs WHERE id=?1",
+            [run_id.to_string()],
+            |row| row.get::<_, String>(0),
+        )
+        .map_err(|e| e.to_string())?,
+    )?;
+    if run.state != crate::agent_execution::State::Accepted {
+        return Err("The accepted run changed before start failure was recorded".into());
+    }
+    run.state = crate::agent_execution::State::Failed;
+    run.revision = run.revision.checked_add(1).ok_or("Run revision overflow")?;
+    run.finished_ms = Some(now_ms);
+    if let Some(result) = result {
+        run.result = result;
+    }
+    run.result.diagnostic = Some(diagnostic.to_owned());
+    tx.execute(
+        "UPDATE agent_runs SET state='failed',revision=?2,record=?3 WHERE id=?1",
+        params![run_id.to_string(), run.revision, encode(&run)?],
+    )
+    .map_err(|e| e.to_string())?;
+    super::automation_attention::stage(tx, &run)?;
+    let mut agent: crate::agent_execution::Agent = decode(
+        &tx.query_row(
+            "SELECT record FROM agents WHERE id=?1",
+            [run.agent.to_string()],
+            |row| row.get::<_, String>(0),
+        )
+        .map_err(|e| e.to_string())?,
+    )?;
+    if agent.session.is_none() {
+        agent.closed = true;
+        tx.execute(
+            "UPDATE agents SET closed=1,record=?2 WHERE id=?1",
+            params![agent.id.to_string(), encode(&agent)?],
+        )
+        .map_err(|e| e.to_string())?;
+        if automation.reuse_agent == Some(agent.id) {
+            automation.reuse_agent = None;
+        }
+    }
     Ok(())
 }
 
