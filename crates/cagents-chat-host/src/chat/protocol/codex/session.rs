@@ -1472,6 +1472,82 @@ impl Codex {
         let cwd = self.cwd.clone();
         self.call(step, "skills/list", json!({"cwds":[cwd]}), Pending::Skills)
     }
+    /// Asks for the chosen model and effort in the running turn as well.
+    ///
+    /// The choice is staged for the next turn whatever comes of this: Codex
+    /// takes it into a turn only where its `step_model_switching` feature is
+    /// on and the turn allows it. Until it says so, the running turn is shown
+    /// with the model it started with.
+    pub(super) fn change_running_model(&mut self, step: &mut Step) {
+        let (Some(turn), Some(model)) = (
+            self.confirmed_turn().map(str::to_owned),
+            self.selected.clone(),
+        ) else {
+            return;
+        };
+        let reasoning = self
+            .reasoning
+            .clone()
+            .or_else(|| self.default_reasoning.get(&model).cloned());
+        // Codex reads no effort as the one the turn has, so a default it
+        // hasn't named can't be asked for.
+        if reasoning.is_none()
+            && self
+                .models
+                .iter()
+                .any(|known| known.id == model && !known.reasoning.is_empty())
+        {
+            return;
+        }
+        let asked = self
+            .pending
+            .values()
+            .any(|pending| matches!(pending, Pending::TurnModel { .. }));
+        if !asked
+            && self.running_model.as_ref() == Some(&model)
+            && self.running_reasoning == reasoning
+        {
+            return;
+        }
+        let mut params = json!({"threadId":self.thread,"turnId":turn,"model":model});
+        if let Some(effort) = &reasoning {
+            params["effort"] = json!(effort);
+        }
+        if let Err(error) = self.call(
+            step,
+            "turn/settings/update",
+            params,
+            Pending::TurnModel {
+                turn,
+                model,
+                reasoning,
+            },
+        ) {
+            tracing::debug!(error, "Could not ask for the model in the running turn");
+        }
+    }
+    /// Codex took `model` into the rest of `turn`.
+    pub(super) fn running_model_changed(
+        &mut self,
+        turn: &str,
+        model: String,
+        reasoning: Option<String>,
+        step: &mut Step,
+    ) {
+        if let Some((_, priced, _)) = self.turn_pricing.iter_mut().find(|(id, _, _)| id == turn) {
+            *priced = Some(model.clone());
+        }
+        if self.confirmed_turn() != Some(turn) || self.model_turn.as_deref() != Some(turn) {
+            return;
+        }
+        self.running_model = Some(model);
+        self.running_reasoning = reasoning;
+        self.active_model_event(step);
+        step.events.push(Event::Status {
+            busy: true,
+            detail: "The chosen model applies to the rest of this turn".into(),
+        });
+    }
     /// What the model picker calls the model `id`.
     pub(super) fn model_label<'a>(&'a self, id: &'a str) -> &'a str {
         self.models

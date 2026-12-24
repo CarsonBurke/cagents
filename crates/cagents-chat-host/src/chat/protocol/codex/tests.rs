@@ -10134,6 +10134,73 @@ fn active_model_turn_settled_duplicate_cannot_claim_a_new_scalar_lifecycle() {
 }
 
 #[test]
+fn a_model_chosen_mid_turn_runs_in_it_only_once_codex_takes_it() {
+    let choose = |model: &str, reasoning: Option<&str>| Command::SetModel {
+        model: model.into(),
+        reasoning: reasoning.map(str::to_owned),
+    };
+    let running = || {
+        let mut adapter = adapter();
+        adapter.models.push(Model {
+            id: "next-model".into(),
+            label: "Next model".into(),
+            reasoning: vec!["high".into()],
+        });
+        adapter.effective_model = Some("model".into());
+        adapter.effective_reasoning = Some("future-effort".into());
+        adapter
+            .receive(active_model_turn_started("active"))
+            .unwrap();
+        adapter
+    };
+    let asked = |step: &Step| {
+        let [frame] = step.writes.as_slice() else {
+            panic!("{:?}", step.writes)
+        };
+        assert_eq!(frame["method"], "turn/settings/update");
+        assert_eq!(
+            frame["params"],
+            json!({"threadId":"thread-exact","turnId":"active","model":"next-model","effort":"high"})
+        );
+        frame["id"].clone()
+    };
+
+    let mut adapter = running();
+    let step = adapter.command(choose("next-model", Some("high"))).unwrap();
+    let id = asked(&step);
+    assert_active_model_selection(&adapter, Some("model"), Some("future-effort"));
+    let step = adapter
+        .receive(json!({"id":id,"result":{"status":"applied"}}))
+        .unwrap();
+    assert!(step.events.iter().any(|event| matches!(event,
+        Event::ActiveModel(Some(model)) if model.id == "next-model")));
+    assert_active_model_selection(&adapter, Some("next-model"), Some("high"));
+    // It runs already, so choosing it again asks for nothing.
+    let step = adapter.command(choose("next-model", Some("high"))).unwrap();
+    assert!(step.writes.is_empty());
+
+    // Codex without the feature, or a turn that ended first: the choice waits
+    // for the next turn, and nothing reads as a failure.
+    for mut reply in [
+        json!({"error":{"code":-32600,"message":"turn settings updates require the step_model_switching feature"}}),
+        json!({"error":{"code":-32601,"message":"Method not found"}}),
+        json!({"result":{"status":"targetUnavailable"}}),
+    ] {
+        let mut adapter = running();
+        let step = adapter.command(choose("next-model", Some("high"))).unwrap();
+        reply["id"] = asked(&step);
+        assert!(adapter.receive(reply).unwrap().events.is_empty());
+        assert_active_model_selection(&adapter, Some("model"), Some("future-effort"));
+        assert_eq!(adapter.selected.as_deref(), Some("next-model"));
+        assert!(adapter.selection_dirty);
+    }
+
+    // An effort Codex hasn't named can't be asked for in the turn.
+    let step = running().command(choose("next-model", None)).unwrap();
+    assert!(step.writes.is_empty());
+}
+
+#[test]
 fn active_model_stays_visible_when_a_different_model_is_staged() {
     let mut adapter = adapter();
     adapter.models.push(Model {
@@ -10257,7 +10324,7 @@ fn catalog_default_reasoning_is_reported_separately_from_selected_effort() {
 }
 
 #[test]
-fn changing_model_never_sends_control_to_a_running_turn() {
+fn changing_model_never_sends_control_to_a_turn_codex_has_not_started() {
     let mut adapter = adapter();
     adapter.observe_scalar_busy(true);
     adapter.history_turn = Some("active".into());

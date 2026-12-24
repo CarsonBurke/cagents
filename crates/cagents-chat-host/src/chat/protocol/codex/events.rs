@@ -260,6 +260,11 @@ impl Codex {
                 if matches!(pending, Pending::SideSource { .. }) {
                     return Ok(step);
                 }
+                if matches!(pending, Pending::TurnModel { .. }) {
+                    // The choice still waits for the next turn, as shown.
+                    tracing::debug!(%error, "Codex keeps the running turn's model");
+                    return Ok(step);
+                }
                 if matches!(pending, Pending::Terminals) {
                     self.terminals_listed(None, &mut step)?;
                     return Ok(step);
@@ -1281,6 +1286,16 @@ impl Codex {
                 }
                 Pending::CourierSteer { .. } => self.courier_steer = Some(Ok(())),
                 Pending::Steer => {}
+                Pending::TurnModel {
+                    turn,
+                    model,
+                    reasoning,
+                } => {
+                    // Otherwise the turn ended before the choice reached it.
+                    if result["status"] == "applied" {
+                        self.running_model_changed(&turn, model, reasoning, &mut step);
+                    }
+                }
             }
             if let Some(request) = prompt {
                 step.prompt_acknowledgement = Some(PromptAcknowledgement::Settled {

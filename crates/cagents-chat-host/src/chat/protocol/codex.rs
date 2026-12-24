@@ -999,6 +999,13 @@ enum Pending {
     Other,
     /// A `thread/settings/update` for permissions, until Codex answers.
     PermissionMode,
+    /// The model and effort asked for the rest of `turn`, whose answer says
+    /// whether Codex took them into it.
+    TurnModel {
+        turn: String,
+        model: String,
+        reasoning: Option<String>,
+    },
     /// The person's steer of the turn, whose answer says whether Codex took
     /// the message.
     Steer,
