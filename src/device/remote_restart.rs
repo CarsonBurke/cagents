@@ -15,7 +15,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 /// SSH has ten seconds to connect, then the device's CLI waits an ordinary
 /// request's time for a daemon that may not answer.
 const REVIEW_TIMEOUT: Duration = Duration::from_secs(30);
-/// Past the ten seconds a daemon is given to exit, restoring what it hosted
+/// Past the time a daemon is given to exit, restoring what it hosted
 /// can take as long as its conversations are many.
 const RESTART_TIMEOUT: Duration = Duration::from_secs(120);
 /// A reply is one JSON line; a login shell can print around it.
@@ -114,7 +114,7 @@ fn data(name: &str, reply: &Reply) -> Result<Value, String> {
         return Err(match error["message"].as_str() {
             // What a CLI without the command says of its arguments.
             _ if error["kind"] == "usage" => format!(
-                "{name} runs an older cagents that can't be restarted from this computer. Run `cagents device update {name}`, or restart it on {name}."
+                "{name} runs an older cagents that can't be restarted from this computer. On {name}, run `cagents daemon stop-for-rebuild --including-subagents`, which ends every chat and terminal there, then start the background service again from here."
             ),
             Some(message) => said(message),
             None => unreadable(name),
@@ -216,7 +216,7 @@ mod tests {
         ));
         assert!(older.contains("runs an older cagents"), "{older}");
         assert!(
-            older.contains("cagents device update build-host"),
+            older.contains("cagents daemon stop-for-rebuild --including-subagents"),
             "{older}"
         );
         assert_eq!(

@@ -477,6 +477,26 @@ impl Cagents {
         self.inspect_saved_terminal_for(card, false)
     }
 
+    /// Looks again for the saved terminals that a daemon which didn't answer
+    /// left unchecked, now that it does. Nothing is started by it.
+    pub(super) fn recheck_unavailable_saved_terminals(&mut self) -> Task<Message> {
+        let cards = self
+            .saved_terminals
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.authority.token().is_none())
+            .map(|(card, _)| *card)
+            .collect::<Vec<_>>();
+        Task::batch(
+            cards
+                .into_iter()
+                .filter(|card| self.saved_terminal_unavailable(*card))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|card| self.inspect_saved_terminal(card)),
+        )
+    }
+
     fn inspect_saved_terminal_for(&mut self, card: CardId, relaunch: bool) -> Task<Message> {
         if self.terminal_start_in_flight(card)
             || self.pane_close_owned(card)

@@ -109,9 +109,11 @@ enum Daemon<Build> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Check {
     Compatible,
-    /// It can be used as it is, but runs this older release.
+    /// It can be used as it is, but runs this older release, which an update
+    /// from here replaces unless `blocked` says why it can't.
     Older {
         version: String,
+        blocked: Option<String>,
     },
     /// It has an older cagents; its daemon, if it answered, speaks `protocol`.
     Update {
@@ -153,13 +155,18 @@ pub fn check(device: &Device) -> io::Result<(Check, Option<String>)> {
             Ok(plan) if plan.action != Action::Nothing => (
                 Check::Older {
                     version: version.to_owned(),
+                    blocked: None,
                 },
                 plan.note,
             ),
             Ok(plan) => (Check::Compatible, plan.note),
-            // It works as it is, so what keeps it from being updated from
-            // here is only worth a note.
-            Err(error) => (Check::Compatible, Some(error.to_string())),
+            Err(error) => (
+                Check::Older {
+                    version: version.to_owned(),
+                    blocked: Some(error.to_string()),
+                },
+                None,
+            ),
         });
     }
     let plan = planned?;
