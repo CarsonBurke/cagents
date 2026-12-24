@@ -116,8 +116,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             // Without a turn Git may refuse to update the ref, for which the
             // copy here serves as well.
             let turn = REMOTE_FETCHES.lock_within(common_dir, LIMIT / 2, cancellation);
-            fetch = push_preview::asking_nobody(fetch)
-                .timeout(LIMIT.saturating_sub(started.elapsed()));
+            fetch =
+                push_preview::asking_nobody(fetch).timeout(LIMIT.saturating_sub(started.elapsed()));
             turn
         } else {
             REMOTE_FETCHES.lock_unless_cancelled(common_dir, cancellation)

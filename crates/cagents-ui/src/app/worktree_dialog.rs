@@ -2306,9 +2306,7 @@ mod tests {
     #[test]
     fn a_branch_with_a_worktree_offers_that_worktree() {
         let Fixture {
-            mut app,
-            project,
-            ..
+            mut app, project, ..
         } = fixture();
         let _ = app.update(Message::WorktreeBranchChanged("topic".into()));
         let _ = app.update(Message::SubmitWorktree);

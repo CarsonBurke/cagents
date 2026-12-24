@@ -832,11 +832,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     ValidationError::Io(format!("journal write failed: {error}"))
                 })?;
             if let Some(consent) = &journal.pr_checkout {
-                self.fetch_reviewed_pr_creation_head(
-                    &journal.request,
-                    consent,
-                    cancellation,
-                )?;
+                self.fetch_reviewed_pr_creation_head(&journal.request, consent, cancellation)?;
             } else if let BaseRevision::RemoteRef(reference) = &journal.request.base {
                 let base = base_refresh::RemoteBase {
                     reference,

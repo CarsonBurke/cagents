@@ -875,7 +875,8 @@ mod tests {
             signal: None,
             stdout: Vec::new(),
             stderr: b"fatal: unable to access 'https://git.example.invalid/app.git/'\n".to_vec(),
-            message: "Couldn't fetch origin/topic, so this starts from the copy fetched earlier".into(),
+            message: "Couldn't fetch origin/topic, so this starts from the copy fetched earlier"
+                .into(),
             started: true,
         };
         let cached = created_worktree_notice(path, std::slice::from_ref(&warning));
