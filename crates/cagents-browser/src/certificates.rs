@@ -52,10 +52,12 @@ impl Place {
 
 #[derive(Debug, Default)]
 pub struct Exceptions {
-    /// The certificate, in DER, the person let stand at each place.
+    /// The certificate, in DER, the person last let stand at each place.
     allowed: HashMap<Place, Vec<u8>>,
-    /// The names Chromium has an exception of its own for.
-    recorded: HashSet<String>,
+    /// Every certificate they let stand at any port of a name.
+    accepted: HashMap<String, HashSet<Vec<u8>>>,
+    /// The certificate Chromium has an exception of its own for, by name.
+    recorded: HashMap<String, Vec<u8>>,
 }
 
 impl Exceptions {
@@ -66,33 +68,54 @@ impl Exceptions {
             .is_some_and(|allowed| allowed == certificate)
     }
 
+    /// Whether the person let any certificate stand at `place`. While it
+    /// isn't the one its server sends, that one has changed.
+    pub fn known(&self, place: &Place) -> bool {
+        self.allowed.contains_key(place)
+    }
+
+    /// Whether Chromium's record has to be cleared before it takes in
+    /// `certificate` for `place`: it keeps one for each name, so that none
+    /// lets a server pass that the person allowed another for.
+    pub fn crowds(&self, place: &Place, certificate: &[u8]) -> bool {
+        self.recorded
+            .get(&place.host)
+            .is_some_and(|recorded| recorded != certificate)
+    }
+
     /// The person lets `certificate` stand at `place`, or did before:
     /// Chromium is about to record it.
     pub fn allow(&mut self, place: Place, certificate: Vec<u8>) {
-        self.recorded.insert(place.host.clone());
+        self.accepted
+            .entry(place.host.clone())
+            .or_default()
+            .insert(certificate.clone());
+        self.recorded
+            .insert(place.host.clone(), certificate.clone());
         self.allowed.insert(place, certificate);
     }
 
-    /// Whether another certificate than `certificate` was let stand at
-    /// `place`, which it no longer is.
-    pub fn replaced(&mut self, place: &Place, certificate: &[u8]) -> bool {
-        let replaced = self
-            .allowed
-            .get(place)
-            .is_some_and(|allowed| allowed != certificate);
-        if replaced {
-            self.allowed.remove(place);
-        }
-        replaced
-    }
-
-    /// Whether Chromium may let the server at `url` pass on an exception
-    /// made for another port.
+    /// Whether Chromium would let the server at `url` pass with a
+    /// certificate the person didn't let stand there.
     pub fn overreach(&self, url: &str) -> bool {
         !self.recorded.is_empty()
             && Place::of(url).is_some_and(|place| {
-                self.recorded.contains(&place.host) && !self.allowed.contains_key(&place)
+                self.recorded
+                    .get(&place.host)
+                    .is_some_and(|recorded| !self.allows(&place, recorded))
             })
+    }
+
+    /// Whether the server at `place`, whose page opened with `certificate`,
+    /// passed though the person didn't let that stand there. Chromium lets
+    /// one pass that can't be verified only as they accepted it for another
+    /// port, or at an earlier time.
+    pub fn slipped(&self, place: &Place, certificate: &[u8]) -> bool {
+        !self.allows(place, certificate)
+            && self
+                .accepted
+                .get(&place.host)
+                .is_some_and(|accepted| accepted.contains(certificate))
     }
 
     /// Whether Chromium has any exception on record.
@@ -166,8 +189,32 @@ mod tests {
         assert!(!exceptions.overreach("https://localhost:8443/"));
         assert!(exceptions.allows(&place, b"first"));
 
-        assert!(!exceptions.replaced(&place, b"first"));
-        assert!(exceptions.replaced(&place, b"second"));
-        assert!(!exceptions.allows(&place, b"first"));
+        assert!(exceptions.known(&place));
+        assert!(!exceptions.known(&Place::of("https://localhost:8443/").unwrap()));
+    }
+
+    #[test]
+    fn a_certificate_accepted_for_one_port_doesnt_pass_at_another() {
+        let mut exceptions = Exceptions::default();
+        let [one, other] = ["https://localhost:5173/", "https://localhost:8443/"]
+            .map(|url| Place::of(url).unwrap());
+        for place in [&one, &other] {
+            assert!(!exceptions.crowds(place, b"first"));
+            exceptions.allow(place.clone(), b"first".to_vec());
+        }
+        assert!(!exceptions.overreach("https://localhost:5173/"));
+        assert!(!exceptions.slipped(&one, b"first"));
+
+        // Both servers' certificate changes, and one is asked about.
+        assert!(exceptions.crowds(&one, b"second"));
+        exceptions.cleared();
+        exceptions.allow(one.clone(), b"second".to_vec());
+        assert!(!exceptions.overreach("https://localhost:5173/"));
+        assert!(exceptions.overreach("https://localhost:8443/"));
+        assert!(exceptions.slipped(&other, b"second"));
+        // The earlier one no longer stands where another took its place.
+        assert!(exceptions.slipped(&one, b"first"));
+        // One that was never accepted was verified, or it wouldn't open.
+        assert!(!exceptions.slipped(&other, b"third"));
     }
 }

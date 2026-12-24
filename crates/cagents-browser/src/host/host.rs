@@ -374,8 +374,7 @@ impl Reply {
                 place,
                 certificate,
             } => {
-                exceptions().allow(place, certificate);
-                callback.cont();
+                let_stand(place, certificate, &callback);
             }
         }
     }
@@ -1655,14 +1654,23 @@ pub fn clear_exceptions() {
     }
 }
 
+/// The navigation that waits on `callback` goes on to `place`, whose
+/// `certificate` the person let stand.
+fn let_stand(place: Place, certificate: Vec<u8>, callback: &Callback) {
+    if exceptions().crowds(&place, &certificate) {
+        clear_exceptions();
+    }
+    exceptions().allow(place, certificate);
+    callback.cont();
+}
+
 /// Whether Chromium has an exception for a server on this computer.
 pub fn has_exceptions() -> bool {
     exceptions().recorded()
 }
 
-/// Whether Chromium might load `url` from a server whose certificate the
-/// person was never asked about, since they let another port of its name
-/// stand.
+/// Whether Chromium might load `url` from a server with a certificate the
+/// person let stand only at another port of its name.
 pub fn overreaching(url: &str) -> bool {
     exceptions().overreach(url)
 }
@@ -1720,14 +1728,10 @@ pub fn certificate_refused(
         return false;
     }
     if exceptions().allows(&place, &certificate) {
-        exceptions().allow(place, certificate);
-        callback.cont();
+        let_stand(place, certificate, callback);
         return true;
     }
-    let changed = exceptions().replaced(&place, &certificate);
-    if changed {
-        clear_exceptions();
-    }
+    let changed = exceptions().known(&place);
     ask(
         pane,
         Question {
@@ -1768,30 +1772,58 @@ pub fn certificate_gone(pane: PaneId) {
 }
 
 /// Whether the page `browser` has just opened in the person's `pane` is one
-/// whose certificate they let stand.
+/// whose certificate can't be verified. One that passed without the person
+/// having let it stand there is loaded again, to ask.
 pub fn unverified(pane: PaneId, browser: &Browser) -> bool {
-    let Some((place, certificate)) = browser
-        .host()
-        .and_then(|host| host.visible_navigation_entry())
-        .and_then(|entry| {
-            let place = Place::of(&CefString::from(&entry.url()).to_string())?;
-            let certificate = der(&entry.sslstatus()?.x509_certificate()?)?;
-            Some((place, certificate))
-        })
+    let Some(url) = browser
+        .main_frame()
+        .map(|frame| CefString::from(&frame.url()).to_string())
     else {
         return false;
     };
-    if exceptions().allows(&place, &certificate) {
-        return true;
+    let Some(place) = Place::of(&url) else {
+        return false;
+    };
+    // The visible entry is another page's while the person has just asked
+    // for that one.
+    let certificate = browser
+        .host()
+        .and_then(|host| host.visible_navigation_entry())
+        .filter(|entry| CefString::from(&entry.url()).to_string() == url)
+        .and_then(|entry| der(&entry.sslstatus()?.x509_certificate()?));
+    let Some(certificate) = certificate else {
+        return exceptions().known(&place);
+    };
+    if !exceptions().slipped(&place, &certificate) {
+        return exceptions().allows(&place, &certificate);
     }
-    // Chromium let it pass on an exception for another port of the same
-    // name, or the certificate would have been asked about.
-    if exceptions().replaced(&place, &certificate) {
-        clear_exceptions();
-        eprintln!("cagents-browser: pane {pane:?} loads again to ask about a changed certificate");
-        browser.reload_ignore_cache();
+    eprintln!("cagents-browser: pane {pane:?} loads again to ask about its certificate");
+    clear_exceptions();
+    // A connection that is already open asks about nothing.
+    if let Some(context) = request_context_get_global_context() {
+        context.close_all_connections(Some(&mut AskAgainBuilder::new(browser.clone(), url)));
     }
-    false
+    true
+}
+
+wrap_completion_callback! {
+    struct AskAgainBuilder {
+        browser: Browser,
+        url: String,
+    }
+
+    // Loads `url` again, if it is still the page `browser` shows.
+    impl CompletionCallback {
+        fn on_complete(&self) {
+            let shows = self
+                .browser
+                .main_frame()
+                .is_some_and(|frame| CefString::from(&frame.url()).to_string() == self.url);
+            if shows {
+                self.browser.reload_ignore_cache();
+            }
+        }
+    }
 }
 
 /// The pane's DevTools target was reported, or couldn't be.

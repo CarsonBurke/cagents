@@ -34,9 +34,31 @@ pub fn serve(page: impl Fn(&str) -> String + Send + Sync + 'static) -> String {
 
 /// Reads one request from `stream` and answers it with its page.
 pub fn answer(stream: impl Read + Write, page: &dyn Fn(&str) -> String) {
+    respond(&mut BufReader::new(stream), page, None);
+}
+
+/// Answers each request that comes over `stream`, until one comes once it is
+/// no longer to `stay` open.
+pub fn answer_each(
+    stream: impl Read + Write,
+    page: &dyn Fn(&str) -> String,
+    stay: &dyn Fn() -> bool,
+) {
     let mut reader = BufReader::new(stream);
+    while respond(&mut reader, page, Some(stay)) {}
+}
+
+fn respond(
+    reader: &mut BufReader<impl Read + Write>,
+    page: &dyn Fn(&str) -> String,
+    stay: Option<&dyn Fn() -> bool>,
+) -> bool {
     let mut asked = String::new();
-    let _ = reader.read_line(&mut asked);
+    let read = reader.read_line(&mut asked).unwrap_or(0);
+    // Whoever asks on a connection that ends unanswered asks again on a new one.
+    if stay.is_some_and(|stay| read == 0 || !stay()) {
+        return false;
+    }
     let mut line = String::new();
     while reader.read_line(&mut line).unwrap_or(0) > 0 && !line.trim().is_empty() {
         line.clear();
@@ -45,10 +67,15 @@ pub fn answer(stream: impl Read + Write, page: &dyn Fn(&str) -> String) {
     let stream = reader.get_mut();
     let _ = write!(
         stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
-        page.len()
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n{page}",
+        page.len(),
+        if stay.is_some() {
+            "keep-alive"
+        } else {
+            "close"
+        }
     );
-    let _ = stream.flush();
+    stream.flush().is_ok() && stay.is_some()
 }
 
 pub struct Host {

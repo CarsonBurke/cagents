@@ -59,8 +59,26 @@ struct Server {
 }
 
 impl Server {
+    /// It closes each connection once it has answered.
     fn start(
         certificate: Certificate,
+        page: impl Fn(&str) -> String + Send + Sync + 'static,
+    ) -> Self {
+        Self::serve(certificate, false, page)
+    }
+
+    /// It keeps connections open for as long as it has the certificate they
+    /// were opened with, as a server does until it is started again.
+    fn keeping(
+        certificate: Certificate,
+        page: impl Fn(&str) -> String + Send + Sync + 'static,
+    ) -> Self {
+        Self::serve(certificate, true, page)
+    }
+
+    fn serve(
+        certificate: Certificate,
+        keeps: bool,
         page: impl Fn(&str) -> String + Send + Sync + 'static,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -70,10 +88,16 @@ impl Server {
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let config = configs.lock().unwrap().clone();
-                let page = page.clone();
+                let (configs, page) = (configs.clone(), page.clone());
                 std::thread::spawn(move || {
-                    let connection = ServerConnection::new(config).unwrap();
-                    support::answer(StreamOwned::new(connection, stream), &*page);
+                    let connection = ServerConnection::new(config.clone()).unwrap();
+                    let stream = StreamOwned::new(connection, stream);
+                    if keeps {
+                        let stay = || Arc::ptr_eq(&config, &configs.lock().unwrap());
+                        support::answer_each(stream, &*page, &stay);
+                    } else {
+                        support::answer(stream, &*page);
+                    }
                 });
             }
         });
@@ -158,6 +182,10 @@ fn reload(host: &Host) {
     });
 }
 
+const CHANGED: DialogKind = DialogKind::Certificate {
+    problem: CertificateProblem::Issuer,
+    changed: true,
+};
 const UNKNOWN: DialogKind = DialogKind::Certificate {
     problem: CertificateProblem::Issuer,
     changed: false,
@@ -189,13 +217,13 @@ fn the_person_lets_one_server_and_certificate_stand() {
     server.change(SECOND);
     reload(&host);
     let changed = asked(&host, &server);
-    assert_eq!(
-        changed.kind,
-        DialogKind::Certificate {
-            problem: CertificateProblem::Issuer,
-            changed: true,
-        }
-    );
+    assert_eq!(changed.kind, CHANGED);
+    // Refused, it is still said to have changed.
+    answer(&host, &changed, false);
+    host.until(|event| matches!(event, Event::Loading { loading: false, .. }).then_some(()));
+    go(&host, server.url());
+    let changed = asked(&host, &server);
+    assert_eq!(changed.kind, CHANGED);
     answer(&host, &changed, true);
     assert!(opened(&host, "secret"));
 
@@ -234,6 +262,62 @@ fn another_port_with_the_same_certificate_is_asked_about() {
     // The first server's still stands.
     go(&host, server.url());
     assert!(opened(&host, "read read"));
+}
+
+#[test]
+fn a_changed_certificate_is_asked_about_at_each_port() {
+    let servers = [(); 2].map(|()| Server::keeping(FIRST, titled("secret")));
+    let host = Host::start("certificate-changed");
+    host.open(servers[0].url(), None);
+    answer(&host, &asked(&host, &servers[0]), true);
+    assert!(opened(&host, "secret"));
+    go(&host, servers[1].url());
+    answer(&host, &asked(&host, &servers[1]), true);
+    assert!(opened(&host, "secret"));
+
+    // The connections they had were for the first certificate.
+    for server in &servers {
+        server.change(SECOND);
+    }
+    for server in &servers {
+        go(&host, server.url());
+        let dialog = asked(&host, server);
+        assert_eq!(dialog.kind, CHANGED);
+        answer(&host, &dialog, true);
+        assert!(opened(&host, "secret"));
+    }
+}
+
+/// A page can have a connection opened to a port the person was never asked
+/// about, which has the certificate they let stand for the page's own.
+#[test]
+fn a_connection_opened_ahead_doesnt_open_a_page_unasked() {
+    let other = Server::keeping(FIRST, titled("secret"));
+    let port = other.port;
+    let server = Server::keeping(FIRST, move |_| {
+        format!("<title>ahead</title><link rel=preconnect href='https://localhost:{port}/'>")
+    });
+    let host = Host::start("certificate-ahead");
+    host.open(server.url(), None);
+    answer(&host, &asked(&host, &server), true);
+    assert!(opened(&host, "ahead"));
+    // Time for the connection, which nothing reports.
+    std::thread::sleep(Duration::from_secs(1));
+    go(&host, other.url());
+    let dialog = host.until(|event| match event {
+        Event::Document { unverified, .. } => {
+            assert!(unverified, "it opened unmarked");
+            None
+        }
+        Event::Dialog {
+            dialog: Some(dialog),
+            ..
+        } => Some(dialog.clone()),
+        _ => None,
+    });
+    assert_eq!(dialog.kind, UNKNOWN);
+    answer(&host, &dialog, true);
+    assert!(opened(&host, "secret"));
 }
 
 #[test]

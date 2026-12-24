@@ -859,6 +859,9 @@ wrap_request_handler! {
             }
             if !self.pane.1 {
                 let main = frame.is_none_or(|frame| frame.is_main() == 1);
+                if main {
+                    host::certificate_gone(self.pane.0);
+                }
                 let url = request.map(|request| CefString::from(&request.url()).to_string());
                 return url.is_some_and(|url| !host::may_browse(&url, main)).into();
             }
