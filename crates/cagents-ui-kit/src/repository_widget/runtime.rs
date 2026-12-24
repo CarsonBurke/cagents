@@ -41,6 +41,8 @@ impl RepositoryRuntime {
         Self {
             directory_only: descriptor.selected_file.is_some(),
             descriptor,
+            opened_from: None,
+            asking_about: Vec::new(),
             review_origin: None,
             kept_comparison: None,
             departed: None,

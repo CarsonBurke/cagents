@@ -5,6 +5,9 @@
 //! named on GitHub, by an address or by what a push printed, or in the
 //! project the work was done in, which [`super::super`] keys by its common
 //! Git directory.
+//!
+//! Editing a file that Git ignores, such as a reviewer's notes, works on
+//! neither: nobody would commit it.
 
 use super::super::{
     store::Touch,
@@ -14,11 +17,18 @@ use crate::{
     host::file_revision::modified_unix_ms,
     project_location::git_directories,
     pull_request_signals::{Reference, Relation, RepoKeyOrd, Signal},
+    repository::{CancellationToken, RepositoryService},
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    ffi::OsStr,
+    os::unix::ffi::OsStrExt as _,
     path::{Path, PathBuf},
+    time::Duration,
 };
+
+/// How long Git may take to say what a checkout ignores.
+const IGNORED_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Pull request `number` of `repository`.
 pub(super) fn pull_request(repository: &RepoKeyOrd, number: u64) -> String {
@@ -46,12 +56,20 @@ fn address(repository: &RepoKeyOrd) -> String {
 
 /// What `found` says a conversation started in `directory` worked on, once
 /// for each thing, way of working on it and time. Being named is not work.
-pub(super) fn of(found: &[Found], directory: &Path) -> Vec<Touch> {
+///
+/// Git is run once for each checkout that files were edited in.
+pub(super) fn of(
+    found: &[Found],
+    directory: &Path,
+    cancellation: &CancellationToken,
+) -> Vec<Touch> {
     let mut places = Places {
         directory,
         checkouts: HashMap::new(),
     };
-    let mut touches = BTreeMap::<(String, Relation, u64), Touch>::new();
+    let mut touches = Vec::new();
+    // By the checkout they were made in, each with the files it changed.
+    let mut edits = BTreeMap::<PathBuf, Vec<(Touch, Vec<PathBuf>)>>::new();
     for Found {
         signal,
         by_subagent,
@@ -64,17 +82,69 @@ pub(super) fn of(found: &[Found], directory: &Path) -> Vec<Touch> {
         let Some(target) = places.target(signal, origin, at_unix_ms) else {
             continue;
         };
-        touches
-            .entry((target.clone(), signal.relation, at_unix_ms))
-            .and_modify(|touch| touch.by_subagent &= *by_subagent)
-            .or_insert(Touch {
-                target,
-                relation: signal.relation,
-                at_unix_ms,
-                by_subagent: *by_subagent,
-            });
+        let touch = Touch {
+            target,
+            relation: signal.relation,
+            at_unix_ms,
+            by_subagent: *by_subagent,
+        };
+        match places.edited(signal, origin) {
+            Some((root, files)) => edits.entry(root).or_default().push((touch, files)),
+            None => touches.push(touch),
+        }
     }
-    touches.into_values().collect()
+    for (root, edits) in edits {
+        let files = edits.iter().flat_map(|(_, files)| files).collect();
+        let ignored = ignored(&root, &files, cancellation);
+        touches.extend(
+            edits
+                .into_iter()
+                .filter(|(_, files)| !files.iter().all(|file| ignored.contains(file)))
+                .map(|(touch, _)| touch),
+        );
+    }
+    let mut merged = BTreeMap::<(String, Relation, u64), Touch>::new();
+    for touch in touches {
+        let by_subagent = touch.by_subagent;
+        merged
+            .entry((touch.target.clone(), touch.relation, touch.at_unix_ms))
+            .and_modify(|touch| touch.by_subagent &= by_subagent)
+            .or_insert(touch);
+    }
+    merged.into_values().collect()
+}
+
+/// Which of `files`, named from the checkout at `root`, Git would leave out
+/// of a commit. One it tracks isn't, whatever the ignore rules say of it, and
+/// where Git can't tell none is.
+fn ignored(
+    root: &Path,
+    files: &BTreeSet<&PathBuf>,
+    cancellation: &CancellationToken,
+) -> HashSet<PathBuf> {
+    // `./` keeps a leading `:` from reading as pathspec magic.
+    const HERE: &[u8] = b"./";
+    let mut input = Vec::new();
+    for file in files {
+        input.extend_from_slice(HERE);
+        input.extend_from_slice(file.as_os_str().as_bytes());
+        input.push(0);
+    }
+    let git = RepositoryService::system("git");
+    let command = git
+        .git_read(root, ["check-ignore", "-z", "--stdin"])
+        .stdin(input)
+        .timeout(IGNORED_TIMEOUT);
+    // It exits with status 1 when it ignores none of them.
+    match git.run(&command, cancellation) {
+        Ok(output) if output.success => output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter_map(|file| file.strip_prefix(HERE))
+            .map(|file| PathBuf::from(OsStr::from_bytes(file)))
+            .collect(),
+        _ => HashSet::new(),
+    }
 }
 
 /// `path` with the `~` it starts with, if any, as the shell reads it.
@@ -97,6 +167,7 @@ struct Places<'a> {
 
 #[derive(Clone)]
 struct Checkout {
+    root: PathBuf,
     project: String,
     /// The branch checked out, and since when.
     branch: Option<(String, u64)>,
@@ -130,6 +201,23 @@ impl Places<'_> {
         }
     }
 
+    /// The checkout that an edit changed files in, and those files, named
+    /// from there. `None` for any other work.
+    fn edited(&mut self, signal: &Signal, origin: &Origin) -> Option<(PathBuf, Vec<PathBuf>)> {
+        let Reference::CurrentBranch { directory } = &signal.reference else {
+            return None;
+        };
+        if origin.files.is_empty() {
+            return None;
+        }
+        let directory =
+            super::super::conversations::normalize(&self.place(origin, directory.as_deref()));
+        let root = self.checkout(&directory)?.root;
+        let within = directory.strip_prefix(&root).ok()?;
+        let files = origin.files.iter().map(|name| within.join(name)).collect();
+        Some((root, files))
+    }
+
     /// Where a command started in `origin`, else where the conversation was,
     /// did its work: where it `went` from there, if anywhere.
     fn place(&self, origin: &Origin, went: Option<&str>) -> PathBuf {
@@ -160,11 +248,16 @@ impl Places<'_> {
         }
         let checkout = directory
             .is_dir()
-            .then(|| directory.ancestors().find_map(git_directories))
+            .then(|| {
+                directory
+                    .ancestors()
+                    .find_map(|root| Some((root, git_directories(root)?)))
+            })
             .flatten()
-            .and_then(|git| {
+            .and_then(|(root, git)| {
                 let head = git.private.join("HEAD");
                 Some(Checkout {
+                    root: root.to_owned(),
                     project: git.common.to_str()?.to_owned(),
                     branch: std::fs::metadata(&head)
                         .ok()

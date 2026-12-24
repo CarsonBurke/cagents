@@ -5726,16 +5726,16 @@ fn a_prompt_for_a_held_agent_waits_until_its_console_reconnects() {
         follow_up.idempotency_key = key.into();
         submit(&host, &owner, follow_up).unwrap()
     };
-    let next = prompt(agent, "follow-up");
-    let run = || {
+    let run = |id| {
         registry(&host)
             .unwrap()
             .lock()
             .unwrap()
-            .agent_run(next.run.id)
+            .agent_run(id)
             .unwrap()
     };
-    assert_eq!(run().state, State::Accepted, "{:?}", run());
+    let unwanted = prompt(agent, "unwanted").run.id;
+    assert_eq!(run(unwanted).state, State::Accepted, "{:?}", run(unwanted));
     let refused = process(
         &host,
         owner.clone(),
@@ -5748,11 +5748,15 @@ fn a_prompt_for_a_held_agent_waits_until_its_console_reconnects() {
     )
     .unwrap_err();
     assert!(refused.contains("the console did not start"), "{refused}");
+    // It stands all the same for the prompt that waited.
+    assert_eq!(run(unwanted).state, State::Cancelled, "{:?}", run(unwanted));
+    let next = prompt(agent, "follow-up");
     // The conversation beside it goes on as if nothing were held.
     let other = prompt(beside.agent.id, "beside-follow-up");
     let other = settled(&host, other.run.id);
     assert_eq!(other.state, State::Succeeded, "{other:?}");
-    assert_eq!(run().state, State::Accepted, "{:?}", run());
+    let waiting = run(next.run.id);
+    assert_eq!(waiting.state, State::Accepted, "{waiting:?}");
     assert_eq!(prompts(root), 3);
 
     {

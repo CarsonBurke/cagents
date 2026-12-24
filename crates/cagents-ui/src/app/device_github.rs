@@ -258,6 +258,7 @@ impl Cagents {
                     .find(|project| project.id == project_id)
                 {
                     row.revoke_github();
+                    row.github_refusal = Some("Update cagents to open pull requests from here.");
                     row.github_status = reason;
                 }
                 self.show_device_github(project_id);
@@ -298,6 +299,7 @@ impl Cagents {
             .find(|project| project.id == project_id)
         {
             row.github_ready = availability.repository_key().is_some();
+            row.github_refusal = availability.refusal();
             if let GitHubAvailability::Ready {
                 pull_requests,
                 read,
@@ -307,8 +309,8 @@ impl Cagents {
                 row.replace_pull_requests(
                     pull_requests
                         .iter()
-                        .map(|(pr, checks)| {
-                            SidebarPullRequest::from_github(project_id, pr, checks).read_by(*read)
+                        .map(|(pr, _)| {
+                            SidebarPullRequest::from_github(project_id, pr).read_by(*read)
                         })
                         .collect(),
                 );
@@ -372,7 +374,7 @@ impl Cagents {
         else {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                self.device_github_missing(project_id),
+                self.github_missing(project_id),
             ));
             return Task::none();
         };
@@ -426,8 +428,9 @@ impl Cagents {
         Ok(request)
     }
 
-    /// Why a device project has no GitHub repository to act on.
-    pub(super) fn device_github_missing(&self, project_id: ProjectId) -> String {
+    /// Why a project, a device's or this computer's, has no GitHub repository
+    /// to act on.
+    pub(super) fn github_missing(&self, project_id: ProjectId) -> String {
         if let Some(reason) = self
             .device_github
             .projects

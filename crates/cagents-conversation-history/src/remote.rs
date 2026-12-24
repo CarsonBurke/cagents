@@ -295,6 +295,16 @@ pub fn draft_model(launch: crate::chat::Launch) -> Result<Option<String>, String
     }
 }
 
+/// Which conversations had some of `query`'s words said in them, on the
+/// computer this window shows, this one included: its daemon keeps what was
+/// said. An older daemon answers with an error.
+pub fn messages(query: String) -> Result<crate::wire::Messages, String> {
+    match ask(&mut connect()?, &Request::Messages { query })? {
+        Reply::Messages(messages) => Ok(messages),
+        _ => Err(unexpected()),
+    }
+}
+
 /// Resolve an inherited permission against policy on the selected device.
 /// A daemon that supplies only the ordinary preview has approved no override.
 pub fn remembered_draft_permission(

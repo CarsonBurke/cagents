@@ -816,7 +816,8 @@ collect_storage() (
                     -name account-usage.json -o -name '.account-usage.*' \
                     -o -name account-usage-history.bin -o -name '.account-usage-history.*' \
                     -o -name prompt-cache.json -o -name '.prompt-cache.*' \
-                    -o -name resume-catalog -o -name '.resume-catalog.*'
+                    -o -name resume-catalog -o -name '.resume-catalog.*' \
+                    -o -name 'messages.sqlite3*'
             fi
             continue
         fi

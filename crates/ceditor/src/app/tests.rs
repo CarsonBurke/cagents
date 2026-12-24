@@ -1,7 +1,9 @@
 use super::*;
+use cagents::repository::ChangeArea;
 use cagents_ui_kit::{
     lsp::{LspDiagnostic, LspRequestId, LspStatus},
     repository_widget::{AsyncIdentity, EditorAction},
+    sidebar::{ChangeGesture, ChangeGroupCommand},
 };
 
 // Kept byte-identical to the separately pinned native Find fixture by its
@@ -922,6 +924,66 @@ fn a_syntax_theme_change_requests_the_diff_on_screen_again() {
 fn sidebar_action(app: &mut Editor, action: SidebarAction) {
     let task = app.update(Message::Sidebar(action));
     run_tasks(app, task);
+}
+
+#[test]
+fn a_command_on_several_files_reaches_git() {
+    let directory = git_fixture();
+    let root = directory.path();
+    std::fs::write(root.join("tracked.txt"), "changed\n").unwrap();
+    std::fs::write(root.join("new.txt"), "new\n").unwrap();
+    let mut app = editor();
+    let id = open_real_git(&mut app, root, None);
+    let key = app
+        .tab(id)
+        .unwrap()
+        .navigation
+        .active_worktree()
+        .unwrap()
+        .clone();
+    let staged = || git(root, &["diff", "--cached", "--name-only"]);
+    let group = |area, command| SidebarAction::ChangeGroup {
+        key: key.clone(),
+        area,
+        command,
+    };
+
+    sidebar_action(
+        &mut app,
+        group(ChangeArea::Unstaged, ChangeGroupCommand::Stage),
+    );
+    assert!(app.notice.is_none(), "{:?}", app.notice);
+    assert_eq!(staged(), "tracked.txt");
+    sidebar_action(
+        &mut app,
+        group(ChangeArea::Staged, ChangeGroupCommand::Unstage),
+    );
+    assert_eq!(staged(), "");
+
+    for (area, path) in [
+        (ChangeArea::Unstaged, "tracked.txt"),
+        (ChangeArea::Untracked, "new.txt"),
+    ] {
+        sidebar_action(
+            &mut app,
+            SidebarAction::SelectChanges {
+                key: key.clone(),
+                area,
+                path: RepoPath::parse(path).unwrap(),
+                gesture: ChangeGesture::Toggle,
+                open: None,
+            },
+        );
+    }
+    sidebar_action(
+        &mut app,
+        SidebarAction::ChangePicked {
+            key: key.clone(),
+            command: ChangeGroupCommand::Stage,
+        },
+    );
+    assert!(app.notice.is_none(), "{:?}", app.notice);
+    assert_eq!(staged(), "new.txt\ntracked.txt");
 }
 
 #[test]
