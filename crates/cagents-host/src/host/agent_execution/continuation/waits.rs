@@ -1008,10 +1008,10 @@ fn went_on(wait: &LimitWait, launch: &Launch, snapshot: Option<&Snapshot>) -> Op
     if point.advanced_on_disk(launch) {
         return Some(true);
     }
-    let last = snapshot
-        .and_then(|snapshot| ResumePoint::capture(launch.provider, snapshot))
-        .or_else(|| ResumePoint::saved(launch))?;
-    Some(last != *point)
+    match snapshot.and_then(|snapshot| ResumePoint::capture(launch.provider, snapshot)) {
+        Some(last) => Some(last != *point),
+        None => point.is_last_on_disk(launch).then_some(false),
+    }
 }
 
 /// Whether what is known of the accounts now lets `wait` go on before what it
