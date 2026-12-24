@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -309,6 +310,7 @@ class LaneIsolationTests(unittest.TestCase):
         result = self.run_check()
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    @unittest.skipUnless(sys.platform == "linux", "the libraries are compared where builds run")
     def test_a_command_that_compiles_the_library_with_other_features_fails_and_names_them(self):
         self.use_marker_feature_in_the_daemon()
         result = self.run_check()
@@ -327,6 +329,16 @@ class LaneIsolationTests(unittest.TestCase):
         result = self.run_check()
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    @unittest.skipUnless(sys.platform == "linux", "the libraries are compared where builds run")
+    def test_a_command_cargo_cannot_resolve_is_reported_with_the_rest(self):
+        self.write_test_commands(**{"shared-cli": ("missing", ()), "host": ("missing", ())})
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1)
+        for command in ("shared-cli", "host"):
+            self.assertIn(f"test:lib {command}: cargo could not resolve it", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    @unittest.skipUnless(sys.platform == "linux", "the libraries are compared where builds run")
     def test_a_dev_dependency_that_depends_on_the_library_fails(self):
         self.write_test_commands()
         manifest = self.root / "Cargo.toml"

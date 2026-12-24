@@ -17,8 +17,6 @@ everything between it and that dependency, for themselves.
 """
 
 import argparse
-import importlib.machinery
-import importlib.util
 import json
 import os
 import subprocess
@@ -28,6 +26,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lane_manifest
+import script_loader
 
 # The packages each lane must never resolve, with what they stand for.
 GHOSTTY = {"ghostty-vt-sys": "Ghostty"}
@@ -138,9 +137,7 @@ def check(cargo, root, lane, selection, forbidden=None):
 
 def library_tests(root):
     """`test-lib`'s lanes, as the arguments that select each one's packages."""
-    loader = importlib.machinery.SourceFileLoader("test_lib_lanes", str(root / "scripts/test-lib"))
-    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-    loader.exec_module(module)
+    module = script_loader.load_repo_script(root, "scripts/test-lib", name="test_lib_lanes", register=False)
     return {name: ["--locked", "--no-default-features", "--package", package, "--lib", *features]
             for name, (package, _, features) in module.LANES.items()}
 
@@ -192,9 +189,13 @@ def differing_libraries(cargo, root, variables, group):
                      for package, kind, _, features in sorted(only)]
             problems.append(f"{first} and {name} each compile the shared library, because their features differ. "
                             "Name the missing ones in the root package's Cargo.toml:\n" + "\n".join(lines))
-    if shared_library(cargo, root, selections[OWN_TESTS[group]]):
-        problems.append(f"test:lib {OWN_TESTS[group]} compiles the shared library beside its test harness, "
-                        "because a dev-dependency of the root package depends on it")
+    own = f"test:lib {OWN_TESTS[group]}"
+    try:
+        if shared_library(cargo, root, selections[OWN_TESTS[group]]):
+            problems.append(f"{own} compiles the shared library beside its test harness, "
+                            "because a dev-dependency of the root package depends on it")
+    except RuntimeError as error:
+        problems.append(f"{own}: {error}")
     return problems
 
 
@@ -220,8 +221,9 @@ def main():
     for problem in check(arguments.cargo, arguments.root, "cagents/ui", ROOT_UI_SELECTION, ROOT_UI_FORBIDDEN):
         print(f"check-lane-isolation: the cagents/ui crate {problem}", file=sys.stderr)
         failed = True
-    # A fixture checkout need not have the library's test commands.
-    if (arguments.root / "scripts/test-lib").exists():
+    # Builds run on Linux, and the features to align are its. A fixture
+    # checkout need not have the library's test commands.
+    if sys.platform == "linux" and (arguments.root / "scripts/test-lib").exists():
         for group in SHARED_LIBRARY:
             for problem in differing_libraries(arguments.cargo, arguments.root, variables, group):
                 print(f"check-lane-isolation: {problem}", file=sys.stderr)
