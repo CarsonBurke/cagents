@@ -4709,7 +4709,10 @@ fn cost_estimate_label(estimate: crate::chat::pricing::CostEstimate) -> (String,
         "{amount} est.{}",
         if estimate.partial { " · observed" } else { "" }
     );
-    let mut tooltip = "API-equivalent text token estimate using the model, cached input, and service tier reported for observed requests. Rates checked 2026-10-12. ChatGPT plan usage is not billed per token; tool fees and regional premiums are excluded.".to_owned();
+    let mut tooltip = format!(
+        "API-equivalent text token estimate using the model, cached input, and service tier reported for observed requests. Rates checked {}. ChatGPT plan usage is not billed per token; tool fees and regional premiums are excluded.",
+        crate::chat::pricing::RATES_CHECKED
+    );
     if estimate.partial {
         tooltip.push_str(" Some usage could not be fully priced or reconciled, including unobserved earlier requests. This is a partial estimate, not a complete chat total.");
     }
