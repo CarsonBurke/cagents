@@ -1050,9 +1050,10 @@ impl Runtime {
         // them, links their transcripts while it lists them, tells how those
         // it left in the background are doing, and remembers which of its
         // parts the reader unfolded.
-        if !cached.is_some_and(|cached| cached.coordination.is_some()) {
+        let Some(coordinated) = cached.and_then(|cached| cached.coordination.as_deref()) else {
             return false;
-        }
+        };
+        self.holds_back(item, coordinated).hash(hasher);
         let mut unfolded: Vec<&str> = self
             .unfolded
             .iter()
@@ -1229,6 +1230,10 @@ impl Runtime {
                                     .as_deref()
                                     .filter(|coordinated| coordinated.is_card())
                                     .map(|coordinated| self.card_disclosure(item, coordinated)),
+                                cached
+                                    .coordination
+                                    .as_deref()
+                                    .is_some_and(|coordinated| self.holds_back(item, coordinated)),
                             )
                                 .hash(&mut revision);
                             revision.finish()

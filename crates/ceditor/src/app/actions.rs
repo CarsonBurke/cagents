@@ -1613,7 +1613,7 @@ impl Editor {
         }
         if self.note_operation_recovery_close_blocked() {
             self.notice = Some(
-                "Finish or resolve retained file operations before closing this window.".into(),
+                "A file change hasn’t finished, so this window stays open. What it needs is at the top of the window.".into(),
             );
             return self.cancel_exit();
         }

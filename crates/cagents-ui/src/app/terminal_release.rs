@@ -773,14 +773,9 @@ impl Cagents {
 
     /// How a notice names the terminal of closed pane `card`.
     fn released_terminal_subject(&self, card: CardId) -> String {
-        self.card_state(card).map_or_else(
+        self.notice_pane_name(card).map_or_else(
             || "a closed pane's terminal".to_owned(),
-            |state| {
-                format!(
-                    "the terminal of \u{201c}{}\u{201d}",
-                    self.card_display_title(state)
-                )
-            },
+            |name| format!("the terminal of {name}"),
         )
     }
 

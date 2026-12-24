@@ -10,7 +10,7 @@ use cosmic::{
 
 use crate::{
     design::{self, Tone, space},
-    interaction::{DisabledReason, TipBody, disabled_tooltip, tooltip},
+    interaction::{DisabledReason, TipBody, disabled_tooltip, tooltip, tooltip_above},
 };
 
 /// How large an icon target is.
@@ -66,6 +66,8 @@ pub struct IconButton<'a, Message> {
     tone: Option<Tone>,
     /// Drawn on [`design::soft_lift`] rather than the quiet surface.
     soft: bool,
+    /// Whether the tooltip opens above the control rather than below it.
+    tip_above: bool,
     on_press: Option<Message>,
     id: Option<widget::Id>,
 }
@@ -108,6 +110,7 @@ fn control<'a, Message>(glyph: Glyph, label: TipBody<'a>) -> IconButton<'a, Mess
         focus_stop: false,
         tone: None,
         soft: false,
+        tip_above: false,
         on_press: None,
         id: None,
     }
@@ -131,6 +134,13 @@ impl<'a, Message> IconButton<'a, Message> {
     /// one control there that stands for what pressing Enter does.
     pub fn soft(mut self) -> Self {
         self.soft = true;
+        self
+    }
+
+    /// Opens the tooltip above the control, for one just over a surface that
+    /// would cover it, such as a web page.
+    pub fn tip_above(mut self) -> Self {
+        self.tip_above = true;
         self
     }
 
@@ -240,6 +250,7 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
             focus_stop,
             tone,
             soft,
+            tip_above,
             on_press,
             id,
         } = control;
@@ -300,6 +311,8 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
         disabled_reason.wrap(button, |button| {
             if focus_stop && !enabled {
                 disabled_tooltip(button, label)
+            } else if tip_above {
+                tooltip_above(button, label)
             } else {
                 tooltip(button, label)
             }

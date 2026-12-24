@@ -368,6 +368,7 @@ impl Runtime {
         let bytes = self.snapshot.transcript_bytes();
         let cache_entries = self.cache.len();
         self.release_transcript_caches();
+        self.held_results = Default::default();
         self.logical_prose.release();
         Arc::make_mut(&mut self.snapshot).evict_transcript();
         self.prose_layout = Arc::default();

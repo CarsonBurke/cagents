@@ -193,11 +193,7 @@ impl Memory {
             .iter()
             .find(|context| context.subagent.as_deref() == subagent)?;
         let (geometry, top) = context.geometry.zip(context.top)?;
-        let at_end = match context.edge {
-            Some(Edge::Start) => false,
-            Some(Edge::End | Edge::Latest) => true,
-            None => context.follow_end && geometry.travel() - top <= 0.5,
-        };
+        let at_end = context.at_end(geometry, top);
         Some(Reading {
             subagent: context.subagent.clone(),
             geometry,
@@ -480,6 +476,25 @@ impl Memory {
             return true;
         }
         saved.shown_rows().any(|row| pending(&row.id))
+    }
+
+    /// Has [`Action::ReadingMoved`] say when any of `rows`, in place of those
+    /// awaited before, leaves the reader's view of the main transcript, or
+    /// they reach its end.
+    pub(super) fn await_leaving(&self, rows: impl Iterator<Item = String>) {
+        self.0.borrow_mut().awaited = rows.collect();
+    }
+
+    /// Whether the reader is at the end of the main transcript, which they
+    /// then follow as it grows, or has yet to be shown it.
+    pub(super) fn follows_end(&self) -> bool {
+        self.0
+            .borrow()
+            .contexts
+            .iter()
+            .find(|context| context.subagent.is_none())
+            .and_then(|context| Some(context.at_end(context.geometry?, context.top?)))
+            .unwrap_or(true)
     }
 
     /// The rows in `context`'s viewport as it was last laid out: those the
@@ -1593,6 +1608,14 @@ impl Context {
             *top += by;
         }
     }
+    /// Whether a reader `top` down `geometry` is at the end, or on their way.
+    fn at_end(&self, geometry: Geometry, top: f32) -> bool {
+        match self.edge {
+            Some(Edge::Start) => false,
+            Some(Edge::End | Edge::Latest) => true,
+            None => self.follow_end && geometry.travel() - top <= 0.5,
+        }
+    }
     /// The saved rows that intersected the saved viewport.
     fn shown_rows(&self) -> impl Iterator<Item = &Row> {
         // A row outside the painted viewport cannot anchor what the reader
@@ -1824,6 +1847,9 @@ struct Anchor {
     landing: Option<Landing>,
     /// Where the reader goes back to, once its rows are laid out.
     returning: Option<Reading>,
+    /// The main transcript's rows whose leaving the model waits for; see
+    /// [`Memory::await_leaving`].
+    awaited: Vec<String>,
 }
 
 /// Where the reader asked to be in history that was not loaded yet.
@@ -1834,6 +1860,30 @@ struct Landing {
 }
 
 impl Anchor {
+    /// Forgets the awaited rows that have left the reader's view, all of them
+    /// at the end. Returns whether there were any.
+    fn awaited_left(&mut self) -> bool {
+        let before = self.awaited.len();
+        if before == 0 {
+            return false;
+        }
+        let Some(context) = self
+            .contexts
+            .iter()
+            .find(|context| context.subagent.is_none())
+        else {
+            return false;
+        };
+        let place = context.geometry.zip(context.top);
+        if place.is_some_and(|(geometry, top)| context.at_end(geometry, top)) {
+            self.awaited.clear();
+        } else {
+            self.awaited
+                .retain(|id| context.shown_rows().any(|row| row.id == *id));
+        }
+        self.awaited.len() < before
+    }
+
     /// Where the halves a page around `pivot` keeps end, from the rows
     /// `subagent`'s transcript last laid out. `items` is the transcript's
     /// ids, its items in order first. A row can hold several items, such as
@@ -3300,6 +3350,14 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                         || previous.top != top
                         || previous.geometry != geometry
                 });
+            if changed
+                && self.subagent.is_none()
+                && !self.restoration_pending
+                && anchor.awaited_left()
+                && let Some(target) = self.target
+            {
+                shell.publish(action(Action::ReadingMoved(target)));
+            }
             // Only navigation toward an edge can request its page. Content
             // scrollables own their gestures, including retries at their ends.
             let wheel = match event {

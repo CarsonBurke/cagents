@@ -590,6 +590,104 @@ fn scoped_launch_failure_does_not_replace_a_restoring_daemon() {
 }
 
 #[test]
+fn a_start_during_the_last_moments_of_a_stop_launches_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("daemon.sock");
+    // The previous daemon has closed its listener and still holds the lease.
+    let mut ending = Some(hold_startup_lease(&socket));
+    let mut attempts = Vec::new();
+    let mut listener = None;
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let result = start_daemon_at(
+        &socket,
+        Duration::from_secs(5),
+        Path::new("fixture-daemon"),
+        true,
+        || Ok(sender),
+        |scoped| {
+            attempts.push(scoped);
+            if ending.take().is_none() {
+                listener = Some(crate::descriptor::bind(&socket).unwrap());
+                return Command::new("true").spawn();
+            }
+            Command::new("false").spawn()
+        },
+    );
+    result.unwrap();
+    reap_handed_off_child(&receiver);
+    // Still in its own scope: the scope launcher was not what failed.
+    assert_eq!(attempts, [true, true]);
+}
+
+#[test]
+fn a_daemon_that_fails_after_the_last_one_ended_is_launched_again_only_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("daemon.sock");
+    let mut ending = Some(hold_startup_lease(&socket));
+    let mut attempts = 0;
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let result = start_daemon_at(
+        &socket,
+        Duration::from_secs(5),
+        Path::new("fixture-daemon"),
+        false,
+        || Ok(sender),
+        |_| {
+            attempts += 1;
+            ending.take();
+            Command::new("false").spawn()
+        },
+    );
+    reap_handed_off_child(&receiver);
+    assert!(matches!(
+        result,
+        Err(HostedTerminalStartError::HostExited { .. })
+    ));
+    assert_eq!(attempts, 2);
+}
+
+#[test]
+fn an_explicit_start_waits_for_a_stopping_daemon_and_says_when_it_cannot() {
+    let start = |timeout, found: Vec<Reached>| {
+        let mut found = found.into_iter();
+        start_past_stopping_daemon(timeout, Duration::from_millis(1), || {
+            Ok(found.next().expect("asked again after an answer"))
+        })
+    };
+    let socket = PathBuf::from("daemon.sock");
+    let serving = |shutdown| Reached::Serving(socket.clone(), shutdown);
+    let long = Duration::from_secs(60);
+
+    assert_eq!(
+        start(
+            long,
+            vec![
+                serving(Some(ShutdownState::Draining)),
+                Reached::Ended,
+                serving(Some(ShutdownState::Running)),
+            ],
+        )
+        .unwrap(),
+        socket
+    );
+    // An older daemon does not say whether it is stopping.
+    assert_eq!(start(long, vec![serving(None)]).unwrap(), socket);
+    assert!(matches!(
+        start(
+            long,
+            vec![serving(Some(ShutdownState::CleanupFailed {
+                failed_attempts: 3
+            }))],
+        ),
+        Err(HostedTerminalStartError::StopBlocked)
+    ));
+    assert!(matches!(
+        start(Duration::ZERO, vec![serving(Some(ShutdownState::Draining))]),
+        Err(HostedTerminalStartError::StillStopping)
+    ));
+}
+
+#[test]
 fn readiness_timeout_hands_off_a_running_child() {
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("daemon.sock");

@@ -1921,11 +1921,20 @@ fn a_kept_home_with_a_released_sign_in_is_not_restorable() {
     assert!(!registry.is_released(marked_release));
     for (key, home) in [(listed_release, listed_home), (marked_release, marked_home)] {
         assert!(homes.is_unregistered(&registry, provider, key));
+        let refusal = store
+            .authorize_launch(&homes, &account_recipe(&home), Some(provider))
+            .err()
+            .unwrap();
         assert!(matches!(
-            store.authorize_launch(&homes, &account_recipe(&home), Some(provider)),
-            Err(LaunchAccountError::Removed { key: refused, restorable_home: false, .. })
+            refusal,
+            LaunchAccountError::Removed { key: refused, restorable_home: false, released: true, .. }
                 if refused == key
         ));
+        let said = refusal.to_string();
+        assert!(
+            said.contains("wasn't kept") && !said.contains("removed"),
+            "{said}"
+        );
     }
 }
 

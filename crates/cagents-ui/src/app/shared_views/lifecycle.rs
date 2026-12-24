@@ -927,6 +927,20 @@ impl Cagents {
                                 ))
                             {
                                 self.stash_unsent_chat(pane.id);
+                            } else if let CardKind::Terminal(terminal) = &pane.kind
+                                && (matches!(&*saved, CardKind::Chat(_))
+                                    || matches!(
+                                        self.cards.get(&pane.id),
+                                        Some(CardRuntime::Chat(_))
+                                    ))
+                            {
+                                self.keep_chat_on_shared_terminal(pane.id, terminal);
+                            } else if let (
+                                CardKind::Terminal(terminal),
+                                CardKind::Chat(canonical),
+                            ) = (&*saved, &pane.kind)
+                            {
+                                self.reclaim_shared_terminal_draft(pane.id, terminal.id, canonical);
                             }
                             self.cards.remove(&pane.id);
                             self.lifecycle.remove(pane.id);

@@ -317,50 +317,59 @@ pub(in crate::host) fn require_ended(
             close_proof::NOTHING_STARTED
         ));
     }
-    let unchecked = || {
-        format!(
-            "cagents couldn't check whether this agent's console still runs, {}. In a moment, {AGAIN}",
-            close_proof::NOTHING_STARTED
-        )
-    };
-    let holder = close_proof::holder_of_kind(
-        console.id,
-        crate::daemon::holder_registry::Kind::Terminal,
-    )
-    .map_err(|error| {
-        tracing::warn!(%error, terminal = %console.id, "cannot read the holder record of an agent's console");
-        unchecked()
-    })?;
-    if let Some(pid) = holder {
-        return Err(format!(
-            "This agent's console still runs in process {pid}, {}. Stop that process, then {AGAIN}",
-            close_proof::NOTHING_STARTED
-        ));
-    }
-    match surviving_process(
-        console,
-        std::process::id(),
-        std::path::Path::new("/proc"),
-        &[],
-    ) {
-        Ok(None) => Ok(()),
-        Ok(Some(survivor)) => Err(close_proof::survivor_refusal(
-            &survivor,
-            close_proof::NOTHING_STARTED,
-            AGAIN,
-        )),
-        // Others can hide their environment, but a console never does, and
-        // what a process was started with can be read all the same.
-        Err(ScanError::Unreadable(processes))
-            if !processes
-                .iter()
-                .any(|process| may_be_console(process.pid, agent)) =>
-        {
-            Ok(())
+    let look = || -> Result<Result<(), String>, String> {
+        let holder = close_proof::holder_of_kind(
+            console.id,
+            crate::daemon::holder_registry::Kind::Terminal,
+        )?;
+        if let Some(pid) = holder {
+            return Ok(Err(format!(
+                "This agent's console still runs in process {pid}, {}. Stop that process, then {AGAIN}",
+                close_proof::NOTHING_STARTED
+            )));
         }
-        Err(error) => {
-            tracing::warn!(%error, terminal = %console.id, "cannot rule out an agent's console");
-            Err(unchecked())
+        match surviving_process(
+            console,
+            std::process::id(),
+            std::path::Path::new("/proc"),
+            &[],
+        ) {
+            Ok(None) => Ok(Ok(())),
+            Ok(Some(survivor)) => Ok(Err(close_proof::survivor_refusal(
+                &survivor,
+                close_proof::NOTHING_STARTED,
+                AGAIN,
+            ))),
+            // Others can hide their environment, but a console never does, and
+            // what a process was started with can be read all the same.
+            Err(ScanError::Unreadable(processes))
+                if !processes
+                    .iter()
+                    .any(|process| may_be_console(process.pid, agent)) =>
+            {
+                Ok(Ok(()))
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    };
+    // A process on its way out can't be read for a moment, and neither can the
+    // record its holder is removing, so what couldn't be told is looked at
+    // again. What was told stands.
+    let deadline = std::time::Instant::now() + CONSOLE_EXIT;
+    loop {
+        match look() {
+            Ok(told) => return told,
+            Err(error) if std::time::Instant::now() >= deadline => {
+                tracing::warn!(%error, terminal = %console.id, "cannot rule out an agent's console");
+                return Err(format!(
+                    "cagents couldn't check whether this agent's console still runs, {}. In a moment, {AGAIN}",
+                    close_proof::NOTHING_STARTED
+                ));
+            }
+            Err(error) => {
+                tracing::debug!(%error, terminal = %console.id, "looking again for an agent's console");
+                std::thread::sleep(CONSOLE_EXIT / 20);
+            }
         }
     }
 }

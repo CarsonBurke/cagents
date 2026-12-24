@@ -673,8 +673,14 @@ pub const RETIRED_CHANNEL_WORK: &str =
 /// The message for daemon contention before request admission.
 pub const DAEMON_BUSY: &str = "The daemon is finishing another operation. Wait for it and retry.";
 /// How a daemon that is stopping refuses every request but a status read.
+/// Windows and commands of other versions compare it, so it stays as it is;
+/// a client reads it as [`DAEMON_STOPPING`].
 pub const DAEMON_DRAINING: &str =
     "The daemon is already shutting down. It is waiting for its session processes to exit.";
+/// [`DAEMON_DRAINING`] as a person reads it. Any advice the daemon added
+/// follows it.
+pub const DAEMON_STOPPING: &str =
+    "The background service is stopping. It's waiting for its chats and terminals to close.";
 /// An inventory reader must drop every collected page and start again.
 pub const TERMINAL_INVENTORY_CHANGED: &str =
     "The terminal inventory changed while it was being read; start the listing again";

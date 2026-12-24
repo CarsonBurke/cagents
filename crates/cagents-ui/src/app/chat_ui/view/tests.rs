@@ -6502,7 +6502,7 @@ fn rendered_exact_tool_targets_keep_verb_prefixed_names() {
             at: None,
         };
         let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
-        assert_eq!(runtime.cache[&item.id].preview.text, target);
+        assert_eq!(turn::step_label(&item.content), target);
         assert_eq!(runtime.turns[0].summary, name);
         for open in [false, true] {
             if open {

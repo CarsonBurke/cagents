@@ -2052,6 +2052,7 @@ impl Runtime {
             pull_request_labels_built_from: None,
             turns: Revised::default(),
             reports: HashMap::new(),
+            held_results: Revised::default(),
             selected_subagent: None,
             scroll_aliases: Default::default(),
             transcript_memo: Default::default(),
@@ -2128,6 +2129,7 @@ impl Runtime {
             dictation: None,
             dictation_progress: None,
             capacity_refusal: None,
+            identity_refusal: None,
             view_refused: None,
             close_refusal: None,
             resume_failed: false,
@@ -2194,6 +2196,7 @@ impl Runtime {
         self.turns = Revised::default();
         self.settled_folds.clear();
         self.reports.clear();
+        self.held_results = Revised::default();
         self.selected_subagent = None;
         self.dismiss_image_viewer();
         self.subagent_scroll.clear();
@@ -2281,6 +2284,7 @@ impl Runtime {
     /// Groups the installed snapshot's items again, for a change to what
     /// grouping reads beside them, carrying the reader's disclosures over.
     pub(in crate::app) fn regroup(&mut self) {
+        self.hold_results_in_view();
         let mut turns = self.transcript_turns(&self.snapshot);
         self.keep_folds_in_view(&mut turns, &self.snapshot.items);
         carry_step_disclosures(
@@ -3089,6 +3093,13 @@ impl Runtime {
     pub(in crate::app) fn capacity_refused(&self) -> bool {
         self.capacity_refusal.is_some() && self.capacity_refusal == self.error
     }
+
+    /// Whether storage's refusal of this pane's identity is still what it
+    /// shows, so its draft can only be sent from another chat.
+    pub(super) fn identity_refused(&self) -> bool {
+        self.identity_refusal.is_some() && self.identity_refusal == self.error
+    }
+
     /// The draft's own model and effort, once chosen or restored. A draft
     /// still on its provider's remembered choice keeps following that.
     pub(in crate::app) fn draft_model(&self) -> Option<ChatDraftModel> {
@@ -3775,6 +3786,9 @@ impl Runtime {
 
     pub(in crate::app) fn note_disclosure_item(&mut self, item: &chat::Item) {
         if self.selected_subagent.is_none() {
+            if self.held_results.contains_key(&item.id) {
+                self.held_results.edit().remove(&item.id);
+            }
             let mut dirty = self.dirty_transcript_items.borrow_mut();
             if let Some(index) = self
                 .snapshot

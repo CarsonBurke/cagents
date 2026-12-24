@@ -3097,7 +3097,10 @@ where
                     // Every pane receives the release; only its gesture owner
                     // may publish a selection, including outside its viewport.
                     if state.drag_click.take().is_some()
-                        && let Some(selection) = self.content.selection()
+                        && let Some(selection) = self
+                            .content
+                            .selection()
+                            .filter(|selection| !selection.is_empty())
                     {
                         clipboard.write(clipboard::Kind::Primary, selection);
                     }

@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped with every incompatible change. The UI and host are built together,
 /// so a mismatch means a stale executable, which the UI refuses.
-pub const PROTOCOL_VERSION: u32 = 24;
+pub const PROTOCOL_VERSION: u32 = 26;
 
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
@@ -499,6 +499,22 @@ pub enum Request {
         x: f32,
         y: f32,
         action: Touch,
+    },
+    /// The person is dragging files from outside the pane over it, at physical
+    /// pixels from its top left, or no longer is.
+    DragFiles {
+        pane: PaneId,
+        at: Option<(f32, f32)>,
+    },
+    /// The person dropped files from outside the pane at `x`, `y` physical
+    /// pixels from its top left. `paths` are absolute, with a NUL between
+    /// each; empty with a memfd attached when longer than
+    /// [`MAX_INLINE_TEXT`].
+    DropFiles {
+        pane: PaneId,
+        x: f32,
+        y: f32,
+        paths: String,
     },
     /// A scroll of `dx`, `dy` physical pixels with the pointer at `x`, `y`.
     /// Positive values scroll up and to the left, the way the wheel turned.
@@ -1060,16 +1076,21 @@ pub enum Event {
         caret: Option<Rect>,
         secure: bool,
     },
-    /// The page copied or cut text, for the system clipboard. Empty with a
-    /// memfd attached when longer than [`MAX_INLINE_TEXT`].
+    /// The page copied or cut text, for the system clipboard, or with
+    /// `primary` the person selected it, for the primary selection. Empty
+    /// with a memfd attached when longer than [`MAX_INLINE_TEXT`].
     ClipboardWrite {
         pane: PaneId,
         text: String,
+        primary: bool,
     },
-    /// The page is pasting: the UI answers with [`Request::Paste`].
+    /// The page is pasting the system clipboard, or with `primary`, after a
+    /// middle click, the primary selection: the UI answers with
+    /// [`Request::Paste`].
     ClipboardRead {
         pane: PaneId,
         id: u64,
+        primary: bool,
     },
     /// The focused frame of the pane, just clicked or typed in, asks to
     /// read the clipboard with `navigator.clipboard.read` or `readText`.
@@ -1328,6 +1349,7 @@ impl Request {
             Self::Paste {
                 text: Some(text), ..
             } if text.len() > MAX_INLINE_TEXT => text.clear(),
+            Self::DropFiles { paths, .. } if paths.len() > MAX_INLINE_TEXT => paths.clear(),
             Self::Snapshot { view, .. } => *view = view.bounded(),
             _ => {}
         }
@@ -2033,10 +2055,12 @@ mod tests {
             Event::ClipboardWrite {
                 pane: PaneId(3),
                 text: "copied".into(),
+                primary: false,
             },
             Event::ClipboardRead {
                 pane: PaneId(3),
                 id: 9,
+                primary: true,
             },
             Event::ClipboardPermission {
                 pane: PaneId(3),
@@ -2130,6 +2154,7 @@ mod tests {
         let Event::ClipboardWrite { text, .. } = (Event::ClipboardWrite {
             pane: PaneId(1),
             text: huge,
+            primary: false,
         })
         .bounded() else {
             unreachable!()
@@ -2140,6 +2165,7 @@ mod tests {
                 &Event::ClipboardWrite {
                     pane: PaneId(1),
                     text: short,
+                    primary: false,
                 }
                 .bounded(),
             )

@@ -41,16 +41,12 @@ fn remove_id(fingerprint: &str) -> widget::Id {
     widget::Id::new(format!("phone.remove/{fingerprint}"))
 }
 
-fn remove_confirm_id() -> widget::Id {
-    widget::Id::new("phone.remove.confirm")
-}
-
 fn allow_id(fingerprint: &str) -> widget::Id {
     widget::Id::new(format!("phone.allow/{fingerprint}"))
 }
 
-fn allow_confirm_id() -> widget::Id {
-    widget::Id::new("phone.allow.confirm")
+fn cancel_id() -> widget::Id {
+    widget::Id::new("phone.question.cancel")
 }
 
 fn scroll_id() -> widget::Id {
@@ -102,13 +98,6 @@ impl Question {
         match self {
             Self::Remove => remove_id(fingerprint),
             Self::Allow => allow_id(fingerprint),
-        }
-    }
-
-    fn confirm_id(self) -> widget::Id {
-        match self {
-            Self::Remove => remove_confirm_id(),
-            Self::Allow => allow_confirm_id(),
         }
     }
 }
@@ -657,7 +646,9 @@ impl Cagents {
             Action::Ask(fingerprint, question) => {
                 self.phone_ui.asking = Some((fingerprint, question));
                 self.phone_ui.notice = None;
-                iced::widget::operation::focus(question.confirm_id()).map(cosmic::Action::App)
+                // Enter pressed twice from the list changes nothing: both
+                // answers give or take a phone's access to this computer.
+                iced::widget::operation::focus(cancel_id()).map(cosmic::Action::App)
             }
             Action::Details(shown) => {
                 self.phone_ui.details = Some(shown);
@@ -1171,10 +1162,10 @@ fn phones_section<'a>(state: &'a State, status: &'a host::Status) -> Vec<Element
                 widget::container(
                     widget::row::with_children(vec![
                         crate::ui_controls::button::secondary("Cancel")
+                            .id(cancel_id())
                             .on_press(Message::Phone(Action::CancelQuestion))
                             .into(),
                         confirm
-                            .id(question.confirm_id())
                             .on_press_maybe(
                                 (!state.busy).then_some(Message::Phone(Action::Confirm)),
                             )
@@ -1664,7 +1655,7 @@ mod tests {
         assert_eq!(app.phone_ui.joining, None);
     }
 
-    /// Each question takes the keyboard to its answer, and gives it back to
+    /// Each question takes the keyboard to Cancel, and gives it back to
     /// the control that asked.
     #[test]
     fn a_question_about_a_phone_takes_the_keyboard_and_returns_it() {
@@ -1676,7 +1667,7 @@ mod tests {
             (Question::Allow, allow_id("SHA256:phone")),
         ] {
             let task = app.update_phone(Action::Ask("SHA256:phone".into(), question));
-            assert_eq!(task_focuses(task, &question.confirm_id()), (true, false));
+            assert_eq!(task_focuses(task, &cancel_id()), (true, false));
             let task = app.update_phone(Action::CancelQuestion);
             assert_eq!(task_focuses(task, &control), (true, false));
             assert_eq!(app.phone_ui.asking, None);

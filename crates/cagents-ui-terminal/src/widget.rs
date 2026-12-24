@@ -2376,7 +2376,7 @@ impl<Message> TerminalWidget<Message> {
         (!text.trim().is_empty()).then_some(text)
     }
 
-    fn selected_range(snapshot: &RenderSnapshot, state: &WidgetState) -> Option<SearchMatch> {
+    fn selected_range(state: &WidgetState) -> Option<SearchMatch> {
         let (start, end) = state.selection?.span();
         Some(SearchMatch {
             start_row: start.row,
@@ -2927,7 +2927,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     let pointer = cursor.position().expect("cursor over terminal");
                     shell.publish(callback(
                         Point::new(pointer.x - bounds.x, pointer.y - bounds.y),
-                        Self::selected_range(&snapshot, state),
+                        Self::selected_range(state),
                         link,
                     ));
                     shell.capture_event();
@@ -2963,7 +2963,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     match chord {
                         ClipboardChord::Copy => {
                             if let Some(callback) = &self.on_copy
-                                && let Some(range) = Self::selected_range(&snapshot, state)
+                                && let Some(range) = Self::selected_range(state)
                             {
                                 shell.publish(callback(range));
                             } else if let Some(text) = Self::selected_text(&snapshot, state) {
@@ -3289,7 +3289,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 {
                     state.selection = None;
                 } else if let Some(callback) = &self.on_select
-                    && let Some(range) = Self::selected_range(&snapshot, state)
+                    && let Some(range) = Self::selected_range(state)
                     && Self::leaves_the_view(&snapshot, range)
                 {
                     // This view holds only the rows it shows; the terminal
