@@ -11065,6 +11065,30 @@ mod repository_clone_navigation {
         assert!(app.review_position(card).is_none());
     }
 
+    /// A chat's edit opens the file's diff at that edit.
+    #[tokio::test]
+    async fn an_edit_opens_its_files_diff_at_its_line() {
+        use crate::repository_widget::test_support::current_change;
+
+        let fixture = Fixture::new().await;
+        let (mut app, first) = fixture.app(false, false).await;
+        let text = changed_lines(&fixture, &[10, 50, 90]);
+        std::fs::write(fixture.root.join("current.txt"), text).unwrap();
+        std::fs::write(fixture.root.join("other.txt"), "changed\n").unwrap();
+        let key = bind_sidebar(&mut app, &fixture, first);
+        read_again(&mut app, &fixture, &key, first).await;
+        for (line, change) in [(None, 0), (Some(90), 2), (Some(50), 1)] {
+            let path = fixture.root.join("current.txt");
+            let task = app.try_open_worktree_diff(first, &path, line).unwrap();
+            settle(&mut app, task).await;
+            let card = app.workspace.focused().unwrap();
+            assert_shows(&app, card, "current.txt", &DiffBasis::IndexToWorktree);
+            assert_eq!(current_change(runtime(&app, card)), change, "{line:?}");
+            let task = open_change(&mut app, &key, "other.txt", ChangeArea::Unstaged);
+            settle(&mut app, task).await;
+        }
+    }
+
     /// The file whose row in `card`'s inspector has the keyboard once `task`
     /// has run, and its group, as Enter there says. Drawing the pane blocks on
     /// an executor of its own, so the test's has to have another thread.
