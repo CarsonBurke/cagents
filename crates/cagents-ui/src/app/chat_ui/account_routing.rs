@@ -2278,12 +2278,17 @@ impl Cagents {
         }
         // As a wake read now would have left it.
         let session = runtime.session.clone();
+        let target = runtime.target;
         if disconnected {
             self.decision_inbox
                 .note_disconnected(session.id, pending_before_disconnect);
         }
         self.commit_chat_session(card, session);
-        self.observe_agent_activity_for_card(card, None);
+        if disconnected {
+            self.observe_agent_activity_for_card(card, None);
+        } else {
+            self.reread_chat_activity(target);
+        }
         self.sync_decision_inbox_summary();
     }
 
@@ -2728,6 +2733,7 @@ impl Cagents {
     pub(super) fn load_draft_details(&mut self, target: Target) -> Task<Message> {
         Task::batch([
             self.load_draft_permission(target),
+            self.load_configured_model(target),
             self.load_draft_skills(target),
             self.load_draft_models(target, false),
         ])
@@ -2913,6 +2919,39 @@ impl Cagents {
             .await
             .unwrap_or_else(|_| unresolved_draft_permission(provider).into());
             action(Action::DraftPermissionResolved(target, read, mode))
+        })
+    }
+
+    /// Reads the model draft `target` runs on while nobody has chosen one,
+    /// from its provider's settings on the machine that will run it, once for
+    /// each launch it takes.
+    pub(super) fn load_configured_model(&mut self, target: Target) -> Task<Message> {
+        let Some(runtime) = self
+            .chat_card_runtime_mut(target)
+            .filter(|runtime| runtime.is_draft())
+        else {
+            return Task::none();
+        };
+        let launch = runtime.session.launch.clone();
+        // Every other provider's list names its configured model.
+        if launch.provider != Provider::Claude || !runtime.configured_model.ask(&launch) {
+            return Task::none();
+        }
+        let device = crate::device::is_remote();
+        cosmic::task::future(async move {
+            let source = launch.clone();
+            let model = tokio::task::spawn_blocking(move || {
+                if !device {
+                    return Ok(chat::draft_model::configured(
+                        &source.recipe,
+                        source.provider,
+                    ));
+                }
+                cagents_conversation_history::remote::draft_model(source)
+            })
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()));
+            action(Action::DraftModelConfigured(target, launch, model))
         })
     }
 
@@ -3230,7 +3269,10 @@ impl Cagents {
             self.load_draft_details(target)
         } else {
             // The skills still match this provider's home and directory.
-            self.load_draft_permission(target)
+            Task::batch([
+                self.load_draft_permission(target),
+                self.load_configured_model(target),
+            ])
         }
     }
 

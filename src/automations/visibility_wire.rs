@@ -62,6 +62,8 @@ struct BaselineRunDetail {
     run: Option<agent_execution::Run>,
     #[serde(skip)]
     chat_detached: bool,
+    #[serde(skip)]
+    prompt: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]

@@ -31,6 +31,7 @@ mod events;
 mod hooks;
 mod images;
 mod outage;
+mod recorded_agents;
 mod reports;
 mod reroute;
 pub mod rollout;

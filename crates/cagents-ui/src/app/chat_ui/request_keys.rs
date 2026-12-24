@@ -105,7 +105,7 @@ impl Runtime {
 
     /// Has a second press of the key that just closed something do nothing,
     /// on the cards or in the composer.
-    fn rest_all_keys(&mut self) {
+    pub(super) fn rest_all_keys(&mut self) {
         self.request_cards.settle(SECOND_PRESS);
         self.rest_composer_keys();
     }
@@ -363,8 +363,8 @@ mod tests {
                 self.0 = Some(id.cloned());
             }
         }
-        // The conversation's text keeps its own state, which Tab never
-        // reaches.
+        // The conversation's text keeps its own state while some of it is
+        // selected. Tab reaches the links in it, as controls, and not this.
         fn custom(
             &mut self,
             _id: Option<&widget::Id>,
@@ -1024,6 +1024,20 @@ mod tests {
             chat.sent(),
             Some(Command::Answer { action, .. }) if action == chat::DENY
         ));
+    }
+
+    #[test]
+    fn an_escape_that_closed_a_links_card_refuses_nothing_pressed_again() {
+        let mut chat = Chat::asked(&[approval("one")]);
+        let deny = chat.answer("one", chat::DENY);
+        chat.does(Action::LinkCardClosed(chat.target));
+        assert!(chat.runtime().composer_keys_rest());
+        chat.plays(focus(deny.clone()), [keys([escape(false)])]);
+        assert!(chat.sent().is_none());
+
+        chat.runtime_mut().request_cards.settle(Duration::ZERO);
+        chat.plays(focus(deny), [keys([escape(false)])]);
+        assert!(chat.sent().is_some());
     }
 
     #[test]

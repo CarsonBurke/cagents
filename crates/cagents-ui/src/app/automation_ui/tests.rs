@@ -34,6 +34,7 @@ fn receipt() -> RunDetail {
     };
     RunDetail {
         chat_detached: false,
+        prompt: None,
         definition: automation.definition,
         firing: Firing {
             id: Uuid::new_v4(),

@@ -1434,10 +1434,10 @@ impl Cagents {
                                 "{disk} Changes are kept while this window is open, and saved once there is space."
                             ),
                         )
-                        .with_key(NoticeKey::DiskFull),
+                        .with_key(NoticeKey::ChangesUnsaved),
                     );
                 } else {
-                    self.resolve_notice(NoticeKey::DiskFull);
+                    self.resolve_notice(NoticeKey::ChangesUnsaved);
                 }
                 Task::none()
             }

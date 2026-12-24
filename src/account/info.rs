@@ -33,6 +33,10 @@ pub struct UsageReading {
     pub plan_display_name: Option<String>,
     pub rate_limit_tier: Option<String>,
     pub detail: Option<String>,
+    /// Whether `resets` say why each can't be used, which only a reply that
+    /// carries them as JSON does. The client that read it sets this.
+    #[serde(skip)]
+    pub resets_explained: bool,
 }
 
 /// As derived, except that a client from before the reset inventory and plan
@@ -77,12 +81,12 @@ impl<'de> Deserialize<'de> for UsageReading {
 impl UsageReading {
     /// The account's resets, a line for each kind, as of `now_secs`.
     pub fn inventory_lines(&self, now_secs: i64) -> Vec<String> {
-        super::resets::wire_inventory_lines(
-            &self.resets,
-            &self.windows,
-            self.resets_unread().is_some(),
-            now_secs,
-        )
+        let unread = self.resets_unread().is_some();
+        if self.resets_explained {
+            super::resets::inventory_lines(&self.resets, unread, now_secs)
+        } else {
+            super::resets::wire_inventory_lines(&self.resets, &self.windows, unread, now_secs)
+        }
     }
 
     /// Why this reading could not read every reset, if it could not.
@@ -105,6 +109,7 @@ impl From<UsageSnapshot> for UsageReading {
             plan_display_name: snapshot.plan_display_name,
             rate_limit_tier: snapshot.rate_limit_tier,
             detail: snapshot.detail,
+            resets_explained: false,
         }
     }
 }
@@ -115,6 +120,20 @@ pub struct Report {
     pub caller: Option<Caller>,
     pub accounts: Vec<AccountInfo>,
     pub diagnostics: Vec<String>,
+}
+
+impl Report {
+    /// This report, read from a reply whose resets say why each can't be used.
+    pub(crate) fn with_resets_explained(mut self) -> Self {
+        for usage in self
+            .accounts
+            .iter_mut()
+            .filter_map(|account| account.usage.as_mut())
+        {
+            usage.resets_explained = true;
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -506,6 +525,87 @@ mod tests {
         credits.limit = Some(money(1000, 2, "USD"));
         assert_eq!(remaining_credit(&credits), None);
     }
+    /// Read as JSON, a reset says why it can't be used. In the positional
+    /// fields an older daemon answers with, it says where to find out.
+    #[test]
+    fn a_report_read_as_json_says_why_a_reset_cannot_be_used() {
+        use super::super::resets::{ResetKind, ResetRestriction, ResetScope};
+
+        let reset = |id: &str, restriction| super::super::UsageReset {
+            id: id.into(),
+            kind: ResetKind::Granted,
+            scopes: vec![ResetScope::AccountWeekly],
+            available_count: 1,
+            expires_at: None,
+            usable: false,
+            unused_limit_hold: None,
+            restriction,
+            claude_usage: None,
+        };
+        let now = 1_800_000_000_i64;
+        let starts = now + 86_400;
+        let mut usage = UsageSnapshot::state(super::super::UsageStatus::Ok, "", 1);
+        usage.resets = vec![
+            reset("paused", Some(ResetRestriction::Paused)),
+            reset("later", Some(ResetRestriction::StartsAt(starts))),
+            reset("withheld", None),
+        ];
+        let report = Report {
+            sampled_at: 1,
+            caller: None,
+            accounts: vec![AccountInfo {
+                id: "claude/system".parse().unwrap(),
+                provider: Provider::Claude,
+                label: None,
+                registered_identity: None,
+                observed_identity: None,
+                identity_conflict: false,
+                selected_by_caller: false,
+                default_for_new_chats: false,
+                archived: false,
+                usage: Some(usage.into()),
+                remaining: Vec::new(),
+                credits: None,
+                credits_remaining_fraction: None,
+                credits_remaining: None,
+                age_ms: None,
+                stale: false,
+                detail: None,
+            }],
+            diagnostics: Vec::new(),
+        };
+        let lines = |report: &Report| {
+            report.accounts[0]
+                .usage
+                .as_ref()
+                .unwrap()
+                .inventory_lines(now)
+        };
+        let json = serde_json::to_string(&report).unwrap();
+        let read = serde_json::from_str::<Report>(&json)
+            .unwrap()
+            .with_resets_explained();
+        let mut explained = lines(&read);
+        explained.sort();
+        assert_eq!(
+            explained,
+            [
+                "1 Weekly reset · not offered by the provider now".to_owned(),
+                "1 Weekly reset · paused by Claude".to_owned(),
+                format!(
+                    "1 Weekly reset · usable from {}",
+                    super::super::format_local_moment(starts, now)
+                ),
+            ]
+        );
+        let positional =
+            postcard::from_bytes::<Report>(&postcard::to_stdvec(&report).unwrap()).unwrap();
+        assert_eq!(
+            lines(&positional),
+            ["3 Weekly resets · can't be used now, the app's Accounts page says why"]
+        );
+    }
+
     #[test]
     fn full_account_reply_roundtrips_binary_with_unknown_and_reported_permission() {
         fn row() -> AccountInfo {

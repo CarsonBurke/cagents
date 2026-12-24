@@ -13,6 +13,8 @@ use crate::workspace_model::views::{Pane, Scope, View};
 use std::collections::BTreeMap;
 
 #[cfg(feature = "measurements")]
+mod budget;
+#[cfg(feature = "measurements")]
 mod measurements;
 /// Without the feature, a filter for these workloads selects this instead of
 /// nothing, so a run that forgot the feature fails rather than passes empty.
@@ -29,6 +31,8 @@ pub(super) struct Scale {
     pub worktrees: usize,
     pub channels: usize,
     pub chats: usize,
+    /// Chats side by side in the first channel; every other has one.
+    pub side_by_side: usize,
     pub loose_terminals: usize,
     pub closed_cards: usize,
     /// Empty shared views of worktrees visited once, beyond the channels'.
@@ -188,12 +192,21 @@ pub(super) fn large_workspace(scale: &Scale) -> (Cagents, Vec<ChannelId>, tempfi
         let mut members = Vec::new();
         if index < scale.chats {
             let directory = &worktree_paths[project][0];
-            let conversation = card(
-                format!("Investigate scheduler failure {index}"),
-                chat(directory, index),
-                Existence::Open,
-            );
-            members.push(conversation);
+            let beside = if index == 0 { scale.side_by_side } else { 1 };
+            members.extend((0..beside).map(|place| {
+                let mut conversation = card(
+                    format!(
+                        "Investigate scheduler failure {}",
+                        index + place * scale.chats
+                    ),
+                    chat(directory, index + place * scale.chats),
+                    Existence::Open,
+                );
+                if beside > 1 {
+                    conversation.width_fraction = 1.0 / beside as f32;
+                }
+                conversation
+            }));
             if index % 3 == 0 {
                 members.push(card(
                     format!("cargo test {index}"),
@@ -304,6 +317,7 @@ fn the_workload_opens_each_channel_with_its_own_panes() {
         worktrees: 40,
         channels: 8,
         chats: 5,
+        side_by_side: 1,
         loose_terminals: 3,
         closed_cards: 30,
         historical_views: 1850,
@@ -343,6 +357,7 @@ fn opening_a_channel_while_a_save_is_in_flight_copies_no_card() {
         worktrees: 40,
         channels: 8,
         chats: 5,
+        side_by_side: 1,
         loose_terminals: 3,
         closed_cards: 30,
         historical_views: 1850,

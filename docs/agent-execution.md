@@ -126,15 +126,21 @@ once one has gone ahead of it. The command prints
 `agent wait` with the whole ID of the prompt's own run for that reason; a prefix
 finds only the run that `agent list` shows.
 
+An interrupt also stops a turn the agent began by itself, such as when its
+background work ended, although no run of yours is active.
+
 From Claude Code 2.1.323, an interrupt ends the turn and leaves its background
 subagents running; `--including-subagents` stops them with it, or stops those it
 left running once the turn has ended. With Codex it stops each of them as well
 as the turn. Oh My Pi can't stop a background subagent, so there the turn stops
 and the command fails, saying which subagents go on. The same holds when the
-interrupt only withdraws a prompt that hadn't been sent. Before Claude Code 2.1.323
-an interrupt stops them too, even one waiting on its own background work. The
-daemon refuses such an interrupt unless you pass `--including-subagents`, and names the
-subagents it would stop by their tasks. It checks the current tasks at provider
+interrupt only withdraws a prompt that hadn't been sent. An interrupt also
+withdraws your waiting prompts while the agent's process isn't running, as when
+its conversation is being opened again or an update holds new work.
+Before Claude Code 2.1.323 an interrupt stops the subagents too, even one
+waiting on its own background work. The daemon refuses such an interrupt unless
+you pass `--including-subagents`, and names the subagents it would stop by their
+tasks. It checks the current tasks at provider
 dispatch, so a background task that starts after your status check remains
 protected. To stop just one task, use its subagent Stop action in chat instead.
 The provider console uses `/interrupt` with the same safeguard; `/interrupt
@@ -201,7 +207,7 @@ reopen. `agent close` still retires a stopped agent.
 
 Every command takes an agent by its exact name, or an agent or run by its whole ID or any unique prefix of one, matched against the caller's open agents and their latest runs; an ambiguous prefix fails and names the candidates. An agent handle stands for its latest run, and a run handle for its agent. A whole ID outside that list is passed on as an agent, or to `wait` as an older run. Names resolve without case sensitivity and take precedence over ID prefixes. People read eight-character IDs; JSON always carries whole ones.
 
-Human output is compact: one line per agent, and a run's state followed by the last 20 lines of its result (`--tail N`, or `--full`). Lines before those that show a picture in Markdown are printed too, up to eight. `--json` before `agent` selects the regular CLI envelope. Spawn/send return `data.agent`, `data.run`, `data.created`, and `data.idempotency_key`, plus `data.timed_out` with `--wait`; status returns `data.agent`, `data.run`, and `data.timed_out`; wait always returns `data.results` (each with `agent`, `run`, and `outcome`), `data.timed_out`, `data.ended_by`, and the aggregate `data.outcome`; list returns `data.agents`, a compact row per agent: its `id`, `name`, `provider`, `model`, `account`, lowercase `state`, latest `run`, `project` name, `directory`, `channel` or `worktree`, hosted `session` and `console` IDs, `stopped` where work was cut off, and `created_at` in Unix seconds, leaving out what an agent lacks, such as a name or model it was not given. There `id` is the agent's ID and `session` its session's, where a session listing's `id` is the session's and `agent` the agent's. `agent status` prints an agent's whole record, its hosted session's and console's launch recipes included, though no recipe includes its `environment`, whose values can be credentials. `agent list --fields name,state,run` returns only those fields of each row, stating every field named; requests, answer, and interrupt return `data.requests`, the requests still pending.
+Human output is compact: one line per agent, and a run's state followed by the last 20 lines of its result (`--tail N`, or `--full`). Lines before those that show a picture in Markdown are printed too, up to eight. `--json` before `agent` selects the regular CLI envelope. Spawn/send return `data.agent`, `data.run`, `data.created`, and `data.idempotency_key`, plus `data.timed_out` with `--wait`; status returns `data.agent`, `data.run`, and `data.timed_out`; wait always returns `data.results` (each with `agent`, `run`, and `outcome`), `data.timed_out`, `data.ended_by`, and the aggregate `data.outcome`; list returns `data.agents`, a compact row per agent: its `id`, `name`, `provider`, `model`, `account`, lowercase `state`, `taken_over` where a person took the agent over after its run was interrupted, latest `run`, `project` name, `directory`, `channel` or `worktree`, hosted `session` and `console` IDs, `stopped` where work was cut off, and `created_at` in Unix seconds, leaving out what an agent lacks, such as a name or model it was not given. There `id` is the agent's ID and `session` its session's, where a session listing's `id` is the session's and `agent` the agent's. `agent status` prints an agent's whole record, its hosted session's and console's launch recipes included, though no recipe includes its `environment`, whose values can be credentials. `agent list --fields name,state,run` returns only those fields of each row, stating every field named; requests, answer, and interrupt return `data.requests`, the requests still pending.
 
 An agent can start another turn on its own after its last run ends. While that
 turn is active, `list` reports the agent's current state. `status` and `wait`

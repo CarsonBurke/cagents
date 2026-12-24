@@ -1,5 +1,6 @@
 use super::*;
 
+pub use super::context_menus::ProjectCommand;
 #[cfg(test)]
 pub(super) use super::context_menus::{
     ContextCommand, file_commands, project_channel_command_label, project_menu_commands,
@@ -7,7 +8,6 @@ pub(super) use super::context_menus::{
 pub(super) use super::context_menus::{
     FileMenus, ProjectMenus, context_controls, file_context_controls,
 };
-pub use super::context_menus::{ProjectCommand, device_menu_commands};
 use super::context_menus::{RowOffers, context_controls_with_display};
 /// Whether opening search can reveal a focusable input. Compact navigation
 /// uses a popover so the rail never squeezes a text input into its icon width.
@@ -94,19 +94,29 @@ thread_local! {
     pub(super) static PROJECT_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Wrapper around `SharedRevisioned<Vec<SidebarProject>>` that checks revision
-/// or pointer identity in O(1) and counts fallback content comparisons in
-/// tests.
+/// The projects, compared by what the list draws of them. A revision or
+/// pointer match answers in O(1).
 #[derive(Debug, Clone)]
-struct ProjectsProp(SharedRevisioned<Vec<SidebarProject>>);
+struct ProjectsProp {
+    projects: SharedRevisioned<Vec<SidebarProject>>,
+    /// Whether the list says what state checkouts are in: on their rows, or
+    /// in the rail's description of a project.
+    checkout_status: bool,
+}
 
 impl PartialEq for ProjectsProp {
     fn eq(&self, other: &Self) -> bool {
-        SharedRevisioned::same_revision_or_ptr(&self.0, &other.0) || {
-            #[cfg(test)]
-            PROJECT_COMPARISONS.with(|count| count.set(count.get() + 1));
-            *self.0 == *other.0
-        }
+        self.checkout_status == other.checkout_status
+            && (SharedRevisioned::same_revision_or_ptr(&self.projects, &other.projects) || {
+                #[cfg(test)]
+                PROJECT_COMPARISONS.with(|count| count.set(count.get() + 1));
+                self.projects.len() == other.projects.len()
+                    && self
+                        .projects
+                        .iter()
+                        .zip(other.projects.iter())
+                        .all(|(one, other)| one.draws_as(other, self.checkout_status))
+            })
     }
 }
 
@@ -183,7 +193,10 @@ impl SidebarProjectsProps {
             project_ranks: FastEq(model.project_ranks.clone()),
             external_editors: FastEq(model.external_editors.clone()),
             names_alike: BTreeSet::new(),
-            projects: ProjectsProp(model.projects.clone()),
+            projects: ProjectsProp {
+                projects: model.projects.clone(),
+                checkout_status: compact || state.nav.default_worktree_display().shows_checkouts(),
+            },
         }
     }
 
@@ -191,7 +204,7 @@ impl SidebarProjectsProps {
     /// read apart. The rail draws no names.
     fn with_width(mut self, width: f32) -> Self {
         if !self.compact {
-            self.names_alike = names_alike_at_the_start(&self.projects.0, width);
+            self.names_alike = names_alike_at_the_start(&self.projects.projects, width);
         }
         self
     }
@@ -1133,7 +1146,7 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
     let compact = props.compact;
     let modal_open = props.modal_open;
     let mut projects = filtered_projects(
-        &props.projects.0,
+        &props.projects.projects,
         props.project_menus(),
         nav,
         props.drawn_followed_card,
@@ -1155,7 +1168,7 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
                     .is_some()
         })
         .collect::<Vec<_>>();
-    let in_progress = in_progress_rows(&props.projects.0, nav, compact);
+    let in_progress = in_progress_rows(&props.projects.projects, nav, compact);
     let in_progress = (!in_progress.is_empty()).then(|| {
         in_progress_section(
             &in_progress,
