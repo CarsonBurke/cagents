@@ -951,7 +951,8 @@ const FAILED_NEXT: &str = "Each one says why in its pane.";
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
-        answer_start, chat_runtime, fixture_handle, live_chat, live_chat_for_provider, visible_text,
+        answer_start, chat_runtime, chat_runtime_mut, fixture_handle, live_chat,
+        live_chat_for_provider, visible_text,
     };
     use super::*;
     use crate::daemon_health::State as Health;
@@ -1411,6 +1412,12 @@ mod tests {
             runtime.stopped(false, false).primary,
             Some(("Reconnect now", stopped::Press::Reconnect, true))
         );
+        assert!(runtime.says_reconnecting());
+        // Once an attempt the reader asked for failed, its card stands there
+        // and says only that, so the next attempt has to say it is under way.
+        let runtime = chat_runtime_mut(&mut app, card);
+        runtime.connect = crate::app::chat_ui::saved_view::Connect::Failed;
+        assert!(!runtime.says_reconnecting());
     }
 
     /// The device came back without its daemon, as after a restart or an
