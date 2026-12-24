@@ -62,6 +62,35 @@ impl Startup {
     }
 }
 
+/// The helper and provider of every start of this conversation whose helper
+/// was killed. One killed before it named its provider stands for both, since
+/// its provider runs in its session.
+pub(in crate::host::chat) fn killed_startup_owners(
+    state: &HostState,
+    source: &Session,
+) -> Vec<(
+    crate::daemon::holder_registry::Process,
+    crate::daemon::holder_registry::Process,
+)> {
+    state
+        .native_actor_startups
+        .values()
+        .filter(|pending| {
+            pending.source.id == source.id
+                || pending.requested.id == source.id
+                || same_conversation(&pending.source.launch, &source.launch)
+        })
+        .filter_map(|pending| {
+            let helper = pending.context.killed_startup()?.helper?;
+            let root = pending
+                .context
+                .retained_startup_identity()
+                .map_or_else(|| helper.clone(), |identity| identity.record.root);
+            Some((helper, root))
+        })
+        .collect()
+}
+
 pub(in crate::host::chat) fn local_startup_conflicts(
     state: &HostState,
     source: &Session,
@@ -313,15 +342,13 @@ pub(super) fn settle_killed_startup(
         return Ok(KilledStartup::Reports);
     };
     let identity = context.retained_startup_identity();
+    let socket = holders::socket(&holders::directory(Kind::Native)?, killed.terminal);
     // One killed before its first answer may already have written its record,
     // which then names its provider as well.
     let record = match (&identity, &killed.helper) {
         (Some(identity), _) => Some(identity.record.clone()),
-        (None, Some(helper)) => {
-            let socket = holders::socket(&holders::directory(Kind::Native)?, killed.terminal);
-            holders::recovery_candidate(&socket, Kind::Native)?
-                .filter(|record| record.holder == *helper)
-        }
+        (None, Some(helper)) => holders::recovery_candidate(&socket, Kind::Native)?
+            .filter(|record| record.holder == *helper),
         (None, None) => return Ok(KilledStartup::Running),
     };
     let ended = match (&record, &killed.helper) {
@@ -345,6 +372,15 @@ pub(super) fn settle_killed_startup(
     // Its record would otherwise read as an owner to reconnect to.
     if let Some(record) = record {
         chat::native_holder::retire_abandoned(&record)?;
+    } else if holders::recovery_candidate(&socket, Kind::Native)?.is_none() {
+        // It binds its socket before it writes its record, and the next
+        // helper of this ID would find the address in use.
+        match std::fs::remove_file(&socket) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("Cannot remove a killed helper's socket: {error}"));
+            }
+            _ => {}
+        }
     }
     Ok(KilledStartup::Uninstalled)
 }
@@ -396,7 +432,14 @@ pub(in crate::host) fn release_ended_startups(
             )
         };
         let ended = match settle_killed_startup(host, &pending.context)? {
-            KilledStartup::Uninstalled | KilledStartup::Installed => true,
+            KilledStartup::Uninstalled => true,
+            KilledStartup::Installed => {
+                // No chat took it over, so nothing else retires its record.
+                if let Some(identity) = pending.context.retained_startup_identity() {
+                    chat::native_holder::retire_abandoned(&identity.record)?;
+                }
+                true
+            }
             KilledStartup::Reports => clear_uninstalled_startup(host, &pending.context)?,
             KilledStartup::Running => {
                 return Err(super::super::lost_execution_refusal(

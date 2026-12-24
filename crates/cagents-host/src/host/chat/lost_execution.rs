@@ -279,7 +279,8 @@ pub(super) fn registered_native_owner(
 /// [`crate::daemon::lost_processes`]). The person closes it again afterwards.
 ///
 /// A conversation's processes are those in a dead helper's session or its
-/// provider's process group, for every owner of this boot registered for it,
+/// provider's process group, for every owner of this boot registered for it
+/// and every start of it whose helper was killed,
 /// and for Codex the provider named by its listener directory with its group:
 /// exactly what its Close counts. Only those of `end` are ended, the ones the
 /// person was shown, so a process found later is shown before it is ended. A
@@ -296,7 +297,8 @@ pub(in crate::host) fn lost_processes(
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.chat_handoffs.contains_key(&session.id)
             || state.native_actor_startups.values().any(|startup| {
-                startup.source.id == session.id || startup.requested.id == session.id
+                (startup.source.id == session.id || startup.requested.id == session.id)
+                    && startup.context.killed_startup().is_none()
             })
         {
             return Err(lost_execution_refusal(session, Holds::InProgress));
@@ -312,17 +314,21 @@ pub(in crate::host) fn lost_processes(
     if owners.iter().any(|owner| owner.holder.is_current()) {
         return Err(HELPER_STILL_RUNS.into());
     }
+    // A start whose helper was killed may be registered nowhere else.
+    let killed = retained_actor::killed_startup_owners(
+        &host.lock().unwrap_or_else(|p| p.into_inner()),
+        session,
+    );
     let listener = session
         .owned_codex_listener
         .as_ref()
         .filter(|_| session.owns_codex_listener());
     let census = || -> Result<Vec<crate::daemon::lost_processes::Survivor>, String> {
         let mut found = Vec::new();
-        for owner in &owners {
-            found.extend(crate::daemon::lost_processes::census(
-                &owner.holder,
-                &owner.root,
-            )?);
+        let registered = owners.iter().map(|owner| (&owner.holder, &owner.root));
+        let killed = killed.iter().map(|(helper, root)| (helper, root));
+        for (holder, root) in registered.chain(killed) {
+            found.extend(crate::daemon::lost_processes::census(holder, root)?);
         }
         if let Some(listener) = &listener {
             #[cfg(target_os = "linux")]

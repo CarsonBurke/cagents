@@ -811,7 +811,7 @@ impl chat::protocol::LaunchCleanup for StartupOwner {
                 return Err("Daemon shutdown is waiting for the original retained helper".into());
             }
             if progress.reaped {
-                return Err("The retained helper was killed while it started".into());
+                return Err("The conversation's Cagents helper was killed while it started, and what it ran may still be running".into());
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {

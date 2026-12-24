@@ -418,3 +418,51 @@ fn a_new_agent_whose_helper_is_killed_can_be_closed() {
     .unwrap();
     assert_nothing_held(&host, None);
 }
+
+/// As above, but something it ran goes on. It isn't closed over that, and the
+/// person can end what is left first.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn what_a_killed_start_left_running_can_be_ended() {
+    if isolated_retained() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    std::fs::write(root.join("outlive-start-once"), "").unwrap();
+    let proof = host.lock().unwrap().proof().clone();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let (arrived, release) = crate::host::chat::retained_actor::startup_install_fixture::arm_next();
+    let accepted = submit(&host, &Authority::default(), request).unwrap();
+    arrived
+        .recv_timeout(crate::test_timing::EVENTUALLY)
+        .unwrap();
+    eventually(
+        || std::fs::read_to_string(root.join("survivor-pid")).is_ok_and(|pid| pid.ends_with('\n')),
+        "the provider never started anything",
+    );
+    let helper = other_helper(None);
+    unsafe { libc::kill(helper.holder.pid, libc::SIGKILL) };
+    eventually(
+        || !helper.holder.is_current() && !helper.root.is_current(),
+        "the helper never exited",
+    );
+    release.send(()).unwrap();
+    settled(&host, accepted.run.id);
+    let agent = accepted.agent.id;
+    let close = || process(&host, Authority::default(), Operation::Close(agent));
+    let session = resume::session_of(&host, agent);
+    assert!(close().unwrap_err().contains("may still be running"));
+
+    let left = crate::host::chat::lost_processes(&host, &session, &[]).unwrap();
+    assert!(!left.is_empty());
+    let end: Vec<_> = left.iter().map(|process| process.process).collect();
+    let left = crate::host::chat::lost_processes(&host, &session, &end).unwrap();
+    assert!(left.is_empty(), "{left:?}");
+    close().unwrap();
+    assert_nothing_held(&host, None);
+}

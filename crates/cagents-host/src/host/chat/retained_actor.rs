@@ -26,7 +26,9 @@ pub(in crate::host) use reconciliation::{
 };
 #[cfg(all(test, target_os = "linux"))]
 pub(in crate::host) use startup::startup_install_fixture;
-pub(super) use startup::{ClosedStartup, OwnedCodexStartup, local_startup_conflicts};
+pub(super) use startup::{
+    ClosedStartup, OwnedCodexStartup, killed_startup_owners, local_startup_conflicts,
+};
 pub(in crate::host) use startup::{
     Startup, cancel_startups_for_exit, reconcile_startup_cleanup, release_ended_startups,
     settle_startups_for_exit, startups_settled_for_exit,
