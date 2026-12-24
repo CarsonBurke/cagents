@@ -1,3 +1,4 @@
+use super::notice_row::NoticeAction;
 use super::*;
 use crate::{
     model::OperationId,
@@ -93,6 +94,45 @@ impl ActiveWorktreeOperation {
         } else {
             None
         }
+    }
+
+    /// What to tell the person of a creation that ended without a worktree,
+    /// wherever they are: its row may be out of sight. Nothing when they
+    /// stopped it themselves.
+    fn failure_notice(&self, id: OperationId) -> Option<TransientNotice> {
+        if !self.finished || self.state == Some(WorktreeOperationState::Created) {
+            return None;
+        }
+        // Git's own words can run over several lines.
+        let reason = self
+            .failure()?
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let branch = self
+            .request
+            .as_ref()
+            .map_or(self.label.as_str(), |request| request.branch.as_str());
+        // Another window's creation is that window's to answer for.
+        let raised = Raised::asked_if(!self.elsewhere);
+        let told = |what: String| match reason.as_str() {
+            "" => format!("{what}."),
+            reason => format!("{what}: {}", super::worktree_dialog::punctuated(reason)),
+        };
+        let notice = if self.state == Some(WorktreeOperationState::NotCreated) {
+            TransientNotice::error(
+                raised,
+                told(format!("Couldn't create a worktree for {branch}")),
+            )
+        } else {
+            TransientNotice::warning(
+                raised,
+                told(format!(
+                    "Couldn't confirm that a worktree for {branch} was created"
+                )),
+            )
+        };
+        Some(notice.with_key(NoticeKey::WorktreeCreate(id)))
     }
 
     /// How the sidebar shows this operation, if at all.
@@ -333,9 +373,27 @@ impl Cagents {
         {
             self.worktree_operations.remove(&id);
             self.device_ui.creations.forget(id);
+            self.resolve_notice(NoticeKey::WorktreeCreate(id));
             self.sync_worktree_operation_rows();
         }
         Task::none()
+    }
+    /// The way back to the dialog, with what was typed, from the notice of a
+    /// creation that made nothing.
+    pub(super) fn worktree_creation_action(
+        &self,
+        id: OperationId,
+        control: String,
+    ) -> Option<NoticeAction> {
+        let operation = self.worktree_operations.get(&id)?;
+        operation.reopenable_draft()?;
+        self.sidebar_model.project(operation.project)?;
+        Some(NoticeAction::new(
+            "Edit…",
+            format!("Edit and retry creating {}", operation.label),
+            control,
+            Message::Sidebar(SidebarAction::EditWorktreeOperation(id)),
+        ))
     }
     /// Forgets the finished creation of a worktree the user has since deleted.
     /// Its row waits for the checkout to list the worktree, which it never
@@ -426,7 +484,11 @@ impl Cagents {
                 None
             }
         };
+        let failure = operation.failure_notice(id);
         self.sync_worktree_operation_rows();
+        if let Some(failure) = failure {
+            self.report_notice(failure);
+        }
         let close = self.complete_closed_projects();
         if elsewhere {
             // Lists it, or shows that nothing was made. The request may have

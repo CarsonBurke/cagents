@@ -748,7 +748,11 @@ tracked `.gitignore` unchanged. Existing worktrees under `worktrees/` stay in
 place and are excluded on the next creation. An explicitly configured parent
 keeps its location.
 
-### If creating a worktree is interrupted
+### If creating a worktree fails or is interrupted
+
+If a worktree can't be created, a notice names the branch and says why, wherever
+you are in the window. **Edit…** in it, or on the failed row, opens the dialog
+again with what you typed.
 
 Worktree creation is journaled: a versioned request and an exclusive mutation
 identity are recorded before any directory or Git effects, and progress stays
