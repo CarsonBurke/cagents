@@ -1826,7 +1826,9 @@ it, with these filled in:
 
 One that an item has nothing for reads `none`, such as `{pull_request}` before
 one is opened. The folder and the branch are given after your prompt, marked as
-data, and your prompt names them there as `<worktree>` and `<branch>`. An item without a worktree is worked on in the automation's own
+data, and your prompt names them there as `<worktree>` and `<branch>`. To hand an
+item to a slash command, give it `{pull_request}`, which is filled in where it
+stands. An item without a worktree is worked on in the automation's own
 folder, or for one of another project, in that project's main checkout. No two
 runs work in the same folder at a time.
 
