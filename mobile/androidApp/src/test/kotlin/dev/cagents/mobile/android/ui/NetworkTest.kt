@@ -1,8 +1,11 @@
 package dev.cagents.mobile.android.ui
 
+import dev.cagents.mobile.client.AgentsTree
 import dev.cagents.mobile.client.HistoryResults
 import dev.cagents.mobile.client.RowState
+import dev.cagents.mobile.protocol.Project
 import dev.cagents.mobile.protocol.SavedConversation
+import dev.cagents.mobile.protocol.Session
 import dev.cagents.mobile.protocol.Work
 import dev.cagents.mobile.protocol.WorkItem
 import dev.cagents.mobile.protocol.WorkProject
@@ -107,6 +110,16 @@ class NetworkTest {
         val item = WorkItem(id = "agents/p/fix", project = "p", branch = "fix", sessions = listOf("s"))
         val merged = MergedWork.of(listOf(ListedWork("desk", "desk", work(item), outdated = true), ListedWork("laptop", "laptop", work(item))))
         assertEquals(listOf("s", null), merged.items.map { it.session })
+    }
+
+    @Test
+    fun anOlderComputersWorkIsTheWorktreesItsAgentsAreIn() {
+        fun session(id: String, worktree: String?, at: Long) = Session(id = id, projectId = "p", project = "cagents", worktree = worktree, activeAt = at)
+        val tree = AgentsTree.of(listOf(session("a", "fix", 3), session("b", null, 9), session("c", "fix", 7)), listOf(Project(id = "p", name = "cagents")))
+        val item = branchesOf(tree).items.single()
+        assertEquals("fix", item.branch)
+        assertEquals(setOf("a", "c"), item.sessions.toSet())
+        assertEquals(7, item.touchedAt)
     }
 
     @Test
