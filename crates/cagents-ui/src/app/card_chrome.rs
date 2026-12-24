@@ -1137,7 +1137,9 @@ impl Cagents {
             // An agent's page is named for its agent, as a delegated
             // agent's pane is, and any other for the site it shows.
             return self.browser_agent_title(session.id).unwrap_or_else(|| {
-                browser_host::site(self.browser_stand_in(card.id).unwrap_or(session))
+                #[cfg(target_os = "linux")]
+                let session = self.browser_stand_in(card.id).unwrap_or(session);
+                browser_host::site(session)
             });
         }
         if let CardKind::Chat(session) = &card.kind {

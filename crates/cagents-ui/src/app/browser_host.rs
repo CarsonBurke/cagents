@@ -25,7 +25,9 @@ pub(super) fn site(session: &crate::model::BrowserSession) -> &str {
         return TITLE;
     }
     let site = &url[url::Position::BeforeHost..url::Position::AfterPort];
-    site.strip_prefix("www.").unwrap_or(site)
+    site.strip_prefix("www.")
+        .filter(|rest| rest.contains('.'))
+        .unwrap_or(site)
 }
 
 pub(super) fn presentation_title<'a>(kind: &'a CardKind, title: &'a str) -> &'a str {
@@ -891,6 +893,8 @@ mod tests {
             ),
             ("http://alice:password@localhost:5173/", "localhost:5173"),
             ("https://example.test:443/", "example.test"),
+            ("https://www./", "www."),
+            ("http://[::1]:8080/", "[::1]:8080"),
             ("about:blank", TITLE),
             ("data:text/plain,secret", TITLE),
             ("file:///home/alice/secret.html", TITLE),
