@@ -17,8 +17,9 @@
 //! ends the wait: each changes the row only as they last read it.
 
 use super::{
-    Asked, Attempt, Continuations, Kept, Lineage, MODE_NOT_SAVED, NEAR_RESET, Outcome, RECENT,
-    RECHECK, RETRY, Registry, SETTINGS_ON_THE_WAY, SETTLING, SharedHost, State, Stop, Turn, Who,
+    Asked, Attempt, Continuations, FOLLOW_UP_FIRST, Kept, Lineage, MODE_NOT_SAVED, NEAR_RESET,
+    Outcome, RECENT, RECHECK, RETRY, Registry, SETTINGS_ON_THE_WAY, SETTLING, SharedHost, State,
+    Stop, Turn, Who,
     account_selection::{self, AccountSelection},
     after, conversation_of, give_up, lineage_of, mailbox, now, owed_modes, resume, runtime, sooner,
     unfinished, with_registry,
@@ -30,7 +31,8 @@ use crate::{
     chat::{Launch, Session, Snapshot},
     host::{
         chat::Availability,
-        model::{HeldRun, LimitWait, WaitPhase},
+        model::{AutomationWait, Cause, HeldRun, LimitWait, WaitPhase, WaitsFor},
+        state::LinedUp,
     },
     model::{AgentId, RunId, TerminalId},
     terminal_ipc::{
@@ -82,6 +84,9 @@ pub(super) struct Followed {
     closed: u16,
     /// The person asked for it to go on now.
     pressed: bool,
+    /// Since when it could be asked to go on, and gives way instead to what
+    /// the person lined up.
+    gave_way: Option<u64>,
     /// The windows were told that it is overdue.
     overdue: bool,
 }
@@ -135,6 +140,8 @@ pub(super) enum After {
     Closed,
     /// As many agents run as may at once.
     Slot,
+    /// What the person lined up goes first.
+    Holds,
     /// Nothing changed, and it is tried again a few times.
     Refused,
     Asked,
@@ -427,15 +434,7 @@ impl Continuations {
             .and_then(|(chat, ..)| limits.get(chat))
             .cloned();
         if let Some((chat, _, Availability::Running, handle)) = &live
-            && let Err(at) = self.ready(
-                courier,
-                host,
-                *chat,
-                handle,
-                wait.stopped_ms,
-                limit.as_ref(),
-                now,
-            )
+            && let Err(at) = self.ready(host, &wait, *chat, handle, limit.as_ref(), now)
         {
             return Ok(Look::At(at));
         }
@@ -626,9 +625,15 @@ impl Continuations {
             let given_up = followed.failures >= super::ATTEMPTS || followed.closed >= MOST_REOPENS;
             followed.pressed &= !given_up;
             if outcome.successor.is_some() {
-                // The next look finds where it is.
-                followed.turn = None;
                 followed.original = false;
+                if outcome.after != After::Holds {
+                    // The next look finds where it is.
+                    followed.turn = None;
+                }
+            }
+            if outcome.after == After::Waits {
+                // The window waits for usage as well.
+                followed.gave_way = None;
             }
             if matches!(outcome.after, After::Asked | After::Unsure) {
                 state.next_start = after(now, SPACING);
@@ -669,7 +674,7 @@ impl Continuations {
                 After::Unsure => self.change(courier, host, lineage, |wait| {
                     wait.phase = WaitPhase::Asking;
                 }),
-                After::Waits => self.change(courier, host, lineage, |_| {}),
+                After::Waits | After::Holds => self.change(courier, host, lineage, |_| {}),
                 After::Look | After::Closed | After::Refused | After::Slot => Ok(()),
             };
         if let Err(error) = settled {
@@ -738,7 +743,122 @@ impl Continuations {
     }
 }
 
+/// When to look again whether `chat` can be asked to go on, which waits since
+/// `since` for what the person lined up for it. `None` where they lined up
+/// nothing, or it has waited long enough.
+fn person_first(host: &SharedHost, chat: TerminalId, since: u64, now: u64) -> Option<u64> {
+    let until = after(since, FOLLOW_UP_FIRST);
+    let at = match host.held_followups().lined_up(chat) {
+        LinedUp::No => return None,
+        LinedUp::Held => until,
+        LinedUp::Coming(left) => after(now, left).min(until),
+    };
+    (now < until).then_some(at)
+}
+
+impl Continuations {
+    /// When to look again whether the conversation of `lineage`, in `chat` and
+    /// otherwise able to go on, can be asked to. `None` where it can be now:
+    /// the person lined up nothing for it, asked for it to go on now, or their
+    /// window has had [`FOLLOW_UP_FIRST`] to send what it holds.
+    pub(super) fn gives_way(
+        &self,
+        host: &SharedHost,
+        lineage: Lineage,
+        chat: TerminalId,
+        now: u64,
+    ) -> Option<u64> {
+        let followed = self
+            .state()
+            .waits
+            .get(&lineage)
+            .copied()
+            .unwrap_or_default();
+        if followed.pressed {
+            return None;
+        }
+        let at = person_first(host, chat, followed.gave_way.unwrap_or(now), now)?;
+        self.state()
+            .waits
+            .entry(lineage)
+            .or_default()
+            .gave_way
+            .get_or_insert(now);
+        Some(at)
+    }
+
+    /// Until when the conversation of `lineage` may give way to what the person
+    /// lined up, where it does.
+    pub(in crate::host::agent_execution) fn giving_way(
+        &self,
+        lineage: Lineage,
+        now: u64,
+    ) -> Option<u64> {
+        let since = self.state().waits.get(&lineage)?.gave_way?;
+        Some(after(since, FOLLOW_UP_FIRST)).filter(|until| now < *until)
+    }
+
+    /// The same for a run held in `chat` since `stopped_ms` that no wait is
+    /// saved for. What the person wrote since then goes first however long
+    /// their window keeps it, until the run is given up.
+    pub(super) fn run_gives_way(
+        &self,
+        host: &SharedHost,
+        chat: TerminalId,
+        stopped_ms: u64,
+        now: u64,
+    ) -> Option<u64> {
+        let written = self
+            .state()
+            .written
+            .get(&chat)
+            .is_some_and(|written| written.iter().any(|(_, at)| *at >= stopped_ms));
+        if written && host.held_followups().lined_up(chat) == LinedUp::Held {
+            return Some(u64::MAX);
+        }
+        person_first(host, chat, stopped_ms, now)
+    }
+}
+
 impl Attempt<'_> {
+    /// Leaves the request to go on for after what the person lined up, in the
+    /// process the conversation has now, `started`, which is after `turn`. It
+    /// is `here` as for [`Self::ask`].
+    pub(super) fn give_way(
+        &mut self,
+        started: &Session,
+        turn: u64,
+        here: bool,
+    ) -> Result<After, String> {
+        let Some(turn) = Turn::of(self.host, started.id).filter(|now| now.number == turn) else {
+            return Ok(After::Over);
+        };
+        if !here {
+            // Nothing stops it under the account it moved to, whatever stopped
+            // it under the last one, so it isn't given the time one just back
+            // may take.
+            let back = now().saturating_sub(GRACE.as_millis() as u64);
+            self.wait.waits_for = Some(WaitsFor {
+                own: true,
+                account: self.wait.on.clone(),
+                until_ms: Some(back),
+                seen_ms: back,
+            });
+            if let Some(automation) = &mut self.wait.automation {
+                *automation = AutomationWait {
+                    cause: Cause::Usage,
+                    again_ms: None,
+                };
+            }
+        }
+        if !self.save()? {
+            return Ok(After::Look);
+        }
+        let mut state = self.continuations.state();
+        state.waits.entry(self.wait.lineage).or_default().turn = Some(turn);
+        Ok(After::Holds)
+    }
+
     /// The conversation's process with the settings it had, and those: the one
     /// it has, or one opened for it. `kept` is what is saved of them.
     pub(super) fn open_as_it_was(
@@ -1302,7 +1422,17 @@ fn decide(
     // Also where the person asked for it to go on elsewhere, which can have
     // ended the wait already.
     let withdrew = change == LimitWaitChange::Stop && continuations.state().withdraw(chat);
-    let Some(wait) = with_registry(host, |registry| registry.limit_wait(lineage))? else {
+    let saved = || with_registry(host, |registry| registry.limit_wait(lineage));
+    let mut wait = saved()?;
+    if wait.is_none()
+        && change == LimitWaitChange::Start
+        && continuations.stopped_unasked(host, chat, lineage)?
+    {
+        // What they wrote since the stop had ended the wait. This is their
+        // later word.
+        wait = saved()?;
+    }
+    let Some(wait) = wait else {
         if withdrew {
             return Ok(());
         }
@@ -1322,13 +1452,16 @@ fn decide(
     {
         let mut state = continuations.state();
         for id in &sessions {
-            // Asking for this outweighs having stopped it before.
+            // Asking for this outweighs having stopped it, or having written,
+            // before.
             state.ended.remove(id);
+            state.written.remove(id);
         }
         let followed = state.waits.entry(lineage).or_default();
         followed.look = None;
         followed.failures = 0;
         followed.pressed = change == LimitWaitChange::Start;
+        followed.gave_way = None;
     }
     continuations.change(courier, host, lineage, |wait| {
         wait.phase = WaitPhase::Waiting;
@@ -1425,9 +1558,29 @@ impl Continuations {
         Ok(true)
     }
 
+    /// Whether a limit stopped the conversation in `chat`, which wasn't asked to
+    /// go on since. Saves that it is to, as [`Self::follow_stopped`] does.
+    fn stopped_unasked(
+        &self,
+        host: &SharedHost,
+        chat: TerminalId,
+        lineage: Lineage,
+    ) -> Result<bool, String> {
+        let stopped = host
+            .chat_presentation()
+            .handle(chat)
+            .and_then(|handle| handle.finished_at());
+        let asked = self.state().asked.get(&lineage).map(|asked| asked.at);
+        // One asked after it stopped may have yet to begin its turn.
+        if stopped.is_none_or(|stopped| asked.is_some_and(|asked| asked >= stopped)) {
+            return Ok(false);
+        }
+        self.follow_stopped(host, chat)
+    }
+
     /// Whether the person asked for the conversation of `lineage` to go on
     /// and it is yet to, which can be after others.
-    fn pressed(&self, lineage: Lineage) -> bool {
+    pub(super) fn pressed(&self, lineage: Lineage) -> bool {
         let state = self.state();
         state
             .waits
@@ -1448,6 +1601,14 @@ impl Continuations {
     pub(super) fn missing_for(&self, wait: Duration) {
         for followed in self.state().waits.values_mut() {
             followed.missing = Some(now() - wait.as_millis() as u64);
+        }
+    }
+
+    /// What the person lined up has been given way to for `wait`.
+    pub(super) fn gave_way_for(&self, wait: Duration) {
+        for followed in self.state().waits.values_mut() {
+            let since = &mut followed.gave_way;
+            *since = since.map(|_| now() - wait.as_millis() as u64);
         }
     }
 

@@ -4935,6 +4935,36 @@ fn held_followups_queries_do_not_block_on_host_state_mutex() {
 }
 
 #[test]
+fn follow_ups_are_lined_up_until_the_last_window_has_sent_them() {
+    use crate::host::agent_execution::EXECUTION_CLIENT;
+    let host = HostLock::new(test_host());
+    let held = host.held_followups();
+    let [chat, next] = [(); 2].map(|()| TerminalId::new());
+    // The daemon holds mail back with this, not a person.
+    held.set_held(chat, EXECUTION_CLIENT, true);
+    assert_eq!(held.lined_up(chat), LinedUp::No);
+    held.set_held(chat, 11, true);
+    held.set_held(chat, 12, true);
+    held.set_held(chat, 12, false);
+    assert_eq!(held.lined_up(chat), LinedUp::Held);
+    held.release_client(11);
+    assert!(matches!(held.lined_up(chat), LinedUp::Coming(_)));
+    assert!(
+        !held.expects(chat),
+        "a window that holds more wrote it since"
+    );
+    held.set_held(chat, EXECUTION_CLIENT, false);
+    assert!(matches!(held.lined_up(chat), LinedUp::Coming(_)));
+
+    held.expect(next, Duration::from_secs(60));
+    assert!(held.expects(next));
+    assert!(matches!(held.lined_up(next), LinedUp::Coming(_)));
+    held.expect(next, Duration::ZERO);
+    assert!(!held.expects(next));
+    assert_eq!(held.lined_up(next), LinedUp::No);
+}
+
+#[test]
 fn shared_watchers_do_not_block_on_host_mutex() {
     use crate::notifications::{Application, Presence, Target};
     use crate::terminal_ipc::MobileWatch;

@@ -2736,8 +2736,12 @@ impl Handle {
             return Ok(Delivered::Elsewhere);
         };
         let now = super::now();
+        // Where cagents' own request to go on waits for them, so does this: the
+        // turn it began would come instead of that request.
         if chat.held
-            && let Some(until) = self.yields(chat.id, now)
+            && let Some(until) = self
+                .yields(chat.id, now)
+                .or_else(|| self.continuations().giving_way(recipient, now))
         {
             tracing::debug!(message = %message.id, session = %chat.id, "messages wait for the person's follow-ups");
             return Ok(Delivered::Yields(until));
