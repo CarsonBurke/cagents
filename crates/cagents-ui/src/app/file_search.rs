@@ -701,7 +701,7 @@ mod tests {
         app.open_pane_inspector_now(from);
         assert_eq!(
             app.pane_inspector_layout(from),
-            Some(pane_inspector::InspectorLayout::Docked)
+            Some(crate::design::InspectorLayout::Docked)
         );
         let mut state = State::default();
         let [Effect::Search(ticket)] = state.search_for("tide".into())[..] else {
