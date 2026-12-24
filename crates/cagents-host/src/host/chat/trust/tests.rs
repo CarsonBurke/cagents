@@ -85,6 +85,34 @@ impl Fixture {
         json!({(self.project.to_str().unwrap()): {"trust_level": level}})
     }
 
+    fn session(
+        &self,
+        provider: Provider,
+        conversation: Option<&str>,
+        arguments: &[&str],
+    ) -> Session {
+        let recipe = LaunchRecipe {
+            program: "provider".into(),
+            arguments: arguments.iter().map(|&argument| argument.into()).collect(),
+            working_directory: self.project.clone(),
+            environment: [("HOME".to_owned(), self.home.to_string_lossy().into_owned())].into(),
+            unset_environment: Default::default(),
+        };
+        Session {
+            id: TerminalId::new(),
+            launch: Launch {
+                provider,
+                session_id: conversation.map(str::to_owned),
+                recipe,
+                draft_model: None,
+            },
+            proof: None,
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: Default::default(),
+        }
+    }
+
     fn start(
         &self,
         provider: Provider,
@@ -103,27 +131,8 @@ impl Fixture {
         managed: bool,
         settings: Option<AppSettings>,
     ) -> Started {
-        let recipe = LaunchRecipe {
-            program: "provider".into(),
-            arguments: arguments.iter().map(|&argument| argument.into()).collect(),
-            working_directory: self.project.clone(),
-            environment: [("HOME".to_owned(), self.home.to_string_lossy().into_owned())].into(),
-            unset_environment: Default::default(),
-        };
-        let mut spec = ProcessSpec::from(&recipe);
-        let session = Session {
-            id: TerminalId::new(),
-            launch: Launch {
-                provider,
-                session_id: conversation.map(str::to_owned),
-                recipe,
-                draft_model: None,
-            },
-            proof: None,
-            terminal: None,
-            owned_codex_listener: None,
-            native_continuity: Default::default(),
-        };
+        let session = self.session(provider, conversation, arguments);
+        let mut spec = ProcessSpec::from(&session.launch.recipe);
         let mut adapter = Recorder::default();
         let notice = apply_with(
             &self.host,
@@ -220,6 +229,70 @@ fn trust_is_withheld_from_an_agents_start_and_without_settings() {
         let (_, config, notice) = fixture.start(Provider::Codex, &[], managed, settings);
         assert_eq!(config, Some(fixture.config("untrusted")));
         assert!(notice.is_some());
+    }
+}
+
+/// Whoever reopens it, a conversation an agent started stays without trust.
+#[test]
+fn trust_is_withheld_where_an_agent_started_the_conversation() {
+    use crate::agent_execution::{Destination, HostedSession, Lineage, Spec, Submit, Surface};
+    let fixture = Fixture::new();
+    let provider = Provider::Claude;
+    {
+        let registry = crate::host::agent_execution::registry(&fixture.host).unwrap();
+        let mut registry = registry.lock().unwrap();
+        for (origin, conversation) in [
+            (
+                Origin::Child {
+                    parent: Lineage(TerminalId::new()),
+                },
+                "started-by-an-agent",
+            ),
+            (Origin::User, "started-by-the-person"),
+        ] {
+            let request = Submit {
+                name: None,
+                destination: Destination::New(Spec {
+                    provider,
+                    account: None,
+                    target: crate::agent_execution::Target {
+                        repository: fixture.project.clone(),
+                        directory: fixture.project.clone(),
+                        placement: None,
+                    },
+                    surface: Surface::Chat,
+                    model: None,
+                    permission_mode: None,
+                    reasoning_effort: None,
+                }),
+                prompt: "Read the notes".into(),
+                idempotency_key: conversation.into(),
+            };
+            let agent = registry.submit_agent(&origin, &request, 1).unwrap().agent;
+            let mut session = fixture.session(provider, Some(conversation), &[]);
+            session.proof = Some(HostSessionProof {
+                host_session_id: HostSessionId::new("project-trust"),
+                boot_id: "boot".into(),
+                host_incarnation: HostIncarnation::new("incarnation"),
+            });
+            registry
+                .bind_agent(agent.id, None, HostedSession::Chat(session))
+                .unwrap();
+        }
+    }
+    let resume = |conversation| fixture.resume(provider, Some(conversation), &[], false, on());
+    let (arguments, _, notice) = resume("started-by-an-agent");
+    assert!(arguments.is_empty(), "{arguments:?}");
+    assert!(notice.is_some());
+    for conversation in ["started-by-the-person", "started-elsewhere"] {
+        assert_eq!(
+            resume(conversation),
+            (
+                vec!["--allowedTools".into(), "Bash(make)".into()],
+                None,
+                None
+            )
+        );
     }
 }
 

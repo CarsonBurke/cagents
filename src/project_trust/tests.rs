@@ -622,6 +622,8 @@ fn what_a_project_brings_is_named_for_the_provider_that_holds_it_back() {
     assert!(codex::brings(&worktree).is_empty());
     fixture.write("project/.codex/config.toml", "[hooks]\n");
     assert_eq!(codex::brings(&worktree), ["hooks"]);
+    fixture.write("project/.codex/config.toml", "model = ");
+    assert_eq!(codex::brings(&worktree), ["hooks"]);
     fixture.write("project/.codex/config.toml", "");
     fixture.write("project/.codex/hooks.json", "{}");
     assert_eq!(codex::brings(&worktree), ["hooks"]);

@@ -840,16 +840,16 @@ mod codex {
         let (mut settings, mut hooks, mut rules) = (false, false, false);
         for directory in place.directories() {
             // A linked worktree runs the primary checkout's hooks, not its own.
+            // A configuration that can't be read may hold some.
             let hooked = in_primary(place, directory)
                 .unwrap_or_else(|| directory.to_path_buf())
                 .join(".codex");
             hooks |= hooked.join("hooks.json").is_file()
                 || table(&hooked.join("config.toml"))
-                    .is_some_and(|configuration| configuration.contains_key("hooks"));
+                    .is_none_or(|configuration| configuration.contains_key("hooks"));
             let directory = directory.join(".codex");
             rules |= has_entries(&directory.join("rules"));
             let configuration = table(&directory.join("config.toml"));
-            // One that can't be read holds something all the same.
             settings |= configuration.is_none();
             for (key, value) in &configuration.unwrap_or_default() {
                 match key.as_str() {
