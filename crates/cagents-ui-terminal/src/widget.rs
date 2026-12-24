@@ -3114,13 +3114,19 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                         state.image_keys.push(*physical_key);
                     }
                     match self.handle.reserve_input() {
-                        Ok(reservation) => shell.publish(callback(ClipboardPaste::Requested {
-                            input: reservation,
-                            key: Some(KeyInput {
-                                action: KeyAction::Tap,
-                                ..input
-                            }),
-                        })),
+                        Ok(reservation) => {
+                            shell.publish(callback(ClipboardPaste::Requested {
+                                input: reservation,
+                                key: Some(KeyInput {
+                                    action: KeyAction::Tap,
+                                    ..input
+                                }),
+                            }));
+                            // Image or keystroke, it goes to the prompt.
+                            if self.scroll_on_input {
+                                self.return_to_prompt(state, snapshot.scroll, shell);
+                            }
+                        }
                         Err(error) => {
                             self.publish_error(TerminalWidgetCommand::Paste, error, shell);
                         }

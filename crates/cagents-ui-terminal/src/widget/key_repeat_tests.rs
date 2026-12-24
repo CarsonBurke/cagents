@@ -266,6 +266,25 @@ fn typing_returns_a_scrolled_view_to_the_prompt() {
     let mut terminal = scrolled(true);
     terminal.send(typed());
     assert!(terminal.state().owed_scroll.is_none());
+
+    // A Ctrl+V held back for an image is typing too, though its owner sends it.
+    for scroll_on_input in [true, false] {
+        let mut terminal = scrolled(false);
+        let mut snapshot = (*terminal.widget.current_snapshot()).clone();
+        snapshot.scroll.bracketed_paste = true;
+        terminal.widget.snapshot_override = Some(Arc::new(snapshot));
+        terminal.widget.key_pastes_images = true;
+        terminal.widget.on_clipboard_paste = Some(Box::new(|_| ()));
+        terminal.widget.scroll_on_input = scroll_on_input;
+        terminal.send(down(
+            keyboard::Key::Character("v".into()),
+            Code::KeyV,
+            keyboard::Modifiers::CTRL,
+            false,
+        ));
+        assert_eq!(terminal.state().image_keys.len(), 1, "held for an image");
+        assert_eq!(terminal.state().owed_scroll.is_some(), scroll_on_input);
+    }
 }
 
 /// The copy chord is the widget's. When its Shift (or Command) comes up first,
