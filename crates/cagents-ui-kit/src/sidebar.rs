@@ -4839,7 +4839,74 @@ pub fn reveal<T: Send + 'static>(id: Id) -> cosmic::iced::Task<T> {
     reveal_navigation_row(id, false)
 }
 
+/// Focuses and reveals the row `next` as the rows of the channels `leaving`
+/// go, while one of them has the keyboard or nothing does any more. A control
+/// elsewhere that has it by then, such as the message being typed, keeps it.
+pub fn hand_on_from_channels<T: Send + 'static>(
+    leaving: impl IntoIterator<Item = ChannelId>,
+    next: SelectionRow,
+) -> cosmic::iced::Task<T> {
+    use cosmic::iced::advanced::widget::{Operation, operation};
+    struct Holder {
+        leaving: Vec<Id>,
+        next: Id,
+        on_a_row: bool,
+        elsewhere: bool,
+    }
+    impl<T: Send + 'static> Operation<T> for Holder {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<T>)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&Id>,
+            _bounds: cosmic::iced::Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if state.is_focused() {
+                if id.is_some_and(|id| self.leaving.contains(id)) {
+                    self.on_a_row = true;
+                } else {
+                    self.elsewhere = true;
+                }
+            }
+        }
+        fn finish(&self) -> operation::Outcome<T> {
+            // A dialog that asked first may still be up with the keyboard,
+            // over the row that keeps it beneath.
+            if self.on_a_row || !self.elsewhere {
+                operation::Outcome::Chain(navigation_row(self.next.clone(), true))
+            } else {
+                operation::Outcome::None
+            }
+        }
+    }
+    cosmic::iced::advanced::widget::operate(Holder {
+        // A row's own Delete button stays up, disabled, while its sessions
+        // close.
+        leaving: leaving
+            .into_iter()
+            .flat_map(|id| {
+                [
+                    selection_row_focus_id(SelectionRow::Channel(id)),
+                    entity_id("channel.delete", id),
+                ]
+            })
+            .collect(),
+        next: selection_row_focus_id(next),
+        on_a_row: false,
+        elsewhere: false,
+    })
+}
+
 fn reveal_navigation_row<T: Send + 'static>(id: Id, focus: bool) -> cosmic::iced::Task<T> {
+    cosmic::iced::advanced::widget::operate(navigation_row(id, focus))
+}
+
+fn navigation_row<T: Send + 'static>(
+    id: Id,
+    focus: bool,
+) -> Box<dyn cosmic::iced::advanced::widget::Operation<T>> {
     use cosmic::iced::advanced::widget::{Operation, operation};
     struct FocusRow {
         id: Id,
@@ -4928,7 +4995,7 @@ fn reveal_navigation_row<T: Send + 'static>(id: Id, focus: bool) -> cosmic::iced
             }
         }
     }
-    cosmic::iced::advanced::widget::operate(FocusRow {
+    Box::new(FocusRow {
         id,
         bounds: None,
         focus,

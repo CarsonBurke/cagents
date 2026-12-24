@@ -2816,7 +2816,7 @@ impl Cagents {
             Message::KeyEvent { event, captured } => {
                 #[cfg(any(test, feature = "development"))]
                 let check = key_filter::take().map(|label| self.key_filter_check(label));
-                let answered = captured && is_enter_press(&event);
+                let answered = captured && (is_enter_press(&event) || is_space_press(&event));
                 let (task, key_projection) = self.key_event(event, captured);
                 #[cfg(any(test, feature = "development"))]
                 if let Some(check) = check {

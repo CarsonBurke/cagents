@@ -790,9 +790,10 @@ impl Cagents {
             Some(Shown {
                 shows: Shows::Modal,
                 ..
-            }) => self
-                .window_layer_view()
-                .unwrap_or_else(|| iced::widget::Space::new().into()),
+            }) => crate::interaction::notes_input(
+                self.window_layer_view()
+                    .unwrap_or_else(|| iced::widget::Space::new().into()),
+            ),
             None => iced::widget::Space::new().into(),
         }
     }
@@ -1039,7 +1040,8 @@ impl Cagents {
     /// Text typed into the palette's or a rename's field while its surface
     /// is still opening, which nothing in it can take yet: it goes into the
     /// field as it would have. The rename's title, selected to be typed
-    /// over, is replaced by the first of it.
+    /// over, is replaced by the first of it. The Space that pressed the
+    /// control which opened it isn't typing, however long it is held.
     pub(super) fn window_overlay_type_ahead(
         &mut self,
         event: &keyboard::Event,
@@ -1056,7 +1058,8 @@ impl Cagents {
             && !modifiers.alt()
             && !modifiers.logo()
             && !text.is_empty()
-            && text.chars().all(|character| !character.is_control());
+            && text.chars().all(|character| !character.is_control())
+            && !(text == " " && crate::interaction::space_press_held());
         let opening = self.window_overlay_holds_surface()
             && self
                 .chrome_popup
