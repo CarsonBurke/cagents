@@ -148,6 +148,8 @@ fn an_install_ends_as_the_agent_is_found_or_not() {
         )));
         assert_eq!(app.workspace.focused(), Some(card));
 
+        // It started before it ended.
+        drop(app.finish_terminal_start(card));
         app.retire_ended_terminal(card, code, None, false);
         look(&mut app, Provider::Claude, found);
         let ended = messages(app.sync_installs());
@@ -193,6 +195,8 @@ fn an_install_nobody_looked_for_is_not_called_missing() {
     let mut app = app_with(&[(Provider::Codex, UsageStatus::NeedsLogin)]);
     app.account_ui.set_cli_for_test(Provider::Claude, false);
     let card = press_install(&mut app, Provider::Claude);
+    // It started before it ended.
+    drop(app.finish_terminal_start(card));
     app.retire_ended_terminal(card, 0, None, false);
     app.account_ui.forget_installs_for_test();
     let end = |app: &Cagents| {

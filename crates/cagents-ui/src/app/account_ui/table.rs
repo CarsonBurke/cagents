@@ -718,14 +718,17 @@ fn use_provider(provider: Provider, used: bool) -> Message {
     }
 }
 
-/// Installs `provider`, or shows that it is being installed.
+/// Installs `provider`, or says that it is being installed and shows where.
 fn install_button<'a>(state: &State, provider: Provider) -> Element<'a, Message> {
     let installing = state.installing(provider);
-    crate::ui_controls::button::secondary(format!("Install {}", provider.label()))
+    let button = crate::ui_controls::button::secondary(format!("Install {}", provider.label()))
         .instead("Installing…", installing)
-        .disabled_reason("Its tab shows how far it is")
-        .on_press_maybe((!installing).then_some(Message::AccountUi(Action::Install(provider))))
-        .into()
+        .on_press(Message::AccountUi(Action::Install(provider)));
+    if installing {
+        crate::interaction::tooltip(button, "Show its tab")
+    } else {
+        button.into()
+    }
 }
 
 /// The ways to add an account, for each provider in use that accounts can

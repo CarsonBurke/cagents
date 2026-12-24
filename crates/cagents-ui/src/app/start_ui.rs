@@ -745,14 +745,14 @@ impl Cagents {
                 let installing = self.account_ui.installing(provider);
                 let button = button("Install")
                     .instead("Installing…", installing)
-                    .name(format!("Install {name}"))
-                    .disabled_reason("Its tab shows how far it is")
-                    .on_press_maybe(
-                        (!installing)
-                            .then_some(Message::AccountUi(account_ui::Action::Install(provider))),
-                    );
+                    .name(if installing {
+                        format!("Installing {name}, show its tab")
+                    } else {
+                        format!("Install {name}")
+                    })
+                    .on_press(Message::AccountUi(account_ui::Action::Install(provider)));
                 if installing {
-                    button.into()
+                    crate::interaction::tooltip(button, "Show its tab")
                 } else {
                     crate::interaction::tooltip(
                         button,

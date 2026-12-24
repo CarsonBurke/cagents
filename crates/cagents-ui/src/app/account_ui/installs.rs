@@ -154,6 +154,11 @@ impl Cagents {
                 };
                 return true;
             }
+            if matches!(self.cards.get(&install.card), Some(CardRuntime::Failed(_))) {
+                // Trying it again didn't start; its tab says why.
+                install.step = Step::Idle;
+                return true;
+            }
             match install.step {
                 Step::Idle | Step::Running => {
                     install.step = Step::Looking;
