@@ -4,9 +4,10 @@ use crate::digest::{DigestWriter, hex};
 use crate::{
     git_requirement::{MINIMUM_GIT, at_least},
     process::{
-        CancellationToken, CommandSpec, ProcessExecutor, ProcessOutput, SystemProcessExecutor,
+        CancellationToken, CommandSpec, DEFAULT_STDERR_LIMIT, ProcessExecutor, ProcessFailure,
+        ProcessFailureKind, ProcessOutput, SystemProcessExecutor,
     },
-    repository::git_read,
+    repository::{MAX_FILE_INVENTORY_OUTPUT_BYTES, git_read},
     worktree_content::{
         Blocker, IgnoredEntry, Inspection, Operation, Request, SNAPSHOT_REFS, Snapshot, Verdict,
     },
@@ -38,6 +39,17 @@ pub(super) enum ContentError {
     Changed,
     #[error("the inspection was cancelled")]
     Cancelled,
+    #[error("the worktree has too many files to check what removing it would lose")]
+    TooMuchToRead,
+}
+
+impl From<ProcessFailure> for ContentError {
+    fn from(failure: ProcessFailure) -> Self {
+        match failure.kind {
+            ProcessFailureKind::OutputLimit => Self::TooMuchToRead,
+            _ => Self::Git(failure.to_string()),
+        }
+    }
 }
 
 /// `merge-tree --merge-base` and `check-attr --source` arrived in 2.40.
@@ -51,6 +63,11 @@ const CONTENT_LIMIT: u64 = 1 << 30;
 const LFS_LIMIT: u64 = 16 << 30;
 /// Directory entries the nested-repository walk visits.
 const WALK_LIMIT: u64 = 5_000_000;
+/// Paths one `check-attr` answers for. It prints each path once per attribute,
+/// several times what listing the paths takes, so a large repository's answers
+/// would pass the output limit where its listing doesn't.
+/// Tests ask in small batches, so their few files take more than one.
+const ATTRIBUTE_PATHS: usize = if cfg!(test) { 2 } else { 20_000 };
 const LISTED: usize = 100;
 const TIMEOUT: Duration = Duration::from_secs(120);
 const SCRATCH_PREFIX: &str = "cagents-content-";
@@ -175,6 +192,7 @@ impl Git<'_> {
         let mut command = crate::repository::RepositoryService::system("git")
             .git_base(self.worktree, false)
             .timeout(TIMEOUT)
+            .output_limits(MAX_FILE_INVENTORY_OUTPUT_BYTES, DEFAULT_STDERR_LIMIT)
             .args([
                 "-c",
                 git_read::NO_FOUND_BARE_REPOSITORY,
@@ -214,7 +232,7 @@ impl Git<'_> {
     fn output(&self, command: &CommandSpec) -> Result<ProcessOutput, ContentError> {
         SystemProcessExecutor
             .execute(command, self.cancellation)
-            .map_err(|failure| ContentError::Git(failure.to_string()))
+            .map_err(ContentError::from)
     }
 
     fn checked(&self, command: &CommandSpec) -> Result<Vec<u8>, ContentError> {
@@ -314,25 +332,27 @@ impl Git<'_> {
         names: &[&str],
         source: Option<&str>,
     ) -> Result<Vec<Attribute>, ContentError> {
-        if paths.is_empty() {
-            return Ok(Vec::new());
+        let mut attributes = Vec::with_capacity(paths.len() * names.len());
+        for paths in paths.chunks(ATTRIBUTE_PATHS) {
+            let mut command = self.command(["check-attr", "-z", "--stdin"]);
+            if let Some(source) = source {
+                command = command.args(["--source", source]);
+            }
+            let output = self.checked(&command.args(names).stdin(nul_joined(paths)))?;
+            let fields = output
+                .strip_suffix(b"\0")
+                .unwrap_or(&output)
+                .split(|byte| *byte == 0)
+                .collect::<Vec<_>>();
+            attributes.extend(
+                fields
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .map(|[path, name, value]| (path.to_vec(), name.to_vec(), value.to_vec())),
+            );
         }
-        let mut command = self.command(["check-attr", "-z", "--stdin"]);
-        if let Some(source) = source {
-            command = command.args(["--source", source]);
-        }
-        let output = self.checked(&command.args(names).stdin(nul_joined(paths)))?;
-        let fields = output
-            .strip_suffix(b"\0")
-            .unwrap_or(&output)
-            .split(|byte| *byte == 0)
-            .collect::<Vec<_>>();
-        Ok(fields
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .map(|[path, name, value]| (path.to_vec(), name.to_vec(), value.to_vec()))
-            .collect())
+        Ok(attributes)
     }
 }
 
