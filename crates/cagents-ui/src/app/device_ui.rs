@@ -3587,9 +3587,11 @@ impl Cagents {
         let enabled = !self.device_ui.busy && !self.modal_is_open();
         // What holds the switch, for as long as it does. A switch finishing
         // is itself a device operation, which isn't the person's to resolve.
-        let blocker = (!self.device_ui.busy)
-            .then(|| self.device_switch_blocker())
-            .flatten();
+        let blocker = if self.device_ui.busy {
+            Some("Wait for the device operation to finish.")
+        } else {
+            self.device_switch_blocker()
+        };
         let description = widget::column::with_children(vec![
             design::heading(format!(
                 "{} is open in another window",
