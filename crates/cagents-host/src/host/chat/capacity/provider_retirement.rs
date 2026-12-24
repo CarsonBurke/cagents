@@ -1132,6 +1132,11 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         assert!(handle.provider_process().unwrap().is_current());
         sweep.collect(&host, expiry);
         assert!(handle.provider_parked());
+        assert!(
+            agent_execution::standings(&host)
+                .contains(&(session.id, crate::agent::standing::Standing::Idle)),
+            "a conversation left alone since it was reopened is still starting"
+        );
 
         let (next, _) = agent_execution::prompt(
             &host,

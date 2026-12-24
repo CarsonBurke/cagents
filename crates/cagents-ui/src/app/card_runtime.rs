@@ -558,8 +558,8 @@ pub(super) struct CardChrome {
     pub(super) unfocused_name: String,
     pub(super) resize_name: String,
     pub(super) close_name: String,
-    /// Where a pane shown in another project's channel works, as "Works in
-    /// api · main" (#6630); `None` for one working where it is shown.
+    /// Where a pane shown in another project works, as "Works in api ·
+    /// main" (#6630, #6997); `None` for one working where it is shown.
     pub(super) works_in: Option<String>,
 }
 
@@ -626,7 +626,7 @@ impl CardChrome {
         self
     }
 
-    /// Names where the pane works, for one shown in another project's channel:
+    /// Names where the pane works, for one shown in another project:
     /// in its tooltip and both accessible names, which the tab's mark stands
     /// for.
     pub(super) fn with_works_in(mut self, works_in: Option<String>) -> Self {

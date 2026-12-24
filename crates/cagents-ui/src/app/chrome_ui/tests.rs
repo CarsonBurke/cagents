@@ -1124,13 +1124,13 @@ fn a_blank_channel_rename_clears_only_a_given_name() {
         assert_eq!(placeholder, "Channel name");
         assert_eq!(
             caption,
-            "The channel stays unnamed until its chat names it."
+            "The channel takes its conversation's name once it has one."
         );
         assert_eq!(submit, given.then_some("Use automatic name"));
         assert_eq!(
             app.channel_rename_copy(id, RenameDraft::Named).1,
             if given {
-                "Clear the name to use its chat's name."
+                "Clear the name to use its conversation's name."
             } else {
                 ""
             }
@@ -1186,7 +1186,7 @@ fn a_channel_an_agent_named_takes_the_persons_name_over_it() {
         app.channel_rename_copy(id, RenameDraft::Blank),
         (
             "Channel name".into(),
-            "The channel stays unnamed until its chat names it. An agent can name it again.",
+            "The channel takes its conversation's name once it has one. An agent can name it again.",
             Some("Remove agent's name")
         )
     );

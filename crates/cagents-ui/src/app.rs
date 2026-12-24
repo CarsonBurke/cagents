@@ -51,6 +51,7 @@ mod device_load_ui;
 mod device_mirrors;
 mod device_reconnect;
 mod device_refusals;
+mod device_statuses;
 mod device_ui;
 mod device_update_ui;
 pub(crate) mod dialog_ui;
@@ -201,6 +202,7 @@ mod terminal_release;
 mod terminal_save;
 mod terminal_transfer;
 mod terminal_ui;
+mod unsent_pull_request;
 mod update_resume;
 mod update_ui;
 mod work_ui;
@@ -1155,21 +1157,11 @@ impl Cagents {
 
     /// The strip's entry for `card`, at its saved width.
     fn workspace_card(card: &CardState) -> WorkspaceCard {
-        let width = if card.width_fraction.is_finite() && card.width_fraction > 0.0 {
-            CardWidth::Fraction(card.width_fraction.min(1.0))
-        } else {
-            CardWidth::Fraction(0.5)
-        };
-        WorkspaceCard::new(
+        WorkspaceCard::from_saved(
             card.id,
             browser_host::presentation_title(&card.kind, &card.title),
-            width,
+            card.width_fraction,
         )
-        .unwrap_or_else(|_| WorkspaceCard {
-            id: card.id,
-            accessible_name: "Pane".into(),
-            width: CardWidth::Fraction(0.5),
-        })
     }
 
     fn repository_load_task(

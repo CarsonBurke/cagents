@@ -314,10 +314,11 @@ when `cagents-host` alone turns on a feature of `libc`, `test:host` and
 `libc`, once each, and an edit to it again for each. The root package's `host`
 and `ui` features therefore name what the packages above them turn on in crates
 the library uses, its `test-support` feature what its own dev-dependencies do,
-and `[workspace.dependencies]` every SQLite feature. For the same reason nothing
-the root package depends on for its tests may depend on it: a contract that
-needs such a package belongs to that package. The failure names the features to
-add.
+and `[workspace.dependencies]` every SQLite feature. `cagents-ui-kit` does the
+same for the UI's commands, which share one compile of the kit too. Nothing
+the root package depends on for its tests may depend on it either: a contract
+that needs such a package belongs to that package. The check compares the
+commands on Linux, where builds run, and its failure names the features to add.
 
 Cargo lints and tests only the packages a command selects, so every workspace
 member belongs to a `check:*` task, a `test:*` task, and a check and a test
@@ -1894,7 +1895,7 @@ has since compiled something.
 | Setting | Default | Effect |
 | --- | --- | --- |
 | `CAGENTS_UNIT_STORE` | `1` | `0` compiles everything. `verify` also compiles what the store has, and notes in `unit-store.jsonl` whether the outputs agree. |
-| `CAGENTS_UNIT_STORE_GIB` | `40` | Size at which units used longest ago go; a quarter of it below 80 GiB free. |
+| `CAGENTS_UNIT_STORE_GIB` | `40` | Size at which units of the repository's own crates used longest ago go. Crates from outside it, `vendor/` included, have 10 GiB of their own. Both are a quarter of that below 80 GiB free. |
 
 To turn it off for everyone on the build host, create a file named `off` in the store's
 directory.
@@ -2788,12 +2789,12 @@ GitHub's script contracts run the Python suites listed in
 `scripts/script-contracts` on every push to `main`, and on no pull request. As
 with the Rust lanes, a started run finishes and one queued run covers every push
 made meanwhile. Every job checks out the pushed commit, so the suite list and
-the files it tests always come from the same tree. There are at most four jobs,
+the files it tests always come from the same tree. There are at most six jobs,
 since everything the account runs shares its 20 hosted runners. Each job works
 out the same plan and runs its own part, five suites at once. The first, in
 `script-contracts.yml`, also makes the source checks: it refuses missing,
 symlinked or unlisted suites and shell syntax errors, then checks formatting and
-the protocol contract, before its suites start. The other three are in
+the protocol contract, before its suites start. The others are in
 `script-contracts-more.yml`; one that the plan doesn't need ends as soon as it
 has planned.
 
