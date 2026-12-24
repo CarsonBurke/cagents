@@ -448,6 +448,21 @@ while IFS= read -r frame; do
       printf '{"type":"assistant","uuid":"message-%s","message":{"id":"message-%s","role":"assistant","content":[{"type":"text","text":"SERVICE_RESULT_%s"}],"usage":{"input_tokens":7,"output_tokens":3}}}\n' "$n" "$n" "$n"
       printf '{"type":"result","uuid":"result-%s","subtype":"success","is_error":false,"session_id":"%s","usage":{"input_tokens":7,"output_tokens":3}}\n' "$n" "$session"
       case "$frame" in
+        # Adds to the transcript once the turn is over, starting no other.
+        *TRAILING_OUTPUT*)
+          (
+            attempts=0
+            while [ ! -e "$HOME/../trailing-output" ]; do
+              attempts=$((attempts + 1))
+              [ "$attempts" -lt 1000 ] || exit 1
+              sleep 0.01
+            done
+            for part in 1 2 3 4; do
+              printf '{"type":"system","subtype":"local_command_output","uuid":"trailing-%s","content":"Trailing output"}\n' "$part"
+              sleep 0.1
+            done
+          ) &
+          ;;
         *SELF_RESUMED_TURN*)
           attempts=0
           while [ ! -e "$HOME/../resume-turn" ]; do

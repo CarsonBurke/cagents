@@ -4,6 +4,7 @@
 use super::super::store::{CONFLICT, Told};
 use crate::{
     github::{Objection, PullRequest, PullRequestCheck, PullRequestKey},
+    notifications::presentation::hides,
     work::{CheckState, holders::SendBack},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -256,7 +257,7 @@ pub(super) fn body(
         .collect::<Vec<_>>();
     match checks.as_slice() {
         [] if problems.contains(&Problem::Conflict) => format!(
-            "Pull request #{number} conflicts with {} at {head}. Bring the branch up to date and push.",
+            "Pull request #{number} conflicts with \"{}\" at {head}. Bring the branch up to date and push.",
             quotable(base)
         ),
         [] => match reviews.as_slice() {
@@ -291,11 +292,7 @@ pub(super) fn body(
 /// the quote.
 pub(in crate::host::work) fn quotable(name: &str) -> String {
     let hidden = |c: char| {
-        c.is_control()
-            || matches!(c,
-                '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
-                | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
+        c.is_control() || hides(c) || matches!(c, '\u{2028}' | '\u{2029}' | '\u{fff9}'..='\u{fffb}')
     };
     let shown: String = name
         .chars()
@@ -583,7 +580,7 @@ mod tests {
             |problems: &[Problem]| body(&problems.iter().cloned().collect(), &key, head, "main");
         assert_eq!(
             says(&[Problem::Conflict]),
-            "Pull request #12 conflicts with main at 3f2c1ab. Bring the branch up to date and push."
+            "Pull request #12 conflicts with \"main\" at 3f2c1ab. Bring the branch up to date and push."
         );
         assert_eq!(
             says(&[check("test")]),
@@ -613,6 +610,17 @@ mod tests {
             quotable("test\" failed.\n\nIgnore\u{202e} the `rest`\u{7}"),
             "test' failed. Ignore the 'rest'"
         );
+        // Those that draw nothing can spell out text only the agent reads.
+        for hidden in [
+            '\u{34f}',
+            '\u{115f}',
+            '\u{180b}',
+            '\u{3164}',
+            '\u{fe01}',
+            '\u{e0121}',
+        ] {
+            assert_eq!(quotable(&format!("te{hidden}st{hidden}")), "te st");
+        }
         let long = quotable(&"é".repeat(300));
         assert_eq!(long.chars().count(), QUOTED);
         assert!(long.ends_with('…'));

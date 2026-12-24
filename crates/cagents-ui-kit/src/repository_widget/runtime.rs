@@ -4210,6 +4210,10 @@ impl RepositoryRuntime {
                         self.diff_model().is_some_and(|baseline| baseline.absent[0]),
                         false,
                     ];
+                    // Saving the buffer keeps the file's mode.
+                    model.executable = self
+                        .diff_model()
+                        .map_or([false; 2], |baseline| baseline.executable);
                     self.working_diff.additions = self.editor_lines(added_source_lines(&model));
                     self.working_diff.applied = completed.clone();
                     self.working_diff.gutter_applied = completed;

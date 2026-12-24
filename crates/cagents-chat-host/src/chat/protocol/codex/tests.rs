@@ -2950,6 +2950,7 @@ fn adapter() -> Codex {
         alias: None,
         cwd: PathBuf::from("/tmp"),
         expected_home: std::fs::canonicalize("/tmp").unwrap(),
+        stopped_by_updates: Default::default(),
         next_id: 0,
         pending: BTreeMap::new(),
         unknown_kinds: BTreeMap::new(),
@@ -10694,6 +10695,39 @@ fn a_stopped_turn_settles_its_command_and_marks_the_stop_once() {
     // The same marker as the live one, so reading history again does not
     // add a second.
     assert_eq!(last.id, markers[0].id);
+}
+
+/// Codex records an update's interruption as it does the person's own.
+#[test]
+fn saved_codex_turns_say_whether_an_update_or_the_person_stopped_them() {
+    let mut adapter = adapter();
+    adapter.stopped_by_updates = HashSet::from(["updated".to_owned()]);
+    let mut page = Step::default();
+    adapter
+        .page(
+            &json!({"data":[
+                {"id":"theirs-later","status":"interrupted","items":[]},
+                {"id":"updated","status":"interrupted","items":[]},
+                {"id":"theirs","status":"interrupted","items":[]}
+            ],"nextCursor":null}),
+            &mut page,
+            false,
+        )
+        .unwrap();
+    let history = page
+        .events
+        .iter()
+        .find_map(|event| match event {
+            Event::LatestHistory { items, .. } => Some(items),
+            _ => None,
+        })
+        .unwrap();
+    let mut expected = ["theirs", "updated", "theirs-later"].map(stopped_marker);
+    assert!(chat::explain_stop(
+        &mut expected[1],
+        chat::STOPPED_BY_UPDATE_NOTICE
+    ));
+    assert_eq!(history[..], expected);
 }
 
 #[test]

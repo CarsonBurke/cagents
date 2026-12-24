@@ -66,6 +66,7 @@ pub fn read(path: &Path) -> Result<Vec<Item>, String> {
 pub struct Rollout {
     file: File,
     metadata: Metadata,
+    stopped_by_updates: HashSet<String>,
 }
 
 impl Rollout {
@@ -74,7 +75,11 @@ impl Rollout {
         if metadata.len() > MAX_ROLLOUT {
             return Err("The Codex rollout must be a regular file smaller than 256 MiB".into());
         }
-        Ok(Self { file, metadata })
+        Ok(Self {
+            file,
+            metadata,
+            stopped_by_updates: crate::chat::protocol::turns_stopped_by_updates(),
+        })
     }
 
     pub fn metadata(&self) -> &Metadata {
@@ -93,7 +98,7 @@ impl Rollout {
     /// whole span was read, so a partial read cannot seed a reusable snapshot.
     pub fn read(self) -> (Vec<Item>, Option<Metadata>) {
         let mut reader = self.span(0, self.metadata.len());
-        let items = parse(&mut reader);
+        let items = parse_from(&mut reader, 0, &self.stopped_by_updates);
         let finished = (reader.limit() == 0)
             .then(|| self.file.metadata().ok())
             .flatten();
@@ -123,7 +128,7 @@ impl Rollout {
                 })
             {
                 let rest = self.span(end, length.saturating_sub(end));
-                return Ok(Some(parse_from(rest, line)));
+                return Ok(Some(parse_from(rest, line, &self.stopped_by_updates)));
             }
         }
         Ok(None)
@@ -221,7 +226,7 @@ impl Rollout {
     /// The descriptor and the batch table must have the same revision.
     pub fn replay(&self, batch: &Batch) -> std::io::Result<Vec<Item>> {
         let mut reader = self.span(batch.start.byte, batch.bytes());
-        let items = parse_from(&mut reader, batch.start.line);
+        let items = parse_from(&mut reader, batch.start.line, &self.stopped_by_updates);
         if reader.limit() != 0 {
             return Err(short_read());
         }
@@ -1029,14 +1034,19 @@ fn extract_explicit_plan(value: &Value) -> Option<Vec<crate::chat::PlanStep>> {
     }
 }
 
-/// Parses rollout lines in one pass. A line Codex is still writing, or one
-/// this version does not understand, is skipped rather than failing the
-/// conversation.
-pub(crate) fn parse(reader: impl Read) -> Vec<Item> {
-    parse_from(reader, 0)
+#[cfg(test)]
+fn parse(reader: impl Read) -> Vec<Item> {
+    parse_from(reader, 0, &HashSet::new())
 }
 
-fn parse_from(reader: impl Read, first_line: usize) -> Vec<Item> {
+/// Parses rollout lines in one pass, the first of them line `first_line`. A
+/// line Codex is still writing, or one this version does not understand, is
+/// skipped rather than failing the conversation.
+fn parse_from(
+    reader: impl Read,
+    first_line: usize,
+    stopped_by_updates: &HashSet<String>,
+) -> Vec<Item> {
     let mut items = Vec::new();
     // Raw calls no item in their turn describes, each with its place in `items`.
     let mut raw_tools = Vec::new();
@@ -1167,14 +1177,22 @@ fn parse_from(reader: impl Read, first_line: usize) -> Vec<Item> {
             }
             RecordKind::PatchApplied => {}
             // The person stopped the turn: the same quiet marker a live stop
-            // leaves. Any other reason is news, and names itself.
+            // leaves, unless it was an update that did. Any other reason is
+            // news, and names itself.
             // Either ends the turn, as a live stop does.
             RecordKind::Aborted if payload["reason"].as_str() == Some("interrupted") => {
                 placing = TurnWork::default();
-                items.push(Item {
+                let mut marker = Item {
                     at: at(),
                     ..crate::chat::stopped_notice(line_id())
-                })
+                };
+                if payload["turn_id"]
+                    .as_str()
+                    .is_some_and(|turn| stopped_by_updates.contains(turn))
+                {
+                    crate::chat::explain_stop(&mut marker, crate::chat::STOPPED_BY_UPDATE_NOTICE);
+                }
+                items.push(marker);
             }
             RecordKind::Aborted => {
                 placing = TurnWork::default();
@@ -2180,6 +2198,20 @@ mod tests {
                 ("/repo/b.rs", "", true)
             ]
         );
+    }
+
+    #[test]
+    fn a_turn_an_update_stopped_is_not_the_persons_stop() {
+        let stopped = |turn: &str| json!({"type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted","turn_id":turn}});
+        let rollout = lines(&[stopped("theirs"), stopped("updated"), stopped("later")]);
+        let updated = HashSet::from(["updated".to_owned()]);
+        let items = parse_from(rollout.as_bytes(), 0, &updated);
+        let mut expected = parse(rollout.as_bytes());
+        assert!(crate::chat::explain_stop(
+            &mut expected[1],
+            crate::chat::STOPPED_BY_UPDATE_NOTICE
+        ));
+        assert_eq!(items, expected);
     }
 
     #[test]

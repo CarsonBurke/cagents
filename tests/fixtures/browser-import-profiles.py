@@ -13,17 +13,14 @@ the importer reads; --clear only removes every profile written here.
 import argparse
 import shutil
 import sqlite3
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from fixture_home import require_fixture_home
 
 NEVER = 4_000_000_000
 LONG_AGO = 1
-
-
-def fixture_home() -> Path:
-    home = Path.home().resolve()
-    if not any((parent / ".cagents-fixture-root").is_file() for parent in (home, *home.parents)):
-        raise SystemExit(f"{home} is not inside a fixture; set HOME to the fixture's")
-    return home
 
 
 def write_profile(root: Path, name: str, hosts: list[str], version: int = 15) -> None:
@@ -55,7 +52,7 @@ def main() -> None:
     parser.add_argument("--unreadable", action="store_true")
     parser.add_argument("--clear", action="store_true")
     options = parser.parse_args()
-    home = fixture_home()
+    home = require_fixture_home("HOME")
     firefox, librewolf, zen = home / ".mozilla/firefox", home / ".librewolf", home / ".zen"
     for root in (firefox, librewolf, zen):
         shutil.rmtree(root, ignore_errors=True)
