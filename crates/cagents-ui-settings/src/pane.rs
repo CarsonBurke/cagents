@@ -41,6 +41,11 @@ pub enum Action {
         field: SettingsField,
         value: String,
     },
+    /// Changes an answer the person gave about trusting a project.
+    TrustProject {
+        project: String,
+        trusted: bool,
+    },
     ResetSettings,
     SetDefaultAccount(account::AccountId),
     SetAutomaticAccount(agent::Provider),
@@ -66,6 +71,15 @@ pub struct DefaultChoice {
     pub id: account::AccountId,
     pub label: String,
     pub selected: bool,
+}
+
+/// Whether chats trust one project, as the person answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectAnswer {
+    /// The project, as the settings keep it.
+    pub project: String,
+    pub name: String,
+    pub trusted: bool,
 }
 
 /// What the About settings page shows about updates.
@@ -406,6 +420,47 @@ fn toggle<'a>(
     })
 }
 
+/// Whether chats trust projects, and the projects answered for one by one.
+fn trust_settings<'a>(
+    draft: &SettingsDraft,
+    answers: &[ProjectAnswer],
+) -> Vec<Setting<'a, Action>> {
+    let mut settings = vec![
+        toggle(
+            SettingsField::TrustProjectsInChats,
+            "Uses the permission rules, tools and settings a project brings. When off, a chat asks first. Terminals always ask themselves.",
+            draft.trust_projects_in_chats,
+        )
+        .keywords("trust folder workspace MCP hooks security trust_projects_in_chats"),
+    ];
+    if !answers.is_empty() {
+        let switches = answers.iter().map(|answer| {
+            let project = answer.project.clone();
+            ui_controls::field::toggle(answer.trusted)
+                .label(answer.name.clone())
+                .spacing(space::M)
+                .width(Length::Fill)
+                .on_toggle(move |trusted| Action::TrustProject {
+                    project: project.clone(),
+                    trusted,
+                })
+                .into()
+        });
+        settings.push(
+            setting_field(
+                "Trusted projects",
+                "What you chose for each, from its next chat.",
+                widget::column::with_children(switches)
+                    .spacing(space::S)
+                    .into(),
+            )
+            .stacked()
+            .keywords("trust project_trust"),
+        );
+    }
+    settings
+}
+
 /// The switch for one experiment, saying when it waits for a restart.
 fn experiment_setting<'a>(
     experiment: settings::Experiment,
@@ -528,6 +583,8 @@ pub struct SettingsContext<'a> {
     pub accounts: Vec<(agent::Provider, Vec<DefaultChoice>)>,
     /// Every provider, in the order the app lists them, and how it stands.
     pub providers: Vec<(agent::Provider, Cow<'a, str>)>,
+    /// The projects the person chose to trust or not.
+    pub project_trust: Vec<ProjectAnswer>,
     pub updates: UpdateSummary,
     /// How CEF browser frames are currently drawn, if a CEF host has reported it.
     pub browser_frames: Option<Cow<'a, str>>,
@@ -913,6 +970,7 @@ vec![settings_group("", "", fields),            settings_group(
                     )
                     .collect(),
                 ),
+                settings_group("Trust", "", trust_settings(draft, &context.project_trust)),
                 settings_group(
                     "Work",
                     "",
@@ -3060,6 +3118,7 @@ mod keyboard_table_tests {
                 .into_iter()
                 .map(|provider| (provider, "Ready".into()))
                 .collect(),
+            project_trust: Vec::new(),
             updates: UpdateSummary {
                 status: String::new(),
                 failed: false,

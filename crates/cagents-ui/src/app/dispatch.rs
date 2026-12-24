@@ -1397,6 +1397,8 @@ impl Cagents {
                         into.chat_permission_modes = settings.chat_permission_modes.clone();
                         into.chat_model_preferences = settings.chat_model_preferences.clone();
                         into.new_agents = settings.new_agents.clone();
+                        into.trust_projects_in_chats = settings.trust_projects_in_chats;
+                        into.project_trust = settings.project_trust.clone();
                         into.sidebar_worktrees_when_shown = settings.sidebar_worktrees_when_shown;
                         into.notify_merged_worktrees = settings.notify_merged_worktrees;
                     };
@@ -1429,6 +1431,7 @@ impl Cagents {
                 Task::none()
             }
             Message::SettingsSaved { generation, result } => {
+                let saved = result.is_ok();
                 match result {
                     Ok(saved) => {
                         let saved_generation = saved.generation;
@@ -1461,7 +1464,7 @@ impl Cagents {
                     Err(_) => {}
                 }
                 self.refresh_settings_feedback();
-                Task::none()
+                self.project_trust_saved(generation, saved)
             }
             #[cfg(target_os = "linux")]
             Message::UiUpdateRechecked(request, settings, saved) => {
@@ -2898,6 +2901,10 @@ impl Cagents {
                 crate::settings_widgets::reveal_content_start()
             }
             Message::SettingsChanged { field, value } => self.apply_setting_input(field, value),
+            Message::TrustProject { project, trusted } => {
+                self.settings.project_trust.insert(project, trusted);
+                self.save_settings_task(false)
+            }
             Message::SettingsDraftChanged { field, value } => {
                 self.queue_setting_input(field, value)
             }

@@ -1949,6 +1949,7 @@ impl Runtime {
         let mut runtime = Self {
             preparation: preparation::State::default(),
             draft_permission: DraftPermissionPreview::default(),
+            project_trust: None,
             draft_plan: None,
             draft_model_chosen: false,
             draft_mode_chosen: false,

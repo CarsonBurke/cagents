@@ -205,6 +205,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::SettingsSearchChanged(_)
         | Message::SelectConflictLayout(_)
         | Message::SettingsChanged { .. }
+        | Message::TrustProject { .. }
         | Message::SettingsDraftChanged { .. }
         | Message::ResetSettings
         | Message::DismissStatus => true,
@@ -391,6 +392,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::SettingsSearchChanged(_)
                 | Message::SelectConflictLayout(_)
                 | Message::SettingsChanged { .. }
+                | Message::TrustProject { .. }
                 | Message::SettingsDraftChanged { .. }
                 | Message::ResetSettings
                 | Message::ConfirmResetSettings

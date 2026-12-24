@@ -60,6 +60,28 @@ are listed there too, if there are any.
   projects keep their identity and channels. `cagents project open PATH` and
   `cagents channel spawn --repository PATH` accept the same folders.
 
+### Trust a project in chats
+
+A repository can carry configuration for the agents that work in it. Claude Code, Codex and Muse hold part of it back until you say you trust the folder. In chats, cagents trusts every project you added, and its worktrees, so you aren't asked. A folder that isn't one of your projects, a repository nested inside one, and your home folder aren't trusted this way.
+
+> [!IMPORTANT]
+> A repository you cloned but didn't write is trusted too once you add it. Its permission rules can let an agent run commands without asking you, and its hooks and MCP servers run on your computer. Read what it brings first, or turn this off.
+
+To be asked instead, turn off **Trust your projects in chats** under **Settings → Projects → Trust**. When you send the first message of a chat in a project that brings something, the chat says what that is and offers **Trust project** and **Don't trust**. Your message is sent after either answer. A chat of a project you don't trust says what is off. Your answers are listed under the same setting, where you can change them; a change applies to the project's next chat.
+
+| Provider | What trusting a project turns on in a chat |
+| --- | --- |
+| Claude Code | The permission rules and extra folders in the project's `.claude/settings.json` and `.claude/settings.local.json`, and MCP servers in `.mcp.json` that run a command for their headers. Its hooks and other MCP servers run in a chat either way. Hooks and MCP servers that belong to one of the project's subagents stay off until you trust the folder in Claude Code itself |
+| Codex | The project's `.codex` folder: its settings, MCP servers, hooks and command rules |
+| Muse | The project's own settings, skills, rules and hooks |
+| Antigravity, Oh My Pi | Nothing. They hold nothing back in a chat |
+
+- cagents trusts the project for that one chat and doesn't change the provider's own record. Turning the setting off therefore leaves nothing to undo, and applies to chats started or resumed afterwards.
+- If you already answered in the provider, that answer stands, including one not to trust the project in Codex or Muse.
+- A terminal is the provider's own app, so its own question appears there.
+- An agent started by another agent uses what the project brings only when it already runs without asking.
+- Chats started from your phone, by an automation or on a linked computer can't ask. They follow the settings of the computer they run on, and say what is off if the project isn't trusted.
+
 ### Open terminals, chats and other panes
 
 - Each worktree has a horizontal strip of panes: terminals, native chats,

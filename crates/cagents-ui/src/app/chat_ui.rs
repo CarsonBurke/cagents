@@ -213,6 +213,7 @@ pub(in crate::app) use pending_admission::same_conversation;
 mod permissions;
 mod plan_changes;
 mod preparation;
+mod project_trust;
 mod prompt;
 mod prose;
 #[cfg(test)]
@@ -4236,6 +4237,8 @@ pub(super) struct Runtime {
     draft_plan: Option<u64>,
     /// The permission mode this draft's launch recipe previews.
     draft_permission: DraftPermissionPreview,
+    /// The project this draft asks to trust before its first message is sent.
+    project_trust: Option<project_trust::Question>,
     /// A chosen or restored model/effort makes even an empty draft worth keeping.
     draft_model_chosen: bool,
     /// Whether the person picked this draft's permission mode, rather than

@@ -741,6 +741,12 @@ pub enum Message {
         field: SettingsField,
         value: String,
     },
+    /// Changes the person's answer about trusting a project, named as the
+    /// settings keep it.
+    TrustProject {
+        project: String,
+        trusted: bool,
+    },
     /// Retains the typed draft until its per-field debounce expires.
     SettingsDraftChanged {
         field: SettingsField,

@@ -547,7 +547,8 @@ mod codex {
         let Some(home) = directory_from(recipe, "CODEX_HOME")
             .or_else(|| Some(directory_from(recipe, "HOME")?.join(".codex")))
         else {
-            return false;
+            // Nowhere to look for an answer, so there may be one.
+            return true;
         };
         let path = home.join("config.toml");
         let Some(text) = read(&path) else {
@@ -609,15 +610,20 @@ mod muse {
     use super::*;
 
     pub(super) fn recorded(recipe: &LaunchRecipe, place: &Place) -> bool {
-        directory_from(recipe, "XDG_CONFIG_HOME")
+        let Some(home) = directory_from(recipe, "XDG_CONFIG_HOME")
             .or_else(|| Some(directory_from(recipe, "HOME")?.join(".config")))
-            .and_then(|home| read_json(&home.join("muse/trust.json")))
-            .is_some_and(|record| {
-                [&place.directory, &place.checkout]
-                    .into_iter()
-                    .filter_map(|directory| directory.to_str())
-                    .any(|key| record["projects"][key]["decision"].is_string())
-            })
+        else {
+            return true;
+        };
+        let path = home.join("muse/trust.json");
+        let Some(record) = read_json(&path) else {
+            // One that is there and can't be read may hold an answer.
+            return fs::symlink_metadata(&path).is_ok();
+        };
+        [&place.directory, &place.checkout]
+            .into_iter()
+            .filter_map(|directory| directory.to_str())
+            .any(|key| record["projects"][key]["decision"].is_string())
     }
 
     pub(super) fn brings(place: &Place) -> Vec<String> {

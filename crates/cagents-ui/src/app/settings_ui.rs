@@ -1,4 +1,5 @@
 use super::*;
+use cagents_ui_settings::ProjectAnswer;
 pub(super) use cagents_ui_settings::record_shortcut_button;
 use notify::Watcher as _;
 
@@ -192,6 +193,8 @@ fn shared_preferences_stream_inner(
                             settings.chat_permission_modes.clone(),
                             settings.chat_model_preferences.clone(),
                             settings.new_agents.clone(),
+                            settings.trust_projects_in_chats,
+                            settings.project_trust.clone(),
                         ),
                     );
                     if previous.as_ref() != Some(&current) {
@@ -708,6 +711,16 @@ impl Cagents {
                     .into_iter()
                     .map(|provider| (provider, self.account_ui.provider_settings_status(provider)))
                     .collect(),
+                project_trust: self
+                    .settings
+                    .project_trust
+                    .iter()
+                    .map(|(project, trusted)| ProjectAnswer {
+                        project: project.clone(),
+                        name: self.project_trust_name(Path::new(project)),
+                        trusted: *trusted,
+                    })
+                    .collect(),
                 updates: self.update_summary(),
                 browser_frames,
                 testing_notification: self.notification_ui.testing,
@@ -726,6 +739,7 @@ fn message(action: cagents_ui_settings::Action) -> Message {
         Action::SettingsSearchChanged(query) => Message::SettingsSearchChanged(query),
         Action::SelectConflictLayout(layout) => Message::SelectConflictLayout(layout),
         Action::SettingsChanged { field, value } => Message::SettingsChanged { field, value },
+        Action::TrustProject { project, trusted } => Message::TrustProject { project, trusted },
         Action::SettingsDraftChanged { field, value } => {
             Message::SettingsDraftChanged { field, value }
         }
