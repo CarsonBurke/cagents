@@ -526,7 +526,8 @@ pub(super) fn observes_workspace_model(message: &Message) -> bool {
 }
 
 /// Messages that may run while background repository loads wait for their
-/// shared reconciliation: further loads, which join it, and the reconciliation.
+/// shared reconciliation: further loads, which join it, the reconciliation,
+/// and the projection the loads owe, which it finds already run.
 pub(super) fn defers_repository_reconciliation(message: &Message) -> bool {
     matches!(
         message,
@@ -534,6 +535,23 @@ pub(super) fn defers_repository_reconciliation(message: &Message) -> bool {
             open_cards: false,
             ..
         } | Message::RepositoryReconciliationDue
+            | Message::SharedProjectionDue
+    )
+}
+
+/// Background arrivals that come in runs, one per conversation or project, and
+/// may share one full projection; see [`projection_state::SharedProjection`].
+/// Their handlers read the workspace itself, never what an earlier arrival in
+/// the run would have projected from it.
+pub(super) fn shares_projection(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::ChatUi(chat_ui::Action::Ready(..) | chat_ui::Action::LimitWaitRead(..))
+            | Message::GitUi(_)
+            | Message::RepositoryLoaded {
+                open_cards: false,
+                ..
+            }
     )
 }
 

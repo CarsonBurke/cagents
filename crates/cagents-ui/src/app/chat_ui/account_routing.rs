@@ -282,7 +282,7 @@ impl Cagents {
         runtime.permission_controls(
             !self.chat_start_pending(runtime.target.card)
                 && !runtime.disconnected
-                && (!runtime.snapshot.exited || runtime.silently_parked())
+                && (!runtime.snapshot.exited || runtime.can_send_after_idle_resume())
                 && runtime.queued.is_none(),
         )
     }
@@ -2669,9 +2669,9 @@ impl Cagents {
                 } else if waiting_for_workspace && !choices.is_empty() {
                     WAITING_FOR_WORKSPACE
                 } else if restoring.is_some() {
-                    "Or continue on another account. The chat's identity stays unchanged until the agent confirms it."
+                    "Or continue on another account. The chat stays on this account until the agent confirms the switch."
                 } else {
-                    "Continue this saved chat on another account. Its identity stays unchanged until the agent confirms it."
+                    "Continue this saved chat on another account. It stays on this account until the agent confirms the switch."
                 })
                 .into(),
             );

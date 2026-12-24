@@ -2287,27 +2287,36 @@ pub(in crate::host) fn settle_lost_helpers(host: &SharedHost) -> bool {
 
 /// [`finish_exited_attachment_for_start`] for the agent in `id` and the console
 /// this daemon paired it with, which its close ends too: the agent's record may
-/// not name that console on its conversation. Returns the conversation without
-/// it, or `None`, changing nothing, where the provider runs or has no console.
+/// not name that console on its conversation. An agent whose console was put
+/// away has none, and what still names one, `named`, must have ended. Returns
+/// the conversation without a console, or `None`, changing nothing, where the
+/// provider runs or another terminal shares it.
 pub(in crate::host) fn finish_exited_with_console(
     host: &SharedHost,
     id: TerminalId,
+    named: &crate::model::TerminalSession,
 ) -> Result<Option<Session>, String> {
-    let (source, alone) = {
+    let (source, alone, put_away) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(record) = state
-            .chats
-            .get(&id)
-            .filter(|record| record.owns_execution_console())
-        else {
+        let Some(record) = state.chats.get(&id) else {
             return Ok(None);
         };
+        let current = record.current_session();
+        let put_away = current.terminal.is_none() && record.paired_terminal.is_none();
+        let ended = record.handle().is_completed() || record.handle().lost_helper();
+        let has_other_terminal = !put_away && !record.owns_execution_console();
+        if !ended || has_other_terminal {
+            return Ok(None);
+        }
         let alone = Session {
             terminal: None,
-            ..record.current_session()
+            ..current
         };
-        (record.session(), alone)
+        (record.session(), alone, put_away)
     };
+    if put_away {
+        super::require_console_ended(host, named)?;
+    }
     let finished =
         finish_exited_attachment_for_start(host, &source).map_err(|failure| failure.to_string())?;
     Ok(finished.then_some(alone))

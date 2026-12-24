@@ -702,7 +702,9 @@ fn history_delete_failure_rolls_back_but_startup_and_tick_keep_both_outboxes_liv
                     && entry.event().cause
                         == crate::automations::LifecycleCause::PrecheckInterrupted
             }));
-            let mut events = vec![before_run_attention[0].1.clone()];
+            let mut run = before_run_attention[0].1.clone();
+            assert!(run.content.take().is_some(), "it names its automation");
+            let mut events = vec![run];
             for entry in pending {
                 let mut event = notification_event::build(&model, &entry).unwrap();
                 if entry == before_no_run[0] {

@@ -454,6 +454,9 @@ pub struct Cagents {
     /// load order. Any message other than another background load reconciles
     /// them first.
     pending_repository_reconciliation: Vec<PathBuf>,
+    /// The full projection a run of background arrivals shares; see
+    /// [`projection_state::SharedProjection`].
+    shared_projection: projection_state::SharedProjection,
     /// While a run of shared model updates is applied, what its edges have
     /// left owed so far. `None` outside a run, where every update
     /// reconciles as it is applied.
@@ -1798,6 +1801,7 @@ impl Application for Cagents {
             replica_capture: ReplicaCapture::default(),
             navigation_save_generation: 0,
             pending_repository_reconciliation: Vec::new(),
+            shared_projection: projection_state::SharedProjection::for_window(),
             observed_run: None,
             released_repository_navigation: HashMap::new(),
             input_focus: keyboard_focus::State::default(),
@@ -2476,6 +2480,8 @@ impl Application for Cagents {
                     ..
                 }
         );
+        let shares_projection =
+            self.dispatching == 0 && self.shared_projection.shares_after(&message);
         self.dispatching += 1;
         let task = self.dispatch_message(message);
         self.dispatching -= 1;
@@ -2523,6 +2529,7 @@ impl Application for Cagents {
             UpdateEntry {
                 channel_cleanup_paused,
                 notice_control,
+                shares_projection,
                 timed: _workspace_timing.is_some(),
                 settled_projection,
                 #[cfg(any(test, feature = "development"))]

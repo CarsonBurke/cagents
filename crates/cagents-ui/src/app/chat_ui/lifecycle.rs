@@ -2972,9 +2972,7 @@ impl Cagents {
                     "Saving this chat before connecting."
                 }
                 Phase::Starting(_) => "Connecting to chat. Wait for the connection to finish.",
-                Phase::Returning { .. } => {
-                    "Returning to the terminal. Wait for the handoff to finish."
-                }
+                Phase::Returning { .. } => "Returning to the terminal. Wait for it to finish.",
                 Phase::Closing { .. } => "The chat is closing. Wait for it to finish.",
             }));
         }
@@ -3652,7 +3650,7 @@ impl Cagents {
                     .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
                     .unwrap_or("the chat connection panicked");
                 Err(chat::StartFailure::retry(format!(
-                    "Native chat failed to start: {detail}"
+                    "The chat failed to start: {detail}"
                 )))
             }
         }

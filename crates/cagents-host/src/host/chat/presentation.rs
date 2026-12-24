@@ -52,6 +52,9 @@ pub(in crate::host) struct ChatStream {
     // A failed terminal spawn must keep the closed actor's execution context
     // retryable and must not disappear through recovery or daemon upgrade.
     pub(in crate::host) returning_terminal: bool,
+    /// The terminal such a chat still waits for: one that started, but
+    /// couldn't be shown in the chat's place.
+    pub(in crate::host) returning_to: Option<crate::model::TerminalId>,
 }
 
 impl ChatStream {
@@ -71,6 +74,7 @@ impl ChatStream {
             subscribers,
             observations,
             returning_terminal: false,
+            returning_to: None,
         }
     }
 

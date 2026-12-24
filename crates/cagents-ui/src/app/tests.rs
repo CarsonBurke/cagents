@@ -923,7 +923,7 @@ fn a_refused_card_is_named_with_its_remedy() {
     let pane = write(WriteSubject::Pane { card });
     let line = quarantined_write_line(&pane, &titled);
     assert!(
-        line.starts_with("Latest changes to pane “build” (storage keeps its last saved state) —"),
+        line.starts_with("Latest changes to pane “build” (its last saved state is kept) —"),
         "{line}"
     );
     assert!(
@@ -16025,6 +16025,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         replica_capture: ReplicaCapture::default(),
         navigation_save_generation: 0,
         pending_repository_reconciliation: Vec::new(),
+        shared_projection: projection_state::SharedProjection::for_window(),
         observed_run: None,
         released_repository_navigation: HashMap::new(),
         input_focus: keyboard_focus::State::default(),
