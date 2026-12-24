@@ -223,6 +223,8 @@ fn baseline_lacks(operation: &Request) -> Option<&'static str> {
                 Some("built-in automations")
             } else if definition.reuse_minutes.is_some() {
                 Some("a reuse time")
+            } else if definition.command.is_some() {
+                Some("automations that run a saved command")
             } else {
                 None
             }
@@ -435,6 +437,7 @@ mod tests {
                 paused_because: None,
                 visibility: Visibility::Headless,
                 event: None,
+                command: None,
                 builtin: None,
             };
             write_frame(

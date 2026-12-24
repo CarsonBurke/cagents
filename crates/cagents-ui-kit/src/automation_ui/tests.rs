@@ -454,6 +454,7 @@ fn history_firing(created_ms: u64, state: crate::automations::FiringState) -> Fi
         account: None,
         said: None,
         stopped_by: None,
+        command: None,
     }
 }
 

@@ -53,6 +53,8 @@ struct BaselineSummary {
     event: Option<When>,
     #[serde(skip)]
     builtin: Option<builtin::Reference>,
+    #[serde(skip)]
+    command: Option<Uuid>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -93,6 +95,8 @@ struct BaselineFiring {
     said: Option<String>,
     #[serde(skip)]
     stopped_by: Option<StartProblem>,
+    #[serde(skip)]
+    command: Option<String>,
 }
 
 fn baseline_visibility() -> Visibility {
@@ -177,6 +181,7 @@ impl<'de> Deserialize<'de> for Definition {
             session_mode: baseline.session_mode,
             reuse_minutes: None,
             account_chosen: false,
+            command: None,
             precheck: baseline.precheck,
             visibility: None,
             builtin: None,

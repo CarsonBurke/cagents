@@ -80,6 +80,7 @@ impl Fixture {
                 session_mode: SessionMode::Fresh,
                 reuse_minutes: None,
                 account_chosen: false,
+                command: None,
                 precheck: None,
             },
         )

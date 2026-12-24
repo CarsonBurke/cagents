@@ -658,6 +658,7 @@ mod tests {
             paused_because: None,
             visibility: Visibility::Headless,
             event: None,
+            command: None,
             builtin: None,
         };
         let human = list_human(std::slice::from_ref(&entry), "cagents automation list", 20);
@@ -742,6 +743,7 @@ mod tests {
             account: None,
             said: None,
             stopped_by: None,
+            command: None,
         };
         let id = "00000000-0000-0000-0000-000000000001";
         assert_eq!(
@@ -782,6 +784,7 @@ mod tests {
             account: None,
             said: None,
             stopped_by: None,
+            command: None,
         };
         let id = "00000000-0000-0000-0000-000000000001\tFailed";
         let failed = ResultSummary {
@@ -896,6 +899,7 @@ mod tests {
             account: None,
             said: None,
             stopped_by: None,
+            command: None,
         };
         let page = HistoryPage {
             firings: vec![firing],

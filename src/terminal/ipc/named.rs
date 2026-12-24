@@ -3009,6 +3009,7 @@ mod tests {
             paused_because: None,
             visibility: Visibility::Headfull,
             event: None,
+            command: None,
             builtin: None,
         }]);
         let request = NamedEnvelope::new(298, 41, proof.clone(), feature, request).unwrap();

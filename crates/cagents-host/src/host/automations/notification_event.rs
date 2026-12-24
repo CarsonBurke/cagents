@@ -178,6 +178,7 @@ mod tests {
             StartProblem::Permission,
             StartProblem::Schedule,
             StartProblem::Request,
+            StartProblem::Command,
             StartProblem::Other,
         ] {
             let lifecycle = receipt(LifecycleCause::StartPaused, false);

@@ -182,6 +182,18 @@ impl Definition {
         Ok(prompt)
     }
 
+    /// The instructions for a run nobody is there to start, in `project` and
+    /// on nothing but `input`.
+    pub fn render_unattended(&self, project: &Path, input: Option<&str>) -> Result<String, String> {
+        if self.uses_repository() {
+            return Err(
+                "its instructions name {{repo}}, which only a run you start yourself can fill in"
+                    .into(),
+            );
+        }
+        self.render_prompt(None, None, project, input, None)
+    }
+
     fn visit_placeholders(
         &self,
         mut visit: impl FnMut(&str, &str) -> Result<(), String>,

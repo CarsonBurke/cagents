@@ -56,8 +56,8 @@ pub(super) fn downgrade(tx: &Transaction<'_>) -> Result<(), String> {
 }
 
 #[derive(Serialize, Deserialize)]
-struct RevisionRecord {
-    command: Command,
+pub(super) struct RevisionRecord {
+    pub(super) command: Command,
     creator_ceiling: Option<StatedCeiling>,
 }
 
@@ -243,7 +243,7 @@ fn list<T: DeserializeOwned>(
     rows.map(|row| decode(&row.map_err(unavailable)?)).collect()
 }
 
-fn read_live(db: &Connection, id: Uuid) -> Result<RevisionRecord, RunError> {
+pub(super) fn read_live(db: &Connection, id: Uuid) -> Result<RevisionRecord, RunError> {
     let row: Option<String> = db
         .query_row(
             "SELECT r.record FROM commands c JOIN command_revisions r

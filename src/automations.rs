@@ -215,6 +215,9 @@ pub enum StartProblem {
     Permission,
     Schedule,
     Request,
+    /// The saved command it runs was removed, or asks for something the
+    /// automation has no value for.
+    Command,
     /// One a newer version records.
     #[serde(other)]
     Other,
@@ -237,6 +240,9 @@ impl StartProblem {
             }
             Self::Request => {
                 "cagents couldn't send its instructions. Its last run says why. Change them under Edit, then enable the automation again."
+            }
+            Self::Command => {
+                "Its saved command was removed, or now needs something this automation doesn't give it. Its last run says which. Change the command under Edit, then enable the automation again."
             }
             Self::Other => {
                 "Its last run couldn't start. Open that run to see why, then enable the automation again."
@@ -734,6 +740,27 @@ pub enum Visibility {
     Headfull,
 }
 
+/// A saved command an automation runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandChoice {
+    pub id: Uuid,
+    /// What it was called at the last save, for when it is gone. The daemon
+    /// fills it in.
+    #[serde(default)]
+    pub name: String,
+    /// What it asks for, when it asks for anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+}
+
+impl CommandChoice {
+    /// Whether both run the same command on the same input, however it is
+    /// called now.
+    pub fn same_run_as(&self, other: &Self) -> bool {
+        self.id == other.id && self.input == other.input
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self")]
 pub struct Definition {
@@ -766,6 +793,15 @@ pub struct Definition {
     /// Carried only as JSON, as [`Self::reuse_minutes`] is.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub account_chosen: bool,
+    /// The saved command whose instructions its runs follow, as the command
+    /// is when each starts. Only its instructions: the agent, its account and
+    /// what it may do stay the ones agreed to here, whatever the command
+    /// says. [`Self::prompt`] then holds them as they were at the last save.
+    ///
+    /// Carried only as JSON, as [`Self::reuse_minutes`] is: a peer from before
+    /// it, or cagents gone back a release, runs what `prompt` has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<CommandChoice>,
     pub precheck: Option<Precheck>,
     /// None on a write from a client that did not specify a mode.
     /// Saved definitions without a mode appear in the workspace by default.
@@ -785,10 +821,20 @@ impl Definition {
     /// changes what a run may do, so changing one keeps the person's
     /// consent and the automation's schedule.
     pub fn same_execution_as(&self, other: &Self) -> bool {
-        self.prompt == other.prompt
+        self.same_instructions_as(other)
             && self.same_launch_as(other)
             && self.when == other.when
             && self.precheck == other.precheck
+    }
+
+    /// A saved command's instructions are followed as they are when a run
+    /// starts, so a copy of them taken at another time is no change.
+    fn same_instructions_as(&self, other: &Self) -> bool {
+        match (&self.command, &other.command) {
+            (Some(command), Some(others)) => command.same_run_as(others),
+            (None, None) => self.prompt == other.prompt,
+            _ => false,
+        }
     }
 
     /// Whether an agent started for `other` could take this one's runs.
@@ -857,10 +903,35 @@ impl Definition {
         agent_execution::Submit {
             name: None,
             destination: agent_execution::Destination::New(self.agent.clone()),
-            prompt: self.prompt.clone(),
+            prompt: match &self.command {
+                // The daemon fills in the command's own.
+                Some(_) if self.prompt.is_empty() => self.name.clone(),
+                _ => self.prompt.clone(),
+            },
             idempotency_key: "validate-automation".into(),
         }
         .validate()?;
+        if let Some(command) = &self.command {
+            if !matches!(
+                self.when,
+                When::Schedule(_) | When::PullRequestMerged { .. }
+            ) {
+                return Err(
+                    "Only an automation that runs on a schedule or when a pull request merges can run a saved command"
+                        .into(),
+                );
+            }
+            if let Some(input) = &command.input
+                && (input.trim().is_empty()
+                    || input.len() > crate::commands::MAX_INPUT_BYTES
+                    || input.contains('\0'))
+            {
+                return Err(format!(
+                    "What the command asks for must contain text and fit within {} bytes",
+                    crate::commands::MAX_INPUT_BYTES
+                ));
+            }
+        }
         match &self.when {
             When::Schedule(schedule) => {
                 schedule.pattern.expression()?;
@@ -1320,6 +1391,10 @@ pub struct Firing {
     /// [`Self::account`] is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_by: Option<StartProblem>,
+    /// What the saved command it ran was called then. Carried as
+    /// [`Self::account`] is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
 }
 
 /// The account a run went to, and why it was that one.
@@ -1582,6 +1657,46 @@ mod tests {
         assert_eq!(read, without);
     }
 
+    /// A saved command is refused where nothing could follow it, and a copy of
+    /// its instructions stands in for it wherever it isn't known.
+    #[test]
+    fn a_saved_command_is_carried_beside_its_instructions() {
+        let target = agent_execution::Target {
+            repository: "/repo".into(),
+            directory: "/repo".into(),
+            placement: None,
+        };
+        let plain = builtin::default(builtin::MERGED_WORKTREES, target).unwrap();
+        assert!(
+            serde_json::to_value(&plain)
+                .unwrap()
+                .get("command")
+                .is_none()
+        );
+        let mut runs = plain.clone();
+        runs.command = Some(CommandChoice {
+            id: Uuid::from_u128(7),
+            name: "Tidy up".into(),
+            input: None,
+        });
+        runs.validate().unwrap();
+        assert!(!runs.same_execution_as(&plain));
+        let mut reworded = runs.clone();
+        reworded.prompt = "Tidy up differently".into();
+        reworded.command.as_mut().unwrap().name = "Tidy".into();
+        assert!(reworded.same_execution_as(&runs));
+        let saved = serde_json::to_value(&runs).unwrap();
+        assert_eq!(serde_json::from_value::<Definition>(saved).unwrap(), runs);
+
+        runs.command.as_mut().unwrap().input = Some(" ".into());
+        assert!(runs.validate().is_err());
+        runs.command.as_mut().unwrap().input = None;
+        runs.when = When::PermissionPrompt {
+            scope: PromptScope::Project,
+        };
+        assert!(runs.validate().unwrap_err().contains("saved command"));
+    }
+
     /// Whether an account was chosen is kept only where it was, so that one
     /// saved before reads as it was written, and an older cagents reads what
     /// this one writes.
@@ -1732,6 +1847,7 @@ mod tests {
                 session_mode: SessionMode::Fresh,
                 reuse_minutes: None,
                 account_chosen: false,
+                command: None,
                 precheck: None,
                 visibility: Some(Visibility::Headless),
                 builtin: None,
@@ -1852,6 +1968,9 @@ pub struct Summary {
     /// The built-in it began as, if it is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builtin: Option<builtin::Reference>,
+    /// The saved command it runs, if it runs one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<Uuid>,
 }
 
 impl Automation {
@@ -1876,6 +1995,7 @@ impl Automation {
                 .is_event()
                 .then(|| self.definition.when.clone()),
             builtin: self.definition.builtin.clone(),
+            command: self.definition.command.as_ref().map(|command| command.id),
         }
     }
 }

@@ -60,6 +60,7 @@ fn scheduled(target: Target) -> Definition {
         session_mode: SessionMode::Reuse,
         reuse_minutes: None,
         account_chosen: false,
+        command: None,
         precheck: None,
     }
 }

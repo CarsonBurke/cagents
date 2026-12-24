@@ -288,6 +288,7 @@ fn an_automation_check_keeps_the_worktree_and_its_sessions() {
             session_mode: SessionMode::Fresh,
             reuse_minutes: None,
             account_chosen: false,
+            command: None,
             precheck: Some(Precheck {
                 command: "true".into(),
                 timeout_seconds: 5,

@@ -1,6 +1,8 @@
 //! Schedule definitions, claims and history share execution's SQLite authority.
 //! No provider, filesystem or account I/O is performed inside a transaction.
 
+use std::borrow::Cow;
+
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
 use uuid::Uuid;
@@ -25,9 +27,9 @@ pub(super) fn migrate_history(tx: &Transaction<'_>) -> Result<(), String> {
 }
 use crate::automations::LifecycleCause;
 use crate::automations::{
-    AccountReason, Automation, Definition, Firing, FiringState, HistoryCursor, HistoryPage,
-    MAX_HISTORY_PAGE, Occurrence, PromptScope, RunAccount, SessionMode, StartProblem, Summary,
-    Visibility, WAITED_FOR_ANSWER, When,
+    AccountReason, Automation, CommandChoice, Definition, Firing, FiringState, HistoryCursor,
+    HistoryPage, MAX_HISTORY_PAGE, Occurrence, PromptScope, RunAccount, SessionMode, StartProblem,
+    Summary, Visibility, WAITED_FOR_ANSWER, When,
 };
 use crate::host::automations::target::Identity as TargetIdentity;
 
@@ -1839,6 +1841,7 @@ impl Registry {
             account: None,
             said: None,
             stopped_by: None,
+            command: None,
         };
         insert_firing(&tx, &firing, &key, None)?;
         if automation.definition.precheck.is_some() {
@@ -1936,6 +1939,7 @@ impl Registry {
             account: None,
             said: None,
             stopped_by: None,
+            command: None,
         };
         insert_firing(
             &tx,
@@ -2280,6 +2284,7 @@ impl Registry {
         require_revision(&automation, expected_revision)?;
         definition.visibility = definition.visibility.or(automation.definition.visibility);
         definition.settle_account(Some(&automation.definition));
+        fill_in_command(&tx, &mut definition, Some(&automation.definition))?;
         // A place saved earlier may have closed since; the next run replaces it.
         let (chosen, saved) = (
             &definition.agent.target,
@@ -2648,6 +2653,10 @@ pub(super) fn set_enabled_in(
         if automation.blocked.is_some() {
             return Err("Resolve the interrupted run before enabling this automation".into());
         }
+        if let Some(choice) = &automation.definition.command {
+            let directory = &automation.definition.agent.target.directory;
+            command_instructions(tx, choice, directory)??;
+        }
     }
     // A start claimed while it was last enabled is void. A run started by hand
     // meanwhile isn't: what it may do is what is being enabled.
@@ -2707,6 +2716,7 @@ pub(super) fn create_automation_with_id(
     let target_identity = target_identity.into();
     definition.validate()?;
     crate::automations::builtin::check(&definition)?;
+    fill_in_command(tx, &mut definition, None)?;
     definition
         .visibility
         .get_or_insert(crate::automations::Visibility::Headfull);
@@ -3273,6 +3283,7 @@ impl Registry {
             account: None,
             said: None,
             stopped_by: None,
+            command: None,
         };
         let definition = automation.definition.clone();
         let was_enabled = automation.enabled;
@@ -3836,6 +3847,29 @@ fn accept_firing(
         }
         return Ok(None);
     }
+    // A saved command is read as it is now, in the transaction that accepts
+    // the run, whose request then keeps what it said.
+    let instructions = match &definition.command {
+        Some(choice) => match command_instructions(tx, choice, &launch.target.directory)? {
+            Ok((name, instructions)) => {
+                firing.command = Some(name);
+                Cow::Owned(instructions)
+            }
+            Err(why) => {
+                firing.command = Some(choice.name.clone());
+                refuse_start(
+                    tx,
+                    automation,
+                    firing,
+                    why,
+                    Some(StartProblem::Command),
+                    now_ms,
+                )?;
+                return Ok(None);
+            }
+        },
+        None => Cow::Borrowed(definition.prompt.as_str()),
+    };
     // What the firing's event said follows the automation's own prompt.
     let input: Option<String> = tx
         .query_row(
@@ -3850,9 +3884,9 @@ fn accept_firing(
         // The prompt is all the person's own, naming what it wants of the item.
         _ if work.is_some() => work
             .as_ref()
-            .map_or_else(String::new, |work| work.prompt(&definition.prompt)),
-        Some(input) => format!("{}\n\n{input}", definition.prompt.trim_end()),
-        None => definition.prompt.clone(),
+            .map_or_else(String::new, |work| work.prompt(&instructions)),
+        Some(input) => format!("{}\n\n{input}", instructions.trim_end()),
+        None => instructions.to_string(),
     };
     let request = Submit {
         name: None,
@@ -3882,7 +3916,7 @@ fn accept_firing(
                 agent,
                 automation.channel.filter(|_| keeps_channel),
                 &launch,
-                &definition.prompt,
+                &instructions,
             )?,
             Destination::New(_) | Destination::Saved(..) => false,
         };
@@ -3968,6 +4002,60 @@ fn accept_firing(
             Ok(None)
         }
     }
+}
+
+/// What the saved command `choice` names is called and tells an agent in
+/// `directory` to do, or why no automation can run it as it is.
+fn command_instructions(
+    db: &Connection,
+    choice: &CommandChoice,
+    directory: &std::path::Path,
+) -> Result<Result<(String, String), String>, String> {
+    use crate::commands::RunError;
+    let command = match super::commands::read_live(db, choice.id) {
+        Ok(record) => record.command.definition,
+        Err(RunError::CommandUnavailable { .. }) => {
+            return Ok(Err(format!(
+                "The saved command \"{}\" was removed. Choose another under Edit.",
+                choice.name
+            )));
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    Ok(command
+        .render_unattended(directory, choice.input.as_deref())
+        .map(|instructions| (command.name.clone(), instructions))
+        .map_err(|why| format!("The saved command \"{}\" can't run: {why}", command.name)))
+}
+
+/// Has `definition` hold what the saved command it runs is called and says
+/// now, as it is saved in place of `saved`. One that can't run is refused,
+/// unless it is the one `saved` runs, so that anything else can be edited.
+fn fill_in_command(
+    db: &Connection,
+    definition: &mut Definition,
+    saved: Option<&Definition>,
+) -> Result<(), String> {
+    let Some(choice) = &mut definition.command else {
+        return Ok(());
+    };
+    match command_instructions(db, choice, &definition.agent.target.directory)? {
+        Ok((name, instructions)) => {
+            choice.name = name;
+            definition.prompt = instructions;
+        }
+        Err(why) => {
+            let Some((saved, prompt)) = saved
+                .and_then(|saved| Some((saved.command.as_ref()?, &saved.prompt)))
+                .filter(|(saved, _)| saved.same_run_as(choice))
+            else {
+                return Err(why);
+            };
+            choice.name.clone_from(&saved.name);
+            definition.prompt.clone_from(prompt);
+        }
+    }
+    Ok(())
 }
 
 /// How `automation` starts an agent as `definition` has it now, once it has

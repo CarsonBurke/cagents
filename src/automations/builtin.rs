@@ -124,6 +124,7 @@ pub fn default_at(key: &str, version: u32, target: agent_execution::Target) -> O
             session_mode: SessionMode::Reuse,
             reuse_minutes: (version >= 2).then_some(REVIEWER_REUSE_MINUTES),
             account_chosen: false,
+            command: None,
             precheck: None,
             visibility: Some(Visibility::Headless),
             builtin: Some(Reference {
@@ -150,6 +151,7 @@ pub fn default_at(key: &str, version: u32, target: agent_execution::Target) -> O
             session_mode: SessionMode::Fresh,
             reuse_minutes: None,
             account_chosen: false,
+            command: None,
             precheck: None,
             visibility: Some(Visibility::Headless),
             builtin: Some(Reference {

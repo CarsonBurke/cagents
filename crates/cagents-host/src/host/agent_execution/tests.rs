@@ -1671,6 +1671,7 @@ fn cancelled_automation_waits_for_its_starting_provider_before_release() {
             session_mode: crate::automations::SessionMode::Fresh,
             reuse_minutes: None,
             account_chosen: false,
+            command: None,
             precheck: None,
         },
     )
@@ -1875,6 +1876,7 @@ fn exercise_automation_takeover(deferred: bool) {
             session_mode: crate::automations::SessionMode::Reuse,
             reuse_minutes: None,
             account_chosen: false,
+            command: None,
             precheck: None,
         },
     )
@@ -2195,6 +2197,7 @@ fn automation_fixture(host: &SharedHost, request: &Submit) -> crate::automations
             session_mode: crate::automations::SessionMode::Reuse,
             reuse_minutes: None,
             account_chosen: false,
+            command: None,
             precheck: None,
         },
     )
@@ -2257,6 +2260,7 @@ fn delegating_run(host: &SharedHost, spec: Spec) -> Accepted {
             session_mode: crate::automations::SessionMode::Fresh,
             reuse_minutes: None,
             account_chosen: false,
+            command: None,
             precheck: None,
         },
     )
@@ -2425,6 +2429,7 @@ fn a_reused_agent_idle_past_its_reuse_time_stops_and_the_next_run_starts_anew() 
             session_mode: crate::automations::SessionMode::Reuse,
             reuse_minutes: Some(1),
             account_chosen: false,
+            command: None,
             precheck: None,
         },
     )
@@ -6385,6 +6390,7 @@ fn the_person_answers_what_an_automations_run_asks() {
             session_mode: crate::automations::SessionMode::Fresh,
             reuse_minutes: None,
             account_chosen: false,
+            command: None,
             precheck: None,
         },
     )
@@ -8035,6 +8041,7 @@ fn a_prompt_answering_automations_sessions_list_only_when_everything_is_asked_fo
             session_mode: crate::automations::SessionMode::Reuse,
             reuse_minutes: None,
             account_chosen: false,
+            command: None,
             precheck: None,
         },
     )

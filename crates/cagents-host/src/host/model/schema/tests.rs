@@ -700,6 +700,7 @@ fn published_eighteen_adds_only_empty_attention_outbox_and_preserves_audit() {
             session_mode: SessionMode::Reuse,
             reuse_minutes: None,
             account_chosen: false,
+            command: None,
             precheck: None,
         },
         100,

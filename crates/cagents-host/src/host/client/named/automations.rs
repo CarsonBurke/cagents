@@ -56,7 +56,7 @@ pub(super) fn with_visibility(
         definition.visibility = visibility;
     }
     refuse_event_automation_to_older_peer(host, &operation)?;
-    crate::host::automations::service::keep_saved_reuse_time(host, &mut operation);
+    crate::host::automations::service::keep_what_older_peers_lack(host, &mut operation);
     let (response, extras) = automation_response(host, client_id, stream, authority, operation)?;
     if carries_event_definition(&response) {
         return Err(needs_newer_peer());

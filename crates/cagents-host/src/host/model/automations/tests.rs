@@ -51,6 +51,7 @@ fn fixture() -> (Registry, tempfile::TempDir, Definition) {
         session_mode: SessionMode::Reuse,
         reuse_minutes: None,
         account_chosen: false,
+        command: None,
         precheck: None,
     };
     (registry, directory, definition)
@@ -5106,4 +5107,256 @@ fn a_page_of_runs_says_what_each_finished_one_said() {
         .firing
         .said;
     assert_eq!(saved, None);
+}
+
+fn saved_command(prompt: &str, input_label: Option<&str>) -> crate::commands::Definition {
+    crate::commands::Definition {
+        name: "Tidy up".into(),
+        description: String::new(),
+        accepts: crate::commands::Accepts::Nothing,
+        prompt: prompt.into(),
+        input_label: input_label.map(str::to_owned),
+        variants: vec![crate::commands::Variant {
+            provider: Provider::Claude,
+            model: None,
+            reasoning_effort: None,
+            permission_mode: Some("plan".into()),
+        }],
+        accounts: Default::default(),
+        session: Default::default(),
+    }
+}
+
+/// An enabled automation that runs a saved command, with that command.
+fn runs_a_command(
+    registry: &mut Registry,
+    mut definition: Definition,
+    command: crate::commands::Definition,
+    input: Option<&str>,
+) -> (Automation, crate::commands::Command) {
+    let command = registry.create_command(Uuid::new_v4(), command).unwrap();
+    definition.session_mode = SessionMode::Fresh;
+    definition.agent.permission_mode = Some("plan".into());
+    definition.prompt = String::new();
+    definition.command = Some(CommandChoice {
+        id: command.id,
+        name: String::new(),
+        input: input.map(str::to_owned),
+    });
+    let created = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    (enable_fixture(registry, &created), command)
+}
+
+fn run_by_hand(registry: &mut Registry, automation: &Automation, now_ms: u64) -> Claimed {
+    registry
+        .claim_automation(
+            automation.id,
+            automation.execution_revision,
+            None,
+            crate::automations::Trigger::Manual {
+                request: Uuid::new_v4(),
+            },
+            None,
+            true,
+            None,
+            now_ms,
+        )
+        .unwrap()
+}
+
+/// Editing a command changes what the next run is told, and nothing else: the
+/// agent, its account and what it may do are the ones agreed to here.
+#[test]
+fn a_command_gives_a_run_its_instructions_and_no_permission() {
+    let (mut registry, _directory, definition) = fixture();
+    let (automation, command) = runs_a_command(
+        &mut registry,
+        definition,
+        saved_command("Tidy the {{input}}", Some("Part")),
+        Some("parser"),
+    );
+    let agreed = automation.definition.agent.clone();
+    assert_eq!(automation.definition.prompt, "Tidy the parser");
+    let choice = automation.definition.command.as_ref().unwrap();
+    assert_eq!(choice.name, "Tidy up");
+    assert_eq!(automation.summary(None).command, Some(command.id));
+
+    let mut wider = saved_command("Rewrite the {{input}}", Some("Part"));
+    wider.name = "Rewrite".into();
+    wider.variants[0].permission_mode = Some("bypassPermissions".into());
+    wider.variants[0].model = Some("another-model".into());
+    wider.accounts =
+        crate::commands::Accounts::Pinned(vec!["claude/system".parse().expect("an account")]);
+    registry
+        .edit_command(Uuid::new_v4(), command.id, command.revision, wider)
+        .unwrap();
+    let unchanged = registry.automation(automation.id).unwrap();
+    assert_eq!(
+        unchanged, automation,
+        "editing a command saves nothing here"
+    );
+
+    let claim = run_by_hand(&mut registry, &automation, 200);
+    let accepted = claim.accepted.expect("it starts");
+    assert_eq!(claim.firing.command.as_deref(), Some("Rewrite"));
+    let detail = registry.automation_run_detail(claim.firing.id).unwrap();
+    assert_eq!(detail.prompt.as_deref(), Some("Rewrite the parser"));
+    assert_eq!(accepted.agent.spec.permission_mode, agreed.permission_mode);
+    assert_eq!(accepted.agent.spec.model, agreed.model);
+    assert_eq!(accepted.agent.spec.account, agreed.account);
+
+    // The run keeps what it was told, whatever the command says since.
+    let current = registry.command(command.id).unwrap();
+    registry
+        .edit_command(
+            Uuid::new_v4(),
+            command.id,
+            current.revision,
+            saved_command("Say nothing of the {{input}}", Some("Part")),
+        )
+        .unwrap();
+    let detail = registry.automation_run_detail(claim.firing.id).unwrap();
+    assert_eq!(detail.prompt.as_deref(), Some("Rewrite the parser"));
+}
+
+/// A run never starts half filled in: it says what is missing and pauses its
+/// automation, which can't be enabled until that is settled.
+#[test]
+fn a_command_that_cannot_run_pauses_its_automation_and_says_why() {
+    use crate::commands::Accepts;
+    let removed = |_: &mut crate::commands::Definition| {};
+    let asks = |command: &mut crate::commands::Definition| {
+        command.input_label = Some("Part".into());
+    };
+    let takes = |command: &mut crate::commands::Definition| {
+        command.accepts = Accepts::PullRequest;
+    };
+    let names = |command: &mut crate::commands::Definition| {
+        command.prompt = "Tidy {{repo}}".into();
+    };
+    type Change = fn(&mut crate::commands::Definition);
+    for (remove, change, says) in [
+        (true, removed as Change, "\"Tidy up\" was removed"),
+        (false, asks as Change, "Enter Part"),
+        (false, takes as Change, "needs a pull request"),
+        (false, names as Change, "{{repo}}"),
+    ] {
+        let (mut registry, _directory, definition) = fixture();
+        let (automation, command) = runs_a_command(
+            &mut registry,
+            definition,
+            saved_command("Tidy up", None),
+            None,
+        );
+        if remove {
+            registry
+                .remove_command(command.id, command.revision)
+                .unwrap();
+        } else {
+            let mut changed = saved_command("Tidy up", None);
+            change(&mut changed);
+            registry
+                .edit_command(Uuid::new_v4(), command.id, command.revision, changed)
+                .unwrap();
+        }
+        let claim = run_by_hand(&mut registry, &automation, 200);
+        assert!(claim.accepted.is_none(), "{says}");
+        let firing = registry.automation_firing(claim.firing.id).unwrap();
+        assert_eq!(firing.state, FiringState::Failed);
+        assert_eq!((firing.agent, firing.run), (None, None));
+        assert_eq!(firing.stopped_by, Some(StartProblem::Command));
+        assert_eq!(firing.command.as_deref(), Some("Tidy up"));
+        let why = firing.diagnostic.unwrap();
+        assert!(why.contains(says), "{why}");
+        assert_eq!(
+            why_paused(&registry, automation.id).as_deref(),
+            LifecycleCause::StartPaused.why_paused(Some(StartProblem::Command))
+        );
+
+        let paused = registry.automation(automation.id).unwrap();
+        assert!(!paused.enabled);
+        let next = Occurrence {
+            due_ms: 60_000,
+            local: "future fixture minute".into(),
+        };
+        let refused = registry
+            .set_automation_enabled(paused.id, paused.revision, Some(next), true, 300)
+            .unwrap_err();
+        assert!(refused.contains(says), "{refused}");
+
+        // Everything else about it can still be edited, but no other
+        // automation can take the command up.
+        let mut renamed = paused.definition.clone();
+        renamed.name = "Tidy daily".into();
+        let renamed = registry
+            .edit_automation(paused.id, paused.revision, renamed, 400, test_identity())
+            .unwrap();
+        assert_eq!(renamed.definition.prompt, "Tidy up");
+        assert_eq!(renamed.execution_revision, paused.execution_revision);
+        let error = registry
+            .create_automation(renamed.definition, 500, test_identity())
+            .unwrap_err();
+        assert!(error.contains(says), "{error}");
+    }
+}
+
+/// Another command, or another input for the same one, is other work to agree
+/// to; a command reworded or renamed since is not.
+#[test]
+fn choosing_another_command_or_input_asks_for_consent_again() {
+    let (mut registry, _directory, definition) = fixture();
+    let (automation, command) = runs_a_command(
+        &mut registry,
+        definition,
+        saved_command("Tidy the {{input}}", Some("Part")),
+        Some("parser"),
+    );
+    registry
+        .edit_command(
+            Uuid::new_v4(),
+            command.id,
+            command.revision,
+            saved_command("Tidy only the {{input}}", Some("Part")),
+        )
+        .unwrap();
+    let mut renamed = automation.definition.clone();
+    renamed.name = "Tidy daily".into();
+    let renamed = registry
+        .edit_automation(
+            automation.id,
+            automation.revision,
+            renamed,
+            200,
+            test_identity(),
+        )
+        .unwrap();
+    assert!(renamed.enabled);
+    assert_eq!(renamed.execution_revision, automation.execution_revision);
+
+    let mut other_input = renamed.definition.clone();
+    other_input.command.as_mut().unwrap().input = Some("lexer".into());
+    let changed = registry
+        .edit_automation(
+            renamed.id,
+            renamed.revision,
+            other_input,
+            300,
+            test_identity(),
+        )
+        .unwrap();
+    assert!(!changed.enabled);
+    assert_eq!(changed.definition.prompt, "Tidy only the lexer");
+
+    let changed = enable_fixture(&mut registry, &changed);
+    let mut own = changed.definition.clone();
+    own.command = None;
+    let own = registry
+        .edit_automation(changed.id, changed.revision, own, 400, test_identity())
+        .unwrap();
+    assert!(
+        !own.enabled,
+        "its own instructions no longer follow the command"
+    );
 }

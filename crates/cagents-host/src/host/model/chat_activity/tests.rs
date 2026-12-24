@@ -219,6 +219,7 @@ fn definition(fixture: &Fixture, name: &str, placement: Option<Placement>) -> De
         session_mode: Default::default(),
         reuse_minutes: None,
         account_chosen: false,
+        command: None,
         precheck: None,
         visibility: None,
     }
@@ -439,6 +440,7 @@ fn an_automation_saved_before_requested_by_still_loads() {
                     session_mode: Default::default(),
                     reuse_minutes: None,
                     account_chosen: false,
+                    command: None,
                     precheck: None,
                     visibility: None,
                 }

@@ -824,6 +824,7 @@ fn proposal_inspection_does_not_wake_scheduler_but_a_new_decline_does() {
             session_mode: SessionMode::Fresh,
             reuse_minutes: None,
             account_chosen: false,
+            command: None,
             precheck: None,
         };
         proposals.push(
@@ -1053,6 +1054,7 @@ fn an_automation_answering_prompts_stays_on_when_it_cannot_start() {
                 session_mode: SessionMode::Reuse,
                 reuse_minutes: None,
                 account_chosen: false,
+                command: None,
                 precheck: None,
             },
         )
@@ -1143,6 +1145,7 @@ fn an_automation_answering_prompts_outlives_its_provider() {
             session_mode: SessionMode::Reuse,
             reuse_minutes: None,
             account_chosen: false,
+            command: None,
             precheck: None,
         };
         let automation = service::create(&host, definition.clone()).unwrap();
@@ -1297,6 +1300,7 @@ fn busy_cleanup_preserves_schedule_and_never_reenables_explicit_pause() {
                     session_mode: mode,
                     reuse_minutes: None,
                     account_chosen: false,
+                    command: None,
                     precheck: None,
                 },
             )

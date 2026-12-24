@@ -360,6 +360,9 @@ fn process_hosted(
             if definition.when.is_event() || definition.builtin.is_some() {
                 return Err(Error::PermissionDenied(ANSWERING_IS_PERSONS.into()));
             }
+            if definition.command.is_some() {
+                return Err(Error::PermissionDenied(COMMAND_IS_PERSONS.into()));
+            }
             let requested = definition.clone();
             let project = crate::project_location::resolve(
                 &definition.agent.target.repository, Some(&model),
@@ -513,10 +516,11 @@ fn retire_reuse_under_control(
     }
 }
 
-/// Keeps the saved reuse time on an edit from a peer whose positional
-/// layout has no place for one, which would otherwise clear it without the
-/// person having changed it.
-pub(in crate::host) fn keep_saved_reuse_time(
+/// Keeps the saved reuse time and saved command on an edit from a peer whose
+/// positional layout has no place for them, which would otherwise clear them
+/// without the person having changed them. Instructions they changed there
+/// take the command's place.
+pub(in crate::host) fn keep_what_older_peers_lack(
     host: &SharedHost,
     operation: &mut crate::automations::Request,
 ) {
@@ -524,17 +528,20 @@ pub(in crate::host) fn keep_saved_reuse_time(
     let Request::Edit { id, definition, .. } = operation else {
         return;
     };
-    if definition.session_mode != SessionMode::Reuse || definition.reuse_minutes.is_some() {
-        return;
-    }
-    if let Ok(saved) = agent_execution::registry(host).and_then(|registry| {
+    let Ok(saved) = agent_execution::registry(host).and_then(|registry| {
         registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .automation(*id)
-    }) && saved.definition.session_mode == SessionMode::Reuse
-    {
-        definition.reuse_minutes = saved.definition.reuse_minutes;
+    }) else {
+        return;
+    };
+    let saved = saved.definition;
+    if definition.session_mode == SessionMode::Reuse && saved.session_mode == SessionMode::Reuse {
+        definition.reuse_minutes = definition.reuse_minutes.or(saved.reuse_minutes);
+    }
+    if definition.command.is_none() && definition.prompt == saved.prompt {
+        definition.command = saved.command;
     }
 }
 
@@ -742,6 +749,7 @@ pub(super) fn next_after(
 /// Why an agent can't ask for an automation an event starts, such as one
 /// that answers permission prompts for the person, or for a built-in: the
 /// person sets them up.
+const COMMAND_IS_PERSONS: &str = "Only you can have an automation run a saved command. Put the instructions in the request itself";
 const ANSWERING_IS_PERSONS: &str = "Only you can set up an automation that answers permission prompts or runs when a pull request merges, or a built-in one";
 
 fn prepare(
@@ -1011,6 +1019,7 @@ mod tests {
                 session_mode: SessionMode::Fresh,
                 reuse_minutes: None,
                 account_chosen: false,
+                command: None,
                 precheck: None,
             };
             let own = registry
@@ -1207,6 +1216,7 @@ mod tests {
                 session_mode: SessionMode::Fresh,
                 reuse_minutes: None,
                 account_chosen: false,
+                command: None,
                 precheck: Some(Precheck {
                     command: "exit 1".into(),
                     timeout_seconds: 1,
@@ -1395,6 +1405,7 @@ mod tests {
                     session_mode: SessionMode::Fresh,
                     reuse_minutes: None,
                     account_chosen: false,
+                    command: None,
                     precheck: None,
                 },
             },
