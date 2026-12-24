@@ -357,10 +357,6 @@ pub struct Resident {
     /// it reports none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub background_commands: Vec<String>,
-    /// See [`chat::Snapshot::background_ends`]. A helper that predates it
-    /// reports none.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub background_ends: Vec<crate::agent::background::End>,
     /// See [`chat::Snapshot::worked_at_exit`]. A helper that predates it
     /// reports none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -900,39 +896,6 @@ impl RemoteActor {
         Arc::make_mut(&mut actor.0.state.lock().unwrap()).failure = Some(failure.into());
         actor
     }
-    /// [`Self::current_fixture`] at rest since `ends` came in its background.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(in crate::chat::runtime) fn ends_fixture(ends: Vec<crate::agent::background::End>) -> Self {
-        let actor = Self::current_fixture(Vec::new());
-        Arc::make_mut(&mut actor.0.state.lock().unwrap()).background_ends = ends;
-        actor
-    }
-    #[cfg(any(test, feature = "test-support"))]
-    pub(in crate::chat::runtime) fn publish_ends_fixture(
-        &self,
-        ends: Vec<crate::agent::background::End>,
-        subagents_work: bool,
-    ) {
-        let mut state = self.0.state.lock().unwrap();
-        let state = Arc::make_mut(&mut state);
-        state.background_ends = ends;
-        state.activity = if subagents_work {
-            crate::agent::ActivityState::Working
-        } else {
-            crate::agent::ActivityState::Idle
-        };
-    }
-    /// Closes as an idle stop does, with a helper that lists nothing any more.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(in crate::chat::runtime) fn stop_idle_fixture(&self, parked: bool) {
-        let mut resident = Resident::clone(&self.state());
-        resident.background_ends.clear();
-        let snapshot = Snapshot {
-            provider_parked: parked,
-            ..Snapshot::default()
-        };
-        self.publish_closed_inner(snapshot, Some(resident));
-    }
     /// A fixture proxy for `source`'s retained actor, held under `scope`, whose
     /// helper socket is `socket`. Its holder record names `source`'s terminal
     /// and boot, so the daemon can register and settle its exact ownership.
@@ -1017,7 +980,6 @@ impl RemoteActor {
             interrupt_stops_background: true,
             background_tasks: Some(0),
             background_commands: Vec::new(),
-            background_ends: Vec::new(),
             worked_at_exit: None,
             latest: Default::default(),
             schedule_pending_until: None,
@@ -2350,9 +2312,7 @@ impl RemoteActor {
                     schedule: resident.schedule.clone(),
                 });
             }
-            if resident.background_commands != state.background_commands
-                || resident.background_ends != state.background_ends
-            {
+            if resident.background_commands != state.background_commands {
                 updates.push(Update::BackgroundCommands(
                     resident.background_commands.clone(),
                 ));
