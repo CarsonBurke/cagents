@@ -2842,22 +2842,13 @@ impl Cagents {
                 self.settings_ui.search.clear();
                 self.settings_ui.shortcut_conflict_layout = cagents_ui_settings::ConflictLayout::Active;
                 self.settings_ui.category = category;
-                Task::batch([
-                    crate::settings_widgets::reveal_content_start(),
-                    self.read_startable_modes(),
-                ])
+                crate::settings_widgets::reveal_content_start()
             }
             Message::SettingsSearchChanged(query) => {
                 self.palette.clear_pressed_key_filter();
                 self.settings_ui.shortcut_conflict_layout = cagents_ui_settings::ConflictLayout::Active;
-                // A search reaches the New chats settings from any page.
-                let modes = if self.settings_ui.search.is_empty() {
-                    self.read_startable_modes()
-                } else {
-                    Task::none()
-                };
                 self.settings_ui.search = query;
-                Task::batch([crate::settings_widgets::reveal_content_start(), modes])
+                crate::settings_widgets::reveal_content_start()
             }
             Message::SelectConflictLayout(layout) => {
                 self.palette.clear_pressed_key_filter();
@@ -2867,11 +2858,6 @@ impl Cagents {
                 crate::settings_widgets::reveal_content_start()
             }
             Message::SettingsChanged { field, value } => self.apply_setting_input(field, value),
-            Message::NewChats(change) => self.change_new_chats(change),
-            Message::StartableModesRead(modes) => {
-                self.settings_ui.startable_modes = modes;
-                Task::none()
-            }
             Message::SettingsDraftChanged { field, value } => {
                 self.queue_setting_input(field, value)
             }

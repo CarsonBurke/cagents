@@ -15,12 +15,6 @@ impl Cagents {
         Defaults::for_window(&self.settings, self.account_ui.device_new_agents())
     }
 
-    /// Whether a choice made in a conversation becomes what this window's
-    /// new ones start with.
-    pub(in crate::app) fn remembers_chat_choices(&self) -> bool {
-        !self.new_chat_defaults().are_set()
-    }
-
     /// The harness a new conversation starts on, beside one on `current`,
     /// and what it stands in for.
     pub(in crate::app) fn new_chat_harness(&self, current: Option<Provider>) -> Harness {
@@ -29,9 +23,12 @@ impl Cagents {
     }
 
     /// Starts new conversations that have no open one to follow on
-    /// `provider`, which the person moved a draft to or started one on.
+    /// `provider`, which the person moved a draft to or started one on,
+    /// unless a default says where.
     pub(super) fn remember_chat_harness(&mut self, provider: Provider) -> Task<Message> {
-        if !self.remembers_chat_choices() || !self.settings.set_new_agent_harness(Some(provider)) {
+        if self.new_chat_defaults().sets_start()
+            || !self.settings.set_new_agent_harness(Some(provider))
+        {
             return Task::none();
         }
         self.save_chat_preference(ChatPreference::Harness)
@@ -65,14 +62,12 @@ impl Cagents {
             .rejected_draft_models
             .retain(|provider, _| model(before, *provider) == model(&defaults, *provider));
         // What was used last in one chat is no reason to change another.
-        let Some(provider) = defaults
-            .are_set()
+        let (started_on, set_before) = before.set_choices();
+        let (starts_on, set) = defaults.set_choices();
+        let harness = defaults
+            .sets_start()
             .then(|| self.new_chat_harness(None).provider)
-            .flatten()
-        else {
-            self.note_draft_stand_ins(None);
-            return Task::none();
-        };
+            .flatten();
         let untouched: Vec<_> = self
             .cards
             .iter()
@@ -86,13 +81,23 @@ impl Cagents {
                     && nobody_picked_permissions(&runtime.session, before)
                     && self.chat_is_unused(*card)
                     && !self.pane_is_shared(*card)
+                    // Its open menu is where the default was just made.
+                    && runtime.model_picker.is_none()
+                    && !runtime.permission_picker
             })
-            .map(|(card, _)| card)
+            .filter_map(|(card, runtime)| {
+                let own = runtime.session.launch.provider;
+                let provider = harness.unwrap_or(own);
+                (provider != own
+                    || started_on != starts_on
+                    || set_before.get(&own) != set.get(&own))
+                .then_some((card, provider))
+            })
             .collect();
         let moved = Task::batch(
             untouched
                 .into_iter()
-                .map(|card| self.move_untouched_draft(card, provider))
+                .map(|(card, provider)| self.move_untouched_draft(card, provider))
                 .collect::<Vec<_>>(),
         );
         self.note_draft_stand_ins(None);
@@ -140,7 +145,7 @@ impl Cagents {
         let mut replaced = Vec::new();
         if !runtime.draft_model_chosen {
             // What was used last is where to start looking, not a promise.
-            if defaults.are_set() {
+            if defaults.sets_start() {
                 replaced.extend(self.new_chat_harness(None).stand_in().filter(|stand_in| {
                     matches!(stand_in, Replaced::Harness { used, .. } if *used == provider)
                 }));
@@ -162,7 +167,7 @@ impl Cagents {
                     replaced.push(Replaced::Model {
                         provider,
                         chosen: model.clone(),
-                        used: new_chats_settings::default_model_name(
+                        used: make_default::default_model_name(
                             catalog.map_or(&[], |catalog| &catalog.models),
                             catalog,
                         ),
@@ -194,14 +199,11 @@ impl Cagents {
         replaced
     }
 
-    /// Opens Settings at what new chats start with.
-    pub(super) fn open_new_chats_settings(&mut self) -> Task<Message> {
+    /// Opens Settings where an agent is turned on and off.
+    pub(super) fn open_agent_settings(&mut self) -> Task<Message> {
         self.settings_ui.search.clear();
-        self.settings_ui.category = SettingsCategory::NativeChat;
-        Task::batch([
-            self.open_utility_card(CardKind::Settings),
-            self.read_startable_modes(),
-        ])
+        self.settings_ui.category = SettingsCategory::Accounts;
+        self.open_utility_card(CardKind::Settings)
     }
 }
 

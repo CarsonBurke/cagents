@@ -1839,7 +1839,6 @@ impl Runtime {
             draft_plan: None,
             draft_model_chosen: false,
             draft_mode_chosen: false,
-            replaced_default: None,
             unlisted_preference: None,
             moved_with_model: None,
             target,

@@ -651,9 +651,9 @@ pub enum Action {
     /// Starts new chats with this one's choices, from the menu they were
     /// made in.
     MakeDefault(Target, DefaultPart),
-    UndoDefault(Target),
-    /// Opens Settings at what new chats start with.
-    OpenNewChatsSettings,
+    RemoveDefault(Target, DefaultPart),
+    /// Opens Settings where an agent is turned on and off.
+    OpenAgentSettings,
     PermissionRuleText(Target, String),
     PermissionBehavior(Target, chat::PermissionBehavior),
     PermissionEnvironmentText(Target, String),
@@ -1154,8 +1154,8 @@ impl Action {
             Self::PermissionDismiss(..) => "PermissionDismiss",
             Self::PermissionPage(..) => "PermissionPage",
             Self::MakeDefault(..) => "MakeDefault",
-            Self::UndoDefault(..) => "UndoDefault",
-            Self::OpenNewChatsSettings => "OpenNewChatsSettings",
+            Self::RemoveDefault(..) => "RemoveDefault",
+            Self::OpenAgentSettings => "OpenAgentSettings",
             Self::PermissionRuleText(..) => "PermissionRuleText",
             Self::PermissionBehavior(..) => "PermissionBehavior",
             Self::PermissionEnvironmentText(..) => "PermissionEnvironmentText",
@@ -1421,7 +1421,7 @@ impl Action {
             | Self::PermissionDismiss(target, _)
             | Self::PermissionPage(target, _)
             | Self::MakeDefault(target, _)
-            | Self::UndoDefault(target)
+            | Self::RemoveDefault(target, _)
             | Self::PermissionRuleText(target, _)
             | Self::PermissionBehavior(target, _)
             | Self::PermissionEnvironmentText(target, _)

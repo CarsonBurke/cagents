@@ -403,9 +403,9 @@ impl Cagents {
         self.save_settings_task(false)
     }
 
-    /// Saves what new chats start with, changed on purpose in Settings or
-    /// with "Make default": a failure to is said, unlike one to remember a
-    /// choice made in a chat.
+    /// Saves what new chats start with, changed on purpose with "Make
+    /// default": a failure to is said, unlike one to remember a choice made in
+    /// a chat.
     pub(super) fn save_new_chat_choices(
         &mut self,
         choices: impl IntoIterator<Item = settings::ChatPreference>,

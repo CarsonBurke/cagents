@@ -1546,7 +1546,7 @@ impl Runtime {
             Replaced::Harness {
                 why: Unavailable::TurnedOff,
                 ..
-            } => ("Open Settings", action(Action::OpenNewChatsSettings)),
+            } => ("Open Settings", action(Action::OpenAgentSettings)),
             Replaced::Harness { .. } => (
                 "Open Accounts",
                 Message::AccountUi(crate::app::account_ui::Action::OpenPane),
