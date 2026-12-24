@@ -999,7 +999,7 @@ impl State {
             return ActionTask::none();
         }
         let (Some(cache), Some(target), Some(range)) =
-            (self.cache.clone(), &self.target, &self.range)
+            (self.cache.clone(), &self.target, self.range.clone())
         else {
             return ActionTask::none();
         };
@@ -1019,6 +1019,7 @@ impl State {
             return ActionTask::none();
         };
         let write_order = cache::WriteOrder::capture();
+        self.forget_discarded_draft();
         let draft_version = self
             .drafts_need_save()
             .then(|| uuid::Uuid::new_v4().to_string());
@@ -1026,7 +1027,7 @@ impl State {
             key,
             viewer,
             pull_request,
-            range: range.clone(),
+            range,
             files: self
                 .files
                 .iter()
@@ -1636,7 +1637,12 @@ impl State {
                             self.cache_save_error = None;
                             self.drafts_cache_saved(draft_version);
                         }
-                        Err(error) => self.cache_save_error = Some(error),
+                        Err(error) => {
+                            self.cache_save_error = Some(error);
+                            if !self.waits_for_draft() {
+                                self.drop_unsaved_notice();
+                            }
+                        }
                     }
                 }
                 ActionTask::none()

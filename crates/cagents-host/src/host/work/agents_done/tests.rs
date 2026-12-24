@@ -623,6 +623,217 @@ fn a_conversation_at_a_usage_limit_is_told() {
     }
 }
 
+impl Fixture {
+    fn chat(&self) -> (Chat, uuid::Uuid) {
+        let host = self.daemon.host.lock().unwrap();
+        let stream = host.chats[&self.parent].stream();
+        (stream.handle.clone(), stream.execution_instance)
+    }
+
+    /// `ends` came in the chat's background, as its process announces.
+    fn background_ends(&self, ends: &[crate::agent::background::End], subagents_work: bool) {
+        let (chat, execution) = self.chat();
+        chat.fixture_background_ends(ends.to_vec(), subagents_work);
+        self.daemon
+            .work
+            .left_running_changed(self.parent, execution, &chat);
+    }
+
+    /// Another process carries the chat on, which knows of nothing that ended.
+    fn opens_again(&self) {
+        let host = self.daemon.host.lock().unwrap();
+        let mut stream = host.chats[&self.parent].stream();
+        stream.handle = Chat::fixture_idle_remote();
+        stream.execution_instance = uuid::Uuid::new_v4();
+    }
+
+    /// The one message that waits for the chat, by its lines.
+    fn told(&self) -> Vec<String> {
+        let messages = self.reads(self.parent);
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        messages[0].body.lines().map(str::to_owned).collect()
+    }
+}
+
+fn build(minute: u64) -> crate::agent::background::End {
+    crate::agent::background::End {
+        id: "build".into(),
+        subagent: false,
+        label: "make all".into(),
+        failed: true,
+        at: at(minute),
+    }
+}
+
+const BUILD_FAILED: &str = "- Command \"make all\" failed";
+const OUTPUT_LOST: &str =
+    "This chat's process was replaced since, and output from before that is lost.";
+
+/// The daemon stops an idle provider whose cache has expired at any moment,
+/// also between an end and the message about it.
+#[test]
+fn a_provider_retired_right_after_a_build_ends_loses_nothing() {
+    for looked in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.background_ends(&[build(61)], false);
+        if looked {
+            fixture.pass(at(61) + 1_000);
+        }
+        fixture.chat().0.fixture_stop_idle(true);
+        fixture.look(62);
+        assert_eq!(
+            fixture.told(),
+            [OWN_HEADING, BUILD_FAILED, OUTPUT_LOST],
+            "{looked}"
+        );
+        fixture.opens_again();
+        fixture.look(63);
+        fixture.restart();
+        fixture.look(65);
+        assert!(fixture.reads(fixture.parent).is_empty());
+    }
+}
+
+#[test]
+fn a_build_that_ends_after_a_stop_is_told_of_once_the_person_writes() {
+    let mut fixture = Fixture::new();
+    agent_execution::continuation::interrupted(&fixture.daemon.host, fixture.parent);
+    fixture.background_ends(&[build(61)], false);
+    fixture.look(62);
+    fixture.chat().0.fixture_stop_idle(true);
+    fixture.look(100);
+    fixture.restart();
+    fixture.look(101);
+    assert!(fixture.reads(fixture.parent).is_empty());
+
+    fixture.opens_again();
+    fixture.person_writes();
+    fixture.look(102);
+    assert_eq!(fixture.told(), [OWN_HEADING, BUILD_FAILED, OUTPUT_LOST]);
+    fixture.look(103);
+    assert!(fixture.reads(fixture.parent).is_empty());
+}
+
+/// A chat the daemon stopped to make room starts again only when somebody
+/// opens it, and hears of the end then.
+#[test]
+fn a_chat_stopped_to_make_room_is_told_once_it_is_opened_again() {
+    let mut fixture = Fixture::new();
+    fixture.background_ends(&[build(61)], false);
+    fixture.chat().0.fixture_stop_idle(false);
+    fixture.look(62);
+    fixture.restart();
+    fixture.look(64);
+    assert!(fixture.reads(fixture.parent).is_empty());
+
+    fixture.opens_again();
+    fixture.look(65);
+    assert_eq!(fixture.told(), [OWN_HEADING, BUILD_FAILED, OUTPUT_LOST]);
+}
+
+/// What a turn read before the message about it was due isn't told.
+#[test]
+fn an_end_a_turn_read_first_is_no_news() {
+    let mut fixture = Fixture::new();
+    fixture.background_ends(&[build(61)], false);
+    fixture.pass(at(61));
+    fixture.background_ends(&[], false);
+    fixture.look(62);
+    fixture.chat().0.fixture_stop_idle(true);
+    fixture.look(63);
+    assert!(fixture.reads(fixture.parent).is_empty());
+}
+
+/// What finished waits until the subagents still at work are done, and what
+/// failed doesn't.
+#[test]
+fn only_a_failure_is_told_of_while_a_subagent_still_works() {
+    for failed in [true, false] {
+        let mut fixture = Fixture::new();
+        let review = crate::agent::background::End {
+            id: "review".into(),
+            subagent: true,
+            label: "Arendt".into(),
+            failed,
+            at: at(61),
+        };
+        fixture.background_ends(std::slice::from_ref(&review), true);
+        fixture.look(62);
+        let messages = fixture.reads(fixture.parent).len();
+        assert_eq!(messages, usize::from(failed));
+        fixture.background_ends(&[review], false);
+        fixture.look(63);
+        let messages = messages + fixture.reads(fixture.parent).len();
+        assert_eq!(messages, 1, "{failed}");
+    }
+}
+
+/// A provider that lists an end again, as after a restart, repeats nothing.
+#[test]
+fn what_it_left_running_itself_is_told_of_once() {
+    let end = |id: &str, subagent, failed, minute| crate::agent::background::End {
+        id: id.into(),
+        subagent,
+        label: format!("run \"{id}\""),
+        failed,
+        at: at(minute),
+    };
+    let ends = vec![
+        end("before", false, false, START - 1),
+        end("build", false, true, 61),
+        end("review", true, false, 61),
+    ];
+    let mut fixture = Fixture::with(Chat::fixture_ends_remote(ends));
+    fixture.look(62);
+    let messages = fixture.reads(fixture.parent);
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].from.is_cagents());
+    assert_eq!(
+        messages[0].body.lines().collect::<Vec<_>>(),
+        [
+            OWN_HEADING,
+            "- Command \"run 'build'\" failed",
+            "- Subagent \"run 'review'\" finished",
+            "Read a command's output from its session.",
+            "A subagent's report is in this conversation.",
+        ]
+    );
+    fixture.look(63);
+    fixture.restart();
+    fixture.look(65);
+    assert!(fixture.reads(fixture.parent).is_empty());
+}
+
+/// A wait that outlives the turn it began in reads the agent's end with nobody
+/// there to hear it. The wait's own end is what brings the chat back.
+#[test]
+fn a_wait_left_running_wakes_the_chat_though_it_read_the_end() {
+    let wait = crate::agent::background::End {
+        id: "wait".into(),
+        subagent: false,
+        label: "cagents agent wait 1a2b3c4d".into(),
+        failed: false,
+        at: at(61),
+    };
+    let mut fixture = Fixture::with(Chat::fixture_ends_remote(vec![wait]));
+    let mut child = fixture.child("Fix the login", Chat::fixture_ended_remote());
+    fixture.ends(&mut child, State::Succeeded, at(61));
+    fixture.daemon.work.owner_read_end(child.run.id);
+    fixture.look(62);
+    let messages = fixture.reads(fixture.parent);
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert_eq!(
+        messages[0].body.lines().collect::<Vec<_>>(),
+        [
+            OWN_HEADING,
+            "- Command \"cagents agent wait 1a2b3c4d\" finished",
+            "Read a command's output from its session.",
+        ]
+    );
+    fixture.look(63);
+    assert!(fixture.reads(fixture.parent).is_empty());
+}
+
 #[test]
 fn a_question_is_told_of_but_not_an_approval_it_may_not_give() {
     let mut fixture = Fixture::new();
@@ -662,7 +873,7 @@ fn a_message_cut_short_by_a_restart_is_sent_once() {
         let agent = fixture.registry(|registry| registry.agent(child.run.agent).unwrap());
         let news = [News {
             key: end_key(child.run.id),
-            agent,
+            subject: Subject::Agent(Box::new(agent)),
             outcome: Outcome::Finished,
             ran_unix_ms: child.run.finished_ms.map(|ended| at(START)..=ended),
         }];
@@ -692,6 +903,7 @@ fn a_message_cut_short_by_a_restart_is_sent_once() {
                         &Batch {
                             news: &news,
                             unfinished: 0,
+                            running: 0,
                         },
                     )
                     .unwrap(),

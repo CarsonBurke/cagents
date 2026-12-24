@@ -1347,6 +1347,9 @@ impl Codex {
                 }
                 return Ok(step);
             }
+            if method == "turn/completed" {
+                self.subagent_ended(id, &params["turn"], &mut step);
+            }
             if method == "thread/closed" {
                 self.clear_child_requests(|thread| thread == id, &mut step);
             }
@@ -1742,6 +1745,7 @@ impl Codex {
                         // leaves one, ran no further than the turn did, save
                         // for the commands it left in the background.
                         self.end_turn_items(turn["status"] != "completed", &mut step);
+                        self.turn_read_ends(turn_id, &turn["status"], &mut step);
                     }
                     step.events.push(Event::Status {
                         busy: self.activity.is_busy(),
@@ -1801,6 +1805,9 @@ impl Codex {
             }
             "item/started" | "item/completed" => {
                 let done = method == "item/completed";
+                if thread.is_some() && !step.suppress_current_notification {
+                    self.turn_went_on(&params["item"], done, &mut step);
+                }
                 if thread.is_some()
                     && !step.suppress_current_notification
                     && params["item"]["type"] == "contextCompaction"
@@ -1861,6 +1868,8 @@ impl Codex {
                 if done {
                     self.note_file_change(string(params, "turnId")?, &params["item"], &mut step);
                     if params["item"]["type"] == "commandExecution" {
+                        self.command_ended(string(params, "turnId")?, &params["item"]);
+                        self.publish_ends(&mut step);
                         self.terminal_ended(string(&params["item"], "id")?, &mut step);
                     }
                 }

@@ -3,7 +3,8 @@
 //! listing per repository and the Linear tickets cards name.
 //! What conversations did to pull requests is in [`holders`], and what was
 //! sent back to their agents in [`send_back`]. What they were told of the
-//! agents they started is in [`agents_done`].
+//! agents they started, and what they left running that ended, is in
+//! [`agents_done`].
 //! Everything else on a card is re-read from Git.
 use std::{
     collections::{BTreeMap, HashMap},
