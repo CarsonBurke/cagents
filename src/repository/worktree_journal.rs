@@ -1285,19 +1285,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             } else {
                 format!("Created with warning: {}", journal.detail)
             };
-        } else if (!residual.branch_exists
-            || journal.existing_branch_oid.as_ref().is_some_and(|before| {
-                self.resolve_optional_ref(
-                    &journal.request.repository,
-                    &journal.request.branch.full_ref(),
-                    &CancellationToken::new(),
-                )
-                .ok()
-                .flatten()
-                .is_some_and(|current| current.as_str() == before)
-            }))
-            && residual.registered_worktree.is_none()
+        } else if residual.registered_worktree.is_none()
             && residual.destination == DestinationResidualState::Absent
+            && (!residual.branch_exists || self.branch_holds_nothing_new(journal))
         {
             // Without a base this creation never came to touch the branch.
             if journal.base_oid.is_some()
@@ -1312,6 +1302,13 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     Some(WorktreeCreationOutcome::OutcomeUnknown { failure, residual });
                 return;
             }
+            if residual.branch_exists && journal.existing_branch_oid.is_none() {
+                journal.detail = format!(
+                    "The branch {} was left without a worktree. Create the worktree again, with no base, to use that branch.{}",
+                    journal.request.branch.as_str(),
+                    failure_reason(journal)
+                );
+            }
             journal.state = WorktreeOperationState::NotCreated;
             journal.outcome = Some(WorktreeCreationOutcome::NotCreated { failure });
         } else {
@@ -1319,6 +1316,35 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             journal.detail = unfinished_detail(journal, &residual);
             journal.outcome = Some(WorktreeCreationOutcome::OutcomeUnknown { failure, residual });
         }
+    }
+
+    /// Whether the branch is as it was before this creation or, where there
+    /// was none, as Git makes it before it checks it out. Git keeps such a
+    /// branch when the checkout fails or is cancelled. One checked out
+    /// somewhere may be this creation's worktree, moved.
+    fn branch_holds_nothing_new(&self, journal: &WorktreeJournal) -> bool {
+        let Some(expected) = journal
+            .existing_branch_oid
+            .as_ref()
+            .or(journal.base_oid.as_ref())
+        else {
+            return false;
+        };
+        let repository = &journal.request.repository;
+        let reference = journal.request.branch.full_ref();
+        let token = CancellationToken::new();
+        self.resolve_optional_ref(repository, &reference, &token)
+            .ok()
+            .flatten()
+            .is_some_and(|current| current.as_str() == expected)
+            && (journal.existing_branch_oid.is_some()
+                || self
+                    .list_worktrees(repository, &token)
+                    .is_ok_and(|worktrees| {
+                        worktrees
+                            .iter()
+                            .all(|worktree| worktree.branch.as_deref() != Some(reference.as_str()))
+                    }))
     }
 
     /// The created worktree's administrative directory, when the destination
@@ -1499,19 +1525,24 @@ pub(super) fn lease_file_identity(file: &fs::File) -> io::Result<(u64, u64)> {
     Ok((metadata.dev(), metadata.ino()))
 }
 
-/// What a creation that stopped partway left, and the way on from it. The
-/// journal keeps this branch and folder together to itself, so either has to
-/// change. Git's reason comes from the warnings, which every settlement of the
-/// journal finds unchanged.
-fn unfinished_detail(journal: &WorktreeJournal, residual: &WorktreeResidualState) -> String {
-    let request = &journal.request;
-    let reason = journal
+/// Why a creation stopped, to go after what it left. It comes from the
+/// warnings, which every settlement of the journal finds unchanged.
+fn failure_reason(journal: &WorktreeJournal) -> String {
+    journal
         .warnings
         .iter()
-        .skip(request.resolution_warnings.len())
+        .skip(journal.request.resolution_warnings.len())
         .next_back()
         .map(|failure| format!(" ({})", failure.reported_detail()))
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// What a creation that stopped partway left, and the way on from it. The
+/// journal keeps this branch and folder together to itself, so either has to
+/// change.
+fn unfinished_detail(journal: &WorktreeJournal, residual: &WorktreeResidualState) -> String {
+    let request = &journal.request;
+    let reason = failure_reason(journal);
     if residual.branch_exists
         && residual.registered_worktree.is_none()
         && residual.destination == DestinationResidualState::Absent

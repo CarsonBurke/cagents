@@ -794,7 +794,9 @@ visible through validation, base resolution, Git, and reconciliation.
 **Cancel** requests termination once; it does not promise rollback. After a
 restart, journal records are rehydrated without replaying commands, and process
 leases, the branch's Git lock, checkout identity, and completion evidence are checked. Only
-a proven **NotCreated** outcome permits a fresh attempt; **OutcomeUnknown**
+a proven **NotCreated** outcome permits a fresh attempt. When a checkout failed or
+was cancelled, Git removes its folder and keeps the branch it made; the message
+says so, and creating the worktree again uses that branch. **OutcomeUnknown**
 requires manual inspection. The Git ownership lock is held through the durable
 Created commit, and a failure to release it is reported rather than hidden.
 

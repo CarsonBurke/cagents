@@ -1680,8 +1680,8 @@ fn active_duplicate_and_stale_payload_cannot_mutate() {
 /// Git takes the folder of a checkout that fails away again, and leaves the
 /// branch it made for it.
 #[test]
-fn a_failed_checkout_says_why_and_which_branch_it_left() {
-    let fixture = Fixture::new();
+fn a_failed_checkout_says_what_it_left_and_can_be_repeated() {
+    let mut fixture = Fixture::new();
     let repository = &fixture.request.repository;
     fs::write(
         repository.join(".gitattributes"),
@@ -1700,7 +1700,7 @@ fn a_failed_checkout_says_why_and_which_branch_it_left() {
     let report = fixture.run(&CancellationToken::new());
     assert_eq!(
         report.state,
-        WorktreeOperationState::OutcomeUnknown,
+        WorktreeOperationState::NotCreated,
         "{report:?}"
     );
     assert!(!fixture.request.destination.exists());
@@ -1720,6 +1720,47 @@ fn a_failed_checkout_says_why_and_which_branch_it_left() {
         .unwrap()
         .remove(0);
     assert_eq!(settled_again.detail, report.detail);
+
+    fixture.git(&["config", "filter.need.smudge", "cat"]);
+    let kept = fixture.git(&["rev-parse", "feature"]);
+    fixture.request.operation_id = OperationId::new();
+    fixture.request.base = BaseRevision::LocalBranch(fixture.request.branch.clone());
+    let report = fixture.run(&CancellationToken::new());
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+    assert_eq!(fixture.git(&["rev-parse", "feature"]), kept);
+}
+
+/// What a creation left is only its own while nobody has used it.
+#[test]
+fn a_kept_branch_with_new_work_or_a_worktree_elsewhere_stays_unknown() {
+    for moved in [false, true] {
+        let fixture = Fixture::new();
+        let (journal, lease) = fixture.interrupted_locked_checkout();
+        let destination = fixture.request.destination.to_str().unwrap();
+        fixture.git(&["worktree", "unlock", destination]);
+        if moved {
+            let elsewhere = fixture.directory.path().join("elsewhere");
+            fixture.git(&["worktree", "move", destination, elsewhere.to_str().unwrap()]);
+        } else {
+            fixture.git(&["worktree", "remove", destination]);
+            fixture.git(&["commit", "--allow-empty", "-m", "new work"]);
+            fixture.git(&["branch", "-f", "feature", "main"]);
+        }
+        let tip = fixture.git(&["rev-parse", "feature"]);
+        drop((journal, lease));
+
+        let report = fixture
+            .service
+            .rehydrate_worktree_operations(&fixture.store)
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            report.state,
+            WorktreeOperationState::OutcomeUnknown,
+            "{report:?}"
+        );
+        assert_eq!(fixture.git(&["rev-parse", "feature"]), tip);
+    }
 }
 
 #[test]
