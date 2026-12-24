@@ -138,17 +138,18 @@ fn place(accounts: &AccountSelection, spec: &Spec, allowed: &Accounts) -> Placed
             let may_route = accounts.may_route(Some(&spec.target.repository), spec.provider);
             let mut left = BTreeSet::new();
             while let Some(stop) = stop(accounts, spec, &selected.account) {
-                let work = named(accounts, spec, &selected.account);
                 let id = selected.account.id();
                 placed.refused.push((Some(id.clone()), Some(stop)));
                 left.insert(id);
                 let next = may_route
                     .then(|| {
+                        // Without a model of the command's own, each account
+                        // runs its own default, which `stop` goes by.
                         accounts.decide(&Work::GoOn {
                             provider: spec.provider,
                             left: &left,
-                            model: work.model.as_deref(),
-                            reasoning_effort: work.reasoning_effort.as_deref(),
+                            model: spec.model.as_deref(),
+                            reasoning_effort: spec.reasoning_effort.as_deref(),
                         })
                     })
                     .and_then(Result::ok);
@@ -761,14 +762,20 @@ mod tests {
 
     /// What `account` reported at `at`: its week `used`, and `spark` of what
     /// that model has of its own, both back a day after `at`.
+    /// `account` reported `status` at `at`, a day before its allowance is back,
+    /// with `used` of it spent and `own` of what one model, Fable or Spark, has.
     fn measured(
         cache: &cache::Cache,
         account: &Account,
         status: UsageStatus,
         used: f32,
-        spark: f32,
+        own: f32,
         at: u64,
     ) {
+        let (whole, scoped) = match account.provider {
+            Provider::Claude => ("weekly_all", "weekly_scoped:fable"),
+            _ => ("codex:secondary", "spark:secondary"),
+        };
         let weekly = |key: &str, kind, used| UsageWindow {
             key: key.into(),
             kind,
@@ -778,17 +785,23 @@ mod tests {
             span_secs: Some(7 * 86_400),
             binding: false,
         };
-        remember(
-            cache,
-            account,
-            UsageSnapshot {
-                windows: vec![
-                    weekly("codex:secondary", WindowKind::Weekly, used),
-                    weekly("spark:secondary", WindowKind::Scoped, spark),
-                ],
-                ..UsageSnapshot::state(status, "", at)
-            },
-        );
+        cache
+            .store(
+                &account.cache_key().unwrap(),
+                cache::Entry {
+                    // Work moves only to an account that said who is signed in.
+                    identity: Some(crate::account::Identity::default()),
+                    snapshot: UsageSnapshot {
+                        windows: vec![
+                            weekly(whole, WindowKind::Weekly, used),
+                            weekly(scoped, WindowKind::Scoped, own),
+                        ],
+                        ..UsageSnapshot::state(status, "", at)
+                    },
+                    inventory_observed_at: None,
+                },
+            )
+            .unwrap();
     }
 
     #[test]
@@ -901,6 +914,45 @@ mod tests {
         ));
         // Chosen alone, it is what the command was given.
         assert_eq!(run(vec![key.id()]).unwrap().spec.account, Some(key.id()));
+    }
+
+    /// The default account's own model is Fable, which both have used up. The
+    /// command names no model, so on the other account it runs that one's.
+    #[test]
+    fn automatic_moves_a_command_off_a_default_whose_model_is_used_up() {
+        let fixture = crate::fixture_tempdir().unwrap();
+        let store = registry::Store::at(fixture.path().join("registry"));
+        let cache = cache::Cache::at(fixture.path().join("cache"));
+        let default = linked(&store, fixture.path(), Provider::Claude, 1);
+        let other = linked(&store, fixture.path(), Provider::Claude, 2);
+        store
+            .update(|registry| registry.set_default(&default))
+            .unwrap();
+        for (account, model) in [(&default, "fable"), (&other, "sonnet")] {
+            std::fs::write(
+                account.resolved_home().unwrap().join("settings.json"),
+                format!(r#"{{"model":"{model}"}}"#),
+            )
+            .unwrap();
+            measured(&cache, account, UsageStatus::Ok, 0.2, 1.0, NOW);
+        }
+        let accounts = AccountSelection::load(store, None, Some(cache), NOW).unwrap();
+        let command = definition(vec![variant(Provider::Claude, None)], Accounts::Auto);
+        let Selection { spec, decision, .. } =
+            select_from(&command, &target(), None, None, &accounts).unwrap();
+        assert_eq!(spec.account, Some(other.id()));
+        assert_eq!(spec.model, None);
+        assert_eq!(
+            decision.refused,
+            [RefusedCandidate {
+                provider: Provider::Claude,
+                account: Some(default.id()),
+                variant_index: 0,
+                reason: RefusalReason::Limited {
+                    reset_ms: Some(NOW + 86_400_000),
+                },
+            }]
+        );
     }
 
     #[test]
