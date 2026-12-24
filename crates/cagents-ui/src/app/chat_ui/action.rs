@@ -621,6 +621,9 @@ pub enum Action {
         find_navigation::whole::Ask,
         Option<Result<Option<Box<chat::find::Found>>, String>>,
     ),
+    /// Goes on toward the turn that filed a candidate, by the ticket of the
+    /// press that asked, with what the daemon said of where it is.
+    SeekFiledTurn(u64, Option<Result<Option<Box<chat::find::Found>>, String>>),
     /// The first and last item on screen, where a search starts from.
     FindFrom(Target, Option<(String, String)>),
     FindTryAgain(Target),
@@ -1193,6 +1196,7 @@ impl Action {
             Self::FindRetry(..) => "FindRetry",
             Self::FindGroups(..) => "FindGroups",
             Self::FindWhole(..) => "FindWhole",
+            Self::SeekFiledTurn(..) => "SeekFiledTurn",
             Self::FindFrom(..) => "FindFrom",
             Self::FindTryAgain(..) => "FindTryAgain",
             Self::FindHighlight(..) => "FindHighlight",
@@ -1307,6 +1311,7 @@ impl Action {
                 | Self::FindAvailable
                 | Self::FindGroups(..)
                 | Self::FindWhole(..)
+                | Self::SeekFiledTurn(..)
                 | Self::FindFrom(..)
                 // The sensor reports a size once.
                 | Self::FindRoomChanged(..)

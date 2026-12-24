@@ -143,6 +143,9 @@ impl Runtime {
             self.forget_local_presentations();
         }
         let changed = self.visible.swap(visible, Ordering::Relaxed) != visible;
+        if changed && !visible {
+            self.find_navigation.reader_moved();
+        }
         let rewarmed = visible && self.warm.take().is_some();
         if !visible && changed && self.warm.is_none() && self.keeps_warm() {
             self.warm = Some(warm::stamp());

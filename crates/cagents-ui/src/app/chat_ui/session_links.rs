@@ -190,6 +190,7 @@ impl Cagents {
                 notification_ui::Action::Activated(crate::notifications::Target::Session(session)),
             ),
             Ok(Destination::Saved(entry)) => {
+                self.filed_turn_reopens(&entry.session);
                 if self.modal_is_open() {
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,

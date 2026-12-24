@@ -17,6 +17,7 @@ pub struct Intent {
     epoch: IntentEpoch,
     document: Arc<AtomicU64>,
     moved: Arc<AtomicBool>,
+    moves: Arc<AtomicU64>,
 }
 impl Intent {
     pub(super) fn current(&self) -> bool {
@@ -27,6 +28,7 @@ impl Intent {
     }
     /// The reader has moved on from where Find brought them.
     pub(super) fn cancel(&self) {
+        self.moves.fetch_add(1, Ordering::AcqRel);
         self.moved.store(true, Ordering::Release);
         self.outdate();
     }
@@ -63,6 +65,8 @@ pub(super) struct State {
     covers: f32,
     /// Whether the reader moved on from the match they were last brought to.
     moved: Arc<AtomicBool>,
+    /// See [`State::moves`].
+    moves: Arc<AtomicU64>,
     /// How large the transcript was when last drawn with Find open, and how
     /// much height the list took from it.
     room: Option<(iced::Size, f32)>,
@@ -123,10 +127,26 @@ impl State {
             },
         )
     }
+    /// The reader has gone on by themselves, from a match or wherever they are.
     pub(super) fn cancel(&mut self) {
+        self.reader_moved();
+        self.stand_down();
+    }
+    /// Ends the way to a match, though the reader did nothing.
+    pub(super) fn stand_down(&mut self) {
         self.moved.store(true, Ordering::Release);
         self.cancel_navigation();
         self.whole.stay();
+    }
+    /// How many times the reader has moved, sent something, searched or left
+    /// here. What was to bring them somewhere later does so only while this
+    /// is what it was when they asked.
+    pub(super) fn moves(&self) -> u64 {
+        self.moves.load(Ordering::Acquire)
+    }
+    /// Counts one more of [`Self::moves`].
+    pub(super) fn reader_moved(&self) {
+        self.moves.fetch_add(1, Ordering::AcqRel);
     }
     pub(super) fn cancel_all(&mut self) {
         self.search.fetch_add(1, Ordering::AcqRel);
@@ -215,6 +235,7 @@ impl State {
             clock: self.clock.clone(),
             document: self.document.clone(),
             moved: self.moved.clone(),
+            moves: self.moves.clone(),
             epoch: IntentEpoch(self.clock.load(Ordering::Acquire)),
         }
     }
@@ -458,6 +479,7 @@ impl Cagents {
         };
         runtime.scroll_memory.cancel_history_wheel();
         runtime.find_navigation.cancel_navigation();
+        runtime.find_navigation.reader_moved();
         (runtime.find_navigation.moved).store(false, Ordering::Release);
         let intent = runtime.find_navigation.guard();
         let expiry = intent.clone();
@@ -733,6 +755,7 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        runtime.find_navigation.reader_moved();
         let mut left = runtime.find_navigation.left.take();
         // More may have arrived before it since.
         if let Some(item) = left.as_mut().and_then(|left| left.item.as_mut()) {
@@ -1767,7 +1790,7 @@ impl Runtime {
                 self.find_matches.edit().clear();
             }
             self.find_index = 0;
-            self.find_navigation.cancel();
+            self.find_navigation.stand_down();
             self.find_navigation.whole.clear();
             return;
         }
@@ -1878,6 +1901,7 @@ impl Runtime {
     }
     /// Has everything searched for `query` anew.
     fn search_for(&mut self, query: String) {
+        self.find_navigation.reader_moved();
         self.find_navigation.cancel_all();
         self.restore_find_disclosures();
         if query.is_empty() {

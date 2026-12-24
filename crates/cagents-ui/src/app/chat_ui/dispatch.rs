@@ -2136,6 +2136,7 @@ impl Cagents {
             Action::FindWhole(target, epoch, ask, found) => {
                 return self.find_whole(target, epoch, ask, found);
             }
+            Action::SeekFiledTurn(ticket, answer) => return self.seek_filed_turn(ticket, answer),
             Action::FindFrom(target, seen) => return self.find_from(target, seen),
             Action::FindAvailable => return self.find_available(),
             Action::FindGroups(target, epoch, query_epoch, run, result) => {
