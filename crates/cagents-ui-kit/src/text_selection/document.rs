@@ -955,7 +955,11 @@ impl<'a, Message: 'a> Body<'a, Message> {
                     self.bytes_level(tree, layout, renderer, (side, from.row), line.text, y)
             {
                 let byte = byte_in_line(text, &bytes, column);
-                return (At { byte, ..from }, column);
+                // A line that holds only a mark, such as [CRLF], has nowhere
+                // for the caret, which goes on to the next row.
+                if (byte > from.byte) == forward && byte != from.byte {
+                    return (At { byte, ..from }, column);
+                }
             }
             if line.text.height > height * 1.5 {
                 top += line.caret.y - line.text.y;

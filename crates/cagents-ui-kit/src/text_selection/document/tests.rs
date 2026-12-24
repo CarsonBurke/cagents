@@ -209,8 +209,11 @@ fn the_keys_read_a_wrapped_row_line_by_line() {
     const SCREEN: Size = Size::new(200.0, 10.0 * LINE);
     let words: Vec<_> = (0..150).map(|word| format!("word{word:03}")).collect();
     let long: &'static str = Box::leak(words.join(" ").into_boxed_str());
-    let code = |text: &'static str| {
-        rich::<(), ()>(vec![Span::new(text)])
+    // What a row says of its line ending isn't its text, and here is long
+    // enough to wrap onto a line of its own.
+    let ending: &'static str = Box::leak(format!(" [{}]", "e".repeat(34)).into_boxed_str());
+    let code = |text: &'static str, ending: &'static str| {
+        rich::<(), ()>(vec![Span::new(text), Span::new(ending)])
             .size(8.0)
             .font(Font::MONOSPACE)
             .line_height(LineHeight::Absolute(LINE.into()))
@@ -219,18 +222,21 @@ fn the_keys_read_a_wrapped_row_line_by_line() {
     let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
     let mut page = Page::new(&[Some("first"), Some(long), Some("last")]);
     let lines = {
-        let mut text: Element<'_, ()> = code(long).into();
+        let mut text: Element<'_, ()> = code(long, "").into();
         let mut tree = Tree::new(text.as_widget());
         let limits = layout::Limits::new(Size::ZERO, Size::new(SCREEN.width, f32::INFINITY));
         let node = text.as_widget_mut().layout(&mut tree, &renderer, &limits);
         (node.size().height / LINE).round() as u16
     };
     assert!(lines > 25, "{lines}");
-    page.wrapped = vec![1, lines, 1];
+    page.wrapped = vec![1, lines + 1, 1];
     let page = Rc::new(page);
     let rows = widget::Column::with_children((0..page.rows()).map(|row| {
         let shared: Rc<dyn Document> = page.clone();
-        code(page.line(0, row).unwrap()).row(shared, 0, row).into()
+        let ending = if row == 1 { ending } else { "" };
+        code(page.line(0, row).unwrap(), ending)
+            .row(shared, 0, row)
+            .into()
     }))
     .width(SCREEN.width);
     let id = Id::from("page");
