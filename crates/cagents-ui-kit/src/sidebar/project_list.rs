@@ -533,7 +533,7 @@ impl StripStep {
             rail::Badges::default()
         };
         crate::interaction::tooltip(
-            rail::control(rail::cell(self.glyph(ROW_ICON_SIZE), badges), false)
+            rail::control(rail::cell(self.glyph(ROW_ICON_SIZE), badges), false, false)
                 .id(self.id)
                 .name(self.name)
                 .on_press_maybe(
@@ -1748,12 +1748,12 @@ impl RowGrid {
         selected: bool,
     ) -> button::Button<'a, SidebarAction> {
         if self.compact {
-            return rail::control(content.into(), selected);
+            return rail::control(content.into(), selected, self.kind == RowKind::Project);
         }
         button::custom(content)
             .class(match self.kind {
-                RowKind::Project => row_button_style::<false, false, SIDEBAR_FILL>(selected),
-                RowKind::Child => row_button_style::<true, false, SIDEBAR_FILL>(selected),
+                RowKind::Project => row_button_style::<false, false, PINNING_FILL>(selected),
+                RowKind::Child => sidebar_button_style(selected),
             })
             .selected(selected)
             .padding([0.0, self.gutter()])

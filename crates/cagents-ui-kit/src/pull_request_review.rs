@@ -39,8 +39,8 @@ use crate::{
         line_change_counts,
     },
     sidebar::{
-        CheckStatus, FileListMode, WorktreePullRequestState, is_folded, sidebar_button_style,
-        toggle_folded,
+        CheckStatus, FileListMode, WorktreePullRequestState, is_folded, pinning_row_style,
+        sidebar_button_style, toggle_folded,
     },
     ui_controls::{CheckState, Holds, Icon, field, icon_button},
 };
@@ -4027,7 +4027,7 @@ impl State {
         .align_y(Alignment::Center)
         .height(Length::Fill);
         let folder = button::custom(content)
-            .class(sidebar_button_style(false))
+            .class(pinning_row_style(false))
             .name(format!(
                 "{} folder {}",
                 if collapsed { "Expand" } else { "Collapse" },
