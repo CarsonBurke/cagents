@@ -240,6 +240,13 @@ pub fn exit_report(record: &Record, server: Option<&Process>) -> String {
     )
 }
 
+/// The first line of [`exit_report`]. What the provider printed can hold paths
+/// and secrets, so this is what a daemon may log or save.
+pub fn exit_status_report(record: &Record, server: Option<&Process>) -> String {
+    let exit = of(record, server.unwrap_or(&record.root), Duration::ZERO).unwrap_or_default();
+    crate::chat::runtime::native_exit_report(exit.status, None)
+}
+
 /// The note of `record`'s own holder, if it left one.
 fn read(record: &Record, directory: &Path) -> Option<ProviderExit> {
     const HEADER: usize = 4096;

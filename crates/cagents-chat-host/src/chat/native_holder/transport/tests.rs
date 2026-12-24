@@ -1721,6 +1721,11 @@ fn a_holder_notes_how_its_provider_ended_and_what_it_printed_last() {
                 super::super::exit_report(&holder.identity.record, None),
                 "Provider exited with exit status: 3\nProvider stderr (last 16 KiB): starting\nError: it failed"
             );
+            // What it logs or saves leaves out what the provider printed.
+            assert_eq!(
+                super::super::exit_status_report(&holder.identity.record, None),
+                "Provider exited with exit status: 3"
+            );
         },
     );
 }

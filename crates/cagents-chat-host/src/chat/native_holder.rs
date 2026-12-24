@@ -17,7 +17,7 @@ pub use cleanup::{
     parked_codex_source, retire_abandoned, supersede_parked_codex_source,
 };
 pub(super) use exit::ProviderExit;
-pub use exit::exit_report;
+pub use exit::{exit_report, exit_status_report};
 pub(super) use parked_codex::CodexParkedLaunch;
 pub use parked_codex::CodexParkedProof;
 pub use transport::{Holder, adopt, adopt_for_close, inspect, inspect_sources, spawn};
