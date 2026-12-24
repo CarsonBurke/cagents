@@ -207,9 +207,27 @@ fn block(out: &mut String, node: &Node, indent: usize) {
     }
 }
 
+/// Whether `key` could be taken for something else than one member's name: for
+/// another line, or for a name with its value.
+fn misleads(key: &str) -> bool {
+    key.trim() != key
+        || key.is_empty()
+        || key.contains(": ")
+        || key.starts_with(['"', '-'])
+        || key
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
 fn member(out: &mut String, key: &str, value: &Node, indent: usize) {
     line(out, indent);
-    out.push_str(key);
+    if misleads(key) {
+        // An approval shows what a call is given. Whoever names a member must
+        // not be able to write a line of it.
+        out.push_str(&format!("{key:?}"));
+    } else {
+        out.push_str(key);
+    }
     out.push(':');
     match value.inline() {
         Some(text) => {
@@ -391,6 +409,15 @@ mod tests {
              limit: null\n\
              todos:\n  - content: Fix it\n    status: pending\n  - content: Test it\n    status: done\n\
              paths:\n  - src/app.rs\n  - src/chat.rs"
+        );
+    }
+
+    #[test]
+    fn a_members_name_never_reads_as_another_line_or_value() {
+        let input = r#"{"note\npath: /safe":"x","path: /safe":"y","a\u2028b":1,"":2,"- item":3,"plain name":4}"#;
+        assert_eq!(
+            readable(input).unwrap().text,
+            "\"note\\npath: /safe\": x\n\"path: /safe\": y\n\"a\\u{2028}b\": 1\n\"\": 2\n\"- item\": 3\nplain name: 4"
         );
     }
 
