@@ -118,7 +118,11 @@ exec -a \"$0\" /bin/cat \"$@\"
         .unwrap();
         let handle = host.lock().unwrap().terminals[&id].handle.clone();
         let deadline = Instant::now() + Duration::from_secs(10);
-        while handle.observe_agent_process().is_none() {
+        // It holds its conversations once it is no longer the shell's script.
+        while handle.observe_agent_process().is_none_or(|process| {
+            std::fs::read_link(format!("/proc/{}/exe", process.pid))
+                .is_ok_and(|executable| executable.ends_with("bash"))
+        }) {
             assert!(Instant::now() < deadline, "Codex never took the foreground");
             thread::sleep(Duration::from_millis(10));
         }
