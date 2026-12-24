@@ -15969,6 +15969,8 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         preparing_pr_checkouts: HashMap::new(),
         tab_moves_focus: false,
         pending_panel_open: None,
+        stage_after_save: HashMap::new(),
+        review_advanced: None,
         deferred_navigation: VecDeque::new(),
         owed_projection: None,
         attention_scope_changed: false,
