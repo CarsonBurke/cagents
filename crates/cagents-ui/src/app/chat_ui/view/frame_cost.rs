@@ -777,7 +777,7 @@ fn cold_runtime_of(provider: Provider, items: &[chat::Item]) -> (Runtime, Arc<Cl
         card: CardId::new(),
         generation: 1,
     };
-    runtime_on(target, session, items, true)
+    runtime_on(target, session, items, false, true)
 }
 
 /// A live runtime for `session` that has just opened `items`, nothing prepared
@@ -786,10 +786,12 @@ pub(super) fn runtime_on(
     target: Target,
     session: chat::Session,
     items: &[chat::Item],
+    busy: bool,
     visible: bool,
 ) -> (Runtime, Arc<ClientHandle>) {
     let base = Snapshot {
         ready: true,
+        busy,
         items: items.iter().cloned().map(Arc::new).collect(),
         ..Snapshot::default()
     };

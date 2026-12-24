@@ -7,7 +7,8 @@
 //! thread retires, which other work on the machine does not change, unlike
 //! wall time. Parsing and shaping, which the application hands to workers, run
 //! between the counts. Presenting to a compositor is not part of it: `draw`
-//! records into a headless renderer.
+//! records into a headless renderer. Nor is what an update leaves for later,
+//! such as saving a draft: those tasks are dropped.
 //!
 //! ```sh
 //! mise run budget:ui
@@ -17,6 +18,7 @@
 //! to do then.
 use super::measurements::{RetiredInstructions, answer_view_edits, settle_seeds};
 use super::*;
+use crate::agent::ActivityState;
 use crate::chat;
 use iced::runtime::user_interface::Cache;
 
@@ -139,7 +141,9 @@ impl Window {
 
     /// Goes on as the event loop would until the window shows all it is going
     /// to: each round handles what arrived since the last frame, then draws.
-    fn settle(&mut self) {
+    /// Returns how many messages the chats on screen had parsed for it.
+    fn settle(&mut self) -> usize {
+        let mut parsed = 0;
         for _ in 0..256 {
             let mut messages = self.frame(&[]);
             messages.retain(|message| {
@@ -150,9 +154,11 @@ impl Window {
                     )
                 )
             });
-            messages.extend(chat_ui::parse_for_test(&mut self.app));
+            let ready = chat_ui::parse_for_test(&self.app);
+            parsed += ready.len();
+            messages.extend(ready);
             if messages.is_empty() {
-                return;
+                return parsed;
             }
             for message in messages {
                 self.update(message);
@@ -161,15 +167,30 @@ impl Window {
         panic!("the window did not settle");
     }
 
-    fn open(&mut self, channel_id: ChannelId) {
-        self.update(Message::Sidebar(SidebarAction::OpenChannel { channel_id }));
+    /// Handles `event` as the event loop does, the messages it causes
+    /// included, and returns how many those were.
+    fn event(&mut self, event: iced::Event) -> usize {
+        let messages = self.frame(&[event]);
+        let caused = messages.len();
+        for message in messages {
+            self.update(message);
+        }
         self.settle();
+        caused
+    }
+
+    /// Opens a channel by its row, and returns how many messages were parsed
+    /// before it showed everything.
+    fn open(&mut self, channel_id: ChannelId) -> usize {
+        self.update(Message::Sidebar(SidebarAction::OpenChannel { channel_id }));
+        let mut parsed = self.settle();
         // The save the click defers comes due once the person has stayed.
         if self.app.navigation_save.is_some() {
             let due = self.app.navigation_save_generation;
             self.update(Message::NavigationSaveDue(due));
-            self.settle();
+            parsed += self.settle();
         }
+        parsed
     }
 
     fn scene(
@@ -260,9 +281,11 @@ fn the_window_stays_within_its_budget() {
         .collect::<Vec<_>>();
     let mut chats = open
         .into_iter()
-        .map(|(card, generation, session)| {
+        .enumerate()
+        .map(|(index, (card, generation, session))| {
             let target = chat_ui::Target { card, generation };
-            let handle = chat_ui::open_long_chat_for_test(&mut app, target, session, TURNS);
+            let handle =
+                chat_ui::open_long_chat_for_test(&mut app, target, session, TURNS, index < BUSY);
             Answering {
                 target,
                 generation: handle.snapshot().generation,
@@ -284,29 +307,44 @@ fn the_window_stays_within_its_budget() {
             .expect("an executor"),
         pointer: iced::mouse::Cursor::Unavailable,
     };
+    // The window learns its size and what its first frame asks for.
+    for message in window.frame(&[]) {
+        window.update(message);
+    }
+    window.settle();
     let mut results = Vec::new();
 
+    // The chat of each channel after the first, which holds several.
+    let chat_of = |channel: usize| chats[SIDE_BY_SIDE - 1 + channel].target.card;
     // Each round opens a channel no round before it did.
     results.push(window.scene(
         "open a long chat for the first time",
         |_, _| {},
-        |window, round| window.open(channels[1 + round]),
+        |window, round| {
+            let parsed = window.open(channels[1 + round]);
+            assert!(chat_ui::shown_for_test(&window.app, chat_of(1 + round)));
+            assert!(parsed > 0, "a chat opened for the first time is parsed");
+        },
     ));
     results.push(window.scene(
         "switch between two long chats",
         |_, _| {},
-        |window, round| window.open(channels[1 + round % 2]),
+        |window, round| {
+            window.open(channels[1 + round % 2]);
+            assert!(chat_ui::shown_for_test(&window.app, chat_of(1 + round % 2)));
+        },
     ));
 
     // The channel with three chats side by side, all answering.
     window.open(channels[0]);
-    let shown = window
-        .app
-        .cards
+    let shown = chats
         .iter()
-        .filter(|(_, card)| chat_ui::shown_for_test(card))
-        .count();
-    assert_eq!(shown, SIDE_BY_SIDE, "three chats are on screen");
+        .map(|chat| chat_ui::shown_for_test(&window.app, chat.target.card))
+        .collect::<Vec<_>>();
+    assert!(
+        shown[..SIDE_BY_SIDE].iter().all(|shown| *shown) && !shown[SIDE_BY_SIDE..].contains(&true),
+        "the first channel's chats, and no others, are on screen"
+    );
     results.push(window.scene(
         "a frame in which nothing changed",
         |_, _| {},
@@ -314,11 +352,14 @@ fn the_window_stays_within_its_budget() {
     ));
     let typed = chats[0].target;
     let key = |window: &mut Window| {
+        let before = chat_ui::draft_for_test(&window.app, typed.card).len();
         window.update(Message::ChatUi(chat_ui::Action::Composer(
             typed,
             iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Insert('a')),
         )));
         window.settle();
+        let after = chat_ui::draft_for_test(&window.app, typed.card).len();
+        assert_eq!(after, before + 1, "the key was typed");
     };
     results.push(window.scene(
         "type a key, nothing else at work",
@@ -341,6 +382,21 @@ fn the_window_stays_within_its_budget() {
         |window, round| {
             let chat = &chats[SIDE_BY_SIDE + round % (BUSY - SIDE_BY_SIDE)];
             window.update(chat.wake(chat::client::Wake::Observed));
+            window.settle();
+        },
+    ));
+    results.push(window.scene(
+        "a hidden chat stops or starts working",
+        |_, _| {},
+        |window, round| {
+            let chat = &chats[SIDE_BY_SIDE];
+            let state = if round % 2 == 0 {
+                ActivityState::Idle
+            } else {
+                ActivityState::Working
+            };
+            assert!(chat.handle.observe_activity_for_test(state));
+            window.update(chat.wake(chat::client::Wake::Activity));
             window.settle();
         },
     ));
@@ -386,13 +442,18 @@ fn the_window_stays_within_its_budget() {
             };
             window.update(Message::WorkspaceModelObserved(Box::new(edge)));
             window.settle();
+            assert!(
+                window.app.workspace_model.agents.contains(&agent),
+                "the agent's change arrived"
+            );
         },
     ));
 
     let moved = |window: &mut Window, position: iced::Point| {
         window.pointer = iced::mouse::Cursor::Available(position);
-        let event = iced::Event::Mouse(iced::mouse::Event::CursorMoved { position });
-        drop(window.frame(&[event]));
+        window.event(iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+            position,
+        }));
     };
     results.push(window.scene(
         "the pointer moves down a sidebar row",
@@ -406,8 +467,7 @@ fn the_window_stays_within_its_budget() {
             let y = if round % 2 == 0 { 120.0 } else { -120.0 };
             let delta = iced::mouse::ScrollDelta::Pixels { x: 0.0, y };
             let event = iced::Event::Mouse(iced::mouse::Event::WheelScrolled { delta });
-            drop(window.frame(&[event]));
-            window.settle();
+            assert!(window.event(event) > 0, "the transcript scrolled");
         },
     ));
 

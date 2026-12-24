@@ -2501,28 +2501,58 @@ pub(super) fn drain_fixture(runtime: &mut Runtime) {
 /// preparations, such as a measurement of a long one.
 #[cfg(test)]
 pub(super) fn drain_fixture_within(runtime: &mut Runtime, limit: usize) {
+    let permits = Arc::new(tokio::sync::Semaphore::new(1));
     for _ in 0..limit {
-        let Some((id, run, ready)) = next_fixture(runtime) else {
+        let Some((id, run, shared)) = runtime
+            .preparation
+            .entries
+            .iter()
+            .find(|(_, entry)| entry.running)
+            .map(|(id, entry)| (id.clone(), entry.run, entry.shared.clone()))
+        else {
             return;
         };
+        let permit = iced::futures::executor::block_on(permits.clone().acquire_owned())
+            .expect("fixture retirement releases the same real admission");
+        let ready = Ready::new(execute(shared, permit));
         runtime.markdown_prepared(runtime.target, &id, run, ready);
     }
     panic!("fixture preparation did not quiesce");
 }
 
-/// Parses one message that waits for a parser, for the caller to install.
-#[cfg(test)]
-pub(super) fn next_fixture(runtime: &Runtime) -> Option<(String, u64, Ready)> {
-    let (id, run, shared) = runtime
-        .preparation
-        .entries
-        .iter()
-        .find(|(_, entry)| entry.running)
-        .map(|(id, entry)| (id.clone(), entry.run, entry.shared.clone()))?;
-    let permit = Arc::new(tokio::sync::Semaphore::new(1))
-        .try_acquire_owned()
-        .expect("a new semaphore has its permit");
-    Some((id, run, Ready::new(execute(shared, permit))))
+/// Parses the messages the application's parsers would take next among those
+/// `runtimes` wait for, one for each parser, for the caller to install.
+#[cfg(all(test, feature = "measurements"))]
+pub(super) fn parse_next_for_test<'a>(
+    runtimes: impl Iterator<Item = &'a Runtime>,
+) -> Vec<(Target, String, u64, Ready)> {
+    let mut waiting = runtimes
+        .flat_map(|runtime| {
+            let target = runtime.target;
+            runtime
+                .preparation
+                .entries
+                .iter()
+                .filter(|(_, entry)| entry.running)
+                .map(move |(id, entry)| {
+                    let rank = entry.shared.priority.load(Ordering::Relaxed);
+                    (rank, target, id, entry)
+                })
+        })
+        .collect::<Vec<_>>();
+    waiting
+        .sort_unstable_by(|(a, _, a_id, _), (b, _, b_id, _)| a.cmp(b).then_with(|| a_id.cmp(b_id)));
+    waiting.truncate(Pool::PARSERS);
+    waiting
+        .into_iter()
+        .map(|(_, target, id, entry)| {
+            let permit = Arc::new(tokio::sync::Semaphore::new(1))
+                .try_acquire_owned()
+                .expect("a new semaphore has its permit");
+            let ready = Ready::new(execute(entry.shared.clone(), permit));
+            (target, id.clone(), entry.run, ready)
+        })
+        .collect()
 }
 
 /// Drive the production parser admission as the application's subscriptions

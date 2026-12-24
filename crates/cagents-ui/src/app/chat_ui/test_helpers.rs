@@ -45,47 +45,53 @@ pub(in crate::app) fn drain_preparation_for_test(app: &mut Cagents) {
 }
 
 /// Opens a live chat for `session`, not shown yet and with nothing parsed, on
-/// a transcript of `turns` exchanges, and returns the connection that
-/// publishes to it.
+/// a transcript of `turns` exchanges, the last still being answered if `busy`.
+/// Returns the connection that publishes to it.
 #[cfg(all(test, feature = "measurements"))]
 pub(in crate::app) fn open_long_chat_for_test(
     app: &mut Cagents,
     target: Target,
     session: chat::Session,
     turns: usize,
+    busy: bool,
 ) -> Arc<ClientHandle> {
-    let (runtime, handle) = view::long_runtime_for_test(target, session, turns);
+    let (runtime, handle) = view::long_runtime_for_test(target, session, turns, busy);
     app.cards
         .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
     handle
 }
 
-/// Parses one message for each visible chat that waits for a parser, as its
-/// workers do beside the window's thread, and returns the messages that
-/// deliver them.
+/// Parses what the visible chats wait for first, as much as the application's
+/// workers parse at once beside the window's thread, and returns the messages
+/// that deliver it.
 #[cfg(all(test, feature = "measurements"))]
-pub(in crate::app) fn parse_for_test(app: &mut Cagents) -> Vec<super::Message> {
-    app.cards
-        .values()
-        .filter_map(|card| match card {
-            CardRuntime::Chat(runtime) if runtime.visible.load(Ordering::Relaxed) => {
-                let (id, run, ready) = preparation::next_fixture(runtime)?;
-                Some(super::Message::ChatUi(Action::MarkdownPrepared(
-                    runtime.target,
-                    id,
-                    run,
-                    ready,
-                )))
-            }
-            _ => None,
+pub(in crate::app) fn parse_for_test(app: &Cagents) -> Vec<super::Message> {
+    let visible = app.cards.values().filter_map(|card| match card {
+        CardRuntime::Chat(runtime) if runtime.visible.load(Ordering::Relaxed) => Some(&**runtime),
+        _ => None,
+    });
+    preparation::parse_next_for_test(visible)
+        .into_iter()
+        .map(|(target, id, run, ready)| {
+            super::Message::ChatUi(Action::MarkdownPrepared(target, id, run, ready))
         })
         .collect()
 }
 
 /// Whether `card` is a chat on screen.
 #[cfg(all(test, feature = "measurements"))]
-pub(in crate::app) fn shown_for_test(card: &CardRuntime) -> bool {
-    matches!(card, CardRuntime::Chat(runtime) if runtime.visible.load(Ordering::Relaxed))
+pub(in crate::app) fn shown_for_test(app: &Cagents, card: CardId) -> bool {
+    matches!(app.cards.get(&card), Some(CardRuntime::Chat(runtime))
+        if runtime.visible.load(Ordering::Relaxed))
+}
+
+/// What the composer of the chat `card` holds.
+#[cfg(all(test, feature = "measurements"))]
+pub(in crate::app) fn draft_for_test(app: &Cagents, card: CardId) -> String {
+    match app.cards.get(&card) {
+        Some(CardRuntime::Chat(runtime)) => runtime.persistent_draft().0,
+        _ => panic!("the card is not a chat"),
+    }
 }
 
 /// The reason draft `card` last failed to start, which it shows.
