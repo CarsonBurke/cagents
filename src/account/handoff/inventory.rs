@@ -172,6 +172,8 @@ impl Inventory {
     /// all of a conversation, and maybe went on with it, keeps its own.
     pub(crate) fn stage_to(&self, target: &Self) -> Result<Vec<Staged>, String> {
         fn uncopied(error: impl std::fmt::Display) -> String {
+            let error = error.to_string();
+            let error = error.trim_end_matches('.');
             format!(
                 "{error}. No chat was copied. Choose another account, or leave the chats with this one."
             )
