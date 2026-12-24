@@ -441,11 +441,14 @@ impl<'a> View<'a> {
             } else {
                 placeholder(format!("Nothing matches “{query}”")).icon(Icon::Search.handle())
             };
-            if !query.is_empty() && hidden {
+            if !query.is_empty() && state.misses_pull_requests() {
+                nothing = nothing.detail(if hidden {
+                    "The pull requests couldn’t be read. Work without a known one matches."
+                } else {
+                    "The pull requests couldn’t be read."
+                });
+            } else if !query.is_empty() && hidden {
                 nothing = nothing.detail(match state.filter.pull_requests {
-                    PullRequestFilter::With if state.misses_pull_requests() => {
-                        "The pull requests couldn’t be read. Some of your work matches."
-                    }
                     PullRequestFilter::With if !state.filter.narrows_otherwise() => {
                         "Branches without a pull request are left out."
                     }
