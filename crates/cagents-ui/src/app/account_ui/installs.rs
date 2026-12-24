@@ -139,9 +139,15 @@ impl Cagents {
                 look |= matches!(install.step, Step::Idle | Step::Running);
                 return false;
             };
-            if !terminal_ended(session) {
+            // One tried again keeps its last ending until the new terminal
+            // is there.
+            let starting = self.terminal_retry_pending(install.card)
+                || self.terminal_start_in_flight(install.card);
+            if starting || !terminal_ended(session) {
                 install.watched = true;
                 install.step = match self.cards.get(&install.card) {
+                    _ if starting => Step::Running,
+                    _ if self.saved_terminal_disconnected(install.card) => Step::Idle,
                     Some(CardRuntime::Failed(_)) => Step::Idle,
                     None if session.continuity.live_proof().is_none() => Step::Idle,
                     _ => Step::Running,

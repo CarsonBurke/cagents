@@ -998,7 +998,7 @@ pub async fn launch_shell_search_path(
     } else {
         search_path().await;
     }
-    shell_search_path().or_else(|| daemon_path.map(with_own_programs))
+    current_search_path()
 }
 
 /// The `PATH` `shell` sets up when started interactively, as a terminal

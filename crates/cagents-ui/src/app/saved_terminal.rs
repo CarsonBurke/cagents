@@ -390,6 +390,13 @@ impl Cagents {
                 .is_some_and(|entry| matches!(entry.disposition, Disposition::Unavailable))
     }
 
+    /// Whether `card` is a saved terminal that was looked for and isn't
+    /// connected, as its process is gone or couldn't be asked about.
+    pub(super) fn saved_terminal_disconnected(&self, card: CardId) -> bool {
+        self.saved_terminal_current(card)
+            .is_some_and(|entry| !matches!(entry.disposition, Disposition::Pending))
+    }
+
     /// Diagnostics must not reopen a User control connection for an inherited
     /// scoped caller, a pending inspection or a later selected endpoint.
     pub(super) fn saved_terminal_diagnostics_allowed(&self, card: CardId) -> bool {
