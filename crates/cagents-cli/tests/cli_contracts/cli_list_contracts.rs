@@ -219,6 +219,7 @@ impl Listing {
                         }),
                         request: None,
                         background: None,
+                        standing: None,
                     }]
                 } else {
                     vec![]
@@ -1557,6 +1558,7 @@ fn account_sessions() -> Vec<agent_execution::directory::Member> {
             context: None,
             request: None,
             background: None,
+            standing: None,
         }
     })
     .collect()
@@ -1667,6 +1669,7 @@ fn large_sessions() -> Vec<agent_execution::directory::Member> {
                 context: None,
                 request: None,
                 background: None,
+                standing: None,
             }
         })
         .collect()
