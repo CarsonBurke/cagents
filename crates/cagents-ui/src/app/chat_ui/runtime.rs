@@ -3054,7 +3054,7 @@ impl Runtime {
         // splits takes its image out with it.
         if let Some(change) = edited {
             self.mutate_attachment_draft(draft_input::Mutation::Text(&change));
-            self.dictation_edited(&change);
+            self.dictation_lost_place();
             self.composer_undo.record(
                 change,
                 crate::editor_history::EditKind::Other,

@@ -555,6 +555,16 @@ impl Runtime {
         }
     }
 
+    /// A name was picked for the draft, which doesn't stop dictation as typing
+    /// does. What follows goes at the end, after the name, and Discard keeps
+    /// what is there, as the name can lie among the dictated words.
+    pub(super) fn dictation_lost_place(&mut self) {
+        if let Some(Pane::Session(session)) = &mut self.dictation {
+            session.start.valid = false;
+            session.end.valid = false;
+        }
+    }
+
     /// The whole draft was replaced, as sending it does: what is said next
     /// goes at the end of the new one.
     pub(super) fn dictation_draft_replaced(&mut self) {
@@ -2440,6 +2450,21 @@ mod tests {
         assert_eq!(draft(&app, card), "Hello therapy World again");
         drop(app.handle_chat_ui(Action::DictationDiscard(target)));
         assert_eq!(draft(&app, card), "Hello therapy World again");
+    }
+
+    /// A name picked from the menu while listening is the person's own.
+    #[test]
+    fn discard_keeps_a_name_picked_while_dictating_and_the_rest_follows_it() {
+        let (mut app, card, target) = dictating("", 0);
+        hear(&mut app, final_text("Look at"));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.name_in_draft("@notes.md", super::super::completion::Kind::File);
+        assert!(runtime.dictating());
+        assert_eq!(draft(&app, card), "Look at @notes.md ");
+        hear(&mut app, final_text("again"));
+        assert_eq!(draft(&app, card), "Look at @notes.md again");
+        drop(app.handle_chat_ui(Action::DictationDiscard(target)));
+        assert_eq!(draft(&app, card), "Look at @notes.md again");
     }
 
     #[test]
