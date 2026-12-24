@@ -45,8 +45,10 @@ const STUCK: &str = "Dictation didn't finish in time, so your last words may be 
 /// it go stops. A shorter one is a tap, which toggles.
 const HOLD: Duration = Duration::from_millis(350);
 
-/// Where an active or finishing dictation session writes its text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Where a dictation session writes its text. A chat's changes when it
+/// reconnects or moves to another pane, so a session's is asked for each time
+/// (see [`Cagents::dictation_target`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DictationTarget {
     Chat(Target),
     PullRequestBody,
@@ -61,17 +63,11 @@ struct PullRequestDictation {
 
 impl PullRequestDictation {
     fn session_mut(&mut self, id: SessionId) -> Option<&mut Session> {
-        match &mut self.pane {
-            Some(Pane::Session(session)) if session.id == id => Some(session),
-            _ => None,
-        }
+        self.pane.as_mut()?.session_mut(id)
     }
 
     fn session(&self, id: SessionId) -> Option<&Session> {
-        match &self.pane {
-            Some(Pane::Session(session)) if session.id == id => Some(session),
-            _ => None,
-        }
+        self.pane.as_ref()?.session(id)
     }
 }
 
@@ -79,11 +75,11 @@ impl PullRequestDictation {
 /// a time, while another may still be finishing.
 pub(in crate::app) struct Shared {
     client: Client,
-    /// The surface listening now, and its session.
-    active: Option<(DictationTarget, SessionId)>,
-    /// Every session that has not ended, listening or finishing, and its
-    /// surface: a session's last words still reach it after another starts.
-    sessions: HashMap<SessionId, DictationTarget>,
+    /// The session listening now.
+    active: Option<SessionId>,
+    /// Every session that has not ended, listening or finishing: a session's
+    /// last words still reach where it writes after another starts.
+    sessions: HashSet<SessionId>,
     /// Dictation state for the open Pull Request description dialog, if any.
     pull_request: PullRequestDictation,
     /// The key that started the session, while it is held.
@@ -120,7 +116,7 @@ impl Default for Shared {
         Self {
             client: Client::default(),
             active: None,
-            sessions: HashMap::new(),
+            sessions: HashSet::new(),
             pull_request: PullRequestDictation::default(),
             held: None,
             uses: 0,
@@ -147,6 +143,20 @@ pub(super) enum Pane {
 impl Pane {
     pub(super) fn is_session(&self) -> bool {
         matches!(self, Self::Session(_))
+    }
+
+    fn session(&self, id: SessionId) -> Option<&Session> {
+        match self {
+            Self::Session(session) if session.id == id => Some(session),
+            _ => None,
+        }
+    }
+
+    fn session_mut(&mut self, id: SessionId) -> Option<&mut Session> {
+        match self {
+            Self::Session(session) if session.id == id => Some(session),
+            _ => None,
+        }
     }
 
     /// Where a session's text begins and where its next words go, which
@@ -522,11 +532,12 @@ impl Runtime {
         )
     }
 
+    fn dictation_session(&self, id: SessionId) -> Option<&Session> {
+        self.dictation.as_ref()?.session(id)
+    }
+
     fn session_mut(&mut self, id: SessionId) -> Option<&mut Session> {
-        match &mut self.dictation {
-            Some(Pane::Session(session)) if session.id == id => Some(session),
-            _ => None,
-        }
+        self.dictation.as_mut()?.session_mut(id)
     }
 
     /// Writes an utterance's text where this session's text goes, keeping
@@ -868,14 +879,29 @@ impl Cagents {
         }
     }
 
-    fn dictation_session_mut(
-        &mut self,
-        target: DictationTarget,
-        id: SessionId,
-    ) -> Option<&mut Session> {
-        match self.dictation_pane_mut(target)? {
-            Some(Pane::Session(session)) if session.id == id => Some(session),
-            _ => None,
+    /// Where session `id` writes now: whatever holds it, however it has been
+    /// addressed since. `None` once that has closed.
+    fn dictation_target(&self, id: SessionId) -> Option<DictationTarget> {
+        if self.dialogs.pull_request.is_some()
+            && self.chat_ui.dictation.pull_request.session(id).is_some()
+        {
+            return Some(DictationTarget::PullRequestBody);
+        }
+        self.cards
+            .values()
+            .filter_map(|card| match card {
+                CardRuntime::Chat(runtime) => Some(runtime),
+                _ => None,
+            })
+            .chain(self.chat_ui.parked.values())
+            .find(|runtime| runtime.dictation_session(id).is_some())
+            .map(|runtime| DictationTarget::Chat(runtime.target))
+    }
+
+    fn dictation_session_mut(&mut self, id: SessionId) -> Option<&mut Session> {
+        match self.dictation_target(id)? {
+            DictationTarget::Chat(target) => self.chat_runtime_mut(target)?.session_mut(id),
+            DictationTarget::PullRequestBody => self.chat_ui.dictation.pull_request.session_mut(id),
         }
     }
 
@@ -1034,8 +1060,8 @@ impl Cagents {
                         names: HashSet::new(),
                     }));
                 }
-                self.chat_ui.dictation.active = Some((target, id));
-                self.chat_ui.dictation.sessions.insert(id, target);
+                self.chat_ui.dictation.active = Some(id);
+                self.chat_ui.dictation.sessions.insert(id);
                 self.chat_ui.dictation.uses += 1;
                 self.chat_ui.dictation.held = held.map(|key| (key, Instant::now()));
             }
@@ -1060,8 +1086,8 @@ impl Cagents {
     }
 
     fn stop_active_dictation_for_switch(&mut self) {
-        if let Some((other, id)) = self.chat_ui.dictation.active.take() {
-            if let Some(session) = self.dictation_session_mut(other, id) {
+        if let Some(id) = self.chat_ui.dictation.active.take() {
+            if let Some(session) = self.dictation_session_mut(id) {
                 session.phase = Phase::Finishing;
             }
             self.chat_ui.dictation.client.stop(id);
@@ -1117,21 +1143,23 @@ impl Cagents {
     }
 
     pub(in crate::app) fn pull_request_dictation_forget(&mut self) {
-        let shared = &mut self.chat_ui.dictation;
-        for (&id, target) in &shared.sessions {
-            if *target == DictationTarget::PullRequestBody {
-                shared.client.cancel(id);
-                shared.forgotten.insert(id);
-            }
+        let dictated = std::mem::take(&mut self.chat_ui.dictation.pull_request);
+        if let Some(Pane::Session(session)) = dictated.pane {
+            self.dictation_cancel(session.id);
         }
-        if shared
-            .active
-            .is_some_and(|(target, _)| target == DictationTarget::PullRequestBody)
-        {
+    }
+
+    /// Cancels session `id`, whose words have nowhere to go: the microphone
+    /// closes now, and the session ends when the helper confirms.
+    fn dictation_cancel(&mut self, id: SessionId) {
+        let shared = &mut self.chat_ui.dictation;
+        if shared.sessions.contains(&id) && shared.forgotten.insert(id) {
+            shared.client.cancel(id);
+        }
+        if shared.active == Some(id) {
             shared.active = None;
             shared.held = None;
         }
-        shared.pull_request = PullRequestDictation::default();
     }
 
     fn pull_request_dictation_insert(&mut self, id: SessionId, text: &str) -> Task<Message> {
@@ -1233,19 +1261,14 @@ impl Cagents {
         id: SessionId,
         send: Option<PromptMode>,
     ) {
-        let Some(session) = self.dictation_session_mut(target, id) else {
+        let Some(session) = self.dictation_session_mut(id) else {
             return;
         };
         session.phase = Phase::Finishing;
         if matches!(target, DictationTarget::Chat(_)) {
             session.send = send.or(session.send);
         }
-        if self
-            .chat_ui
-            .dictation
-            .active
-            .is_some_and(|(_, active)| active == id)
-        {
+        if self.chat_ui.dictation.active == Some(id) {
             self.chat_ui.dictation.active = None;
         }
         self.chat_ui.dictation.held = None;
@@ -1288,37 +1311,21 @@ impl Cagents {
     /// serves them in turn and is stuck for all of them alike.
     fn dictation_waiting(&self) -> Option<bool> {
         let shared = &self.chat_ui.dictation;
-        shared
-            .sessions
-            .iter()
-            .fold(None, |waiting, (&id, &target)| {
-                let session = self.dictation_session(target, id);
-                let waits = shared.forgotten.contains(&id)
-                    || session.is_none_or(|session| session.phase == Phase::Finishing);
-                if !waits {
-                    return waiting;
-                }
-                let loaded = session.is_none_or(|session| session.loaded);
-                Some(waiting.unwrap_or(true) && loaded)
-            })
+        shared.sessions.iter().fold(None, |waiting, &id| {
+            let session = self.dictation_session(id);
+            let waits = shared.forgotten.contains(&id)
+                || session.is_none_or(|session| session.phase == Phase::Finishing);
+            if !waits {
+                return waiting;
+            }
+            let loaded = session.is_none_or(|session| session.loaded);
+            Some(waiting.unwrap_or(true) && loaded)
+        })
     }
 
-    fn dictation_session(&self, target: DictationTarget, id: SessionId) -> Option<&Session> {
-        match target {
-            DictationTarget::Chat(target) => {
-                let runtime = match self.cards.get(&target.card) {
-                    Some(CardRuntime::Chat(runtime)) if runtime.target == target => runtime,
-                    _ => self
-                        .chat_ui
-                        .parked
-                        .get(&target.card)
-                        .filter(|runtime| runtime.target == target)?,
-                };
-                match &runtime.dictation {
-                    Some(Pane::Session(session)) if session.id == id => Some(session),
-                    _ => None,
-                }
-            }
+    fn dictation_session(&self, id: SessionId) -> Option<&Session> {
+        match self.dictation_target(id)? {
+            DictationTarget::Chat(target) => self.chat_runtime(target)?.dictation_session(id),
             DictationTarget::PullRequestBody => self.chat_ui.dictation.pull_request.session(id),
         }
     }
@@ -1387,13 +1394,16 @@ impl Cagents {
     /// The chat whose microphone is open, opening or listening, while it is
     /// pane `card`.
     pub(in crate::app) fn dictation_microphone_in(&self, card: CardId) -> Option<Target> {
-        self.chat_ui
-            .dictation
-            .active
-            .and_then(|(target, _)| match target {
-                DictationTarget::Chat(target) if target.card == card => Some(target),
-                _ => None,
-            })
+        self.dictation_microphone()
+            .filter(|target| target.card == card)
+    }
+
+    /// The chat whose microphone is open, opening or listening.
+    fn dictation_microphone(&self) -> Option<Target> {
+        match self.dictation_target(self.chat_ui.dictation.active?)? {
+            DictationTarget::Chat(target) => Some(target),
+            DictationTarget::PullRequestBody => None,
+        }
     }
 
     /// The chat whose microphone is on while it is not, or will not be once
@@ -1401,34 +1411,27 @@ impl Cagents {
     /// in view shows neither its strip nor its tab legibly.
     fn dictation_out_of_sight(&self) -> Option<Target> {
         let workspace = &self.workspace;
-        self.chat_ui
-            .dictation
-            .active
-            .and_then(|(target, _)| match target {
-                DictationTarget::Chat(target) => Some(target),
-                DictationTarget::PullRequestBody => None,
-            })
-            .filter(|target| {
-                let card = target.card;
-                if workspace.is_hidden(card)
-                    || workspace.visibility(card) != Some(VisibilityClass::Visible)
-                {
-                    return true;
-                }
-                let Some(geometry) = workspace.card_geometry(card) else {
-                    return true;
-                };
-                // Where the camera is going, so that passing over the chat
-                // on the way elsewhere does not flash the strip away.
-                let viewport = workspace.viewport_width();
-                let start = workspace
-                    .camera()
-                    .target()
-                    .clamp(0.0, workspace.geometry().max_offset(viewport));
-                let shown = geometry.end.min(start + viewport) - geometry.start.max(start);
-                // A chat wider than the window counts as seen when it fills it.
-                shown < geometry.width().min(viewport) / 2.0
-            })
+        self.dictation_microphone().filter(|target| {
+            let card = target.card;
+            if workspace.is_hidden(card)
+                || workspace.visibility(card) != Some(VisibilityClass::Visible)
+            {
+                return true;
+            }
+            let Some(geometry) = workspace.card_geometry(card) else {
+                return true;
+            };
+            // Where the camera is going, so that passing over the chat
+            // on the way elsewhere does not flash the strip away.
+            let viewport = workspace.viewport_width();
+            let start = workspace
+                .camera()
+                .target()
+                .clamp(0.0, workspace.geometry().max_offset(viewport));
+            let shown = geometry.end.min(start + viewport) - geometry.start.max(start);
+            // A chat wider than the window counts as seen when it fills it.
+            shown < geometry.width().min(viewport) / 2.0
+        })
     }
 
     /// Says the microphone is on while the chat it writes into is out of
@@ -1644,7 +1647,10 @@ impl Cagents {
         if since.elapsed() < HOLD {
             return false;
         }
-        let Some((target, id)) = self.chat_ui.dictation.active else {
+        let Some(id) = self.chat_ui.dictation.active else {
+            return false;
+        };
+        let Some(target) = self.dictation_target(id) else {
             return false;
         };
         let send = self.dictation_default_send(target);
@@ -1657,7 +1663,8 @@ impl Cagents {
     /// was said without sending it.
     pub(in crate::app) fn dictation_unfocused(&mut self) {
         if self.chat_ui.dictation.held.take().is_some()
-            && let Some((target, id)) = self.chat_ui.dictation.active
+            && let Some(id) = self.chat_ui.dictation.active
+            && let Some(target) = self.dictation_target(id)
         {
             self.dictation_stop_target(target, id, None);
         }
@@ -1666,20 +1673,23 @@ impl Cagents {
     /// Chat `card` is closing or giving way to its terminal: it stops
     /// listening at once, so the microphone never stays open for a draft
     /// nobody can see. Each session ends when the helper confirms, or when
-    /// it is given up on as stuck.
+    /// it is given up on as stuck. The pane may be gone already, with where
+    /// its session wrote.
     pub(super) fn dictation_forget(&mut self, card: CardId) {
-        let shared = &mut self.chat_ui.dictation;
-        for (&id, target) in &shared.sessions {
-            if matches!(target, DictationTarget::Chat(target) if target.card == card) {
-                shared.client.cancel(id);
-                shared.forgotten.insert(id);
-            }
-        }
-        if shared.active.is_some_and(
-            |(target, _)| matches!(target, DictationTarget::Chat(target) if target.card == card),
-        ) {
-            shared.active = None;
-            shared.held = None;
+        let closed: Vec<_> = self
+            .chat_ui
+            .dictation
+            .sessions
+            .iter()
+            .copied()
+            .filter(|&id| match self.dictation_target(id) {
+                Some(DictationTarget::Chat(target)) => target.card == card,
+                Some(DictationTarget::PullRequestBody) => false,
+                None => true,
+            })
+            .collect();
+        for id in closed {
+            self.dictation_cancel(id);
         }
     }
 
@@ -1783,7 +1793,7 @@ impl Cagents {
             // A start the helper refused before it had a session: it is the
             // one listening now.
             None if matches!(event, Event::Error { .. }) => match self.chat_ui.dictation.active {
-                Some((_, id)) => id,
+                Some(id) => id,
                 None => return Task::none(),
             },
             None => return Task::none(),
@@ -1799,17 +1809,10 @@ impl Cagents {
         ) {
             self.chat_ui.dictation.answers += 1;
         }
-        let Some(&target) = self.chat_ui.dictation.sessions.get(&id) else {
+        if !self.chat_ui.dictation.sessions.contains(&id) {
             return Task::none();
-        };
-        let target_missing = match target {
-            DictationTarget::Chat(chat) => self.chat_runtime(chat).is_none(),
-            DictationTarget::PullRequestBody => {
-                self.dialogs.pull_request.is_none()
-                    || self.chat_ui.dictation.pull_request.session(id).is_none()
-            }
-        };
-        if target_missing {
+        }
+        let Some(target) = self.dictation_target(id) else {
             // Its pane or dialog has closed. It ends when the helper says so;
             // until then it waits, as a cancelled session, for a stuck helper
             // to be given up on.
@@ -1820,31 +1823,29 @@ impl Cagents {
                 self.dictation_ended(id);
                 return self.dictation_idle_later();
             }
-            if self.chat_ui.dictation.forgotten.insert(id) {
-                self.chat_ui.dictation.client.cancel(id);
-            }
+            self.dictation_cancel(id);
             return Task::none();
-        }
+        };
         match event {
             Event::Listening { .. } => {
-                if let Some(session) = self.dictation_session_mut(target, id)
+                if let Some(session) = self.dictation_session_mut(id)
                     && session.phase == Phase::Starting
                 {
                     session.phase = Phase::Listening;
                 }
             }
             Event::Ready { .. } => {
-                if let Some(session) = self.dictation_session_mut(target, id) {
+                if let Some(session) = self.dictation_session_mut(id) {
                     session.loaded = true;
                 }
             }
             Event::Signal { present, .. } => {
-                if let Some(session) = self.dictation_session_mut(target, id) {
+                if let Some(session) = self.dictation_session_mut(id) {
                     session.silent = !present;
                 }
             }
             Event::Partial { text, .. } => {
-                if let Some(session) = self.dictation_session_mut(target, id) {
+                if let Some(session) = self.dictation_session_mut(id) {
                     session.partial = text;
                 }
             }
@@ -1861,9 +1862,9 @@ impl Cagents {
             },
             Event::Stopped { .. } | Event::Cancelled { .. } | Event::Error { .. } => {
                 let send = self
-                    .dictation_session_mut(target, id)
+                    .dictation_session_mut(id)
                     .and_then(|session| session.send);
-                if self.dictation_session_mut(target, id).is_some()
+                if self.dictation_session_mut(id).is_some()
                     && let Some(pane) = self.dictation_pane_mut(target)
                 {
                     *pane = None;
@@ -1893,9 +1894,9 @@ impl Cagents {
         self.chat_ui.dictation.active = None;
         self.chat_ui.dictation.held = None;
         self.chat_ui.dictation.forgotten.clear();
-        for (id, target) in std::mem::take(&mut self.chat_ui.dictation.sessions) {
-            match target {
-                DictationTarget::Chat(target) => {
+        for id in std::mem::take(&mut self.chat_ui.dictation.sessions) {
+            match self.dictation_target(id) {
+                Some(DictationTarget::Chat(target)) => {
                     if let Some(runtime) = self.chat_runtime_mut(target)
                         && let Some(session) = runtime.session_mut(id)
                     {
@@ -1910,12 +1911,11 @@ impl Cagents {
                         runtime.note_attempt(note);
                     }
                 }
-                DictationTarget::PullRequestBody => {
-                    if self.chat_ui.dictation.pull_request.session(id).is_some() {
-                        self.chat_ui.dictation.pull_request.pane = None;
-                        self.chat_ui.dictation.pull_request.note = Some(problem.to_owned());
-                    }
+                Some(DictationTarget::PullRequestBody) => {
+                    self.chat_ui.dictation.pull_request.pane = None;
+                    self.chat_ui.dictation.pull_request.note = Some(problem.to_owned());
                 }
+                None => {}
             }
         }
     }
@@ -1925,7 +1925,7 @@ impl Cagents {
         let shared = &mut self.chat_ui.dictation;
         shared.sessions.remove(&id);
         shared.forgotten.remove(&id);
-        if shared.active.is_some_and(|(_, active)| active == id) {
+        if shared.active == Some(id) {
             shared.active = None;
             shared.held = None;
         }
@@ -2212,11 +2212,8 @@ mod tests {
             level: Level::default(),
             names: HashSet::new(),
         }));
-        app.chat_ui.dictation.active = Some((DictationTarget::Chat(target), id));
-        app.chat_ui
-            .dictation
-            .sessions
-            .insert(id, DictationTarget::Chat(target));
+        app.chat_ui.dictation.active = Some(id);
+        app.chat_ui.dictation.sessions.insert(id);
         (card, target)
     }
 
@@ -2415,10 +2412,7 @@ mod tests {
                 .dictation
                 .is_none()
         );
-        assert_eq!(
-            app.chat_ui.dictation.active.map(|(_, id)| id),
-            Some(SESSION + 1)
-        );
+        assert_eq!(app.chat_ui.dictation.active, Some(SESSION + 1));
         assert!(super::super::tests::chat_runtime(&app, second).dictating());
     }
 
@@ -2895,6 +2889,55 @@ mod tests {
         assert_eq!(draft(&app, card), "");
     }
 
+    /// A chat that reconnects is addressed anew, with its draft in place.
+    /// Dictation goes on in it, and a Send waiting for the last words goes.
+    #[test]
+    fn dictation_goes_on_in_a_chat_that_reconnects() {
+        for sends in [false, true] {
+            let (mut app, card, old) = dictating("Hello", 5);
+            if sends {
+                drop(app.handle_chat_ui(Action::Submit(old, PromptMode::Send)));
+            }
+            let target = app.chat_ui.next_target(card);
+            app.chat_runtime_mut(old).unwrap().retarget(target);
+            if !sends {
+                assert_eq!(app.dictation_microphone_in(card), Some(target));
+            }
+            hear(&mut app, final_text("world"));
+            assert_eq!(draft(&app, card), "Hello world");
+            drop(app.handle_chat_ui(Action::DictationStop(target)));
+            hear(&mut app, stopped(SESSION));
+            assert!(
+                super::super::tests::chat_runtime(&app, card)
+                    .dictation
+                    .is_none()
+            );
+            assert!(app.chat_ui.dictation.sessions.is_empty());
+            assert!(app.chat_ui.dictation.active.is_none());
+            assert_eq!(draft(&app, card), if sends { "" } else { "Hello world" });
+        }
+    }
+
+    /// A draft kept beside the pane another conversation took is still the
+    /// one being dictated into, and closing that pane leaves it be.
+    #[test]
+    fn dictation_follows_its_draft_to_another_pane() {
+        let (mut app, card, old) = dictating("Hello", 5);
+        let kept = CardId::new();
+        let target = app.chat_ui.next_target(kept);
+        app.chat_runtime_mut(old).unwrap().retarget(target);
+        let runtime = app.cards.remove(&card).unwrap();
+        app.cards.insert(kept, runtime);
+        app.chat_forget(card);
+        assert_eq!(app.dictation_microphone_in(card), None);
+        assert_eq!(app.dictation_microphone_in(kept), Some(target));
+        hear(&mut app, final_text("world"));
+        assert_eq!(draft(&app, kept), "Hello world");
+        app.chat_forget(kept);
+        assert!(app.chat_ui.dictation.active.is_none());
+        assert!(app.chat_ui.dictation.forgotten.contains(&SESSION));
+    }
+
     #[test]
     fn an_unknown_choice_falls_back_to_the_default_model() {
         assert_eq!(chosen_model("gone").id, catalog::DEFAULT);
@@ -3162,11 +3205,8 @@ mod tests {
             level,
             names: HashSet::new(),
         }));
-        app.chat_ui.dictation.active = Some((DictationTarget::PullRequestBody, SESSION));
-        app.chat_ui
-            .dictation
-            .sessions
-            .insert(SESSION, DictationTarget::PullRequestBody);
+        app.chat_ui.dictation.active = Some(SESSION);
+        app.chat_ui.dictation.sessions.insert(SESSION);
 
         // Partial text displays in the strip and Final text lands cleanly spaced in the body.
         drop(app.dictation_event(Event::Partial {
@@ -3222,11 +3262,8 @@ mod tests {
             level,
             names: HashSet::new(),
         }));
-        app.chat_ui.dictation.active = Some((DictationTarget::PullRequestBody, SESSION + 1));
-        app.chat_ui
-            .dictation
-            .sessions
-            .insert(SESSION + 1, DictationTarget::PullRequestBody);
+        app.chat_ui.dictation.active = Some(SESSION + 1);
+        app.chat_ui.dictation.sessions.insert(SESSION + 1);
         drop(app.update(Message::CancelDialog));
         assert!(app.dialogs.pull_request.is_none());
         assert!(app.chat_ui.dictation.active.is_none());
