@@ -322,6 +322,15 @@ fn read_github<E: ProcessExecutor, G: ProcessExecutor>(
     }
 }
 
+/// Learns where the tools are that hooks and filters may run for `request`.
+/// Saving a file runs none, and doesn't wait.
+#[cfg(feature = "ui")]
+fn find_tools(request: &RepositoryRequest) {
+    if request.mutates() && !matches!(request, RepositoryRequest::WriteFile(_)) {
+        cagents::account::probe::ask_shell();
+    }
+}
+
 /// As [`answer_repository`] for a repository on this computer, but with the
 /// usual time limit on Git's hooks, for a caller that can't cancel them.
 #[cfg(feature = "ui")]
@@ -329,6 +338,7 @@ pub fn answer_within_limit(
     request: RepositoryRequest,
     cancellation: &CancellationToken,
 ) -> Result<RepositoryReply, String> {
+    find_tools(&request);
     run(
         request,
         &RepositoryService::system("git"),
@@ -347,6 +357,7 @@ pub fn answer_repository(
     cancellation: &CancellationToken,
 ) -> Result<RepositoryReply, String> {
     if !cagents::device::is_remote() {
+        find_tools(&request);
         return run(
             request,
             &RepositoryService::system("git").waits_for_hooks(),

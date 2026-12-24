@@ -440,10 +440,7 @@ impl Editor {
     }
 
     pub(super) fn push_notice(&mut self, notice: String) {
-        self.notice = Some(match self.notice.take() {
-            Some(previous) => format!("{previous}\n{notice}"),
-            None => notice,
-        });
+        add_notice(&mut self.notice, notice);
     }
 
     /// Focuses the next tab in the strip, or the previous one, wrapping at

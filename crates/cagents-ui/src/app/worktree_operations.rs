@@ -103,7 +103,17 @@ impl ActiveWorktreeOperation {
         if !self.finished || self.state == Some(WorktreeOperationState::Created) {
             return None;
         }
-        let (reason, rest) = why(self.failure()?);
+        let detail = self.failure()?;
+        let (reason, rest) = if self.state == Some(WorktreeOperationState::NotCreated) {
+            why(detail)
+        } else {
+            // It starts with what was left behind and what to do about it, and
+            // gives Git's words after that.
+            detail.split_once('\n').map_or_else(
+                || (detail, String::new()),
+                |(said, rest)| (said, rest.trim().to_owned()),
+            )
+        };
         let branch = self
             .request
             .as_ref()
@@ -338,6 +348,8 @@ impl Cagents {
         };
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
+                // The checkout may run a hook or a filter such as Git LFS.
+                crate::account::probe::ask_shell();
                 let mut report = pull_request_review::checkout::create_with_progress(
                     store.as_ref(),
                     &request,
@@ -761,13 +773,16 @@ fn unowned_operation_notice(report: &WorktreeOperationReport) -> String {
     let subject = report.request.as_ref().map_or_else(
         || "A worktree for a project no longer in the sidebar".to_owned(),
         |request| {
-            format!(
-                "Worktree {} in {}",
-                request.branch.as_str(),
-                super::display_path(crate::workspace_model::primary_checkout(
-                    &request.repository
-                ))
-            )
+            let repository = request.repository.as_path();
+            let checkout = crate::workspace_model::primary_checkout(repository);
+            // A Git directory kept apart from its checkout, as a submodule's
+            // is, is no folder the person knows, so only its name is said.
+            let place = if checkout == repository {
+                crate::workspace_model::repository_display_name(repository, None)
+            } else {
+                super::display_path(checkout).into_owned()
+            };
+            format!("Worktree {} in {place}", request.branch.as_str())
         },
     );
     let what = match report.state {

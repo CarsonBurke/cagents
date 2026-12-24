@@ -2672,6 +2672,28 @@ impl Cagents {
         true
     }
 
+    /// Refuses, and says so, to start an agent in a project whose main
+    /// checkout can't be found.
+    pub(super) fn refuse_without_main_checkout(&mut self, directory: &Path) -> bool {
+        let Some(reason) = self.missing_checkout_reason(directory) else {
+            return false;
+        };
+        self.status = Some(TransientNotice::error(Raised::Asked, reason));
+        true
+    }
+
+    /// Why no agent may start in `directory`: all it holds is Git's own data
+    /// for a project whose main checkout can't be found.
+    pub(super) fn missing_checkout_reason(&self, directory: &Path) -> Option<&'static str> {
+        (!crate::device::is_remote()
+            && self
+                .sidebar_model
+                .projects
+                .iter()
+                .any(|project| project.repository == directory && project.lacks_main_checkout()))
+        .then_some(crate::project_location::NO_MAIN_CHECKOUT)
+    }
+
     /// Why nothing may start in `directory`: the project or worktree it is
     /// in is being removed.
     pub(super) fn deleting_worktree_reason(&self, directory: &Path) -> Option<&'static str> {
@@ -3346,7 +3368,13 @@ impl Cagents {
                 design::title("Remove project from cagents?").into(),
                 super::notice_body(&removal.name),
                 super::notice_detail(super::display_path(
-                    crate::workspace_model::primary_checkout(&removal.repository),
+                    removal
+                        .project
+                        .and_then(|id| self.sidebar_model.project(id))
+                        .map_or_else(
+                            || crate::workspace_model::primary_checkout(&removal.repository),
+                            |project| project.folder(),
+                        ),
                 )),
                 super::notice_body(removal_note(1, count)),
                 super::notice_detail(self.project_removal_kept(removal)),
@@ -3492,13 +3520,19 @@ fn project_worktree_roots(project: &SidebarProject) -> Vec<PathBuf> {
         .iter()
         .map(|worktree| worktree.path.clone())
         .collect::<Vec<_>>();
-    if let Some(primary) = project
-        .repository
-        .parent()
-        .filter(|parent| sidebar::is_primary_worktree(&project.repository, parent))
-        && !roots.iter().any(|root| root == primary)
+    let primary = project.primary_worktree();
+    // Panes from before the main checkout was found name the key.
+    let saved = project.is_relocated().then_some(&*project.repository);
+    for root in [
+        Some(primary).filter(|root| *root != project.repository),
+        saved,
+    ]
+    .into_iter()
+    .flatten()
     {
-        roots.push(primary.to_path_buf());
+        if !roots.iter().any(|known| known == root) {
+            roots.push(root.to_path_buf());
+        }
     }
     roots
 }

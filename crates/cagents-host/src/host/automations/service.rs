@@ -766,11 +766,18 @@ pub(super) fn prepare_builtin(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .model()?;
-    definition.agent.target.repository =
-        crate::project_location::resolve(&definition.agent.target.repository, Some(&model))?.key;
+    let project =
+        crate::project_location::resolve(&definition.agent.target.repository, Some(&model))?;
+    let directory = std::fs::canonicalize(&definition.agent.target.directory)
+        .map_err(|error| format!("Cannot open the automation directory: {error}"))?;
     definition.agent.target.directory =
-        std::fs::canonicalize(&definition.agent.target.directory)
-            .map_err(|error| format!("Cannot open the automation directory: {error}"))?;
+        match crate::project_location::start_directory(directory.clone(), &project, &project.key) {
+            Ok(directory) => directory,
+            // The project still gets its built-ins.
+            Err(_) if definition.builtin.is_some() => directory,
+            Err(error) => return Err(error),
+        };
+    definition.agent.target.repository = project.key;
     let directory = target::open(&definition.agent.target.directory).map_err(|e| e.to_string())?;
     let identity = target::Identity::capture(&directory).map_err(|e| e.to_string())?;
     validate_open_target(host, &definition, &directory, &identity).map_err(|(why, _)| why)?;

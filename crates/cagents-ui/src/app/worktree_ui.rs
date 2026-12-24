@@ -688,6 +688,9 @@ pub(super) struct WorktreePathIndex {
     /// Every worktree row at each path: a path listed under two projects is a
     /// row of both.
     rows: HashMap<PathBuf, Vec<(ProjectId, WorktreeId)>>,
+    /// Paths whose worktree row went away, so a file left in one is never
+    /// taken for the repository's around it. One listed again is a row first.
+    former: HashSet<PathBuf>,
     /// Counts rebuilds, so what is derived from the maps can tell they moved.
     generation: u64,
 }
@@ -721,8 +724,20 @@ fn path_sources<'a>(
                 project.repository.as_path(),
             )
         });
+        // Panes from before the main checkout was found started in the key.
+        let main = project
+            .is_relocated()
+            .then(|| project.primary_worktree())
+            .and_then(|primary| project.worktrees.iter().find(|row| row.path == primary))
+            .map(|row| {
+                (
+                    PathSource::Worktree(project.id, row.id, row.checkout_birth_time()),
+                    project.repository.as_path(),
+                )
+            });
         folder
             .into_iter()
+            .chain(main)
             .chain(project.worktrees.iter().map(|worktree| {
                 (
                     PathSource::Worktree(project.id, worktree.id, worktree.checkout_birth_time()),
@@ -798,6 +813,11 @@ impl WorktreePathIndex {
                 }
             }
         }
+        for (source, path, _) in &previous {
+            if matches!(source, PathSource::Worktree(..)) && !self.rows.contains_key(path) {
+                self.former.insert(path.clone());
+            }
+        }
         changed
     }
 
@@ -838,6 +858,25 @@ impl WorktreePathIndex {
             self.first_row(ancestor)
                 .map(|(project, _)| (project, ancestor))
         })
+    }
+
+    /// The listed checkout holding `directory`, as [`Self::checkout_of`]
+    /// finds it, but none for a directory in a worktree nested there that is
+    /// gone: one no longer listed, or one `retired` knows.
+    pub(super) fn checkout_holding(
+        &self,
+        directory: &Path,
+        retired: impl Fn(&Path) -> bool,
+    ) -> Option<&Path> {
+        for ancestor in directory.ancestors() {
+            if let Some((checkout, _)) = self.first_row.get_key_value(ancestor) {
+                return Some(checkout);
+            }
+            if self.former.contains(ancestor) || retired(ancestor) {
+                return None;
+            }
+        }
+        None
     }
 
     /// Every worktree row at `path`.
@@ -921,6 +960,57 @@ pub(super) fn worktree_state(
         }),
         existence,
     }
+}
+
+/// Closes the saved row at `project`'s key, which stood for its main checkout
+/// until that was found elsewhere and got a row of its own. The record stays,
+/// so the panes that name the key still belong to this project.
+pub(super) fn retired_key_row(project: &SidebarProject) -> Option<WorktreeState> {
+    let row = project
+        .worktrees
+        .iter()
+        .find(|row| row.path == project.repository)?;
+    Some(WorktreeState {
+        id: row.id,
+        project_id: project.id,
+        generation: 0,
+        path: row.path.clone(),
+        branch: row.branch.clone(),
+        existence: main_checkout_found(),
+    })
+}
+
+fn main_checkout_found() -> Existence {
+    project_ui::removed_existence("main checkout found in its own folder")
+}
+
+/// As [`retired_key_row`], for the restored records of projects whose main
+/// checkout already has a row, returning the ones that changed so they can be
+/// saved.
+pub(super) fn retire_key_rows(
+    projects: &[ProjectState],
+    worktrees: &mut [WorktreeState],
+) -> Vec<WorktreeState> {
+    projects
+        .iter()
+        .filter(|project| project.existence.is_open())
+        .filter_map(|project| {
+            let open =
+                |row: &WorktreeState| row.project_id == project.id && row.existence.is_open();
+            repository_load::saved_primary(
+                project,
+                worktrees
+                    .iter()
+                    .filter(|row| open(row))
+                    .map(|row| row.path.as_path()),
+            )?;
+            let row = worktrees
+                .iter_mut()
+                .find(|row| open(row) && row.path == project.repository)?;
+            row.existence = main_checkout_found();
+            Some(row.clone())
+        })
+        .collect()
 }
 
 /// How a record closes when its checkout left the disk by some other hand: a
@@ -2778,8 +2868,9 @@ impl Cagents {
             .projects
             .iter()
             .filter_map(|project| {
-                let root = crate::workspace_model::primary_checkout(&project.repository);
+                let root = project.primary_worktree();
                 if !removed.starts_with(root)
+                    && !removed.starts_with(&project.repository)
                     && !project
                         .worktrees
                         .iter()
@@ -2810,7 +2901,12 @@ impl Cagents {
         let removed_scope = self.durable.active_worktree.clone().filter(|scope| {
             let catalogued = self.known_worktree_roots.contains(scope);
             (!worktree_directory_available(scope) && (has_saved_view || catalogued))
-                || (catalogued && self.sidebar_model.worktree_at(scope).is_none())
+                // A Git directory whose checkout was found gives way to it.
+                || (catalogued
+                    && self
+                        .sidebar_model
+                        .worktree_at(scope)
+                        .is_none_or(|key| key.canonical_path != *scope))
         });
         if let Some(scope) = &removed_scope {
             // Retained panes keep their former boundary instead of falling

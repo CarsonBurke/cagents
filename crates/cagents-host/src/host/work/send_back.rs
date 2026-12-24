@@ -629,8 +629,15 @@ impl<E: ProcessExecutor> Watcher<E> {
                 || standing == Standing::Closed
                 || matches!(
                     standing,
-                    Standing::Idle | Standing::Scheduled | Standing::Exited
-                ) && !waiting.contains(lineage)
+                    Standing::Idle
+                        | Standing::Scheduled
+                        | Standing::Exited
+                        // What it is told is its next try.
+                        | Standing::Failed
+                        | Standing::Crashed
+                        | Standing::CutOff
+                ) && !sessions.is_silent(*lineage)
+                    && !waiting.contains(lineage)
                     && !agent.session.as_ref().is_some_and(held)
                     && registry.unfinished_agent_runs(agent.id)?.is_empty();
             if rests {
