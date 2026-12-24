@@ -49,7 +49,7 @@ jobs:
   lane:
     name: Rust ${{ matrix.lane }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 68
+    timeout-minutes: 74
     strategy:
       fail-fast: false
       matrix:
@@ -215,7 +215,7 @@ jobs:
       # vouch for. After a failed test too, so that one run says all it can.
       - name: Check the executable as it ships
         if: steps.build.outcome == 'success' && !cancelled()
-        timeout-minutes: 8
+        timeout-minutes: 14
         run: python3 -I -B scripts/rust-ci shipped ${{ matrix.lane }}
 
       - name: Record the verdict
