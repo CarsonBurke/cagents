@@ -880,14 +880,7 @@ fn running_mutation<'a>(
                         SidebarAction::CancelMutation { key: key.clone() },
                         modal_open || cancelling,
                     ));
-                passing_control(
-                    cancel,
-                    Passing {
-                        about: mark_hash(key),
-                        scope: mark_hash(key),
-                        wanted: Vec::new(),
-                    },
-                )
+                passing_to_rows(key, cancel)
             }))
             .into(),
     )
@@ -3439,6 +3432,23 @@ fn restored_rows(key: &ActiveWorktreeKey, path: &RepoPath) -> Vec<RowMark> {
     rows
 }
 
+/// Marks one of the panel's controls that goes away once it has been used,
+/// such as the commit box after the last commit, so that the keyboard goes on
+/// to the rows, or to what stands in for them.
+fn passing_to_rows<'a>(
+    key: &ActiveWorktreeKey,
+    control: impl Into<Element<'a, SidebarAction>>,
+) -> Element<'a, SidebarAction> {
+    passing_control(
+        control,
+        Passing {
+            about: mark_hash(key),
+            scope: mark_hash(key),
+            wanted: Vec::new(),
+        },
+    )
+}
+
 fn mark_hash(value: impl std::hash::Hash) -> u64 {
     use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
     BuildHasherDefault::<DefaultHasher>::default().hash_one(value)
@@ -4060,15 +4070,17 @@ fn upload_control_scoped<'a>(
                 }),
             )
             .id(push_id);
+            // Pushing leaves nothing to push.
+            let push = passing_to_rows(key, push);
             if let Some(counts) = counts {
                 Some(
-                    widget::row::with_children(vec![push.into(), design::caption(counts).into()])
+                    widget::row::with_children(vec![push, design::caption(counts).into()])
                         .spacing(space::XXS)
                         .align_y(cosmic::iced::Alignment::Center)
                         .into(),
                 )
             } else {
-                Some(push.into())
+                Some(push)
             }
         }
         // A repository with no remote has nowhere to publish to.
@@ -4284,15 +4296,21 @@ fn pull_choice<'a>(
     let choices = widget::row::with_capacity(4)
         .spacing(space::XS)
         .align_y(Alignment::Center)
-        .push(choice(
-            "Rebase",
-            format!("Rebase this branch’s commits onto {destination}"),
-            PullHow::Rebase,
+        .push(passing_to_rows(
+            key,
+            choice(
+                "Rebase",
+                format!("Rebase this branch’s commits onto {destination}"),
+                PullHow::Rebase,
+            ),
         ))
-        .push(choice(
-            "Merge",
-            format!("Merge {destination} into this branch"),
-            PullHow::Merge,
+        .push(passing_to_rows(
+            key,
+            choice(
+                "Merge",
+                format!("Merge {destination} into this branch"),
+                PullHow::Merge,
+            ),
         ))
         .push_maybe((!refused).then(|| widget::Space::new().width(Length::Fill)))
         .push_maybe((!refused).then(|| {
@@ -4452,7 +4470,7 @@ fn changes_footer<'a>(
     }
     let mut column = widget::column::with_capacity(5)
         .spacing(space::S)
-        .push(subject_input);
+        .push(passing_to_rows(key, subject_input));
     let has_subject = !draft.subject.trim().is_empty();
 
     let mut commit_input =
@@ -4583,7 +4601,7 @@ fn changes_footer<'a>(
     );
 
     if has_subject {
-        column = column.push(commit_input);
+        column = column.push(passing_to_rows(key, commit_input));
     }
     let warning = if amends_another {
         Some(
@@ -4619,7 +4637,7 @@ fn changes_footer<'a>(
     let buttons = widget::row::with_capacity(3)
         .spacing(space::S)
         .align_y(cosmic::iced::Alignment::Center)
-        .push(commit);
+        .push(passing_to_rows(key, commit));
     let mut buttons = buttons.push(widget::Space::new().width(Length::Fill));
     if let Some(amend) = amend {
         buttons = buttons.push(crate::interaction::tooltip(
@@ -4703,7 +4721,7 @@ fn publish_picker<'a>(
     widget::column::with_children(vec![
         design::caption("Publish to").into(),
         remotes.into(),
-        branch_input.into(),
+        passing_to_rows(key, branch_input),
         // A permanent slot: the reason comes and goes as the picker is filled
         // in, and the named controls below it must not move when it does.
         slot(blocked.map(|reason| {
@@ -4718,9 +4736,12 @@ fn publish_picker<'a>(
                     "panel.publish.cancel",
                     key.worktree_id,
                 ))
-                .on_press_maybe(gated(SidebarAction::CancelPublish, modal_open))
+                .on_press_maybe(gated(
+                    SidebarAction::CancelPublish { key: key.clone() },
+                    modal_open,
+                ))
                 .into(),
-            confirm.into(),
+            passing_to_rows(key, confirm),
         ])
         .spacing(space::S)
         .into(),

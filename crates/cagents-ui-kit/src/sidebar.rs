@@ -100,9 +100,9 @@ pub use project_list::{
     effective_width, files_block_id, files_block_id_for, files_filter_focus_id,
     files_filter_focus_id_for, files_scroll_id, files_scroll_id_for, focused_row,
     in_progress_focus_id, in_progress_holds_focus, opaque_row_fill, publish_branch_focus_id,
-    publish_branch_focus_id_for, pull_choice_focus_id, pull_focus_id, resize_handle_id,
-    search_focus_id, search_is_reachable, search_toggle_focus_id, selected_project, status_glyph,
-    view, view_in_window, workspace_mark, worktree_indicators,
+    publish_branch_focus_id_for, pull_choice_focus_id, pull_focus_id, push_focus_id,
+    resize_handle_id, search_focus_id, search_is_reachable, search_toggle_focus_id,
+    selected_project, status_glyph, view, view_in_window, workspace_mark, worktree_indicators,
 };
 use project_list::{
     FileMenus, Listing, ProjectMenus, WorktreeRowState, file_context_controls, folder_root, footer,
@@ -4855,7 +4855,9 @@ pub enum SidebarAction {
         key: ActiveWorktreeKey,
         remote_branch: String,
     },
-    CancelPublish,
+    CancelPublish {
+        key: ActiveWorktreeKey,
+    },
     LoadMoreHistory {
         key: ActiveWorktreeKey,
         page: u32,

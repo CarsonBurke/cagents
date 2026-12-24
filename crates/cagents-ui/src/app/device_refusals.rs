@@ -222,7 +222,7 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::CancelDiscard
         | A::DismissDiscardUndo { .. }
         | A::CancelGitConfirmation
-        | A::CancelPublish
+        | A::CancelPublish { .. }
         | A::Resize { .. }
         | A::ResizeFinished => Reach::Window,
     }

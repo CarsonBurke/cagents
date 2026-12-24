@@ -914,6 +914,11 @@ pub fn publish_branch_focus_id(key: &ActiveWorktreeKey) -> Id {
     publish_branch_focus_id_for(PanelScope::Standalone, key)
 }
 
+/// The header's Push, or Publish while the branch has no upstream.
+pub fn push_focus_id(scope: PanelScope, key: &ActiveWorktreeKey) -> Id {
+    scope.entity("panel.push", key.worktree_id)
+}
+
 /// The header's Pull or Fetch.
 pub fn pull_focus_id(scope: PanelScope, key: &ActiveWorktreeKey) -> Id {
     scope.entity("panel.pull", key.worktree_id)

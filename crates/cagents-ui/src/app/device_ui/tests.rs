@@ -2483,7 +2483,7 @@ fn remote_sidebar_actions_run_use_their_device_equivalent_or_say_why() {
         SidebarAction::DismissWorktreeOperation(crate::model::OperationId::new()),
         SidebarAction::CancelDiscard,
         SidebarAction::CancelGitConfirmation,
-        SidebarAction::CancelPublish,
+        SidebarAction::CancelPublish { key: key.clone() },
     ] {
         assert_eq!(sidebar_route(&action), None, "{action:?}");
     }

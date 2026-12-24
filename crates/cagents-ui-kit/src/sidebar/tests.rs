@@ -7670,6 +7670,57 @@ fn dismissing_an_offer_puts_the_keyboard_on_the_row_that_had_it() {
     );
 }
 
+/// The commit box goes with the last change, its description with the
+/// message, and the publish form with what it was opened for.
+#[test]
+fn a_control_that_goes_once_used_leaves_the_keyboard_on_the_rows() {
+    let key = main_key();
+    let message = |message: &str| SidebarAction::CommitMessageChanged {
+        key: main_key(),
+        message: message.to_owned(),
+    };
+    let both = changed_files(&["s.rs"], &["a.rs"]);
+    let clean = changed_files(&[], &[]);
+    let id = key.worktree_id;
+    for control in [
+        "panel.commit.message",
+        "panel.commit.description",
+        "panel.commit",
+    ] {
+        let mut panel = PanelKeys::new();
+        panel.state.apply(&message("Fix it"));
+        panel.focus_control(&both, &PanelScope::Standalone.entity(control, id));
+        panel.state.apply(&message(""));
+        assert_eq!(
+            panel.focused_id(&clean).as_ref(),
+            Some(clean.chrome.changes_tab_id(ChangesTab::Changes)),
+            "{control}"
+        );
+    }
+
+    let left = changed_files(&[], &["a.rs"]);
+    let mut panel = PanelKeys::new();
+    panel.state.apply(&message("Fix it"));
+    panel.focus_control(
+        &both,
+        &PanelScope::Standalone.entity("panel.commit.description", id),
+    );
+    panel.state.apply(&message(""));
+    panel.assert_on(&left, ChangeArea::Unstaged, "a.rs");
+
+    let mut panel = PanelKeys::new();
+    panel.state.apply(&SidebarAction::OpenPublish {
+        key: key.clone(),
+        branch: ValidatedBranchName::parse("topic").unwrap(),
+        remotes: vec!["origin".into()],
+    });
+    panel.focus_control(&left, &publish_branch_focus_id(&key));
+    panel
+        .state
+        .apply(&SidebarAction::CancelPublish { key: key.clone() });
+    panel.assert_on(&left, ChangeArea::Unstaged, "a.rs");
+}
+
 #[test]
 fn a_cancelled_command_hands_the_keyboard_back_to_the_rows_as_it_ends() {
     let cancel = PanelScope::Standalone.entity("panel.mutation.cancel", main_key().worktree_id);

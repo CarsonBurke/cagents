@@ -15074,11 +15074,12 @@ fn a_confirmed_git_retry_resolves_its_failed_commit_notice() {
     source_control_mutated(&mut app, &key, retry, report, committed);
     assert!(!app.notices.has(notice_key));
     assert!(source_control(&app).error.is_none());
-    assert_eq!(app.notices.len(), 1);
-    assert_eq!(
-        app.notices.recent().next().unwrap().notice.message,
-        "Unrelated report"
-    );
+    let said: Vec<_> = app
+        .notices
+        .recent()
+        .map(|entry| entry.notice.message.clone())
+        .collect();
+    assert_eq!(said, ["Committed your changes", "Unrelated report"]);
 }
 
 #[test]
@@ -15116,6 +15117,11 @@ fn a_push_fetch_or_pull_that_works_clears_only_its_own_earlier_refusal() {
         let id = app.begin_mutation(&key, *kind, None).unwrap();
         source_control_mutated(&mut app, &key, id, None, false);
         assert!(!app.notices.has(notice.clone()));
+        // The panel may have nothing left to show for a push.
+        if *kind == MutationKind::Push {
+            let said = &app.notices.recent().next().unwrap().notice;
+            assert_eq!(said.message, "Pushed your branch");
+        }
         for (_, _, later) in &kinds[position + 1..] {
             assert!(app.notices.has(later.clone()), "another action's stays");
         }

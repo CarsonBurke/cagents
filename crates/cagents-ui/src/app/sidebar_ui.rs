@@ -869,7 +869,6 @@ impl Cagents {
             | SidebarAction::StashesRead { .. }
             | SidebarAction::PublishRemoteChanged { .. }
             | SidebarAction::PublishBranchChanged { .. }
-            | SidebarAction::CancelPublish
             // `apply` already cleared the pending discard, and the
             // dialog it was driving is gone with it.
             | SidebarAction::CancelDiscard
@@ -1203,6 +1202,9 @@ impl Cagents {
                     &key,
                 ))
             }
+            SidebarAction::CancelPublish { key } => crate::ui_controls::return_focus(
+                sidebar::push_focus_id(self.inspector_panel_scope(), &key),
+            ),
             SidebarAction::LoadMoreHistory { key, page } => {
                 if !self.source_control_is_active(&key) {
                     return ControlFlow::Break(Task::none());
