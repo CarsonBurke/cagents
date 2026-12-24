@@ -1524,6 +1524,30 @@ fn reconnect_visibility_vote_tracks_current_handle_state() {
     );
 }
 
+/// Hiding a view that is already hidden sends nothing, so it succeeds even
+/// with the queue full. A refused hide leaves the view visible, to be hidden
+/// by the next attempt, and a hibernated view still says it is only hidden.
+#[test]
+fn a_hidden_view_is_not_hidden_again() {
+    // No command fits in this handle's queue.
+    let (handle, _receiver) = HostedTerminalHandle::blocked_commands_for_test(TerminalId::new());
+    assert_eq!(handle.hide(), Err(TerminalSendError::Full));
+    assert_eq!(handle.visibility(), TerminalVisibility::Visible);
+    assert_eq!(handle.hide(), Err(TerminalSendError::Full));
+
+    handle.inner.published.set_visible(false);
+    assert_eq!(handle.hide(), Ok(()));
+    assert_eq!(handle.visibility(), TerminalVisibility::Hidden);
+
+    handle.inner.published.hibernate();
+    assert_eq!(handle.hide(), Err(TerminalSendError::Full));
+
+    // A view whose connection has ended still says so.
+    handle.inner.published.set_visible(false);
+    handle.stop_for_test();
+    assert_eq!(handle.hide(), Err(TerminalSendError::Closed));
+}
+
 #[test]
 fn requested_stop_preempts_a_carried_shutdown_before_reconnect() {
     let stop = WorkerStop::default();
