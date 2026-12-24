@@ -3827,8 +3827,8 @@ fn said_in(app: &Cagents, title: &str, words: u32, line: &str) -> Heard {
 fn hears(app: &mut Cagents, heard: Vec<Heard>, reading: bool) {
     let messages = Messages {
         heard,
-        read: 5,
-        total: 10,
+        read: 50,
+        total: 100,
         reading,
         failed: false,
     };
@@ -3886,8 +3886,8 @@ fn a_chat_is_found_by_what_was_said_in_the_middle_of_it() {
     assert_eq!(listed(&app), ["Sweep warnings", "Port a rewrite"]);
 }
 
-/// More is found while the daemon still reads, above the chat the reader has
-/// highlighted, which stays the one Enter opens.
+/// More is found while the daemon still reads, but the chat the reader has
+/// highlighted stays the one Enter opens.
 #[test]
 fn what_is_heard_later_does_not_move_the_choice() {
     let directory = tempfile::tempdir().unwrap();
@@ -3901,11 +3901,11 @@ fn what_is_heard_later_does_not_move_the_choice() {
     assert!(listening.pending());
     assert_eq!(
         listening.progress().as_deref(),
-        Some("still reading older chats, 50%")
+        Some("still reading chats, 50%")
     );
 
     hears(&mut app, vec![first, second.clone()], false);
-    assert_eq!(listed(&app), ["Sweep warnings", "Port a rewrite"]);
+    assert_eq!(listed(&app), ["Port a rewrite", "Sweep warnings"]);
     let chosen = app.resume_ui.selected_row().unwrap();
     assert_eq!(chosen.title, "Port a rewrite");
     assert_eq!(app.resume_ui.listening.progress(), None);
@@ -3921,25 +3921,43 @@ fn what_is_heard_later_does_not_move_the_choice() {
     assert!(!app.resume_ui.listening.pending());
 }
 
-/// The first answer can put a chat above the one highlighted since the reader
-/// typed, which stays the one Enter opens.
+/// The best is on top when the answer comes at once. Once the reader can have
+/// looked at the list, the row they see highlighted keeps its place and the
+/// best come right after it.
 #[test]
-fn the_first_answer_does_not_move_the_highlight_to_another_chat() {
+fn an_answer_ranks_the_chats_around_the_one_highlighted() {
     let directory = tempfile::tempdir().unwrap();
-    let mut app = searching(directory.path(), &["Sweep warnings", "Port a rewrite"]);
-    // The agent of both.
+    let titles = ["Sweep warnings", "Port a rewrite", "Part of the plan"];
+    let mut app = searching(directory.path(), &titles);
+    let chosen = |app: &Cagents| app.resume_ui.selected_row().unwrap().title.clone();
+    let told = |title| said_in(&app, title, 1, "ask claude");
+    let (port, part) = (told(titles[1]), told(titles[2]));
+    let late = part.clone();
+    // The agent of all three.
     let _ = app.update_resume(Action::Query("claude".into()));
-    assert_eq!(listed(&app), ["Sweep warnings", "Port a rewrite"]);
-    let told = said_in(&app, "Port a rewrite", 1, "ask claude");
-    hears(&mut app, vec![told], false);
-    assert_eq!(listed(&app), ["Port a rewrite", "Sweep warnings"]);
-    let chosen = app.resume_ui.selected_row().unwrap();
-    assert_eq!(chosen.title, "Sweep warnings");
+    assert_eq!(listed(&app), titles);
+    // At once, however slow the test runs.
+    app.resume_ui.listening.typed = Some(Instant::now() + std::time::Duration::from_secs(60));
+    hears(&mut app, vec![part.clone()], true);
+    assert_eq!(listed(&app), [titles[2], titles[0], titles[1]]);
+    assert_eq!(chosen(&app), titles[2]);
 
-    // Another search begins at its best again.
-    let _ = app.update_resume(Action::Query("ask claude".into()));
-    let chosen = app.resume_ui.selected_row().unwrap();
-    assert_eq!(chosen.title, "Port a rewrite");
+    hears(&mut app, vec![port.clone(), part], true);
+    assert_eq!(listed(&app), [titles[2], titles[1], titles[0]]);
+    assert_eq!(chosen(&app), titles[2]);
+    press(&mut app, keyboard::key::Named::ArrowDown);
+    press(&mut app, keyboard::key::Named::ArrowDown);
+    hears(&mut app, vec![port.clone()], false);
+    assert_eq!(listed(&app), [titles[1], titles[2], titles[0]]);
+    assert_eq!(chosen(&app), titles[0]);
+
+    // An answer that took long finds the reader looking at the list.
+    let _ = app.update_resume(Action::Query("claud".into()));
+    assert_eq!(chosen(&app), titles[1]);
+    app.resume_ui.listening.typed = None;
+    hears(&mut app, vec![late], false);
+    assert_eq!(listed(&app), [titles[1], titles[2], titles[0]]);
+    assert_eq!(chosen(&app), titles[1]);
 }
 
 /// What was found stays listed while the daemon can't be asked.
@@ -3979,7 +3997,7 @@ fn a_search_that_could_not_hear_everything_says_so() {
     let _ = app.update_resume(Action::Heard(question, Err(Unheard::Failed)));
     assert_eq!(
         app.resume_unlisted(),
-        ["Only titles and excerpts were searched. Trying the messages again…"]
+        ["Messages couldn't be searched just now. Trying again…"]
     );
     assert!(
         app.resume_ui.listening.question() > question,

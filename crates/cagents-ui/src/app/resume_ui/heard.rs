@@ -15,7 +15,9 @@ use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 /// How long the reader pauses before the daemon is asked.
-const PAUSE: Duration = Duration::from_millis(120);
+const PAUSE: Duration = Duration::from_millis(150);
+/// How soon after typing nobody has taken in what is listed.
+const UNREAD: Duration = Duration::from_millis(500);
 /// How soon it is asked again while it still reads the transcripts, or when it
 /// couldn't answer; then twice as late each time, up to [`LATEST`] times.
 const AGAIN: Duration = Duration::from_secs(3);
@@ -23,6 +25,11 @@ const LATEST: u32 = 16;
 /// How long the daemon rests between two questions asked again, in times what
 /// it took to answer the last.
 const REST: u32 = 4;
+/// How soon it is asked again when it couldn't look through everything.
+const LATER: Duration = Duration::from_secs(60);
+/// Transcripts still to be read that aren't worth telling of: the chats at
+/// work always have something new.
+const FEW: usize = 10;
 
 pub type Answer = Result<Messages, Unheard>;
 
@@ -35,6 +42,8 @@ pub(super) struct Listening {
     turn: Arc<tokio::sync::Mutex<()>>,
     /// Whether the latest question has no answer yet.
     waiting: bool,
+    /// When the reader last typed.
+    pub(super) typed: Option<Instant>,
     /// When the latest question is put to the daemon.
     asked: Option<Instant>,
     /// How many questions in a row it couldn't answer.
@@ -72,18 +81,17 @@ impl Listening {
 
     /// Whether the search may yet find more.
     pub(super) fn pending(&self) -> bool {
-        self.waiting || self.progress().is_some()
+        self.waiting || self.reading.is_some() || self.failures > 0
     }
 
-    /// How much of what was said has been read, while much isn't: the chats
-    /// at work always have something new.
+    /// How much of what was said has been read, while much isn't.
     pub(super) fn progress(&self) -> Option<String> {
         let (read, total) = self.reading?;
-        match (read * 100).checked_div(total) {
-            Some(99..) => None,
-            Some(percent) => Some(format!("still reading older chats, {percent}%")),
-            None => Some("still reading older chats".to_owned()),
-        }
+        let Some(percent) = (read * 100).checked_div(total) else {
+            return Some("still reading chats".to_owned());
+        };
+        (total.saturating_sub(read) > FEW.max(total / 100))
+            .then(|| format!("still reading chats, {percent}%"))
     }
 
     /// Why what was said wasn't all searched, for the reader.
@@ -93,7 +101,7 @@ impl Listening {
         }
         let only = "Only titles and excerpts were searched.";
         Some(match self.unheard? {
-            Unheard::Failed => format!("{only} Trying the messages again…"),
+            Unheard::Failed => "Messages couldn't be searched just now. Trying again…".to_owned(),
             Unheard::Outdated => match crate::device::selected() {
                 Some(device) => format!(
                     "{only} Update cagents on {} to search every message.",
@@ -169,8 +177,11 @@ impl Listening {
             let times = 1_u32.checked_shl(self.failures - 1).unwrap_or(LATEST);
             return Some(AGAIN * times.min(LATEST));
         }
-        let took = self.asked.map_or(Duration::ZERO, |asked| asked.elapsed());
-        self.reading.map(|_| AGAIN.max(took * REST))
+        if self.reading.is_some() {
+            let took = self.asked.map_or(Duration::ZERO, |asked| asked.elapsed());
+            return Some(AGAIN.max(took * REST));
+        }
+        self.partly.then_some(LATER)
     }
 }
 
@@ -187,6 +198,7 @@ impl Cagents {
             return Task::none();
         }
         listening.waiting = !query.text().is_empty();
+        listening.typed = Some(Instant::now());
         self.ask_what_was_said(&query, PAUSE)
     }
 
@@ -222,32 +234,42 @@ impl Cagents {
             return Task::none();
         }
         let query = Query::new(&state.query);
-        // The answer arrives while the reader looks at the list, so the row
-        // they see highlighted stays the one Enter opens, unless it only has
-        // the letters of what they typed.
+        let searching = !query.text().is_empty();
+        let listening = &state.listening;
+        // Until the reader can have looked at the list, the best is on top.
+        let unread = listening.answered != query.text()
+            && listening
+                .typed
+                .is_some_and(|typed| typed.elapsed() < UNREAD);
+        // After that the row they see highlighted stays the one Enter opens,
+        // unless it only has the letters of what they typed.
         let highlighted = state.selected_index();
-        let pinned = state.selected.is_none()
-            && !query.text().is_empty()
+        if searching
+            && !unread
+            && state.selected.is_none()
             && state.selected_row().is_some_and(|row| {
-                let told = state.listening.told(row, &query);
+                let told = listening.told(row, &query);
                 query.fit_told(&row.keys, told) != Some(Fit::Loose)
-            });
-        if pinned {
+            })
+        {
             state.selected = Some(highlighted);
         }
         let selected = state.selection_to_keep();
         state.listening.take(&query, answer);
         let again = state.listening.again();
         self.resume_rows_changed(selected);
-        let moved = pinned && self.resume_ui.selected_index() != highlighted;
-        let reveal = if moved {
-            self.reveal_resume_selection()
-        } else {
-            Task::none()
-        };
-        match again.filter(|_| !query.text().is_empty()) {
-            Some(after) => Task::batch([reveal, self.ask_what_was_said(&query, after)]),
-            None => reveal,
+        let state = &mut self.resume_ui;
+        if searching && let Some(now) = state.selected {
+            // It stays where it is as well, and the others rank around it, so
+            // the list neither scrolls nor moves under the pointer.
+            let row = state.visible.remove(now);
+            let at = highlighted.min(state.visible.len());
+            state.visible.insert(at, row);
+            state.selected = Some(at);
+        }
+        match again.filter(|_| searching) {
+            Some(after) => self.ask_what_was_said(&query, after),
+            None => Task::none(),
         }
     }
 }

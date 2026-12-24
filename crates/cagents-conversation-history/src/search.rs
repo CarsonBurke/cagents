@@ -90,10 +90,8 @@ pub enum Fit {
     InTitle,
     /// Its title and place have every word.
     Named,
-    /// What its keys keep of what was said has the query as typed.
+    /// What was said in it has the query as typed.
     Said,
-    /// Something else that was said has it as typed.
-    Heard,
     /// One message has every word.
     Together,
     /// Its title, place and what was said in it have every word.
@@ -171,11 +169,8 @@ impl Query {
             return Some(Fit::Named);
         }
         let has = |key: &str, text: &str| memmem::find(key.as_bytes(), text.as_bytes()).is_some();
-        if has(&keys.said, &self.whole) {
+        if more.whole || has(&keys.said, &self.whole) {
             return Some(Fit::Said);
-        }
-        if more.whole {
-            return Some(Fit::Heard);
         }
         let together = |message: &str| self.words.iter().all(|word| has(message, word));
         if more.together || keys.said.lines().any(together) {
@@ -692,7 +687,7 @@ mod tests {
         assert_eq!(told(0b10, false, false), Some(Fit::Words));
         assert_eq!(told(0b11, false, false), Some(Fit::Words));
         assert_eq!(told(0b11, true, false), Some(Fit::Together));
-        assert_eq!(told(0b11, true, true), Some(Fit::Heard));
+        assert_eq!(told(0b11, true, true), Some(Fit::Said));
         // The title still says more.
         let named = keys("Invoice rounding", "", "");
         let all = Told {
