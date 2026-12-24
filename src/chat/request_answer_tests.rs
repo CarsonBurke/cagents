@@ -405,6 +405,8 @@ fn a_single_argument_reads_whole_only_as_its_value() {
     // A flag or a number says nothing of what it sets.
     assert_eq!(call(serde_json::json!({"allow_network": true})).1, 0);
     assert_eq!(call(serde_json::json!({"retries": 1000})).1, 0);
+    // A name that has to be quoted is one to read before answering.
+    assert_eq!(call(serde_json::json!({"path:": "x"})).1, 0);
     // A secret is never shown, so its call is never whole.
     assert_eq!(call(serde_json::json!({"api_key": "sk-live-1234"})).1, 0);
     assert!(

@@ -492,7 +492,7 @@ impl ProbeOwner {
                 identity, snapshot, ..
             } if snapshot.source == UsageSource::Cache => {
                 let at = snapshot.observed_at;
-                let unavailable = snapshot.status == UsageStatus::Unavailable;
+                let unavailable = snapshot.status == UsageStatus::Unavailable && identity.is_none();
                 if !self.adopt_cached_usage(
                     Entry {
                         identity,
@@ -683,7 +683,9 @@ impl ProbeOwner {
             self.signing_in_from = None;
             effects.clear_login_terminal = true;
         }
-        let unavailable = snapshot.status == UsageStatus::Unavailable;
+        // A login that has no usage to report, such as Codex on an API key,
+        // is as present as any.
+        let unavailable = snapshot.status == UsageStatus::Unavailable && identity.is_none();
         self.observe_probe_presence(unavailable, started_at);
         self.usage.cached_login_verified = may_act_for(identity.as_ref(), identity.as_ref());
         if identity.is_some() || unavailable {

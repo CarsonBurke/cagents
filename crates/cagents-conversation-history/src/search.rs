@@ -185,6 +185,15 @@ impl Query {
     }
 }
 
+/// Leaves out of `found` what has only the letters of the query's word, unless
+/// nothing has the word itself.
+pub fn keep_written<T>(found: &mut Vec<T>, fit: impl Fn(&T) -> Fit) {
+    let loose = |found: &T| fit(found) == Fit::Loose;
+    if !found.iter().all(loose) {
+        found.retain(|found| !loose(found));
+    }
+}
+
 /// Where [`crate::search_match::score`] starts scoring a match of only the
 /// letters, in order.
 const LOOSE: usize = 4_000;
@@ -364,6 +373,7 @@ impl Index {
                 Some((query.fit(&keys)?, found, place, keys))
             })
             .collect();
+        keep_written(&mut ranked, |(fit, ..)| *fit);
         // Newest first among equally good matches. Transcripts are read
         // newest first by file, which a copied history can disagree with.
         ranked.sort_by_key(|(fit, found, ..)| (*fit, std::cmp::Reverse(found.updated_at_unix_ms)));
@@ -765,6 +775,14 @@ mod tests {
         hits.sort_unstable();
         assert_eq!(hits, [ids[2], ids[0]]);
         assert_eq!(found.matched, 2);
+
+        // "Rename the invoice module" has the letters of "rele" in order.
+        let written = index.search(&search("rele", false));
+        assert_eq!(written.matched, 1);
+        assert_eq!(written.hits[0].conversation, ids[1]);
+        let loose = index.search(&search("rnme", false));
+        assert_eq!(loose.matched, 1);
+        assert_eq!(loose.hits[0].conversation, ids[2]);
 
         let placed = index.search(&search("", true));
         assert_eq!(placed.matched, 2);

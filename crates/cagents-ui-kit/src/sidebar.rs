@@ -138,10 +138,16 @@ pub use selection::{Intent as SelectionIntent, Row as SelectionRow};
 pub fn selection_row_focus_id(row: SelectionRow) -> Id {
     match row {
         SelectionRow::Project(id) => entity_id("project.open", id),
-        SelectionRow::Worktree(_, id) => entity_id("worktree.open", id),
+        SelectionRow::Worktree(project, id) => worktree_row_id("worktree.open", project, id),
         SelectionRow::Channel(id) => entity_id("channel.open", id),
         SelectionRow::Card(id) => card_open_id(id),
     }
+}
+
+/// Two projects can list one worktree: Git keeps the record of a directory that
+/// was deleted and then made again by another repository.
+fn worktree_row_id(kind: &str, project: ProjectId, worktree: WorktreeId) -> Id {
+    entity_id(kind, format_args!("{project}.{worktree}"))
 }
 
 fn card_open_id(card: CardId) -> Id {
@@ -535,6 +541,7 @@ impl SidebarModel {
             device: self.device.as_deref(),
             primary: false,
             unreadable: false,
+            known_pull_request: false,
             steward: self.steward_queue,
         }
     }
@@ -857,6 +864,9 @@ pub struct SidebarProject {
     pub pull_requests: Vec<SidebarPullRequest>,
     pub github_status: String,
     pub github_ready: bool,
+    /// Why new pull requests can't be opened, where the project is on GitHub
+    /// and the person can fix it or wait it out.
+    pub github_refusal: Option<&'static str>,
     pub cached_display: Option<CachedDisplay>,
     pub operations: Vec<WorktreeOperationRow>,
     pub avatar: Option<cosmic::iced::advanced::image::Handle>,
@@ -903,6 +913,7 @@ impl SidebarProject {
             channels,
             panes,
             github_ready,
+            github_refusal,
             operations,
             avatar,
             unreachable,
@@ -924,6 +935,7 @@ impl SidebarProject {
             && *navigation_order == other.navigation_order
             && *device_primary == other.device_primary
             && *github_ready == other.github_ready
+            && *github_refusal == other.github_refusal
             && *reloading == other.reloading
             && *unreachable == other.unreachable
             && *awaiting == other.awaiting
@@ -937,6 +949,27 @@ impl SidebarProject {
                 .iter()
                 .zip(&other.worktrees)
                 .all(|(one, other)| one.draws_as(other, checkout_status))
+    }
+}
+
+/// What a project's menus make of its GitHub commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitHubOffer {
+    /// It isn't on GitHub, or nothing has said so yet.
+    Absent,
+    /// It is, but nothing can be opened there now, for this reason.
+    Refused(&'static str),
+    Ready,
+}
+
+impl GitHubOffer {
+    /// The reason for a refusal, naming the `device` it is to be fixed on.
+    pub(crate) fn refusal(self, device: Option<&str>) -> Option<String> {
+        match (self, device) {
+            (Self::Refused(reason), Some(device)) => Some(format!("On {device}: {reason}")),
+            (Self::Refused(reason), None) => Some(reason.to_owned()),
+            (Self::Absent | Self::Ready, _) => None,
+        }
     }
 }
 
@@ -1476,6 +1509,7 @@ impl SidebarProject {
             pull_requests,
             github_status: "GitHub has not been refreshed.".into(),
             github_ready: false,
+            github_refusal: None,
             cached_display: None,
             operations: Vec::new(),
             avatar: None,
@@ -1834,6 +1868,15 @@ impl SidebarProject {
         self.kind == ProjectKind::Git && self.github_ready && self.unreachable.is_none()
     }
 
+    /// Whether its menus offer its GitHub commands, and why not.
+    pub fn github_offer(&self) -> GitHubOffer {
+        match self.github_refusal {
+            _ if self.github_ready => GitHubOffer::Ready,
+            Some(reason) => GitHubOffer::Refused(reason),
+            None => GitHubOffer::Absent,
+        }
+    }
+
     /// How many of the pull requests it lists wait for the user's review;
     /// none when it lists none, since nothing would lead the user to them.
     pub fn reviews_requested(&self) -> usize {
@@ -2028,8 +2071,6 @@ impl SidebarWorktree {
             folded_label: _,
             folded_branch: _,
             folded_path: _,
-            open_id: _,
-            delete_id: _,
             delete_name: _,
             paneless_accessible_name: _,
         } = chrome;
@@ -2082,8 +2123,6 @@ impl SidebarWorktree {
             folded_branch: branch.as_deref().map(fold),
             folded_path: fold(&path.to_string_lossy()),
             folded_pr_title: None,
-            open_id: entity_id("worktree.open", id),
-            delete_id: entity_id("worktree.delete", id),
             delete_name: format!("Delete merged worktree {label}").into_boxed_str(),
             paneless_accessible_name: paneless_name(&accessible_name),
             accessible_name: accessible_name.into_boxed_str(),
@@ -2399,16 +2438,13 @@ pub fn matching_pull_request<'a>(
     matching.next().is_none().then_some(first)
 }
 
-/// Presentation strings and widget identities a worktree determines, built
-/// once in `SidebarWorktree::new`.
+/// Presentation strings a worktree determines, built once in `SidebarWorktree::new`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WorktreeChrome {
     folded_label: Box<str>,
     folded_branch: Option<Box<str>>,
     folded_path: Box<str>,
     folded_pr_title: Option<Box<str>>,
-    open_id: Id,
-    delete_id: Id,
     delete_name: Box<str>,
     label: Box<str>,
     accessible_name: Box<str>,

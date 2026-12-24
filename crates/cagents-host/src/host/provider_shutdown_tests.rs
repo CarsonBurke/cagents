@@ -2161,17 +2161,31 @@ fn stop_and_the_transcript_pass_a_message_the_provider_has_yet_to_answer() {
         terminal_ipc::{ClientEnvelope, ClientRequest, ServerResponse, read_frame},
         test_timing::EVENTUALLY,
     };
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    struct Unanswering;
+    /// Its turn outlives every Stop until `closing`, so that each message
+    /// below reaches a running turn; the final close then need not wait.
+    struct Unanswering {
+        closing: Arc<AtomicBool>,
+    }
     impl Adapter for Unanswering {
         fn initialize(&mut self) -> Result<Step, String> {
             Ok(Step::default())
         }
         fn command(&mut self, command: chat::Command) -> Result<Step, String> {
             use chat::protocol::PromptAcknowledgement::{Pending, Settled};
+            let mut events = Vec::new();
             let prompt_acknowledgement = match command {
                 chat::Command::Prompt { text, .. } => Some(Pending(text)),
-                chat::Command::Interrupt => None,
+                chat::Command::Interrupt => {
+                    if self.closing.load(Ordering::Acquire) {
+                        events.push(chat::Event::Status {
+                            busy: false,
+                            detail: "Interrupted".into(),
+                        });
+                    }
+                    None
+                }
                 // The provider's answer to the message `model` names.
                 chat::Command::SetModel { model, reasoning } => Some(Settled {
                     request: model,
@@ -2180,6 +2194,7 @@ fn stop_and_the_transcript_pass_a_message_the_provider_has_yet_to_answer() {
                 other => panic!("unexpected command {other:?}"),
             };
             Ok(Step {
+                events,
                 prompt_acknowledgement,
                 ..Step::default()
             })
@@ -2207,10 +2222,13 @@ fn stop_and_the_transcript_pass_a_message_the_provider_has_yet_to_answer() {
             .succeed(running.id, previous.id, None, |_| false)
             .unwrap(),
     );
+    let closing = Arc::new(AtomicBool::new(false));
     let handle = fixture_chat(
         directory.path(),
         TransportSpec::JsonLines,
-        Unanswering,
+        Unanswering {
+            closing: Arc::clone(&closing),
+        },
         None,
     );
     let client = 17;
@@ -2332,6 +2350,7 @@ fn stop_and_the_transcript_pass_a_message_the_provider_has_yet_to_answer() {
 
     reader.shutdown(std::net::Shutdown::Both).unwrap();
     serving.join().unwrap();
+    closing.store(true, Ordering::Release);
     handle.close().unwrap();
 }
 
