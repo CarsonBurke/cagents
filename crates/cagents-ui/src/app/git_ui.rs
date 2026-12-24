@@ -788,10 +788,10 @@ pub enum Action {
         result: Result<RemoteRead, String>,
     },
     Changed,
-    /// A `.git` appeared in an open folder.
-    GitAppeared,
-    /// The open folders that have become a repository's main checkout.
-    RepositoriesFound(Vec<(ProjectId, PathBuf)>),
+    /// A `.git` appeared in an open folder, or went.
+    FolderGitChanged,
+    /// The open folders that gained or lost a repository of their own.
+    FoldersChanged(Vec<(ProjectId, PathBuf)>),
     Read {
         project: ProjectId,
         generation: u64,
@@ -817,16 +817,16 @@ pub struct LocalRead {
 
 impl Cagents {
     pub(super) fn observe_git_repository(&mut self, loaded: &LoadedRepository, generation: u64) {
-        let Some(repository) = &loaded.repository else {
-            return;
-        };
         let project = loaded.project.id;
         let state = &mut self.refresh_ui.git;
         let old = state.entries.remove(&project);
+        if let Some(cancel) = old.as_ref().and_then(|old| old.cancellation.as_ref()) {
+            cancel.cancel();
+        }
+        let Some(repository) = &loaded.repository else {
+            return;
+        };
         if let Some(old) = &old {
-            if let Some(cancel) = &old.cancellation {
-                cancel.cancel();
-            }
             // A reload replaces the listing wholesale, so what it dropped is
             // settled here rather than by the read that follows it.
             if let Some(session) = &self.session {
@@ -1110,8 +1110,8 @@ impl Cagents {
 
     pub(super) fn update_git(&mut self, action: Action) -> Task<Message> {
         match action {
-            Action::GitAppeared => return self.look_for_new_repositories(),
-            Action::RepositoriesFound(found) => return self.read_new_repositories(found),
+            Action::FolderGitChanged => return self.check_project_folders(),
+            Action::FoldersChanged(changed) => return self.read_changed_folders(changed),
             Action::Remote {
                 project,
                 generation,

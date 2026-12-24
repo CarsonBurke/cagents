@@ -467,6 +467,14 @@ impl Navigation {
         crate::project_location::main_checkout_of(&self.repository) == Some(folder)
     }
 
+    /// Whether this answers for a plain folder.
+    pub fn is_folder(&self) -> bool {
+        matches!(self.worktrees.as_slice(), [only] if *only == NavigationWorktree {
+            path: self.repository.clone(),
+            ..Default::default()
+        })
+    }
+
     /// A primary checkout that differs from the location implied by the key.
     /// The first row can stand for unresolved metadata, or a bare repository.
     pub fn separate_primary_checkout(&self) -> Option<&std::path::Path> {
@@ -854,8 +862,14 @@ fn navigation(directory: PathBuf, kind: crate::model::ProjectKind) -> Result<Nav
     let directory = std::fs::canonicalize(directory).map_err(|error| error.to_string())?;
     // A folder that has become a repository's main checkout is read as one.
     // The answer names the `.git` inside it, which tells the client so.
+    // A client also asks this way for a Git project whose `.git` may be gone,
+    // which a key that is itself a Git directory never is.
     if kind == crate::model::ProjectKind::Folder
         && !crate::project_location::is_main_checkout(&directory)
+        && !matches!(
+            crate::project_location::recorded_repository(&directory),
+            Ok(Some(repository)) if repository == directory
+        )
     {
         if !directory.is_dir() {
             return Err("Project directory is unavailable".into());
@@ -3640,5 +3654,18 @@ mod navigation_contract_tests {
             result.worktrees[0].path,
             root.path().canonicalize().unwrap()
         );
+        assert!(result.is_folder());
+
+        // Asked as a folder, one with a repository of its own answers with it
+        // for as long as it has it, and a Git directory always with itself.
+        let folder = repo.canonicalize().unwrap();
+        let ask = || navigation(repo.clone(), crate::model::ProjectKind::Folder).unwrap();
+        assert!(ask().is_of_checkout(&folder));
+        let metadata = folder.join(".git");
+        let result = navigation(metadata.clone(), crate::model::ProjectKind::Folder).unwrap();
+        assert_eq!(result.repository, metadata);
+        assert!(!result.is_folder());
+        std::fs::remove_dir_all(metadata).unwrap();
+        assert!(ask().is_folder());
     }
 }

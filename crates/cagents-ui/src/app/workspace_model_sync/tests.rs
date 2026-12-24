@@ -8069,10 +8069,10 @@ fn a_fresh_window_adopts_the_shared_folder_kind_without_git_rediscovery() {
     assert!(app.durable.cards.is_empty());
 }
 
-/// Another window noticed the repository first. This one's row follows it, and
-/// what this window published of the folder before that brings nothing back.
+/// Another window noticed the repository first. This one's row keeps its
+/// channels and becomes a Git project with its own next read.
 #[test]
-fn a_folder_another_window_found_a_repository_in_becomes_a_git_project_here() {
+fn a_folder_another_window_found_a_repository_in_keeps_its_row_here() {
     let Some(checkout) = git_checkout() else {
         return;
     };
@@ -8109,6 +8109,9 @@ fn a_folder_another_window_found_a_repository_in_becomes_a_git_project_here() {
     let task = app.update(Message::WorkspaceModelObserved(Box::new(
         ModelUpdate::Read(model),
     )));
+    drop(task);
+    assert_eq!(app.sidebar_model.projects.len(), 1);
+    let task = app.begin_repository_load(repository.clone(), project, false, None);
     let loaded = first_matching_message(task, |message| {
         matches!(message, Message::RepositoryLoaded { .. })
     })

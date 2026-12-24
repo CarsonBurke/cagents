@@ -3,7 +3,7 @@ use super::worktree_deletion::{self, Answer, Checks, Consent, Done, Failure, Sub
 use super::*;
 use crate::persistence::add_saved_owners;
 use crate::project_sessions::{
-    ProjectSessionOwnership, ProjectSessionScope, shared_project_session_scope,
+    ProjectSessionOwnership, ProjectSessionScope, project_worktrees, shared_project_session_scope,
 };
 use crate::{
     model::{ChannelId, WorktreeId},
@@ -3400,8 +3400,7 @@ fn close_sessions_in_scope(
     let mut project_sessions = project_sessions.clone();
     let scope = if let Some((project, registry)) = project {
         let projects = projects_for_session_close(&mut client, project, registry)?;
-        let scope =
-            shared_project_session_scope(worktrees, project, &projects, list_worktree_paths)?;
+        let scope = shared_project_session_scope(worktrees, project, &projects, project_worktrees)?;
         add_saved_owners(
             &mut project_sessions,
             project,
@@ -3616,13 +3615,6 @@ fn delete_branch_control<'a>(branch: &str, ticked: bool) -> Element<'a, Message>
         .into()
 }
 
-fn list_worktree_paths(repository: &Path) -> Result<Vec<PathBuf>, String> {
-    RepositoryService::system("git")
-        .list_worktrees(repository, &CancellationToken::default())
-        .map(|records| records.into_iter().map(|record| record.path).collect())
-        .map_err(|error| error.to_string())
-}
-
 fn project_session_roots(
     repository: &Path,
     kind: ProjectKind,
@@ -3632,7 +3624,7 @@ fn project_session_roots(
         return roots;
     }
     // A missing checkout must still be removable using its saved roots.
-    if let Ok(worktrees) = list_worktree_paths(repository) {
+    if let Ok(worktrees) = project_worktrees(repository) {
         for path in worktrees {
             if !roots.contains(&path) {
                 roots.push(path);

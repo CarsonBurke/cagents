@@ -11,7 +11,7 @@ use crate::{git_requirement, model::ProjectKind};
 use cagents_repository::git_read;
 pub(crate) use cagents_repository::project_location::GIT_REPOSITORY_ENVIRONMENT;
 pub use cagents_repository::project_location::{
-    GitDirectories, common_directory, git_directories, own_git_directory,
+    GitDirectories, common_directory, git_directories, own_git_directory, recorded_repository,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -24,17 +24,22 @@ pub struct ProjectLocation {
 pub type OpenProjects<'a> = &'a dyn Fn(&Path) -> Option<ProjectKind>;
 
 impl ProjectLocation {
-    /// The open project kept under exactly `folder`. One opened as a folder
-    /// that has since become a repository's main checkout is a Git project
-    /// under the key it has, unless that repository is open on its own.
+    /// The open project kept under exactly `folder`, as it is on disk now.
+    /// One opened as a folder that has since become a repository's main
+    /// checkout is a Git project under the key it has, unless that repository
+    /// is open on its own, and a folder again without its `.git`. One that
+    /// can't be told stays what it was.
     pub fn recorded(folder: PathBuf, kind: ProjectKind, open: OpenProjects) -> Self {
-        let kind = if kind == ProjectKind::Folder
-            && open(&folder.join(".git")).is_none()
-            && is_main_checkout(&folder)
-        {
-            ProjectKind::Git
-        } else {
-            kind
+        let kind = match kind {
+            ProjectKind::Folder
+                if open(&folder.join(".git")).is_none() && is_main_checkout(&folder) =>
+            {
+                ProjectKind::Git
+            }
+            ProjectKind::Git if matches!(recorded_repository(&folder), Ok(None)) => {
+                ProjectKind::Folder
+            }
+            kind => kind,
         };
         Self { key: folder, kind }
     }

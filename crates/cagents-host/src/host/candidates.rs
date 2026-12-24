@@ -822,13 +822,14 @@ impl Handle {
     }
 
     fn request_closed_diff(&self, candidate: &Candidate, metadata: &store::RowMetadata) {
+        let project = crate::project_location::common_directory(&candidate.project);
         let mut refresh = self.0.refresh.lock().unwrap_or_else(|p| p.into_inner());
         if refresh.closed_diffs.len() < 4 * usize::from(MAX_LIMIT) {
             refresh
                 .closed_diffs
                 .entry(candidate.id)
                 .or_insert_with(|| ClosedDiff {
-                    project: crate::project_location::common_directory(&candidate.project),
+                    project,
                     tips: metadata.tips.clone(),
                 });
         }
@@ -980,13 +981,14 @@ impl Handle {
     fn channel(&self, host: &SharedHost, candidate: &Candidate) -> Result<ChannelId, String> {
         let registry = agent_execution::registry(host)?;
         let reservation = self.store().candidate(candidate.id)?.channel;
-        let (open, usable) = {
+        let (open, projects, usable) = {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
             let usable = match reservation {
                 Some(id) => !registry.channel_was_deleted(id)?,
                 None => false,
             };
-            (registry.project_of_repository(&candidate.project)?, usable)
+            let open = registry.project_of_repository(&candidate.project)?;
+            (open, registry.projects()?, usable)
         };
         if open.is_none() && !candidate.project.is_dir() {
             return Err("The candidate's Git project is gone".into());
@@ -1002,20 +1004,36 @@ impl Handle {
         // This RPC returns candidate metadata, so every workspace watcher,
         // including the caller, needs the corresponding model edges.
         let edit = |edit| workspace::edit_delta(host, 0, edit).map_err(|error| error.message);
-        if open.is_none() {
-            let name = candidate
-                .project
-                .parent()
-                .and_then(Path::file_name)
-                .unwrap_or_else(|| candidate.project.as_os_str())
-                .to_string_lossy()
-                .into_owned();
+        let project = if let Some(open) = open {
+            open
+        } else {
+            // It may be open as the folder it was before Git was set up there.
+            let kept = |path: &Path| projects.iter().find(|project| project.repository == path);
+            let repository = crate::project_location::ProjectLocation {
+                key: candidate.project.clone(),
+                kind: ProjectKind::Git,
+            }
+            .among(&|path| kept(path).map(|project| project.kind))
+            .key;
+            let name = kept(&repository).map_or_else(
+                || {
+                    candidate
+                        .project
+                        .parent()
+                        .and_then(Path::file_name)
+                        .unwrap_or_else(|| candidate.project.as_os_str())
+                        .to_string_lossy()
+                        .into_owned()
+                },
+                |project| project.name.clone(),
+            );
             edit(ModelEdit::ReopenProject {
-                repository: candidate.project.clone(),
+                repository: repository.clone(),
                 name,
                 kind: ProjectKind::Git,
             })?;
-        }
+            repository
+        };
         let existing = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -1023,7 +1041,7 @@ impl Handle {
         if existing.is_none() {
             edit(ModelEdit::CreateChannel {
                 id: channel,
-                repository: open.unwrap_or_else(|| candidate.project.clone()),
+                repository: project,
                 title: candidate.title.clone(),
                 title_source: ChannelTitleSource::Manual,
                 checkout: Some(candidate.worktree.clone()),

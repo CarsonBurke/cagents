@@ -3672,11 +3672,16 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     /// The options of a read in `repository`, a checkout or the repository's
     /// Git directory.
     fn reading(&self, repository: &Path, literal_pathspecs: bool) -> CommandSpec {
-        let command = read_options(self.git_with(
+        let mut command = read_options(self.git_with(
             Some(repository),
             literal_pathspecs,
             git_read::monitor(repository),
         ));
+        // From a `.git` that is no repository, Git would go on to read the one
+        // around the folder holding it.
+        if let Some(checkout) = crate::project_location::main_checkout_of(repository) {
+            command = command.env("GIT_CEILING_DIRECTORIES", checkout);
+        }
         let bare = git_read::bare_repositories(repository);
         if self.accepts_git_directories && bare != git_read::NO_FOUND_BARE_REPOSITORY {
             // Git keeps the last value.

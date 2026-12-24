@@ -108,14 +108,14 @@ impl Cagents {
                     repository_load::RepositoryLoadError::with_cause(summary, cause)
                 })?;
                 let open = |path: &Path| repository_load::known_kind(&known, path);
-                let kind = kind.or_else(|| open(&checkout));
+                let known = open(&checkout).or(kind.filter(|kind| *kind == ProjectKind::Folder));
                 let reopened = || {
                     ProjectLocation::reopened(checkout.clone(), &open, &|path| {
                         closed_keys.contains(path)
                     })
                 };
-                let location = if kind == Some(ProjectKind::Folder) {
-                    ProjectLocation::recorded(checkout.clone(), ProjectKind::Folder, &open)
+                let location = if let Some(known) = known {
+                    ProjectLocation::recorded(checkout.clone(), known, &open)
                 } else if let Some(location) = reopened() {
                     location
                 } else {
@@ -365,21 +365,30 @@ impl Cagents {
                     .unwrap_or_else(|| loaded.project.repository.clone());
                 // Reconcile before publishing either durable records or
                 // widget IDs. Concurrent adds have independent request
-                // IDs but still describe the same repository.
-                if let Some(existing) = self.sidebar_model.projects.iter_mut().find(|project| {
-                    project.id != project_id
-                        && (project.repository == loaded.project.repository
-                            || loaded
-                                .repository
-                                .as_ref()
-                                .is_some_and(|repository| project.repository_id == repository.id)
-                            || project.worktrees.iter().any(|known| {
-                                loaded
-                                    .worktrees
-                                    .iter()
-                                    .any(|(record, _)| record.id == known.id)
-                            }))
-                }) {
+                // IDs but still describe the same repository. A project read
+                // under its own key stays on its row, even when the repository
+                // is also open under the other key it can have.
+                let on_its_row = self
+                    .sidebar_model
+                    .project(project_id)
+                    .is_some_and(|row| row.repository == loaded.project.repository);
+                if let Some(existing) =
+                    self.sidebar_model.projects.iter_mut().find(|project| {
+                        if project.id == project_id {
+                            return false;
+                        }
+                        project.repository == loaded.project.repository
+                            || !on_its_row
+                                && (loaded.repository.as_ref().is_some_and(|repository| {
+                                    project.repository_id == repository.id
+                                }) || project.worktrees.iter().any(|known| {
+                                    loaded
+                                        .worktrees
+                                        .iter()
+                                        .any(|(record, _)| record.id == known.id)
+                                }))
+                    })
+                {
                     // A load of that project which began after this
                     // one lists the repository more recently, whether
                     // it has landed yet or not, and it is also how a

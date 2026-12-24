@@ -3050,7 +3050,7 @@ fn shared_removal_scope_preserves_nested_folders_and_linked_git_worktrees() {
         std::slice::from_ref(&folder),
         &folder,
         &model.projects,
-        list_worktree_paths,
+        project_worktrees,
     )
     .unwrap();
     assert!(scope.contains(&folder.join("owned")));
@@ -3068,7 +3068,7 @@ fn shared_removal_scope_preserves_nested_folders_and_linked_git_worktrees() {
             std::slice::from_ref(&folder),
             &folder,
             &missing.projects,
-            list_worktree_paths
+            project_worktrees
         )
         .is_err()
     );

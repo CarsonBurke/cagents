@@ -33,8 +33,11 @@ pub(super) fn resolve(
         uses_repository,
         remembered,
         |project| {
-            git.remotes(project, &cancellation)
-                .map_err(|error| RunError::ContextUnavailable(error.to_string()))
+            git.remotes(
+                &crate::project_location::common_directory(project),
+                &cancellation,
+            )
+            .map_err(|error| RunError::ContextUnavailable(error.to_string()))
         },
         Path::exists,
     )

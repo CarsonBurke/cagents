@@ -6736,3 +6736,52 @@ fn a_localhost_link_in_a_device_window_opens_the_devices_port() {
         format!("Port {there} on links-test opens as port {here} on this computer.")
     );
 }
+
+/// The folder is read as what it is on the device, whatever this window or the
+/// registry had it for.
+#[test]
+fn a_device_folder_follows_its_own_repository() {
+    use crate::device_service::{Navigation, NavigationWorktree};
+    let folder = PathBuf::from("/device/around/notes");
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let project = ProjectId::new();
+    *app.sidebar_model.projects = vec![
+        SidebarProject::new(
+            project,
+            RepositoryId(project.as_uuid()),
+            "Notes".into(),
+            folder.clone(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .with_kind(ProjectKind::Folder),
+    ];
+    let plain = Navigation {
+        repository: folder.clone(),
+        worktrees: vec![NavigationWorktree {
+            path: folder.clone(),
+            ..Default::default()
+        }],
+    };
+    let mut own = plain.clone();
+    own.repository = folder.join(".git");
+    own.worktrees[0].branch = Some("refs/heads/main".into());
+    let mut around = own.clone();
+    around.repository = "/device/around/.git".into();
+    assert!(plain.is_folder() && !own.is_folder());
+    assert!(!lost_own_repository(&folder, &Ok(own.clone())));
+    assert!(lost_own_repository(&folder, &Ok(around)));
+
+    for (generation, answer, kind) in [
+        (1, &own, ProjectKind::Git),
+        (2, &plain, ProjectKind::Folder),
+        (3, &own, ProjectKind::Git),
+    ] {
+        app.repository_load.generations.insert(project, generation);
+        drop(app.device_project_loaded(project, generation, Ok(answer.clone())));
+        let row = app.sidebar_model.project(project).unwrap();
+        assert_eq!(row.kind, kind);
+        assert_eq!(row.repository, folder);
+        assert!(row.unreachable.is_none());
+    }
+}

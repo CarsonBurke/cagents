@@ -136,6 +136,23 @@ impl ProjectSessionScope {
     }
 }
 
+/// The directories whose sessions belong to the Git project kept under `key`:
+/// its repository's worktrees, or its folder once that has no `.git`.
+pub fn project_worktrees(key: &Path) -> Result<Vec<PathBuf>, String> {
+    let repository =
+        crate::project_location::recorded_repository(key).map_err(|error| error.to_string())?;
+    let Some(repository) = repository else {
+        return Ok(vec![key.to_path_buf()]);
+    };
+    crate::repository::RepositoryService::system("git")
+        .list_worktrees(
+            &repository,
+            &crate::repository::CancellationToken::default(),
+        )
+        .map(|records| records.into_iter().map(|record| record.path).collect())
+        .map_err(|error| error.to_string())
+}
+
 pub fn shared_project_session_scope(
     roots: &[PathBuf],
     repository: &Path,
@@ -157,4 +174,56 @@ pub fn shared_project_session_scope(
         }
     }
     Ok(ProjectSessionScope::new(roots.to_vec(), protected))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Closing such a project must not reach the sessions of the repository
+    /// around it.
+    #[test]
+    fn a_folder_that_lost_its_repository_owns_only_itself() {
+        let directory = tempfile::tempdir().unwrap();
+        let around = directory.path().canonicalize().unwrap();
+        let folder = around.join("notes");
+        let linked = around.join("linked");
+        std::fs::create_dir(&folder).unwrap();
+        let git = |cwd: &Path, arguments: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(arguments)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {arguments:?}: {output:?}");
+        };
+        for repository in [&around, &folder] {
+            git(repository, &["init", "--quiet"]);
+            git(
+                repository,
+                &["commit", "--quiet", "--allow-empty", "-m", "one"],
+            );
+        }
+        git(
+            &folder,
+            &["worktree", "add", "--quiet", linked.to_str().unwrap()],
+        );
+        assert_eq!(
+            project_worktrees(&folder).unwrap(),
+            [folder.clone(), linked]
+        );
+        assert_eq!(
+            project_worktrees(&around.join(".git")).unwrap(),
+            [around.as_path()]
+        );
+
+        std::fs::write(folder.join(".git/HEAD"), "broken\n").unwrap();
+        assert!(project_worktrees(&folder).is_err());
+        assert!(project_worktrees(&folder.join(".git")).is_err());
+        std::fs::remove_dir_all(folder.join(".git")).unwrap();
+        assert_eq!(project_worktrees(&folder).unwrap(), [folder.as_path()]);
+        assert!(project_worktrees(&around.join("missing")).is_err());
+    }
 }

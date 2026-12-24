@@ -718,6 +718,22 @@ impl Cagents {
         };
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
+                // A folder whose `.git` just went must not get a worktree of
+                // the repository around it.
+                let has_repository =
+                    match crate::project_location::recorded_repository(&input.repository) {
+                        Ok(Some(_)) => true,
+                        // A linked worktree's or another checkout's.
+                        Ok(None) => {
+                            crate::project_location::git_directories(&input.repository).is_some()
+                        }
+                        Err(_) => false,
+                    };
+                if !crate::device::is_remote() && !has_repository {
+                    return Err(WorktreeInputError::general(
+                        "This project has no Git repository to add a worktree to.".to_owned(),
+                    ));
+                }
                 pull_request_review::checkout::resolve_request(
                     &input,
                     draft.pr_checkout.as_ref().map(|origin| &origin.consent),

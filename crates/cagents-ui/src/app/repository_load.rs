@@ -98,7 +98,7 @@ pub(super) fn finish_repository_load_failure(
 }
 
 /// The kind of the project known under `path`: Git once anything says so, as
-/// a Git project never becomes a folder again.
+/// the shared registry never forgets it. What is on disk decides the rest.
 pub(super) fn known_kind(known: &[(PathBuf, ProjectKind)], path: &Path) -> Option<ProjectKind> {
     known
         .iter()
@@ -127,28 +127,20 @@ pub(super) fn load_known_project(
             kind,
         )
     };
-    let directory = path.canonicalize().ok();
-    let kind = [kind, directory.as_deref().and_then(open)]
-        .into_iter()
-        .flatten()
-        .min_by_key(|kind| *kind != ProjectKind::Git);
-    if kind == Some(ProjectKind::Folder)
-        && let Some(directory) = directory
-        && let ProjectLocation {
-            key,
-            kind: ProjectKind::Git,
-        } = ProjectLocation::recorded(directory, ProjectKind::Folder, &open)
+    if let Ok(folder) = path.canonicalize()
+        && let Some(known) = open(&folder).or(kind.filter(|kind| *kind == ProjectKind::Folder))
     {
-        return match load(Some(ProjectKind::Git)) {
-            Ok(mut loaded) => {
-                loaded.project.repository = key;
-                Ok(loaded)
-            }
+        let location = ProjectLocation::recorded(folder, known, &open);
+        if location.kind == ProjectKind::Folder {
+            return load(Some(ProjectKind::Folder));
+        }
+        return match load_recorded_repository(&location.key, || load(Some(ProjectKind::Git))) {
             // The folder is still readable as what it was.
-            Err(error) => {
+            Err(error) if kind == Some(ProjectKind::Folder) => {
                 tracing::debug!(%error, "a folder's new repository could not be read");
                 load(Some(ProjectKind::Folder))
             }
+            read => read,
         };
     }
     let mut loaded = load(kind)?;
@@ -157,6 +149,36 @@ pub(super) fn load_known_project(
         kind: loaded.project.kind,
     };
     loaded.project.repository = location.among(&open).key;
+    Ok(loaded)
+}
+
+/// The read of the Git project kept under `key`, which fails rather than
+/// answer with a repository around it.
+fn load_recorded_repository(
+    key: &Path,
+    load: impl FnOnce() -> Result<LoadedRepository, String>,
+) -> Result<LoadedRepository, String> {
+    let unreadable = |cause: &dyn std::fmt::Display| {
+        tracing::debug!(path = %key.display(), %cause, "a project's own repository could not be read");
+        format!(
+            "Could not read Git metadata for the checkout at {}",
+            display_path(crate::workspace_model::primary_checkout(key))
+        )
+    };
+    let repository = crate::project_location::recorded_repository(key)
+        .map_err(|error| unreadable(&error))?
+        .ok_or_else(|| unreadable(&"it has no .git of its own"))?;
+    let mut loaded = load()?;
+    match &loaded.repository {
+        Some(read) if read.common_dir == repository => {}
+        read => {
+            return Err(unreadable(&format!(
+                "Git answered with {:?}",
+                read.as_ref().map(|read| &read.common_dir)
+            )));
+        }
+    }
+    loaded.project.repository = key.to_path_buf();
     Ok(loaded)
 }
 

@@ -1241,7 +1241,7 @@ impl Cagents {
         }
         tasks.push(self.refresh_shown_pull_requests(regained_focus, now));
         if regained_focus {
-            tasks.push(self.look_for_new_repositories());
+            tasks.push(self.check_project_folders());
         }
         let projects = &self.sidebar_model.projects;
         self.refresh_ui

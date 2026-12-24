@@ -169,6 +169,9 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
         cancellation,
     } = input;
     let full = full || previous.is_none();
+    let repository = &*crate::project_location::recorded_repository(repository)
+        .map_err(text)?
+        .ok_or_else(|| format!("{} has no Git repository", repository.display()))?;
 
     // The worktree list moves only with Git's worktree bookkeeping, which
     // the watcher reports as a topology change, as it does when it cannot
@@ -773,7 +776,7 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
         let empty = BTreeSet::new();
         let refresh = git_watch::Project::refresh_plan(
             id,
-            crate::project_location::common_directory(repository),
+            repository.to_path_buf(),
             &checkouts,
             unavailable,
             cancellation,
@@ -1030,6 +1033,47 @@ mod tests {
             linked: linked.canonicalize().unwrap(),
             _directory: directory,
         }
+    }
+
+    fn scan_key(key: &Path) -> Result<Local, String> {
+        scan(Input {
+            id: ProjectId::new(),
+            repository: key,
+            previous: None,
+            change: &git_watch::Change::default(),
+            full: true,
+            in_use: &BTreeSet::new(),
+            hints: &ForgeHints::default(),
+            now_unix_ms: crate::chat::now_ms().unwrap(),
+            cancellation: &CancellationToken::new(),
+        })
+    }
+
+    /// A folder keeps its key when Git is set up in it.
+    #[test]
+    fn a_folder_key_is_scanned_as_its_own_repository_only() {
+        let fixture = fixture();
+        let under_git = scan_key(&fixture.root.join(".git")).unwrap();
+        let under_folder = scan_key(&fixture.root).unwrap();
+        let paths = |local: &Local| {
+            local
+                .worktrees
+                .iter()
+                .map(|worktree| (worktree.path.clone(), worktree.branch.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(paths(&under_folder), paths(&under_git));
+        assert_eq!(under_folder.branch_names, under_git.branch_names);
+        assert!(under_folder.plan_error.is_none());
+
+        let notes = fixture.root.join("notes");
+        std::fs::create_dir(&notes).unwrap();
+        git(&notes, &["init", "-q"]);
+        assert_eq!(scan_key(&notes).unwrap().worktrees.len(), 1);
+        std::fs::write(notes.join(".git/HEAD"), "broken\n").unwrap();
+        assert!(scan_key(&notes).is_err());
+        std::fs::remove_dir_all(notes.join(".git")).unwrap();
+        assert!(scan_key(&notes).is_err());
     }
 
     fn run(fixture: &Fixture, previous: Option<&Local>, change: &git_watch::Change) -> Local {

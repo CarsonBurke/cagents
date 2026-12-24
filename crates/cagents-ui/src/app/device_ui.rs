@@ -713,31 +713,51 @@ async fn read_device_project(
     budget: Duration,
     cancellation: &CancellationToken,
 ) -> Result<crate::device_service::Navigation, ReadFailure> {
-    read_with_retry(cancellation, LOST_READ_FIRST_RETRY, budget, || {
-        read_device_checkouts(
+    let ask = |directory, kind| async move {
+        let operation = Operation::ProjectNavigation {
+            repository: directory,
+            kind,
+        };
+        match tokio::task::spawn_blocking(move || crate::device_service::request_read(operation))
+            .await
+            .map_err(|error| ReadFailure::Failed(error.to_string()))??
+        {
+            Reply::ProjectNavigation(navigation) => Ok(navigation),
+            _ => Err(ReadFailure::Failed(
+                "Unexpected project navigation reply".into(),
+            )),
+        }
+    };
+    read_with_retry(cancellation, LOST_READ_FIRST_RETRY, budget, || async {
+        let read = read_device_checkouts(
             &repository,
             checkout_hint.as_deref(),
             &saved_checkouts,
-            |directory| async move {
-                let operation = Operation::ProjectNavigation {
-                    repository: directory,
-                    kind,
-                };
-                match tokio::task::spawn_blocking(move || {
-                    crate::device_service::request_read(operation)
-                })
-                .await
-                .map_err(|error| ReadFailure::Failed(error.to_string()))??
-                {
-                    Reply::ProjectNavigation(navigation) => Ok(navigation),
-                    _ => Err(ReadFailure::Failed(
-                        "Unexpected project navigation reply".into(),
-                    )),
-                }
-            },
+            |directory| ask(directory, kind),
         )
+        .await;
+        if kind == ProjectKind::Git && lost_own_repository(&repository, &read) {
+            ask(repository.clone(), ProjectKind::Folder).await
+        } else {
+            read
+        }
     })
     .await
+}
+
+/// Whether a device's answer means that the folder a Git project is kept under
+/// has no repository of its own any more: Git found none there, or one that
+/// isn't this project's.
+fn lost_own_repository(
+    key: &Path,
+    read: &Result<crate::device_service::Navigation, ReadFailure>,
+) -> bool {
+    crate::project_location::main_checkout_of(key).is_none()
+        && match read {
+            Ok(navigation) => navigation.repository != key && !navigation.is_of_checkout(key),
+            Err(ReadFailure::Failed(reason)) => reason.contains("not a git repository"),
+            Err(ReadFailure::Disconnected { .. }) => false,
+        }
 }
 
 async fn read_device_checkouts<
@@ -1152,8 +1172,11 @@ impl Cagents {
                 .workspace_model
                 .project(&navigation.repository)
                 .is_none();
+        let becomes_folder = project.kind == ProjectKind::Git && navigation.is_folder();
         if becomes_git {
             project.kind = ProjectKind::Git;
+        } else if becomes_folder {
+            project.kind = ProjectKind::Folder;
         } else if project.kind == ProjectKind::Folder {
             // Its repository is open as a project of its own, which lists them.
             navigation.worktrees.truncate(1);
@@ -1215,7 +1238,7 @@ impl Cagents {
             .collect();
         project.unreachable = None;
         let asked = std::mem::take(&mut project.reloading);
-        if name.is_some() || becomes_git {
+        if name.is_some() || becomes_git || becomes_folder {
             if let Some(name) = name {
                 project.set_name(name);
             }
@@ -1231,9 +1254,10 @@ impl Cagents {
             }
             let shared = &self.workspace_model;
             if !shared.closed_projects.contains(&project.repository)
-                && shared
-                    .project(&project.repository)
-                    .is_none_or(|held| held.name != project.name || held.kind != project.kind)
+                && shared.project(&project.repository).is_none_or(|held| {
+                    held.name != project.name
+                        || held.kind == ProjectKind::Folder && project.kind == ProjectKind::Git
+                })
             {
                 self.publish_loaded_workspace_project(project_id);
             }

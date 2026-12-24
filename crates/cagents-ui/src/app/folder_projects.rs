@@ -1,9 +1,9 @@
-//! Projects opened as plain folders, noticed when Git is set up in them. The
-//! project keeps its key, and so its channels, panes and place; reading it
-//! again is what makes it a Git project.
+//! Projects opened as plain folders, noticed when Git is set up in them or
+//! removed again. The project keeps its key, and so its channels, panes and
+//! place; reading it again is what makes it a Git project or a folder.
 use super::*;
 
-/// How long after a `.git` appears it is read. Git creates the directory
+/// How long after a `.git` appears or goes the folder is read. Git creates the directory
 /// before what makes it a repository, and a slow disk or a clone can take
 /// longer, so it is read once more.
 const SETTLE: [Duration; 2] = [Duration::from_millis(300), Duration::from_secs(3)];
@@ -24,82 +24,93 @@ impl Cagents {
             .collect()
     }
 
-    /// The open folders on this computer.
-    fn local_folders(&self) -> impl Iterator<Item = (ProjectId, &PathBuf)> {
-        self.sidebar_model
-            .projects
-            .iter()
-            .filter(|project| {
-                !crate::device::is_remote()
-                    && project.kind == ProjectKind::Folder
-                    && !self.project_ui.closed.contains(&project.repository)
-                    && !self.project_elsewhere(project.id)
-            })
-            .map(|project| (project.id, &project.repository))
+    /// The open projects on this computer kept under a folder's path, whether
+    /// or not that has a repository now.
+    fn local_folders(&self) -> impl Iterator<Item = &SidebarProject> {
+        self.sidebar_model.projects.iter().filter(|project| {
+            !crate::device::is_remote()
+                && (project.kind == ProjectKind::Folder
+                    || crate::project_location::main_checkout_of(&project.repository).is_none())
+                && !self.project_ui.closed.contains(&project.repository)
+                && !self.project_elsewhere(project.id)
+        })
     }
 
     pub(super) fn folder_subscription(&self) -> Subscription<Message> {
         let folders = self
             .local_folders()
-            .map(|(_, folder)| folder.clone())
+            .map(|project| project.repository.clone())
             .collect::<std::collections::BTreeSet<_>>();
         if folders.is_empty() {
             return Subscription::none();
         }
-        Subscription::run_with(folders, watch).map(|()| Message::GitUi(git_ui::Action::GitAppeared))
+        Subscription::run_with(folders, watch)
+            .map(|()| Message::GitUi(git_ui::Action::FolderGitChanged))
     }
 
-    /// Checks the open folders for a repository of their own, off the UI
-    /// thread. Folders without a `.git` cost one look at the disk each.
-    pub(super) fn look_for_new_repositories(&self) -> Task<Message> {
+    /// Checks which open folders gained or lost a repository of their own, off
+    /// the UI thread. Folders without a `.git` cost one look at the disk each.
+    pub(super) fn check_project_folders(&self) -> Task<Message> {
         let known = self.known_projects();
         let folders = self
             .local_folders()
-            .map(|(id, folder)| (id, folder.clone()))
+            .map(|project| {
+                (
+                    project.id,
+                    project.repository.clone(),
+                    project.kind,
+                    project.unreachable.is_some(),
+                )
+            })
             .collect::<Vec<_>>();
         if folders.is_empty() {
             return Task::none();
         }
         cosmic::task::future(async move {
-            let found = tokio::task::spawn_blocking(move || {
+            let changed = tokio::task::spawn_blocking(move || {
                 let open = |path: &Path| repository_load::known_kind(&known, path);
                 folders
                     .into_iter()
-                    .filter(|(_, folder)| {
+                    .filter(|(_, folder, kind, unreachable)| {
                         crate::project_location::ProjectLocation::recorded(
                             folder.clone(),
-                            ProjectKind::Folder,
+                            *kind,
                             &open,
                         )
                         .kind
-                            == ProjectKind::Git
+                            != *kind
+                            || *unreachable
+                                && crate::project_location::recorded_repository(folder).is_ok()
                     })
+                    .map(|(id, folder, ..)| (id, folder))
                     .collect()
             })
             .await
             .unwrap_or_default();
-            Message::GitUi(git_ui::Action::RepositoriesFound(found))
+            Message::GitUi(git_ui::Action::FoldersChanged(changed))
         })
     }
 
-    pub(super) fn read_new_repositories(
+    pub(super) fn read_changed_folders(
         &mut self,
-        found: Vec<(ProjectId, PathBuf)>,
+        changed: Vec<(ProjectId, PathBuf)>,
     ) -> Task<Message> {
-        let found = found
+        let changed = changed
             .into_iter()
             .filter(|(id, folder)| {
                 self.local_folders()
-                    .any(|(open, path)| open == *id && path == folder)
+                    .any(|project| project.id == *id && project.repository == *folder)
             })
             .collect::<Vec<_>>();
-        Task::batch(found.into_iter().map(|(id, folder)| {
-            self.begin_repository_load(folder, id, false, Some(ProjectKind::Folder))
-        }))
+        Task::batch(
+            changed
+                .into_iter()
+                .map(|(id, folder)| self.begin_repository_load(folder, id, false, None)),
+        )
     }
 }
 
-/// Says when a `.git` appears directly inside one of `folders`.
+/// Says when a `.git` appears directly inside one of `folders`, or goes.
 fn watch(
     folders: &std::collections::BTreeSet<PathBuf>,
 ) -> Pin<Box<dyn iced::futures::Stream<Item = ()> + Send>> {
@@ -107,7 +118,7 @@ fn watch(
 
     let folders = folders.clone();
     Box::pin(cosmic::iced::stream::channel(1, async move |mut output| {
-        let (appeared, receiver) = async_channel::bounded(1);
+        let (changed, receiver) = async_channel::bounded(1);
         let watcher = tokio::task::spawn_blocking(move || {
             let mut watcher = cagents::path_watch::PathWatcher::new(
                 move |event: notify::Result<notify::Event>| {
@@ -117,11 +128,13 @@ fn watch(
                             .iter()
                             .any(|path| path.file_name().is_some_and(|name| name == ".git"))
                     }) {
-                        let _ = appeared.try_send(());
+                        let _ = changed.try_send(());
                     }
                 },
                 notify::Config::default().with_event_kinds(
-                    notify::EventKindMask::CREATE.union(notify::EventKindMask::MODIFY_NAME),
+                    notify::EventKindMask::CREATE
+                        .union(notify::EventKindMask::MODIFY_NAME)
+                        .union(notify::EventKindMask::REMOVE),
                 ),
             )?;
             for folder in &folders {
@@ -145,7 +158,7 @@ fn watch(
                 return;
             }
         };
-        // One set up just before the watch was armed raised no event.
+        // A change just before the watch was armed raised no event.
         if output.send(()).await.is_err() {
             return;
         }
@@ -206,6 +219,15 @@ mod tests {
         land(app, task);
     }
 
+    fn row_name(app: &Cagents, project: ProjectId) -> String {
+        app.sidebar_model.project(project).unwrap().name.clone()
+    }
+
+    fn follow(app: &mut Cagents, changed: Vec<(ProjectId, PathBuf)>) {
+        let task = app.update(Message::GitUi(git_ui::Action::FoldersChanged(changed)));
+        land(app, task);
+    }
+
     fn land(app: &mut Cagents, task: Task<Message>) {
         let loaded = first_matching_message(task, |message| {
             matches!(message, Message::RepositoryLoaded { .. })
@@ -215,8 +237,8 @@ mod tests {
     }
 
     fn found(app: &Cagents) -> Vec<(ProjectId, PathBuf)> {
-        let Some(Message::GitUi(git_ui::Action::RepositoriesFound(found))) =
-            first_matching_message(app.look_for_new_repositories(), |_| true)
+        let Some(Message::GitUi(git_ui::Action::FoldersChanged(found))) =
+            first_matching_message(app.check_project_folders(), |_| true)
         else {
             panic!("the open folders were checked");
         };
@@ -273,10 +295,7 @@ mod tests {
         init(&folder);
         let repositories = found(&app);
         assert_eq!(repositories, [(project, folder.clone())]);
-        let task = app.update(Message::GitUi(git_ui::Action::RepositoriesFound(
-            repositories,
-        )));
-        land(&mut app, task);
+        follow(&mut app, repositories);
 
         assert_eq!(held(&app), before);
         let row = app.sidebar_model.project(project).unwrap();
@@ -296,30 +315,112 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(opened, [(folder.clone(), ProjectKind::Git)]);
-        assert!(found(&app).is_empty(), "it is no longer an open folder");
+        assert!(found(&app).is_empty(), "the row follows the disk");
 
+        // As the registry has it from here on, whatever the folder does.
+        let mut shared = (*app.workspace_model).clone();
+        shared.projects.push(crate::workspace_model::ModelProject {
+            repository: folder.clone(),
+            name: row_name(&app, project),
+            kind: ProjectKind::Git,
+            ordinal: 1,
+        });
+        app.workspace_model = shared.into();
         std::fs::remove_dir_all(folder.join(".git")).unwrap();
-        read(&mut app, folder.clone(), project);
+        let changed = found(&app);
+        assert_eq!(changed, [(project, folder.clone())]);
+        follow(&mut app, changed);
         assert_eq!(held(&app), before, "losing the repository loses no work");
-        assert_eq!(
-            app.sidebar_model.project(project).unwrap().kind,
-            ProjectKind::Git
-        );
-        init(&folder);
-        read(&mut app, folder, project);
+        let row = app.sidebar_model.project(project).unwrap();
+        assert_eq!(row.kind, ProjectKind::Folder);
+        assert!(row.unreachable.is_none());
+        assert!(app.active_folder_scope());
+        assert!(found(&app).is_empty());
         assert!(
-            app.sidebar_model
-                .project(project)
-                .unwrap()
-                .unreachable
-                .is_none()
+            std::iter::from_fn(|| published.try_recv().ok())
+                .all(|edit| !matches!(edit, ModelEdit::OpenProject { .. })),
+            "windows that see the folder at different times don't answer each other"
         );
+
+        init(&folder);
+        let changed = found(&app);
+        follow(&mut app, changed);
+        assert_eq!(held(&app), before);
+        let row = app.sidebar_model.project(project).unwrap();
+        assert_eq!(row.kind, ProjectKind::Git);
         assert!(
             app.durable
                 .channels
                 .iter()
                 .any(|known| known.id == channel && known.project_id == project)
         );
+    }
+
+    /// Git looks for a repository above a folder that has none.
+    #[test]
+    fn a_project_is_never_read_as_the_repository_around_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let folder = root.join("notes");
+        let (mut app, project, _) = window(&root);
+        init(&root);
+        read(&mut app, root.clone(), ProjectId::new());
+        init(&folder);
+        read(&mut app, folder.clone(), project);
+        assert_eq!(app.sidebar_model.projects.len(), 4);
+        let row = |app: &Cagents| {
+            let row = app.sidebar_model.project(project).unwrap();
+            assert_eq!(row.repository, folder);
+            assert!(row.worktrees.iter().all(|tree| tree.path == folder));
+            (row.kind, row.unreachable.is_some())
+        };
+        assert_eq!(row(&app), (ProjectKind::Git, false));
+
+        std::fs::remove_file(folder.join(".git/HEAD")).unwrap();
+        read(&mut app, folder.clone(), project);
+        assert_eq!(row(&app), (ProjectKind::Git, true));
+        std::fs::remove_dir_all(folder.join(".git")).unwrap();
+        let changed = found(&app);
+        assert_eq!(changed, [(project, folder.clone())]);
+        follow(&mut app, changed);
+        assert_eq!(row(&app), (ProjectKind::Folder, false));
+        let around = app
+            .sidebar_model
+            .projects
+            .iter()
+            .find(|row| row.repository == root.join(".git"))
+            .unwrap();
+        assert_eq!(around.worktrees.len(), 1);
+    }
+
+    /// Older builds sharing the registry could open the repository as well.
+    #[test]
+    fn a_project_open_under_both_keys_is_read_on_each_row() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let folder = root.join("notes");
+        let (mut app, project, _) = window(&root);
+        init(&folder);
+        read(&mut app, folder.clone(), project);
+        let mut other = app.sidebar_model.project(project).unwrap().clone();
+        other.id = ProjectId::new();
+        other.repository = folder.join(".git");
+        let other_id = other.id;
+        app.sidebar_model.projects.push(other);
+
+        let output = std::process::Command::new("git")
+            .args(["symbolic-ref", "HEAD", "refs/heads/later"])
+            .current_dir(&folder)
+            .status()
+            .unwrap();
+        assert!(output.success());
+        for (id, key) in [(project, folder.clone()), (other_id, folder.join(".git"))] {
+            read(&mut app, key.clone(), id);
+            let row = app.sidebar_model.project(id).unwrap();
+            assert_eq!(row.repository, key);
+            assert_eq!(row.worktrees[0].branch.as_deref(), Some("later"));
+        }
+        assert_eq!(app.sidebar_model.projects.len(), 4);
     }
 
     /// As at the start of a window, which reads each project it held.
@@ -396,6 +497,12 @@ mod tests {
                 init(&folder);
                 assert_eq!(next().await, Ok(Some(())));
                 assert!(crate::project_location::is_main_checkout(&folder));
+                while tokio::time::timeout(SETTLE[1] * 2, events.next())
+                    .await
+                    .is_ok()
+                {}
+                std::fs::remove_dir_all(folder.join(".git")).unwrap();
+                assert_eq!(next().await, Ok(Some(())));
             });
     }
 }

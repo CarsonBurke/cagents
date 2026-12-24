@@ -75,7 +75,7 @@ pub fn bare_repositories(directory: &Path) -> &'static str {
 
 /// Whether Git started in `directory` takes the directory itself for a Git
 /// directory. Git looks for `.git` first.
-fn is_git_directory(directory: &Path) -> bool {
+pub(crate) fn is_git_directory(directory: &Path) -> bool {
     let has = |name| fs::symlink_metadata(directory.join(name)).is_ok();
     has("HEAD") && !has(".git") && (has("commondir") || (has("objects") && has("refs")))
 }
