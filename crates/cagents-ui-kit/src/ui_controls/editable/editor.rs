@@ -595,12 +595,25 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
-        self.inner.operate(
-            &mut tree.children[0],
-            editor_layout(layout),
-            renderer,
-            operation,
-        );
+        if self.on_action.is_some() {
+            self.inner.operate(
+                &mut tree.children[0],
+                editor_layout(layout),
+                renderer,
+                operation,
+            );
+        } else {
+            operation.focusable(
+                self.id.as_ref(),
+                editor_layout(layout).bounds(),
+                &mut Lender {
+                    editor: tree.children[0]
+                        .state
+                        .downcast_mut::<text_editor::State<PlainText>>(),
+                    lent: &tree.state.downcast_ref::<EditorState>().lent_focus,
+                },
+            );
+        }
         if !self.read_only {
             operation.custom(
                 self.id.as_ref(),
@@ -1014,6 +1027,27 @@ fn accessible_char_to_raw_byte(
     }
     let extra = character_index - body_chars;
     position_to_byte(ending, extra).map(|offset| raw.len() + offset)
+}
+
+/// A disabled editor as a focus operation meets it. One that moves the
+/// keyboard to another control, such as a shortcut to another pane, ends the
+/// loan of its focus: taking it back would put the keyboard in two places.
+struct Lender<'a> {
+    editor: &'a mut text_editor::State<PlainText>,
+    lent: &'a Cell<bool>,
+}
+
+impl cosmic::iced::advanced::widget::operation::Focusable for Lender<'_> {
+    fn is_focused(&self) -> bool {
+        self.editor.is_focused()
+    }
+    fn focus(&mut self) {
+        cosmic::iced::advanced::widget::operation::Focusable::focus(self.editor);
+    }
+    fn unfocus(&mut self) {
+        self.editor.clear_focus();
+        self.lent.set(false);
+    }
 }
 
 impl<Message> TextEditor<'_, Message> {
@@ -1581,5 +1615,34 @@ mod tests {
             !focused(&tree),
             "a click elsewhere keeps the focus where it went"
         );
+
+        // So has one whose shortcut took the keyboard to another control.
+        for (target, returns) in [(id.clone(), true), (Id::new("test.form.other"), false)] {
+            let mut enabled = TextEditor::new("Message", &content)
+                .id(id.clone())
+                .on_action(Message::Edit);
+            enabled.operate(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &mut focusable::focus(id.clone()),
+            );
+            let mut disabled = TextEditor::new("Message", &content)
+                .id(id.clone())
+                .read_only();
+            step(&mut disabled, &mut tree, &redraw);
+            disabled.operate(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &mut focusable::focus(target),
+            );
+            assert!(!focused(&tree));
+            let mut enabled = TextEditor::new("Message", &content)
+                .id(id.clone())
+                .on_action(Message::Edit);
+            step(&mut enabled, &mut tree, &redraw);
+            assert_eq!(focused(&tree), returns);
+        }
     }
 }
