@@ -3215,7 +3215,12 @@ impl State {
             return None;
         }
         if let Some((_, pending)) = self.pending {
-            if !pending.background_read() || matches!(action, Action::Tick) {
+            // Another automation may be chosen while one is read to be shown.
+            let chooses_another = matches!(
+                (&action, pending),
+                (Action::Select(chosen), Pending::Show { id }) if *chosen != id
+            );
+            if !(pending.background_read() || chooses_another) || matches!(action, Action::Tick) {
                 return None;
             }
             // User input owns the next request. Its sequence (or no pending
@@ -4261,7 +4266,11 @@ impl State {
                     let proposal_entries = listing.len();
                     let rows = self.automation_rows(calendar);
                     if !rows.is_empty() {
-                        listing.push(rows::automations(rows, self.current_row(), busy));
+                        listing.push(rows::automations(
+                            rows,
+                            self.current_row(),
+                            busy && self.opening().is_none(),
+                        ));
                     }
                     if listing.len() == proposal_entries
                         && (!self.rows.is_empty()
