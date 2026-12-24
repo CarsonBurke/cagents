@@ -133,8 +133,10 @@ impl Server {
             .as_ref()
             .is_some_and(|recognizer| recognizer.has_delivery_lookup());
         let environment = crate::terminal_ipc::ChatExecutionEnvironment(spec.environment.clone());
-        let initial = spec_and_adapter.1.initialize()?;
-        let mut initial = initial;
+        let mut initial = spec_and_adapter.1.initialize()?;
+        initial
+            .events
+            .extend(startup.opening.map(chat::Event::Item));
         let mut store = super::super::super::preflight(spec, &mut initial)?;
         let journal = Arc::new(Mutex::new(Journal::open(store.retained_directory()?)?));
         let changed = Arc::new(std::sync::atomic::AtomicU64::new(1));
@@ -397,7 +399,7 @@ impl Server {
         let busy = state.busy;
         let waiting = state.waiting;
         let usage = state.usage.clone();
-        let requests = state.requests.clone();
+        let requests = state.open_requests().to_vec();
         let request_readings = state.request_readings.clone();
         let active_model = state.active_model.clone();
         let active_model_revision = state.active_model_revision;

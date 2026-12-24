@@ -3510,8 +3510,34 @@ fn the_picker_looks_in_its_project_until_told_to_look_wider() {
     assert_eq!(app.resume_ui.counts, [0, 0, 0]);
 }
 
+/// Resuming a chat another window has open is refused, so its row says where
+/// it is rather than that resuming switches to it.
+#[test]
+fn a_chat_open_in_another_window_is_not_offered_as_open_here() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.resume_ui.open = true;
+    let generation = app.resume_ui.generation;
+    let mut entry = saved(directory.path());
+    entry.open = true;
+    let card = entry.card;
+    list(&mut app, generation, vec![entry]);
+    let row = app.resume_ui.selected_row().unwrap();
+    assert!(row.open && row.elsewhere);
+
+    let _ = app.update_resume(Action::Resume(card));
+    assert!(app.durable.cards.is_empty());
+    assert!(
+        app.resume_ui
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("open outside this window"))
+    );
+}
+
 /// A word in the title ranks above the same word elsewhere in the
-/// conversation, which ranks above a loose match of the title.
+/// conversation, which ranks above a loose match of the title. Chats that
+/// match alike are listed newest first, wherever in the title the word is.
 #[test]
 fn search_ranks_the_title_over_what_was_said_over_a_loose_match() {
     let directory = tempfile::tempdir().unwrap();
@@ -3539,9 +3565,13 @@ fn search_ranks_the_title_over_what_was_said_over_a_loose_match() {
     };
     assert_eq!(
         titles(&rows, "parser"),
-        ["Parser recovery", "Rename the parser", "Sweep warnings"]
+        ["Rename the parser", "Parser recovery", "Sweep warnings"]
     );
-    assert_eq!(titles(&rows, "prt rwrt"), ["Port a rewrite"]);
+    assert_eq!(titles(&rows, "rwrt"), ["Port a rewrite"]);
+    assert!(
+        titles(&rows, "prt rwrt").is_empty(),
+        "the letters of several words are in most long titles"
+    );
     assert_eq!(titles(&rows, "empty parser"), ["Sweep warnings"]);
     assert_eq!(
         titles(&rows, "").len(),

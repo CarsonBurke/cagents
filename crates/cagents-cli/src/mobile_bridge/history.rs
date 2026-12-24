@@ -456,20 +456,7 @@ pub fn reopen(control: &mut ControlClient, session: TerminalId) -> Result<Done, 
 /// before the conversation is looked for: by now its catalog may call it
 /// something else, or not list it at all, and neither says whether it started.
 fn earlier(control: &mut ControlClient, resume: &Resume) -> Result<Option<Accepted>, api::Error> {
-    let key = resume.idempotency_key.clone();
-    let earlier = match control
-        .agent(Authority::default(), Operation::Submitted(key))
-        .map_err(not_done)?
-    {
-        Reply::Submitted(earlier) => earlier,
-        _ => {
-            return Err(error(
-                api::ErrorCode::Unavailable,
-                "Couldn't find out whether the chat was gone on with already.",
-            ));
-        }
-    };
-    let Some(earlier) = earlier else {
+    let Some(earlier) = work::earlier(control, &resume.idempotency_key)? else {
         return Ok(None);
     };
     let same = earlier.request.prompt == resume.prompt

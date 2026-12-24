@@ -277,26 +277,33 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$fixture/codex.stderr"
         .into(),
         unset_environment: Default::default(),
     };
-    let terminal_id = TerminalId::new();
-    client
-        .request(ClientRequest::Spawn {
-            session: TerminalDescriptor::relaunchable(terminal_id, command("/bin/cat"), None)
-                .session,
-            options: TerminalSpawnOptions::default(),
-        })
-        .unwrap();
-    let counted: RemovalPlan = serde_json::from_value(client.lifecycle(plan).unwrap()).unwrap();
-    assert_eq!(counted.conversations, 3);
-    let held = client.lifecycle(move_and_archive.clone()).unwrap_err();
-    assert!(
-        held.retryable && held.message.contains("account home"),
-        "{held:?}"
-    );
-    assert!(!target_transcript.exists());
-    assert!(!source_home.join("logged-out").exists());
-    client
-        .request(ClientRequest::ShutdownTerminal { terminal_id })
-        .unwrap();
+    // What is open on either account has to be closed first.
+    for home in [&source_home, &target_home] {
+        let mut recipe = command("/bin/cat");
+        recipe
+            .environment
+            .insert("CODEX_HOME".into(), home.display().to_string());
+        let terminal_id = TerminalId::new();
+        client
+            .request(ClientRequest::Spawn {
+                session: TerminalDescriptor::relaunchable(terminal_id, recipe, None).session,
+                options: TerminalSpawnOptions::default(),
+            })
+            .unwrap();
+        let counted: RemovalPlan =
+            serde_json::from_value(client.lifecycle(plan.clone()).unwrap()).unwrap();
+        assert_eq!(counted.conversations, 3);
+        let held = client.lifecycle(move_and_archive.clone()).unwrap_err();
+        assert!(
+            held.retryable && held.message.contains("open terminal"),
+            "{held:?}"
+        );
+        assert!(!target_transcript.exists());
+        assert!(!source_home.join("logged-out").exists());
+        client
+            .request(ClientRequest::ShutdownTerminal { terminal_id })
+            .unwrap();
+    }
 
     let mut recipe = command(codex.to_str().unwrap());
     recipe.arguments = vec![

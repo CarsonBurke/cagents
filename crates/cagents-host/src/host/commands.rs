@@ -4,8 +4,8 @@
 use crate::{
     agent_execution::{self as execution, Authority, Destination, Origin, Submit},
     commands::{
-        Change, Definition, ProposalState, Request, Response, RunError, RunOutcome, RunRequest,
-        Session,
+        Accepts, Change, Definition, ProposalState, Request, Response, RunError, RunOutcome,
+        RunRequest, Session, Subject, SubjectKind,
     },
     github_identity::GitHubRepoKey,
     host::{
@@ -220,6 +220,7 @@ pub(super) struct Prepared {
     origin: Origin,
     definition: Definition,
     target: context::Target,
+    name: Option<String>,
     prompt: String,
     remembered: Option<GitHubRepoKey>,
 }
@@ -275,7 +276,7 @@ pub(super) fn prepare(
         (command.definition, projects, existing_project)
     };
 
-    let target = context::resolve(
+    let mut target = context::resolve(
         &projects,
         request,
         existing_project.as_deref(),
@@ -287,7 +288,6 @@ pub(super) fn prepare(
                 .command_project_default(repo)
         },
     )?;
-    let project = &target.project.repository;
     if caller(host, authority)?.0 != origin {
         return Err(RunError::PermissionDenied(
             "The command caller changed while resolving its project".into(),
@@ -296,45 +296,111 @@ pub(super) fn prepare(
     if let Some(outcome) = registry
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .in_progress_command_run(&origin, request, project, target.subject.as_ref())?
+        .in_progress_command_run(&origin, request, target.place(), target.subject.as_ref())?
     {
         return Ok(Preparation::Done(Response::Run(Box::new(outcome))));
     }
 
     let context = target.subject.as_ref().map(context::fetch).transpose()?;
+    if request.agent.is_none()
+        && definition.accepts == Accepts::PullRequest
+        && let Some(branch) = context
+            .as_ref()
+            .filter(|context| context.own_branch)
+            .and_then(|context| context.text.branch.as_deref())
+    {
+        target.follow_branch(branch);
+    }
+    let launch = launch_target(&target);
     let prompt = definition
         .render_prompt(
             target.subject.as_ref(),
             target.repository.as_ref(),
-            crate::workspace_model::primary_checkout(project),
+            &launch.directory,
             request.input.as_deref(),
-            context.as_ref(),
+            context.as_ref().map(|context| &context.text),
         )
         .map_err(RunError::InvalidRequest)?;
     if request.agent.is_none() && request.account.is_none() {
         let ceiling =
             agent_execution::caller_ceiling(host, authority).map_err(RunError::PermissionDenied)?;
-        accounts::refresh(host, &definition, &launch_target(project), ceiling.as_ref())?;
+        accounts::refresh(host, &definition, &launch, ceiling.as_ref())?;
     }
     let remembered = (target.remember && matches!(origin, Origin::User))
         .then(|| target.repository.clone())
         .flatten();
+    let name = target
+        .subject
+        .as_ref()
+        .filter(|_| request.agent.is_none())
+        .map(|subject| agent_name(&definition.name, subject));
     Ok(Preparation::Start(Box::new(Prepared {
         origin,
         definition,
         target,
+        name,
         prompt,
         remembered,
     })))
 }
 
-/// Where a new agent for a command starts.
-fn launch_target(project: &std::path::Path) -> execution::Target {
+/// Where a new agent for a command starts: the worktree it is about, among
+/// that worktree's other agents, or the project's main checkout.
+fn launch_target(target: &context::Target) -> execution::Target {
+    let project = &target.project.repository;
     execution::Target {
-        repository: project.to_path_buf(),
-        directory: crate::workspace_model::primary_checkout(project).to_path_buf(),
-        placement: None,
+        repository: project.clone(),
+        directory: target
+            .worktree
+            .as_deref()
+            .unwrap_or_else(|| crate::workspace_model::primary_checkout(project))
+            .to_path_buf(),
+        placement: target
+            .worktree
+            .as_ref()
+            .map(|path| execution::Placement::Worktree {
+                repository: project.clone(),
+                path: path.clone(),
+            }),
     }
+}
+
+/// What a command's agent on a pull request or issue is called, such as
+/// `review-pr-48`: several of the same command stay apart in lists, and each
+/// can be named from the command line.
+fn agent_name(command: &str, subject: &Subject) -> String {
+    /// Leaves room under an agent name's 64 bytes for the number and for
+    /// telling apart two agents of one name.
+    const COMMAND_BYTES: usize = 36;
+
+    let mut name = String::new();
+    for word in command
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+    {
+        let gap = usize::from(!name.is_empty());
+        if name.len() + gap + word.len() > COMMAND_BYTES {
+            break;
+        }
+        if gap == 1 {
+            name.push('-');
+        }
+        name.push_str(&word.to_ascii_lowercase());
+    }
+    let kind = match subject.kind {
+        SubjectKind::PullRequest => "pr",
+        SubjectKind::Issue => "issue",
+    };
+    if !name.starts_with(|character: char| character.is_ascii_lowercase()) {
+        name = if name.is_empty() {
+            kind.to_owned()
+        } else {
+            format!("{kind}-{name}")
+        };
+    } else if !name.split('-').any(|word| word == kind) {
+        name = format!("{name}-{kind}");
+    }
+    format!("{name}-{}", subject.number)
 }
 
 fn existing(
@@ -358,6 +424,7 @@ pub(super) fn accept(
         origin,
         definition,
         target,
+        name,
         prompt,
         remembered,
     } = prepared;
@@ -372,9 +439,12 @@ pub(super) fn accept(
         let mut store = registry
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(outcome) =
-            store.in_progress_command_run(&origin, request, project, target.subject.as_ref())?
-        {
+        if let Some(outcome) = store.in_progress_command_run(
+            &origin,
+            request,
+            target.place(),
+            target.subject.as_ref(),
+        )? {
             return Ok(Response::Run(Box::new(outcome)));
         }
         store.require_current_command(request.command, request.revision)?;
@@ -407,7 +477,7 @@ pub(super) fn accept(
         let (spec, route, reserved) = accounts::select(
             host,
             &definition,
-            &launch_target(project),
+            &launch_target(&target),
             ceiling.as_ref(),
             request.account.as_ref(),
         )?;
@@ -430,6 +500,7 @@ pub(super) fn accept(
     let run = command_runs::Prepared {
         request,
         project,
+        place: target.place(),
         subject: target.subject.as_ref(),
         session,
         routing: routing.as_ref(),
@@ -441,7 +512,7 @@ pub(super) fn accept(
         host,
         &origin,
         Submit {
-            name: None,
+            name,
             destination,
             prompt,
             idempotency_key: request.idempotency_key.to_string(),
@@ -579,6 +650,29 @@ mod tests {
         assert_eq!(
             session_for(Session::Background, true),
             (Session::Background, false)
+        );
+    }
+
+    #[test]
+    fn an_agent_is_named_after_its_command_and_what_it_runs_on() {
+        let named = |command: &str, kind, number: &str| {
+            let name = agent_name(command, &Subject::parse(kind, number).unwrap());
+            assert!(name.len() <= 60, "{name}");
+            name
+        };
+        let pull = SubjectKind::PullRequest;
+        assert_eq!(named("Review PR", pull, "48"), "review-pr-48");
+        assert_eq!(named("Steward", pull, "48"), "steward-pr-48");
+        assert_eq!(named("Triage!", SubjectKind::Issue, "7"), "triage-issue-7");
+        assert_eq!(named("2nd look", pull, "9"), "pr-2nd-look-9");
+        assert_eq!(named("レビュー", pull, "9"), "pr-9");
+        assert_eq!(
+            named(
+                "Look for anything that could break on a slow network",
+                pull,
+                "9"
+            ),
+            "look-for-anything-that-could-break-pr-9"
         );
     }
 

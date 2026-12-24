@@ -555,6 +555,31 @@ fn a_time_skipped_for_a_run_does_not_hide_how_the_run_stands() {
     }
 }
 
+/// Which of several runs under way needs the person, only the list knows.
+#[test]
+fn a_newer_run_does_not_hide_that_another_of_the_steward_queue_needs_you() {
+    use crate::automations::{FiringState, PromptScope, When};
+    let mut automation = test_support::automation();
+    automation.definition.when = When::StewardQueue {
+        scope: PromptScope::Project,
+        at_once: 2,
+    };
+    automation.active_firing = Some(Uuid::new_v4());
+    let mut state = State {
+        rows: vec![automation.summary(Some(FiringState::Waiting))].into(),
+        ..Default::default()
+    };
+    let mut run = history_firing(100, FiringState::Running);
+    run.automation = automation.id;
+    state.refresh_last_outcome(&run, true);
+    assert_eq!(state.rows[0].last_state, Some(FiringState::Waiting));
+
+    state.rows[0].active_firing = None;
+    run.state = FiringState::Failed;
+    state.refresh_last_outcome(&run, true);
+    assert_eq!(state.rows[0].last_state, Some(FiringState::Failed));
+}
+
 #[test]
 fn coalesced_skips_keep_one_history_identity_and_show_the_range_in_detail() {
     use crate::automations::{
@@ -627,7 +652,10 @@ fn coalesced_skips_keep_one_history_identity_and_show_the_range_in_detail() {
                 crate::automations::HISTORY_RETAINED_ROWS,
                 crate::automations::REMOVED_HISTORY_RETENTION_DAYS,
             ));
-            assert!(buttons(&state, width).contains(&(row.clone(), true)));
+            assert!(buttons(&state, width).contains(&(
+                format!("{row}. {}", crate::automations::SkipReason::Capacity.why()),
+                true
+            )));
             assert!(buttons(&state, width).contains(&("Older runs".to_owned(), true)));
         }
         let Some(Effect::Request {
@@ -642,6 +670,7 @@ fn coalesced_skips_keep_one_history_identity_and_show_the_range_in_detail() {
             sequence,
             result: std::sync::Arc::new(Ok(Response::Detail(Box::new(RunDetail {
                 chat_detached: false,
+                prompt: None,
                 definition: owner.definition,
                 firing,
                 agent: None,
@@ -821,6 +850,7 @@ fn runs_behind_an_open_run_are_seen_once_it_is_closed_after_coming_back() {
     failed.run = Some(crate::model::RunId::new());
     let detail = RunDetail {
         chat_detached: false,
+        prompt: None,
         definition: automation.definition.clone(),
         firing: shown.clone(),
         agent: None,
@@ -895,6 +925,7 @@ fn authoritative_list_outcomes_retire_earlier_detail_fences() {
         sequence,
         result: std::sync::Arc::new(Ok(Response::Detail(Box::new(RunDetail {
             chat_detached: false,
+            prompt: None,
             definition: automation.definition,
             firing: old,
             agent: None,
@@ -946,6 +977,7 @@ fn periodic_list_reads_allow_search_and_new_drafts_without_accepting_late_replie
 fn periodic_run_reads_allow_navigation_and_ignore_superseded_replies() {
     let detail = RunDetail {
         chat_detached: false,
+        prompt: None,
         definition: automation().definition,
         firing: history_firing(100, crate::automations::FiringState::Running),
         agent: None,
@@ -1042,6 +1074,11 @@ impl Outline {
             .find(|(text, _)| text == label)
             .unwrap_or_else(|| panic!("{label:?} is drawn"))
             .1
+    }
+
+    /// Whether any text has `part` in it.
+    pub(super) fn says(&self, part: &str) -> bool {
+        self.texts.iter().any(|(text, _)| text.contains(part))
     }
 
     /// The first text that has `part` in it.
@@ -1221,6 +1258,48 @@ fn saved_confirmation_retires_only_after_edit_enters_a_draft() {
     assert!(state.draft_dirty());
     assert_eq!(state.draft.as_ref().unwrap().name, "Unsaved revision of A");
     assert_unsaved_form(&state);
+}
+
+/// What needs the person stands at a row's end, where a long folder name or
+/// schedule can't push it out of sight, and isn't said among the facts again.
+#[test]
+fn a_row_ends_with_what_needs_the_person() {
+    use crate::automations::FiringState;
+    let texts = |enabled: bool, last: FiringState, unseen: bool| {
+        let mut automation = automation();
+        automation.enabled = enabled;
+        let mut row = automation.summary(None);
+        row.last_state = Some(last);
+        let mut state = State {
+            rows: vec![row].into(),
+            list_status: ListStatus::Loaded,
+            ..Default::default()
+        };
+        if unseen {
+            state.set_unseen_pauses(BTreeSet::from([automation.id]));
+        }
+        Outline::of(&state, 900.0, 700.0)
+            .texts
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect::<Vec<_>>()
+    };
+    let facts = |texts: &[String]| {
+        let line = texts.iter().find(|text| text.contains(" · "));
+        line.cloned().unwrap_or_default()
+    };
+    for enabled in [true, false] {
+        let asks = texts(enabled, FiringState::Waiting, false);
+        assert!(asks.contains(&"Waiting for input".to_owned()), "{asks:?}");
+        assert!(!facts(&asks).contains("Waiting for input"), "{asks:?}");
+        assert_eq!(facts(&asks).contains("Paused"), !enabled, "{asks:?}");
+    }
+    let failed = texts(true, FiringState::Failed, false);
+    assert!(failed.contains(&"Failed".to_owned()), "{failed:?}");
+    // Its mark says it was paused, so how it ended comes before the words.
+    let stopped = facts(&texts(false, FiringState::Failed, true));
+    let (outcome, pause) = (stopped.find("Failed"), stopped.find(UNSEEN_PAUSE));
+    assert!(outcome.is_some() && outcome < pause, "{stopped:?}");
 }
 
 /// A pause the system made that nobody has looked at is marked on its
@@ -1457,7 +1536,8 @@ fn selected_automation_leads_with_its_actions_and_folds_its_instructions() {
             outline
                 .texts
                 .iter()
-                .any(|(text, _)| text.contains(" · Manual · ") && !text.contains("Daily review")),
+                .any(|(text, _)| text.contains(" · Started by hand · ")
+                    && !text.contains("Daily review")),
             "a run under its own automation does not repeat its name"
         );
     }
@@ -1588,6 +1668,7 @@ fn automation_switcher_selects_the_view_on_screen_and_a_run_keeps_its_origin() {
     state.history_status = HistoryStatus::Loaded;
     let detail = RunDetail {
         chat_detached: false,
+        prompt: None,
         definition: automation().definition,
         firing: firing.clone(),
         agent: None,
@@ -1882,6 +1963,7 @@ pub(super) fn run_of(owner: &Automation) -> RunDetail {
     firing.automation = owner.id;
     RunDetail {
         chat_detached: false,
+        prompt: None,
         definition: owner.definition.clone(),
         firing,
         agent: None,
@@ -2091,7 +2173,7 @@ fn run_details_show_identical_diagnostics_once_without_losing_result_or_notices(
         );
         for text in [
             "This result was shortened to keep history bounded.",
-            "Its session is still closing, and the automation counts it as running until it has. If that takes long, the automation's page says why.",
+            "Its session hasn't closed yet, and the automation counts it as running until it has. Subagents that are still working keep it open.",
             "Open agent",
             "Run history",
         ] {
@@ -2127,7 +2209,8 @@ fn run_details_of_a_run_yet_to_start_say_that_it_waits() {
             .iter()
             .any(|(text, _)| text.starts_with(start))
     };
-    assert!(says("Waiting since: ") && !says("Started: "));
+    let facts = |part: &str| outline.texts.iter().any(|(text, _)| text.contains(part));
+    assert!(facts(" · Waiting since ") && !facts("Started "));
     assert!(!says("The agent") && !says("The automation is paused"));
 }
 
@@ -2191,6 +2274,80 @@ fn a_run_on_an_account_not_listed_asks_for_the_accounts_once() {
     assert!(!state.take_unlisted_account());
 }
 
+/// The run's history row and its page say why it never started, and its page
+/// doesn't say that it started.
+#[test]
+fn a_skipped_run_says_why_in_history_and_on_its_page() {
+    use crate::automations::{FiringState, SkipReason, Trigger};
+    let owner = automation();
+    let mut detail = run_of(&owner);
+    detail.firing.state = FiringState::Skipped;
+    detail.firing.skip = Some(SkipReason::Overlap);
+    detail.firing.finished_ms = Some(detail.firing.created_ms);
+    detail.firing.trigger = Trigger::Scheduled {
+        occurrence: crate::automations::Occurrence {
+            due_ms: detail.firing.created_ms,
+            local: "2026-03-02T09:00".into(),
+        },
+    };
+    let why = SkipReason::Overlap.why();
+    let history = State {
+        section: Section::RunHistory,
+        history: vec![detail.firing.clone()].into(),
+        history_status: HistoryStatus::Loaded,
+        ..Default::default()
+    };
+    assert!(
+        buttons(&history, 900.0)
+            .iter()
+            .any(|(name, _)| name.ends_with(why)),
+        "{:?}",
+        buttons(&history, 900.0)
+    );
+    let state = State {
+        run: Some(detail),
+        ..Default::default()
+    };
+    let outline = Outline::of(&state, 900.0, 700.0);
+    outline.text(why);
+    let facts = |part: &str| outline.texts.iter().any(|(text, _)| text.contains(part));
+    assert!(facts("Scheduled for ") && !facts("Started ") && !facts("Ended "));
+}
+
+/// One of the steward queue works in its item's worktree, which its page
+/// names rather than the automation's own folder.
+#[test]
+fn run_details_name_the_folder_the_agent_worked_in_and_how_long_it_took() {
+    let mut detail = diagnostic_run(None, None);
+    detail.firing.state = crate::automations::FiringState::Succeeded;
+    let mut spec = detail.definition.agent.clone();
+    spec.surface = Surface::Chat;
+    spec.target.directory = "/work/item".into();
+    detail.agent = Some(Agent {
+        name: None,
+        id: detail.firing.agent.unwrap(),
+        origin: Origin::Automation {
+            id: detail.firing.automation,
+        },
+        spec,
+        placement: crate::agent_execution::Placement::Channel(crate::model::ChannelId::new()),
+        session: None,
+        console: None,
+        created_ms: 100,
+        closed: false,
+    });
+    detail.firing.started_ms = Some(60_000);
+    detail.firing.finished_ms = Some(60_000 + 14 * 60_000);
+    let state = State {
+        run: Some(detail),
+        ..Default::default()
+    };
+    let outline = Outline::of(&state, 900.0, 700.0);
+    let facts = |part: &str| outline.texts.iter().any(|(text, _)| text.contains(part));
+    assert!(facts(" after 14 min") && facts("/work/item"));
+    outline.text("The agent finished without a final message.");
+}
+
 #[test]
 fn run_details_without_result_text_render_no_blank_body() {
     let diagnostic = "Cannot start claude: No such file or directory (os error 2)";
@@ -2218,13 +2375,11 @@ fn run_details_preserve_distinct_diagnostics_and_result_text_even_when_it_matche
         run: Some(detail),
         ..Default::default()
     };
-    // The result is Markdown, whose text the outline doesn't hold: it takes a
-    // place of its own, above what else went wrong, even where it repeats the
-    // summary.
-    let below = |state: &State| Outline::of(state, 900.0, 700.0).text(extra).y;
-    let without = below(&state);
     state.run_result.show(summary);
-    assert!(below(&state) > without);
+    // The result is Markdown, whose text the outline doesn't hold. What went
+    // wrong is above it, so a long one hides none of it.
+    let outline = Outline::of(&state, 900.0, 700.0);
+    assert!(outline.text(extra).y < outline.text("The last thing its agent said:").y);
     for width in [360.0, 900.0] {
         let outline = Outline::of(&state, width, 700.0);
         let messages: Vec<_> = outline
@@ -5916,6 +6071,7 @@ fn history_batch_cursor_survives_new_arrivals_compaction_errors_and_foreground_s
         let response = if bad == "detail" {
             Response::Detail(Box::new(RunDetail {
                 chat_detached: false,
+                prompt: None,
                 definition: automation().definition,
                 firing: original[0].clone(),
                 agent: None,
@@ -6045,6 +6201,7 @@ fn history_batch_cursor_survives_new_arrivals_compaction_errors_and_foreground_s
         let response = if bad == "detail" {
             Response::Detail(Box::new(RunDetail {
                 chat_detached: false,
+                prompt: None,
                 definition: automation().definition,
                 firing: original[PAGE].clone(),
                 agent: None,
@@ -7279,7 +7436,7 @@ fn retained_history_press_cannot_open_a_replacement_after_explicit_refresh() {
     use cosmic::iced::{Event, Rectangle, Size, mouse};
     fn row_label(firing: &Firing) -> String {
         format!(
-            "{} · {} · Manual · {}",
+            "{} · {} · Started by hand · {}",
             firing.name,
             ago(&Calendar::now(), firing.created_ms),
             firing_state_label(firing, &Calendar::now()),
@@ -7617,9 +7774,12 @@ fn a_finished_run_says_what_came_of_it() {
     failed.diagnostic = Some("Claude Code exited\nwith status 1".into());
     let mut running = history_firing(100, FiringState::Running);
     running.diagnostic = Some("Waited for an agent slot before starting.".into());
+    let mut cut_short = finished.clone();
+    cut_short.id = Uuid::new_v4();
+    cut_short.diagnostic = Some(format!("{}npm test", crate::automations::STOPPED_WITH_IT));
     let mut state = State {
         section: Section::RunHistory,
-        history: vec![finished, failed, running].into(),
+        history: vec![finished, failed, running, cut_short].into(),
         history_status: HistoryStatus::Loaded,
         ..Default::default()
     };
@@ -7634,6 +7794,10 @@ fn a_finished_run_says_what_came_of_it() {
             Some("Labelled 4 issues and closed 1 duplicate.".to_owned()),
             Some("Claude Code exited with status 1".to_owned()),
             None,
+            Some(
+                "What its agent had left running in the background stopped with it: npm test"
+                    .to_owned()
+            ),
         ]
     );
     let named = buttons(&state, 900.0);

@@ -1356,9 +1356,34 @@ mod tests {
             }
         }
 
-        for draws in [true, false] {
+        type Actions = Element<'static, (), cosmic::Theme, cosmic::Renderer>;
+        // The first's actions have no child for the second's to take. A
+        // container that got a layout with no room would skip drawing and
+        // still look for its child to raise an overlay.
+        type Shape = (&'static str, fn() -> Actions, fn(Records) -> Actions);
+        let shapes: [Shape; 2] = [
+            (
+                "a button",
+                || Space::new().width(60.0).height(24.0).into(),
+                |records| {
+                    cosmic::widget::button::custom(Element::new(records))
+                        .on_press(())
+                        .into()
+                },
+            ),
+            (
+                "a container",
+                || Space::new().into(),
+                |records| cosmic::widget::container(Element::new(records)).into(),
+            ),
+        ];
+
+        for ((shape, first, second), draws) in shapes
+            .into_iter()
+            .flat_map(|shape| [(shape, true), (shape, false)])
+        {
             let placed = Placed::default();
-            let message = |top: Element<'static, (), cosmic::Theme, cosmic::Renderer>| {
+            let message = |top: Actions| {
                 over_under(
                     Space::new().width(200.0).height(40.0),
                     top,
@@ -1369,15 +1394,7 @@ mod tests {
             };
             let mut renderer = headless_renderer();
             let mut ui = UserInterface::build(
-                column![
-                    message(Space::new().width(60.0).height(24.0).into()),
-                    message(
-                        cosmic::widget::button::custom(Element::new(Records(placed.clone())))
-                            .on_press(())
-                            .into(),
-                    ),
-                ]
-                .spacing(100.0),
+                column![message(first()), message(second(Records(placed.clone())))].spacing(100.0),
                 Size::new(400.0, 400.0),
                 Cache::new(),
                 &mut renderer,
@@ -1411,7 +1428,7 @@ mod tests {
             }
             let bounds = placed.get().expect("the second's actions are reached");
             // Beneath the second message, which ends at 180.
-            assert!(bounds.y >= 184.0, "draws: {draws}, at {bounds:?}");
+            assert!(bounds.y >= 184.0, "{shape}, draws: {draws}, at {bounds:?}");
         }
     }
 

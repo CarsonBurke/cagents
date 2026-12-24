@@ -49,12 +49,14 @@ png = "0.18"
 postcard = { version = "1.1", default-features = false }
 pulldown-cmark = { version = "0.12.2", default-features = false }
 regex = "1.13"
-rusqlite = "0.37"
+# Every feature a package here uses, so that all of them share one build of it.
+rusqlite = { version = "0.37", features = ["backup", "bundled", "hooks", "serialize"] }
 rustix = "1.1.4"
 semver = "1.0"
 serde = "1.0"
 serde_json = "1.0"
 sha2 = "0.11"
+socket2 = "0.6"
 tempfile = "3.21"
 thiserror = "2.0"
 tokio = "1.47"
@@ -105,8 +107,16 @@ latency-harness = ["ui"]
 # implementation so the CLI and daemon do not resolve browser crates.
 full = []
 # Test fixtures that the UI and daemon crates' tests share with this
-# library's. Only a dev-dependency selects it.
-test-support = ["cagents-os/test-support", "cagents-repository/test-support", "dep:png"]
+# library's. Only a dev-dependency selects it. It also turns on what this
+# package's own dev-dependencies do, so a lane's commands share one library
+# whether or not they include this package's tests.
+test-support = [
+    "cagents-os/test-support",
+    "cagents-repository/test-support",
+    "dep:png",
+    "dep:tracing-log",
+    "tokio?/test-util",
+]
 host = [
     "cagents-os/host",
     "cagents-repository/host",
@@ -124,11 +134,21 @@ host = [
     "dep:tracing-subscriber",
     "dep:tungstenite",
     "dep:zstd",
+    # What the daemon's own packages turn on in crates this library uses.
+    # Naming it here gives every host command the same library to compile;
+    # otherwise each selection of packages resolves, and builds, its own.
+    # `check:isolation` compares the commands.
+    "dep:percent-encoding",
+    "dep:zeroize",
+    "image/gif",
+    "image/jpeg",
+    "image/webp",
+    "libc/extra_traits",
+    "p256/ecdh",
 ]
 ui = [
     "cagents-os/ui",
     "cagents-repository/ui",
-    "cagents-source-control/ui",
     "dep:async-channel",
     "dep:blake3",
     "dep:croner",
@@ -137,6 +157,10 @@ ui = [
     "dep:tokio",
     "dep:tracing-subscriber",
     "dep:yaml-rust",
+    # As for `host`, what the UI's packages turn on.
+    "dep:num-traits",
+    "tokio?/signal",
+    "dep:zeroize",
 ]
 
 [[example]]
@@ -190,9 +214,14 @@ png = { workspace = true, optional = true }
 postcard = { workspace = true, features = ["use-std"] }
 # Shared bounded notification excerpts use the same CommonMark parser as the UI.
 pulldown-cmark.workspace = true
-rusqlite = { workspace = true, features = ["bundled"], optional = true }
+rusqlite = { workspace = true, optional = true }
 croner = { workspace = true, features = ["jiff"], optional = true }
 jiff = { workspace = true, optional = true }
+# Named by `host` and `ui` for their features alone, as those say.
+num-traits = { version = "0.2", features = ["i128"], optional = true }
+percent-encoding = { version = "2.3", optional = true }
+tracing-log = { version = "0.2", default-features = false, features = ["log-tracer", "std"], optional = true }
+zeroize = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive", "rc"] }
 semver = { workspace = true, features = ["serde"] }
 serde_bytes = "0.11"
@@ -224,8 +253,6 @@ ksni = { version = "0.3.6", optional = true }
 [dev-dependencies]
 cagents-os = { path = "crates/cagents-os", features = ["test-support"] }
 cagents-repository = { path = "crates/cagents-repository", features = ["test-support"] }
-# The real Git contracts share the production source-control runner.
-cagents-source-control = { path = "crates/cagents-source-control", default-features = false }
 png.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 # Match the features tracing-subscriber selects in focused UI tests.

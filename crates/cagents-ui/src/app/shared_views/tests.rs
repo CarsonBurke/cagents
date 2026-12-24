@@ -7002,7 +7002,7 @@ fn remote_shared_native_panes_open_device_files_and_no_local_viewers() {
             // A file pane reads and saves on the device, never here.
             CardKind::Repository(_) => assert!(
                 matches!(app.cards.get(&pane.id), Some(CardRuntime::Repository(runtime))
-                if runtime.files_on_device() && !runtime.can_open_external())
+                if runtime.files_on_device())
             ),
             CardKind::PullRequests(_) => assert!(matches!(
                 app.cards.get(&pane.id),
@@ -9371,7 +9371,7 @@ fn restored_terminal_held_for_registry_restores_as_saved_once_it_is_unavailable(
 
     drop(app.apply_workspace_model_update(
         super::super::workspace_model_sync::ModelUpdate::Unavailable(
-            "daemon rejected the request (Internal): registry is unavailable".into(),
+            "registry is unavailable".into(),
         ),
     ));
     assert!(app.saved_terminal_current(id).is_some());
@@ -9411,7 +9411,7 @@ fn unopened_terminal_never_runs_its_recipe_when_the_registry_is_unavailable() {
     let (mut app, id, _) = restored_unopened_terminal();
     drop(app.apply_workspace_model_update(
         super::super::workspace_model_sync::ModelUpdate::Unavailable(
-            "daemon rejected the request (Internal): registry is unavailable".into(),
+            "registry is unavailable".into(),
         ),
     ));
     assert!(app.saved_terminal_current(id).is_some());
@@ -9448,7 +9448,7 @@ fn terminal_that_cannot_restore_as_saved_only_attaches_when_the_registry_is_unav
     let session = session.clone();
     drop(app.apply_workspace_model_update(
         super::super::workspace_model_sync::ModelUpdate::Unavailable(
-            "daemon rejected the request (Internal): registry is unavailable".into(),
+            "registry is unavailable".into(),
         ),
     ));
     assert!(app.saved_terminal_current(id).is_none());
@@ -13021,6 +13021,12 @@ fn window_pages_stay_on_a_project_page_across_view_edges() {
     drop(app.refresh_managed_display_strip(None));
     assert_eq!(app.workspace.order().collect::<Vec<_>>(), strip);
     assert_eq!(app.workspace.focused(), Some(page));
+
+    // The history of a folder that is gone keeps its pages as well.
+    app.read_only_history_workspace = app.active_workspace.clone();
+    drop(app.refresh_managed_display_strip(None));
+    assert_eq!(app.workspace.order().collect::<Vec<_>>(), strip);
+    app.read_only_history_workspace = None;
 
     // The folder's last pane leaving does not take the page with it.
     let view = &mut app.workspace_model.views[0];

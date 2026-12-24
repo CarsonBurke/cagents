@@ -190,11 +190,13 @@ def prepare(cargo, arguments):
             # The daemon's tests enable this on their copy of the shared
             # library, so the retained helper needs those same paths.
             build += ["--features", "cagents/test-support"]
-        # Likewise on the daemon's own crates, such as its native chat.
-        parts = {dependency["name"] for dependency in daemon.get("dependencies", []) if dependency.get("path")}
-        for package in metadata.get("packages", []):
-            if package["name"] in parts and package is not library and "test-support" in package.get("features", {}):
-                build += ["--features", f"{package['name']}/test-support"]
+        # Likewise on the daemon's own crates, such as its native chat, but only
+        # those whose fixtures they use: with a feature the tests don't turn on,
+        # Cargo would build that crate and the daemon again.
+        for dependency in daemon.get("dependencies", []):
+            if (dependency.get("kind") == "dev" and dependency.get("path") and dependency["name"] != library["name"]
+                    and "test-support" in dependency.get("features", [])):
+                build += ["--features", f"{dependency['name']}/test-support"]
         # Forward unconditional dev-dependency features on the daemon's normal
         # external dependencies (such as tokio/test-util) using weak dependency
         # syntax (?/) so Cargo reuses the compiled library graph for

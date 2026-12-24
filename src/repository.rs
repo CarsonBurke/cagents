@@ -28,17 +28,19 @@ use parse::{
     read_worktree_side, remote_records, repo_path_field, snapshot_digest,
 };
 pub use parse::{
-    GITLINK_MODE, IndexEntry, NumstatRecord, TreeEntry, line_change_counts, merge_numstat,
-    nul_terminated_lines, parse_ahead_behind_counts, parse_history, parse_index_entries,
-    parse_name_status, parse_numstat, parse_path_list, parse_refs, parse_remote_config,
-    parse_status, parse_tagged_index_paths, parse_tree_entries, parse_working_files,
-    parse_worktree_list, physical_worktree,
+    GITLINK_MODE, IndexEntry, IndexTag, NumstatRecord, TreeEntry, line_change_counts,
+    merge_numstat, nul_terminated_lines, parse_ahead_behind_counts, parse_history,
+    parse_index_entries, parse_name_status, parse_numstat, parse_path_list, parse_refs,
+    parse_remote_config, parse_status, parse_tagged_index_paths, parse_tree_entries,
+    parse_working_files, parse_worktree_list, physical_worktree,
 };
 #[cfg(test)]
 use parse::{
     HISTORY_FIELDS, change_kind_from_code, parse_conflict_kind, parse_timezone_offset,
     untracked_line_count,
 };
+mod remedy;
+pub use remedy::git_remedy;
 mod service;
 pub use service::GitQuery;
 mod worktree_journal;
@@ -48,17 +50,16 @@ pub use operation_store::{
 #[cfg(all(test, feature = "ui"))]
 use worktree_journal::worktree_lease;
 pub use worktree_journal::{
-    RemovedWorktree, WorktreeOperationReport, WorktreeOperationState, WorktreeProgressEvent,
-    WorktreeProgressStage, release_deleted_worktree_creations,
+    RemovedWorktree, WorktreeOperationReport, WorktreeOperationState, WorktreeProgress,
+    WorktreeProgressEvent, WorktreeProgressStage, release_deleted_worktree_creations,
+    release_vanished_worktree_creations,
 };
 use worktree_journal::{
     WorktreeJournal, canonical_future_path, canonical_managed_directory,
-    destination_within_managed_root, journal_identity,
+    destination_within_managed_root, inherited_worktree_lease, journal_identity,
 };
 #[cfg(feature = "ui")]
-use worktree_journal::{
-    inherited_worktree_lease, lease_file_identity, lock_worktree_lease, open_worktree_lease,
-};
+use worktree_journal::{lease_file_identity, lock_worktree_lease, open_worktree_lease};
 mod private_index;
 pub use private_index::{IndexCopy, PrivateIndexes};
 #[cfg(feature = "ui")]
@@ -105,8 +106,8 @@ mod request;
 mod review;
 pub use crate::git_lock::GitFileLock;
 pub use request::{
-    Discarded, GitHubRead, RepositoryReply, RepositoryRequest, SavedDiscard, UNREADABLE_REQUEST,
-    predates_request,
+    Discarded, GitHubRead, RepositoryReply, RepositoryRequest, SavedDiscard, Stash,
+    UNREADABLE_REQUEST, predates_request,
 };
 pub use review::{PullRequestGit, ReviewAnswer, ReviewFailure, ReviewOperation};
 mod pr_checkout;
@@ -1227,7 +1228,7 @@ pub struct RemoteHead {
 }
 
 /// Everything one `for-each-ref` walk yields.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RefListing {
     pub local: Vec<LocalRefRecord>,
     pub remote: Vec<RemoteRefRecord>,
@@ -1852,6 +1853,21 @@ pub struct DiscardRequest {
     pub confirmed: bool,
 }
 
+/// What a person saw checked out, and what it was in the middle of.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShownCheckout {
+    pub head: HeadState,
+    pub operation: Option<OperationKind>,
+}
+
+/// Where a stopped rebase, cherry-pick or revert was as a person saw it. Each
+/// step it commits moves `HEAD`; one a rebase drops only moves its count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShownStep {
+    pub head: Option<String>,
+    pub progress: Option<(u32, u32)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitRequest {
     pub worktree: PathBuf,
@@ -2203,6 +2219,10 @@ pub enum PushOutcome {
         remote_ref: RemoteSideRef,
         /// The local commit that is now on the remote.
         oid: Oid,
+        /// What didn't work around the push, which itself did: the branch
+        /// was to follow the remote's, and Git couldn't record that.
+        #[serde(default)]
+        warnings: Vec<MutationFailure>,
     },
     NotPushed {
         failure: MutationFailure,
@@ -2526,7 +2546,7 @@ fn missing_registration(worktree: &WorktreeRecord, destination: &Path) -> bool {
 }
 
 /// User intent, resolved without creating directories or changing Git refs.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeInput {
     pub repository: PathBuf,
     pub input: String,

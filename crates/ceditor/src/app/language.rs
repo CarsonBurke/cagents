@@ -103,6 +103,9 @@ impl Editor {
                     tab.lsp_error = None;
                 }
             }
+            RuntimeEventOutcome::ServerMessage(text) => {
+                tab.lsp_error = Some(text);
+            }
             RuntimeEventOutcome::RequestFailed(error) | RuntimeEventOutcome::Desynced(error) => {
                 tab.lsp_error = Some(error.to_string());
             }
@@ -139,6 +142,10 @@ impl Editor {
             }
             RuntimeEventOutcome::CompletionsApplied | RuntimeEventOutcome::HoverApplied => {
                 tab.lsp_error = None;
+            }
+            RuntimeEventOutcome::Formatted => {
+                tab.lsp_error = None;
+                return self.drain(id);
             }
             RuntimeEventOutcome::Progress(_) | RuntimeEventOutcome::Ignored => {}
         }
@@ -210,6 +217,15 @@ impl Editor {
                             .attachment
                             .request_references_for(&mut self.lsp, doc, at);
                     }
+                }
+                Task::none()
+            }
+            Action::Format => {
+                self.reconcile_completion_intent(card);
+                if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == card) {
+                    tab.runtime.clear_context_menu_at();
+                    tab.attachment
+                        .request_formatting_for(&mut self.lsp, &mut tab.runtime);
                 }
                 Task::none()
             }

@@ -421,25 +421,16 @@ printf '%s\\n' "$*" "$CAGENTS_ARCHIVE" "$CAGENTS_CHECKSUMS" > "$HOME/installed"'
         self.assertEqual(self.recorded_alerts(), [])
         self.assertFalse(self.opens.exists())
 
-    def test_older_bundled_release_says_the_newer_installed_one_opens(self):
+    def test_older_bundled_release_opens_the_newer_installed_one_without_a_notice(self):
+        # Every update leaves the copy in Applications older than the installation.
         self.select_installed("10.0.0")
-        self.desktop(answer="Open 10.0.0")
+        self.desktop()
         result = self.run_app("--version")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "--version\n")
-        [notice] = self.recorded_alerts()
-        self.assertEqual(notice[0], "Cagents opens 10.0.0, the newer installed release")
-        self.assertEqual(notice[1], f"This copy of Cagents contains {VERSION}, which is older than the installed 10.0.0.")
-        self.assertEqual(notice[2:], ["Open 10.0.0"])
-        self.assertFalse(self.launched.exists())
-
-    def test_older_bundled_release_in_a_headless_launch_only_logs(self):
-        self.select_installed("10.0.0")
-        self.desktop(session="Background")
-        result = self.run_app("--version")
-        self.assertEqual(result.stdout, "--version\n")
-        self.assertIn("opening the newer installed release 10.0.0", result.stderr)
+        self.assertIn(f"this app contains cagents {VERSION}; opening the newer installed release 10.0.0", result.stderr)
         self.assertEqual(self.recorded_alerts(), [])
+        self.assertFalse(self.launched.exists())
 
     def test_a_release_another_launch_installed_meanwhile_is_compared_too(self):
         # This launch found no installation, and another finished first with
@@ -705,12 +696,69 @@ touch "$4/.previous" "$HOME/installed"
         self.assertEqual(result.stdout, "updated\n")
         self.assertFalse(self.launched.exists())
 
+    def test_a_failed_installation_shows_the_installers_first_reason(self):
+        cases = (
+            ("echo 'cagents-install: only Apple Silicon Macs are supported.' >&2\n"
+             "echo 'cagents-install: rolled back' >&2\nexit 1",
+             "The installer said: only Apple Silicon Macs are supported.\n\nOpen Cagents again to retry."),
+            ("echo 'ditto: /x: No space left on device' >&2\n"
+             "echo 'cagents-install: could not stage the release' >&2\nexit 1",
+             "The disk is full. Free some space, then open Cagents again."),
+            ("echo 'cagents-install: the background service is running.' >&2\n"
+             "echo 'Quit cagents, then run:' >&2\necho '  cagents daemon stop' >&2\n"
+             "echo 'cagents: installer failed (exit status: 1)' >&2\nexit 1",
+             "The installer said: the background service is running.\n"
+             "Quit cagents, then run:\n  cagents daemon stop\n\nThen open Cagents again."),
+        )
+        for installer, reason in cases:
+            with self.subTest(reason=reason):
+                self.set_installer(installer)
+                self.desktop()
+                result = self.run_app()
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(self.recorded_alerts(), [["Cagents could not be installed", reason]])
+                # The whole of what the installer said is kept, and no second
+                # alert follows the one that gave the reason.
+                self.assertIn("cagents-install: ", result.stderr)
+                self.assertNotIn("Cagents could not finish installation", result.stderr)
+                self.alerts.unlink()
+
+    def test_a_failed_installation_that_cannot_show_its_reason_leaves_it_to_the_launcher(self):
+        fails = "echo 'cagents-install: refused' >&2; exit 1"
+        for installer, session, broken in ((fails, "Background", False), (fails, "Aqua", True), ("exit 1", "Aqua", False)):
+            with self.subTest(installer=installer, session=session, broken=broken):
+                self.set_installer(installer)
+                self.desktop(session=session)
+                if broken:
+                    executable(self.home / "desktop/osascript", "exit 1")
+                result = self.run_app()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Cagents could not finish installation", result.stderr)
+                self.assertEqual(self.recorded_alerts(), [])
+
+    def test_a_reason_that_cannot_be_kept_does_not_stop_the_installation(self):
+        self.simulate_install()
+        (self.prefix / ".previous").unlink()
+        self.set_installer('touch "$4/.previous"; echo "cagents-install: a note" >&2')
+        self.desktop()
+        self.environment["TMPDIR"] = str(self.home / "missing")
+        result = self.run_app("--version")
+        self.assertEqual((result.returncode, result.stdout), (0, "--version\n"), result.stderr)
+        self.assertIn("cagents-install: a note", result.stderr)
+        self.assertEqual(self.recorded_alerts(), [])
+
     def test_changed_embedded_installer_does_not_run(self):
         self.set_installer("exit 0")
         executable(self.installer, 'touch "$HOME/installed"')
         result = self.run_app()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Cagents could not finish installation", result.stderr)
+        self.assertFalse(self.launched.exists())
+        self.desktop()
+        self.assertEqual(self.run_app().returncode, 1)
+        self.assertEqual(self.recorded_alerts(), [["Cagents could not be installed", (
+            "This copy of Cagents is incomplete or changed. Download it again, "
+            "then replace the copy in Applications.")]])
         self.assertFalse(self.launched.exists())
 
     def test_launcher_outside_applications_does_not_install(self):

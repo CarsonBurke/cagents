@@ -63,6 +63,7 @@ fn save_warning_fixture(card: CardId) -> (Checkout, RepositoryRuntime) {
         identity: identity.clone(),
         revision: 1,
         history_revision: u64::MAX,
+        basis: None,
         snapshot_source: text_editor::Content::<cosmic::Renderer>::with_text("B\n").text_snapshot(),
         snapshot: "B\n".into(),
     });
@@ -781,7 +782,7 @@ async fn unavailable_explicit_file_protection_replaces_pixels_and_fences_old_rea
 }
 use std::collections::BTreeSet;
 
-use crate::lsp::{LspRange, LspSnippet, LspSnippetStop};
+use crate::lsp::{LspCompletionEdit, LspRange, LspSnippet, LspSnippetStop};
 use crate::model::ProjectId;
 
 /// A runtime whose working-tree comparison describes the live buffer.
@@ -2971,6 +2972,7 @@ fn save_completion_keeps_edits_made_while_the_write_was_in_flight_dirty() {
         } else {
             u64::MAX
         },
+        basis: None,
         snapshot_source: text_editor::Content::<cosmic::Renderer>::with_text("submitted\n")
             .text_snapshot(),
         snapshot: "submitted\n".into(),
@@ -3778,6 +3780,7 @@ fn obsolete_save_completion_cannot_change_document_or_release_navigation_fence()
         } else {
             u64::MAX
         },
+        basis: None,
         snapshot_source: text_editor::Content::<cosmic::Renderer>::with_text("newest\n")
             .text_snapshot(),
         snapshot: "newest\n".into(),
@@ -3834,6 +3837,7 @@ fn save_in_flight_blocks_navigation_even_when_text_temporarily_matches_old_disk(
         } else {
             u64::MAX
         },
+        basis: None,
         snapshot_source: text_editor::Content::<cosmic::Renderer>::with_text("submitted\n")
             .text_snapshot(),
         snapshot: "submitted\n".into(),
@@ -3899,6 +3903,7 @@ fn active_save_rejects_open_reload_and_discard_transitions() {
         } else {
             u64::MAX
         },
+        basis: None,
         snapshot_source: text_editor::Content::<cosmic::Renderer>::with_text("submitted\n")
             .text_snapshot(),
         snapshot: "submitted\n".into(),
@@ -4190,6 +4195,7 @@ fn file_list_refresh_does_not_obsolete_an_active_save() {
         } else {
             u64::MAX
         },
+        basis: None,
         snapshot_source: text_editor::Content::<cosmic::Renderer>::with_text("after\n")
             .text_snapshot(),
         snapshot: "after\n".into(),
@@ -4599,6 +4605,7 @@ fn inspector_projection_tracks_loading_conflict_and_active_diff_facts() {
             hunks: Vec::new(),
             absent: [false; 2],
             executable: [false; 2],
+            ignored_whitespace: None,
             inline_rows: Vec::new(),
             split_rows: Vec::new(),
             inline_change_starts: vec![0, 2],
@@ -4724,6 +4731,7 @@ fn successful_save_reads_fresh_changes_for_the_editor_markers_and_the_diff() {
             } else {
                 u64::MAX
             },
+            basis: None,
             snapshot_source: text_editor::Content::<cosmic::Renderer>::with_text("after\n")
                 .text_snapshot(),
             snapshot: "after\n".into(),
@@ -5227,6 +5235,16 @@ async fn cached_offline_gutter_waits_for_verified_review_authority() {
     .expect("verified review authority restores gutter comments");
     dispatch_gutter(&mut runtime, &mut review, action).await;
     assert!(review.has_annotation(path, None, Some(1), false));
+
+    // The line stays on screen for its draft when its change is hidden.
+    runtime.set_diff_state(
+        basis.clone(),
+        DiffState::ready(staged_text_diff(unspaced_diff("old\n", "  old\n"))),
+    );
+    for (review, lines) in [(Some(&review), true), (None, false)] {
+        drop(diff_surface(card, &runtime, review));
+        assert_eq!(runtime.diff_text_visible(), lines);
+    }
 }
 
 #[test]
@@ -6195,6 +6213,7 @@ fn diff_viewport_height_and_horizontal_survive_apply_and_realize_change() {
             hunks: Vec::new(),
             absent: [false; 2],
             executable: [false; 2],
+            ignored_whitespace: None,
             inline_rows: vec![row; 200],
             split_rows: Vec::new(),
             inline_change_starts: vec![5, 100],
@@ -6321,6 +6340,7 @@ fn actual_widget_trees_stay_bounded_at_top_middle_and_end_of_100k_rows() {
             hunks: Vec::new(),
             absent: [false; 2],
             executable: [false; 2],
+            ignored_whitespace: None,
             inline_rows: vec![inline; 100_000],
             split_rows: vec![split; 100_000],
             inline_change_starts: vec![0, 50_000, 99_999],
@@ -7394,6 +7414,7 @@ fn change_navigation_realizes_far_rows_before_programmatic_scroll() {
             hunks: Vec::new(),
             absent: [false; 2],
             executable: [false; 2],
+            ignored_whitespace: None,
             inline_rows: vec![
                 InlineDiffRow {
                     old_line: Some(1),
@@ -9563,6 +9584,66 @@ fn a_completion_whose_edits_overlap_is_refused_rather_than_half_applied() {
 }
 
 #[test]
+fn a_servers_layout_is_one_step_that_leaves_the_caret_on_its_text() {
+    let edit = |from: (u32, u32), to: (u32, u32), new_text: &str| LspTextEdit {
+        range: LspRange::new(
+            LspPosition::new(from.0, from.1),
+            LspPosition::new(to.0, to.1),
+        ),
+        new_text: new_text.into(),
+    };
+    let text = "fn a(){\r\nb( );\r\n}\r\n";
+    let laid_out = "fn a() {\r\n    b();\r\n}\r\n";
+    for edits in [
+        // Each change by itself, as rust-analyzer answers.
+        vec![
+            edit((0, 6), (0, 6), " "),
+            edit((1, 0), (1, 0), "    "),
+            edit((1, 2), (1, 3), ""),
+        ],
+        // The whole text again, as others do, which moves the caret alike.
+        vec![edit((0, 0), (3, 0), "fn a() {\n    b();\n}\n")],
+    ] {
+        let card = CardId::new();
+        let (mut runtime, _) = RepositoryRuntime::lsp_open_fixture(card, text);
+        drop(runtime.take_lsp_intents());
+        assert!(runtime.move_cursor_to(LspPosition::new(1, 4)));
+        assert!(runtime.apply_formatting(&edits));
+        assert_eq!(buffer_text(&runtime), laid_out);
+        assert_eq!(runtime.cursor_position(), Some(LspPosition::new(1, 7)));
+        assert_eq!(runtime.take_lsp_intents().len(), 1);
+        // Text that is laid out already is not an edit.
+        assert!(!runtime.apply_formatting(&[edit((0, 0), (0, 2), "fn")]));
+        assert!(!runtime.apply_formatting(&[]));
+        assert!(runtime.take_lsp_intents().is_empty());
+        let _ = runtime.update(RepositoryAction::Undo { card });
+        assert_eq!(buffer_text(&runtime), text);
+        assert!(!runtime.is_dirty());
+    }
+}
+
+/// Past the number of changes made one by one, a line added above still moves
+/// the caret with its text.
+#[test]
+fn a_caret_keeps_its_line_through_thousands_of_changes() {
+    let text = |changed: &str| {
+        (0..6000)
+            .map(|line| format!("{line}{}\n", if line % 2 == 0 { changed } else { "" }))
+            .collect::<String>()
+    };
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::lsp_open_fixture(card, &text(" ;"));
+    assert!(runtime.move_cursor_to(LspPosition::new(4001, 2)));
+    let laid_out = format!("added\n{}", text(";"));
+    assert!(runtime.apply_formatting(&[LspTextEdit {
+        range: LspRange::new(LspPosition::new(0, 0), LspPosition::new(6000, 0)),
+        new_text: laid_out.clone(),
+    }]));
+    assert_eq!(buffer_text(&runtime), laid_out);
+    assert_eq!(runtime.cursor_position(), Some(LspPosition::new(4002, 2)));
+}
+
+#[test]
 fn a_snippet_completion_inserts_its_literal_text() {
     let card = CardId::new();
     let (mut runtime, _) = RepositoryRuntime::lsp_open_fixture(card, "    prin\n");
@@ -10233,6 +10314,7 @@ fn model_with(additions: u32) -> DiffModel {
         hunks: Vec::new(),
         absent: [false; 2],
         executable: [false; 2],
+        ignored_whitespace: None,
         inline_rows: Vec::new(),
         split_rows: Vec::new(),
         inline_change_starts: Vec::new(),
@@ -14805,6 +14887,7 @@ fn a_committed_comparison_is_named_again_once_per_head() {
         identity: identity.clone(),
         revision: document.revision,
         history_revision: u64::MAX,
+        basis: None,
         snapshot_source: document.content.text_snapshot(),
         snapshot: document.content.text(),
     });
@@ -14895,6 +14978,246 @@ fn each_working_hunk_stages_as_its_own_index_patch() {
     assert!(runtime.index_mutation_in_flight);
     runtime.index_mutation_finished();
     assert!(!runtime.index_mutation_in_flight);
+}
+
+/// `before` and `after` compared without their whitespace.
+pub(super) fn unspaced_diff(before: impl Into<Arc<str>>, after: impl Into<Arc<str>>) -> DiffModel {
+    build_working_diff(
+        before.into(),
+        after.into(),
+        Path::new("notes.txt"),
+        crate::settings::SyntaxTheme::Auto,
+        Font::MONOSPACE,
+        true,
+        &CancellationToken::new(),
+    )
+    .expect("not cancelled")
+}
+
+/// Shows `runtime`'s file compared without its whitespace, as the choice in
+/// the header has it once the comparison was built again.
+fn ignore_whitespace(runtime: &mut RepositoryRuntime, card: CardId) {
+    let model = runtime.diff_model().unwrap();
+    let (before, after) = (Arc::clone(&model.before), Arc::clone(&model.after));
+    drop(runtime.update(RepositoryAction::SetDiffIgnoreWhitespace { card, ignore: true }));
+    assert!(
+        runtime.diff_model().is_some(),
+        "the old rows stay until then"
+    );
+    runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(staged_text_diff(unspaced_diff(before, after))),
+    );
+}
+
+/// A hunk or patch taken while changes are hidden would leave them behind,
+/// so one change waits until they are shown. The whole file can be staged.
+#[test]
+fn hidden_whitespace_withholds_one_change_and_not_the_file() {
+    let card = CardId::new();
+    let letters = "a\nb\nc\nd\ne\nf\ng\nh\n";
+    for (before, after, withheld) in [
+        (letters, "  a\nb\nc\nd\ne\nf\ng\nH\n", true),
+        (letters, "a\nb\nc\nd\ne\nf\ng\nH\n", false),
+        // Nothing is hidden, but another line is taken for the moved one.
+        ("y\nx\n  x\n", "x\ny\n", true),
+    ] {
+        let (mut runtime, _) = working_diff_runtime(card, before, after);
+        assert!(runtime.can_stage_hunks() && runtime.can_revert_hunks());
+        ignore_whitespace(&mut runtime, card);
+        let hunk = runtime.diff_model().unwrap().hunk_ref(0).unwrap();
+        assert_eq!(runtime.hunks_withheld().is_some(), withheld);
+        assert_eq!(runtime.can_stage_hunks(), !withheld, "{after:?}");
+        assert_eq!(runtime.can_revert_hunks(), !withheld, "{after:?}");
+        assert_eq!(runtime.hunk_staging(&hunk, true).is_none(), withheld);
+        assert_eq!(
+            runtime.hunk_offers(),
+            HunkOffers {
+                stage: Some(true),
+                revert: true
+            },
+            "the buttons stay, and say why"
+        );
+        assert!(runtime.selected_staging_selection(true).is_some());
+    }
+}
+
+/// The editor marks the lines that were re-indented whatever the comparison
+/// shows of them.
+#[test]
+fn ignoring_whitespace_leaves_the_editors_marks_alone() {
+    let (before, after) = ("a\nb\nc\n", "a\n  b\nC\n");
+    let exact = crate::diff_view::build_diff(before, after);
+    let unspaced = unspaced_diff(before, after);
+    assert_eq!((exact.additions, unspaced.additions), (2, 1));
+    assert_eq!(added_source_lines(&exact), [1, 2]);
+    assert_eq!(added_source_lines(&unspaced), [1, 2]);
+}
+
+/// The choice drops changes above the reader, and gives them back, without
+/// moving the line they are on or the change they stepped to.
+#[test]
+fn toggling_whitespace_keeps_the_readers_line_and_change() {
+    let before: String = (1..=200).map(|line| format!("line {line}\n")).collect();
+    let after = before
+        .replace("line 20\n", "    line 20\n")
+        .replace("line 21\n", "    line 21\n")
+        .replace("line 100\n", "one hundred\n")
+        .replace("line 180\n", "    line 180\n");
+    for mode in [DiffMode::Inline, DiffMode::Split] {
+        let card = CardId::new();
+        let (mut runtime, _) = working_diff_runtime(card, &before, &after);
+        runtime.diff_mode = mode;
+        runtime.diff_viewport.height = 200.0;
+        drop(runtime.set_diff_hide_unchanged(false));
+        let row = runtime
+            .diff_model()
+            .unwrap()
+            .row_at_new_line(mode, 98)
+            .unwrap();
+        runtime.apply_diff_viewport(DiffViewportAnchor {
+            first_change: false,
+            row: Some(diff_layout::Anchor::Row { row, fraction: 0.0 }),
+            change: 1,
+            ..DiffViewportAnchor::FIRST_CHANGE
+        });
+        assert_eq!(diff_source_line(&runtime), Some(98), "{mode:?}");
+
+        ignore_whitespace(&mut runtime, card);
+        assert_eq!(runtime.change_count(), 1);
+        assert_eq!(runtime.diff_change, 0, "{mode:?}");
+        assert_eq!(diff_source_line(&runtime), Some(98), "{mode:?}");
+
+        drop(runtime.update(RepositoryAction::SetDiffIgnoreWhitespace {
+            card,
+            ignore: false,
+        }));
+        runtime.set_diff_state(
+            DiffBasis::IndexToWorktree,
+            DiffState::ready(staged_text_diff(crate::diff_view::build_diff(
+                &before, &after,
+            ))),
+        );
+        assert_eq!(runtime.change_count(), 3);
+        assert_eq!(runtime.diff_change, 1, "{mode:?}");
+        assert_eq!(diff_source_line(&runtime), Some(98), "{mode:?}");
+    }
+}
+
+/// The buffer on screen is compared again under the new choice, and an answer
+/// to the old one that was still on its way is not taken.
+#[tokio::test]
+async fn the_live_comparison_is_built_again_when_whitespace_is_ignored() {
+    let card = CardId::new();
+    let (mut runtime, _) = working_diff_runtime(card, "a\nb\n", "  a\nb\n");
+    for (ignore, additions) in [(true, 0), (false, 1)] {
+        drop(runtime.update(RepositoryAction::SetDiffIgnoreWhitespace { card, ignore }));
+        assert_eq!(runtime.diff_ignore_whitespace(), ignore);
+        assert!(runtime.requests_shown_diff());
+        assert!(!runtime.can_stage_hunks(), "the rows are the old choice's");
+        runtime.working_diff.deadline = Some(Instant::now());
+        let ticket = runtime.working_diff.timer.unwrap();
+        let task = runtime.start_working_diff(card, ticket);
+        finish_navigation_task(&mut runtime, task).await;
+        let model = runtime.current_diff_model().unwrap();
+        assert_eq!(model.additions, additions);
+        assert_eq!(model.hidden_whitespace(), 1 - additions);
+        assert_eq!(runtime.working_diff.additions, [0]);
+    }
+    let unchanged = runtime.diff_presentation;
+    drop(runtime.update(RepositoryAction::SetDiffIgnoreWhitespace {
+        card,
+        ignore: false,
+    }));
+    assert_eq!(runtime.diff_presentation, unchanged);
+}
+
+/// A file whose changes are all hidden is not called unchanged: its pane
+/// offers to show them, also in a pull request, and a change of its mode is
+/// said too.
+#[test]
+fn a_file_with_only_hidden_changes_says_so() {
+    use crate::ui_controls::accessibility_probe::control_bounds;
+    let card = CardId::new();
+    let (mut runtime, _) = working_diff_runtime(card, "a\nb\n", "  a\n\tb\n");
+    ignore_whitespace(&mut runtime, card);
+    assert!(runtime.diff_model().unwrap().is_empty());
+    let (review, _) = crate::pull_request_review::test_support::state();
+    let offers = |runtime: &RepositoryRuntime, review| {
+        control_bounds(diff_surface(card, runtime, review), 900.0)
+            .iter()
+            .any(|(name, _)| name == "Show whitespace")
+    };
+    let says = |runtime: &RepositoryRuntime, title: &str| {
+        element_labels(diff_surface(card, runtime, None))
+            .iter()
+            .any(|label| label == title)
+    };
+    assert!(offers(&runtime, None));
+    assert!(says(&runtime, "Only whitespace changed"));
+    assert_eq!(super::view::hidden_whitespace_note(&runtime), None);
+    assert!(!runtime.diff_text_visible());
+
+    let mut model = runtime.diff_model().unwrap().clone();
+    model.executable = [false, true];
+    runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(staged_text_diff(model.clone())),
+    );
+    assert!(offers(&runtime, None));
+    assert!(says(&runtime, "Now executable"));
+    assert!(!says(&runtime, "Only whitespace changed"));
+
+    runtime.diff_basis = DiffBasis::PullRequest {
+        number: 1,
+        base_ref: ValidatedRefName::parse("refs/heads/main").unwrap(),
+        head: fixture_oid(1),
+        merge_base: fixture_oid(2),
+    };
+    let basis = runtime.diff_basis.clone();
+    runtime.set_diff_state(basis, DiffState::ready(staged_text_diff(model)));
+    assert_eq!(
+        super::view::hidden_whitespace_note(&runtime).as_deref(),
+        Some("2 whitespace changes hidden")
+    );
+    assert_eq!(super::view::mode_note(&runtime), Some("Now executable"));
+    assert!(offers(&runtime, Some(&review)));
+    assert!(
+        !runtime.diff_text_visible(),
+        "the page has no lines to find"
+    );
+}
+
+/// A pane whose diff has no header keeps its controls in the toolbar's
+/// overflow. That whitespace is ignored is said outside it, and undone there.
+#[test]
+fn a_toolbar_says_that_whitespace_is_ignored_with_its_overflow_closed() {
+    use crate::ui_controls::accessibility_probe::control_bounds;
+    let card = CardId::new();
+    for (after, note) in [
+        ("a\nc\n", "Ignoring whitespace"),
+        ("  a\nc\n", "1 whitespace change hidden"),
+    ] {
+        let (mut runtime, _) = working_diff_runtime(card, "a\nb\n", after);
+        let shown = |runtime: &RepositoryRuntime, width| {
+            control_bounds(selected_file_toolbar(card, runtime).unwrap(), width)
+                .into_iter()
+                .find(|(name, _)| name == note)
+                .map(|(_, bounds)| bounds)
+        };
+        assert!(shown(&runtime, 320.0).is_none());
+        ignore_whitespace(&mut runtime, card);
+        assert!(!runtime.toolbar_overflow_open);
+        for width in [320.0_f32, 600.0, 1200.0] {
+            let bounds = shown(&runtime, width).expect(note);
+            assert!(
+                bounds.x >= 0.0 && bounds.x + bounds.width <= width,
+                "{note} at {bounds:?} leaves a toolbar {width} wide"
+            );
+        }
+        runtime.source_surface = SourceSurface::Editor;
+        assert!(shown(&runtime, 320.0).is_none());
+    }
 }
 
 /// Reverting one hunk edits the buffer, CR and missing final newline
@@ -15497,10 +15820,24 @@ fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
     use cosmic::iced::Size;
     use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
     let card = CardId::new();
-    let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
-    runtime.source_surface = SourceSurface::Diff;
+    let mut plain = RepositoryRuntime::shown_diff_fixture(card);
+    plain.source_surface = SourceSurface::Diff;
+    let mut noted = RepositoryRuntime::shown_diff_fixture(card);
+    noted.set_diff_ignore_whitespace(true);
+    noted.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(staged_text_diff(unspaced_diff("a\nb\n", "  a\nc\n"))),
+    );
+    let note = "1 whitespace change hidden";
     let renderer = headless_renderer();
-    for width in [320.0_f32, 400.0, 879.0, 880.0, 1200.0] {
+    let widths = |runtime: &RepositoryRuntime| {
+        let one_line = super::view::diff_header_one_line(runtime);
+        [320.0_f32, 400.0, one_line - 1.0, one_line, 1400.0].map(|width| (width, width >= one_line))
+    };
+    let cases = [&plain, &noted]
+        .into_iter()
+        .flat_map(|runtime| widths(runtime).map(|(width, one_line)| (runtime, width, one_line)));
+    for (runtime, width, one_line) in cases {
         let review = DiffReview {
             stepper: Some(FileStepper {
                 position: "1024 of 2048 conflicts".into(),
@@ -15525,7 +15862,7 @@ fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
         };
         let mut header = diff_header(
             card,
-            &runtime,
+            runtime,
             review,
             &crate::shortcut_hints::EditorChords::default(),
             std::convert::identity,
@@ -15535,6 +15872,11 @@ fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
             &mut tree,
             &renderer,
             &layout::Limits::new(Size::ZERO, Size::new(width, 400.0)),
+        );
+        assert_eq!(
+            node.bounds().height <= crate::design::HEADER_CONTENT_HEIGHT,
+            one_line,
+            "{width}"
         );
         let nodes =
             header
@@ -15562,10 +15904,16 @@ fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
             "Last commit changes",
             "Side-by-side diff",
             "Wrap long lines",
+            "Ignore whitespace",
             "Next change",
         ] {
             assert!(names.iter().any(|name| name == expected), "{names:?}");
         }
+        assert_eq!(
+            names.iter().any(|name| name == note),
+            std::ptr::eq(runtime, &noted),
+            "{names:?}"
+        );
     }
 }
 
@@ -17331,11 +17679,11 @@ fn editor_context_menu_exposes_lsp_navigation_when_attached_and_tracks_right_cli
         panic!("expected editable document");
     };
     let without_lsp = view::editor_context_menu(card, doc, false, false, None);
-    // 6 commands + 1 divider = 7 entries
-    assert_eq!(without_lsp.len(), 7);
+    // Toggle comment follows the 6 commands, with 2 dividers.
+    assert_eq!(without_lsp.len(), 9);
 
-    // With an attached LSP document, Go to definition and Find references
-    // appear after a second divider, targeting the recorded context-menu position.
+    // With an attached LSP document, Go to definition, Find references and
+    // Format file follow, targeting the recorded context-menu position.
     runtime.set_lsp_document(Some(LspDocumentId(1)));
     let clicked = LspPosition::new(1, 4);
     drop(runtime.update(RepositoryAction::ContextMenuAt {
@@ -17353,8 +17701,7 @@ fn editor_context_menu_exposes_lsp_navigation_when_attached_and_tracks_right_cli
         runtime.lsp_document().is_some(),
         runtime.language.context_menu_at,
     );
-    // 6 commands + 2 dividers + 2 LSP actions = 10 entries
-    assert_eq!(with_lsp.len(), 10);
+    assert_eq!(with_lsp.len(), 12);
 
     // Any normal editor action clears the stale right-click anchor.
     drop(runtime.update(RepositoryAction::EditorAction {

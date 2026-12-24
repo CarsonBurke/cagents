@@ -168,33 +168,39 @@ impl SidebarState {
     pub(super) fn set_filter(&mut self, filter: SidebarFilter) {
         if self.nav.filter == filter
             && self.nav.retained_attention.is_empty()
-            && !self.nav.list_hold.is_held()
+            && !self.list_hovered
             && self.held_decision_bar.is_none()
         {
             return;
         }
-        self.held_decision_bar = None;
-        let nav = &mut *self.nav;
-        nav.retained_attention.clear();
-        nav.list_hold.release();
-        nav.filter = filter;
+        self.release_list_hold();
+        if self.nav.filter != filter || !self.nav.retained_attention.is_empty() {
+            let nav = &mut *self.nav;
+            nav.retained_attention.clear();
+            nav.filter = filter;
+        }
     }
 
     /// Answers the list's [`crate::interaction::hover_region`]: the pointer
     /// coming over the list holds which rows it shows, and where, and its
     /// leaving lets the list settle.
+    ///
+    /// Only the Attention list and the compact rail choose their rows by what
+    /// agents do. The whole list shows the same rows held or not, so it takes
+    /// no [`ListHold`]: that would lay every row out again as the pointer
+    /// arrives, and again as it leaves.
     pub fn hover_list(&mut self, model: &SidebarModel, compact: bool, over: bool) {
         if !over {
-            self.held_decision_bar = None;
-            if self.nav.list_hold.is_held() {
-                self.nav.list_hold.release();
-            }
-        } else if !self.nav.list_hold.is_held() && !model.projects.is_empty() {
+            self.release_list_hold();
+        } else if !self.list_hovered && !model.projects.is_empty() {
             // A list still loading holds nothing worth keeping; the pointer's
             // next move over the loaded list takes the hold.
+            self.list_hovered = true;
             self.held_decision_bar = Some(self.decisions.bar());
-            let hold = ListHold::capture(model, self, compact);
-            self.nav.list_hold.take(hold);
+            if compact || self.nav.filter == SidebarFilter::Attention {
+                let hold = ListHold::capture(model, self, compact);
+                self.nav.list_hold.take(hold);
+            }
         }
     }
 
@@ -230,13 +236,20 @@ impl SidebarState {
 
     /// Whether the pointer holds the list still.
     pub fn list_held(&self) -> bool {
-        self.nav.list_held()
+        self.list_hovered
     }
 
     /// Lets the list settle without the pointer leaving it, as when it is
     /// hidden or replaced: a list no longer drawn hears no pointer leave.
     pub fn release_list_hold(&mut self) {
         self.held_decision_bar = None;
+        self.release_rows();
+    }
+
+    /// Lets the rows settle. The pointer's next move over the list, if it is
+    /// still there, holds them again as they are then.
+    fn release_rows(&mut self) {
+        self.list_hovered = false;
         if self.nav.list_hold.is_held() {
             self.nav.list_hold.release();
         }
@@ -720,24 +733,35 @@ impl SidebarState {
         self.nav.agent_activity(project, worktree)
     }
 
+    /// What the sidebar knows of `card`'s agent. Whether it is starting, has
+    /// ended or is out of reach is the window's to add.
+    pub fn card_evidence(&self, card: CardId) -> Evidence {
+        let entry = self.agent_activity.get(&card);
+        let activity = entry.map(|entry| entry.activity.state);
+        // An unread update that tells of a failure is one until it is read.
+        let failed_update = || {
+            (self.has_card_update(card)
+                && self.update_concerns.get(&card) == Some(&UpdateConcern::Failed))
+            .then_some(Failure::Failed)
+        };
+        Evidence {
+            activity,
+            requesting: self.approval_requests.contains(&card),
+            failure: self.failures.get(&card).copied().or_else(failed_update),
+            // One at work has gone on already.
+            limited: entry.is_some_and(|entry| entry.limited)
+                || self.usage_waits.contains(&card)
+                    && activity != Some(crate::agent::ActivityState::Working),
+            ..Evidence::default()
+        }
+    }
+
     pub fn card_attention(&self, card: CardId) -> AttentionSummary {
-        let activity = self.agent_activity.get(&card);
-        AttentionSummary::card(
-            activity.map(|entry| entry.activity.state),
+        AttentionSummary::of(
+            self.card_evidence(card),
             self.has_card_update(card),
             self.update_concerns.get(&card).copied(),
         )
-        .failing(self.failures.get(&card).copied())
-        // One at work has gone on already.
-        .limited(activity.map_or_else(
-            || self.usage_waits.contains(&card),
-            |entry| {
-                entry.limited
-                    || self.usage_waits.contains(&card)
-                        && entry.activity.state != crate::agent::ActivityState::Working
-            },
-        ))
-        .requesting(self.approval_requests.contains(&card))
     }
 
     pub(super) fn attention_owner(&self, card: CardId) -> Option<(ProjectId, WorktreeId)> {
@@ -1927,6 +1951,11 @@ impl SidebarState {
         }
     }
 
+    /// The stash as last read for `key`; `None` where it can't be used.
+    pub fn stashes(&self, key: &ActiveWorktreeKey) -> Option<&[Stash]> {
+        self.stashes.get(key).map(Vec::as_slice)
+    }
+
     /// The Git command awaiting confirmation, which the application mounts
     /// with [`git_confirmation_dialog`].
     pub fn pending_git_confirmation(&self) -> Option<&GitConfirmation> {
@@ -1951,7 +1980,8 @@ impl SidebarState {
                     })
             }
             SidebarAction::ConfirmStageConflictMarkers { .. }
-            | SidebarAction::ConfirmAbortOperation { .. } => {
+            | SidebarAction::ConfirmAbortOperation { .. }
+            | SidebarAction::ConfirmDropStash { .. } => {
                 self.pending_git_confirmation()
                     .map(GitConfirmation::confirm_action)
                     .as_ref()
@@ -2186,6 +2216,15 @@ impl SidebarState {
         Some(&amended.head)
     }
 
+    /// The commit that amending `source`'s last one replaces, as the person
+    /// saw it: the one the message was written for, else the one shown.
+    pub fn commit_to_amend(&self, source: &SourceControlModel) -> Option<crate::repository::Oid> {
+        let head = self
+            .amended_commit(&source.key)
+            .or(source.head_oid.as_deref())?;
+        crate::repository::Oid::parse_object(head).ok()
+    }
+
     /// Whether the message in the box was written to amend a commit that is
     /// no longer the last one.
     pub(super) fn amends_another_commit(&self, source: &SourceControlModel) -> bool {
@@ -2407,26 +2446,24 @@ impl SidebarState {
         match action {
             SidebarAction::SearchChanged(query) => {
                 // A search lists its matches as they are, not as they were.
-                if self.nav.list_hold.is_held() || self.nav.query != *query {
-                    let nav = &mut *self.nav;
-                    nav.list_hold.release();
-                    nav.query.clone_from(query);
+                self.release_rows();
+                if self.nav.query != *query {
+                    self.nav.query.clone_from(query);
                 }
             }
             SidebarAction::SetFilter(filter) => self.set_filter(*filter),
             SidebarAction::HideReadAttention => {
                 // Asked for by the pointer resting on the list: the rows
                 // it hides go now.
-                if self.nav.list_hold.is_held() || !self.nav.retained_attention.is_empty() {
-                    let nav = &mut *self.nav;
-                    nav.list_hold.release();
-                    nav.retained_attention.clear();
+                self.release_rows();
+                if !self.nav.retained_attention.is_empty() {
+                    self.nav.retained_attention.clear();
                 }
             }
             // Taking a hold needs the model; see `hover_list`.
             SidebarAction::ListHover(over) => {
-                if !over && self.nav.list_hold.is_held() {
-                    self.nav.list_hold.release();
+                if !over {
+                    self.release_rows();
                 }
             }
             SidebarAction::ToggleInProgress => {
@@ -2438,8 +2475,8 @@ impl SidebarState {
                 }
             }
             SidebarAction::ToggleControls => {
+                self.release_rows();
                 let nav = &mut *self.nav;
-                nav.list_hold.release();
                 nav.controls_expanded = !nav.controls_expanded;
                 // Hiding the search controls ends the search: a query nobody
                 // can see would keep hiding rows.
@@ -2448,12 +2485,9 @@ impl SidebarState {
                 }
             }
             SidebarAction::CloseControls => {
-                if self.nav.list_hold.is_held()
-                    || self.nav.controls_expanded
-                    || !self.nav.query.is_empty()
-                {
+                self.release_rows();
+                if self.nav.controls_expanded || !self.nav.query.is_empty() {
                     let nav = &mut *self.nav;
-                    nav.list_hold.release();
                     nav.controls_expanded = false;
                     nav.query.clear();
                 }
@@ -2703,8 +2737,27 @@ impl SidebarState {
                     kind: *kind,
                 });
             }
+            SidebarAction::StashesRead { key, stashes } => {
+                if let Some(stashes) = stashes {
+                    self.stashes.insert(key.clone(), stashes.clone());
+                }
+            }
+            // Its new row shows where the changes went.
+            SidebarAction::Stash { .. } => {
+                self.toggled_sections.insert(PanelSection::Stashes);
+            }
+            SidebarAction::RequestDropStash { key, stash } => {
+                if !self.is_active_worktree(key) {
+                    return;
+                }
+                self.git_confirmation = Some(GitConfirmation::DropStash {
+                    key: key.clone(),
+                    stash: stash.clone(),
+                });
+            }
             SidebarAction::ConfirmStageConflictMarkers { .. }
             | SidebarAction::ConfirmAbortOperation { .. }
+            | SidebarAction::ConfirmDropStash { .. }
             | SidebarAction::CancelGitConfirmation => {
                 self.git_confirmation = None;
             }
@@ -2739,6 +2792,7 @@ impl SidebarState {
             SidebarAction::ToggleCheckouts
             | SidebarAction::CancelMutation { .. }
             | SidebarAction::Fetch { .. }
+            | SidebarAction::RestoreStash { .. }
             | SidebarAction::CopyGitOutput { .. }
             | SidebarAction::OpenRepositoryPicker
             | SidebarAction::ActivateRow(_)

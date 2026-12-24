@@ -183,6 +183,7 @@ mod shared_views;
 mod sidebar_selection_ui;
 mod sidebar_ui;
 mod source_control_ui;
+mod standing;
 mod start_ui;
 mod startup_gate;
 mod startup_restore;
@@ -212,6 +213,7 @@ mod workspace_switcher;
 mod worktree_deletion;
 mod worktree_dialog;
 mod worktree_operations;
+mod worktree_restore;
 mod worktree_ui;
 pub use daemon_stop::run_daemon_stop_confirmation;
 pub use device_reconnect::{Request as DeviceReconnectRequest, run_device_reconnect};
@@ -1079,6 +1081,8 @@ impl Cagents {
             self.project_ui
                 .acknowledged_merged_worktree_notices
                 .clone_from(&view.acknowledged_merged_worktree_notices);
+            self.device_ui.disk_notice =
+                device_load_ui::DiskNotice::restored(view.saw_disk_is_full);
         }
         let saved_scope = (
             self.durable.active_worktree.clone(),
@@ -1900,6 +1904,7 @@ impl Application for Cagents {
         app.sidebar_state
             .set_long_titles(app.settings.sidebar_titles);
         app.account_ui.set_turned_off(&app.settings);
+        app.account_ui.start_chart_range(&app.settings);
         // `view` lays the strip out against the width `Workspace` holds, which
         // starts at zero, and `PanSurface` only publishes its real bounds once
         // it has been mounted and redrawn. A strip projected against zero
@@ -2042,7 +2047,6 @@ impl Application for Cagents {
             part!("review request", self.review_request_subscription()),
             part!("git", self.git_subscription()),
             part!("account", self.account_subscription()),
-            part!("start page", self.start_subscription()),
             part!("automation", self.automation_subscription()),
             part!("prompt answering", self.prompt_answering_subscription()),
             part!("work", self.work_subscription()),
@@ -2099,12 +2103,16 @@ impl Application for Cagents {
             )
             .map(|activation| match activation.update {
                 Some(request) => Message::UiUpdate(request),
-                None => match activation.session {
-                    Some(session) => Message::ActivateSession {
+                None => match (activation.session, activation.notice) {
+                    (Some(session), _) => Message::ActivateSession {
                         session,
                         token: activation.token,
                     },
-                    None => Message::ActivateUi {
+                    (None, Some(notice)) => Message::ActivateNotice {
+                        notice,
+                        token: activation.token,
+                    },
+                    (None, None) => Message::ActivateUi {
                         token: activation.token,
                     },
                 },
@@ -2161,6 +2169,21 @@ impl Application for Cagents {
                 _ => None,
             }),
         ];
+        if self.refresh_ui.focused && self.left_in_front() {
+            // Whatever takes the press, someone is here again.
+            subscriptions.push(event::listen_with(|event, _, _| {
+                matches!(
+                    event,
+                    iced::Event::Keyboard(keyboard::Event::KeyPressed { .. })
+                        | iced::Event::Mouse(
+                            iced::mouse::Event::ButtonPressed(_)
+                                | iced::mouse::Event::WheelScrolled { .. }
+                        )
+                        | iced::Event::Touch(iced::touch::Event::FingerPressed { .. })
+                )
+                .then_some(Message::NotificationUi(notification_ui::Action::Used))
+            }));
+        }
         subscriptions.extend(self.device_health_subscription());
         subscriptions.extend(part!("device mirrors", self.device_mirror_subscription()));
         if let Some(session) = &self.session {
@@ -2761,6 +2784,7 @@ fn spawn_browser(
                 |draft| BrowserAddress::user_input(draft.to_string()),
             ),
             load_state: None,
+            title: None,
             document: None,
             find: None,
             zoom: cagents_browser::zoom::FULL,

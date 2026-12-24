@@ -114,6 +114,20 @@ pub const ANOTHER_TURN: &str = "the turn to stop had ended, and another one bega
 pub(crate) const IDLE_CLOSE_CHANGED: &str = "Provider state changed before conditional idle close";
 pub(crate) const IDLE_CLOSE_UNREADY: &str = "The conversation's provider still has work in flight, so it was left open. Try again in a moment.";
 
+/// How [`idle_close_refusal`] says that a turn holds the conversation, and how
+/// it ends when only subagents do. A retained helper reports both as this
+/// exact text.
+const IDLE_CLOSE_BUSY: &str =
+    "The conversation is busy or waiting for an answer, so it was left open.";
+const IDLE_CLOSE_HELD: &str = " to let it close.";
+
+/// Whether a conditional idle close failed because the conversation had work
+/// under way. Nothing closed then. Any other failure may have come partway
+/// through closing.
+pub fn idle_close_left_open(failure: &str) -> bool {
+    failure == IDLE_CLOSE_BUSY || failure.ends_with(IDLE_CLOSE_HELD)
+}
+
 /// Outcome of an actor's conditional idle-close claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdleCloseOutcome {
@@ -1468,14 +1482,12 @@ fn idle_close_refusal(readiness: UpdateReadiness, state: &Snapshot) -> String {
         UpdateReadiness::Busy if !hold.turn && !hold.subagents.is_empty() => {
             let held = hold.subagents();
             format!(
-                "{} Stop {} to let it close.",
+                "{} Stop {}{IDLE_CLOSE_HELD}",
                 held.detail(),
                 held.where_to_stop()
             )
         }
-        UpdateReadiness::Busy => {
-            "The conversation is busy or waiting for an answer, so it was left open.".into()
-        }
+        UpdateReadiness::Busy => IDLE_CLOSE_BUSY.into(),
         UpdateReadiness::Unready | UpdateReadiness::Idle => IDLE_CLOSE_UNREADY.into(),
     }
 }

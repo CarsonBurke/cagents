@@ -19,8 +19,85 @@ const PRODUCT: &str = "cagents-ui";
 const DEFAULT_LOG_FILTER: &str = "cagents=info,warn";
 /// argv has a hard size limit and a dialog cannot show a novel either.
 const MAX_REPORTED_ERROR_BYTES: usize = 2048;
-/// Marks a startup error dialog for a daemon that had not finished starting.
-const STILL_STARTING: &str = "--still-starting";
+
+/// Why a window didn't open, as far as it changes what its dialog advises.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupTrouble {
+    Failed,
+    /// The daemon had not finished starting when the window stopped waiting:
+    /// nothing failed, and Retry waits for it again.
+    StillStarting,
+    /// A daemon or window of another login session has the saved work.
+    OpenElsewhere,
+    /// The disk had no room for what opening it writes.
+    DiskFull,
+}
+
+impl StartupTrouble {
+    const ALL: [Self; 4] = [
+        Self::Failed,
+        Self::StillStarting,
+        Self::OpenElsewhere,
+        Self::DiskFull,
+    ];
+
+    fn of(error: &(dyn std::error::Error + 'static)) -> Self {
+        if cagents::terminal_ipc::says_disk_is_full(&error.to_string())
+            || cagents::instance::daemon_had_no_disk_space(error)
+        {
+            Self::DiskFull
+        } else if cagents::instance::state_claim::state_in_use(error)
+            .is_some_and(cagents::instance::state_claim::StateInUse::served_elsewhere)
+        {
+            Self::OpenElsewhere
+        } else if cagents::instance::is_daemon_still_starting(error) {
+            Self::StillStarting
+        } else {
+            Self::Failed
+        }
+    }
+
+    /// How the failing process names it to the dialog's.
+    fn argument(self) -> &'static str {
+        match self {
+            Self::Failed => "--failed",
+            Self::StillStarting => "--still-starting",
+            Self::OpenElsewhere => "--open-elsewhere",
+            Self::DiskFull => "--disk-full",
+        }
+    }
+
+    /// The dialog's title, what happened and what to do about it.
+    fn words(self, message: &str) -> (&'static str, String, Vec<&'static str>) {
+        match self {
+            Self::Failed => (
+                "cagents could not start",
+                message.to_owned(),
+                vec![
+                    "This may be temporary. Retry starts cagents again; Close leaves no window open.",
+                    "Run `cagents diagnostics` to inspect retained private startup evidence.",
+                ],
+            ),
+            Self::StillStarting => (
+                "cagents is taking longer than usual to start",
+                sentence(message),
+                vec!["Retry waits for it again; Close leaves no window open."],
+            ),
+            Self::OpenElsewhere => (
+                "cagents is already open in another session",
+                message.to_owned(),
+                vec!["Retry looks again; Close leaves no window open."],
+            ),
+            Self::DiskFull => (
+                "cagents needs some disk space to open",
+                cagents::terminal_ipc::DISK_FULL.to_owned(),
+                vec![
+                    "Your projects, chats and drafts are kept, and open again once there is space.",
+                ],
+            ),
+        }
+    }
+}
 /// Opens the standalone native component gallery window for design-system
 /// visual checks (`cagents-ui --component-gallery [--theme <key>]`).
 const COMPONENT_GALLERY: &str = "--component-gallery";
@@ -212,7 +289,7 @@ pub(crate) fn main_with_before_start(
         }
         Err(error) => report_startup_failure(
             error.as_ref(),
-            cagents::instance::is_daemon_still_starting(error.as_ref()),
+            StartupTrouble::of(error.as_ref()),
             caller_reports_startup_failure,
         ),
         // The window reports readiness from its first frame, so reaching here
@@ -247,7 +324,7 @@ fn report(result: Result<(), Box<dyn std::error::Error>>) -> std::process::ExitC
 /// stderr the desktop session discards.
 fn report_startup_failure(
     error: &(dyn std::error::Error + 'static),
-    still_starting: bool,
+    trouble: StartupTrouble,
     reported_by_caller: bool,
 ) {
     let message = error.to_string();
@@ -279,7 +356,7 @@ fn report_startup_failure(
                         .and_then(cagents::device::reachability_kind),
                 })
             }
-            None => spawn_startup_error_dialog(message, still_starting),
+            None => spawn_startup_error_dialog(message, trouble),
         };
     }
     // Reported last: the launcher kills this process as soon as it reads a
@@ -324,7 +401,7 @@ fn spawn_device_reconnect(
     request: &cagents_ui::app::DeviceReconnectRequest,
 ) -> std::io::Result<()> {
     let payload = serde_json::to_string(request).map_err(std::io::Error::other)?;
-    std::process::Command::new(cagents::process::current_executable()?)
+    cagents::descriptor_limit::companion(cagents::process::current_executable()?)
         .args([DEVICE_RECONNECT, &payload])
         .env_remove(cagents::instance::UI_LAUNCH_HANDSHAKE_ENV)
         .env_remove(cagents::instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV)
@@ -339,12 +416,12 @@ fn spawn_device_reconnect(
 /// Re-runs this executable as a detached dialog. The failing process cannot
 /// show the dialog itself: it must answer the launcher's handshake, and the
 /// launcher kills it the moment that answer is an error.
-fn spawn_startup_error_dialog(message: &str, still_starting: bool) -> std::io::Result<()> {
-    let mut command = std::process::Command::new(cagents::process::current_executable()?);
-    command.arg(STARTUP_ERROR).arg(message);
-    if still_starting {
-        command.arg(STILL_STARTING);
-    }
+fn spawn_startup_error_dialog(message: &str, trouble: StartupTrouble) -> std::io::Result<()> {
+    let mut command = cagents::descriptor_limit::companion(cagents::process::current_executable()?);
+    command
+        .arg(STARTUP_ERROR)
+        .arg(message)
+        .arg(trouble.argument());
     command
         .env_remove(cagents::instance::UI_LAUNCH_HANDSHAKE_ENV)
         .env_remove(cagents::instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV)
@@ -481,7 +558,7 @@ fn spawn_startup_update_dialog(
     request: &cagents_ui::startup_window::Request,
 ) -> std::io::Result<()> {
     let payload = serde_json::to_string(request).map_err(std::io::Error::other)?;
-    std::process::Command::new(cagents::process::current_executable()?)
+    cagents::descriptor_limit::companion(cagents::process::current_executable()?)
         .args([STARTUP_UPDATE, &payload])
         .env_remove(cagents::instance::UI_LAUNCH_HANDSHAKE_ENV)
         .env_remove(cagents::instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV)
@@ -549,11 +626,15 @@ fn run_internal(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     }
     arguments.next();
     let message = arguments.next().ok_or("missing startup error message")?;
-    let still_starting = arguments.next_if_eq(&STILL_STARTING).is_some();
+    // Without a word for it, as from an earlier version, it is a failure.
+    let trouble = StartupTrouble::ALL
+        .into_iter()
+        .find(|trouble| arguments.next_if_eq(&trouble.argument()).is_some())
+        .unwrap_or(StartupTrouble::Failed);
     if arguments.next().is_some() {
         return Err("invalid startup error arguments".into());
     }
-    run_startup_error_dialog(message, still_starting)
+    run_startup_error_dialog(message, trouble)
 }
 
 /// `--development-seed-workspace PLAN [--window SLOT]
@@ -669,6 +750,12 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
         command.args(std::env::args_os().skip(1));
         return Err(command.exec().into());
     }
+    // An application opened from the Dock may hold 256 descriptors, and a
+    // process may watch only a twelfth as many directories, which is less than
+    // one project has. Linux limits watches on their own. The staged window
+    // above raises its own limit, from the one this process was given.
+    #[cfg(target_os = "macos")]
+    cagents::descriptor_limit::raise();
     let fixture =
         cfg!(feature = "latency-harness") && std::env::var_os("CAGENTS_LATENCY_OUTPUT").is_some();
     #[cfg(target_os = "linux")]
@@ -690,6 +777,16 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
         #[cfg(target_os = "linux")]
         if !first_frame_probe {
             *gpu_wake.borrow_mut() = cagents_ui::gpu_wake::start();
+        }
+        // The installed fonts can be read during the daemon check and the
+        // workspace read. The application waits for this before it shapes any
+        // text, and reads them itself if the thread can't start.
+        if !first_frame_probe
+            && let Err(error) = std::thread::Builder::new()
+                .name("font-scan".into())
+                .spawn(cagents_ui_terminal::drop_faces_without_advances)
+        {
+            tracing::debug!(%error, "Could not read the fonts ahead");
         }
         let device_source = if device_window_scoped && source.is_some() {
             source.map(str::to_owned)
@@ -848,9 +945,7 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
 struct StartupError {
     core: Core,
     message: String,
-    /// The daemon had not finished starting when the window stopped waiting:
-    /// nothing failed, and Retry waits for it again.
-    still_starting: bool,
+    trouble: StartupTrouble,
     /// Why the last retry could not even start the launcher, shown in place
     /// of a dialog that silently did nothing.
     retry_failure: Option<String>,
@@ -864,19 +959,19 @@ enum StartupErrorMessage {
 
 impl cosmic::Application for StartupError {
     type Executor = cosmic::executor::Default;
-    type Flags = (String, bool);
+    type Flags = (String, StartupTrouble);
     type Message = StartupErrorMessage;
     const APP_ID: &'static str = "dev.cagents.Cagents.StartupError";
 
     fn init(
         core: Core,
-        (message, still_starting): (String, bool),
+        (message, trouble): (String, StartupTrouble),
     ) -> (Self, cosmic::app::Task<StartupErrorMessage>) {
         (
             Self {
                 core,
                 message,
-                still_starting,
+                trouble,
                 retry_failure: None,
             },
             cosmic::app::Task::none(),
@@ -909,30 +1004,16 @@ impl cosmic::Application for StartupError {
     }
 
     fn view(&self) -> cosmic::Element<'_, StartupErrorMessage> {
-        let mut rows = if self.still_starting {
-            vec![
-                cagents_ui_kit::design::title("cagents is taking longer than usual to start")
-                    .into(),
-                cagents_ui_kit::design::body(sentence(&self.message)).into(),
-                cagents_ui_kit::design::body(
-                    "Retry waits for it again; Close leaves no window open.",
-                )
-                .into(),
-            ]
-        } else {
-            vec![
-                cagents_ui_kit::design::title("cagents could not start").into(),
-                cagents_ui_kit::design::body(&self.message).into(),
-                cagents_ui_kit::design::body(
-                    "This may be temporary. Retry starts cagents again; Close leaves no window open.",
-                )
-                .into(),
-                cagents_ui_kit::design::body(
-                    "Run `cagents diagnostics` to inspect retained private startup evidence.",
-                )
-                .into(),
-            ]
-        };
+        let (title, happened, advice) = self.trouble.words(&self.message);
+        let mut rows = vec![
+            cagents_ui_kit::design::title(title).into(),
+            cagents_ui_kit::design::body(happened).into(),
+        ];
+        rows.extend(
+            advice
+                .into_iter()
+                .map(|line| cagents_ui_kit::design::body(line).into()),
+        );
         if let Some(failure) = &self.retry_failure {
             rows.push(cagents_ui_kit::design::body(format!("Retry failed: {failure}")).into());
         }
@@ -1119,7 +1200,7 @@ fn relaunch() -> Result<(), String> {
 
 fn run_startup_error_dialog(
     message: &str,
-    still_starting: bool,
+    trouble: StartupTrouble,
 ) -> Result<(), Box<dyn std::error::Error>> {
     type Shell = Cosmic<StartupError>;
     let message = message.to_owned();
@@ -1136,7 +1217,7 @@ fn run_startup_error_dialog(
             });
             let mut core = Core::default();
             core.set_main_window_id(Some(window));
-            let (shell, task) = Shell::init((core, (message.clone(), still_starting)));
+            let (shell, task) = Shell::init((core, (message.clone(), trouble)));
             (shell, iced::Task::batch([open.discard(), task]))
         },
         Shell::update,
@@ -1261,6 +1342,48 @@ fn run_component_gallery(args: &[String]) -> Result<(), Box<dyn std::error::Erro
     })
     .run()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod startup_trouble_tests {
+    use super::*;
+
+    #[test]
+    fn each_trouble_reaches_the_dialog_under_a_name_of_its_own() {
+        for trouble in StartupTrouble::ALL {
+            let named = StartupTrouble::ALL
+                .into_iter()
+                .filter(|other| other.argument() == trouble.argument());
+            assert_eq!(named.count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_full_disk_is_named_whichever_store_met_it() {
+        for reported in [
+            "database or disk is full",
+            "could not open the window's layout: No space left on device (os error 28)",
+            cagents::terminal_ipc::DISK_FULL,
+        ] {
+            let error: Box<dyn std::error::Error> = reported.into();
+            let trouble = StartupTrouble::of(error.as_ref());
+            assert_eq!(trouble, StartupTrouble::DiskFull);
+            assert_eq!(trouble.words(reported).1, cagents::terminal_ipc::DISK_FULL);
+        }
+        let error: Box<dyn std::error::Error> = "no such file".into();
+        assert_eq!(StartupTrouble::of(error.as_ref()), StartupTrouble::Failed);
+    }
+
+    #[test]
+    fn saved_work_open_elsewhere_is_said_for_a_window_and_a_background_service() {
+        use cagents::instance::state_claim::{Claimant, StateInUse};
+        let window = std::io::Error::other(StateInUse::by_process(Claimant::Window, 7));
+        assert_eq!(StartupTrouble::of(&window), StartupTrouble::OpenElsewhere);
+        let daemon = cagents::terminal::HostedTerminalStartError::StateServedElsewhere(
+            StateInUse::by_process(Claimant::Daemon, 7),
+        );
+        assert_eq!(StartupTrouble::of(&daemon), StartupTrouble::OpenElsewhere);
+    }
 }
 
 #[cfg(test)]

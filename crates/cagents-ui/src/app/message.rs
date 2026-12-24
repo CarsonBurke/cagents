@@ -520,6 +520,10 @@ pub enum Message {
         session: TerminalId,
         token: Option<String>,
     },
+    ActivateNotice {
+        notice: uuid::Uuid,
+        token: Option<String>,
+    },
     OpenBrowserFromPage(Url),
     /// Opens what the page in pane `opener` asked for beside it: the window
     /// it has open at that address, or a pane that opens the address afresh.
@@ -672,6 +676,8 @@ pub enum Message {
     ToggleWorktreeAdvanced,
     /// Start the new worktree from this base instead.
     UseWorktreeBase(String),
+    /// One of the branches offered under a field of the New worktree dialog.
+    PickWorktreeBranch(WorktreeField, String),
     /// Linear answered about the issue the new worktree's Branch field named
     /// as `typed`, or `None` if it was edited since.
     WorktreeIssueAnswered {
@@ -683,23 +689,31 @@ pub enum Message {
     /// Ask Linear again about the issue it had no answer about.
     RetryWorktreeIssue,
     WorktreeRefsLoaded {
-        project_id: ProjectId,
-        repository: PathBuf,
+        dialog: uuid::Uuid,
         result: Result<Box<crate::repository::WorktreeRefs>, String>,
     },
     WorktreeBaseCompared {
         copy: Box<crate::repository::LocalCopy>,
         counts: Option<(u64, u64)>,
     },
-    WorktreeSetupLoaded {
-        project_id: ProjectId,
-        repository: PathBuf,
-        result: Result<Option<Box<worktree_dialog::LoadedWorktreeSetup>>, String>,
+    /// The device running a creation stopped answering.
+    DeviceWorktreeLost {
+        operation: crate::model::OperationId,
+        generation: u64,
+        reason: String,
+    },
+    DeviceWorktreesListed {
+        settled: bool,
+        result: Result<Vec<crate::worktree_creation::Operation>, crate::device_service::Unanswered>,
+    },
+    WorktreeProjectLoaded {
+        dialog: uuid::Uuid,
+        result: Result<Box<crate::worktree_creation::Project>, crate::device_service::Unanswered>,
     },
     ToggleWorktreeSetupSkip,
     TrustWorktreeSetup,
     WorktreeSetupTrusted {
-        project_id: ProjectId,
+        dialog: uuid::Uuid,
         fingerprint: String,
         result: Result<(), String>,
     },
@@ -795,6 +809,12 @@ pub enum Message {
         field: SettingsField,
         value: String,
     },
+    /// Changes the person's answer about trusting a project, named as the
+    /// settings keep it.
+    TrustProject {
+        project: String,
+        trusted: bool,
+    },
     /// Retains the typed draft until its per-field debounce expires.
     SettingsDraftChanged {
         field: SettingsField,
@@ -828,11 +848,21 @@ pub enum Message {
         ask: Box<pull_request_review::AgentAsk>,
         workers: Vec<TerminalId>,
     },
+    /// The same for `quote`, lines of that pull request selected on `card`
+    /// while the keyboard was in `focused`.
+    LinesAsked {
+        card: CardId,
+        focused: Option<CardId>,
+        quote: String,
+        target: Box<pull_request_review::ReviewTarget>,
+        workers: Vec<TerminalId>,
+    },
     NativeWindowAction(cosmic::app::Action),
     ChatUi(chat_ui::Action),
     UpdateUi(update_ui::Action),
     UpdateResume(update_resume::Action),
     MovedPane(pane_follow::Action),
+    WorktreeRestore(worktree_restore::Action),
     NoticeRow(notice_row::Action),
     MissingCheckout(channel_ui::missing_checkout::Action),
     ChromeUi(chrome_ui::Action),

@@ -447,11 +447,41 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         upstream: &Oid,
         cancellation: &CancellationToken,
     ) -> Result<(u64, u64), RepositoryError> {
+        self.count_ahead_behind(
+            self.ahead_behind_command(worktree, head, upstream),
+            cancellation,
+        )
+    }
+
+    /// The same, but counting only commits this repository already has: a
+    /// partial clone would otherwise ask its remote for one it lacks.
+    pub fn ahead_behind_here(
+        &self,
+        worktree: &Path,
+        head: &Oid,
+        upstream: &Oid,
+        cancellation: &CancellationToken,
+    ) -> Result<(u64, u64), RepositoryError> {
+        self.count_ahead_behind(
+            self.ahead_behind_command(worktree, head, upstream)
+                .env("GIT_NO_LAZY_FETCH", "1"),
+            cancellation,
+        )
+    }
+
+    fn ahead_behind_command(&self, worktree: &Path, head: &Oid, upstream: &Oid) -> CommandSpec {
         let range = format!("{head}...{upstream}");
-        let command = self.git_read(
+        self.git_read(
             worktree,
             ["rev-list", "--left-right", "--count", range.as_str()],
-        );
+        )
+    }
+
+    fn count_ahead_behind(
+        &self,
+        command: CommandSpec,
+        cancellation: &CancellationToken,
+    ) -> Result<(u64, u64), RepositoryError> {
         let output = self.run_checked(&command, cancellation)?;
         let parsed = parse_ahead_behind_counts(&output.stdout);
         invalid_output(parsed, output)
@@ -2217,6 +2247,17 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             .map(|operation| operation.map(|operation| operation.kind))
     }
 
+    /// The step the current sequencer operation is at, of how many, where Git
+    /// counts them.
+    pub fn operation_progress(
+        &self,
+        worktree: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<(u32, u32)>, RepositoryError> {
+        self.operation_state(worktree, false, cancellation)
+            .map(|operation| operation.and_then(|operation| operation.progress))
+    }
+
     pub(super) fn operation_state(
         &self,
         worktree: &Path,
@@ -2759,6 +2800,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             remote: request.target.remote().to_owned(),
             remote_ref: destination.clone(),
             oid,
+            warnings: self
+                .follow_pushed(request, &destination)
+                .err()
+                .into_iter()
+                .collect(),
         };
         // Capture the endpoints before Git attempts the push. External Git
         // clients may change remote configuration while the command runs;
@@ -2777,10 +2823,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let mut unattempted = false;
         let failure = match self.run(&command, cancellation) {
             // The commit itself went, whatever the branch is at by now.
-            Ok(output) if output.success && commit.is_some() => {
-                self.follow_pushed(request, &destination);
-                return Ok(pushed(local_oid));
-            }
+            Ok(output) if output.success && commit.is_some() => return Ok(pushed(local_oid)),
             Ok(output) if output.success => {
                 // The refspec names the branch so Git can retain first-publish
                 // --set-upstream behavior. Another Git client may advance it
@@ -2878,25 +2921,55 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         })
     }
 
-    /// Has the branch follow where its commit was pushed, as `--set-upstream`
-    /// does for a push by name. The push is done, so one that can't is no
-    /// failure of it: the next push goes to the same place.
-    fn follow_pushed(&self, request: &PushRequest, destination: &RemoteSideRef) {
+    /// Has the branch follow where its commit was pushed, where a push by name
+    /// with `--set-upstream` hasn't already: Git calls that push a success
+    /// also when another command, or one that crashed, had the configuration
+    /// locked.
+    fn follow_pushed(
+        &self,
+        request: &PushRequest,
+        destination: &RemoteSideRef,
+    ) -> Result<(), MutationFailure> {
         if !request.target.sets_upstream() {
-            return;
+            return Ok(());
         }
-        let Some(branch) = destination.as_str().strip_prefix("refs/heads/") else {
-            return;
+        // The push is done, so whoever cancelled it still has this done.
+        let cancellation = &CancellationToken::new();
+        let local = request.branch.as_str();
+        let upstream = [
+            ("remote", request.target.remote()),
+            ("merge", destination.as_str()),
+        ];
+        let recorded = |(key, value): (&str, &str)| {
+            self.pr_values(
+                &request.worktree,
+                &format!("branch.{local}.{key}"),
+                cancellation,
+            )
+            .is_ok_and(|values| values.last().is_some_and(|last| last == value))
         };
-        let command = self.git_mutation(
-            &request.worktree,
-            [
-                "branch".to_owned(),
-                format!("--set-upstream-to={}/{branch}", request.target.remote()),
-                request.branch.as_str().to_owned(),
-            ],
-        );
-        let _ = self.run(&command, &CancellationToken::new());
+        if upstream.into_iter().all(recorded) {
+            return Ok(());
+        }
+        // `git branch --set-upstream-to` would need a tracking branch, which a
+        // clone of a single branch keeps for no other.
+        for (key, value) in upstream {
+            let command = self.git_mutation(
+                &request.worktree,
+                [
+                    "config".to_owned(),
+                    "--replace-all".to_owned(),
+                    format!("branch.{local}.{key}"),
+                    value.to_owned(),
+                ],
+            );
+            match self.run(&command, cancellation) {
+                Ok(output) if output.success => {}
+                Ok(output) => return Err(git_failure(&command, output).into()),
+                Err(failure) => return Err(failure.into()),
+            }
+        }
+        Ok(())
     }
 
     /// A slash-containing argument can also name a local repository path.

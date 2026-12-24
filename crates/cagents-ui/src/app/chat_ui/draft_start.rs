@@ -119,7 +119,7 @@ impl Cagents {
             return;
         };
         let (state, background) = handle.take_activity();
-        let activity = Activity::new(runtime.session.launch.provider, state);
+        let activity = runtime.observed_activity(state);
         self.observe_agent_status_for_card(target.card, Some(activity), background);
     }
     /// The chat runtime the card `target` names shows, never one parked
@@ -806,6 +806,18 @@ impl Cagents {
         // The start names the chosen model and effort; the started chat's
         // launch, which identity checks compare, keeps no draft choice.
         candidate.launch.draft_model = None;
+        // With no model named, nothing sets the effort once the chat has
+        // started, so it goes with the launch and the model stays the
+        // settings' own.
+        if candidate.launch.provider == Provider::Claude
+            && runtime.draft_model_chosen
+            && runtime.snapshot.selected_model.is_none()
+        {
+            set_launch_effort(
+                &mut candidate.launch.recipe,
+                runtime.snapshot.reasoning.as_deref(),
+            );
+        }
         let text = runtime.composer.text();
         let skills = Self::draft_start_skills(runtime, automatic_account, backend.is_some());
         let resolved_text =
@@ -844,10 +856,19 @@ impl Cagents {
         self.checkpoint_draft_start(pending)
     }
 
+    /// Starts the draft `pending` holds, asking first whether to trust its
+    /// project where the person wants to be asked.
     pub(super) fn checkpoint_draft_start(
         &mut self,
         pending: DraftStartCheckpoint,
     ) -> Task<Message> {
+        match self.check_project_trust(pending) {
+            Ok(checking) => checking,
+            Err(pending) => self.save_draft_start(*pending),
+        }
+    }
+
+    pub(super) fn save_draft_start(&mut self, pending: DraftStartCheckpoint) -> Task<Message> {
         let target = pending.target;
         let attempt = pending.attempt;
         let source = pending.source.id;
@@ -958,27 +979,8 @@ impl Cagents {
         }
         runtime.draft_permission.checking_start = None;
         let same_permission = runtime.chosen_permission_mode() == Some(shown.as_str());
-        if let Some(reason) = self.deleting_card_reason(target.card) {
-            return self.decline_send(
-                target,
-                SendRefusal::WorkspaceRemoving,
-                format!("{reason} This chat can't start there."),
-            );
-        }
-        if self.pane_transfer_pending(target.card) {
-            return self.decline_send(target, SendRefusal::PaneMoving, PANE_MOVING);
-        }
-        if self.chat_start_pending(target.card) {
-            let (reason, note) = self
-                .chat_send_refusal(target)
-                .unwrap_or_else(|| (SendRefusal::Starting, STARTING_REFUSAL.into()));
+        if let Some((reason, note)) = self.draft_start_held(target) {
             return self.decline_send(target, reason, note);
-        }
-        if self.modal_is_open() {
-            return self.decline_send(target, SendRefusal::DialogOpen, DIALOG_OPEN_REFUSAL);
-        }
-        if self.workspace_holds_chat_start(target.card) {
-            return self.decline_send(target, SendRefusal::WaitingForWorkspace, WORKSPACE_REFUSAL);
         }
         if !same_permission {
             return self.decline_send(
@@ -987,19 +989,10 @@ impl Cagents {
                 "The permissions changed during the device's permission check. Review them and send again.",
             );
         }
-        if !self.draft_start_source_matches(&checkpoint)
-            || !self.draft_start_context_matches(&checkpoint)
-            || !self.draft_start_message_matches(&checkpoint)
-        {
-            return self.decline_send(
-                target,
-                SendRefusal::StaleComposer,
-                "The draft changed during the device's permission check. Review it and send again.",
-            );
-        }
-        if let Some((reason, note)) =
-            self.attachments_elsewhere_refusal(target.card, &checkpoint.attachments)
-        {
+        if let Some((reason, note)) = self.draft_start_changed(
+            &checkpoint,
+            "The draft changed during the device's permission check. Review it and send again.",
+        ) {
             return self.decline_send(target, reason, note);
         }
         // A fresher reading on another account cannot replace the one whose
@@ -1092,27 +1085,8 @@ impl Cagents {
         }
         runtime.draft_permission.checking_start = None;
         let same_permission = runtime.chosen_permission_mode() == shown.as_deref();
-        if let Some(reason) = self.deleting_card_reason(target.card) {
-            return self.decline_send(
-                target,
-                SendRefusal::WorkspaceRemoving,
-                format!("{reason} This chat can't start there."),
-            );
-        }
-        if self.pane_transfer_pending(target.card) {
-            return self.decline_send(target, SendRefusal::PaneMoving, PANE_MOVING);
-        }
-        if self.chat_start_pending(target.card) {
-            let (reason, note) = self
-                .chat_send_refusal(target)
-                .unwrap_or_else(|| (SendRefusal::Starting, STARTING_REFUSAL.into()));
+        if let Some((reason, note)) = self.draft_start_held(target) {
             return self.decline_send(target, reason, note);
-        }
-        if self.modal_is_open() {
-            return self.decline_send(target, SendRefusal::DialogOpen, DIALOG_OPEN_REFUSAL);
-        }
-        if self.workspace_holds_chat_start(target.card) {
-            return self.decline_send(target, SendRefusal::WaitingForWorkspace, WORKSPACE_REFUSAL);
         }
         if !same_permission {
             return self.decline_send(
@@ -1121,19 +1095,10 @@ impl Cagents {
                 "The permissions changed while checking permission settings. Review them and send again.",
             );
         }
-        if !self.draft_start_source_matches(&checkpoint)
-            || !self.draft_start_context_matches(&checkpoint)
-            || !self.draft_start_message_matches(&checkpoint)
-        {
-            return self.decline_send(
-                target,
-                SendRefusal::StaleComposer,
-                "The draft changed while checking permission settings. Review it and send again.",
-            );
-        }
-        if let Some((reason, note)) =
-            self.attachments_elsewhere_refusal(target.card, &checkpoint.attachments)
-        {
+        if let Some((reason, note)) = self.draft_start_changed(
+            &checkpoint,
+            "The draft changed while checking permission settings. Review it and send again.",
+        ) {
             return self.decline_send(target, reason, note);
         }
         if let Some(account) = &account
@@ -1201,6 +1166,47 @@ impl Cagents {
             runtime.routed_chat = None;
         }
         self.checkpoint_draft_start(checkpoint)
+    }
+
+    /// Why draft `target` can't start now, whatever it holds: found again
+    /// after a check that ran off the UI thread.
+    pub(super) fn draft_start_held(&self, target: Target) -> Option<(SendRefusal, String)> {
+        if let Some(reason) = self.deleting_card_reason(target.card) {
+            return Some((
+                SendRefusal::WorkspaceRemoving,
+                format!("{reason} This chat can't start there."),
+            ));
+        }
+        if self.pane_transfer_pending(target.card) {
+            return Some((SendRefusal::PaneMoving, PANE_MOVING.into()));
+        }
+        if self.chat_start_pending(target.card) {
+            return Some(
+                self.chat_send_refusal(target)
+                    .unwrap_or_else(|| (SendRefusal::Starting, STARTING_REFUSAL.into())),
+            );
+        }
+        if self.modal_is_open() {
+            return Some((SendRefusal::DialogOpen, DIALOG_OPEN_REFUSAL.into()));
+        }
+        self.workspace_holds_chat_start(target.card)
+            .then(|| (SendRefusal::WaitingForWorkspace, WORKSPACE_REFUSAL.into()))
+    }
+
+    /// Why `checkpoint` is no longer the draft to start, after a check that
+    /// ran off the UI thread; `changed` says so of the draft itself.
+    pub(super) fn draft_start_changed(
+        &self,
+        checkpoint: &DraftStartCheckpoint,
+        changed: &str,
+    ) -> Option<(SendRefusal, String)> {
+        if !self.draft_start_source_matches(checkpoint)
+            || !self.draft_start_context_matches(checkpoint)
+            || !self.draft_start_message_matches(checkpoint)
+        {
+            return Some((SendRefusal::StaleComposer, changed.into()));
+        }
+        self.attachments_elsewhere_refusal(checkpoint.target.card, &checkpoint.attachments)
     }
 
     /// Says beside composer `target` why its message was not sent: a Send that
@@ -3762,5 +3768,30 @@ impl Cagents {
             _ => false,
         };
         local.then(|| self.apply_chat_ui_action(action))
+    }
+}
+
+/// Names `effort` for a Claude launch of `recipe`, in place of any it named.
+pub(super) fn set_launch_effort(recipe: &mut LaunchRecipe, effort: Option<&str>) {
+    let arguments = &mut recipe.arguments;
+    let mut end = arguments
+        .iter()
+        .position(|argument| argument == "--")
+        .unwrap_or(arguments.len());
+    let mut index = 0;
+    while index < end {
+        let length = if arguments[index] == "--effort" {
+            2.min(end - index)
+        } else if arguments[index].starts_with("--effort=") {
+            1
+        } else {
+            index += 1;
+            continue;
+        };
+        arguments.drain(index..index + length);
+        end -= length;
+    }
+    if let Some(effort) = effort {
+        arguments.splice(end..end, ["--effort".to_owned(), effort.to_owned()]);
     }
 }

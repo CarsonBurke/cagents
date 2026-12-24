@@ -1787,6 +1787,7 @@ fn committed_exit_stops_accepting_activations() {
             .send_blocking(instance::UiActivation {
                 token: None,
                 session: None,
+                notice: None,
                 update: None,
             })
             .is_err()
@@ -3675,7 +3676,7 @@ fn resetting_unchanged_notification_preferences_sends_nothing() {
     assert_eq!(app.settings, AppSettings::default());
 }
 
-/// A palette or font family change drops comparisons styled the old
+/// A palette, font family or whitespace change drops comparisons built the old
 /// way; whichever settings path makes it must request them again, or
 /// the diff on screen reads "Nothing to compare".
 #[test]
@@ -3683,6 +3684,7 @@ fn presentation_settings_request_the_comparison_on_screen_again() {
     let fields = [
         (SettingsField::EditorSyntaxTheme, "mocha"),
         (SettingsField::EditorFontFamily, "DejaVu Serif"),
+        (SettingsField::DiffIgnoreWhitespace, "true"),
     ];
     for (field, value) in fields {
         let mut app = context_inspector_test_app(false);
@@ -3699,6 +3701,37 @@ fn presentation_settings_request_the_comparison_on_screen_again() {
         drop(app.apply_setting_input(field, value.into()));
         let runtime = repository_runtime(&app, card);
         assert!(runtime.requests_shown_diff(), "{field:?}");
+    }
+}
+
+/// A diff's own button is the setting: it is kept, and every open diff
+/// follows it.
+#[test]
+fn ignoring_whitespace_in_one_diff_is_remembered_for_them_all() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    app.settings_path = Some(directory.path().join("settings.toml"));
+    app.settings_write_blocked = false;
+    let cards = [CardId::new(), CardId::new()];
+    for card in cards {
+        app.cards.insert(
+            card,
+            CardRuntime::Repository(Box::new(RepositoryRuntime::shown_diff_fixture(card))),
+        );
+    }
+    let saves = app.settings_persistence.save_generation;
+    drop(app.update(Message::Repository(
+        RepositoryAction::SetDiffIgnoreWhitespace {
+            card: cards[0],
+            ignore: true,
+        },
+    )));
+    assert!(app.settings.diff_ignore_whitespace);
+    assert!(app.settings_persistence.save_generation > saves);
+    for card in cards {
+        let runtime = repository_runtime(&app, card);
+        assert!(runtime.diff_ignore_whitespace());
+        assert!(runtime.requests_shown_diff());
     }
 }
 
@@ -6517,6 +6550,43 @@ impl AppFrames {
         });
         self.settle(app, task);
     }
+}
+
+/// The palette, a rename and a dialog each open over a control outside the
+/// panes and give the keyboard back to it, not to the pane in front.
+#[test]
+fn what_opened_over_a_control_gives_the_keyboard_back_to_it() {
+    use keyboard::key::Named;
+
+    let toolbar = widget::Id::new(TOOLBAR_FOCUS_ID);
+    let focus = |id: &widget::Id| -> Task<Message> {
+        iced::widget::operation::focus(id.clone()).map(cosmic::Action::App)
+    };
+    let mut app = context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    let mut frames = AppFrames::new();
+    frames.settle(&mut app, focus(&toolbar));
+    assert_eq!(frames.focused, Some(toolbar.clone()));
+
+    let open = app.update(Message::Palette(palette_ui::Action::Open));
+    frames.settle(&mut app, open);
+    assert_eq!(frames.focused, Some(widget::Id::new("palette.query")));
+    frames.press(&mut app, Named::Escape);
+    assert!(!app.palette.is_open());
+    assert_eq!(frames.focused, Some(toolbar.clone()), "the palette");
+
+    let open = app.update(Message::ChromeUi(chrome_ui::Action::Rename(card)));
+    frames.settle(&mut app, open);
+    assert_ne!(frames.focused, Some(toolbar.clone()));
+    frames.press(&mut app, Named::Escape);
+    assert_eq!(frames.focused, Some(toolbar.clone()), "a rename");
+
+    app.resume_ui.open = true;
+    frames.settle(&mut app, focus(&resume_ui::focus_id()));
+    assert_eq!(frames.focused, Some(resume_ui::focus_id()));
+    frames.press(&mut app, Named::Escape);
+    assert!(!app.resume_ui.open);
+    assert_eq!(frames.focused, Some(toolbar), "a dialog");
 }
 
 #[test]
@@ -15109,6 +15179,7 @@ async fn cancelling_from_the_panel_stops_the_running_hook() {
             },
             amend: false,
             amends: None,
+            shown: None,
         },
         |reply| commit_report(reply.and_then(RepositoryReply::into_commit)),
     );
@@ -19913,6 +19984,22 @@ fn shared_preferences_read_before_a_local_save_cannot_revert_it_after_acknowledg
     assert_eq!(app.settings_ui.draft.sidebar_worktrees(), Grouped);
 }
 
+/// A window that works with a device passes these on for the device's notices,
+/// so one that kept its own would turn away what the others still want.
+#[test]
+fn notification_settings_changed_in_another_window_reach_this_one() {
+    let mut app = context_inspector_test_app(false);
+    let mut settings = AppSettings::clone(&app.settings);
+    settings.notifications.success = false;
+    let wanted = settings.notifications;
+    drop(app.update(Message::SharedPreferencesObserved {
+        generation: app.settings_persistence.ack_generation,
+        settings: Box::new(settings),
+    }));
+    assert_eq!(app.settings.notifications, wanted);
+    assert_eq!(app.notification_ui.pending_preferences(), Some(wanted));
+}
+
 #[test]
 fn account_usage_display_syncs_between_windows_and_keeps_local_edits_until_saved() {
     use settings::AccountUsageDisplay::{Left, Used};
@@ -20165,6 +20252,36 @@ fn a_restored_title_is_normalised_before_it_reaches_any_surface() {
     // Nothing legible survived, so the card is named for its kind rather
     // than losing its header, its accessible name and the window title.
     assert_eq!(state.cards[2].title, "Repository");
+}
+
+/// A window seeds the daemon with what it restored, so a title an earlier
+/// build saved must be gone before that.
+#[test]
+fn a_restored_browser_card_is_named_by_its_site() {
+    let mut state = WorkspaceState {
+        cards: vec![CardState {
+            id: CardId::new(),
+            generation: 1,
+            title: "Reset code 4711".into(),
+            width_fraction: 0.7,
+            existence: Existence::Open,
+            kind: CardKind::Browser(crate::model::BrowserSession {
+                id: crate::model::BrowserId::new(),
+                current_url: "https://www.example.test/mail?token=s".parse().unwrap(),
+                history: vec![],
+                history_index: 0,
+                scroll_x: 0.,
+                scroll_y: 0.,
+                fidelity: crate::model::BrowserRestoreFidelity::UrlOnly,
+            }),
+        }]
+        .into(),
+        ..WorkspaceState::default()
+    };
+
+    normalize_restored_titles(&mut state);
+
+    assert_eq!(state.cards[0].title, "example.test");
 }
 
 #[test]

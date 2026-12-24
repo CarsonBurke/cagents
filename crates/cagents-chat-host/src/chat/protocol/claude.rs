@@ -126,13 +126,44 @@ pub fn create(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), String
 pub(crate) fn create_for_start(
     launch: &Launch,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
-    create_inner(launch, None, false)
+    create_inner(launch, None, false, Reading::Whole)
+}
+
+/// The launch and prepared identity of a conversation another process will
+/// serve, which reads its history itself. The transcript is found and opened
+/// here, so that a missing one refuses the start, but not read: that takes
+/// seconds for a long conversation.
+pub fn create_unread(
+    launch: &Launch,
+    settings: Option<ResumeSettings>,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
+    let prepared = settings
+        .map(|settings| PreparedIdentity::resuming(launch, settings))
+        .transpose()?;
+    create_inner(launch, prepared, false, Reading::None)
 }
 
 pub(super) fn create_history_for_start(
     launch: &Launch,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
-    create_inner(launch, None, true)
+    create_inner(launch, None, true, Reading::Whole)
+}
+
+pub(super) fn create_history_ending(
+    launch: &Launch,
+    bytes: u64,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
+    create_inner(launch, None, true, Reading::Ending(bytes))
+}
+
+/// How much of a resumed conversation's transcript to read.
+#[derive(Clone, Copy)]
+enum Reading {
+    Whole,
+    /// About this many of its last bytes.
+    Ending(u64),
+    /// None of it, once it is known to be there, when a provider resumes it.
+    None,
 }
 
 /// Whether a non-JSON stdout line carries a complete Claude frame next to other
@@ -220,6 +251,17 @@ pub struct PreparedIdentity {
     settings: ResumeSettings,
 }
 impl PreparedIdentity {
+    fn resuming(launch: &Launch, settings: ResumeSettings) -> Result<Self, super::SetupError> {
+        let session_id = launch
+            .session_id
+            .clone()
+            .ok_or("Claude settings require an exact conversation to resume")?;
+        Ok(Self {
+            session_id,
+            resumed: true,
+            settings,
+        })
+    }
     fn validate(&self, launch: &Launch) -> Result<(), String> {
         validate_id(&self.session_id)?;
         if self.resumed != launch.session_id.is_some()
@@ -269,19 +311,8 @@ pub fn create_with_resume_settings(
     launch: &Launch,
     settings: ResumeSettings,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
-    let session_id = launch
-        .session_id
-        .clone()
-        .ok_or("Claude settings require an exact conversation to resume")?;
-    create_inner(
-        launch,
-        Some(PreparedIdentity {
-            session_id,
-            resumed: true,
-            settings,
-        }),
-        false,
-    )
+    let prepared = PreparedIdentity::resuming(launch, settings)?;
+    create_inner(launch, Some(prepared), false, Reading::Whole)
 }
 
 pub(crate) fn create_prepared(
@@ -289,13 +320,14 @@ pub(crate) fn create_prepared(
     identity: PreparedIdentity,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
     identity.validate(launch)?;
-    create_inner(launch, Some(identity), false).map_err(|error| error.to_string())
+    create_inner(launch, Some(identity), false, Reading::Whole).map_err(|error| error.to_string())
 }
 
 fn create_inner(
     launch: &Launch,
     prepared: Option<PreparedIdentity>,
     forced_history: bool,
+    reading: Reading,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
     if forced_history
         && (launch
@@ -346,10 +378,21 @@ fn create_inner(
         Some(saved::Source::claude(config, cwd))
     });
     let (history, history_error) = match transcript
-        .map(|((config, cwd), id)| History::open(&config, &cwd, id, saved_root.as_deref()))
+        .map(|((config, cwd), id)| {
+            let saved_root = saved_root.as_deref();
+            let ending = match reading {
+                Reading::None if !history_only => {
+                    return History::confirm(&config, &cwd, id).map(|()| None);
+                }
+                // A reader with no provider is all that will show it.
+                Reading::Whole | Reading::None => None,
+                Reading::Ending(bytes) => Some(bytes),
+            };
+            History::open(&config, &cwd, id, saved_root, ending).map(Some)
+        })
         .transpose()
     {
-        Ok(history) => (history, None),
+        Ok(history) => (history.flatten(), None),
         Err(HistoryUnavailable::Unreadable(error)) if !history_only => {
             tracing::warn!(%error, "Resuming a Claude conversation without its saved history");
             (None, Some(error.to_string()))
@@ -370,6 +413,11 @@ fn create_inner(
     if launch.session_id.is_none() {
         spec.arguments.push(format!("--session-id={session_id}"));
     }
+    // Until a turn reports what runs, what the launch asked for is what the
+    // conversation is on.
+    let launch_option = |flag| {
+        cagents::chat::fresh::claude_option(&launch.recipe.arguments, flag).map(str::to_owned)
+    };
     Ok((
         spec,
         Box::new(Claude {
@@ -391,7 +439,8 @@ fn create_inner(
             saved_root,
             saved_source,
             titles: super::claude_titles::ClaudeTitles::new(launch),
-            selected: launch_model(&launch.recipe.arguments),
+            selected: launch_option("--model"),
+            reasoning: launch_option("--effort"),
             plans: config_dir(launch, &launch.recipe.working_directory)
                 .map(|config| plan::directory(&config)),
             ..Claude::default()
@@ -465,22 +514,6 @@ pub(super) fn config_dir(launch: &Launch, cwd: &Path) -> Option<PathBuf> {
         Some(config) => Some(cwd.join(config)),
         None => value("HOME").map(|home| cwd.join(home).join(".claude")),
     }
-}
-
-/// The model a launch asks for with `--model`, the last one where it repeats,
-/// as Claude Code reads it: until a turn reports what runs, this is the
-/// conversation's model.
-fn launch_model(arguments: &[String]) -> Option<String> {
-    let mut model = None;
-    let mut args = arguments.iter();
-    while let Some(arg) = args.next() {
-        if let Some(value) = arg.strip_prefix("--model=") {
-            model = Some(value);
-        } else if arg == "--model" {
-            model = args.next().map(String::as_str);
-        }
-    }
-    model.filter(|model| !model.is_empty()).map(str::to_owned)
 }
 
 /// Record a provider-confirmed rotation in the recipe: after an
@@ -1666,6 +1699,11 @@ struct Claude {
     /// The compaction Claude Code last reported failed, which the status
     /// says until the turn reports something else.
     compaction_failed: bool,
+    /// Why Claude Code makes its request again, until that is answered.
+    trying_again: Option<String>,
+    /// How much of the running compaction's summary is written, as Claude Code
+    /// last said.
+    compacted: Option<u64>,
     /// The running main turn received content this version cannot show.
     turn_unsupported_content: bool,
     /// The running main turn produced something the transcript can show.
@@ -3763,7 +3801,7 @@ impl Claude {
             }
             // Auxiliary session frames are not transcript data. Each one used
             // to reach the transcript as a system item holding the raw JSON of
-            // the frame, so a session with hooks, a retry or a background task
+            // the frame, so a session with hooks or a background task
             // narrated its own plumbing at the reader - and the surface pinned
             // the newest of them above the conversation as though it were the
             // chat's subtitle. A failure still reaches the reader through the
@@ -3774,11 +3812,11 @@ impl Claude {
             | "hook_started"
             | "hook_progress"
             | "hook_response"
-            | "api_retry"
             // A side question's progress; its answer is the control response.
             | "control_request_progress"
             | "vcs_state_changed"
             | "elicitation_complete" => {}
+            "api_retry" => self.try_again(frame, step),
             "thinking_tokens" => step.thinking_progress = true,
             other => self.warn_unknown("system", other),
         }
@@ -3797,6 +3835,7 @@ mod blocked_calls;
 mod events;
 mod history;
 mod history_branches;
+mod history_scan;
 #[cfg(test)]
 mod history_tests;
 mod login;

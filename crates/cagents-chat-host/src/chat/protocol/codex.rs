@@ -26,7 +26,9 @@ use std::{
 
 mod adapter;
 mod events;
+mod hooks;
 mod images;
+mod recorded_agents;
 mod reports;
 pub mod rollout;
 mod session;
@@ -738,6 +740,7 @@ fn create_inner(
             thread: launch.session_id.clone(),
             name_revision: 0,
             start,
+            projects: None,
             alias,
             cwd: launch.recipe.working_directory.clone(),
             expected_home,
@@ -781,6 +784,8 @@ fn create_inner(
             compaction_attribution_lost: false,
             lifecycle_revision: 0,
             suggestion_turn: None,
+            submissions: Default::default(),
+            queue_inputs: Vec::new(),
             prediction_turn: None,
             predictions_unsupported: false,
             latest_turn: None,
@@ -1243,6 +1248,9 @@ struct Codex {
     /// A rename notification can arrive while a metadata request is in flight.
     name_revision: u64,
     start: Value,
+    /// Whether the project is trusted, as the thread's own configuration says
+    /// it. Only for a server this conversation starts itself.
+    projects: Option<Value>,
     alias: Option<PathBuf>,
     cwd: PathBuf,
     expected_home: PathBuf,
@@ -1311,6 +1319,8 @@ struct Codex {
     compaction_attribution_lost: bool,
     lifecycle_revision: u64,
     suggestion_turn: Option<String>,
+    submissions: hooks::Submissions,
+    queue_inputs: Vec<hooks::Queued>,
     prediction_turn: Option<String>,
     predictions_unsupported: bool,
     /// The thread's newest turn, finished or not, which `thread/sample`

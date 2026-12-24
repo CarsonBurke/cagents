@@ -555,6 +555,26 @@ fn source_control_header_parts_scoped<'a>(
         // offers the tree/flat switch: the flat list exists for reading
         // diffs, not for browsing. An empty list has nothing to arrange.
         PanelView::Git(tab) if lists_changed_files(source, tab) => {
+            if tab == ChangesTab::Changes && state.stashes(key).is_some() {
+                // It would take files along that nobody was shown.
+                let unlisted = source.untracked_overflow;
+                controls.push(
+                    scale(crate::ui_controls::icon_button(
+                        Icon::Inbox,
+                        if unlisted {
+                            "Too many untracked files to stash. Add their folder to .gitignore."
+                        } else {
+                            "Stash changes"
+                        },
+                    ))
+                    .on_press_maybe(gated(
+                        SidebarAction::Stash { key: key.clone() },
+                        modal_open || unlisted || !source.can_stash(),
+                    ))
+                    .id(scope.entity("panel.stash", key.worktree_id))
+                    .into(),
+                );
+            }
             controls.push(list_mode_toggle(
                 key,
                 chrome,
@@ -2559,7 +2579,7 @@ fn changes_section<'a>(
                 // as nothing left to do.
                 "No changes in the working tree."
             } else {
-                "Working tree clean."
+                "Nothing to commit."
             },
         ));
         // With nothing to commit the commit box is gone, but the last commit
@@ -2646,7 +2666,97 @@ fn changes_section<'a>(
             },
         ));
     }
+    if let Some(stashes) = state
+        .stashes(&source.key)
+        .filter(|stashes| !stashes.is_empty())
+    {
+        let section = PanelSection::Stashes;
+        let expanded = state.section_expanded(section);
+        column = column.push(panel_section(
+            &source.key,
+            section,
+            scope.id(
+                source.chrome.section_id(section),
+                "panel.section",
+                format!("{}.{section:?}", source.key.worktree_id),
+            ),
+            Some(RowCount::exact(stashes.len())),
+            expanded,
+            modal_open,
+            None,
+            || stashes_view(source, stashes, modal_open, scope),
+        ));
+    }
     column.into()
+}
+
+/// The repository's stashes, newest first, with this branch's before those
+/// another branch or worktree put aside.
+fn stashes_view<'a>(
+    source: &'a SourceControlModel,
+    stashes: &'a [Stash],
+    modal_open: bool,
+    scope: PanelScope,
+) -> Element<'a, SidebarAction> {
+    let calendar = crate::ui_controls::Calendar::now();
+    let here = source.branch.as_ref().map(|branch| branch.as_str());
+    let (ours, others): (Vec<_>, Vec<_>) = stashes
+        .iter()
+        .partition(|stash| here.is_some() && stash.branch.as_deref() == here);
+    let rows = ours
+        .into_iter()
+        .chain(others)
+        .map(|stash| -> Element<'a, SidebarAction> {
+            let when = jiff::Timestamp::from_second(stash.unix_seconds)
+                .map(|at| calendar.recent(at).text)
+                .unwrap_or_default();
+            let detail = match stash.branch.as_deref() {
+                Some(branch) if Some(branch) != here => format!("{branch} · {when}"),
+                _ => when,
+            };
+            let suffix = format!("{}.{}", source.key.worktree_id, stash.oid.as_str());
+            widget::row::with_children(vec![
+                widget::column::with_children(vec![
+                    crate::ui_controls::fade_text(&*stash.message)
+                        .width(Length::Fill)
+                        .into(),
+                    crate::ui_controls::FadeText::caption(detail)
+                        .width(Length::Fill)
+                        .into(),
+                ])
+                .width(Length::Fill)
+                .into(),
+                panel_icon_action(
+                    Icon::Undo,
+                    format!("Restore {}", stash.message),
+                    gated(
+                        SidebarAction::RestoreStash {
+                            key: source.key.clone(),
+                            stash: stash.oid.clone(),
+                        },
+                        modal_open || !source.can_stash(),
+                    ),
+                    scope.entity("panel.stash.restore", &suffix),
+                ),
+                panel_icon_action(
+                    Icon::Delete,
+                    format!("Delete {}…", stash.message),
+                    gated(
+                        SidebarAction::RequestDropStash {
+                            key: source.key.clone(),
+                            stash: stash.clone(),
+                        },
+                        modal_open || source.busy(),
+                    ),
+                    scope.entity("panel.stash.delete", &suffix),
+                ),
+            ])
+            .spacing(space::XS)
+            .padding([space::XXS, space::XS])
+            .align_y(Alignment::Center)
+            .into()
+        });
+    widget::column::with_children(rows.collect::<Vec<_>>()).into()
 }
 
 fn branch_changes_section<'a>(
@@ -4097,7 +4207,7 @@ fn changes_footer<'a>(
     };
     let kind = source.operation.as_ref().map(|operation| operation.kind);
     let commit_hint = if !has_subject && !continues_without_commit {
-        "Enter a commit summary"
+        "Enter a commit subject"
     } else if source.busy() {
         "Git operation in progress"
     } else if continuing && source.conflict_count() > 0 {
@@ -4206,7 +4316,10 @@ fn changes_footer<'a>(
         .push(commit);
     let mut buttons = buttons.push(widget::Space::new().width(Length::Fill));
     if let Some(amend) = amend {
-        buttons = buttons.push(amend);
+        buttons = buttons.push(crate::interaction::tooltip(
+            amend,
+            "Replace the last commit instead of adding one",
+        ));
     }
     column = column.push(buttons);
     column.into()
@@ -4711,6 +4824,18 @@ pub fn git_confirmation_dialog<'a>(
                 "Abort",
             )
         }
+        GitConfirmation::DropStash { stash, .. } => (
+            "Delete this stash?".to_owned(),
+            match stash.branch.as_deref() {
+                Some(branch) => format!(
+                    "“{}”, stashed on {branch}, and the changes in it are lost.",
+                    stash.message
+                ),
+                None => format!("“{}” and the changes in it are lost.", stash.message),
+            },
+            "There is no undo for this.",
+            "Delete",
+        ),
     };
     crate::dialog_ui::confirmation_surface(
         surface_id,

@@ -377,7 +377,10 @@ impl Runtime {
     /// Whether the unsent draft holds anything worth keeping: text other
     /// than whitespace, or an attachment.
     pub(super) fn has_unsent_words_or_attachments(&self) -> bool {
-        !self.unsent_attachments().is_empty() || !self.unsent_text().trim().is_empty()
+        !self.unsent_attachments().is_empty()
+            || self.attachment_inserts.owes_device()
+            || !self.unsent_text().trim().is_empty()
+            || !self.history.set_aside().is_empty()
     }
 
     pub(super) fn pending_admission_view(
@@ -1219,6 +1222,15 @@ impl Cagents {
                     || self.reopening_write_failed(card),
             }
         }
+    }
+
+    /// Whether the chat `card`, which awaits admission, is on its way: not a
+    /// copy, not fenced, and not waiting for the reader to try again.
+    pub(in crate::app) fn chat_opens_by_itself(&self, card: CardId) -> bool {
+        matches!(
+            self.pending_pane(card),
+            PendingPane::Waiting { retry: false, .. }
+        )
     }
 
     /// Stashes what the chat `card` shows and takes away its runtime, so the

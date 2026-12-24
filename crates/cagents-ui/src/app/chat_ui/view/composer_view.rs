@@ -1,5 +1,12 @@
 use super::*;
 
+fn transfer_row(children: Vec<Element<'_, Message>>) -> Element<'_, Message> {
+    widget::row::with_children(children)
+        .spacing(step::GAP_S)
+        .align_y(Alignment::Center)
+        .into()
+}
+
 impl Runtime {
     /// The page of history this conversation is waiting on, if any.
     pub(super) fn paging(&self) -> Option<Page> {
@@ -432,6 +439,72 @@ impl Runtime {
         self.pictures_above
             && self.attachment_inserts.image_saves() == self.attachment_inserts.count()
             && self.attachment_inserts.transfers.percent().is_none()
+    }
+
+    /// Where the composer says how its loading attachments are getting on,
+    /// with a way to stop sending them to a device; and, once a device didn't
+    /// receive some, why, with a way to send them again or let them go. One
+    /// can fail while others are still on their way.
+    pub(super) fn attachment_transfer_row(&self, target: Target) -> Option<Element<'_, Message>> {
+        let rows: Vec<_> = self
+            .attachment_loading_row(target)
+            .into_iter()
+            .chain(self.unsent_attachments_row(target))
+            .collect();
+        (!rows.is_empty()).then(|| {
+            widget::column::with_children(rows)
+                .spacing(step::GAP_XS)
+                .into()
+        })
+    }
+
+    fn attachment_loading_row(&self, target: Target) -> Option<Element<'_, Message>> {
+        let caption = self.attachment_loading_caption()?;
+        if self.loads_pictures_only() {
+            return None;
+        }
+        // Its percentage changes too often to be read out each time.
+        let caption = design::caption(caption)
+            .class(cosmic::theme::Text::Custom(design::muted_text))
+            .wrapping(iced::widget::text::Wrapping::Word);
+        // What is saved here is done before a button could be pressed.
+        if self.attachment_inserts.transfers.percent().is_none() {
+            return Some(caption.into());
+        }
+        Some(transfer_row(vec![
+            caption.width(Length::Fill).into(),
+            crate::ui_controls::button::quiet("Cancel")
+                .compact()
+                .on_press(action(Action::CancelAttachmentTransfers(target)))
+                .into(),
+        ]))
+    }
+
+    fn unsent_attachments_row(&self, target: Target) -> Option<Element<'_, Message>> {
+        let unsent = self.attachment_inserts.unsent.as_ref()?;
+        // Sending them again sends the message that waited for them too.
+        let again = if unsent.send.is_some() {
+            "Send again"
+        } else {
+            "Retry"
+        };
+        Some(transfer_row(vec![
+            crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE),
+            design::caption(unsent.caption())
+                .live(Live::Polite)
+                .class(cosmic::theme::Text::Custom(design::warning_text))
+                .wrapping(iced::widget::text::Wrapping::Word)
+                .width(Length::Fill)
+                .into(),
+            crate::ui_controls::button::secondary(again)
+                .compact()
+                .on_press(action(Action::RetryUnsentAttachments(target)))
+                .into(),
+            crate::ui_controls::button::quiet("Discard")
+                .compact()
+                .on_press(action(Action::DiscardUnsentAttachments(target)))
+                .into(),
+        ]))
     }
 
     /// The draft's images side by side, large enough to be recognized before
@@ -965,10 +1038,10 @@ impl Runtime {
                 .find(|offer| offer.provider == self.session.launch.provider);
             let default_effort = own
                 .and_then(|offer| offer.catalog)
-                .and_then(|catalog| catalog.default_effort(self.chosen_model().id));
+                .and_then(|catalog| catalog.default_effort(self.shown_model().id));
             let label = footer_model_label(
                 snapshot,
-                self.chosen_model(),
+                self.shown_model(),
                 draft,
                 self.session.launch.provider,
                 fit,
@@ -1518,10 +1591,10 @@ impl Runtime {
             draft,
             (
                 provider,
-                self.chosen_model()
+                self.shown_model()
                     .model(&self.snapshot)
                     .map(|model| model.id.as_str())
-                    .or(self.chosen_model().id),
+                    .or(self.shown_model().id),
             ),
             query,
             browsing,
@@ -1543,7 +1616,7 @@ impl Runtime {
         let own = searching || browsing == provider;
         if own
             && self.snapshot.capabilities.reasoning_selection
-            && let Some(model) = self.chosen_model().model(&self.snapshot)
+            && let Some(model) = self.effort_model()
             && !model.reasoning.is_empty()
         {
             let default_effort = reasoning_default(&self.snapshot, model, catalog);
@@ -1556,7 +1629,7 @@ impl Runtime {
                 self.target,
                 model,
                 default_effort,
-                self.chosen_model().reasoning,
+                self.shown_model().reasoning,
             ));
         }
         if own && let Some(mode) = &self.snapshot.fast_mode {

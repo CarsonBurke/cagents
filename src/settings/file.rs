@@ -44,6 +44,17 @@ impl FileProblem {
     pub fn refuses_file(&self) -> bool {
         self.unused.is_none()
     }
+
+    /// Whether what the file says of the setting `name` is unknown: the file,
+    /// that setting or a value within it could not be used.
+    pub fn hides(&self, name: &str) -> bool {
+        self.unused.as_ref().is_none_or(|unused| {
+            unused
+                .0
+                .iter()
+                .any(|path| matches!(path.first(), Some(Segment::Key(key)) if key == name))
+        })
+    }
 }
 
 /// Where in the settings file values stand that this build can't use.

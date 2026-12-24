@@ -427,7 +427,9 @@ impl Cagents {
             pane.project(&self.sidebar_model)
                 .map(|project| (project, target))
         });
-        let checkout_open = applied.open_checkout;
+        let checkout_open = applied
+            .open_checkout
+            .map(|path| (pane.project(&self.sidebar_model), path));
         let descriptions_open = applied.descriptions_open;
         if let Some(asked) = applied.merge {
             tasks.push(self.ask_merge(asked));
@@ -472,8 +474,11 @@ impl Cagents {
         for url in links {
             tasks.push(self.open_clicked_link_from(Some(card), url));
         }
-        if let Some(path) = checkout_open {
-            tasks.push(self.open_checkout(path, false, DurableChange::Navigation).1);
+        if let Some((project, path)) = checkout_open {
+            tasks.push(match project.filter(|_| crate::device::is_remote()) {
+                Some(project) => self.open_device_pull_request_checkout(project, path),
+                None => self.open_checkout(path, false, DurableChange::Navigation).1,
+            });
         }
         if let Some((project, target)) = checkout {
             tasks.push(self.prepare_pr_checkout(card, project, target));
@@ -522,6 +527,7 @@ impl Cagents {
             )));
         }
         runtime.set_auto_save(self.settings.editor_auto_save);
+        runtime.set_auto_close(self.settings.editor_auto_close);
         runtime.set_editor_font(
             cagents_ui_terminal::monospace_font(self.settings.editor_font_family()),
             self.settings.editor_font_size(),
@@ -533,6 +539,7 @@ impl Cagents {
         );
         runtime.set_syntax_theme(self.settings.syntax_theme());
         drop(runtime.set_diff_hide_unchanged(self.settings.diff_hide_unchanged));
+        runtime.set_diff_ignore_whitespace(self.settings.diff_ignore_whitespace);
         runtime.set_external_editors((*self.sidebar_model.external_editors).clone());
         let released = self.released_repository_navigation.remove(&card);
         if let Some(navigation) = self

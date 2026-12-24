@@ -5,7 +5,7 @@ use iced::advanced::Renderer as _;
 use iced::advanced::text::{Paragraph, Renderer as TextRenderer};
 use iced::advanced::{
     Clipboard, Layout, Shell, Widget, layout, mouse, renderer,
-    widget::{Tree, tree},
+    widget::{Id, Tree, operation, tree},
 };
 use iced::widget::text::{Span, Wrapping};
 use iced::{Event, Point, Rectangle, Size};
@@ -71,6 +71,151 @@ pub(super) struct State {
     /// Whether a button is held over the text, as while a selection is
     /// dragged, whoever draws the selection.
     pressed: bool,
+    /// The links, each a stop of the keyboard's, in reading order. While long
+    /// text waits for its layout they are those it was last shown with.
+    stops: Vec<LinkStop>,
+    /// The spans `stops` were read from.
+    stops_from: Option<Arc<[Span<'static, markdown::Uri>]>>,
+    /// The bounds of each of `stops` on every line it is on, in the text's
+    /// frame, read only when something asks and kept while the text, its
+    /// layout and its links stay as they are.
+    stop_lines: std::cell::OnceCell<Vec<Vec<Rectangle>>>,
+    /// The layout `stop_lines` is read from.
+    lines_of: LinesOf,
+    /// Which of `stops` has the keyboard. `focused` is the selection's.
+    focused_link: Option<usize>,
+}
+
+/// Which layout the lines of a text's links were read from.
+enum LinesOf {
+    Nothing,
+    /// The paragraph shaped on the UI thread, in this room. Where it is shaped
+    /// from other text the lines are dropped with it.
+    Paragraph(Shape),
+    Flow(std::sync::Weak<flow_layout::Prepared>),
+}
+
+impl LinesOf {
+    fn is(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Nothing, Self::Nothing) => true,
+            (Self::Paragraph(shape), Self::Paragraph(other)) => shape == other,
+            (Self::Flow(ready), Self::Flow(other)) => ready.ptr_eq(other),
+            _ => false,
+        }
+    }
+}
+
+/// One link among the text, however many spans and lines it takes.
+#[derive(Clone)]
+struct LinkStop {
+    id: Id,
+    spans: std::ops::Range<usize>,
+    bytes: std::ops::Range<usize>,
+    uri: markdown::Uri,
+    /// What a pull request link's card says.
+    tip: Option<Arc<pull_request_links::LinkTip>>,
+}
+
+/// The links of `spans`, in reading order. A pull request's glyph and its
+/// label are one link.
+fn link_stops(
+    spans: &[Span<'static, markdown::Uri>],
+    inlines: Option<&markdown::Inlines>,
+) -> Vec<LinkStop> {
+    let mut stops = Vec::new();
+    let mut index = 0;
+    let mut offset = 0;
+    while index < spans.len() {
+        let Some(uri) = spans[index].link.clone() else {
+            offset += spans[index].text.len();
+            index += 1;
+            continue;
+        };
+        let tip = inlines.and_then(|inlines| inlines.tip_span_range(index));
+        let end = match &tip {
+            Some((range, _)) => range.end.min(spans.len()),
+            None => {
+                index
+                    + spans[index..]
+                        .iter()
+                        .take_while(|span| span.link.as_ref() == Some(&uri))
+                        .count()
+            }
+        };
+        let start = offset;
+        offset += spans[index..end]
+            .iter()
+            .map(|span| span.text.len())
+            .sum::<usize>();
+        stops.push(LinkStop {
+            id: Id::unique(),
+            spans: index..end,
+            bytes: start..offset,
+            uri,
+            tip: tip.map(|(_, tip)| tip.clone()),
+        });
+        index = end;
+    }
+    stops
+}
+
+/// The bounds of each of `stops` on every line of `paragraph` it is on.
+fn shaped_lines(paragraph: &ParagraphBuffer, stops: &[LinkStop]) -> Vec<Vec<Rectangle>> {
+    let mut lines = vec![Vec::new(); stops.len()];
+    for run in paragraph.buffer().layout_runs() {
+        let mut row: Vec<(usize, f32, f32)> = Vec::new();
+        for glyph in run.glyphs {
+            let at = stops.partition_point(|stop| stop.spans.end <= glyph.metadata);
+            if !stops
+                .get(at)
+                .is_some_and(|stop| stop.spans.contains(&glyph.metadata))
+            {
+                continue;
+            }
+            let left = glyph.x.min(glyph.x + glyph.w);
+            let right = glyph.x.max(glyph.x + glyph.w);
+            match row.iter_mut().find(|(stop, ..)| *stop == at) {
+                Some((_, start, end)) => {
+                    *start = start.min(left);
+                    *end = end.max(right);
+                }
+                None => row.push((at, left, right)),
+            }
+        }
+        for (at, left, right) in row {
+            lines[at].push(Rectangle::new(
+                Point::new(left, run.line_top),
+                Size::new((right - left).max(1.0), run.line_height),
+            ));
+        }
+    }
+    lines
+}
+
+/// What holds all of `lines`.
+fn enclosing(lines: &[Rectangle]) -> Option<Rectangle> {
+    lines.iter().copied().reduce(|all, line| all.union(&line))
+}
+
+/// One link's hold on the keyboard, among those of its text.
+struct StopFocus<'a> {
+    focused: &'a mut Option<usize>,
+    index: usize,
+}
+
+impl operation::Focusable for StopFocus<'_> {
+    fn is_focused(&self) -> bool {
+        *self.focused == Some(self.index)
+    }
+    fn focus(&mut self) {
+        *self.focused = Some(self.index);
+    }
+    fn unfocus(&mut self) {
+        if *self.focused == Some(self.index) {
+            *self.focused = None;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -116,6 +261,11 @@ impl Default for State {
             focused: false,
             link: None,
             pressed: false,
+            stops: Vec::new(),
+            stops_from: None,
+            stop_lines: std::cell::OnceCell::new(),
+            lines_of: LinesOf::Nothing,
+            focused_link: None,
         }
     }
 }
@@ -187,16 +337,21 @@ pub(super) fn prepare_nearby(state: &mut dyn std::any::Any) {
     }
 }
 
-/// A pull request link the pointer rests on and the card it opens.
+/// A pull request link the pointer rests on, or a key opened, and its card.
 struct LinkCard {
     tip: Arc<pull_request_links::LinkTip>,
-    /// The bounds of the part of the link under the pointer, in the text's
-    /// frame.
+    /// The bounds of the part of the link under the pointer, or of its first
+    /// line, in the text's frame.
     anchor: Rectangle,
     card: crate::interaction::HoverCard<Message>,
     /// What the card's content was read from, and the minute it was built
     /// in, so it is built again only when a fact or a relative time changes.
     shows: Option<(pull_request_links::Stamp, u64)>,
+    /// The link whose key opened the card, which takes the keyboard back.
+    from: Option<Id>,
+    /// How far the window's frame was from the layout's when the card was
+    /// last laid over it.
+    translation: iced::Vector,
 }
 
 impl LinkCard {
@@ -215,6 +370,15 @@ impl LinkCard {
     }
 }
 
+/// Now, as Unix milliseconds.
+fn epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
 #[cfg(test)]
 thread_local! {
     /// Paragraphs shaped synchronously on this thread, for frame measurements.
@@ -222,7 +386,7 @@ thread_local! {
 }
 
 /// The room, size and font a block's spans are laid out with.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Shape {
     bounds: Size,
     size: iced::Pixels,
@@ -440,9 +604,269 @@ impl State {
                 anchor,
                 card: crate::interaction::HoverCard::new(now),
                 shows: None,
+                from: None,
+                translation: iced::Vector::ZERO,
             });
         }
         shown
+    }
+
+    /// Reads the links again once the text laid out has others, keeping each
+    /// one's identity, and with it the keyboard, through a streamed answer's
+    /// rewrites.
+    fn sync_stops(&mut self) {
+        let lines_of = match (&self.flow, &self.flow_ready, &self.stand_in) {
+            (Some(_), Some(ready), _) | (Some(_), None, Some(StandIn::Flow(ready))) => {
+                LinesOf::Flow(Arc::downgrade(ready))
+            }
+            (Some(_), None, None) => LinesOf::Nothing,
+            (None, ..) | (Some(_), None, Some(StandIn::Paragraph { .. })) => {
+                self.shape.map_or(LinesOf::Nothing, LinesOf::Paragraph)
+            }
+        };
+        if !self.lines_of.is(&lines_of) {
+            self.stop_lines.take();
+            self.lines_of = lines_of;
+        }
+        // Long text has no spans until it is laid out.
+        if self.flow.is_some() && self.flow_ready.is_none() {
+            return;
+        }
+        let Some(spans) = self.spans.clone() else {
+            return;
+        };
+        if self
+            .stops_from
+            .as_ref()
+            .is_some_and(|from| Arc::ptr_eq(from, &spans))
+        {
+            return;
+        }
+        let mut stops = link_stops(&spans, self.inlines.as_deref());
+        self.stops_from = Some(spans);
+        let old = std::mem::take(&mut self.stops);
+        let same_places = old.len() == stops.len()
+            && old
+                .iter()
+                .zip(&stops)
+                .all(|(old, stop)| old.spans == stop.spans && old.bytes == stop.bytes);
+        if !same_places {
+            self.stop_lines.take();
+        }
+        if old.is_empty() {
+            self.stops = stops;
+            return;
+        }
+        let focused = self
+            .focused_link
+            .take()
+            .and_then(|index| old.get(index).cloned());
+        let opener = self
+            .link
+            .as_ref()
+            .and_then(|link| link.from.as_ref())
+            .and_then(|from| old.iter().find(|stop| stop.id == *from).cloned());
+        // The same link where it was, or else the next one to the same
+        // address: closing `**bold**` moves all the text after it. Both are in
+        // reading order.
+        let mut kept = vec![false; stops.len()];
+        let mut left: std::collections::HashMap<_, std::collections::VecDeque<_>> =
+            std::collections::HashMap::new();
+        let mut unread = stops.iter_mut().zip(&mut kept).peekable();
+        for old in &old {
+            while unread
+                .next_if(|(stop, _)| stop.bytes.start < old.bytes.start)
+                .is_some()
+            {}
+            let in_place = unread
+                .next_if(|(stop, _)| stop.bytes.start == old.bytes.start && stop.uri == old.uri);
+            if let Some((stop, kept)) = in_place {
+                stop.id = old.id.clone();
+                *kept = true;
+            } else {
+                left.entry(&old.uri).or_default().push_back(&old.id);
+            }
+        }
+        for (stop, _) in stops.iter_mut().zip(kept).filter(|(_, kept)| !kept) {
+            if let Some(id) = left.get_mut(&stop.uri).and_then(|ids| ids.pop_front()) {
+                stop.id = id.clone();
+            }
+        }
+        self.stops = stops;
+        if let Some(stop) = focused {
+            self.focused_link = self.stop_near(&stop);
+        }
+        if let Some(stop) = opener
+            && self.stop_index(&stop.id).is_none()
+        {
+            self.link = None;
+            self.focused_link = self.stop_near(&stop);
+        }
+    }
+
+    fn stop_index(&self, id: &Id) -> Option<usize> {
+        self.stops.iter().position(|stop| stop.id == *id)
+    }
+
+    /// `stop` as the text now has it, or the link nearest before where it
+    /// was, or else the first.
+    fn stop_near(&self, stop: &LinkStop) -> Option<usize> {
+        self.stop_index(&stop.id).or_else(|| {
+            let after = self
+                .stops
+                .partition_point(|other| other.bytes.start <= stop.bytes.start);
+            (!self.stops.is_empty()).then(|| after.saturating_sub(1))
+        })
+    }
+
+    /// The bounds of each link on every line it is on, in the text's frame.
+    /// A link has none while its text shows nothing.
+    fn stop_lines(&self) -> &[Vec<Rectangle>] {
+        self.stop_lines.get_or_init(|| {
+            let flowed = |ready: &flow_layout::Prepared| {
+                self.stops
+                    .iter()
+                    .map(|stop| ready.link_lines(stop.spans.clone(), stop.bytes.clone()))
+                    .collect()
+            };
+            if self.stops.is_empty() {
+                return Vec::new();
+            }
+            if self.flow.is_none() {
+                return shaped_lines(self.paragraph(), &self.stops);
+            }
+            match (&self.flow_ready, &self.stand_in) {
+                (Some(ready), _) | (None, Some(StandIn::Flow(ready))) => flowed(ready),
+                (None, Some(StandIn::Paragraph { paragraph, .. })) => {
+                    shaped_lines(paragraph, &self.stops)
+                }
+                (None, None) => vec![Vec::new(); self.stops.len()],
+            }
+        })
+    }
+
+    /// Whether a key opened the card that shows.
+    fn card_is_keyed(&self) -> bool {
+        self.link.as_ref().is_some_and(|link| link.card.is_keyed())
+    }
+
+    /// Opens the card of the pull request link `index` and gives it the
+    /// keyboard. Returns whether that link has one.
+    fn open_card(&mut self, index: usize, target: Target, now: iced::time::Instant) -> bool {
+        let Some((tip, from)) = self
+            .stops
+            .get(index)
+            .and_then(|stop| Some((stop.tip.clone()?, stop.id.clone())))
+        else {
+            return false;
+        };
+        let Some(anchor) = self
+            .stop_lines()
+            .get(index)
+            .and_then(|lines| lines.first())
+            .copied()
+        else {
+            return false;
+        };
+        let mut link = LinkCard {
+            tip,
+            anchor,
+            card: crate::interaction::HoverCard::opened_by_key(now)
+                .on_escape(action(Action::LinkCardClosed(target))),
+            shows: None,
+            from: Some(from),
+            translation: iced::Vector::ZERO,
+        };
+        link.refresh(epoch_ms());
+        self.link = Some(link);
+        self.focused_link = None;
+        true
+    }
+
+    /// Closes a card a key opened, and gives its link the keyboard back if
+    /// `returns`.
+    fn close_keyed(&mut self, returns: bool) {
+        let from = self.link.take().and_then(|link| link.from);
+        if returns {
+            self.focused_link = from.and_then(|from| self.stop_index(&from));
+        }
+    }
+
+    /// Closes a card a key opened once the keyboard has left it, or its link
+    /// is gone. Returns whether it did.
+    ///
+    /// The card only notes that it closed. Its link takes the keyboard back
+    /// here, before an operation can give that to something else: whatever
+    /// takes it later takes it from the link. A row out of view hears of no key
+    /// and no frame, so that is as its overlay is asked for and as an operation
+    /// arrives, which reach every mounted row.
+    fn settle_keyed(&mut self) -> bool {
+        // One the pointer opened stays closed while the pointer is on its link.
+        let Some(link) = self.link.as_ref().filter(|link| link.card.is_keyed()) else {
+            return false;
+        };
+        if link.card.is_dismissed() {
+            let returns = link.card.returns_focus();
+            self.close_keyed(returns);
+            return true;
+        }
+        if self.opener().is_none() {
+            self.close_keyed(false);
+            return true;
+        }
+        false
+    }
+
+    /// Which link's key opened the card that shows, if one did.
+    fn opener(&self) -> Option<usize> {
+        self.stop_index(self.link.as_ref()?.from.as_ref()?)
+    }
+
+    /// Keeps a card a key opened beside its link, wherever the text has moved
+    /// it, and showing what that link does now.
+    fn follow_opener(&mut self) {
+        let Some(index) = self.opener() else {
+            return;
+        };
+        let anchor = self
+            .stop_lines()
+            .get(index)
+            .and_then(|lines| lines.first())
+            .copied();
+        let tip = self.stops[index].tip.clone();
+        if let Some(link) = &mut self.link {
+            link.anchor = anchor.unwrap_or(link.anchor);
+            link.tip = tip.unwrap_or_else(|| link.tip.clone());
+        }
+    }
+
+    /// Outlines the link that has the keyboard, on each line it is on.
+    fn draw_link_focus(
+        &self,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        origin: iced::Vector,
+    ) {
+        let Some(lines) = self
+            .focused_link
+            .and_then(|index| self.stop_lines().get(index))
+        else {
+            return;
+        };
+        for line in lines {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: (*line + origin).expand(design::BORDER_WIDTH),
+                    border: iced::Border {
+                        color: design::accent_color(theme),
+                        width: design::BORDER_WIDTH,
+                        radius: design::RADIUS_XS.into(),
+                    },
+                    ..Default::default()
+                },
+                iced::Color::TRANSPARENT,
+            );
+        }
     }
 
     /// The bounds of the hovered link on the visual line under `position`, in
@@ -1027,6 +1451,58 @@ impl Selectable {
         state.hit(position)
     }
 
+    /// Opens the link `index`, as a click on it does.
+    fn open_link(&self, state: &State, index: usize, shell: &mut Shell<'_, Message>) {
+        if let Some(stop) = state.stops.get(index) {
+            shell.publish(action(Action::OpenSharedDocument(
+                self.target,
+                stop.uri.clone(),
+            )));
+        }
+    }
+
+    /// What `key` does on the link `index`, which has the keyboard: Enter
+    /// opens it, and Space or a menu key opens a pull request's card. Space on
+    /// any other link is left to the window, which has it press whatever has
+    /// the keyboard as Enter does.
+    fn press_link(
+        &self,
+        state: &mut State,
+        index: usize,
+        key: &keyboard::Key,
+        modifiers: keyboard::Modifiers,
+        repeat: bool,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        use keyboard::key::Named;
+        if modifiers.control() || modifiers.alt() || modifiers.logo() {
+            return;
+        }
+        let shift = modifiers.shift();
+        let has_card = state
+            .stops
+            .get(index)
+            .is_some_and(|stop| stop.tip.is_some());
+        let enter = !shift && *key == keyboard::Key::Named(Named::Enter);
+        let space = !shift && matches!(key.as_ref(), keyboard::Key::Character(" "));
+        let menu = *key == keyboard::Key::Named(Named::ContextMenu)
+            || (shift && *key == keyboard::Key::Named(Named::F10));
+        if !(enter || (has_card && (space || menu))) {
+            return;
+        }
+        // Taken while it is held down too, when it does nothing more.
+        shell.capture_event();
+        if repeat {
+            return;
+        }
+        if enter {
+            self.open_link(state, index, shell);
+        } else if state.open_card(index, self.target, iced::time::Instant::now()) {
+            shell.invalidate_layout();
+            shell.request_redraw();
+        }
+    }
+
     /// Those of `matches` to draw, and which of them Find is at. Read as they
     /// are painted, so stepping to another match rebuilds nothing.
     fn marks<'a>(&self, matches: &'a [std::ops::Range<usize>]) -> Matches<'a> {
@@ -1053,6 +1529,123 @@ impl Selectable {
                 ..all
             },
         }
+    }
+
+    /// Draws the text, or what stands in for it.
+    fn draw_text(
+        &self,
+        state: &State,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        defaults: &renderer::Style,
+        layout: Layout<'_>,
+        viewport: &Rectangle,
+    ) {
+        if let Some(flow) = &state.flow {
+            if let Some(ready) = &state.flow_ready {
+                let matches = if self.find_enabled {
+                    flow.borrow_mut()
+                        .find_highlights_for(self.target, &ready.plain)
+                } else {
+                    super::find_navigation::Marks::default()
+                };
+                self.draw_prepared(
+                    state,
+                    ready,
+                    renderer,
+                    theme,
+                    defaults,
+                    layout,
+                    viewport,
+                    &matches,
+                    state.anchor.min(state.end)..state.anchor.max(state.end),
+                    false,
+                );
+            } else if let Some(stand_in) = &state.stand_in {
+                let _stand_in =
+                    crate::ui_trace::part(crate::ui_trace::Phase::Draw, "long text stand-in");
+                // Keep showing the previous layout (UI-thread paragraph or
+                // prior Flow snapshot) until the new Flow layout arrives.
+                match stand_in {
+                    StandIn::Paragraph {
+                        paragraph,
+                        spans,
+                        inlines,
+                    } => paint_shaped(
+                        renderer,
+                        theme,
+                        defaults,
+                        layout.position(),
+                        viewport,
+                        paragraph,
+                        spans,
+                        inlines.as_deref(),
+                        &Matches::default(),
+                        0..0,
+                        self.size,
+                        state.shape,
+                    ),
+                    StandIn::Flow(prepared) => {
+                        let selection = if Arc::ptr_eq(&state.plain, &prepared.plain) {
+                            state.anchor.min(state.end)..state.anchor.max(state.end)
+                        } else {
+                            0..0
+                        };
+                        self.draw_prepared(
+                            state,
+                            prepared,
+                            renderer,
+                            theme,
+                            defaults,
+                            layout,
+                            viewport,
+                            &[],
+                            selection,
+                            true,
+                        );
+                    }
+                }
+            } else if let Some(shape) = state.shape {
+                let failed = flow.borrow().failed();
+                let label = state.flow_label(failed);
+                // Counts, under `CAGENTS_UI_TRACE`, blank grace-period frames
+                // separately from "Loading…" placeholder and failure frames.
+                let trace_label = if failed {
+                    "long text failed"
+                } else if label.is_some() {
+                    "long text loading"
+                } else {
+                    "long text blank"
+                };
+                let _waiting = crate::ui_trace::part(crate::ui_trace::Phase::Draw, trace_label);
+                let Some(label) = label else {
+                    return;
+                };
+                renderer.fill_text(
+                    shape.text(label.to_owned()),
+                    layout.position(),
+                    defaults.text_color,
+                    *viewport,
+                );
+            }
+            return;
+        }
+        let paragraph = state.paragraph();
+        let matches = self.marks(&self.matches);
+        paint_shaped(
+            renderer,
+            theme,
+            defaults,
+            layout.position(),
+            viewport,
+            paragraph,
+            &self.spans,
+            self.inlines.as_deref(),
+            &matches,
+            state.anchor.min(state.end)..state.anchor.max(state.end),
+            self.size,
+            state.shape,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1385,21 +1978,67 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
         &self,
         layout: Layout<'_>,
         tree: &Tree,
-        _cursor: mouse::Cursor,
+        cursor: mouse::Cursor,
     ) -> iced_accessibility::A11yTree {
-        use iced_accessibility::accesskit::{Node, Rect, Role};
+        use iced_accessibility::accesskit::{Action as A11yAction, HasPopup, Node, Rect, Role};
+        use iced_accessibility::{A11yNode, A11yTree};
+        let state = tree.state.downcast_ref::<State>();
         let mut bounds = layout.bounds();
         bounds.x -= layout.virtual_offset().x;
         bounds.y -= layout.virtual_offset().y;
         let mut node = Node::new(Role::Label);
-        node.set_value(tree.state.downcast_ref::<State>().plain.to_string());
+        node.set_value(state.plain.to_string());
         node.set_bounds(Rect::new(
             bounds.x as f64,
             bounds.y as f64,
             (bounds.x + bounds.width) as f64,
             (bounds.y + bounds.height) as f64,
         ));
-        iced_accessibility::A11yTree::leaf(node, tree.state.downcast_ref::<State>().a11y_id.clone())
+        if state.stops.is_empty() {
+            return A11yTree::leaf(node, state.a11y_id.clone());
+        }
+        let spans = state.stops_from.as_deref().unwrap_or_default();
+        let opener = state.link.as_ref().and_then(|link| link.from.as_ref());
+        let links = state
+            .stops
+            .iter()
+            .zip(state.stop_lines())
+            .map(|(stop, lines)| {
+                let mut link = Node::new(Role::Link);
+                link.set_label(match &stop.tip {
+                    Some(tip) => tip.text().to_owned(),
+                    None => spans
+                        .get(stop.spans.clone())
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|span| span.text.as_ref())
+                        .collect::<String>(),
+                });
+                link.set_url(stop.uri.to_string());
+                link.add_action(A11yAction::Focus);
+                link.add_action(A11yAction::Click);
+                if stop.tip.is_some() {
+                    link.set_has_popup(HasPopup::Dialog);
+                    link.set_expanded(opener == Some(&stop.id));
+                }
+                let bounds = enclosing(lines)
+                    .map_or(bounds, |lines| lines + (bounds.position() - Point::ORIGIN));
+                link.set_bounds(Rect::new(
+                    bounds.x as f64,
+                    bounds.y as f64,
+                    (bounds.x + bounds.width) as f64,
+                    (bounds.y + bounds.height) as f64,
+                ));
+                A11yTree::leaf(link, stop.id.clone())
+            });
+        let card = state.link.as_ref().and_then(|link| {
+            link.card
+                .a11y_nodes(link.translation + layout.virtual_offset(), cursor)
+        });
+        A11yTree::node_with_child_tree(
+            A11yNode::new(node, state.a11y_id.clone()),
+            A11yTree::join(links.chain(card)),
+        )
     }
 
     fn tag(&self) -> tree::Tag {
@@ -1449,6 +2088,16 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             .is_some_and(|(old, current)| std::rc::Rc::ptr_eq(old, current));
         state.target = Some(self.target);
         state.logical = self.logical.clone();
+        if !(same_target && same_logical) {
+            // Another text's links are not these, wherever they lead.
+            state.stops.clear();
+            state.stop_lines.take();
+            state.stops_from = None;
+            state.focused_link = None;
+            if state.card_is_keyed() {
+                state.link = None;
+            }
+        }
         if !same_flow {
             let previous_ready = state.flow_ready.take();
             state.flow_waiting = None;
@@ -1582,6 +2231,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
                 None => flow.bounds(state.plain.len()),
             };
             state.sync_relayout_stand_in();
+            state.sync_stops();
             return layout::Node::new(limits.resolve(Length::Shrink, Length::Shrink, bounds));
         }
         state.relayout_stand_in.0 = None;
@@ -1602,6 +2252,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
                 .is_none_or(|previous| previous != &*self.spans)
             {
                 state.paragraph.take();
+                state.stop_lines.take();
             }
             state.spans = Some(self.spans.clone());
         }
@@ -1611,10 +2262,12 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
                 iced::advanced::text::Difference::Bounds => paragraph.resize(shape.bounds),
                 iced::advanced::text::Difference::Shape => {
                     state.paragraph.take();
+                    state.stop_lines.take();
                 }
             }
         }
         state.shape = Some(shape);
+        state.sync_stops();
         let mut natural = state.paragraph().min_bounds();
         if state.empty_line_caret() {
             natural.height = natural.height.max(
@@ -1633,7 +2286,33 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
         _renderer: &cosmic::Renderer,
         operation: &mut dyn iced::advanced::widget::Operation,
     ) {
-        operation.custom(None, layout.bounds(), tree.state.downcast_mut::<State>());
+        let state = tree.state.downcast_mut::<State>();
+        state.settle_keyed();
+        operation.custom(None, layout.bounds(), state);
+        if state.stops.is_empty() {
+            return;
+        }
+        state.stop_lines();
+        let origin = layout.position() - Point::ORIGIN;
+        let State {
+            stops,
+            stop_lines,
+            focused_link,
+            ..
+        } = state;
+        let lines = stop_lines.get().into_iter().flatten();
+        for (index, (stop, lines)) in stops.iter().zip(lines).enumerate() {
+            // A link of text that shows nothing yet keeps its place.
+            let bounds = enclosing(lines).map_or(layout.bounds(), |lines| lines + origin);
+            operation.focusable(
+                Some(&stop.id),
+                bounds,
+                &mut StopFocus {
+                    focused: focused_link,
+                    index,
+                },
+            );
+        }
     }
 
     fn draw(
@@ -1650,111 +2329,8 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             return;
         }
         let state = tree.state.downcast_ref::<State>();
-        if let Some(flow) = &state.flow {
-            if let Some(ready) = &state.flow_ready {
-                let matches = if self.find_enabled {
-                    flow.borrow_mut()
-                        .find_highlights_for(self.target, &ready.plain)
-                } else {
-                    super::find_navigation::Marks::default()
-                };
-                self.draw_prepared(
-                    state,
-                    ready,
-                    renderer,
-                    theme,
-                    defaults,
-                    layout,
-                    viewport,
-                    &matches,
-                    state.anchor.min(state.end)..state.anchor.max(state.end),
-                    false,
-                );
-            } else if let Some(stand_in) = &state.stand_in {
-                let _stand_in =
-                    crate::ui_trace::part(crate::ui_trace::Phase::Draw, "long text stand-in");
-                // Keep showing the previous layout (UI-thread paragraph or
-                // prior Flow snapshot) until the new Flow layout arrives.
-                match stand_in {
-                    StandIn::Paragraph {
-                        paragraph,
-                        spans,
-                        inlines,
-                    } => paint_shaped(
-                        renderer,
-                        theme,
-                        defaults,
-                        layout.position(),
-                        viewport,
-                        paragraph,
-                        spans,
-                        inlines.as_deref(),
-                        &Matches::default(),
-                        0..0,
-                        self.size,
-                        state.shape,
-                    ),
-                    StandIn::Flow(prepared) => {
-                        let selection = if Arc::ptr_eq(&state.plain, &prepared.plain) {
-                            state.anchor.min(state.end)..state.anchor.max(state.end)
-                        } else {
-                            0..0
-                        };
-                        self.draw_prepared(
-                            state,
-                            prepared,
-                            renderer,
-                            theme,
-                            defaults,
-                            layout,
-                            viewport,
-                            &[],
-                            selection,
-                            true,
-                        );
-                    }
-                }
-            } else if let Some(shape) = state.shape {
-                let failed = flow.borrow().failed();
-                let label = state.flow_label(failed);
-                // Counts, under `CAGENTS_UI_TRACE`, blank grace-period frames
-                // separately from "Loading…" placeholder and failure frames.
-                let trace_label = if failed {
-                    "long text failed"
-                } else if label.is_some() {
-                    "long text loading"
-                } else {
-                    "long text blank"
-                };
-                let _waiting = crate::ui_trace::part(crate::ui_trace::Phase::Draw, trace_label);
-                let Some(label) = label else {
-                    return;
-                };
-                renderer.fill_text(
-                    shape.text(label.to_owned()),
-                    layout.position(),
-                    defaults.text_color,
-                    *viewport,
-                );
-            }
-            return;
-        }
-        let paragraph = state.paragraph();
-        let matches = self.marks(&self.matches);
-        paint_shaped(
-            renderer,
-            theme,
-            defaults,
-            layout.position(),
-            viewport,
-            paragraph,
-            &self.spans,
-            self.inlines.as_deref(),
-            &matches,
-            state.anchor.min(state.end)..state.anchor.max(state.end),
-            self.size,
-            state.shape,
-        );
+        self.draw_text(state, renderer, theme, defaults, layout, viewport);
+        state.draw_link_focus(renderer, theme, layout.position() - Point::ORIGIN);
     }
     fn update(
         &mut self,
@@ -1828,6 +2404,61 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             }
         }
         match event {
+            // A press moves the keyboard to what it lands on.
+            Event::Mouse(mouse::Event::ButtonPressed(_))
+            | Event::Touch(iced::touch::Event::FingerPressed { .. })
+                if state.focused_link.is_some() =>
+            {
+                state.focused_link = None;
+                shell.request_redraw();
+            }
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key,
+                modifiers,
+                repeat,
+                ..
+            }) if !shell.is_event_captured() => {
+                // Escape may just have closed the card, with no frame since
+                // to hand its link the keyboard.
+                if state.settle_keyed() {
+                    shell.request_redraw();
+                }
+                if let Some(index) = state.focused_link {
+                    self.press_link(state, index, key, *modifiers, *repeat, shell);
+                }
+            }
+            // An assistive technology acts on a link through its accessible
+            // node, which shares the stop's id.
+            Event::A11y(id, request) => {
+                use iced_accessibility::accesskit::Action as A11yAction;
+                if let Some(index) = state.stop_index(id) {
+                    match request.action {
+                        A11yAction::Focus => {
+                            state.focused_link = Some(index);
+                            shell.request_redraw();
+                        }
+                        A11yAction::Click => self.open_link(state, index, shell),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        match event {
+            // Neither the pointer nor text moving under it closes a card a
+            // key opened, or opens another over it.
+            Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft)
+                if state.card_is_keyed() => {}
+            Event::Mouse(mouse::Event::WheelScrolled { .. })
+            | Event::Window(iced::window::Event::Unfocused)
+                if state.card_is_keyed() =>
+            {
+                // The card closed itself on it.
+                state.pressed = false;
+                if state.settle_keyed() {
+                    shell.request_redraw();
+                }
+            }
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                 let position = cursor
                     .position_in(layout.bounds())
@@ -1866,18 +2497,19 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
                 let line = iced::widget::text::LineHeight::default()
                     .to_absolute(self.size)
                     .0;
-                if state.hover(position, line, *now) {
+                let closed = if state.card_is_keyed() {
+                    state.settle_keyed()
+                } else {
+                    state.hover(position, line, *now)
+                };
+                if closed {
                     shell.request_redraw();
                 }
                 if let Some(link) = &mut state.link
                     && link.card.is_open(*now)
                     && !link.card.is_dismissed()
                 {
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |since| {
-                            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-                        });
+                    let now_ms = epoch_ms();
                     // Built here rather than where the card is drawn, and
                     // laid out again with the window, so the card is never
                     // drawn with another content's layout.
@@ -2006,7 +2638,11 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
         translation: iced::Vector,
     ) -> Option<iced::advanced::overlay::Element<'a, Message, cosmic::Theme, cosmic::Renderer>>
     {
-        let link = tree.state.downcast_mut::<State>().link.as_mut()?;
+        let state = tree.state.downcast_mut::<State>();
+        state.settle_keyed();
+        state.follow_opener();
+        let link = state.link.as_mut()?;
+        link.translation = translation;
         link.card.overlay(
             link.anchor + (layout.position() - Point::ORIGIN) + translation,
             iced::time::Instant::now(),
@@ -2033,5 +2669,7 @@ pub(super) fn inline_code_answer_spans(
 
 #[cfg(test)]
 mod flow_tests;
+#[cfg(test)]
+mod link_tests;
 #[cfg(test)]
 mod tests;

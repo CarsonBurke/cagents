@@ -347,6 +347,8 @@ pub enum Action {
     OpenCurrent,
     /// Selects the row under the keyboard, or takes it out.
     ToggleCurrent,
+    /// As [`Self::ToggleCurrent`], for the row Tab took the keyboard to.
+    ToggleRow(CardRef),
     /// A row was clicked: it opens, or with Ctrl or Shift held, selects.
     Click(CardRef),
     /// A row's own mark was pressed: adds the row to the selection or takes
@@ -1402,6 +1404,10 @@ impl State {
                 Some((_, Line::Old)) => self.update(Action::Old(!self.unfolds())),
                 Some((_, Line::Project(_))) | None => Vec::new(),
             },
+            Action::ToggleRow(card) => {
+                self.cursor = Some(Cursor::Card(card));
+                self.update(Action::ToggleCurrent)
+            }
             Action::Click(card) => {
                 if self.modifiers.shift() || self.modifiers.control() || self.modifiers.logo() {
                     self.check(card)
@@ -2294,7 +2300,13 @@ impl State {
     /// feedback.
     pub fn key(&self, event: &iced::keyboard::Event) -> Option<Action> {
         use iced::keyboard::{Event, Key, key::Named};
-        let Event::KeyPressed { key, modifiers, .. } = event else {
+        let Event::KeyPressed {
+            key,
+            modifiers,
+            repeat,
+            ..
+        } = event
+        else {
             return None;
         };
         if self.menu.is_some() || (self.page.is_none() && !self.ready()) {
@@ -2341,7 +2353,8 @@ impl State {
             });
         }
         match key {
-            Key::Character(" ") => Some(Action::ToggleCurrent),
+            // Held, it selects once rather than flicker.
+            Key::Character(" ") if !repeat => Some(Action::ToggleCurrent),
             Key::Named(Named::Enter) => Some(Action::OpenCurrent),
             Key::Character(c) if c.eq_ignore_ascii_case(CHAT_KEY) => match self.current() {
                 Some((_, Line::Row(row))) => {

@@ -748,11 +748,46 @@ impl Cagents {
         &self,
         key: &ActiveWorktreeKey,
     ) -> Option<crate::repository::Oid> {
-        let head = self.sidebar_state.amended_commit(key).or_else(|| {
-            self.source_control_model(key)
-                .and_then(|source| source.head_oid.as_deref())
-        })?;
-        crate::repository::Oid::parse_object(head).ok()
+        self.sidebar_state
+            .commit_to_amend(self.source_control_model(key)?)
+    }
+
+    /// The commit of what is staged in `key`'s checkout, held to what the
+    /// panel shows of it.
+    pub(super) fn commit_request(
+        &self,
+        key: &ActiveWorktreeKey,
+        message: String,
+        amend: bool,
+    ) -> RepositoryRequest {
+        RepositoryRequest::Commit {
+            request: CommitRequest {
+                worktree: key.canonical_path.clone(),
+                message,
+            },
+            amend,
+            amends: self.commit_to_amend(key).filter(|_| amend),
+            shown: self
+                .source_control_model(key)
+                .map(SourceControlModel::shown_checkout),
+        }
+    }
+
+    /// The `--continue` of the step the panel shows `key`'s checkout at.
+    pub(super) fn continue_request(
+        &self,
+        key: &ActiveWorktreeKey,
+        kind: crate::repository::OperationKind,
+        message: Option<String>,
+    ) -> RepositoryRequest {
+        RepositoryRequest::Continue {
+            worktree: key.canonical_path.clone(),
+            kind,
+            message,
+            shown: self
+                .source_control_model(key)
+                .and_then(SourceControlModel::shown_step),
+        }
     }
 
     /// Reads the last commit's message for a draft that is to amend it and
@@ -998,6 +1033,37 @@ impl Cagents {
         })
     }
 
+    /// Runs one change of the stash, and lists it again once Git is done,
+    /// whatever came of it.
+    pub(super) fn stash_task(
+        &mut self,
+        key: ActiveWorktreeKey,
+        kind: MutationKind,
+        action: MutationOperation,
+        request: RepositoryRequest,
+    ) -> Task<Message> {
+        let Some(operation) = self.begin_mutation(&key, kind, None) else {
+            return Task::none();
+        };
+        let list = read_stashes(key.clone());
+        self.mutation_task(key, operation, action, request, move |reply| {
+            (
+                mutation_report(action, reply.and_then(RepositoryReply::into_mutation)),
+                false,
+            )
+        })
+        .chain(list)
+    }
+
+    /// Lists the stash of a worktree whose changes were just read. An agent
+    /// that stashes changes the worktree too, so nothing asks in between.
+    pub(super) fn load_stashes(&self, key: &ActiveWorktreeKey) -> Task<Message> {
+        if !self.source_control_is_active(key) || self.folder_scope(key) {
+            return Task::none();
+        }
+        read_stashes(key.clone())
+    }
+
     /// Looks for what the lost discards of `key` saved, now that a read of the
     /// worktree has come through to say it can be asked.
     pub(super) fn find_lost_discards(&mut self, key: &ActiveWorktreeKey) -> Task<Message> {
@@ -1135,6 +1201,22 @@ async fn ask_repository(
     })
     .await
     .unwrap_or_else(|error| Err(format!("Git worker failed: {error}")))
+}
+
+fn read_stashes(key: ActiveWorktreeKey) -> Task<Message> {
+    cosmic::task::future(async move {
+        let stashes = ask_repository(
+            RepositoryRequest::Stashes {
+                worktree: key.canonical_path.clone(),
+            },
+            CancellationToken::default(),
+        )
+        .await
+        .and_then(RepositoryReply::into_stashes)
+        .inspect_err(|error| tracing::debug!(%error, "could not list the stash"))
+        .ok();
+        Message::Sidebar(SidebarAction::StashesRead { key, stashes })
+    })
 }
 
 fn saved_discards(worktree: &Path) -> RepositoryRequest {

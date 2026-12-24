@@ -30,6 +30,10 @@ const TAB_CHROME_WIDTH: f32 = 4.0 * space::XS
     + 2.0 * (design::PRIMARY_CONTROL_SIZE + space::XXS)
     + 40.0;
 
+/// The room a page's title asks for, whatever it says: a page may change its
+/// title every second, and the tabs share the width of the longest.
+pub(super) const PAGE_TITLE_WIDTH: f32 = 180.0;
+
 /// The id of the scrolling row of tabs in the title bar.
 pub(super) fn tabs_id() -> widget::Id {
     widget::Id::new("workspace.tabs")
@@ -398,7 +402,7 @@ pub enum Action {
     ToggleProjects,
     ToggleNewTab,
     ToggleNotices,
-    MergedWorktreeNoticeVisible(u64),
+    NoticeVisible(u64),
     /// Opens or closes the waiting update's popover.
     ToggleUpdate,
     ShowNoticesFor(CardId),
@@ -642,6 +646,14 @@ pub(super) fn notice_device_copy_id(id: u64, choice: &str) -> String {
     format!("chrome.notices.device-copy.{choice}.{id}")
 }
 
+pub(super) fn notice_restore_id(id: u64) -> String {
+    format!("chrome.notices.restore.{id}")
+}
+
+pub(super) fn notice_disk_settings_id(id: u64) -> String {
+    format!("chrome.notices.disk-settings.{id}")
+}
+
 pub(super) fn notice_open_pane_id(id: u64) -> String {
     format!("chrome.notices.open-pane.{id}")
 }
@@ -663,13 +675,19 @@ fn command<'a>(
 }
 
 impl Cagents {
+    /// Gives the keyboard to the rename just opened, its name selected to be
+    /// typed over.
+    fn enter_rename(&mut self) -> Task<Message> {
+        let field = widget::Id::new(RENAME_INPUT);
+        self.enter_window_overlay(field.clone())
+            .chain(iced::widget::operation::select_all(field).map(cosmic::Action::App))
+    }
+
     fn dismiss_rename(&mut self) -> Task<Message> {
         if self.chrome_ui.rename.take().is_none() {
             return Task::none();
         }
-        self.workspace
-            .focused()
-            .map_or_else(Task::none, |card| self.focus_pane_keyboard(card))
+        self.leave_window_overlay()
     }
 
     /// Keep Tab traversal and global shortcuts inside the open popup.
@@ -1126,11 +1144,7 @@ impl Cagents {
                     return Task::none();
                 };
                 self.chrome_ui.rename = Some((RenameTarget::Channel(id), channel.title.clone()));
-                iced::widget::operation::focus(widget::Id::new(RENAME_INPUT))
-                    .chain(iced::widget::operation::select_all(widget::Id::new(
-                        RENAME_INPUT,
-                    )))
-                    .map(cosmic::Action::App)
+                self.enter_rename()
             }
             Action::Rename(id) => {
                 let Some(card) = self.card_state(id) else {
@@ -1140,11 +1154,7 @@ impl Cagents {
                     RenameTarget::Pane(id),
                     self.card_display_title(card).to_owned(),
                 ));
-                iced::widget::operation::focus(widget::Id::new(RENAME_INPUT))
-                    .chain(iced::widget::operation::select_all(widget::Id::new(
-                        RENAME_INPUT,
-                    )))
-                    .map(cosmic::Action::App)
+                self.enter_rename()
             }
             Action::RenameChanged(value) => {
                 if let Some((_, draft)) = &mut self.chrome_ui.rename {
@@ -1298,12 +1308,12 @@ impl Cagents {
                 self.set_projects_collapsed(!self.chrome_ui.projects_collapsed);
                 self.save_settings_task(false)
             }
-            Action::MergedWorktreeNoticeVisible(id) => {
+            Action::NoticeVisible(id) => {
                 if self.chrome_ui.popup == Some(Popup::Notices)
                     && self.refresh_ui.focused
                     && !self.modal_is_open()
                 {
-                    self.acknowledge_merged_worktree_notices(Some(id))
+                    self.acknowledge_notices(Some(id))
                 } else {
                     Task::none()
                 }
@@ -1758,17 +1768,19 @@ impl Cagents {
 
     /// Where focus lands when the notices control it was on goes away: the
     /// focused pane's inspector toggle, the nearest control below the header,
-    /// or, on a page without an inspector, the pane's title.
+    /// or, on a page without an inspector, the pane's title, or, with no pane
+    /// open, the toolbar.
     fn notice_focus_fallback(&self) -> widget::Id {
-        self.workspace
-            .focused()
-            .map_or_else(widget::Id::unique, |card| {
+        self.workspace.focused().map_or_else(
+            || widget::Id::new(TOOLBAR_FOCUS_ID),
+            |card| {
                 if self.pane_has_inspector(card) {
                     card_control_id(card, "inspector.toggle")
                 } else {
                     self.card_header_widget_id(card)
                 }
-            })
+            },
+        )
     }
 
     pub(super) fn notice_control_retired(&mut self) -> Task<Message> {
@@ -2093,6 +2105,14 @@ impl Cagents {
                     body,
                     entry.id,
                     self.refresh_ui.focused && unread && !self.modal_is_open(),
+                )
+            } else if entry.notice.key == Some(super::NoticeKey::DiskNearlyFull) {
+                notice_visibility::observe(
+                    body,
+                    entry.id,
+                    self.refresh_ui.focused
+                        && !self.device_ui.disk_notice.seen
+                        && !self.modal_is_open(),
                 )
             } else {
                 body
@@ -3122,7 +3142,7 @@ impl Cagents {
         let chrome = self.card_chrome.get(&id);
         let title = chrome.map_or_else(
             || card.map_or("Column", |card| self.card_display_title(card)),
-            |chrome| chrome.title.as_str(),
+            CardChrome::tab_title,
         );
         let focus_id = self.card_header_widget_id(id);
         let caption = chrome

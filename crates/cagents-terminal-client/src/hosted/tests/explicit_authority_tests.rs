@@ -545,6 +545,9 @@ fn explicit_authority_reauthenticates_on_reconnect_without_replaying_started_inp
     inventory(&mut second, &proof, vec![descriptor(&session)]);
     attach(&mut second, &proof, &session, false, None);
     handle.wait_until_attached(Duration::from_secs(2)).unwrap();
+    assert!(handle.take_typing_lost());
+    // Typed after a pause, so in sight of what arrived.
+    thread::sleep(TYPING_PAUSE + Duration::from_millis(100));
     handle.input(b"fresh input".to_vec()).unwrap();
     let fresh = request(&mut second, &proof);
     assert!(matches!(fresh.request, ClientRequest::Input { bytes, .. } if bytes == b"fresh input"));

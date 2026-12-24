@@ -287,25 +287,23 @@ pub fn prepare_private_sqlite_file(path: &Path) -> io::Result<()> {
 }
 
 pub fn open_private_append_file(path: &Path) -> io::Result<File> {
-    open_private_append(path, false)
+    open_private(path, OpenOptions::new().append(true))
 }
 
 #[cfg(feature = "host")]
-pub fn open_private_read_append_file(path: &Path) -> io::Result<File> {
-    open_private_append(path, true)
+pub fn open_private_read_write_file(path: &Path) -> io::Result<File> {
+    open_private(path, OpenOptions::new().read(true).write(true))
 }
 
-fn open_private_append(path: &Path, read: bool) -> io::Result<File> {
+fn open_private(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     prepare_private_directory(parent)?;
     migrate_existing_private_file(path)?;
-    let file = OpenOptions::new()
+    let file = options
         .create(true)
-        .append(true)
-        .read(read)
         .mode(PRIVATE_FILE_MODE)
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(path)?;

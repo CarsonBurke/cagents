@@ -720,6 +720,9 @@ pub fn check(cancellation: &CancellationToken) -> Result<UpdateState, UpdateErro
     }
     let installation = match Installation::detect() {
         Ok(installation) => installation,
+        Err(UpdateError::UnsupportedInstallation) if runs_from_debian_package() => {
+            return debian_package_updates(cancellation);
+        }
         Err(error) => {
             return Ok(UpdateState::Unsupported {
                 reason: unmanaged_reason(error),
@@ -756,6 +759,66 @@ pub fn check(cancellation: &CancellationToken) -> Result<UpdateState, UpdateErro
 /// with the same base version.
 fn is_newer(release: &str, installed: &str) -> Result<bool, UpdateError> {
     Ok(stable_version(release)? > installed_version(installed)?)
+}
+
+/// Where the Debian package keeps its programs, and dpkg's record of the files
+/// it installed. Other packagers may choose the same directory.
+const DEBIAN_PACKAGE_PROGRAMS: &str = "/usr/libexec/cagents";
+const DEBIAN_PACKAGE_RECORD: &str = "/var/lib/dpkg/info/cagents.list";
+
+fn runs_from_debian_package() -> bool {
+    Path::new(DEBIAN_PACKAGE_RECORD).is_file()
+        && crate::process::current_executable()
+            .and_then(|path| path.canonicalize())
+            .is_ok_and(|path| path.starts_with(DEBIAN_PACKAGE_PROGRAMS))
+}
+
+/// What the published releases mean for the Debian package. No APT repository
+/// carries it, so only the person can install the next one.
+fn debian_package_updates(cancellation: &CancellationToken) -> Result<UpdateState, UpdateError> {
+    let newest = match feed::Feed::configured() {
+        Ok(feed) => match feed.latest(
+            |version| is_newer(version, crate::build_version::PRODUCT),
+            cancellation,
+        ) {
+            Ok(Some(release)) => DebianRelease::Newer(release.version),
+            Ok(None) => DebianRelease::Installed,
+            Err(UpdateError::NoPublishedRelease) => DebianRelease::Unknown,
+            Err(error) => return Err(error),
+        },
+        Err(_) => DebianRelease::Unknown,
+    };
+    Ok(UpdateState::Unsupported {
+        reason: newest.about(),
+    })
+}
+
+/// The newest published release, as the Debian package sees it.
+enum DebianRelease {
+    Newer(String),
+    Installed,
+    /// This build cannot read the published releases.
+    Unknown,
+}
+
+impl DebianRelease {
+    fn about(&self) -> String {
+        const DOWNLOAD: &str = "cagents.carsonburke.com/download";
+        match self {
+            Self::Newer(version) => format!(
+                "cagents {version} is available. The Debian package doesn't update by itself. \
+                 To update, download the new .deb from {DOWNLOAD} and install it with apt."
+            ),
+            Self::Installed => format!(
+                "cagents is up to date. The Debian package doesn't update by itself. When a new \
+                 version is out, download its .deb from {DOWNLOAD} and install it with apt."
+            ),
+            Self::Unknown => format!(
+                "The Debian package doesn't update by itself. To update, download the latest \
+                 .deb from {DOWNLOAD} and install it with apt."
+            ),
+        }
+    }
 }
 
 /// Why this build cannot update itself, in the words its About page shows.
@@ -1215,7 +1278,8 @@ fn spawn_update_worker(
     log: File,
     lock: &crate::instance::OwnedLock,
 ) -> io::Result<std::process::Child> {
-    let mut command = Command::new(executable);
+    // The worker starts daemons and windows, which raise their own limits.
+    let mut command = crate::descriptor_limit::companion(executable);
     command
         .arg("update-worker")
         .arg(job)
@@ -1895,7 +1959,8 @@ fn served_version_root(layout: &InstallLayout) -> Result<PathBuf, UpdateError> {
 /// outlives it, and comes from the installed tree so that the windows it
 /// reopens and the daemon they attach to are one matched set.
 pub fn restart_into_installed(installed_ui: &Path) -> Result<(), UpdateError> {
-    let mut command = Command::new(crate::companion::Product::Cli.beside(installed_ui)?);
+    let mut command =
+        crate::descriptor_limit::companion(crate::companion::Product::Cli.beside(installed_ui)?);
     command
         .args(["restart-windows", "--instance", crate::instance::NAME])
         .stdin(Stdio::null())

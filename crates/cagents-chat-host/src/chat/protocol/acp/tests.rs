@@ -6828,6 +6828,58 @@ fn a_subagent_is_listed_by_its_role_with_its_steps_apart_from_the_parents() {
     assert!(ended < settled, "the turn settles once its subagents have");
 }
 
+/// Antigravity's agents reach each other by their conversations' IDs, which
+/// name nothing a reader knows.
+#[test]
+fn a_message_between_agents_names_them_as_the_chat_lists_them() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Have a subagent list the files.");
+    acp.receive(update(
+        &session,
+        invoke("call", "File Lister", "List the files", "completed"),
+    ))
+    .unwrap();
+    acp.receive(update(
+        &session,
+        child_command(CHILD, "ls", "ls", "completed"),
+    ))
+    .unwrap();
+    let tool = |id: &str, name: &str, input: Value| {
+        json!({"sessionUpdate": "tool_call", "toolCallId": id, "name": name,
+            "title": format!("Run {name}"), "status": "completed", "rawInput": input})
+    };
+    let sent = |to: &str| json!({"Recipient": to, "Message": "How far are you?"});
+    let input = |content: &ItemContent| match content {
+        ItemContent::Tool { input, .. } => serde_json::from_str::<Value>(input).unwrap(),
+        other => panic!("not a tool: {other:?}"),
+    };
+    let step = acp
+        .receive(update(&session, tool("m1", "send_message", sent(CHILD))))
+        .unwrap();
+    assert_eq!(input(&items(&step)[0].content), sent("tool:call"));
+    let kill = json!({"Action": "kill", "ConversationIds": [CHILD, OTHER_CHILD]});
+    let step = acp
+        .receive(update(&session, tool("m2", "manage_subagents", kill)))
+        .unwrap();
+    assert_eq!(
+        input(&items(&step)[0].content)["ConversationIds"],
+        json!(["tool:call", OTHER_CHILD])
+    );
+    // The child answers the conversation that started it.
+    let answer = tool(&format!("{CHILD}:m3"), "send_message", sent(&session));
+    let step = acp.receive(update(&session, answer)).unwrap();
+    let answered = step
+        .events
+        .iter()
+        .find_map(|event| match event {
+            Event::SubagentItem { item, .. } => Some(input(&item.content)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(answered, sent("the main conversation"));
+}
+
 #[test]
 fn subagents_started_together_are_told_apart_only_on_evidence() {
     let mut acp = adapter(&[], None);
@@ -8012,6 +8064,11 @@ fn an_out_of_turn_child_question_reaches_its_row_before_the_tool_update() {
         };
         assert_eq!(question.title, format!("{who} asks"));
         assert_eq!(child_steps(&step)[0].0, id);
+        // The tool's name has not come yet; the row reads the same without it.
+        assert!(step.events.iter().any(|event| matches!(event,
+            Event::SubagentItem { item, .. }
+                if item.id == format!("tool:{call}")
+                && matches!(&item.content, ItemContent::Tool { name, .. } if name == "ask_question"))));
         assert!(items(&step).is_empty());
         assert!(listed(&step).contains(&(id, "", Some(ToolStatus::Running), Some(true))));
         assert!(step.writes.is_empty());
