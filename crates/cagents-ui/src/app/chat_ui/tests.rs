@@ -4457,7 +4457,10 @@ fn upgrade_gate_requires_all_hundred_saved_panes_and_preserves_their_composers()
     runtime.disconnected = true;
     runtime.error = Some("Upgrade replacement changed configuration".into());
     let reason = app.startup_pane_check().unwrap_err();
-    let title = app.card_display_title(app.card_state(card).unwrap());
+    // As its tab does, which numbers panes titled alike.
+    let title = app
+        .repository_chrome(app.card_state(card).unwrap())
+        .into_owned();
     assert!(
         reason.starts_with(&format!(
             "1 saved pane could not reconnect: \u{201c}{title}\u{201d}."
