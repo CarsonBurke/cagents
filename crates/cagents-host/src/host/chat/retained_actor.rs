@@ -2181,11 +2181,15 @@ pub(in crate::host) fn settle_lost_helpers(host: &SharedHost) -> bool {
         let owner = &identity.record;
         let settled = chat::runtime::retained_actor_abandoned(&owner.holder, &owner.root)
             .and_then(|gone| {
-                if gone {
-                    finish_exited_attachment_for_start(host, &source)
-                        .map_err(|failure| failure.to_string())?;
+                if !gone {
+                    return Ok(false);
                 }
-                Ok(gone)
+                // One being handed to its console is left as it is, and that
+                // can still fail.
+                let ended = finish_exited_attachment_for_start(host, &source)
+                    .map_err(|failure| failure.to_string())?;
+                let state = host.lock().unwrap_or_else(|p| p.into_inner());
+                Ok(ended || !state.chats.contains_key(&id))
             })
             .unwrap_or_else(|error| {
                 tracing::warn!(chat = %id, %error, "cannot settle a chat whose helper died");

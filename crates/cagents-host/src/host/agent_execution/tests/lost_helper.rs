@@ -11,6 +11,7 @@ struct AtWork {
     run: RunId,
     owner: crate::daemon::holder_registry::Record,
     courier: Option<mailbox::Courier>,
+    _notifications: crate::host::notifications::Broker,
     _lease: crate::daemon::HostLease,
 }
 
@@ -21,6 +22,14 @@ impl AtWork {
         let proof = host.lock().unwrap().proof().clone();
         let paths = crate::daemon::RuntimePaths::discover().unwrap();
         let lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+        // How a helper's turn ended reaches its run through the broker.
+        let notifications = crate::host::notifications::Broker::start(
+            &host,
+            crate::notifications::Application::Cagents,
+        )
+        .unwrap();
+        host.services()
+            .set_notifications(Some(notifications.handle()));
         let accepted = submit(&host, &Authority::default(), request.clone()).unwrap();
         let agent = accepted.agent.id;
         assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
@@ -34,6 +43,7 @@ impl AtWork {
             run: accepted.run.id,
             owner,
             courier: None,
+            _notifications: notifications,
             _lease: lease,
         };
         this.run = this.prompt("HOLD_UNTIL_INTERRUPT");
