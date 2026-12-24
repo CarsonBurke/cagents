@@ -3389,6 +3389,21 @@ section of the user guide that no page in `website/lib/docs.js` shows, stops the
 website deploying. Run that script after renaming a heading; it needs none of the
 website's packages.
 
+Three more checks run on the whole merged tree, unpacked below `/var/tmp` for a
+few seconds, since a change to one file can make another's list wrong:
+
+- `scripts/script-contracts verify`: every suite is listed, and every file it declares exists
+- `tests/fixture_home_guard.py Inventory`: every fixture is classified
+- `scripts/check-credential-guard`: no source names provider credentials or services
+
+A problem that `main` has too doesn't stop the landing, so a red `main` can be
+repaired in parts. For a new one, the refusal shows what the check says and which
+list to correct. If the tree can't be unpacked, or a check takes over a minute,
+the landing goes on and says so. The lists are in files that pull requests edit,
+so what runs is the branch's own version of each check, with `--dry-run` too.
+Its environment has no tokens and an empty home directory, but it runs as you:
+read a branch before you try landing it.
+
 When GitHub refuses the merge because `main` moved while it was merging
 (`Base branch was modified`, HTTP 405), it reads the PR again after a short
 pause: a conflict now takes the conflict path above, and otherwise it merges
