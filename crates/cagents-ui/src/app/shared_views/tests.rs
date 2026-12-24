@@ -12713,6 +12713,57 @@ fn unsent_text_survives_replaced_identity_and_transfer() {
     }
 }
 
+/// No view lists a page such as Work, so only this window knows where it is:
+/// a pane opened from it stays after it, and another window's changes leave it
+/// where it was put.
+#[test]
+fn a_page_keeps_its_place_among_a_channels_panes() {
+    let (mut app, channel, _, first) = channel_move_fixture();
+    app.active_workspace = Some("/repo".into());
+    drop(app.open_utility_card(CardKind::Work));
+    let work = app.utility_card(&CardKind::Work).unwrap();
+    let another = || {
+        let mut pane = first.clone();
+        pane.id = CardId::new();
+        if let CardKind::Browser(browser) = &mut pane.kind {
+            browser.id = BrowserId::new();
+        }
+        pane
+    };
+    let places = |app: &Cagents| {
+        let saved = app
+            .durable
+            .channels
+            .iter()
+            .find(|candidate| candidate.id == channel)
+            .unwrap();
+        assert_eq!(app.workspace.order().collect::<Vec<_>>(), saved.cards);
+        saved.cards.clone()
+    };
+    assert_eq!(places(&app), [first.id, work]);
+
+    // Opened from the page: after it here, and after `first` in the view.
+    let (review, _) = app.add_pull_requests_card("/repo".into());
+    let opened = Pane::from_card(app.card_state(review).unwrap(), None).unwrap();
+    app.workspace_model.views[0].panes.push(opened);
+    app.workspace_model.views[0].revision += 1;
+    drop(app.reconcile_shared_views());
+    assert_eq!(places(&app), [first.id, work, review]);
+
+    // Another window adds a pane.
+    let last = another();
+    app.workspace_model.views[0].panes.push(last.clone());
+    app.workspace_model.views[0].revision += 1;
+    drop(app.reconcile_shared_views());
+    assert_eq!(places(&app), [first.id, work, review, last.id]);
+
+    // Dragged to the front, it stays there.
+    drop(app.reorder_pane(work, Some(first.id)));
+    app.workspace_model.views[0].revision += 1;
+    drop(app.reconcile_shared_views());
+    assert_eq!(places(&app), [work, first.id, review, last.id]);
+}
+
 #[test]
 fn a_pane_reopening_in_a_channel_keeps_its_place_until_it_starts() {
     let (mut app, channel, _, first) = channel_move_fixture();
