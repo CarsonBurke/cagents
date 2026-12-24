@@ -3043,11 +3043,14 @@ impl Actor {
             self.published_schedule = state.schedule.clone();
             state.schedule.outline()
         });
-        let commands = (state.background_commands != self.published_commands).then(|| {
-            self.published_commands
-                .clone_from(&state.background_commands);
-            state.background_commands.clone()
-        });
+        let commands = (state.background_commands != self.published_commands
+            || state.background_ends != self.published_ends)
+            .then(|| {
+                self.published_commands
+                    .clone_from(&state.background_commands);
+                self.published_ends.clone_from(&state.background_ends);
+                state.background_commands.clone()
+            });
         let latest = state
             .observe_latest(observed_at())
             .then(|| state.latest.clone());

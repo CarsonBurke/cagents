@@ -3605,22 +3605,12 @@ impl Cagents {
                         self.settings.ui_scale,
                     ),
                 );
-                let mut layers: Vec<Element<'_, Message>> = Vec::with_capacity(3);
-                if let Some(triage_bar) =
-                    self.decision_triage_bar(card, runtime, trailing_clearance)
+                match self
+                    .account_recovery_controls(card)
+                    .filter(|_| !runtime.closed_elsewhere)
                 {
-                    layers.push(triage_bar);
-                }
-                if !runtime.closed_elsewhere
-                    && let Some(recovery) = self.account_recovery_controls(card)
-                {
-                    layers.push(recovery);
-                }
-                if layers.is_empty() {
-                    view
-                } else {
-                    layers.push(view);
-                    widget::column::with_children(layers).into()
+                    Some(recovery) => widget::column::with_children(vec![recovery, view]).into(),
+                    None => view,
                 }
             }
             _ => widget::row::with_children(vec![

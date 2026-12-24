@@ -8044,6 +8044,117 @@ fn find_is_answered_on_the_chats_own_connection() {
 }
 
 #[test]
+fn a_search_asked_before_the_daemon_hears_the_chat_is_shown_goes_out_behind_that() {
+    use ipc::named::{ChatFind, Frame};
+
+    let (client, peer) = attached_for_find(true, |server, codec| {
+        let mut next = || {
+            codec
+                .read_decoding(server, Frame::<ClientEnvelope>::decode)
+                .unwrap()
+                .expect("a request")
+        };
+        // The frame that shows the chat comes first, and the search once.
+        let Frame::Baseline(shown) = next() else {
+            panic!("the daemon would refuse a search of a hidden chat");
+        };
+        assert!(matches!(
+            shown.request,
+            ClientRequest::ChatVisibility { visible: true, .. }
+        ));
+        let find = loop {
+            match next() {
+                Frame::Named(find) => break find,
+                Frame::Baseline(read) => {
+                    assert!(matches!(read.request, ClientRequest::ChatRead { .. }));
+                }
+            }
+        };
+        assert_eq!(find.capability(), Some(ChatFind::CAPABILITY));
+        handoff_reply(
+            server,
+            codec,
+            Some(find.request_id),
+            &handoff_proof(),
+            ServerMessage::Error(ipc::ProtocolError::new(
+                ipc::ProtocolErrorCode::TerminalUnavailable,
+                "The transcript could not be read",
+                false,
+            )),
+        );
+    });
+    // The window shows the chat while its worker has yet to say so.
+    client.inner.visible.store(true, Ordering::Release);
+    let asked = client.ask_find(&find_request(&client)).unwrap().unwrap();
+    assert_eq!(client.inner.wire.lock().unwrap().waiting_finds.len(), 1);
+    transmit(
+        &client.inner.wire,
+        &client.inner.proof,
+        client.inner.next.fetch_add(1, Ordering::Relaxed),
+        ClientRequest::ChatVisibility {
+            chat_id: client.inner.id,
+            visible: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        asked.wait(),
+        Err("The transcript could not be read".to_owned())
+    );
+    assert!(client.inner.wire.lock().unwrap().waiting_finds.is_empty());
+    peer.join().unwrap();
+}
+
+/// A search that waits for the chat to be shown ends when the chat is hidden
+/// instead, or nobody waits for it, and is never sent.
+#[test]
+fn a_search_that_waits_ends_with_the_chat_hidden_or_nobody_waiting() {
+    let (client, peer) = attached_for_find(true, |server, codec| {
+        while let Ok(Some(frame)) =
+            codec.read_decoding(server, ipc::named::Frame::<ClientEnvelope>::decode)
+        {
+            assert!(
+                matches!(frame, ipc::named::Frame::Baseline(_)),
+                "no search is sent"
+            );
+        }
+    });
+    let waiting = || client.inner.wire.lock().unwrap().waiting_finds.len();
+    let show = |visible: bool| {
+        transmit(
+            &client.inner.wire,
+            &client.inner.proof,
+            client.inner.next.fetch_add(1, Ordering::Relaxed),
+            ClientRequest::ChatVisibility {
+                chat_id: client.inner.id,
+                visible,
+            },
+        )
+        .unwrap();
+    };
+    client.inner.visible.store(true, Ordering::Release);
+    let request = find_request(&client);
+
+    let asked = client.ask_find(&request).unwrap().unwrap();
+    assert_eq!(waiting(), 1);
+    show(false);
+    assert_eq!(waiting(), 0);
+    let ended = asked.answer.try_recv().expect("it ends at once");
+    assert!(ended.is_err());
+    drop(asked);
+
+    let asked = client.ask_find(&request).unwrap().unwrap();
+    assert_eq!(waiting(), 1);
+    drop(asked);
+    assert_eq!(waiting(), 0);
+    assert!(client.inner.find_pending.lock().unwrap().is_empty());
+    show(true);
+
+    drop(client);
+    peer.join().unwrap();
+}
+
+#[test]
 fn an_older_daemon_is_not_asked_to_find() {
     let (stop, stopped) = crossbeam_channel::bounded::<()>(1);
     let (client, peer) = attached_for_find(false, move |_, _| {
@@ -8344,6 +8455,7 @@ fn text_copy_expired_deadline_does_not_wait_for_writer_or_send_a_frame() {
         body_requested: Arc::new(AtomicBool::new(true)),
         announced: false,
         hidings: 0,
+        waiting_finds: Vec::new(),
     });
     let _held = wire.lock().unwrap();
     let error = transmit_text_copy(
