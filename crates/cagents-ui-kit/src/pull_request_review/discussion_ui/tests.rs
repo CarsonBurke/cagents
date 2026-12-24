@@ -1660,10 +1660,24 @@ fn press_in_box(state: &State, name: &str) -> Option<Action> {
         || state.comment_box().expect("a pull request is open"),
         name,
     )?;
-    let [super::super::Action::Discussion(Action::Fenced { action, .. })] = &pressed[..] else {
-        panic!("one action: {pressed:?}");
+    let asked: Vec<_> = pressed
+        .iter()
+        .map(|pressed| match pressed {
+            super::super::Action::Discussion(Action::Fenced { action, .. }) => &**action,
+            other => panic!("{other:?} isn't the discussion's"),
+        })
+        // The box lets go of its selection for a press outside its text.
+        .filter(|action| {
+            !matches!(
+                action,
+                Action::CommentBox(text_editor::Action::ClearSelection)
+            )
+        })
+        .collect();
+    let [action] = asked[..] else {
+        panic!("one action: {asked:?}");
     };
-    Some((**action).clone())
+    Some(action.clone())
 }
 
 #[test]
