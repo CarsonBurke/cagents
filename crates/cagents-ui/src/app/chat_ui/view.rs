@@ -729,8 +729,6 @@ fn attachment_close<'a>(remove: Option<Message>) -> Element<'a, Message> {
                         a: if hovered { 0.9 } else { 0.7 },
                         ..iced::Color::BLACK
                     })),
-                    icon_color: Some(iced::Color::WHITE),
-                    text_color: Some(iced::Color::WHITE),
                     border_radius: (ATTACHMENT_CLOSE / 2.0).into(),
                     ..design::button_style()
                 },
@@ -740,8 +738,18 @@ fn attachment_close<'a>(remove: Option<Message>) -> Element<'a, Message> {
         }
     };
     let control = widget::button::custom(
-        widget::container(widget::icon(Icon::Close.handle()).size(10))
-            .center(Length::Fixed(ATTACHMENT_CLOSE)),
+        widget::container(
+            widget::icon(Icon::Close.handle())
+                .size(10)
+                // White on its dark disc in every theme. The container would
+                // give the × the theme's own color over the button's.
+                .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|_| {
+                    iced::widget::svg::Style {
+                        color: Some(iced::Color::WHITE),
+                    }
+                }))),
+        )
+        .center(Length::Fixed(ATTACHMENT_CLOSE)),
     )
     .name("Remove attachment")
     .padding(0)

@@ -18878,3 +18878,43 @@ fn only_a_cagents_sender_opens_as_a_session() {
         None
     );
 }
+
+/// The × is white on its dark disc whatever the theme's own icon color is.
+#[test]
+fn an_attachments_close_shows_in_every_theme() {
+    use iced::advanced::renderer::Headless;
+    use iced::runtime::user_interface::{Cache, UserInterface};
+    let target = Target {
+        card: CardId::new(),
+        generation: 0,
+    };
+    for theme in [cosmic::Theme::light(), cosmic::Theme::dark()] {
+        let mut renderer = crate::app::tests::headless_renderer();
+        let side = ATTACHMENT_CLOSE as u32;
+        let close = attachment_close(Some(action(Action::RemoveAttachment(
+            target,
+            0,
+            Removal::Pointer,
+        ))));
+        let mut ui = UserInterface::build(
+            close,
+            iced::Size::new(ATTACHMENT_CLOSE, ATTACHMENT_CLOSE),
+            Cache::new(),
+            &mut renderer,
+        );
+        ui.draw(
+            &mut renderer,
+            &theme,
+            &iced::advanced::renderer::Style::default(),
+            iced::mouse::Cursor::Unavailable,
+        );
+        let pixels = renderer.screenshot(iced::Size::new(side, side), 1.0, iced::Color::BLACK);
+        assert!(
+            pixels
+                .chunks(4)
+                .any(|pixel| pixel[..3].iter().all(|part| *part > 160)),
+            "the × can't be seen, in a dark theme: {}",
+            theme.cosmic().is_dark
+        );
+    }
+}
