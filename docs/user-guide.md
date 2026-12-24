@@ -1797,7 +1797,9 @@ the top of the window while its project is shown. You get one notification too,
 unless you turned off the ones for agents that need you or are looking at the
 chat. **Review request** opens **Approve scheduled work?** with the saved
 prompt, schedule and timezone, directory, channel, account, model, permissions, and any
-shell precheck. **Approve and enable** atomically creates the schedule and its
+shell precheck. If any of that text holds characters that don't show, the review
+writes them out, such as `\u{200b}`, and says so; the review of a saved command
+does the same. **Approve and enable** atomically creates the schedule and its
 approval receipt; **Decline** creates no schedule. The waiting chat
 receives that decision without asking you to copy a terminal command.
 Defaults are resolved when preparing the request, and approval verifies the
