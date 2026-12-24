@@ -25,6 +25,8 @@ import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.common.KeyType
 import net.schmizz.sshj.connection.channel.direct.Session
 import net.schmizz.sshj.transport.TransportException
+import net.schmizz.sshj.transport.compression.DelayedZlibCompression
+import net.schmizz.sshj.transport.compression.NoneCompression
 import net.schmizz.sshj.transport.verification.HostKeyVerifier
 import net.schmizz.sshj.userauth.UserAuthException
 import net.schmizz.sshj.userauth.keyprovider.KeyProvider
@@ -306,6 +308,9 @@ private fun describeKnown(known: Throwable?, e: Throwable, host: String, address
 }
 
 private fun configFor(key: SigningKey, ed25519Only: Boolean) = DefaultConfig().apply {
+    // Chats and the list of them are text that repeats itself, sent whole
+    // when it changes: compressed, it gets through a poor connection sooner.
+    compressionFactories = listOf(DelayedZlibCompression.Factory(), NoneCompression.Factory())
     keyAlgorithms = keyAlgorithms.mapNotNull { factory ->
         when {
             factory.name == KeyType.ED25519.toString() ->
