@@ -133,7 +133,8 @@ def start(root, target, state, lane, github, *, renews, branch="main"):
     """Fills TARGET for LANE and dates the files below ROOT by it. STATE gets what
     `keep` needs of it. RENEWS says that this run's own output is kept, so that
     it starts from nothing when that is due."""
-    now, packed, aside = time.time_ns(), state.with_name("warm.zip"), state.with_name("warm-target")
+    # Not beside STATE, whose directory is uploaded with the logs.
+    now, packed, aside = time.time_ns(), state.parent.with_name("warm.zip"), state.parent.with_name("warm-target")
     found = contents(root)
     record = {"clean": now}
     try:

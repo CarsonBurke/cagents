@@ -688,7 +688,8 @@ class Workflow(unittest.TestCase):
         limits = {name: int(found[1]) for name, step in steps().items()
                   if (found := re.search(r"^        timeout-minutes: (\d+)$", step, re.MULTILINE))}
         self.assertEqual(set(limits), {"Build and lint", "Test", "Start from main's build output",
-                                       "Pack the build output for later runs", "Keep the build output"})
+                                       "Keep the verdict and logs", "Pack the build output for later runs",
+                                       "Keep the build output"})
         self.assertLessEqual(sum(limits.values()) + 5, int(job))
 
     def test_every_job_tests_the_events_own_commit(self):
@@ -823,6 +824,7 @@ class WarmStart(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix="rust-ci-")
         self.addCleanup(temporary.cleanup)
         self.scratch = Path(temporary.name)
+        (self.scratch / "rust-ci").mkdir()
         self.runs, self.now = [], 10 ** 18
         self.enterContext(mock.patch.object(warm.time, "time_ns", lambda: self.now))
         self.origin = self.scratch / "origin"
@@ -858,7 +860,7 @@ class WarmStart(unittest.TestCase):
         its checkout and what `start` said."""
         root = self.scratch / f"run-{self.now}"
         subprocess.run(["git", "clone", "-q", str(self.origin), str(root)], check=True)
-        said = warm.start(root, root / "target", self.scratch / "warm.json", "ui", self, renews=renews)
+        said = warm.start(root, root / "target", self.scratch / "rust-ci/warm.json", "ui", self, renews=renews)
         for name in builds:
             output = root / "target/debug" / name
             output.parent.mkdir(parents=True, exist_ok=True)
@@ -866,10 +868,11 @@ class WarmStart(unittest.TestCase):
             os.utime(output, ns=(self.now + 5, self.now + 5))
         # Cargo makes this once, and tests put files there.
         self.assertEqual(list(root.glob("target/tmp/*")), [])
+        self.assertEqual((root / "target/tmp").is_dir(), (root / "target").is_dir())
         (root / "target/tmp").mkdir(parents=True, exist_ok=True)
         (root / "target/tmp/scratch").write_text("")
         self.runs.append(self.scratch / f"kept-{self.now}")
-        warm.keep(root / "target", self.scratch / "warm.json", self.runs[-1], SHA)
+        warm.keep(root / "target", self.scratch / "rust-ci/warm.json", self.runs[-1], SHA)
         self.now += self.HOUR
         return root, said
 
@@ -931,6 +934,7 @@ class WarmStart(unittest.TestCase):
         with mock.patch.object(warm, "give", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             self.run_lane()
         self.assertFalse((self.scratch / f"run-{self.now}" / "target").exists())
+        self.assertNotIn("warm-target", os.listdir(self.scratch / "rust-ci"))
 
     def test_only_a_push_to_main_here_is_built_on(self):
         artifact = {"id": 1, "expired": False, "created_at": "2026-12-24T10:00:00Z",
