@@ -685,7 +685,8 @@ impl Runtime {
     }
 
     /// Visits the rows of `turn`'s work: its strip of steps and the cards of
-    /// the files they edited.
+    /// the files they edited, whichever began first above the other, so that
+    /// a check reads beneath the edits it was run on.
     fn visit_turn_work<'a>(&'a self, turn: &turn::Turn, visit: &mut impl FnMut(Placement<'a>)) {
         let items = &self.snapshot.items;
         let steps = || {
@@ -695,19 +696,34 @@ impl Runtime {
         };
         // A step shown as a failure is drawn as one rather than in
         // `TurnPart::Steps`, and succeeded file edits are always drawn once via
-        // `TurnPart::Edits` directly beneath it (never duplicated). Emit
-        // `TurnPart::Steps` whenever at least one non-omitted step or thought
-        // remains.
-        let has_visible_steps = steps()
-            .any(|item| !turn::is_carded_edit(item) && self.failure_ui.item(&item.id).is_none());
-        if has_visible_steps {
+        // `TurnPart::Edits` (never duplicated). Emit `TurnPart::Steps` whenever
+        // at least one non-omitted step or thought remains.
+        let in_strip = |item: &Arc<chat::Item>| {
+            !turn::is_carded_edit(item) && self.failure_ui.item(&item.id).is_none()
+        };
+        // Thoughts alone lead to the edits beneath them. With other work the
+        // strip is named for that work, and stands where it does.
+        let edits_lead = self.turn_has_edits(turn)
+            && turn
+                .steps
+                .iter()
+                .filter(|placed| {
+                    placed.slot == turn::Slot::Step && items.get(placed.index).is_some_and(in_strip)
+                })
+                .map(|placed| placed.index)
+                .min()
+                .is_some_and(|step| self.turn_edits_first(turn) < step);
+        if edits_lead {
+            visit(Placement::Row(TurnPart::Edits, None));
+        }
+        if steps().any(in_strip) {
             visit(Placement::Row(TurnPart::Steps, None));
         } else {
             steps()
                 .filter(|item| !turn::is_carded_edit(item))
                 .for_each(|item| visit(Placement::Unplaced(item)));
         }
-        if self.turn_has_edits(turn) {
+        if self.turn_has_edits(turn) && !edits_lead {
             visit(Placement::Row(TurnPart::Edits, None));
         }
     }

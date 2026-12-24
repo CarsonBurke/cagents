@@ -18257,6 +18257,84 @@ fn succeeded_edits_appear_once_as_canonical_edit_cards_and_never_as_patch_blocks
     assert_eq!(parts, vec![TurnPart::Edits]);
 }
 
+/// A check stands beneath the edits it was run on, and what was read before
+/// them above, whatever was thought on the way.
+#[test]
+fn edits_and_the_other_steps_are_drawn_in_the_order_they_began() {
+    let item = |id: &str, content| chat::Item {
+        id: id.into(),
+        role: chat::Role::Assistant,
+        content,
+        started_at: Some(1_000),
+        at: Some(2_000),
+    };
+    let ran = |id: &str| {
+        item(
+            id,
+            ItemContent::Command {
+                label: String::new(),
+                command: "cargo test export".into(),
+                working_directory: "/project".into(),
+                action: chat::CommandAction::Run,
+                status: chat::ToolStatus::Failed,
+                exit_code: Some(101),
+                duration_ms: Some(1_000),
+                output: "1 failed".into(),
+            },
+        )
+    };
+    let edited = |id: &str| {
+        item(
+            id,
+            ItemContent::Changes {
+                changes: vec![chat::FileChange {
+                    path: "/project/src/lib.rs".into(),
+                    kind: chat::ChangeKind::Updated,
+                    diff: "@@ -1,1 +1,2 @@\n pub fn a() {}\n+pub fn b() {}\n".into(),
+                    lines: chat::LineOrigin::default(),
+                    patch_too_large: false,
+                }],
+                status: chat::ToolStatus::Succeeded,
+            },
+        )
+    };
+    let thought = |id: &str| {
+        item(
+            id,
+            ItemContent::Text {
+                text: "The index is missing".into(),
+                thinking: true,
+                phase: chat::Phase::default(),
+            },
+        )
+    };
+    let drawn = |items: &[chat::Item]| {
+        let (runtime, _handle) = frame_cost::live_runtime(items);
+        assert_eq!(runtime.turns.len(), 1);
+        let mut parts = Vec::new();
+        runtime.for_each_turn_part(&runtime.turns[0], |placement| {
+            if let Placement::Row(part, _) = placement {
+                parts.push(part);
+            }
+        });
+        parts
+    };
+    let edits_first = vec![TurnPart::Edits, TurnPart::Steps];
+    let steps_first = vec![TurnPart::Steps, TurnPart::Edits];
+    assert_eq!(drawn(&[edited("e1"), ran("c1")]), edits_first);
+    assert_eq!(
+        drawn(&[thought("t1"), edited("e1"), ran("c1")]),
+        edits_first
+    );
+    assert_eq!(drawn(&[ran("c1"), edited("e1")]), steps_first);
+    // What follows never moves what is already there.
+    assert_eq!(
+        drawn(&[edited("e1"), ran("c1"), edited("e2"), ran("c2")]),
+        edits_first
+    );
+    assert_eq!(drawn(&[ran("c1"), edited("e1"), ran("c2")]), steps_first);
+}
+
 #[test]
 fn edit_only_turn_with_thinking_preserves_thoughts_and_live_spinner() {
     let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
