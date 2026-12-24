@@ -1493,6 +1493,8 @@ pub(crate) struct TerminalRecord {
     /// The provider last reported running here, which decides whether the
     /// courier can alert this terminal. Its working state does not matter.
     agent_provider: Option<crate::agent::Provider>,
+    /// The agent last seen here, which may have only left the foreground.
+    pub(super) last_agent: Option<crate::model::agent_recovery::AgentProcessIdentity>,
     /// The terminal's settings-derived permission ceiling captured at launch,
     /// so later edits to provider settings files cannot raise it (#7875).
     pub(super) launched_ceiling: Option<crate::agent_execution::permission::Ceiling>,
@@ -1520,7 +1522,7 @@ impl TerminalRecord {
             .map(|(_, title)| title.as_str())
     }
 
-    /// What names a channel that has no chat while an agent works here, not
+    /// What names a channel this terminal leads while an agent works here, not
     /// after it left for the shell: what the provider calls its
     /// agent's conversation here, else what the terminal's title does, which
     /// ranks below any provider's name. Muse titles its terminal with a name
@@ -1547,6 +1549,49 @@ impl TerminalRecord {
         self.working_directory
             .as_ref()
             .map_or(&self.session.launch.working_directory, |(_, path)| path)
+    }
+}
+
+/// What the agent in a terminal says of its channel's name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::host) enum TerminalAgent {
+    Absent,
+    /// None was seen at the last look, but the one that was here may still
+    /// be: it was stopped, the look failed, or the daemon just started.
+    Unknown,
+    Unnamed,
+    Named(String, crate::model::ChannelTitleSource),
+}
+
+impl HostState {
+    pub(in crate::host) fn terminal_agent(&self, session: &TerminalSession) -> TerminalAgent {
+        let expected = super::model::may_hold_agent(session);
+        let Some(record) = self.terminals.get(&session.id) else {
+            // Not started again since the daemon was.
+            return if expected {
+                TerminalAgent::Unknown
+            } else {
+                TerminalAgent::Absent
+            };
+        };
+        if !record.running {
+            return TerminalAgent::Absent;
+        }
+        if record.agent_provider.is_none() {
+            let here = record
+                .last_agent
+                .map_or(expected, |agent| !agent.has_exited());
+            return if here {
+                TerminalAgent::Unknown
+            } else {
+                TerminalAgent::Absent
+            };
+        }
+        record
+            .channel_name()
+            .map_or(TerminalAgent::Unnamed, |(title, source)| {
+                TerminalAgent::Named(title, source)
+            })
     }
 }
 
@@ -3684,6 +3729,7 @@ impl HostState {
                 display_title: None,
                 working_directory: None,
                 agent_provider: None,
+                last_agent: None,
                 launched_ceiling,
             },
         );

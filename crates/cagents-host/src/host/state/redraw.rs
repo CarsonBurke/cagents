@@ -741,6 +741,14 @@ pub(super) fn record_event_from(
             }
             _ => false,
         };
+        if matches!(
+            wire_event,
+            WireTerminalEvent::AgentActivityChanged { activity: Some(_) }
+        ) && let Some(process) = record.handle.cached_agent_process()
+        {
+            record.last_agent = Some(process.identity());
+        }
+        let agent_left = provider_changed && record.agent_provider.is_none();
         // Not an agent's arrival, nor a name withdrawn, as its arrival does
         // to the last one's: the title still there may be the shell's. Nor a
         // title under a name that stands, which could be read once it is gone.
@@ -815,7 +823,10 @@ pub(super) fn record_event_from(
                 work.activity_changed(terminal_id);
             }
         }
-        if names_channel && let Some(titles) = state.services.channel_titles() {
+        // Another agent may name the channel once this one is gone.
+        if (names_channel || agent_left || root_ended)
+            && let Some(titles) = state.services.channel_titles()
+        {
             titles.offer(crate::host::workspace::titles::Target::Terminal(
                 terminal_id,
             ));

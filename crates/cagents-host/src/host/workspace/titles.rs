@@ -1,8 +1,11 @@
-//! Publishes titles from the current primary chat, or from an agent in a
-//! terminal where a channel holds no chat, even with no open window.
+//! Publishes the title of a channel's leftmost conversation, its first chat or
+//! an agent in a terminal left of that, even with no open window.
 use super::{apply_title, unavailable, writer};
 use crate::{
-    host::{service, state::SharedHost},
+    host::{
+        service,
+        state::{SharedHost, TerminalAgent},
+    },
     model::{CardId, CardKind, ChannelId, ChannelTitleSource, TerminalId},
     terminal_ipc::{ProtocolError, ProtocolErrorCode},
     workspace_model::{ModelEdit, views::Scope},
@@ -88,6 +91,7 @@ pub(in crate::host) fn install(host: &SharedHost) {
     // What each dormant conversation's transcript opening read this run, so
     // a channel's later view edits, or a retry, do not read it again.
     let mut openings = HashMap::new();
+    let mut named = Named::new();
     if let Err(error) = service::spawn(
         "cagents-channel-titles",
         Duration::from_secs(1),
@@ -105,7 +109,7 @@ pub(in crate::host) fn install(host: &SharedHost) {
             };
             let mut retry = Vec::new();
             for target in targets {
-                let outcome = refresh(&host, target).and_then(|dormant| {
+                let outcome = refresh(&host, target, &mut named).and_then(|dormant| {
                     let Some(dormant) = dormant else {
                         return Ok(());
                     };
@@ -162,7 +166,38 @@ pub(in crate::host) fn install(host: &SharedHost) {
     }));
 }
 
-pub(super) fn refresh(host: &SharedHost, target: Target) -> Result<Option<Dormant>, ProtocolError> {
+/// The terminal pane whose agent this run last named each channel after, and
+/// the name. Says whose a name is once that agent left, was moved or began a
+/// conversation that has none.
+pub(super) type Named = HashMap<ChannelId, (CardId, String)>;
+
+/// Which of the agents in the terminals that lead a channel names it.
+enum Lead {
+    Names(CardId, String, ChannelTitleSource),
+    /// The leading one may still be there, or has no new name yet.
+    Keeps,
+    Nobody,
+}
+
+/// Picks from `agents`, in pane order. `gave` says whether the agent in a
+/// pane gave the channel the name it shows, which is not empty if `titled`.
+fn lead(agents: Vec<(CardId, TerminalAgent)>, titled: bool, gave: impl Fn(CardId) -> bool) -> Lead {
+    for (card, agent) in agents {
+        match agent {
+            TerminalAgent::Named(title, source) => return Lead::Names(card, title, source),
+            TerminalAgent::Unknown if titled => return Lead::Keeps,
+            TerminalAgent::Unnamed if gave(card) => return Lead::Keeps,
+            TerminalAgent::Absent | TerminalAgent::Unknown | TerminalAgent::Unnamed => {}
+        }
+    }
+    Lead::Nobody
+}
+
+pub(super) fn refresh(
+    host: &SharedHost,
+    target: Target,
+    named: &mut Named,
+) -> Result<Option<Dormant>, ProtocolError> {
     let _control = host.control_gate().shared();
     let writer = writer(host)?;
     let mut registry = super::Registry::lock_syncing_late(&writer);
@@ -196,8 +231,58 @@ pub(super) fn refresh(host: &SharedHost, target: Target) -> Result<Option<Dorman
     let Some(view) = view else {
         return Ok(None);
     };
+    let (agents, still_said) = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state.is_shutting_down() {
+            return Ok(None);
+        }
+        let agents: Vec<_> = view
+            .leading_terminals()
+            .map(|(card, session)| (card, state.terminal_agent(session)))
+            .collect();
+        let still_said = view.terminals().any(|(_, session)| {
+            matches!(state.terminal_agent(session),
+                TerminalAgent::Named(title, _) if title == channel.title)
+        });
+        (agents, still_said)
+    };
+    let last = named.get(&id).filter(|(_, name)| *name == channel.title);
+    // Where no terminal agent leads now, whether one gave the name shown. The
+    // chat's then takes its place, whatever its source.
+    let replaces = !channel.title.is_empty() && (last.is_some() || still_said);
+    let gave = |card: CardId| match last {
+        Some((giver, _)) => *giver == card,
+        // Not named by a terminal since the daemon started: a pane keeps what
+        // its agent was last called.
+        None => view.panes.iter().any(|pane| {
+            pane.id == card
+                && crate::workspace_model::channel_title(&pane.title)
+                    .is_some_and(|title| title == channel.title)
+        }),
+    };
+    match lead(agents, !channel.title.is_empty(), &gave) {
+        Lead::Names(card, title, source) => {
+            // A name the provider withdrew stays until the agent titles its
+            // terminal anew: the title there now may be from before.
+            let retitled = matches!(target, Target::Terminal(terminal)
+                if view.terminals().any(|(pane, session)| pane == card && session.id == terminal));
+            if source == Prompt && channel.title_source == Provider && !retitled && gave(card) {
+                return Ok(None);
+            }
+            name_from_terminal(
+                host,
+                &mut registry,
+                &channel,
+                view.revision,
+                (card, &title, source),
+            )?;
+            named.insert(id, (card, title));
+            return Ok(None);
+        }
+        Lead::Keeps => return Ok(None),
+        Lead::Nobody => {}
+    }
     let Some(card) = view.primary_chat() else {
-        name_from_terminal(host, &mut registry, &channel, &view, target)?;
         return Ok(None);
     };
     let Some(pane) = view.panes.iter().find(|pane| pane.id == card) else {
@@ -270,11 +355,18 @@ pub(super) fn refresh(host: &SharedHost, target: Target) -> Result<Option<Dorman
     let replacing_provider = channel.title_source == Provider && naming.provider_cleared;
     let (title, source) = match naming.title() {
         Some(title) => title,
-        None if replacing_provider => (String::new(), Prompt),
+        // A name a terminal's agent gave is not this chat's to take away.
+        None if replacing_provider && !replaces => (String::new(), Prompt),
         None => return Ok(None),
     };
-    if (channel.title == title && channel.title_source == source)
-        || (!replacing_provider && !channel.title_source.accepts_refresh(&channel.title, source))
+    if channel.title == title && channel.title_source == source {
+        // Now the chat's own name.
+        named.remove(&id);
+        return Ok(None);
+    }
+    if (!replacing_provider
+        && !replaces
+        && !channel.title_source.accepts_refresh(&channel.title, source))
         || (!replacing_provider
             && source == Prompt
             && naming
@@ -293,58 +385,35 @@ pub(super) fn refresh(host: &SharedHost, target: Target) -> Result<Option<Dorman
         title,
         source,
     };
-    let applied = apply_title(host, &mut registry, &edit)?;
+    let applied = apply_title(host, &mut registry, &edit, replaces)?;
+    named.remove(&id);
     if applied.changed {
         host.announce_model_edit(0, applied.receipt.sequence, &edit, &applied.receipt.effects);
     }
     Ok(None)
 }
 
-/// Names a channel that holds no chat after the first of its terminals whose
-/// agent has a name for its work. The channel follows that terminal's agent
-/// as its name changes. Any other cause, such as panes moving, only names a
-/// channel that has no name, or a lesser one.
+/// Names a channel after the agent in the terminal `card`, which leads it.
+/// The channel follows that agent, so its name replaces any automatic one.
 fn name_from_terminal(
     host: &SharedHost,
     registry: &mut super::Registry,
     channel: &crate::workspace_model::ModelChannel,
-    view: &crate::workspace_model::views::View,
-    target: Target,
+    expected_revision: u64,
+    (card, title, source): (CardId, &str, ChannelTitleSource),
 ) -> Result<(), ProtocolError> {
-    let names: Vec<_> = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        view.terminals()
-            .filter_map(|(card, session)| {
-                let (title, source) = state.terminals.get(&session.id)?.channel_name()?;
-                Some((card, session.id, title, source))
-            })
-            .collect()
-    };
-    // A provider's name stands against a terminal's title only while an open
-    // terminal still goes by it, not after its agent left or began anew.
-    let outlived = channel.title_source == Provider
-        && !names.iter().any(|(_, _, title, _)| *title == channel.title);
-    let Some((card, terminal, title, source)) = names.into_iter().next() else {
-        return Ok(());
-    };
-    let current = channel.title_source;
-    let accepted = if target == Target::Terminal(terminal) {
-        outlived || current.accepts_refresh(&channel.title, source)
-    } else {
-        current.accepts(&channel.title, source)
-    };
-    if !accepted || (channel.title == title && current == source) {
+    if channel.title == title && channel.title_source == source {
         return Ok(());
     }
     let edit = ModelEdit::SuggestConversationTitle {
         id: channel.id,
         card,
-        expected_revision: view.revision,
-        title,
+        expected_revision,
+        title: title.to_owned(),
         source,
     };
-    // The commit checks the view's revision, and with it that the channel
-    // still holds no chat and this terminal.
+    // The commit checks the view's revision, and with it that this terminal
+    // still leads the channel.
     let applied = registry
         .apply_title_delta(&edit, |_| {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -355,7 +424,7 @@ fn name_from_terminal(
                     false,
                 )));
             }
-            Ok::<_, super::TitleAdmission>((state, outlived))
+            Ok::<_, super::TitleAdmission>((state, true))
         })
         .map_err(|error| error.0)?;
     if applied.changed {
@@ -485,9 +554,9 @@ fn suggest_dormant(
                 .map_err(super::TitleAdmission::from)?;
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
             if state.is_shutting_down()
-                || state.chats.contains_key(&expected.id)
+                || state.chats.contains_key(&expected.chat.id)
                 || conversation.is_some_and(|conversation| {
-                    expected.launch.session_id.as_deref() != Some(conversation)
+                    expected.chat.launch.session_id.as_deref() != Some(conversation)
                 })
             {
                 return Err(super::TitleAdmission(ProtocolError::new(

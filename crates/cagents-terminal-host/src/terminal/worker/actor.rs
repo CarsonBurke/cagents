@@ -3400,7 +3400,16 @@ impl Worker {
 
     pub(super) fn adopt_agent_process(&mut self, process: Option<AgentProcess>) {
         let changed = process != self.agent_process;
-        if process.is_none() || process != self.agent_process {
+        if changed {
+            // Before the activity edge: whoever hears of an agent reads its
+            // process here.
+            *self
+                .published
+                .agent_process
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = process.clone();
+        }
+        if process.is_none() || changed {
             self.set_agent_activity(process.as_ref().map(|process| {
                 crate::agent::Activity::new(process.provider, crate::agent::ActivityState::Unknown)
             }));
@@ -3418,13 +3427,6 @@ impl Worker {
             self.set_conversation_title(None);
         }
         let waiting_ended = self.prove_waiting_agent_exit();
-        if changed {
-            *self
-                .published
-                .agent_process
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = process;
-        }
         if (changed || waiting_ended)
             && let Some(observer) = self.published.agent_observer.get()
         {
