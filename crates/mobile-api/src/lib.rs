@@ -1985,7 +1985,8 @@ pub struct ConversationState {
     /// Messages held until the running turn can take them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued: Vec<QueuedMessage>,
-    /// The plan the conversation is working to, newest only.
+    /// The plan the conversation is working to, newest only. Empty once a
+    /// later turn has put it away, as the desktop does.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plan: Vec<PlanStep>,
     /// Agents this conversation started.

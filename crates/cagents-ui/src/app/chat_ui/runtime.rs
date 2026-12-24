@@ -2308,7 +2308,7 @@ impl Runtime {
                 subagents: &snapshot.subagents,
                 addresses: &self.agent_addresses,
                 settled_folds: &self.settled_folds,
-                plan_pinned: view::pinned_plan(snapshot, self.plan_turn).is_some(),
+                plan_pinned: snapshot.pinned_plan(self.plan_turn).is_some(),
                 directory: &self.session.launch.recipe.working_directory,
             },
         )

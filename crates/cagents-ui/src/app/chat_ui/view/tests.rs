@@ -18097,12 +18097,12 @@ fn the_step_in_hand_spins_only_while_the_agent_works_on_it() {
     assert_eq!(PlanMarker::of(Pending, true), PlanMarker::None);
 
     let mut snapshot = chat::Snapshot::default();
-    assert!(!works_on_plan(&snapshot), "an idle agent works on nothing");
+    assert!(!snapshot.works_on_plan(), "an idle agent works on nothing");
     snapshot.busy = true;
-    assert!(works_on_plan(&snapshot));
+    assert!(snapshot.works_on_plan());
     // A turn waiting on the reader is not at work on the step.
     snapshot.waiting = true;
-    assert!(!works_on_plan(&snapshot));
+    assert!(!snapshot.works_on_plan());
     snapshot.waiting = false;
     snapshot.requests.push(chat::Request {
         kind: chat::RequestKind::Approval,
@@ -18113,11 +18113,11 @@ fn the_step_in_hand_spins_only_while_the_agent_works_on_it() {
         actions: vec![],
         subject: None,
     });
-    assert!(!works_on_plan(&snapshot));
+    assert!(!snapshot.works_on_plan());
     snapshot.requests.clear();
     // Nor is a turn kept open only by its background commands.
     snapshot.detail = chat::WAITING_ON_BACKGROUND_WORK.into();
-    assert!(!works_on_plan(&snapshot));
+    assert!(!snapshot.works_on_plan());
 }
 
 #[test]
