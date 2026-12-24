@@ -315,6 +315,109 @@ fn tab_continues_from_a_pointer_closed_popovers_opener() {
     assert_eq!(in_view(true, true, false, None, &[tab]), None);
 }
 
+/// Space presses the focused button wherever it is in the window, once however
+/// long it is held, and stays a space in a field. Its repeats type nothing
+/// where the press took the keyboard.
+#[test]
+fn space_presses_the_focused_control_and_types_in_a_field() {
+    use cosmic::iced::advanced::{
+        clipboard,
+        widget::{Id, operation::focusable},
+    };
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Size, event::Status, keyboard, mouse};
+
+    #[derive(Clone, Debug, PartialEq)]
+    enum Told {
+        Pressed,
+        Typed(String),
+    }
+    let space = |repeat| {
+        let key = keyboard::Key::Character(" ".into());
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Space),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: Some(" ".into()),
+            repeat,
+        })
+    };
+    let ids = ["button", "disabled", "field"].map(Id::new);
+    let [button, disabled, field] = &ids;
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    // Sends each key with the control it names focused.
+    let mut told = |keys: &[(&Id, Event)]| {
+        let mut ui = UserInterface::build(
+            super::window_input(
+                cosmic::widget::row::with_children(vec![
+                    cosmic::widget::button::custom(crate::design::caption("Send"))
+                        .id(button.clone())
+                        .on_press(Told::Pressed)
+                        .into(),
+                    cosmic::widget::button::custom(crate::design::caption("Off"))
+                        .id(disabled.clone())
+                        .into(),
+                    cosmic::widget::text_input("", "")
+                        .id(field.clone())
+                        .on_input(Told::Typed)
+                        .width(100)
+                        .into(),
+                ]),
+                true,
+            ),
+            Size::new(600.0, 100.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        let mut messages = Vec::new();
+        let mut captured = Vec::new();
+        for (id, event) in keys {
+            ui.operate(&renderer, &mut focusable::focus::<()>((*id).clone()));
+            let (_, statuses) = ui.update(
+                std::slice::from_ref(event),
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            captured.push(statuses.first() == Some(&Status::Captured));
+        }
+        (messages, captured)
+    };
+
+    let _ = super::take_space_press();
+    assert_eq!(
+        told(&[(button, space(false))]),
+        (vec![Told::Pressed], vec![true])
+    );
+    assert!(super::take_space_press(), "the application hears of it");
+    assert!(!super::take_space_press(), "once");
+    assert_eq!(
+        told(&[(button, space(false)), (field, space(true))]),
+        (vec![Told::Pressed], vec![true, true]),
+        "a held Space neither presses again nor types"
+    );
+    assert!(super::take_space_press());
+    assert_eq!(
+        told(&[(field, space(false))]),
+        (vec![Told::Typed(" ".into())], vec![true])
+    );
+    let (typed, captured) = told(&[(field, space(false)), (field, space(true))]);
+    assert_eq!(
+        (typed.len(), captured),
+        (2, vec![true, true]),
+        "held, it repeats"
+    );
+    assert!(!super::take_space_press(), "typing presses nothing");
+    assert_eq!(
+        told(&[(disabled, space(false))]),
+        (Vec::new(), vec![false]),
+        "one that can't act leaves the key"
+    );
+}
+
 /// The runtime never hears of a Tab the window answers itself, so the window
 /// reports that one, and only that one.
 #[test]

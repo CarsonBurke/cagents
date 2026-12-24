@@ -578,6 +578,54 @@ pub fn dialog_in_window<'a, Message: 'a>(
     })
 }
 
+thread_local! {
+    /// The control [`focus_from`] took the keyboard from.
+    static LEFT: std::cell::RefCell<Option<widget::Id>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Focuses `field`, of a surface that opens over the window, noting the
+/// control it takes the keyboard from for [`take_left`] to return it to. A
+/// menu that opened the surface has gone by now, and with it the item that had
+/// the keyboard, so then it is the menu's own opener.
+pub fn focus_from<T: Send + 'static>(field: widget::Id) -> iced::Task<T> {
+    struct Leave {
+        field: widget::Id,
+    }
+    impl<T: Send + 'static> Operation<T> for Leave {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<T>)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _bounds: iced::Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if state.is_focused()
+                && let Some(id) = id
+                && *id != self.field
+            {
+                LEFT.set(Some(id.clone()));
+            }
+        }
+        fn finish(&self) -> operation::Outcome<T> {
+            operation::Outcome::Chain(Box::new(operation::focusable::focus(self.field.clone())))
+        }
+    }
+    LEFT.set(
+        (!crate::interaction::pointer_pressed_last())
+            .then(crate::interaction::key_popover)
+            .flatten(),
+    );
+    iced::advanced::widget::operate(Leave { field })
+}
+
+/// The control the last [`focus_from`] took the keyboard from, if one had it.
+/// Answers once.
+pub fn take_left() -> Option<widget::Id> {
+    LEFT.take()
+}
+
 /// Which control has the keyboard focus in any of the application's
 /// surfaces, if one with an identity does.
 pub fn focused_control() -> iced::Task<Option<widget::Id>> {

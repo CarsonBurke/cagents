@@ -1012,9 +1012,7 @@ impl Cagents {
                 self.palette.command_run = None;
                 self.palette.query_entered = false;
                 self.refresh_palette();
-                self.workspace
-                    .focused()
-                    .map_or_else(Task::none, |card| self.focus_pane_keyboard(card))
+                self.leave_window_overlay()
             }
             Action::Dismiss => {
                 if self.palette_records_keys() {
@@ -1365,14 +1363,11 @@ impl Cagents {
             Task::none()
         };
         let command = Task::batch([command, save]);
-        // A command can move focus to another pane synchronously. Restore
-        // that current pane before running the command's explicit focus
-        // effects, which may instead land in a dialog or another control.
-        let restore = self
-            .workspace
-            .focused()
-            .map_or_else(Task::none, |card| self.focus_pane_keyboard(card));
-        restore.chain(command)
+        // A command can move focus to another pane synchronously. Give the
+        // keyboard back, there or to where it was, before running the
+        // command's explicit focus effects, which may instead land in a dialog
+        // or another control.
+        self.leave_window_overlay().chain(command)
     }
 
     fn palette_workspace_hold_reason(&self, message: &Message) -> Option<&'static str> {
@@ -1758,15 +1753,21 @@ impl Cagents {
         crate::ui_trace::latency_to_next_frame("palette shown", Instant::now());
         self.chrome_ui.close();
         self.set_command_run_aside();
+        let opens = !self.window_overlay_open();
         self.palette.open_page(query);
         self.palette.reset_mode();
         configure(&mut self.palette);
         self.refresh_palette();
         self.capture_first_palette_entry();
         let field = widget::Id::new("palette.query");
-        iced::widget::operation::focus(field.clone())
-            .chain(widget::text_input::move_cursor_to_end(field))
-            .map(cosmic::Action::App)
+        // Another page of the open palette takes it from the palette itself.
+        let focus = if opens {
+            self.enter_window_overlay(field.clone())
+        } else {
+            iced::widget::operation::focus(field.clone()).map(cosmic::Action::App)
+        };
+        focus
+            .chain(widget::text_input::move_cursor_to_end(field).map(cosmic::Action::App))
             .chain(self.reveal_palette_selection())
     }
 
