@@ -2267,7 +2267,7 @@ impl Cagents {
         let session = runtime.session.clone();
         if disconnected {
             self.decision_inbox
-                .note_disconnected(card, session.id, pending_before_disconnect);
+                .note_disconnected(session.id, pending_before_disconnect);
         }
         self.commit_chat_session(card, session);
         self.observe_agent_activity_for_card(card, None);

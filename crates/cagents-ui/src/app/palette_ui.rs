@@ -3305,12 +3305,12 @@ impl Cagents {
             Command::OpenSettings => self.dispatch(Message::Sidebar(SidebarAction::OpenSettings)),
             Command::OpenWorktrees => self.open_worktrees(),
             Command::OpenCandidates => self.open_candidates(None),
-            Command::NextDecision => self.dispatch(Message::DecisionInbox(
-                super::decision_inbox::Action::Go(super::decision_inbox::Way::Next),
-            )),
-            Command::PreviousDecision => self.dispatch(Message::DecisionInbox(
-                super::decision_inbox::Action::Go(super::decision_inbox::Way::Previous),
-            )),
+            Command::NextDecision => {
+                self.dispatch(Message::DecisionInbox(super::decision_inbox::Way::Next))
+            }
+            Command::PreviousDecision => {
+                self.dispatch(Message::DecisionInbox(super::decision_inbox::Way::Previous))
+            }
             Command::RunSavedCommand => self.update_palette(Action::OpenCommands),
             Command::NewTerminal => self.dispatch(Message::NewTerminal),
             Command::NewEditor => self.dispatch(Message::NewEditor),
