@@ -1623,6 +1623,7 @@ fn work_on_the_current_branch_stays_with_that_branch_after_a_switch() {
             caught_up: false,
         },
         Some(&facts("/w/app")),
+        &Places::default(),
     );
     assert_eq!(
         watched.references.keys().cloned().collect::<Vec<_>>(),
@@ -1656,6 +1657,7 @@ fn edited_worktrees_are_listed_most_recent_first_and_outside_ones_dropped() {
             caught_up: false,
         },
         Some(&facts("/w/app")),
+        &Places::default(),
     );
     let mut facts = facts("/w/app");
     let local = Arc::make_mut(facts.project.as_mut().unwrap().local.as_mut().unwrap());
@@ -1718,6 +1720,7 @@ fn edited_worktrees_are_listed_most_recent_first_and_outside_ones_dropped() {
             caught_up: false,
         },
         Some(&facts),
+        &Places::default(),
     );
     let list = assemble(
         &watched,
@@ -1735,6 +1738,107 @@ fn edited_worktrees_are_listed_most_recent_first_and_outside_ones_dropped() {
             .collect::<Vec<_>>(),
         vec![("/w/app/.worktrees/feat", false), ("/w/app", false)]
     );
+}
+
+/// A run's page is read long after the work: another run may have switched the
+/// checkout to its own branch, and a worktree may be gone.
+#[test]
+fn work_read_later_is_not_credited_to_what_is_checked_out_since() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::create_dir(root.join("src")).unwrap();
+    let head = root.join(".git/HEAD");
+    std::fs::write(&head, "ref: refs/heads/feat\n").unwrap();
+    let switched = std::time::UNIX_EPOCH + Duration::from_secs(10_000);
+    std::fs::File::options()
+        .write(true)
+        .open(&head)
+        .unwrap()
+        .set_modified(switched)
+        .unwrap();
+    let mut facts = facts(root.to_str().unwrap());
+    let project = facts.project.as_mut().unwrap();
+    let local = Arc::make_mut(project.local.as_mut().unwrap());
+    local.worktrees = vec![worktree(root.to_str().unwrap(), "feat")];
+    let found = |directory: &str, relation, at_unix_ms| transcript::Found {
+        signal: Signal {
+            reference: Reference::CurrentBranch {
+                directory: Some(directory.to_owned()),
+            },
+            relation,
+            directory: None,
+        },
+        by_subagent: false,
+        origin: transcript::Origin {
+            at_unix_ms: Some(at_unix_ms),
+            directory: None,
+        },
+    };
+    let read = |found: Vec<transcript::Found>| {
+        let mut watched = Watched::new();
+        let places = Places::of(&found, &facts);
+        watched.apply(
+            Scanned {
+                found,
+                coverage: TranscriptCoverage::Complete,
+                caught_up: false,
+            },
+            Some(&facts),
+            &places,
+        );
+        (
+            watched.references.keys().cloned().collect::<Vec<_>>(),
+            edited(&watched, facts.project.as_ref().unwrap()).len(),
+        )
+    };
+    let feat = || vec![branch(None, "feat")];
+    let switched = 10_000_000;
+    // Done once the branch was checked out, it is that branch's.
+    assert_eq!(
+        read(vec![found("src", Relation::Edited, switched + 1)]),
+        (feat(), 1)
+    );
+    // Done before, it was another's, though the files were edited here.
+    assert_eq!(
+        read(vec![found("src", Relation::Edited, switched - 1)]),
+        (Vec::new(), 1)
+    );
+    // A command may have switched to the branch itself.
+    assert_eq!(
+        read(vec![found("src", Relation::Pushed, switched - 1)]).0,
+        feat()
+    );
+    assert_eq!(
+        read(vec![found("src", Relation::Pushed, 1)]).0,
+        Vec::<Reference>::new()
+    );
+    // A removed worktree is not the checkout around it.
+    assert_eq!(
+        read(vec![
+            found(".worktrees/gone/src", Relation::Edited, switched + 1),
+            found(".worktrees/gone", Relation::Pushed, switched + 1),
+        ]),
+        (Vec::new(), 0)
+    );
+}
+
+#[test]
+fn an_edit_is_not_the_surrounding_checkouts_once_its_worktree_is_removed() {
+    let mut facts = facts("/w/app");
+    let mut watched = Watched::new();
+    let directory = Path::new("/w/app/.worktrees/feat/src");
+    let project = facts.project.as_mut().unwrap();
+    let depth = project
+        .worktree(directory)
+        .map(|worktree| worktree.path.components().count());
+    watched.edited_in(directory.to_owned(), false, depth);
+    assert_eq!(edited(&watched, project).len(), 1);
+    let local = Arc::make_mut(project.local.as_mut().unwrap());
+    local
+        .worktrees
+        .retain(|worktree| worktree.branch.as_deref() != Some("feat"));
+    assert!(edited(&watched, project).is_empty());
 }
 
 #[test]
@@ -1775,6 +1879,7 @@ fn an_edit_stays_with_the_pull_request_it_was_made_for_and_not_with_a_reused_nam
                 caught_up: false,
             },
             Some(facts),
+            &Places::default(),
         );
     };
     let list = |watched: &mut Watched, facts: &Facts| {
@@ -2038,6 +2143,7 @@ fn merged_branch_list(
             caught_up: false,
         },
         Some(&facts),
+        &Places::default(),
     );
     watched.pin_edits(Some(&facts), &BTreeMap::new(), &BTreeMap::new());
     assemble(
@@ -2113,7 +2219,7 @@ fn a_worktree_shows_on_its_merged_pull_request_after_github_moved_its_head() {
 fn edited_directories_are_bounded_by_recency() {
     let mut watched = Watched::new();
     for index in 0..EDITED_DIRECTORIES + 8 {
-        watched.edited_in(PathBuf::from(format!("/w/app/{index}")), false);
+        watched.edited_in(PathBuf::from(format!("/w/app/{index}")), false, None);
     }
     assert_eq!(watched.edited.len(), EDITED_DIRECTORIES);
     assert!(!watched.edited.contains_key(Path::new("/w/app/0")));
@@ -2181,8 +2287,8 @@ fn an_edited_worktree_counts_its_changed_paths_and_takes_its_measured_lines() {
     });
     project.local = Some(Arc::new(local));
     let mut watched = Watched::new();
-    watched.edited_in(PathBuf::from("/w/app/src"), false);
-    watched.edited_in(PathBuf::from("/w/app/.worktrees/feat"), false);
+    watched.edited_in(PathBuf::from("/w/app/src"), false, None);
+    watched.edited_in(PathBuf::from("/w/app/.worktrees/feat"), false, None);
     let list = assemble(
         &watched,
         Some(&facts),
@@ -2268,7 +2374,7 @@ fn closing_the_inspector_keeps_its_diff_until_the_watch_expires() {
     let expiry = {
         let mut state = handle.conversations();
         let mut watched = Watched::new();
-        watched.edited_in(edited.clone(), false);
+        watched.edited_in(edited.clone(), false, None);
         watched.facts = Some((0, Some(facts.clone())));
         watched.stop_watching(Instant::now());
         let expiry = watched.unwatched_until();
@@ -2454,6 +2560,7 @@ fn a_recorded_conversation_lists_the_worktree_it_edited_and_the_pull_request_it_
             caught_up: items.settled(),
         },
         Some(&facts),
+        &Places::default(),
     );
     let list = assemble(
         &watched,
@@ -3526,7 +3633,7 @@ fn a_list_is_sent_before_git_measures_its_worktrees() {
     Arc::get_mut(local).unwrap().worktrees[1].dirty = Some(Default::default());
     let queue = Arc::new(DeliveryQueue::new(1, 16));
     let mut watched = Watched::new();
-    watched.edited_in(edited.clone(), false);
+    watched.edited_in(edited.clone(), false, None);
     watched.facts = Some((0, Some(Arc::new(facts))));
     watched.watchers.insert(1, Arc::downgrade(&queue));
     work.conversations().watched.insert(conversation, watched);
@@ -3598,7 +3705,7 @@ fn invalid_branch_identity_is_displayed_with_escapes_without_a_forge_query() {
     let project = facts.project.as_mut().unwrap();
     Arc::make_mut(project.local.as_mut().unwrap()).worktrees[0].branch = Some(identity.into());
     let mut watched = Watched::new();
-    watched.edited_in(PathBuf::from("/w/app/src"), false);
+    watched.edited_in(PathBuf::from("/w/app/src"), false, None);
     assert!(matches!(
         resolve(&branch(None, identity), &facts, &BTreeMap::new()),
         Resolved::Nothing
@@ -3904,6 +4011,7 @@ fn rework(state: &str, ahead: u32) -> (Watched, Facts, BTreeMap<PullRequestKeyOr
             caught_up: false,
         },
         Some(&facts),
+        &Places::default(),
     );
     let observed = BTreeMap::from([(key("me", 3), read_at(3, "theirs", state))]);
     (watched, facts, observed)
@@ -4042,6 +4150,7 @@ fn a_pull_request_listed_with_its_worktree_says_whether_its_head_holds_the_workt
             caught_up: false,
         },
         Some(&facts),
+        &Places::default(),
     );
     let questions = bases::questions(&watched, &facts, &BTreeMap::new(), &BTreeMap::new())
         .iter()
@@ -4475,6 +4584,7 @@ fn a_branch_heading_its_own_pull_request_is_not_asked_about_another() {
             caught_up: false,
         },
         Some(&facts),
+        &Places::default(),
     );
     let mut facts = facts;
     let project = facts.project.as_mut().unwrap();
@@ -4830,4 +4940,121 @@ fn merged_pull_request_carries_changed_files_from_snapshot_and_observation() {
             deletions: 2,
         })
     );
+}
+
+/// An automation's run stops being hosted when it ends, so its page lists the
+/// work it did from what the automation saved of its chat. Any other session
+/// the daemon doesn't host is still refused.
+#[test]
+fn an_ended_automation_run_still_lists_its_work() {
+    use crate::{
+        agent_execution::{Destination, HostedSession, Origin, Spec, Submit, Surface, Target},
+        model::LaunchRecipe,
+    };
+    let host = crate::host::service::test_host();
+    let work = Handle::idle(Arc::downgrade(&host));
+    let home = tempfile::Builder::new()
+        .prefix("cagents-conversations-ended-")
+        .tempdir()
+        .unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let project = root.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let mut registry = crate::host::model::Registry::at(&root.join("model.sqlite3")).unwrap();
+    registry
+        .apply(&crate::workspace_model::ModelEdit::OpenProject {
+            repository: project.clone(),
+            name: "Fixture".into(),
+            kind: ProjectKind::Folder,
+        })
+        .unwrap();
+    let mut ended = |origin: Origin, provider: Provider| {
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let accepted = registry
+            .submit_agent(
+                &origin,
+                &Submit {
+                    name: None,
+                    destination: Destination::New(Spec {
+                        provider,
+                        account: None,
+                        target: Target {
+                            repository: project.clone(),
+                            directory: project.clone(),
+                            placement: None,
+                        },
+                        surface: Surface::Chat,
+                        model: None,
+                        permission_mode: None,
+                        reasoning_effort: None,
+                    }),
+                    prompt: "Label the new issues".into(),
+                    idempotency_key: session_id.clone(),
+                },
+                1,
+            )
+            .unwrap();
+        let id = TerminalId::new();
+        registry
+            .bind_agent(
+                accepted.agent.id,
+                None,
+                HostedSession::Chat(crate::chat::Session {
+                    id,
+                    launch: crate::chat::Launch {
+                        provider,
+                        recipe: LaunchRecipe {
+                            program: "claude".into(),
+                            arguments: Vec::new(),
+                            working_directory: project.clone(),
+                            environment: [("HOME".into(), root.to_string_lossy().into_owned())]
+                                .into(),
+                            unset_environment: Default::default(),
+                        },
+                        session_id: Some(session_id.clone()),
+                        draft_model: None,
+                    },
+                    proof: Some(host.proof_arc().as_ref().clone()),
+                    terminal: None,
+                    owned_codex_listener: None,
+                    native_continuity: Default::default(),
+                }),
+            )
+            .unwrap();
+        (id, session_id)
+    };
+    let automation = || Origin::Automation {
+        id: uuid::Uuid::new_v4(),
+    };
+    let (run, session) = ended(automation(), Provider::Claude);
+    let (recorded, _) = ended(automation(), Provider::Antigravity);
+    let (own, _) = ended(Origin::User, Provider::Claude);
+    host.services()
+        .set_execution_registry(Some(Arc::new(Mutex::new(registry))));
+
+    let key: String = project
+        .to_str()
+        .unwrap()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let transcripts = root.join(".claude/projects").join(key);
+    std::fs::create_dir_all(&transcripts).unwrap();
+    std::fs::write(
+        transcripts.join(format!("{session}.jsonl")),
+        mention(4) + &mention(7),
+    )
+    .unwrap();
+
+    let queue = Arc::new(DeliveryQueue::new(1, 16));
+    let watch = |id| work.watch_conversation(&host, 1, id, Arc::downgrade(&queue));
+    for refused in [recorded, own, TerminalId::new()] {
+        let error = watch(refused).unwrap_err();
+        assert_eq!(error.code, ProtocolErrorCode::InvalidRequest);
+    }
+    watch(run).unwrap();
+    work.conversation_pass(&host, &mut files::Watches::new(|| {}));
+    let state = work.conversations();
+    assert_eq!(numbers(&state.watched[&run]), [4, 7]);
+    assert_eq!(state.watched[&run].coverage, TranscriptCoverage::Complete);
 }

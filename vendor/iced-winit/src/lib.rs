@@ -39,6 +39,7 @@ pub mod a11y;
 pub mod clipboard;
 pub mod conversion;
 pub mod frame_pacing;
+pub mod handoff;
 pub mod platform_specific;
 pub mod visibility;
 
@@ -644,11 +645,6 @@ where
                                     .start_send(Event::PlatformSpecific(e))
                                     .unwrap();
                             }
-                            Control::AboutToWait => {
-                                self.sender
-                                    .start_send(Event::AboutToWait)
-                                    .expect("Send event");
-                            }
                             Control::Winit(id, e) => {
                                 #[cfg(wayland_platform)]
                                 {
@@ -964,7 +960,6 @@ enum Control {
     #[cfg(feature = "a11y")]
     UpdateAccessibility(window::Id, iced_accessibility::accesskit::TreeUpdate),
     PlatformSpecific(crate::platform_specific::Event),
-    AboutToWait,
     Winit(winit::window::WindowId, winit::event::WindowEvent),
     StartDnd,
 }

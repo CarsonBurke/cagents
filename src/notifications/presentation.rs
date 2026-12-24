@@ -14,11 +14,24 @@ pub struct Message {
 }
 
 pub fn message(event: &super::Event, previews: bool) -> Message {
+    message_from(event, previews, None)
+}
+
+/// The notice of another computer's daemon, saved here as `device`. Its name
+/// leads the title, the one line every desktop shows.
+pub fn device_message(event: &super::Event, previews: bool, device: &str) -> Message {
+    let mut message = message_from(event, previews, Some(device));
+    message.title = format!("{device} · {}", message.title);
+    message
+}
+
+fn message_from(event: &super::Event, previews: bool, device: Option<&str>) -> Message {
     use super::{Kind, RequestType, Target};
     let content = previews.then_some(event.content.as_ref()).flatten();
     let excerpt = content
         .map(|content| plain_preview(&content.preview))
         .filter(|value| !value.is_empty());
+    let not_resumed;
     let outcome = match event.evidence.kind {
         Kind::Succeeded => "Response ready",
         Kind::Failed if matches!(event.target, Target::Automation { .. }) => {
@@ -49,7 +62,13 @@ pub fn message(event: &super::Event, previews: bool) -> Message {
         Kind::MessageReceived => "Messages waiting",
         Kind::AutomationPaused => "Automation pause recorded",
         Kind::AutomationBlocked => "Automation block recorded",
-        Kind::NotResumed => "Did not resume when this computer started",
+        Kind::NotResumed => {
+            not_resumed = format!(
+                "Did not resume when {} started",
+                device.unwrap_or("this computer")
+            );
+            not_resumed.as_str()
+        }
         Kind::MergedWorktree => {
             if excerpt.is_some() {
                 "Merged worktree"
@@ -275,12 +294,18 @@ fn without_controls(text: &str) -> String {
     result
 }
 
+/// Whether `character` draws nothing but a gap: whitespace, or Braille's
+/// empty pattern.
+pub fn is_blank(character: char) -> bool {
+    character.is_whitespace() || character == '\u{2800}'
+}
+
 fn bounded_words(text: &str, limit: usize) -> String {
     let mut result = String::new();
     let mut count = 0;
     let mut pending_space = false;
     for character in text.chars() {
-        if character.is_whitespace() {
+        if is_blank(character) {
             pending_space = !result.is_empty();
             continue;
         }

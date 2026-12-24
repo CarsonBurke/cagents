@@ -174,13 +174,15 @@ fn summary(work: &InFlight) -> String {
         Some((last, [])) => Some(format!("Stopped {last}")),
         Some((last, rest)) => Some(format!("Stopped {} and {last}", rest.join(", "))),
     };
-    let undelivered = match work.queued.len() {
+    // They were counted while the provider ran, which may have received any
+    // of them before it stopped.
+    let queued = match work.queued.len() {
         0 => None,
-        1 => Some("1 queued message wasn't delivered".to_owned()),
-        count => Some(format!("{count} queued messages weren't delivered")),
+        1 => Some("1 message was still queued".to_owned()),
+        count => Some(format!("{count} messages were still queued")),
     };
-    match (stopped, undelivered) {
-        (Some(stopped), Some(undelivered)) => format!("{stopped}; {undelivered}"),
+    match (stopped, queued) {
+        (Some(stopped), Some(queued)) => format!("{stopped}; {queued}"),
         (Some(said), None) | (None, Some(said)) => said,
         (None, None) => "Its work in progress stopped".to_owned(),
     }
@@ -229,12 +231,12 @@ fn continue_prompt(work: &InFlight) -> String {
             work.unlisted
         ));
     }
-    if !work.queued.is_empty() {
-        lines.push(format!(
-            "- {} queued message{} not yet delivered to you",
-            work.queued.len(),
-            if work.queued.len() == 1 { "" } else { "s" }
-        ));
+    match work.queued.len() {
+        0 => {}
+        1 => lines.push("- 1 queued message, which you may not have received".to_owned()),
+        count => lines.push(format!(
+            "- {count} queued messages, some of which you may not have received"
+        )),
     }
     lines.push(
         "Check what finished and what didn't, then carry on from where you left off.".to_owned(),

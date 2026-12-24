@@ -216,6 +216,11 @@ pub enum Message {
         project_id: ProjectId,
         result: Result<crate::repository::GitHubRead, String>,
     },
+    /// The changes and commits a device's checkouts of a project hold.
+    DeviceStatusesRead {
+        project_id: ProjectId,
+        result: Result<Vec<(PathBuf, StatusSnapshot)>, String>,
+    },
     /// The GitHub repository an opening project's remotes name, ahead of
     /// what gh says of it.
     RepositoryIdentified {
@@ -520,6 +525,10 @@ pub enum Message {
         session: TerminalId,
         token: Option<String>,
     },
+    ActivateNotice {
+        notice: uuid::Uuid,
+        token: Option<String>,
+    },
     OpenBrowserFromPage(Url),
     /// Opens what the page in pane `opener` asked for beside it: the window
     /// it has open at that address, or a pane that opens the address afresh.
@@ -685,23 +694,31 @@ pub enum Message {
     /// Ask Linear again about the issue it had no answer about.
     RetryWorktreeIssue,
     WorktreeRefsLoaded {
-        project_id: ProjectId,
-        repository: PathBuf,
+        dialog: uuid::Uuid,
         result: Result<Box<crate::repository::WorktreeRefs>, String>,
     },
     WorktreeBaseCompared {
         copy: Box<crate::repository::LocalCopy>,
         counts: Option<(u64, u64)>,
     },
-    WorktreeSetupLoaded {
-        project_id: ProjectId,
-        repository: PathBuf,
-        result: Result<Option<Box<worktree_dialog::LoadedWorktreeSetup>>, String>,
+    /// The device running a creation stopped answering.
+    DeviceWorktreeLost {
+        operation: crate::model::OperationId,
+        generation: u64,
+        reason: String,
+    },
+    DeviceWorktreesListed {
+        settled: bool,
+        result: Result<Vec<crate::worktree_creation::Operation>, crate::device_service::Unanswered>,
+    },
+    WorktreeProjectLoaded {
+        dialog: uuid::Uuid,
+        result: Result<Box<crate::worktree_creation::Project>, crate::device_service::Unanswered>,
     },
     ToggleWorktreeSetupSkip,
     TrustWorktreeSetup,
     WorktreeSetupTrusted {
-        project_id: ProjectId,
+        dialog: uuid::Uuid,
         fingerprint: String,
         result: Result<(), String>,
     },
@@ -834,6 +851,15 @@ pub enum Message {
     AgentAsked {
         card: CardId,
         ask: Box<pull_request_review::AgentAsk>,
+        workers: Vec<TerminalId>,
+    },
+    /// The same for `quote`, lines of that pull request selected on `card`
+    /// while the keyboard was in `focused`.
+    LinesAsked {
+        card: CardId,
+        focused: Option<CardId>,
+        quote: String,
+        target: Box<pull_request_review::ReviewTarget>,
         workers: Vec<TerminalId>,
     },
     NativeWindowAction(cosmic::app::Action),

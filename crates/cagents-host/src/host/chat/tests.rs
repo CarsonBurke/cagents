@@ -836,6 +836,7 @@ IFS= read -r finish < finish
         source.clone(),
         Some(prepared),
         BTreeMap::new(),
+        None,
         move |update| {
             if let Some(instance) = callback_owner.get() {
                 changed_owned(&weak, id, *instance, update);

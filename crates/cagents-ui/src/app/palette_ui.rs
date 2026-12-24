@@ -644,7 +644,7 @@ impl RecentRanks {
     }
 }
 
-mod matching;
+pub(super) mod matching;
 
 #[cfg(test)]
 thread_local! {
@@ -1012,9 +1012,7 @@ impl Cagents {
                 self.palette.command_run = None;
                 self.palette.query_entered = false;
                 self.refresh_palette();
-                self.workspace
-                    .focused()
-                    .map_or_else(Task::none, |card| self.focus_pane_keyboard(card))
+                self.leave_window_overlay()
             }
             Action::Dismiss => {
                 if self.palette_records_keys() {
@@ -1365,14 +1363,11 @@ impl Cagents {
             Task::none()
         };
         let command = Task::batch([command, save]);
-        // A command can move focus to another pane synchronously. Restore
-        // that current pane before running the command's explicit focus
-        // effects, which may instead land in a dialog or another control.
-        let restore = self
-            .workspace
-            .focused()
-            .map_or_else(Task::none, |card| self.focus_pane_keyboard(card));
-        restore.chain(command)
+        // A command can move focus to another pane synchronously. Give the
+        // keyboard back, there or to where it was, before running the
+        // command's explicit focus effects, which may instead land in a dialog
+        // or another control.
+        self.leave_window_overlay().chain(command)
     }
 
     fn palette_workspace_hold_reason(&self, message: &Message) -> Option<&'static str> {
@@ -1458,10 +1453,14 @@ impl Cagents {
                 ..
             } = event
             {
+                let space = keyboard::Key::Character(" ".into());
+                // The Space that pressed the button which records isn't the
+                // shortcut, however long it is held.
+                if *key == space && crate::interaction::space_press_held() {
+                    return Some((Task::none(), Projection::Unchanged));
+                }
                 let name = match key {
-                    keyboard::Key::Character(value) if value.as_str() == " " => {
-                        Some("Space".into())
-                    }
+                    key if *key == space => Some("Space".into()),
                     keyboard::Key::Character(value) if value.chars().count() == 1 => {
                         workspace_widget::recordable_shortcut_character(key, *physical_key)
                             .map(|character| character.to_ascii_uppercase().to_string())
@@ -1758,15 +1757,21 @@ impl Cagents {
         crate::ui_trace::latency_to_next_frame("palette shown", Instant::now());
         self.chrome_ui.close();
         self.set_command_run_aside();
+        let opens = !self.window_overlay_open();
         self.palette.open_page(query);
         self.palette.reset_mode();
         configure(&mut self.palette);
         self.refresh_palette();
         self.capture_first_palette_entry();
         let field = widget::Id::new("palette.query");
-        iced::widget::operation::focus(field.clone())
-            .chain(widget::text_input::move_cursor_to_end(field))
-            .map(cosmic::Action::App)
+        // Another page of the open palette takes it from the palette itself.
+        let focus = if opens {
+            self.enter_window_overlay(field.clone())
+        } else {
+            iced::widget::operation::focus(field.clone()).map(cosmic::Action::App)
+        };
+        focus
+            .chain(widget::text_input::move_cursor_to_end(field).map(cosmic::Action::App))
             .chain(self.reveal_palette_selection())
     }
 
@@ -2326,21 +2331,26 @@ impl Cagents {
     /// whether it has news. An idle pane says nothing, so the panes doing
     /// something, or waiting on the reader, stand out among the rest.
     fn palette_pane_status(&self, card: CardId) -> String {
-        use crate::agent::ActivityState;
+        use crate::agent::standing::Standing;
         let unread = self.sidebar_state.has_card_update(card);
-        let state = self
-            .sidebar_state
-            .card_activity(card)
-            .map(|activity| activity.state)
-            // One that only runs again later is idle until then.
-            .filter(|state| *state != ActivityState::Scheduled);
-        match state.and_then(|state| Some((state, state.words()?))) {
-            Some((state, words)) => {
-                let mark = if state == ActivityState::Working {
+        let standing = self
+            .card_state(card)
+            .and_then(|card| self.card_agent(card))
+            .map(|(_, standing)| standing)
+            .filter(|standing| {
+                !matches!(
+                    standing,
+                    Standing::Idle | Standing::Running | Standing::NotRunning
+                )
+            });
+        match standing {
+            Some(standing) => {
+                let mark = if matches!(standing, Standing::Working | Standing::Stopping) {
                     '●'
                 } else {
                     '◌'
                 };
+                let words = standing.words();
                 let news = if unread { " · Unread" } else { "" };
                 format!("{mark} {words}{news}")
             }
@@ -3610,7 +3620,7 @@ impl Cagents {
                         return self.step_pull_request(card, false);
                     }
                     Command::ReviewToggleViewed => {
-                        pull_request_review::Action::ToggleViewedAndAdvance
+                        pull_request_review::Action::MarkViewedAndAdvance
                     }
                     Command::ReviewNextFile => pull_request_review::Action::NextFile,
                     Command::ReviewNextUnviewed => pull_request_review::Action::NextUnviewed,

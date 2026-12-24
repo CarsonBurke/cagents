@@ -1412,6 +1412,9 @@ impl Cagents {
             if let Some(runtime) = self.chat_runtime_mut(target) {
                 runtime.request_cards.note_opened(&path);
             }
+            if let Some(task) = self.try_open_worktree_diff(target.card, &path) {
+                return task;
+            }
             return self.open_file_path_at(
                 target.card,
                 path,

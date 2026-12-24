@@ -675,13 +675,19 @@ fn command<'a>(
 }
 
 impl Cagents {
+    /// Gives the keyboard to the rename just opened, its name selected to be
+    /// typed over.
+    fn enter_rename(&mut self) -> Task<Message> {
+        let field = widget::Id::new(RENAME_INPUT);
+        self.enter_window_overlay(field.clone())
+            .chain(iced::widget::operation::select_all(field).map(cosmic::Action::App))
+    }
+
     fn dismiss_rename(&mut self) -> Task<Message> {
         if self.chrome_ui.rename.take().is_none() {
             return Task::none();
         }
-        self.workspace
-            .focused()
-            .map_or_else(Task::none, |card| self.focus_pane_keyboard(card))
+        self.leave_window_overlay()
     }
 
     /// Keep Tab traversal and global shortcuts inside the open popup.
@@ -1138,11 +1144,7 @@ impl Cagents {
                     return Task::none();
                 };
                 self.chrome_ui.rename = Some((RenameTarget::Channel(id), channel.title.clone()));
-                iced::widget::operation::focus(widget::Id::new(RENAME_INPUT))
-                    .chain(iced::widget::operation::select_all(widget::Id::new(
-                        RENAME_INPUT,
-                    )))
-                    .map(cosmic::Action::App)
+                self.enter_rename()
             }
             Action::Rename(id) => {
                 let Some(card) = self.card_state(id) else {
@@ -1152,11 +1154,7 @@ impl Cagents {
                     RenameTarget::Pane(id),
                     self.card_display_title(card).to_owned(),
                 ));
-                iced::widget::operation::focus(widget::Id::new(RENAME_INPUT))
-                    .chain(iced::widget::operation::select_all(widget::Id::new(
-                        RENAME_INPUT,
-                    )))
-                    .map(cosmic::Action::App)
+                self.enter_rename()
             }
             Action::RenameChanged(value) => {
                 if let Some((_, draft)) = &mut self.chrome_ui.rename {
@@ -1770,17 +1768,19 @@ impl Cagents {
 
     /// Where focus lands when the notices control it was on goes away: the
     /// focused pane's inspector toggle, the nearest control below the header,
-    /// or, on a page without an inspector, the pane's title.
+    /// or, on a page without an inspector, the pane's title, or, with no pane
+    /// open, the toolbar.
     fn notice_focus_fallback(&self) -> widget::Id {
-        self.workspace
-            .focused()
-            .map_or_else(widget::Id::unique, |card| {
+        self.workspace.focused().map_or_else(
+            || widget::Id::new(TOOLBAR_FOCUS_ID),
+            |card| {
                 if self.pane_has_inspector(card) {
                     card_control_id(card, "inspector.toggle")
                 } else {
                     self.card_header_widget_id(card)
                 }
-            })
+            },
+        )
     }
 
     pub(super) fn notice_control_retired(&mut self) -> Task<Message> {
@@ -2106,7 +2106,7 @@ impl Cagents {
                     entry.id,
                     self.refresh_ui.focused && unread && !self.modal_is_open(),
                 )
-            } else if entry.notice.key == Some(super::NoticeKey::DiskFull) {
+            } else if entry.notice.key == Some(super::NoticeKey::DiskNearlyFull) {
                 notice_visibility::observe(
                     body,
                     entry.id,
@@ -3274,7 +3274,7 @@ impl Cagents {
         if let Some(mark) = self.slots_tab_mark(id) {
             children.insert(0, mark);
         }
-        // A pane shown in another project's channel than the one it works in
+        // A pane shown in another project than the one it works in
         // says so at every width, so no one mistakes whose files it edits.
         if let Some(works_in) = chrome.and_then(|chrome| chrome.works_in.as_deref()) {
             children.push(tooltip(

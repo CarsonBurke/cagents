@@ -5152,6 +5152,47 @@ fn find_preferences_load_share_persist_and_reset_across_standalone_tabs() {
 }
 
 #[test]
+fn ignoring_whitespace_is_shared_persisted_and_reset_across_standalone_tabs() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    for name in ["a.rs", "b.rs", "c.rs"] {
+        std::fs::write(root.join(name), "fn main() {}\n").unwrap();
+    }
+    let mut app = configured(&directory);
+    app.settings_writable = true;
+    let first = add(&mut app, root.to_str().unwrap(), Some("a.rs"));
+    load_selected(&mut app, first);
+    let second = add(&mut app, root.to_str().unwrap(), Some("b.rs"));
+    load_selected(&mut app, second);
+    let ignores = |app: &Editor, id| app.tab(id).unwrap().runtime.diff_ignore_whitespace();
+    assert!(!ignores(&app, first) && !ignores(&app, second));
+    let task = app.update(Message::Repository(
+        RepositoryAction::SetDiffIgnoreWhitespace {
+            card: first,
+            ignore: true,
+        },
+    ));
+    run_tasks(&mut app, task);
+    assert!(
+        settings::load(&app.settings_path)
+            .unwrap()
+            .diff_ignore_whitespace
+    );
+    let third = add(&mut app, root.to_str().unwrap(), Some("c.rs"));
+    load_selected(&mut app, third);
+    for id in [first, second, third] {
+        assert!(ignores(&app, id));
+    }
+    app.settings_open = true;
+    drop(app.update(Message::ResetSettings));
+    let task = app.update(Message::ResetSettings);
+    run_tasks(&mut app, task);
+    for id in [first, second, third] {
+        assert!(!ignores(&app, id));
+    }
+}
+
+#[test]
 fn sidebar_resize_clamps_and_persists_the_width() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = editor();

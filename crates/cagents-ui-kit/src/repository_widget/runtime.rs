@@ -73,6 +73,7 @@ impl RepositoryRuntime {
             disk_comparison: None,
             diff_presentation: 0,
             diff_hide_unchanged: true,
+            diff_ignore_whitespace: false,
             files: FileListState::Loading,
             selected: None,
             search_mode: false,
@@ -146,6 +147,7 @@ impl RepositoryRuntime {
             diff_horizontal: 0.0,
             diff_scroll_seen: Cell::new(None),
             diff_viewport_height: Cell::new(0.0),
+            diff_page_shown: Cell::new(false),
             diff_text: Default::default(),
             preview_scroll_id: widget::Id::new(format!("repository.preview.{identity}")),
             preview_scroll_seen: Cell::new(None),
@@ -391,6 +393,35 @@ impl RepositoryRuntime {
         self.apply_diff_viewport(anchor);
         self.capture_diff_viewport();
         self.restore_visible_scroll()
+    }
+
+    pub fn diff_ignore_whitespace(&self) -> bool {
+        self.diff_ignore_whitespace
+    }
+
+    /// Sets the choice without asking for the comparisons it drops, which a
+    /// pane that is still opening does itself.
+    pub fn set_diff_ignore_whitespace(&mut self, ignore: bool) {
+        if self.diff_ignore_whitespace == ignore {
+            return;
+        }
+        self.diff_ignore_whitespace = ignore;
+        // The other layout's place names a row that is about to be another.
+        let other = 1 - self.diff_mode_index();
+        self.viewports.diff[other] = None;
+        self.discard_rendered_diffs();
+    }
+
+    pub fn update_diff_ignore_whitespace(
+        &mut self,
+        card: CardId,
+        ignore: bool,
+    ) -> Task<RepositoryAction> {
+        if self.diff_ignore_whitespace == ignore {
+            return Task::none();
+        }
+        self.set_diff_ignore_whitespace(ignore);
+        self.refresh_diff_presentation(card)
     }
 
     /// Re-renders the open document page for `theme`.
@@ -871,6 +902,13 @@ impl RepositoryRuntime {
             }),
         );
         runtime
+    }
+
+    /// The change at `index` of the comparison on screen, as its controls
+    /// name it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn shown_hunk(&self, index: usize) -> Option<HunkRef> {
+        self.current_diff_model()?.hunk_ref(index)
     }
 
     /// Whether the comparison on screen has been requested again: from Git,
@@ -3228,7 +3266,10 @@ impl RepositoryRuntime {
     /// working tree plays no part in that comparison, so staging and the
     /// basis switch are left out of the toolbar.
     pub fn reviews_pull_request(&self) -> bool {
-        matches!(self.diff_basis, DiffBasis::PullRequest { .. })
+        matches!(
+            self.diff_basis,
+            DiffBasis::PullRequest { .. } | DiffBasis::PullRequestSince { .. }
+        )
     }
 
     pub fn shows_diff(&self) -> bool {
@@ -3730,12 +3771,26 @@ impl RepositoryRuntime {
             && (!self.editable_working_diff() || self.working_model_current())
     }
 
+    /// Why no single change can be taken from the comparison on screen: it
+    /// ignores whitespace, and an exact one has other hunks.
+    pub(super) fn hunks_withheld(&self) -> Option<&'static str> {
+        self.diff_model()
+            .is_some_and(|model| !model.has_exact_hunks())
+            .then_some("Show whitespace to stage, revert or copy one change")
+    }
+
     pub(super) fn can_revert_hunks(&self) -> bool {
-        self.hunk_offers().revert && self.hunks_current() && !self.is_saving()
+        self.hunk_offers().revert
+            && self.hunks_current()
+            && self.hunks_withheld().is_none()
+            && !self.is_saving()
     }
 
     pub(super) fn can_stage_hunks(&self) -> bool {
-        self.hunk_offers().stage.is_some() && self.hunks_current() && !self.blocks_navigation()
+        self.hunk_offers().stage.is_some()
+            && self.hunks_current()
+            && self.hunks_withheld().is_none()
+            && !self.blocks_navigation()
     }
 
     /// What staging (`stage`) or unstaging `hunk` of the comparison on
@@ -3977,10 +4032,28 @@ impl RepositoryRuntime {
         }
     }
 
+    /// Whether the comparison on screen is of the open buffer, whose history
+    /// has a step for Undo, or for Redo (`redo`), to take there. Any other
+    /// comparison would not show what the step changed.
+    pub fn steps_history_in_diff(&self, redo: bool) -> bool {
+        let DocumentState::Editable(document) = &self.document else {
+            return false;
+        };
+        let has_step = if redo {
+            document.history.can_redo()
+        } else {
+            document.history.can_undo()
+        };
+        has_step
+            && self.shows_diff()
+            && self.editable_working_diff()
+            && self.current_disk_comparison().is_none()
+    }
+
     /// Undoes or redoes one step in the open buffer.
     pub(super) fn step_history(&mut self, card: CardId, redo: bool) -> Task<RepositoryAction> {
         // A history step edits the mounted source buffer, including while Find is open.
-        if self.source_surface != SourceSurface::Editor {
+        if self.source_surface != SourceSurface::Editor && !self.steps_history_in_diff(redo) {
             return Task::none();
         }
         let DocumentState::Editable(document) = &mut self.document else {
@@ -3991,9 +4064,13 @@ impl RepositoryRuntime {
         };
         self.language.context_menu_at = None;
         self.push_lsp_edits(edits);
+        let markdown = self.markdown_task(card);
+        if self.shows_diff() {
+            return Task::batch([markdown, self.working_diff_task(card)]);
+        }
         // Undo from the context menu leaves the keyboard on the menu; the
         // restored caret is only visible in a focused buffer.
-        Task::batch([self.markdown_task(card), self.focus_editor(card)])
+        Task::batch([markdown, self.focus_editor(card)])
     }
 
     /// Reports a run of replacements, in the order they were applied, and
@@ -4377,6 +4454,7 @@ impl RepositoryRuntime {
         let cancellation = CancellationToken::new();
         let syntax_theme = self.syntax_theme;
         let font = self.editor_font;
+        let ignore_whitespace = self.diff_ignore_whitespace;
         let mode = self.wanted_working_diff_mode();
         self.working_diff.active = Some(WorkingDiffJob {
             identity: identity.clone(),
@@ -4398,8 +4476,16 @@ impl RepositoryRuntime {
                 }
                 WorkingDiffMode::Full => {
                     let after = snapshot.without_cached_text().text();
-                    build_document_diff(baseline, after, &source, syntax_theme, font, &cancellation)
-                        .map(|model| WorkingDiffOutcome::Full(Box::new(model)))
+                    build_working_diff(
+                        baseline,
+                        after,
+                        &source,
+                        syntax_theme,
+                        font,
+                        ignore_whitespace,
+                        &cancellation,
+                    )
+                    .map(|model| WorkingDiffOutcome::Full(Box::new(model)))
                 }
             })
             .await

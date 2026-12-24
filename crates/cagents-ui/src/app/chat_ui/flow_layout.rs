@@ -1642,6 +1642,45 @@ impl Prepared {
         }
         None
     }
+
+    /// The bounds of `spans`, the text at `bytes`, on each visual line they
+    /// are on, from the top. Only those lines are read.
+    pub(super) fn link_lines(
+        &self,
+        spans: std::ops::Range<usize>,
+        bytes: std::ops::Range<usize>,
+    ) -> Vec<iced::Rectangle> {
+        // A space a line broke at may be on no line, so look inwards from
+        // both ends.
+        let first = bytes
+            .clone()
+            .find_map(|byte| self.snapshot.source_visual_lines(byte).min());
+        let last = bytes
+            .rev()
+            .find_map(|byte| self.snapshot.source_visual_lines(byte).max());
+        let (Some(first), Some(last)) = (first, last) else {
+            return Vec::new();
+        };
+        (first..=last)
+            .filter_map(|row| {
+                let mut left = f32::INFINITY;
+                let mut right = f32::NEG_INFINITY;
+                for (_, glyph) in self.snapshot.glyphs(row)? {
+                    if spans.contains(&glyph.metadata) {
+                        left = left.min(glyph.x.min(glyph.x + glyph.w));
+                        right = right.max(glyph.x.max(glyph.x + glyph.w));
+                    }
+                }
+                if !left.is_finite() {
+                    return None;
+                }
+                Some(iced::Rectangle::new(
+                    iced::Point::new(left, self.snapshot.line_top(row)?),
+                    iced::Size::new((right - left).max(1.0), self.snapshot.line_height(row)?),
+                ))
+            })
+            .collect()
+    }
     pub(super) fn byte_bounds(&self, byte: usize, length: usize) -> Option<iced::Rectangle> {
         let query = if byte == length {
             // Physical code rows retain their original source ending. Native

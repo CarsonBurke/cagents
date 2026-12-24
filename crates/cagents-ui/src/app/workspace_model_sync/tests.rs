@@ -2480,6 +2480,7 @@ fn first_model_read_uses_moved_native_pane_instead_of_stale_managed_placement() 
     automated.origin = Origin::Automation { id: automation };
     let detail = RunDetail {
         chat_detached: false,
+        prompt: None,
         definition: Definition {
             name: "Mailbox".into(),
             prompt: "Review".into(),
@@ -11927,11 +11928,11 @@ fn a_full_disk_is_said_until_a_change_is_saved() {
         "{}",
         notice.message
     );
-    assert!(app.notice_stands(NoticeKey::DiskFull));
+    assert!(app.notice_stands(NoticeKey::ChangesUnsaved));
     assert!(app.waits_for_disk_space(terminal));
     assert!(!app.waits_for_disk_space(CardId::new()));
     drop(app.apply_workspace_model_update(ModelUpdate::DiskFull(false)));
-    assert!(!app.notice_stands(NoticeKey::DiskFull));
+    assert!(!app.notice_stands(NoticeKey::ChangesUnsaved));
     assert!(!app.waits_for_disk_space(terminal));
 }
 

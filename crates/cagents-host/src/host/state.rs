@@ -2440,10 +2440,12 @@ impl HostState {
         self.chat_resolutions.remove(&client_id);
         self.exited_queue_transfers.remove(client_id);
         self.chat_inventory_transfers.remove(client_id);
-        if self.watchers_state.disconnect_client(client_id).is_some()
-            && let Some(notifications) = self.services.notifications()
-        {
-            notifications.presence(client_id, None);
+        let watched = self.watchers_state.disconnect_client(client_id).is_some();
+        if let Some(notifications) = self.services.notifications() {
+            if watched {
+                notifications.presence(client_id, None);
+            }
+            notifications.forget(client_id);
         }
         self.clients.remove(&client_id);
         #[cfg(target_os = "linux")]
@@ -2972,6 +2974,9 @@ impl HostState {
             if let Some(notifications) = self.services.notifications() {
                 notifications.presence(client_id, None);
             }
+        }
+        if let Some(notifications) = self.services.notifications() {
+            notifications.forget(client_id);
         }
         for receipt in self.chat_handoffs.values_mut() {
             receipt.detach(client_id);

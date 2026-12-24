@@ -36,8 +36,10 @@ window to a first finished piece of work.
 Until a project is open, the window has the two steps to a first
 chat: **Open folder…**, and the agents with how each stands. An agent
 is **Ready** only once its CLI has confirmed a sign-in recently. Otherwise its
-row has what gets it there: **Sign in**, **Check again**, or **How to
-install**, which shows the command to run and updates once the agent is found.
+row has what gets it there: **Sign in**, **Check again**, or **Install**, which
+runs its maker's own command in a terminal you can watch, then looks for the
+agent. When it is found, the terminal closes and the row says what is left,
+usually **Sign in**. Otherwise the terminal stays open and offers **Try again**.
 Opening a folder with an agent ready starts a chat in it; without one,
 the chat opens as soon as an agent is. The latest saved chats
 are listed there too, if there are any.
@@ -214,7 +216,7 @@ last column.
 | Show or hide the inspector | `Alt+I` | `Cmd+Option+I` |
 | Show or hide every pane's inspector (also the inspectors button at the top right) | `Alt+Shift+I` | `Cmd+Option+Shift+I` |
 | Show projects needing attention / all projects | `Alt+A` | `Cmd+Option+A` |
-| Move from a chat's message box to the request waiting for you | `Shift+Tab` | `Shift+Tab` |
+| Move from a chat's message box to the request or question waiting for you; `Escape` leaves a question unanswered | `Shift+Tab` | `Shift+Tab` |
 | Next / previous agent to look at: waiting for you, failed, then unread | `Alt+Shift+A` / `Alt+Shift+Z` | `Cmd+Option+Shift+A` / `Cmd+Option+Shift+Z` |
 | Open worktrees | `Ctrl+Shift+E` | `Cmd+Shift+E` |
 | Open candidates (while **Show candidates** is on) | `Ctrl+Shift+K` | `Cmd+Shift+K` |
@@ -408,9 +410,10 @@ closes to its rail.
 
 ### Stage, commit and push
 
-To commit, click the line that counts the changed files. Point at **Unstaged**, or at
-one file, and click the **+** that appears to stage it. Then write a **Commit
-subject** and choose **Commit**.
+To commit, click the line that counts the changed files, write a **Commit
+subject** and choose the commit button. With nothing staged it commits every
+change. To commit only some, point at each of those files first and click the
+**+** that appears to stage it.
 
 To undo a file's changes instead, point at it and click the undo arrow,
 **Discard**. It asks first, and it also removes a file that was untracked. To take a
@@ -476,7 +479,7 @@ The Source control, Files and Search views:
   that it is stopped, and a rebase or merge left half done is undone, unless
   tracked files changed during a rebase, which undoing would reset. If only a
   hook that runs after a merge was left, the commits stay.
-  `Ctrl+Enter` commits when either field is focused and staged changes are ready.
+  `Ctrl+Enter` in either field does what the commit button says.
   With a changed file focused, `Space` stages or unstages it and `Delete` asks
   whether to discard its changes. The focus stays on that file while others come
   and go, and moves to the next one when it leaves the list, from **Unstaged** on
@@ -597,7 +600,14 @@ reconciled on refresh. The cache retains up to 32 recent reviews within a
   touching the working tree, so staging and the diff-basis switch are absent.
 - Marks apply to files or whole directories and are sent to GitHub as you make
   them; a refused mark reverts and says so.
-- **Alt+V** marks the open file viewed and moves on; **Alt+Down** and
+- A file that changed after you marked it viewed is unmarked by GitHub and says
+  **Updated**, with how many there are above the list. Hide viewed files to go
+  through those and the ones you haven't seen. Opening one shows only what
+  changed since you viewed it, with **Show all changes** above it; if the base
+  branch changed the file as well, or Git no longer has the version you viewed,
+  it says so and shows all of its changes, as it does for a file renamed since.
+  Comments go on the new lines there.
+- **Alt+V** marks the open file viewed and goes to the next one that isn't; **Alt+Down** and
   **Alt+Up** step through files.
 - The file toolbar switches between tree and flat lists, hides viewed files,
   and jumps to the next unviewed file. Navigation reveals collapsed ancestors
@@ -699,7 +709,7 @@ completed worktree recovered after a restart, with an **Open worktree** action.
 A worktree is a second checkout of a project, on its own branch. Give each task
 one and its agent can work without touching the files of another.
 
-To create one, right-click the project and choose **New worktree**, or open the
+To create one, right-click the project and choose **New worktree…**, or open the
 Worktrees pane with `Ctrl+Shift+E` and choose **New worktree…**. Name it, choose
 **Create worktree**, and start a chat or terminal there. To delete one, open the
 **⋯** menu on its row in the Worktrees pane and choose **Delete worktree…**.
@@ -1575,7 +1585,16 @@ chat stays in run history, and in the window while its pane is open.
 **Never** keeps it for as long as it stays open. Changing it keeps the
 automation on. A ready provider still finishing ordinary work retains the run’s
 slot until verified idle. The schedule stays enabled, overlapping occurrences
-are skipped, and the finished prompt is never resent. History shows
+are skipped, and the finished prompt is never resent.
+
+Subagents that a fresh run leaves at work when it ends may go on for up to six
+hours, and the run's chat closes once they are done. One that only waits for
+something it started, such as a server, is stopped once it has waited for an
+hour. Those of a run you stopped, or that failed, are stopped at once, where the
+provider can. If one is still there five minutes later, the automation pauses
+and names it. Time the computer sleeps doesn't count.
+
+History shows
 “Session still closing” during cleanup. Explicitly pausing the schedule stays effective
 after cleanup. Permission requests and uncertain ownership still require attention.
 If you take over the chat, automatic cleanup and reuse
@@ -1594,6 +1613,14 @@ manual request, a successful run, a different reason, or a change to what the
 automation runs starts another entry. A name-only edit keeps a group's original
 name. Time the daemon was not running is summarized without a count, because
 those times were never individually recorded.
+
+A run's page also lists what its chat worked on: the pull requests it opened,
+pushed to or reviewed, with their state and checks, and the worktrees it edited,
+with what is uncommitted there now. What it did after the run is listed too, and
+work whose branch or worktree can no longer be told is left out. **Show prompt**
+shows exactly what its agent was sent. The list is read from the chat of a Claude
+or Codex run. An automation that keeps one chat lists the work of all that chat's
+runs.
 
 Each automation keeps up to 500 finished entries. Runs still in progress or
 needing your attention stay however old they are. A removed automation's
@@ -1836,12 +1863,15 @@ An item's row shows whether it is queued, running, finished, failed or needs you
 because its run asks something, or was cut off and may have left work half done.
 One marked **Steward and merge** whose run finished without merging its pull
 request says **Finished · not merged**. Once it merges, its work leaves the list,
-and its pull request says **Merged**.
+and its pull request says **Merged**. Hovering over a finished row shows the
+last thing its agent said when the run ended, and what it had left running in the
+background, which stops when the run's chat closes.
 A run that waits for your answer doesn't count towards **At once**, so one
 question doesn't hold up the items after it; an automation still has at most 8
 runs open. Answer the question in its chat, or with `cagents agent requests` and
 `cagents agent answer`. An item also waits while another agent is working in its
-worktree, or needs you there. A row that waits for more than its turn says
+worktree, or needs you there, and while subagents of the run before it are still
+at work. A row that waits for more than its turn says
 **held up**, or **no automation on**, and hovering over it says why. While an
 item waits you can move it or take it off the queue; while an agent works on it,
 choose **Stop its run** first. The queue is kept when cagents restarts, and no item is
@@ -2139,9 +2169,10 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   lines the new version doesn't have. **Copy without removed lines** appears
   when a selection has both. **Open in editor** goes to the line in the file.
   An entry that can't be used says why beneath its name.
-- **Ask an agent** puts the selected lines, and where they
+- **Ask about these lines** puts the selected lines, and where they
   are, in the message box of the chat you used last among the panes beside the
-  diff that work in the same folder. With no such chat it opens a new one. They
+  diff that work in the same folder. Lines of a pull request go to the chat that
+  made it, if one is open. With no such chat it opens a new one. They
   stand folded above what you write, each quote as one chip: press it to see the
   lines, and its **×** or Delete to take it off. Several can go in one message,
   and so can lines without a question. Nothing is sent until you send it, and
@@ -2155,6 +2186,12 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   Expand a region from either end or reveal it entirely. Editor settings can
   turn off **Hide unchanged diff lines**; switching the preference keeps the
   logical reading position and review comments.
+- **Ignore whitespace** above a diff hides lines whose only change is in spaces,
+  tabs or line endings, such as re-indented code, and says how many it hides.
+  Press that count to show them again. The choice holds for every diff until you
+  change it. While it hides changes or matches moved lines differently, you
+  can't stage, revert or copy one change as a patch; staging the whole file
+  always includes everything.
 
 ## Browser panes
 
@@ -2809,6 +2846,10 @@ and path so the producer can supply a concrete supported image.
   **New activity** indicates messages received while reading earlier history.
 - Relative file links resolve from the chat's working directory.
   Links such as `src/main.rs:42:5` open the editor at that line and column.
+- **Tab** and **Shift+Tab** also move through links in messages. **Enter**
+  opens the focused link. On a pull request, **Space** or the **Menu** key shows
+  its card and moves to the card's buttons; **Escape** closes it and returns to
+  the link.
 - Drop files anywhere on a chat, or choose them from the composer's **+** menu,
   to attach them. In a device window, files from this computer are sent to the
   device first. A folder can't be sent there, so the composer names it as left out.

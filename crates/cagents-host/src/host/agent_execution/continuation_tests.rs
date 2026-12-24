@@ -6,7 +6,7 @@ use super::{
         process,
         tests::{
             fixture, fixture_after_a_reboot, install_console, isolated, isolated_with_console_cli,
-            settled as run_ended,
+            settled as run_ended, when_reopening,
         },
     },
     *,
@@ -3150,18 +3150,7 @@ impl LimitedAgent {
     }
 
     fn interrupt(&self) {
-        let reply = process(
-            &self.chat.host,
-            Authority::default(),
-            Operation::Control {
-                agent: self.agent,
-                command: Control::Interrupt {
-                    including_subagents: false,
-                },
-            },
-        )
-        .unwrap();
-        assert!(matches!(reply, Reply::Requests(requests) if requests.is_empty()));
+        interrupt(&self.chat.host, self.agent);
     }
 
     /// When a listing says the agent can work again.
@@ -3216,6 +3205,21 @@ fn moving_to(successor: TerminalId) -> Moving {
         picked: false,
         done: Arc::default(),
     }
+}
+
+fn interrupt(host: &SharedHost, agent: AgentId) {
+    let reply = process(
+        host,
+        Authority::default(),
+        Operation::Control {
+            agent,
+            command: Control::Interrupt {
+                including_subagents: false,
+            },
+        },
+    )
+    .unwrap();
+    assert!(matches!(reply, Reply::Requests(requests) if requests.is_empty()));
 }
 
 fn follow_up(agent: AgentId, prompt: &str) -> Submit {
@@ -3524,6 +3528,44 @@ fn an_agent_in_a_terminal_whose_move_fails_has_a_console_again() {
     agent.assert_succeeded(next.run.id);
     let opened = agent.console();
     assert!(!opened.worker.same_worker(&console.worker));
+}
+
+/// Opening it takes seconds, in which its owner can change their mind.
+#[test]
+fn an_interrupt_while_a_conversation_is_opened_again_stops_its_prompt() {
+    if isolated("host::agent_execution::continuation::tests::an_interrupt_while_a_conversation_is_opened_again_stops_its_prompt").is_some() {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|_, _| {});
+    // Only the prompt opens it.
+    agent.chat.courier = None;
+    let accounts = &agent.chat.accounts;
+    accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
+    agent.name_conversation();
+    let handle = agent.chat.handle(agent.chat.chat.id);
+    eventually("its process ending while idle", || {
+        handle.snapshot(None).is_some_and(|idle| {
+            handle.try_close_if_idle(idle.generation).ok()
+                == Some(runtime::IdleCloseOutcome::Granted)
+        })
+    });
+    assert!(handle.is_completed());
+
+    let (host, id) = (agent.chat.host.clone(), agent.agent);
+    when_reopening(move || interrupt(&host, id));
+    let error = super::super::prompt(
+        &agent.chat.host,
+        &Authority::default(),
+        follow_up(agent.agent, "never mind"),
+        false,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains(super::super::WITHDRAWN), "{error}");
+    let run = agent.registry(|registry| registry.latest_agent_run(agent.agent).unwrap());
+    assert_eq!(run.state, RunState::Cancelled, "{run:?}");
+    assert_eq!(agent.chat.running().len(), 1, "it was opened all the same");
+    assert_eq!(agent.chat.prompts().len(), 1);
 }
 
 /// Its owner waits for one run, and that run is what goes on and ends. What

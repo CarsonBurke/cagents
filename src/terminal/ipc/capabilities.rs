@@ -85,6 +85,11 @@ pub enum Capability {
     HostedChat,
     WorktreeRestore,
     AgentsLost,
+    PresentNotices,
+    ShowDeviceNotices,
+    AttendedSide,
+    WorktreeCreation,
+    AgentStandings,
 }
 
 impl Capability {
@@ -161,6 +166,11 @@ impl Capability {
         Self::HostedChat,
         Self::WorktreeRestore,
         Self::AgentsLost,
+        Self::PresentNotices,
+        Self::ShowDeviceNotices,
+        Self::AttendedSide,
+        Self::WorktreeCreation,
+        Self::AgentStandings,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -239,6 +249,11 @@ impl Capability {
             Self::HostedChat => "chat.hosted.v1",
             Self::WorktreeRestore => "worktree.restore.v1",
             Self::AgentsLost => "agent.lost.v1",
+            Self::PresentNotices => "notifications.presenter.v1",
+            Self::ShowDeviceNotices => "notifications.device.v1",
+            Self::AttendedSide => "notifications.attended.v1",
+            Self::WorktreeCreation => "device.worktree.creation.v1",
+            Self::AgentStandings => "agent.standing.v1",
         }
     }
 

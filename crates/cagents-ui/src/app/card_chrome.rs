@@ -527,7 +527,7 @@ impl Cagents {
             None
         };
         let caption_source = self.card_caption_source(card);
-        let works_in = home.and_then(|home| self.pane_works_elsewhere(card, home));
+        let works_in = self.pane_works_elsewhere(card, home);
         #[cfg(target_os = "linux")]
         let page = self.page_title(card);
         #[cfg(not(target_os = "linux"))]
@@ -1620,7 +1620,13 @@ impl Cagents {
         self.lifecycle.remove(card);
         self.sidebar_state.clear_agent_activity(card);
         self.set_residency(card, Residency::Hibernated);
-        if !already_ended && !intentional && (exit_code != 0 || signal.is_some()) {
+        // An install says how it went once its agent has been looked for.
+        let installs = matches!(
+            self.card_state(card).map(|state| &state.kind),
+            Some(CardKind::Terminal(session))
+                if crate::account::install::installs(&session.launch).is_some()
+        );
+        if !already_ended && !intentional && !installs && (exit_code != 0 || signal.is_some()) {
             match self.card_signs_in_to(card) {
                 // In view, it says so itself, with the way to start it over.
                 Some(_) if self.workspace.visibility(card) == Some(VisibilityClass::Visible) => {}

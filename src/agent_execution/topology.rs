@@ -621,6 +621,7 @@ mod tests {
             context: tokens.map(|(tokens, budget)| ContextUsage { tokens, budget }),
             request: None,
             background: None,
+            standing: None,
         }
     }
 

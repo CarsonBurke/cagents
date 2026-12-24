@@ -109,6 +109,9 @@ FEATURES = {"ui": "cagents-ui/measurements,cagents-ui/browser-protocol-fixture",
 # Compilers at once, for a lane whose largest crates would not fit in the
 # machine's memory together, one to a core.
 JOBS = {"ui": 3}
+# What the build gate compiles through: the frontend of the workspace's crates on
+# several threads, and on one again after a crash.
+COMPILER = "scripts/cargo-incremental-retry.py"
 REPOSITORY = "CarsonBurke/cagents"
 # How GitHub calls a run or job that no runner has taken up.
 WAITING = ("queued", "pending", "requested", "waiting")
@@ -116,7 +119,7 @@ WAITING = ("queued", "pending", "requested", "waiting")
 PLAN_STEP = "Decide whether the lane has to run"
 # The longest, in seconds, that GitHub gets to answer, and to list a run it has started.
 GITHUB_TIMEOUT, LISTING = 60, 30
-# Tests bind sockets below this, so it is short; it is private and on disk.
+# Tests bind sockets below this, so it is short; it is private and on ext4.
 TEMPORARY = Path("/var/tmp/ct/t")
 # The daemon the `host` lane's tests start, which the build gate builds for them
 # before it runs any, and names to them in this variable.
@@ -180,7 +183,7 @@ def hide_scripts(root, lane):
     readers = script_reads.readers(root, "HEAD")
     tracked = git(root, "ls-files", "-z", "--", "scripts/").split("\0")
     # What this needs itself once the lane is planned is among the lanes' own.
-    own = {"scripts/rust-ci", "scripts/script_reads.py", "scripts/warm_target.py", *script_reads.LANE_SCRIPTS}
+    own = {"scripts/rust-ci", "scripts/script_reads.py", "scripts/warm_target.py", COMPILER, *script_reads.LANE_SCRIPTS}
     hidden = sorted(script for script in tracked if script and script not in own
                     and not land.affected(packages, script, readers) & reached)
     git(root, "sparse-checkout", "set", "--no-cone", "/*", *(f"!/{script}" for script in hidden))
@@ -329,10 +332,17 @@ def shipped_command(root, lane):
             "--package", package, "--bin", executable]
 
 
+def members(root):
+    """The directories of the workspace's packages."""
+    listed = subprocess.run(["cargo", "metadata", "--no-deps", "--offline", "--format-version", "1"], cwd=root, check=True,
+                            capture_output=True, text=True).stdout
+    return [os.path.realpath(os.path.dirname(package["manifest_path"])) for package in json.loads(listed)["packages"]]
+
+
 def lane_environment(lane):
     """What the build gate gives a lane's tests: Clippy as the workspace's
-    compiler, every core that memory allows, and nothing incremental, which a
-    fresh machine could never reuse. Nothing here reads debug information, which
+    compiler, its frontend on threads, every core that memory allows, and nothing
+    incremental, which a fresh machine could never reuse. Nothing here reads debug information, which
     takes memory to compile and link, and room in what a later run starts from.
     Nothing built here ships, so its version doesn't name the commit: a build
     script that read the commit would make each one compile the executables, and
@@ -342,7 +352,8 @@ def lane_environment(lane):
     driver = Path(sysroot, "bin/clippy-driver")
     if not os.access(driver, os.X_OK):
         raise Refused(f"{driver} is missing, so nothing would be linted")
-    return {**os.environ, "RUSTC_WORKSPACE_WRAPPER": str(driver), "CARGO_INCREMENTAL": "0", "CARGO_NET_OFFLINE": "true",
+    return {**os.environ, "RUSTC_WORKSPACE_WRAPPER": str(driver), "RUSTC_WRAPPER": str(ROOT / COMPILER),
+            "CAGENTS_BUILD_OFFLOAD_WORKSPACE_DIRS": json.dumps(members(ROOT)), "CARGO_INCREMENTAL": "0", "CARGO_NET_OFFLINE": "true",
             "CARGO_BUILD_JOBS": str(min(len(os.sched_getaffinity(0)), JOBS.get(lane, os.cpu_count()))),
             "CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_PROFILE_TEST_DEBUG": "0",
             "CAGENTS_BUILD_METADATA": "", "CAGENTS_BUILD_METADATA_SUPPLIED": "1", "TMPDIR": str(TEMPORARY)}

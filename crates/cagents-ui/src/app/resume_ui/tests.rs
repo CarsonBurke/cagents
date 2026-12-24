@@ -227,6 +227,74 @@ fn the_start_page_lists_the_latest_conversations_while_it_shows() {
     assert!(app.latest_conversations(3).is_empty());
 }
 
+/// A press held on a chat the start page lists stays with that chat when a
+/// newer one is found and takes its place in the list.
+#[test]
+fn a_press_held_on_the_start_page_opens_no_chat_that_arrived_meanwhile() {
+    use cosmic::iced::advanced::clipboard;
+    use cosmic::iced::mouse::{Button, Cursor, Event as Mouse};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    drop(app.sync_start_page_conversations(true));
+    let generation = app.resume_ui.generation;
+    let older = saved(directory.path());
+    drop(app.update_resume(Action::Indexed(
+        generation,
+        Progress::saved(vec![older.clone()], vec![older.session.clone()]),
+    )));
+
+    let mut renderer = crate::app::tests::headless_renderer();
+    let mut cache = Cache::default();
+    let mut resumed = |app: &Cagents, events: &[iced::Event]| {
+        let rows: Element<'_, Message> =
+            widget::column::with_children(app.latest_conversations(3)).into();
+        let mut window = UserInterface::build(
+            rows,
+            iced::Size::new(600.0, 400.0),
+            std::mem::take(&mut cache),
+            &mut renderer,
+        );
+        let mut messages = Vec::new();
+        let _ = window.update(
+            events,
+            Cursor::Available(iced::Point::new(300.0, 10.0)),
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        cache = window.into_cache();
+        messages
+            .into_iter()
+            .filter_map(|message| match message {
+                Message::ResumeConversation(Action::Resume(card)) => Some(card),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let press = iced::Event::Mouse(Mouse::ButtonPressed(Button::Left));
+    let release = iced::Event::Mouse(Mouse::ButtonReleased(Button::Left));
+    assert_eq!(
+        resumed(&app, &[press.clone(), release.clone()]),
+        [older.card]
+    );
+
+    assert!(resumed(&app, std::slice::from_ref(&press)).is_empty());
+    drop(app.update_resume(Action::Indexed(
+        generation,
+        Progress::Found {
+            conversations: vec![found(directory.path(), "Newer", 2)],
+            titles: Vec::new(),
+            matched: Vec::new(),
+            read: 1,
+        },
+    )));
+    let newer = app.resume_ui.row_at(0).unwrap().card;
+    assert_ne!(newer, older.card, "the newest is first");
+    assert!(resumed(&app, std::slice::from_ref(&release)).is_empty());
+    assert_eq!(resumed(&app, &[press, release]), [newer]);
+}
+
 /// A saved conversation the service must prepare: its retained actor
 /// either still runs or has ended.
 fn retained(directory: &Path) -> SavedConversation {
@@ -3510,8 +3578,34 @@ fn the_picker_looks_in_its_project_until_told_to_look_wider() {
     assert_eq!(app.resume_ui.counts, [0, 0, 0]);
 }
 
+/// Resuming a chat another window has open is refused, so its row says where
+/// it is rather than that resuming switches to it.
+#[test]
+fn a_chat_open_in_another_window_is_not_offered_as_open_here() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.resume_ui.open = true;
+    let generation = app.resume_ui.generation;
+    let mut entry = saved(directory.path());
+    entry.open = true;
+    let card = entry.card;
+    list(&mut app, generation, vec![entry]);
+    let row = app.resume_ui.selected_row().unwrap();
+    assert!(row.open && row.elsewhere);
+
+    let _ = app.update_resume(Action::Resume(card));
+    assert!(app.durable.cards.is_empty());
+    assert!(
+        app.resume_ui
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("open outside this window"))
+    );
+}
+
 /// A word in the title ranks above the same word elsewhere in the
-/// conversation, which ranks above a loose match of the title.
+/// conversation, which ranks above a loose match of the title. Chats that
+/// match alike are listed newest first, wherever in the title the word is.
 #[test]
 fn search_ranks_the_title_over_what_was_said_over_a_loose_match() {
     let directory = tempfile::tempdir().unwrap();
@@ -3539,9 +3633,13 @@ fn search_ranks_the_title_over_what_was_said_over_a_loose_match() {
     };
     assert_eq!(
         titles(&rows, "parser"),
-        ["Parser recovery", "Rename the parser", "Sweep warnings"]
+        ["Rename the parser", "Parser recovery", "Sweep warnings"]
     );
-    assert_eq!(titles(&rows, "prt rwrt"), ["Port a rewrite"]);
+    assert_eq!(titles(&rows, "rwrt"), ["Port a rewrite"]);
+    assert!(
+        titles(&rows, "prt rwrt").is_empty(),
+        "the letters of several words are in most long titles"
+    );
     assert_eq!(titles(&rows, "empty parser"), ["Sweep warnings"]);
     assert_eq!(
         titles(&rows, "").len(),

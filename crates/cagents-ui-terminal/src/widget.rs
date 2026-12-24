@@ -303,9 +303,17 @@ fn measured_advance(sample: &str, font_size: f32, family: &'static str, key: Fac
 
 /// Removes every face that cannot be shaped from the shared font database,
 /// so no setting, picker or fallback ever selects one; see
-/// [`face_has_advances`]. Runs once at startup, before any text is shaped,
-/// and returns how many faces it removed.
+/// [`face_has_advances`]. Returns how many faces it removed.
+///
+/// It loads and reads every installed font, so startup runs it on a thread
+/// beside its other reads and calls it again before any text is shaped. Only
+/// the first call does the work; one made meanwhile waits for it.
 pub fn drop_faces_without_advances() -> usize {
+    static REMOVED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *REMOVED.get_or_init(remove_faces_without_advances)
+}
+
+fn remove_faces_without_advances() -> usize {
     let mut fonts = font_system()
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());

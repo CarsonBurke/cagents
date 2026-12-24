@@ -135,7 +135,7 @@ impl Runtime {
     pub(in crate::app) fn named_in_draft(&mut self) {
         self.completion = completion::State::default();
         self.revision = self.revision.wrapping_add(1);
-        self.end_history_walk();
+        self.adopt_recalled_prompt();
         // The caret moved with the name, onto or off an image's reference.
         self.follow_caret_reference();
     }
@@ -186,7 +186,7 @@ impl Runtime {
                 self.revision = self.revision.wrapping_add(1);
                 let previous_typing = self.completion_typing.take();
                 let typed = matches!(edit, text_editor::Edit::Insert(_));
-                self.end_history_walk();
+                self.adopt_recalled_prompt();
                 // An edit takes an image's reference whole or not at all.
                 // Undo returns to the cursor as the edit found it once whole,
                 // not to the reference a Backspace beside it selects.
@@ -550,7 +550,7 @@ impl Runtime {
         self.reconcile_references(inline, place);
         self.completion.restart(true);
         self.revision = self.revision.wrapping_add(1);
-        self.end_history_walk();
+        self.adopt_recalled_prompt();
         self.settle_restored_notice();
         self.aim_empty_draft();
         self.follow_caret_reference();
@@ -625,7 +625,7 @@ impl Runtime {
             std::time::Instant::now(),
         );
         self.reconcile_references(inline, TrayPlace::BesideReferences);
-        self.end_history_walk();
+        self.adopt_recalled_prompt();
         true
     }
 
@@ -663,7 +663,7 @@ impl Runtime {
             std::time::Instant::now(),
         );
         // Like any edit, it makes the message shown the draft.
-        self.end_history_walk();
+        self.adopt_recalled_prompt();
         self.dismiss_suggestion();
         self.mutate_attachment_draft(draft_input::Mutation::Attachments);
         self.completion.restart(true);
@@ -696,7 +696,7 @@ impl Runtime {
                 std::time::Instant::now(),
             );
             // Like any edit, it makes the message shown the draft.
-            self.end_history_walk();
+            self.adopt_recalled_prompt();
             self.forget_unused_reference_counts();
         }
         self.mutate_attachment_draft(draft_input::Mutation::Attachments);
@@ -1797,8 +1797,8 @@ impl Runtime {
     }
 
     /// The composer's text and attachments, after `queued`, the messages on
-    /// their way the provider has not taken yet, and the held follow-ups,
-    /// each part on its own line, every attachment once.
+    /// their way the provider has not taken yet, the held follow-ups and the
+    /// drafts set aside, each part on its own line, every attachment once.
     pub(super) fn unsent_with_held(&self, queued: Option<&Queued>) -> (String, Vec<Attachment>) {
         self.unsent_with(queued, commands::Leaving::Chat, |_| true)
     }
@@ -1834,6 +1834,12 @@ impl Runtime {
                 followups
                     .iter()
                     .map(|(text, attachments)| (text.as_str(), attachments.as_slice())),
+            )
+            .chain(
+                self.history
+                    .set_aside()
+                    .iter()
+                    .map(|draft| (draft.text.as_str(), draft.attachments.as_slice())),
             );
         let draft = self.unsent_text();
         let mut text = String::new();
@@ -2087,6 +2093,7 @@ impl Runtime {
             presentation_revision: 0,
             presentation_evicted: false,
             last_presented_tail: None,
+            last_presented_start: None,
             preview_request: None,
             preview_gallery: Vec::new(),
             syntax_theme,
@@ -2238,6 +2245,7 @@ impl Runtime {
         self.kept_children.clear();
         self.presentation_evicted = false;
         self.last_presented_tail = None;
+        self.last_presented_start = None;
         self.turns = Revised::default();
         self.settled_folds.clear();
         self.reports.clear();
