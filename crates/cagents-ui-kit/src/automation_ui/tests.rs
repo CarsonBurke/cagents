@@ -751,6 +751,98 @@ fn newer_runs_join_the_loaded_history_and_update_last_outcome() {
         [newer.id],
         "a complete page that no longer lists a settled run drops it"
     );
+
+    // A run that joined an open page may have gone unseen, unlike those the
+    // user asks for or comes back to.
+    newer.run = Some(crate::model::RunId::new());
+    let mut refresh = |sequence, returned| {
+        if returned {
+            state.reopened();
+        }
+        state.pending = Some((sequence, Pending::RefreshHistory { scope: None }));
+        state.update(Action::Received {
+            sequence,
+            result: std::sync::Arc::new(Ok(Response::History(HistoryPage {
+                firings: vec![newer.clone()],
+                next: None,
+            }))),
+        });
+        state.take_listed_runs()
+    };
+    assert!(refresh(3, false).is_empty());
+    assert_eq!(refresh(4, true), newer.run.as_slice());
+    assert!(refresh(5, false).is_empty());
+    state.pending = None;
+    let Some(Effect::Request { sequence, .. }) = state.update(Action::History) else {
+        panic!("history request expected");
+    };
+    state.update(Action::Received {
+        sequence,
+        result: std::sync::Arc::new(Ok(Response::History(HistoryPage {
+            firings: vec![newer.clone()],
+            next: None,
+        }))),
+    });
+    assert_eq!(state.take_listed_runs(), newer.run.as_slice());
+    assert!(state.take_listed_runs().is_empty());
+}
+
+#[test]
+fn runs_behind_an_open_run_are_seen_once_it_is_closed_after_coming_back() {
+    use crate::automations::{FiringState, HistoryPage};
+    let automation = automation();
+    let mut shown = history_firing(100, FiringState::Succeeded);
+    let mut failed = history_firing(200, FiringState::Failed);
+    shown.automation = automation.id;
+    failed.automation = automation.id;
+    failed.run = Some(crate::model::RunId::new());
+    let detail = RunDetail {
+        chat_detached: false,
+        definition: automation.definition.clone(),
+        firing: shown.clone(),
+        agent: None,
+        run: None,
+    };
+    for (selected, left) in [
+        (None, Action::CloseRun),
+        (None, Action::New),
+        (Some(automation.clone()), Action::CloseRun),
+    ] {
+        let mut state = State {
+            run: Some(detail.clone()),
+            history: vec![shown.clone()].into(),
+            history_status: HistoryStatus::Loaded,
+            ..Default::default()
+        };
+        match selected {
+            Some(selected) => state.selected = Some(selected),
+            None => state.set_section(Section::RunHistory),
+        }
+        state.reopened();
+        // Only the open run is read, so nothing behind it was seen.
+        let Some(Effect::Request { sequence, .. }) = state.update(Action::Tick) else {
+            panic!("run read expected");
+        };
+        state.update(Action::Received {
+            sequence,
+            result: std::sync::Arc::new(Ok(Response::Detail(Box::new(detail.clone())))),
+        });
+        assert!(state.take_listed_runs().is_empty());
+
+        assert!(state.update(left).is_none());
+        state.draft = None;
+        assert!(state.read_owed(), "the runs behind it are read again");
+        let scope = state.selected.as_ref().map(|selected| selected.id);
+        state.pending = Some((90, Pending::RefreshHistory { scope }));
+        state.update(Action::Received {
+            sequence: 90,
+            result: std::sync::Arc::new(Ok(Response::History(HistoryPage {
+                firings: vec![failed.clone(), shown.clone()],
+                next: None,
+            }))),
+        });
+        assert_eq!(state.take_listed_runs(), failed.run.as_slice());
+    }
 }
 
 #[test]
