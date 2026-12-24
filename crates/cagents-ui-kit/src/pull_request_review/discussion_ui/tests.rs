@@ -1129,7 +1129,7 @@ fn choosing_a_new_line_reanchors_the_kept_draft_to_the_current_head() {
     drop(state.update_discussion(Action::Begin(extended.clone())));
     let composer = state.discussion.composer.as_ref().unwrap();
     assert_eq!(composer.content.text(), "Keep this draft");
-    assert!(composer.preview);
+    assert!(!composer.preview, "it is there to type into");
     assert!(matches!(&composer.destination, Destination::Line(a) if a.line == 9));
     drop(state.update_discussion(Action::Reply("another-thread".into())));
     assert!(matches!(
