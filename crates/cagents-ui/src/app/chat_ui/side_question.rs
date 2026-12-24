@@ -46,6 +46,9 @@ struct Exchange {
     id: String,
     question: String,
     state: State,
+    /// It got no answer while the composer held something else, so Up brings
+    /// it back rather than the composer showing it.
+    recalled_by_up: bool,
 }
 
 enum State {
@@ -106,6 +109,7 @@ impl Thread {
                 id,
                 question,
                 state: State::Asking,
+                recalled_by_up: false,
             },
         };
         (thread, request)
@@ -177,6 +181,11 @@ impl Thread {
         if matches!(self.current.state, State::Asking | State::Unconfirmed(_)) {
             self.current.state = State::Lost(reason.into());
         }
+    }
+
+    /// Whether the question got no answer, as far as the card knows.
+    fn is_unanswered(&self) -> bool {
+        matches!(self.current.state, State::Failed(_) | State::Lost(_))
     }
 
     fn answer_text(&self) -> Option<Arc<str>> {
@@ -323,21 +332,21 @@ impl Cagents {
             return Task::none();
         };
         let provider = runtime.session.launch.provider.label();
-        let Some(thread) = runtime.side_question.as_mut() else {
+        if runtime.side_question.is_none() {
             return Task::none();
-        };
+        }
         match result {
             // The question may have reached the provider all the same, so
             // its answer is still taken if it comes.
             Err(reason) if unconfirmed(&reason) => {
-                thread.unconfirm(
+                runtime.settle_side_question(|thread| thread.unconfirm(
                     &id,
                     format!("{provider} hasn't confirmed it got this question. If it answers, the answer shows here."),
-                );
+                ));
                 Task::none()
             }
             Err(reason) => {
-                thread.fail(Some(&id), reason);
+                runtime.settle_side_question(|thread| thread.fail(Some(&id), reason));
                 Task::none()
             }
             Ok(()) => cosmic::task::future(async move {
@@ -350,27 +359,24 @@ impl Cagents {
     /// The deadline for question `id` passed; if it is still waiting, the
     /// card says no answer is coming.
     pub(super) fn side_question_expired(&mut self, target: Target, id: &str) {
-        let provider = match self.chat_runtime_mut(target) {
-            Some(runtime) => runtime.session.launch.provider.label(),
-            None => return,
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return;
         };
-        if let Some(thread) = self
-            .chat_runtime_mut(target)
-            .and_then(|runtime| runtime.side_question.as_mut())
-        {
+        let provider = runtime.session.launch.provider.label();
+        runtime.settle_side_question(|thread| {
             thread.lose(
                 Some(id),
                 format!("{provider} didn't answer in time. Try again."),
             );
-        }
+        });
     }
 
     pub(super) fn side_answered(&mut self, target: Target, answer: chat::SideAnswer) {
         if let Some(runtime) = self.chat_runtime_mut(target) {
             let theme = runtime.syntax_theme;
-            if let Some(thread) = runtime.side_question.as_mut() {
+            runtime.settle_side_question(|thread| {
                 thread.answer(answer, theme);
-            }
+            });
         }
     }
 
@@ -405,21 +411,58 @@ impl Cagents {
 }
 
 impl Runtime {
+    /// Applies `settle` to the open side question. One that ends up without an
+    /// answer goes back to the composer as it was asked, to be asked again. A
+    /// composer that holds anything else keeps it, and Up brings the question
+    /// back.
+    fn settle_side_question(&mut self, settle: impl FnOnce(&mut Thread)) {
+        let Some(thread) = &mut self.side_question else {
+            return;
+        };
+        let returned = thread.is_unanswered();
+        settle(thread);
+        if returned || !thread.is_unanswered() {
+            return;
+        }
+        let draft = format!(
+            "{}{COMMAND} {}",
+            completion::COMMAND_SIGIL,
+            thread.current.question
+        );
+        let composer_taken = self.has_unsent_words_or_attachments()
+            || self.history.is_browsing()
+            || self.attachment_inserts.count() > 0
+            || self
+                .dictation
+                .as_ref()
+                .is_some_and(dictation::Pane::is_session);
+        if composer_taken {
+            if let Some(thread) = &mut self.side_question {
+                thread.current.recalled_by_up = true;
+            }
+            self.history.remember_recoverable(draft, Vec::new());
+        } else {
+            let mut composer = text_editor::Content::with_text(&draft);
+            composer.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+            self.replace_draft(composer);
+        }
+    }
+
     /// A question that will get no answer now that the connection is gone.
     pub(super) fn side_question_lost(&mut self) {
-        if let Some(thread) = &mut self.side_question {
+        self.settle_side_question(|thread| {
             thread.abandon(
                 "The chat disconnected before the answer arrived. Ask again once it reconnects.",
             );
-        }
+        });
     }
 
     /// A question that will get no answer because the provider stopped.
     pub(super) fn side_question_stopped(&mut self) {
         let provider = self.session.launch.provider.label();
-        if let Some(thread) = &mut self.side_question {
+        self.settle_side_question(|thread| {
             thread.abandon(format!("{provider} stopped before it answered."));
-        }
+        });
     }
 
     /// The card docked on the composer: the question, then its answer, the
@@ -498,6 +541,13 @@ impl Runtime {
                 .into(),
             body,
         ];
+        if thread.is_unanswered() && thread.current.recalled_by_up {
+            column.push(
+                design::caption("To ask it again, press Up at the start of the composer.")
+                    .wrapping(iced::widget::text::Wrapping::Word)
+                    .into(),
+            );
+        }
         // The composer below still sends to the conversation, which a reader
         // following up on the answer would not expect.
         if thread.answer_text().is_some() {
@@ -858,5 +908,53 @@ mod tests {
         assert!(
             matches!(&thread.current.state, State::Failed(reason) if reason == "Claude Code refused it")
         );
+    }
+
+    /// A question that got no answer comes back to be asked again: to an
+    /// empty composer, or by Up where something else was written meanwhile.
+    #[test]
+    fn an_unanswered_question_comes_back_without_taking_a_draft_s_place() {
+        use super::super::tests::{chat_runtime, live_chat_for_provider};
+        use crate::agent::Provider;
+        fn runtime(app: &mut Cagents, card: CardId) -> &mut Runtime {
+            let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
+                unreachable!()
+            };
+            runtime
+        }
+        for written in ["", "meanwhile"] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card = live_chat_for_provider(&mut app, Provider::Claude, Some("btw"));
+            let (thread, request) = Thread::ask(None, "why?".into());
+            let pane = runtime(&mut app, card);
+            pane.side_question = Some(thread);
+            pane.replace_draft(text_editor::Content::with_text(written));
+            let target = pane.target;
+
+            // Its sending unconfirmed, the question may still be answered.
+            let unconfirmed = chat::failure::REQUEST_UNACKNOWLEDGED.to_owned();
+            drop(app.side_question_sent(target, request.id.clone(), Err(unconfirmed)));
+            assert_eq!(chat_runtime(&app, card).composer.text().trim(), written);
+
+            runtime(&mut app, card).side_question_lost();
+            if !written.is_empty() {
+                let pane = runtime(&mut app, card);
+                assert_eq!(pane.composer.text().trim(), written);
+                assert!(
+                    pane.side_question
+                        .as_ref()
+                        .is_some_and(|thread| thread.current.recalled_by_up)
+                );
+                pane.recall(true);
+            }
+            assert_eq!(chat_runtime(&app, card).composer.text().trim(), "/btw why?");
+
+            // Told once more that there is no answer, it doesn't come again.
+            let pane = runtime(&mut app, card);
+            pane.restore_unsent_after_recall();
+            pane.replace_draft(text_editor::Content::new());
+            app.side_answered(target, chat::SideAnswer::failed(request.id, "refused"));
+            assert_eq!(chat_runtime(&app, card).composer.text().trim(), "");
+        }
     }
 }
