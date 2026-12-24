@@ -270,23 +270,6 @@ pub(super) mod tests {
     /// Feed Enter to the real mounted native control after its focus operation.
     pub(in crate::app) fn enter_control(element: Element<'_, Message>, id: widget::Id) -> Message {
         let (mut messages, _) = key_control(element, id, key_press(keyboard::key::Named::Enter));
-        // Moving focus has a native editor queue this, whatever key follows.
-        messages.retain(|message| {
-            use crate::pull_request_review::{
-                Action as Review, discussion_ui::Action as Discussion,
-            };
-            use iced::widget::text_editor::Action::ClearSelection;
-            !match message {
-                Message::MergePullRequest(crate::app::merge_pull_request::Action::Body(edit)) => {
-                    matches!(edit, ClearSelection)
-                }
-                Message::PullRequestReview {
-                    action: Review::Discussion(Discussion::Fenced { action, .. }),
-                    ..
-                } => matches!(**action, Discussion::CommentBox(ClearSelection)),
-                _ => false,
-            }
-        });
         assert_eq!(
             messages.len(),
             1,
@@ -583,6 +566,20 @@ pub(super) mod tests {
             Layout::new(&node),
             &renderer,
             &mut operation::focusable::focus::<()>(id),
+        );
+        // Every editor that lost focus says so at its next event, whatever
+        // that is. A frame takes that, so the key's own messages stand alone.
+        element.as_widget_mut().update(
+            &mut tree,
+            &iced::Event::Window(iced::window::Event::RedrawRequested(
+                std::time::Instant::now(),
+            )),
+            Layout::new(&node),
+            iced::mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut Vec::new()),
+            &bounds,
         );
         let mut messages = Vec::new();
         let mut shell = Shell::new(&mut messages);
