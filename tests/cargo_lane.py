@@ -226,6 +226,27 @@ class Lane(unittest.TestCase):
         self.assertEqual(self.lane("--gate", str(other), "check").returncode, 0)
         self.assertEqual(self.lane("--gate").returncode, 2)
 
+    def test_a_second_command_runs_in_the_same_slot_once_the_first_passed(self):
+        then = "check --package cagents --bin cagents"
+        # The gate leases one slot and runs this again within it, naming itself.
+        self.assertEqual(self.lane("--allow-warnings", "--then", then, "check", "--all-targets").returncode, 0)
+        own = str(self.root / "scripts/cargo-gate")
+        self.assertEqual(self.recorded(), [["exec", "--hold", str(self.root / "scripts/cargo-lane"), "--gate", own,
+                                            "--allow-warnings", "--then", then, "check", "--all-targets"]])
+        first = ["check", "--message-format=json", "--all-targets"]
+        second = ["check", "--message-format=json", "--package", "cagents", "--bin", "cagents"]
+        warned = [diagnostic(OWN_LIB, "warning", "unused")]
+        for status, messages, calls in ((0, [], [first, second]), (101, [], [first]), (0, warned, [first])):
+            with self.subTest(status=status, warned=bool(messages)):
+                self.calls.unlink()
+                result = self.lane("--gate", own, "--then", then, "check", "--all-targets", status=status, messages=messages)
+                self.assertEqual(result.returncode, status or len(messages))
+                self.assertEqual(self.recorded(), calls)
+        # The second one's failure is the command's.
+        gate = self.root / "scripts/cargo-gate"
+        gate.write_text(gate.read_text().replace('sys.exit(int(', 'sys.exit(101 if "--bin" in sys.argv else int('))
+        self.assertEqual(self.lane("--gate", own, "--then", then, "check", "--all-targets").returncode, 101)
+
     def test_the_workspace_is_the_one_cargo_uses_from_the_current_directory(self):
         # Another checkout, as native-evidence builds a side with this one's tools.
         other = self.root / "other"
