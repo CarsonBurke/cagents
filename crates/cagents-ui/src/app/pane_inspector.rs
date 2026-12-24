@@ -1200,6 +1200,57 @@ impl Cagents {
         self.set_pane_inspector_open(card, open)
     }
 
+    /// Whether the pane's inspector is open beside its content.
+    fn inspector_docked_open(&self, card: CardId) -> bool {
+        self.pane_inspectors.is_open(card)
+            && self.pane_inspector_layout(card) == Some(InspectorLayout::Docked)
+    }
+
+    /// Answers the inspector shortcut, pressed with the keyboard at `place`.
+    ///
+    /// A docked inspector covers nothing, and is often opened for a glance,
+    /// so what is being typed in the pane goes on. The next Tab leads into
+    /// it. One closed with the keyboard inside gives that back to the pane.
+    pub(super) fn toggle_inspector_by_key(
+        &mut self,
+        place: crate::input_trace::KeyboardPlace,
+    ) -> Task<Message> {
+        let pane = self.focused_inspector_pane();
+        let was_docked = pane.is_some_and(|card| self.inspector_docked_open(card));
+        let toggled = self.run_workspace_command(
+            workspace_widget::GlobalShortcut::ToggleInspector,
+            keyboard::Modifiers::empty(),
+        );
+        match pane {
+            Some(card) if !was_docked && self.inspector_docked_open(card) => {
+                crate::interaction::lead_tab_to(context_sections::section_header_id(
+                    card,
+                    context_sections::Section::Workspace,
+                ));
+                toggled
+            }
+            Some(card)
+                if was_docked && !self.pane_inspectors.is_open(card) && place.in_inspector() =>
+            {
+                Task::batch([toggled, self.focus_pane_keyboard(card)])
+            }
+            _ => toggled,
+        }
+    }
+
+    /// Returns the keyboard from `card`'s docked inspector to the pane's own
+    /// control, and leaves the inspector open.
+    pub(super) fn leave_pane_inspector(&mut self, card: CardId) -> Task<Message> {
+        // The pointer may have activated another pane since.
+        let update = self
+            .workspace
+            .focus_without_scrolling(card)
+            .unwrap_or_else(|_| ViewportUpdate::unchanged());
+        self.workspace.take_widget_focus_request();
+        let viewport = self.apply_viewport(update, false, DurableChange::None);
+        Task::batch([viewport, self.focus_pane_keyboard(card)])
+    }
+
     /// The panes on screen in the strip that have an inspector to show now;
     /// one hidden while it closes counts for neither the button nor the
     /// toggle.
@@ -1664,22 +1715,17 @@ impl Cagents {
     ) -> Element<'_, Message> {
         let trailing = self.card_trailing_gap(card);
         let sections = self.context_card_view(card, self.pane_inspector_toggle(card, open));
-        // A docked inspector already checks its focus before routing keys.
+        let dismissible = open && !self.modal_is_open();
         let sections = if layout == InspectorLayout::Overlay {
-            let dismissible = open && !self.modal_is_open();
             crate::interaction::focused_key(sections, move |event| {
-                (dismissible
-                    && matches!(
-                        event,
-                        keyboard::Event::KeyPressed {
-                            key: keyboard::Key::Named(keyboard::key::Named::Escape),
-                            ..
-                        }
-                    ))
-                .then_some(Message::ClosePaneInspector(card))
+                (dismissible && is_escape_press(event)).then_some(Message::ClosePaneInspector(card))
             })
         } else {
-            sections
+            // It covers nothing, so Escape only leaves it, and only once no
+            // control inside has a use for the key.
+            crate::interaction::focused_unclaimed_key(sections, move |event| {
+                (dismissible && is_escape_press(event)).then_some(Message::LeavePaneInspector(card))
+            })
         };
         let surface: Element<'_, Message> =
             widget::container(design::floating_primary_layer(sections).width(Length::Fill))

@@ -2955,12 +2955,14 @@ impl Cagents {
             },
             Message::TogglePaneInspector(_)
                 | Message::ClosePaneInspector(_)
+                | Message::LeavePaneInspector(_)
                 if self.modal_is_open() =>
             {
                 Task::none()
             }
             Message::TogglePaneInspector(card) => self.toggle_pane_inspector(card),
             Message::ClosePaneInspector(card) => self.close_pane_inspector_overlay(card),
+            Message::LeavePaneInspector(card) => self.leave_pane_inspector(card),
             Message::ContextSection(_) if self.modal_is_open() => Task::none(),
             Message::ContextSection(action) => self.handle_context_section(action),
             Message::FileSearch(card, action) => {

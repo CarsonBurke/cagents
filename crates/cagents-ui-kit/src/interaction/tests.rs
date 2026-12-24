@@ -261,7 +261,30 @@ fn tab_continues_from_a_pointer_closed_popovers_opener() {
         keyboard::Key::Named(keyboard::key::Named::Escape),
         keyboard::Modifiers::empty(),
     );
-    assert_eq!(after(None, &[escape, tab.clone()]), None, "so does a key");
+    assert_eq!(
+        after(None, &[escape.clone(), tab.clone()]),
+        None,
+        "so does a key"
+    );
+
+    super::lead_tab_to(last.clone());
+    assert_eq!(
+        after(Some(first), &[tab.clone()]),
+        Some(last.clone()),
+        "Tab leads to what a shortcut showed, from whatever has focus"
+    );
+    super::lead_tab_to(last.clone());
+    assert_eq!(
+        after(Some(first), &[shift_tab.clone()]),
+        Some(first.clone()),
+        "Shift+Tab is the window's own"
+    );
+    super::lead_tab_to(last.clone());
+    assert_eq!(
+        after(Some(first), &[escape, tab.clone()]),
+        Some(first.clone()),
+        "and another key forgets it"
+    );
 
     super::continue_tab_from(opener.clone());
     assert_eq!(

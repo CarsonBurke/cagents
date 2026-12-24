@@ -79,6 +79,12 @@ impl KeyboardPlace {
     pub fn in_field(self) -> bool {
         matches!(self, Self::SidebarField | Self::InspectorField)
     }
+
+    /// Whether a control in a pane's inspector has the keyboard.
+    #[must_use]
+    pub fn in_inspector(self) -> bool {
+        matches!(self, Self::InspectorField | Self::InspectorControl)
+    }
 }
 
 static SIDEBAR: LazyLock<Id> = LazyLock::new(|| Id::new("keyboard-place.sidebar"));

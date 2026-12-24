@@ -212,6 +212,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::ToggleAllInspectors
         | Message::TogglePaneInspector(_)
         | Message::ClosePaneInspector(_)
+        | Message::LeavePaneInspector(_)
         | Message::ReviewFilePanelToggle { .. }
         | Message::ReviewStepFile { .. }
         | Message::ReviewFinishFile { .. }
@@ -508,6 +509,7 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
             | Message::ToggleAllInspectors
             | Message::TogglePaneInspector(_)
             | Message::ClosePaneInspector(_)
+            | Message::LeavePaneInspector(_)
             | Message::Repository(RepositoryAction::NewTerminal { .. })
             | Message::Repository(RepositoryAction::AskAboutLines { .. })
             | Message::Repository(RepositoryAction::MarkdownLink { .. })

@@ -1707,6 +1707,9 @@ impl Cagents {
             {
                 (Task::none(), Projection::Unchanged)
             }
+            Some(workspace_widget::GlobalShortcut::ToggleInspector) => {
+                (self.toggle_inspector_by_key(keyboard), Projection::Full)
+            }
             Some(command) => {
                 let modifiers = match event {
                     keyboard::Event::KeyPressed { modifiers, .. } => modifiers,

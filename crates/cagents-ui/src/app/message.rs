@@ -812,6 +812,8 @@ pub enum Message {
     TogglePaneInspector(CardId),
     /// Collapses this pane's inspector from over its content.
     ClosePaneInspector(CardId),
+    /// Returns the keyboard from this pane's docked inspector to the pane.
+    LeavePaneInspector(CardId),
     ContextSection(context_sections::Action),
     /// The search of files in this pane's inspector.
     FileSearch(CardId, crate::project_search_ui::Action),

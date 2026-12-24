@@ -1249,9 +1249,8 @@ thread_local! {
     static FOCUS_STEPPED_LAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static HELD_MODIFIERS: std::cell::Cell<cosmic::iced::keyboard::Modifiers> =
         const { std::cell::Cell::new(cosmic::iced::keyboard::Modifiers::empty()) };
-    /// The control the next Tab or Shift+Tab continues from while nothing
-    /// holds keyboard focus: see [`continue_tab_from`].
-    static TAB_START: RefCell<Option<Id>> = const { RefCell::new(None) };
+    /// Where the next Tab or Shift+Tab goes, once something has decided it.
+    static TAB_START: RefCell<Option<NextTab>> = const { RefCell::new(None) };
     /// The popover the last key was pressed in: see [`key_popover`].
     static KEY_POPOVER: RefCell<Option<Id>> = const { RefCell::new(None) };
     /// The control the last press was a key's on: see [`key_pressed_control`].
@@ -1302,6 +1301,15 @@ fn repeats_space_press(event: &Event) -> bool {
             Event::Keyboard(keyboard::Event::KeyPressed { key, repeat: true, .. })
                 if *key == keyboard::Key::Character(" ".into())
         )
+}
+
+/// What decides where the next Tab goes.
+enum NextTab {
+    /// It goes on from this control, while nothing holds keyboard focus: see
+    /// [`continue_tab_from`].
+    From(Id),
+    /// It goes to this control: see [`lead_tab_to`].
+    To(Id),
 }
 
 /// `content`, noting whether the reader's last press there was a key or the
@@ -1471,7 +1479,16 @@ pub fn key_pressed_control() -> Option<Id> {
 /// the window losing focus does; a modifier pressed alone, such as the
 /// Shift of Shift+Tab, does not.
 pub fn continue_tab_from(control: Id) {
-    TAB_START.set(Some(control));
+    TAB_START.set(Some(NextTab::From(control)));
+}
+
+/// Has the next Tab go to `control`, whatever holds focus then: a shortcut
+/// that shows something beside what is being typed in leaves the keyboard
+/// where it is, and Tab leads into what it showed. Any other key or press
+/// forgets it, as with [`continue_tab_from`], and a control that takes Tab for
+/// itself, as a terminal does, keeps it.
+pub fn lead_tab_to(control: Id) {
+    TAB_START.set(Some(NextTab::To(control)));
 }
 
 /// Leaves the keyboard on `control`, which the person's press acted on or
@@ -1533,9 +1550,15 @@ impl TabStart {
             (before + usize::from(is_stop)) % self.stops
         })
     }
+
+    /// `start` itself, when it is a stop here.
+    fn at_start(&self) -> Option<usize> {
+        self.found
+            .and_then(|(before, is_stop)| is_stop.then_some(before))
+    }
 }
 
-/// Focuses the `target`th stop Tab visits.
+/// Focuses the `target`th stop Tab visits, and no other.
 struct FocusStop {
     target: usize,
     index: usize,
@@ -1556,6 +1579,8 @@ impl Operation for FocusStop {
         }
         if self.index == self.target {
             state.focus();
+        } else if state.is_focused() {
+            state.unfocus();
         }
         self.index += 1;
     }
@@ -4486,10 +4511,14 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         // the window has handed traversal to another surface.
         if let Kind::WindowInput { keyboard_nav } = self.kind
             && let Some(backwards) = tab_step(event)
-            && let Some(start) = TAB_START.take()
+            && let Some(next) = TAB_START.take()
             && keyboard_nav
             && !shell.is_event_captured()
         {
+            let (start, leads) = match next {
+                NextTab::From(start) => (start, false),
+                NextTab::To(start) => (start, true),
+            };
             let mut stops = TabStart {
                 start,
                 stops: 0,
@@ -4502,7 +4531,12 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 renderer,
                 &mut stops,
             );
-            if let Some(target) = stops.target(backwards) {
+            let target = if leads {
+                stops.at_start().filter(|_| !backwards)
+            } else {
+                stops.target(backwards)
+            };
+            if let Some(target) = target {
                 self.content.as_widget_mut().operate(
                     &mut tree.children[0],
                     layout,

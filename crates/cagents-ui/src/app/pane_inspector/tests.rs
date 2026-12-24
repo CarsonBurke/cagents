@@ -2408,6 +2408,35 @@ fn a_review_pane_leaves_another_panes_open_inspector_its_worktree() {
     assert!(app.pane_inspectors.is_open(terminal));
 }
 
+/// The shortcut that docks an inspector leaves the keyboard to what is being
+/// typed in the pane. Escape in the inspector, and the shortcut that closes
+/// it, bring the keyboard back to the pane.
+#[test]
+fn a_docked_inspector_gives_the_keyboard_back_to_its_pane() {
+    use super::super::tests::task_focuses;
+    use crate::input_trace::KeyboardPlace;
+    let (mut app, card) = worktree_app();
+    drop(app.workspace.resize_viewport(1600.0));
+    let control = app.card_keyboard_focus(card);
+
+    let opened = app.toggle_inspector_by_key(KeyboardPlace::Pane);
+    assert!(app.pane_inspectors.is_open(card));
+    assert_eq!(
+        app.pane_inspector_layout(card),
+        Some(InspectorLayout::Docked)
+    );
+    assert_eq!(task_focuses(opened, &control), (false, true));
+    app.settle_pane_inspectors();
+
+    let left = app.update(Message::LeavePaneInspector(card));
+    assert_eq!(task_focuses(left, &control), (true, false));
+    assert!(app.pane_inspectors.is_open(card), "Escape only leaves it");
+
+    let closed = app.toggle_inspector_by_key(KeyboardPlace::InspectorControl);
+    assert!(!app.pane_inspectors.is_open(card));
+    assert_eq!(task_focuses(closed, &control), (true, false));
+}
+
 #[test]
 fn closing_a_pane_forgets_its_inspector() {
     let panes = cards(2);
