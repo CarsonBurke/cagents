@@ -142,6 +142,9 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         launch::Launch::Run(instance) => instance,
     };
     cagents::worktree_cleanup::prepare_standalone_editor_protection();
+    if let Some(dirs) = directories::ProjectDirs::from("io", "cagents", PRODUCT) {
+        cagents_ui_kit::editor::unsaved::keep_in(dirs.data_dir().join("unsaved-edits"));
+    }
     // The editor that keeps the saved tabs reopens at the size it closed at.
     // The editor reads the rest of the session as it starts; an unreadable
     // one is reported there.

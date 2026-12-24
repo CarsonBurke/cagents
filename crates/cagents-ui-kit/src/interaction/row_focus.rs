@@ -464,7 +464,9 @@ impl<T: 'static> Operation<T> for FocusRow {
 /// Which of the rows in `now` takes the keyboard from `held`, a row of
 /// `before`: the row itself, the next item of its list, the one before it, or
 /// failing those a folder, an item of a list in its group, or a heading. Never
-/// an item outside the group, where the same key means something else.
+/// an item outside the group, where the same key means something else. A
+/// folder's hands to one above it first: that may have taken it into its row,
+/// and a key that folds a folder does more to an item.
 fn successor(before: &[RowMark], held: RowMark, now: &[RowMark]) -> Option<RowMark> {
     let held = held.control(0);
     let stays = |mark: &RowMark| now.contains(mark);
@@ -484,7 +486,15 @@ fn successor(before: &[RowMark], held: RowMark, now: &[RowMark]) -> Option<RowMa
     };
     let item = |mark: &RowMark| mark.list == held.list && mark.kind == RowKind::Item;
     let heading = |mark: &RowMark| mark.kind == RowKind::Heading;
-    nearest(&item)
+    (held.kind == RowKind::Folder)
+        .then(|| {
+            let folder =
+                |mark: &&RowMark| own(mark) && mark.list == held.list && mark.kind == held.kind;
+            let mut above = before[..at].iter().rev().filter(folder);
+            above.find(|mark| stays(mark)).copied()
+        })
+        .flatten()
+        .or_else(|| nearest(&item))
         // The last file of the last page: the page before it shows now.
         .or_else(|| {
             now.iter()
@@ -973,6 +983,20 @@ mod tests {
             successor(&before, unstaged(1), &[UNSTAGED, folder(20)]),
             Some(folder(20)),
             "it is collapsed"
+        );
+    }
+
+    #[test]
+    fn a_folder_that_joins_the_row_above_it_hands_over_to_that() {
+        let before = [UNSTAGED, folder(10), folder(20), unstaged(1), unstaged(2)];
+        assert_eq!(
+            successor(&before, folder(20), &[UNSTAGED, folder(10), unstaged(1)]),
+            Some(folder(10))
+        );
+        assert_eq!(
+            successor(&before, folder(10), &[UNSTAGED, unstaged(2)]),
+            Some(unstaged(2)),
+            "no folder is left"
         );
     }
 

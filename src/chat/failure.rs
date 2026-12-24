@@ -236,12 +236,14 @@ pub fn is_notice(message: &str) -> bool {
 }
 
 /// Whether `message` answers one send and leaves the conversation as it
-/// was: a [`DeliveryOutcome`] that does, or an [`account_switch_refused`]
-/// report. The next attempt, whether the reader's or an automatic one,
-/// replaces it.
+/// was: a [`DeliveryOutcome`] that does, an [`account_switch_refused`]
+/// report, or the daemon's word that it had no room to store the message
+/// ([`DISK_FULL`](crate::terminal_ipc::DISK_FULL)). The next attempt, whether
+/// the reader's or an automatic one, replaces it.
 pub fn answers_one_send(message: &str) -> bool {
     DeliveryOutcome::parse(message).is_some_and(|outcome| outcome.notice)
         || account_switch_refusal_reason(message).is_some()
+        || message.trim() == crate::terminal_ipc::DISK_FULL
 }
 
 /// What a send's notice says when its automatic account switch was refused
@@ -340,22 +342,34 @@ fn last_words(report: &str) -> Vec<String> {
     while !printed.is_char_boundary(start) {
         start += 1;
     }
-    let mut lines: Vec<_> = crate::process::readable_lines(&printed.as_bytes()[start..])
+    last_said(crate::process::readable_lines(&printed.as_bytes()[start..]))
+}
+
+/// The last of `lines` that can say why a provider ended.
+fn last_said(lines: impl Iterator<Item = String>) -> Vec<String> {
+    let mut lines: Vec<_> = lines
         .filter_map(|line| said_line(&line).map(str::to_owned))
         .collect();
     lines.drain(..lines.len().saturating_sub(LAST_LINES));
     lines
 }
 
+/// Why a provider ended, by the `lines` it printed as errors: one bounded
+/// line, or `None` when they give no reason.
+pub fn printed_reason(lines: impl Iterator<Item = String>) -> Option<String> {
+    stated_reason(&last_said(lines))
+}
+
 /// What a printed line says, without the time and level a log leads it with.
 /// `None` for one that gives no reason: a log line below an error, a stack
-/// frame, a hint about traces, or a line without words.
+/// frame, a hint about traces, the runtime's version, or a line without words.
 fn said_line(line: &str) -> Option<&str> {
     let line = line.trim();
     if !line.contains(char::is_alphanumeric)
         || line.starts_with("at ")
         || line.starts_with("note: ")
         || line.starts_with("Node.js v")
+        || line.starts_with("Bun v")
     {
         return None;
     }
@@ -377,7 +391,7 @@ fn stated_reason(lines: &[String]) -> Option<String> {
     const LIMIT: usize = 160;
     let named = lines.iter().rposition(|line| {
         let line = line.to_ascii_lowercase();
-        ["error", "fatal", "panicked at"]
+        ["error", "fatal", "panicked at", "panic(", "panic: "]
             .iter()
             .any(|word| line.contains(word))
     });
@@ -1422,6 +1436,17 @@ mod tests {
         assert!(!is_notice(&report));
     }
 
+    /// The message stays in the composer, and the answer above it is as
+    /// finished as it was.
+    #[test]
+    fn a_full_disk_refuses_the_send_and_not_the_conversation() {
+        use crate::terminal_ipc::DISK_FULL;
+        assert!(answers_one_send(DISK_FULL) && is_notice(DISK_FULL));
+        // A tool that found no room failed in the conversation.
+        assert!(!is_notice("No space left on device (os error 28)"));
+        assert!(!is_notice(&format!("Claude said: {DISK_FULL}")));
+    }
+
     /// A refused switch's report keeps the daemon's reason after its summary,
     /// is a notice rather than the conversation's error, and is recognised
     /// only when it opens the text.
@@ -2220,6 +2245,16 @@ mod tests {
             (
                 "Error: spawn ENOENT\n    at Process.onexit (node:internal/child_process:1:2)\n\nNode.js v22.1.0",
                 "Error: spawn ENOENT",
+            ),
+            (
+                "thread 'main' panicked at src/main.rs:1:2:\nindex out of bounds\nstack backtrace:\n   1: core::panicking::panic_fmt\n   2: core::panic::location\nnote: Some details are omitted",
+                "index out of bounds",
+            ),
+            // Claude Code's runtime closes with its own version.
+            ("it can't go on\n\nBun v1.5.0 (Linux x64)", "it can't go on"),
+            (
+                "Bun v1.5.0 (6a65ecb61) Linux x64\npanic(main thread): Segmentation fault at address 0x0\noh no: Bun has crashed",
+                "panic(main thread): Segmentation fault at address 0x0",
             ),
         ] {
             assert_eq!(

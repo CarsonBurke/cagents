@@ -510,8 +510,13 @@ impl Form {
                 .find(|answer| answer.field == field.id)
                 .into_iter()
                 .flat_map(|answer| &answer.values)
-                .map(|value| value.trim())
-                .filter(|value| !value.is_empty())
+                .filter(|value| !value.trim().is_empty())
+                // Free text goes back as it was typed, and its length is what
+                // the form's bounds measure.
+                .map(|value| match field.kind {
+                    Kind::Text { format: None, .. } => value.as_str(),
+                    _ => value.trim(),
+                })
                 .collect();
             field.answer(&values, &mut content)?;
             if self.required.contains(&field.id) && !content.contains_key(&field.id) {
@@ -789,6 +794,22 @@ mod tests {
             field: field.into(),
             values: values.iter().map(|value| (*value).into()).collect(),
         }
+    }
+
+    #[test]
+    fn free_text_goes_back_as_it_was_typed() {
+        let schema = json!({"type": "object", "required": ["text", "mail"], "properties": {
+            "text": {"type": "string", "maxLength": 4},
+            "mail": {"type": "string", "format": "email"},
+        }});
+        let (form, _) = form(&schema, Dialect::Mcp).unwrap();
+        let answers = |text| [answer("text", &[text]), answer("mail", &[" a@b.example "])];
+        assert_eq!(
+            form.content(&answers("  a\n")).unwrap(),
+            json!({"text": "  a\n", "mail": "a@b.example"})
+        );
+        assert!(form.content(&answers("  abc")).is_err(), "five characters");
+        assert!(form.content(&answers("   ")).is_err(), "blank is no answer");
     }
 
     #[test]

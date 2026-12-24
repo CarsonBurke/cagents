@@ -5118,6 +5118,26 @@ fn presentation_settings_blur_keeps_the_complete_common_tail() {
     drop(app);
 }
 
+/// A message being written keeps a save pending. It must not make every
+/// update from elsewhere project the whole window meanwhile.
+#[test]
+fn a_waiting_snapshot_save_leaves_an_update_to_its_own_scope() {
+    for (snapshot, selected) in [(true, 1), (false, 0)] {
+        let (mut app, source, _, pane) = presentation_fixture();
+        drop(app.sync_chrome());
+        let update = presentation_edge(&app, Scope::Channel(source), 24, "While writing", 0.61);
+        drop(if snapshot {
+            app.save_snapshot_soon()
+        } else {
+            app.save_navigation_soon()
+        });
+        app.shared_views.selected_projection_count.set(0);
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(update))));
+        assert_eq!(app.shared_views.selected_projection_count.get(), selected);
+        assert_eq!(app.card_state(pane.id).unwrap().title, "While writing");
+    }
+}
+
 #[test]
 fn presentation_scoped_chrome_includes_retained_utility_and_keeps_focus() {
     let (mut app, source, _, pane) = presentation_fixture();
@@ -5873,6 +5893,8 @@ fn presentation_projection_preserves_an_unrelated_draft_and_pending_history() {
     };
     let target = runtime.target;
     compose_default_chat(&mut app, target);
+    // So is the message, now that the placeholder holds one.
+    drop(app.update(Message::NavigationSaveDue(app.navigation_save_generation)));
     let draft_state = app.card_state(draft).unwrap().clone();
     let Some(CardRuntime::Chat(runtime)) = app.cards.get(&draft) else {
         panic!("draft runtime")
@@ -9349,7 +9371,7 @@ fn restored_terminal_held_for_registry_restores_as_saved_once_it_is_unavailable(
 
     drop(app.apply_workspace_model_update(
         super::super::workspace_model_sync::ModelUpdate::Unavailable(
-            "daemon rejected the request (Internal): registry is unavailable".into(),
+            "registry is unavailable".into(),
         ),
     ));
     assert!(app.saved_terminal_current(id).is_some());
@@ -9389,7 +9411,7 @@ fn unopened_terminal_never_runs_its_recipe_when_the_registry_is_unavailable() {
     let (mut app, id, _) = restored_unopened_terminal();
     drop(app.apply_workspace_model_update(
         super::super::workspace_model_sync::ModelUpdate::Unavailable(
-            "daemon rejected the request (Internal): registry is unavailable".into(),
+            "registry is unavailable".into(),
         ),
     ));
     assert!(app.saved_terminal_current(id).is_some());
@@ -9426,7 +9448,7 @@ fn terminal_that_cannot_restore_as_saved_only_attaches_when_the_registry_is_unav
     let session = session.clone();
     drop(app.apply_workspace_model_update(
         super::super::workspace_model_sync::ModelUpdate::Unavailable(
-            "daemon rejected the request (Internal): registry is unavailable".into(),
+            "registry is unavailable".into(),
         ),
     ));
     assert!(app.saved_terminal_current(id).is_none());
@@ -12999,6 +13021,12 @@ fn window_pages_stay_on_a_project_page_across_view_edges() {
     drop(app.refresh_managed_display_strip(None));
     assert_eq!(app.workspace.order().collect::<Vec<_>>(), strip);
     assert_eq!(app.workspace.focused(), Some(page));
+
+    // The history of a folder that is gone keeps its pages as well.
+    app.read_only_history_workspace = app.active_workspace.clone();
+    drop(app.refresh_managed_display_strip(None));
+    assert_eq!(app.workspace.order().collect::<Vec<_>>(), strip);
+    app.read_only_history_workspace = None;
 
     // The folder's last pane leaving does not take the page with it.
     let view = &mut app.workspace_model.views[0];

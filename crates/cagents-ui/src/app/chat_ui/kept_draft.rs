@@ -890,11 +890,13 @@ impl Cagents {
                 runtime.followups.clear();
                 runtime.replace_draft(text_editor::Content::new());
                 runtime.replace_attachments(Vec::new());
+                runtime.attachment_inserts.unsent = None;
                 runtime.commands.forget_unconfirmed();
             }
         }
         self.chat_ui.drafts.contains_key(&closed)
             || self.chat_ui.draft_attachments.contains_key(&closed)
+            || self.chat_ui.unsent_attachments.contains_key(&closed)
             || self.chat_ui.unconfirmed.contains_key(&closed)
             || self.chat_ui.waiting.contains_key(&closed)
             || self.chat_ui.restored_queues.contains_key(&closed)
@@ -918,6 +920,9 @@ impl Cagents {
         }
         if let Some(attachments) = self.chat_ui.draft_attachments.remove(&source) {
             self.chat_ui.draft_attachments.insert(card, attachments);
+        }
+        if let Some(unsent) = self.chat_ui.unsent_attachments.remove(&source) {
+            self.chat_ui.unsent_attachments.insert(card, unsent);
         }
         if let Some(held) = self.chat_ui.held_for_update.remove(&source) {
             self.chat_ui

@@ -482,14 +482,17 @@ pub(super) fn diagnose_with(
         && let Some(checked) = device_update_ui::checked(checked)
     {
         return match (checked.need, checked.note) {
-            (Some(need), _) => OpenFailure::Needs {
-                need,
-                blocked: None,
-            },
+            // One that is only behind works as it is, so that isn't why.
+            (Some(need), _) if !matches!(need, device_update_ui::Need::Behind(_)) => {
+                OpenFailure::Needs {
+                    need,
+                    blocked: None,
+                }
+            }
             // Compatible, so something else failed, such as an executable
             // SSH commands cannot find.
-            (None, Some(note)) => OpenFailure::Other(format!("{} {note}", failed())),
-            (None, None) => OpenFailure::Other(failed()),
+            (_, Some(note)) => OpenFailure::Other(format!("{} {note}", failed())),
+            (_, None) => OpenFailure::Other(failed()),
         };
     }
     // It would not inspect, so it would not update either: say why, and,

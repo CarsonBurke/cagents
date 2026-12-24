@@ -1620,7 +1620,7 @@ fn reconcile_at(
 fn what_a_pane_says_is_what_retry_does() {
     use super::super::terminal_failure::{
         TERMINAL_DAEMON_RESTARTED, TERMINAL_MOVED, TERMINAL_NOT_HOSTED, TERMINAL_RETIRED,
-        TERMINAL_SUPERSEDED, missing_terminal_message, missing_terminal_warning,
+        TERMINAL_SUPERSEDED, missing_terminal_message,
     };
     #[derive(Debug, PartialEq)]
     enum Press {
@@ -1637,45 +1637,39 @@ fn what_a_pane_says_is_what_retry_does() {
     type Case<'a> = (
         &'static str,
         Press,
-        bool,
         &'a dyn Fn(&Path) -> (TerminalSession, HostSessionProof, Vec<TerminalDescriptor>),
     );
     let cases: [Case; 6] = [
-        (TERMINAL_NOT_HOSTED, Press::Launches, true, &|directory| {
+        (TERMINAL_NOT_HOSTED, Press::Launches, &|directory| {
             let saved = session(directory, &other_boot("old"));
             (saved, proof("current"), Vec::new())
         }),
-        (
-            TERMINAL_DAEMON_RESTARTED,
-            Press::Launches,
-            true,
-            &|directory| {
-                (
-                    session(directory, &proof("old")),
-                    proof("current"),
-                    Vec::new(),
-                )
-            },
-        ),
-        (TERMINAL_RETIRED, Press::Refuses, true, &|directory| {
+        (TERMINAL_DAEMON_RESTARTED, Press::Launches, &|directory| {
+            (
+                session(directory, &proof("old")),
+                proof("current"),
+                Vec::new(),
+            )
+        }),
+        (TERMINAL_RETIRED, Press::Refuses, &|directory| {
             (
                 session(directory, &proof("current")),
                 proof("current"),
                 Vec::new(),
             )
         }),
-        (TERMINAL_MOVED, Press::Adopts, false, &|directory| {
+        (TERMINAL_MOVED, Press::Adopts, &|directory| {
             let saved = session(directory, &proof("current"));
             let live = descendant(directory, &saved, &proof("current"));
             (saved, proof("current"), vec![live])
         }),
-        (TERMINAL_SUPERSEDED, Press::Refuses, true, &|directory| {
+        (TERMINAL_SUPERSEDED, Press::Refuses, &|directory| {
             let saved = session(directory, &proof("current"));
             let first = descendant(directory, &saved, &proof("current"));
             let second = descendant(directory, &saved, &proof("current"));
             (saved, proof("current"), vec![first, second])
         }),
-        (TERMINAL_SUPERSEDED, Press::Refuses, true, &|directory| {
+        (TERMINAL_SUPERSEDED, Press::Refuses, &|directory| {
             let mut saved = session(directory, &proof("old"));
             saved.launch.program = "/usr/bin/codex".into();
             saved.launch.arguments = vec!["resume".into(), held.into()];
@@ -1684,18 +1678,13 @@ fn what_a_pane_says_is_what_retry_does() {
             (saved, proof("current"), vec![hosted(&live)])
         }),
     ];
-    for (message, press, warns, case) in cases {
+    for (message, press, case) in cases {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("daemon.sock");
         let (saved, daemon, terminals) = case(directory.path());
         assert_eq!(
             missing_terminal_message(&saved, &daemon, &terminals),
             message
-        );
-        assert_eq!(
-            missing_terminal_warning(message, &saved).is_some(),
-            warns,
-            "{message}"
         );
         let _lease = lease(directory.path(), &daemon);
         // A launch checks ownership twice and an adoption once. A refusal

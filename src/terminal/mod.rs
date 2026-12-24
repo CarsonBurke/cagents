@@ -36,11 +36,11 @@ pub fn transcript_path(id: crate::model::TerminalId) -> Option<std::path::PathBu
     })
 }
 
-/// Appended once when a writer drops output at the cap. Pruning allows room
-/// for this marker in addition to the PTY bytes.
+/// Heads a transcript whose older output made room for newer. Pruning allows
+/// room for this marker in addition to the PTY bytes.
 #[cfg(any(feature = "host", feature = "ui"))]
 pub const TRANSCRIPT_TRUNCATED_MARKER: &[u8] =
-    b"\n[cagents transcript truncated: size cap reached]\n";
+    b"[cagents no longer keeps the output before this]\r\n";
 
 /// The holder may take this long to report a newly spawned process. Keep the
 /// CLI reply and window attachment waits longer than this bound.

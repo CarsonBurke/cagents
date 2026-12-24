@@ -26,6 +26,7 @@ use std::{
 
 mod adapter;
 mod events;
+mod hooks;
 mod images;
 mod reports;
 pub mod rollout;
@@ -298,8 +299,7 @@ const SHARED_CONTROL_SOCKET: &str = "app-server-control/app-server-control.sock"
 
 /// Why a new chat can't start on an account Codex has never run with. Worded
 /// so [`crate::chat::requires_sign_in`] offers the sign-in for it.
-const NEVER_SIGNED_IN: &str =
-    "Codex is not logged in on this account. Sign in to it, then send your message again.";
+const NEVER_SIGNED_IN: &str = "Codex is not logged in. Sign in, then send your message again.";
 
 /// The account home a Codex process launched from `spec` keeps its state in.
 fn account_home(spec: &ProcessSpec) -> Result<PathBuf, &'static str> {
@@ -637,6 +637,8 @@ fn create_inner(
                 if e.kind() == std::io::ErrorKind::NotFound
                     && launch.session_id.is_none()
                     && is_default_home(&spec, &home)
+                    // A link whose target is gone isn't a first sign-in.
+                    && std::fs::symlink_metadata(&home).is_err()
                 {
                     NEVER_SIGNED_IN.into()
                 } else {
@@ -780,6 +782,8 @@ fn create_inner(
             compaction_attribution_lost: false,
             lifecycle_revision: 0,
             suggestion_turn: None,
+            submissions: Default::default(),
+            queue_inputs: Vec::new(),
             prediction_turn: None,
             predictions_unsupported: false,
             latest_turn: None,
@@ -1310,6 +1314,8 @@ struct Codex {
     compaction_attribution_lost: bool,
     lifecycle_revision: u64,
     suggestion_turn: Option<String>,
+    submissions: hooks::Submissions,
+    queue_inputs: Vec<hooks::Queued>,
     prediction_turn: Option<String>,
     predictions_unsupported: bool,
     /// The thread's newest turn, finished or not, which `thread/sample`

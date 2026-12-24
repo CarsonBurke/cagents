@@ -242,13 +242,10 @@ fn curated(error: &ControlError) -> Option<&str> {
             code,
             message,
             retryable,
-        } => {
-            let refused = crate::control::remote_display(*code, message, *retryable) == *message;
-            (refused
-                || *code == ProtocolErrorCode::StoreBusy
-                || message.starts_with(UPDATE_IN_PROGRESS))
-            .then_some(message.as_str())
-        }
+        } => (crate::control::written_for_a_person(*code, message, *retryable)
+            || *code == ProtocolErrorCode::StoreBusy
+            || message.starts_with(UPDATE_IN_PROGRESS))
+        .then_some(message.as_str()),
         ControlError::DeviceAccess(reason) => Some(reason),
         _ => None,
     }

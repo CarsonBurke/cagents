@@ -133,15 +133,26 @@ pub fn focused_key<'a, Message: 'a>(
     .into()
 }
 
-/// The text a key press types, or `None` for a chord with Ctrl, Alt or
-/// Super, a control key, or a blank: Space presses the focused row.
+/// Whether `modifiers` make a key press a chord rather than typing: Ctrl, Alt
+/// or Super on Linux, and Ctrl or Cmd on macOS, where Option types characters,
+/// such as `@` or `[` on a German keyboard.
+pub fn is_chord(modifiers: cosmic::iced::keyboard::Modifiers) -> bool {
+    chord_held(modifiers, cfg!(target_os = "macos"))
+}
+
+fn chord_held(modifiers: cosmic::iced::keyboard::Modifiers, macos: bool) -> bool {
+    modifiers.control() || modifiers.logo() || (modifiers.alt() && !macos)
+}
+
+/// The text a key press types, or `None` for a chord ([`is_chord`]), a
+/// control key, or a blank: Space presses the focused row.
 pub fn typed_text(event: &cosmic::iced::keyboard::Event) -> Option<&str> {
     match event {
         cosmic::iced::keyboard::Event::KeyPressed {
             text: Some(text),
             modifiers,
             ..
-        } if !(modifiers.control() || modifiers.alt() || modifiers.logo())
+        } if !is_chord(*modifiers)
             && !text.chars().any(char::is_control)
             && !text.trim().is_empty() =>
         {
@@ -603,6 +614,28 @@ pub fn latin_key(
 ) -> Option<char> {
     key.to_latin(physical_key)
         .map(|key| key.to_ascii_lowercase())
+}
+
+/// Whether a key press asks the language server for completions: Ctrl+Space,
+/// on macOS as well, where Spotlight has Cmd+Space.
+///
+/// The space bar has no `Named` variant in this toolkit, and a press with a
+/// modifier usually carries no text, so the physical key is the reliable
+/// signal; the character is for backends that do report it.
+pub fn completion_chord(
+    key: &cosmic::iced::keyboard::Key,
+    physical_key: cosmic::iced::keyboard::key::Physical,
+    modifiers: cosmic::iced::keyboard::Modifiers,
+) -> bool {
+    use cosmic::iced::keyboard::{
+        Key,
+        key::{Code, Physical},
+    };
+    modifiers.control()
+        && !modifiers.alt()
+        && !modifiers.logo()
+        && (matches!(physical_key, Physical::Code(Code::Space))
+            || matches!(key, Key::Character(value) if value == " "))
 }
 
 pub fn font_zoom_chord(
@@ -1758,9 +1791,7 @@ fn is_typed_text(event: &Event) -> bool {
             modifiers,
             ..
         }) if character.as_str() != " "
-            && !modifiers.control()
-            && !modifiers.alt()
-            && !modifiers.logo()
+            && !is_chord(*modifiers)
     )
 }
 
