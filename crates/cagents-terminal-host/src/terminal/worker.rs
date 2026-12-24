@@ -1836,6 +1836,8 @@ struct Worker {
     /// The directory retains the last report while foreground discovery
     /// temporarily loses the process. Only a confirmed observation clears it.
     published_conversation_title: Option<String>,
+    /// The agent that report came from: another one here withdraws it.
+    published_conversation_agent: Option<crate::model::agent_recovery::AgentProcessIdentity>,
     /// The activity the last title showed, so that only a change of it, not
     /// each frame of a spinner, observes the foreground again.
     title_activity: Option<crate::agent::Activity>,

@@ -115,6 +115,7 @@ impl RepositoryRuntime {
                 | RepositoryAction::ApplySourceSurface { .. }
                 | RepositoryAction::ApplyMarkdownMode { .. }
                 | RepositoryAction::ApplyDiffMode { .. }
+                | RepositoryAction::ToggleDiffWrap { .. }
                 | RepositoryAction::ApplyDiffBasis { .. }
                 | RepositoryAction::OpenExternal { .. }
                 | RepositoryAction::CopyImage { .. }
@@ -1867,6 +1868,13 @@ impl RepositoryRuntime {
                 self.restore_native_viewport();
                 self.diff_change = self.diff_change.min(self.change_count().saturating_sub(1));
                 self.restore_visible_scroll()
+            }
+            RepositoryAction::ToggleDiffWrap { .. } => self.toggle_diff_wrap(),
+            RepositoryAction::MeasureDiffWrap { card, available } => {
+                self.measure_diff_wrap(card, available)
+            }
+            RepositoryAction::DiffWrapMeasured { measured, .. } => {
+                self.install_diff_wrap(*measured)
             }
             RepositoryAction::OpenWorkingDiff { card, file, basis } => {
                 if self.blocks_navigation()

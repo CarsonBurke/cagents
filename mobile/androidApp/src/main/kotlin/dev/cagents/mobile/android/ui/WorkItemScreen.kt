@@ -683,7 +683,7 @@ private fun LazyListScope.problems(item: WorkItem, page: PullRequestPage?, onOpe
             item(key = "failed more", contentType = "problem") { ProblemRow("${count((failed.size - FAILED_SHOWN).toLong(), "more check")} failed") }
         }
     }
-    if (item.unpushed) {
+    if (item.unpushed && !(open && item.stepSaysUnpushed)) {
         item(key = "unpushed") { Quiet("The computer has commits this pull request lacks. They are shown here too.") }
     }
 }

@@ -74,6 +74,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
@@ -89,6 +90,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.offset
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.cagents.mobile.android.BuildConfig
@@ -153,7 +155,7 @@ fun SettingsScreen(
                         supportingContent = { Text(standingText(one)) },
                         leadingContent = { Icon(Icons.Outlined.Computer, null) },
                         trailingContent = { Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null) },
-                        modifier = Modifier.clickable(role = Role.Button) { onComputer(one.id) },
+                        modifier = Modifier.edgeToEdge().clickable(role = Role.Button) { onComputer(one.id) },
                     )
                 }
                 PairAnother(onPair)
@@ -453,13 +455,22 @@ private fun SettingsPage(title: String, snackbar: SnackbarHostState, onBack: (()
                 .verticalScroll(rememberScrollState())
                 .wrapContentWidth(Alignment.CenterHorizontally)
                 .widthIn(max = 640.dp)
-                .padding(horizontal = 16.dp, vertical = 8.dp),
+                .padding(horizontal = PageMargin, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             content()
             Spacer(Modifier.height(16.dp))
         }
     }
+}
+
+private val PageMargin = 16.dp
+
+/** Lets a list row, which brings margins of its own, reach over the page's: its content then lines up with the headings. */
+private fun Modifier.edgeToEdge() = layout { measurable, constraints ->
+    val margin = PageMargin.roundToPx()
+    val row = measurable.measure(constraints.offset(horizontal = 2 * margin))
+    layout(row.width - 2 * margin, row.height) { row.place(-margin, 0) }
 }
 
 /** Why the phone's key didn't load, where it didn't. */
@@ -775,7 +786,7 @@ private fun PairAnother(onPair: () -> Unit) {
         headlineContent = { Text("Pair another computer", color = MaterialTheme.colorScheme.primary) },
         leadingContent = { Icon(Icons.Outlined.Add, null, tint = MaterialTheme.colorScheme.primary) },
         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-        modifier = Modifier.clickable(role = Role.Button, onClick = onPair),
+        modifier = Modifier.edgeToEdge().clickable(role = Role.Button, onClick = onPair),
     )
 }
 

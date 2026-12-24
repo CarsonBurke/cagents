@@ -1893,7 +1893,6 @@ impl Application for Editor {
                     self.shortcut_draft = self.shortcuts.clone();
                     for tab in &mut self.tabs {
                         tab.runtime.set_auto_save(self.settings.editor_auto_save);
-                        tab.runtime.set_wrap(self.settings.editor_wrap());
                         tab.runtime
                             .set_line_height(self.settings.terminal_line_height);
                         tab.runtime.set_syntax_theme(self.settings.syntax_theme());
@@ -1901,11 +1900,13 @@ impl Application for Editor {
                     }
                     let options = self.settings.editor_find_options;
                     let preserve = self.settings.editor_replace_preserve_case;
+                    let wrap = self.settings.editor_wrap();
                     let runtime_tasks = self
                         .tabs
                         .iter_mut()
                         .map(|tab| {
                             Task::batch([
+                                repository_task(tab.runtime.set_wrap(wrap)),
                                 repository_task(
                                     tab.runtime
                                         .update_find_preferences(tab.id, options, preserve),

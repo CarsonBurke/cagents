@@ -538,7 +538,11 @@ impl RepositoryRuntime {
         let shown = self.live_diff_viewport();
         let (top, height) = self.extent(row);
         let bottom = shown.offset + shown.height - crate::design::SCROLLBAR_GUTTER;
-        if (top < shown.offset || top + height > bottom)
+        // One taller than the screen is there once some of it is: the caret
+        // then brings the line it is on.
+        let fills = height > bottom - shown.offset && top < bottom && top + height > shown.offset;
+        if !fills
+            && (top < shown.offset || top + height > bottom)
             && let Some(layout) = self.diff_layout()
         {
             self.diff_viewport.offset = self.reachable_diff_offset(

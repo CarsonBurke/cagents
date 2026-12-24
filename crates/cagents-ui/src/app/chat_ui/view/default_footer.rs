@@ -36,7 +36,13 @@ impl DefaultFooter {
                 .spacing(step::GAP_M)
                 .align_y(Alignment::Center),
         )
-        .padding([space::XXS, design::POPOVER_ROW_INSET_X])
+        // As far from the menu's edge as from the rule above it.
+        .padding(iced::Padding {
+            top: space::XXS,
+            right: design::POPOVER_ROW_INSET_X,
+            bottom: space::S,
+            left: design::POPOVER_ROW_INSET_X,
+        })
         .into()
     }
 }

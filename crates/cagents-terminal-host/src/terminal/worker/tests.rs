@@ -723,6 +723,9 @@ fn a_recognized_agent_replaces_the_shells_title() {
     // The shell's location title, which the agent never replaces.
     worker.process_output(format!("\x1b]2;{}\x07", working.display()).into_bytes());
     assert_eq!(worker.display_title, "sh · casmi");
+    // As bash and zsh write it; `sh · casmi` still names the shell.
+    let located = format!("\x1b]2;marvin@fw16: {}\x07", working.display());
+    worker.process_output(located.clone().into_bytes());
     worker.write_pty(b"start\n", "fixture input");
     let deadline = Instant::now() + Duration::from_secs(3);
     while worker.agent_process.is_none() {
@@ -730,6 +733,8 @@ fn a_recognized_agent_replaces_the_shells_title() {
         assert!(Instant::now() < deadline, "the agent was never recognized");
         std::thread::sleep(Duration::from_millis(5));
     }
+    assert_eq!(worker.display_title, "claude · casmi");
+    worker.process_output(located.into_bytes());
     assert_eq!(worker.display_title, "claude · casmi");
     let _ = titles(&events);
 
@@ -4721,7 +4726,7 @@ fn agent_process_edges_wake_even_when_the_activity_scalar_is_unchanged() {
     assert_eq!(wakes.load(Ordering::Acquire), 2);
     assert_eq!(
         *worker.published.agent_process.lock().unwrap(),
-        Some(process)
+        Some(process.clone())
     );
     assert_eq!(
         events
@@ -4753,6 +4758,21 @@ fn agent_process_edges_wake_even_when_the_activity_scalar_is_unchanged() {
     worker.adopt_agent_process(None);
     assert_eq!(wakes.load(Ordering::Acquire), 3);
     assert!(worker.published.agent_process.lock().unwrap().is_none());
+    // The name outlives a moment without its agent, and goes with the next.
+    let names = |events: &Receiver<TerminalEvent>| {
+        events
+            .try_iter()
+            .filter_map(|event| match event {
+                TerminalEvent::ConversationTitleChanged(title) => Some(title),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    worker.adopt_agent_process(Some(process.clone()));
+    assert!(names(&events).is_empty());
+    process.start += 1;
+    worker.adopt_agent_process(Some(process));
+    assert_eq!(names(&events), [""]);
     worker.run();
 }
 

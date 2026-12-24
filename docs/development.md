@@ -1208,8 +1208,8 @@ requests, it waits as long as the answer says. What it last read is in
 `github-runs.json` in the state directory. See `scripts/github_runs.py`. The
 Rust workflow's issue lists each lane whose code failed, and `scripts/land-pr`
 [holds landings into those](#landing-a-pull-request). A lane stopped by
-something else, such as a full disk or a step that ran out of time, is named
-only in what the run said. It holds no landing unless its code had failed
+something else, such as a full disk or a step that ran out of time before any
+test had failed, is named only in what the run said. It holds no landing unless its code had failed
 before: a lane that failed holds them until it passes.
 
 An error that stops the watcher itself opens a separate issue, **Main Rust
