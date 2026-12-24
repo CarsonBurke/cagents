@@ -5118,6 +5118,26 @@ fn presentation_settings_blur_keeps_the_complete_common_tail() {
     drop(app);
 }
 
+/// A message being written keeps a save pending. It must not make every
+/// update from elsewhere project the whole window meanwhile.
+#[test]
+fn a_waiting_snapshot_save_leaves_an_update_to_its_own_scope() {
+    for (snapshot, selected) in [(true, 1), (false, 0)] {
+        let (mut app, source, _, pane) = presentation_fixture();
+        drop(app.sync_chrome());
+        let update = presentation_edge(&app, Scope::Channel(source), 24, "While writing", 0.61);
+        drop(if snapshot {
+            app.save_snapshot_soon()
+        } else {
+            app.save_navigation_soon()
+        });
+        app.shared_views.selected_projection_count.set(0);
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(update))));
+        assert_eq!(app.shared_views.selected_projection_count.get(), selected);
+        assert_eq!(app.card_state(pane.id).unwrap().title, "While writing");
+    }
+}
+
 #[test]
 fn presentation_scoped_chrome_includes_retained_utility_and_keeps_focus() {
     let (mut app, source, _, pane) = presentation_fixture();
@@ -5873,6 +5893,8 @@ fn presentation_projection_preserves_an_unrelated_draft_and_pending_history() {
     };
     let target = runtime.target;
     compose_default_chat(&mut app, target);
+    // So is the message, now that the placeholder holds one.
+    drop(app.update(Message::NavigationSaveDue(app.navigation_save_generation)));
     let draft_state = app.card_state(draft).unwrap().clone();
     let Some(CardRuntime::Chat(runtime)) = app.cards.get(&draft) else {
         panic!("draft runtime")
