@@ -4443,7 +4443,16 @@ impl State {
                         if let Some(blocked) = &selected.blocked {
                             content = content.push(crate::design::body(blocked));
                         }
-                        let mut actions: Vec<Element<'_, Action>> = vec![
+                        let mut actions: Vec<Element<'_, Action>> = Vec::with_capacity(6);
+                        // Nothing else here can be done before that run is
+                        // seen to, and it may be far down the history.
+                        if let Some(run) = selected
+                            .active_firing
+                            .filter(|_| selected.blocked.is_some())
+                        {
+                            actions.push(button("See the run", Action::Run(run), !busy));
+                        }
+                        actions.extend([
                             button("Edit", Action::Edit, !busy),
                             // Pausing, enabling or running relabels its
                             // button; the buttons after it stay put.
@@ -4456,7 +4465,7 @@ impl State {
                                     (!busy && selected.blocked.is_none()).then_some(Action::Enable)
                                 })
                                 .into(),
-                        ];
+                        ]);
                         // An event starts it; nothing runs it by hand.
                         if !evented {
                             actions.push(

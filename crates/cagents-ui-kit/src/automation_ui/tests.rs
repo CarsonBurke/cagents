@@ -5950,6 +5950,24 @@ fn a_run_that_could_not_open_says_why_until_the_next_choice() {
 }
 
 #[test]
+fn an_automation_stopped_at_a_run_leads_to_that_run() {
+    let mut stuck = automation();
+    stuck.active_firing = Some(Uuid::new_v4());
+    let shown = |automation: &Automation| {
+        let state = State {
+            selected: Some(automation.clone()),
+            ..Default::default()
+        };
+        buttons(&state, 900.0)
+            .into_iter()
+            .any(|button| button == ("See the run".into(), true))
+    };
+    assert!(!shown(&stuck), "a run that goes on is in the history");
+    stuck.blocked = Some("Its session could not be closed".into());
+    assert!(shown(&stuck));
+}
+
+#[test]
 fn active_detached_chat_disables_cancellation_in_run_history() {
     let mut detail = run_of(&automation());
     detail.firing.state = crate::automations::FiringState::Running;
