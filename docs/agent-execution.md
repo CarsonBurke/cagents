@@ -97,7 +97,14 @@ goes first. A run that already began and goes on by itself, such as one a
 usage limit stopped, still finishes first. The command also stops a turn the
 agent started on its own. Where it can't stop anything, as when a message the
 person queued goes next, it fails and says that nothing was stopped; its prompt
-stays accepted, ahead of the others, so don't send it again.
+stays accepted, ahead of the others, so don't send it again. With `--json` the
+error's `details.run` is its run. A turn a person started in an agent they took
+over from a session is theirs, so it goes on.
+
+`agent wait AGENT` follows the last run that waits, which can be an older prompt
+once one has gone ahead of it. The command prints
+`agent wait` with the whole ID of the prompt's own run for that reason; a prefix
+finds only the run that `agent list` shows.
 
 From Claude Code 2.1.323, an interrupt ends the turn and leaves its background
 subagents running; `--including-subagents` stops them with it, or stops those it

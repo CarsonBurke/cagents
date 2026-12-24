@@ -2068,26 +2068,37 @@ fn with_retry_key(mut error: AppError, key: &str) -> AppError {
     // A limit's refusal is definite: nothing was accepted to retry. A run
     // that ended has spent its key: retrying reports the same end. One that
     // stopped nothing still waits to go.
-    if is_limited_refusal(&error)
-        || ended_run(&error)
-        || error
-            .message
-            .ends_with(cagents::agent_execution::WAITS_NEXT)
-        || error.kind == "limit_reached"
-    {
+    if is_limited_refusal(&error) || ended_run(&error) || error.kind == "limit_reached" {
+        return error;
+    }
+    if let Some(run) = waiting_run(&error) {
+        with_detail(&mut error, "run", json!(run));
         return error;
     }
     error.message = format!(
         "{}; retry with --idempotency-key {key} to avoid starting the work twice",
         error.message
     );
+    with_detail(&mut error, "idempotency_key", json!(key));
+    error
+}
+
+fn with_detail(error: &mut AppError, name: &str, value: Value) {
     let mut details = match error.details.take() {
         Some(Value::Object(details)) => details,
         _ => serde_json::Map::new(),
     };
-    details.insert("idempotency_key".into(), json!(key));
+    details.insert(name.into(), value);
     error.details = Some(Value::Object(details));
-    error
+}
+
+/// The run of an interrupting follow-up that the daemon reports as accepted
+/// though it stopped nothing.
+fn waiting_run(error: &AppError) -> Option<RunId> {
+    let before = error
+        .message
+        .strip_suffix(cagents::agent_execution::WAITS_NEXT)?;
+    before.split_whitespace().next_back()?.parse().ok()
 }
 
 /// Whether the daemon reports the run a follow-up was accepted as having
@@ -2150,7 +2161,9 @@ fn submitted(
         Reply::Prompted { accepted, start } => (accepted, Some(start)),
         _ => return Err(AppError::new(command, "Unexpected submit response")),
     };
-    acceptance(session, command, accepted, start, retried, key, wait, show)
+    acceptance(
+        session, command, accepted, start, interrupt, retried, key, wait, show,
+    )
 }
 
 /// Starts a new agent on what `request` names and, for the rest, the
@@ -2171,6 +2184,7 @@ fn spawned(
         "agent.spawn",
         started.accepted,
         None,
+        false,
         retried,
         key,
         wait,
@@ -2190,13 +2204,16 @@ fn submission_key(request: &Submit) -> Result<String, AppError> {
 }
 
 /// What a submission the daemon accepted prints, once its run settles where
-/// `wait` asks for that.
+/// `wait` asks for that. One that `interrupts` can go ahead of others that
+/// wait, so what waits for it names the run whole: its agent's handle and a
+/// prefix both stand for the last of them.
 #[allow(clippy::too_many_arguments)]
 fn acceptance(
     session: &mut Session,
     command: &'static str,
     mut accepted: Accepted,
     start: Option<cagents::agent_execution::Start>,
+    interrupts: bool,
     retried: bool,
     key: String,
     wait: WaitArgs,
@@ -2222,12 +2239,18 @@ fn acceptance(
     if let Some(start) = &start {
         human.push_str(&start_phrase(start, handles));
     }
-    let steps = run_steps(
+    let mut steps = run_steps(
         &program,
         &handles.name(accepted.agent.id),
         accepted.agent.spec.provider,
         accepted.run.state,
     );
+    if interrupts && !accepted.run.state.is_terminal() {
+        steps.push((
+            format!("{program} agent wait {}", accepted.run.id),
+            "waits for this prompt, whatever waits behind it",
+        ));
+    }
     if !steps.is_empty() {
         human.push('\n');
         human.push_str(&super::format::hint(&steps));
@@ -2264,7 +2287,7 @@ fn acceptance(
         let steps = arrived_steps(
             &program,
             &messages,
-            format!("{program} agent wait {}", handles.name(agent.id)),
+            format!("{program} agent wait {}", run.id),
         );
         if !steps.is_empty() {
             human.push_str("\n\n");

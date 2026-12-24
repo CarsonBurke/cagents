@@ -723,7 +723,8 @@ impl Handle {
         })
     }
     /// Stops `turn` if it is still under way. One that ended, or whose actor
-    /// was replaced, needs no stop: the follow-up can go.
+    /// was replaced, needs no stop: the follow-up can go. A turn that began
+    /// after it is left alone, and refused with [`super::ANOTHER_TURN`].
     pub fn interrupt_interactive_turn(&self, turn: &InteractiveTurn) -> Result<(), Rejection> {
         if !self.same_actor(&turn.actor) {
             return Ok(());

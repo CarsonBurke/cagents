@@ -103,6 +103,9 @@ pub(crate) use store::history_test;
 /// from a provider that would not stop.
 pub const RUN_NO_LONGER_ACTIVE: &str = "The requested run is no longer the provider's active turn";
 
+/// The refusal to stop a turn that ended while another began, which goes on.
+pub const ANOTHER_TURN: &str = "the turn to stop had ended, and another one began";
+
 /// The refusal of a conditional idle close whose actor was idle at a newer
 /// generation. Nothing closed, so the caller may take a new snapshot and
 /// retry. A retained helper reports it as this exact text.

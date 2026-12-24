@@ -1309,10 +1309,15 @@ impl Actor {
                         }
                         ActorCommand::InterruptTurn { generation } => {
                             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                            if active_parent_turn(&state) != Some(generation)
-                                || self.execution.active().is_some()
-                            {
-                                let _ = reply.send(Ok(()));
+                            let turn = active_parent_turn(&state);
+                            if turn != Some(generation) || self.execution.active().is_some() {
+                                // With no turn under way there is nothing left
+                                // to stop. Another one isn't the caller's.
+                                let _ = if turn.is_none() {
+                                    reply.send(Ok(()))
+                                } else {
+                                    refuse(ANOTHER_TURN.into())
+                                };
                                 continue;
                             }
                             false

@@ -1665,12 +1665,14 @@ fn an_interrupt_says_what_it_withdrew_and_what_runs_next() {
 
 #[test]
 fn an_interrupting_prompt_that_stopped_nothing_is_not_to_be_retried() {
+    let run = cagents::model::RunId::new();
     let message = format!(
-        "Nothing was stopped: the reason. Run 1a2b {}",
+        "Nothing was stopped: the reason. Run {run} {}",
         cagents::agent_execution::WAITS_NEXT
     );
     let error = with_retry_key(AppError::new("daemon", message.clone()), "k1");
     assert_eq!(error.message, message);
+    assert_eq!(error.details, Some(json!({ "run": run })));
 }
 
 #[test]

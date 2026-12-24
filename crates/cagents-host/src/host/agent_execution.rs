@@ -745,6 +745,8 @@ enum FollowUpInterrupt {
 /// from the next one.
 const NO_TURN_TO_STOP: &str = "the agent has no turn of its own under way that can be stopped, or its background process is too old to stop only that one";
 
+const TAKEN_OVER: &str = "a person took this agent over, and its turns are theirs";
+
 type StartDecision = (Start, Option<FollowUpInterrupt>);
 
 fn accept(
@@ -895,12 +897,26 @@ fn live_chat(host: &SharedHost, session: &chat::Session) -> Option<chat::runtime
     host.chat_presentation().live_chat_handle(session)
 }
 
-/// What an interrupting prompt stops in a conversation at work on no run.
-fn interactive_target(handle: &chat::runtime::Handle) -> FollowUpInterrupt {
-    handle.interactive_turn().map_or(
+/// What an interrupting prompt stops in the conversation of `agent` while it
+/// works on no run. Once a person took over an agent that a session or an
+/// automation owns, such a turn can be theirs, so it goes on.
+fn interactive_target(
+    registry: &SharedRegistry,
+    agent: &Agent,
+    handle: &chat::runtime::Handle,
+) -> Result<FollowUpInterrupt, String> {
+    if agent.origin != Origin::User
+        && registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .agent_is_interactive(agent.id)?
+    {
+        return Ok(FollowUpInterrupt::Nothing(TAKEN_OVER));
+    }
+    Ok(handle.interactive_turn().map_or(
         FollowUpInterrupt::Nothing(NO_TURN_TO_STOP),
         FollowUpInterrupt::Interactive,
-    )
+    ))
 }
 
 fn provider(
@@ -936,7 +952,9 @@ fn provider(
     }
     Ok(Some(match live_chat(host, session) {
         Some(handle) => {
-            let target = interrupt.then(|| interactive_target(&handle));
+            let target = interrupt
+                .then(|| interactive_target(registry, agent, &handle))
+                .transpose()?;
             if handle.is_ready() && !handle.is_idle() {
                 Provider::Busy(target)
             } else {
@@ -1071,24 +1089,26 @@ fn start_with_interrupt(
         };
     }
     if behind.is_some() {
-        let target = dispatched_head.map(FollowUpInterrupt::Run).or_else(|| {
+        let target = if let Some(head) = dispatched_head {
+            Some(FollowUpInterrupt::Run(head))
+        } else if interrupt {
             // An unsent run ahead of one that interrupts is the agent's first
             // task, one that goes on past a usage limit, or a later one that
             // interrupts too. It can only be waiting on a parent turn already
             // running when we make this decision.
-            interrupt.then(|| {
-                let handle = match &agent.session {
-                    Some(HostedSession::Chat(session)) => live_chat(host, session),
-                    _ => None,
-                };
-                match handle.filter(|handle| !handle.is_idle()) {
-                    Some(handle) => interactive_target(&handle),
-                    None => FollowUpInterrupt::Nothing(
-                        "the agent has no turn under way; the run ahead hasn't started or waits to go on",
-                    ),
-                }
+            let handle = match &agent.session {
+                Some(HostedSession::Chat(session)) => live_chat(host, session),
+                _ => None,
+            };
+            Some(match handle.filter(|handle| !handle.is_idle()) {
+                Some(handle) => interactive_target(&registry, &agent, &handle)?,
+                None => FollowUpInterrupt::Nothing(
+                    "the agent has no turn under way; the run ahead hasn't started or waits to go on",
+                ),
             })
-        });
+        } else {
+            None
+        };
         return Ok((Start::Queued { behind }, target));
     }
     if agent.closed {

@@ -496,7 +496,11 @@ fn a_late_follow_up_interrupt_leaves_the_next_interactive_turn_running() {
         },
         "the provider queue did not advance to turn B",
     );
-    interrupt_ahead(&host, agent, next.run.id, None, target).unwrap();
+    assert_eq!(
+        interrupt_ahead(&host, agent, next.run.id, None, target),
+        Err(Rejection::Refused(chat::runtime::ANOTHER_TURN.into())),
+        "the turn that began meanwhile was not the one to stop"
+    );
     let (retried, receipt) = prompt(&host, &person, follow_up.clone(), true).unwrap();
     assert_eq!((retried.run.id, retried.created), (next.run.id, false));
     assert_eq!(receipt, Start::Queued { behind: None });

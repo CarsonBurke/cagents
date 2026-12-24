@@ -10337,6 +10337,81 @@ fn an_interrupting_prompt_stops_a_turn_no_run_started_or_says_it_did_not() {
 }
 
 #[test]
+fn an_interrupting_prompt_leaves_the_turn_of_whoever_took_the_agent_over() {
+    if isolated("an_interrupting_prompt_leaves_the_turn_of_whoever_took_the_agent_over").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let parent = submit(&host, &Authority::default(), request.clone()).unwrap();
+    assert_eq!(settled(&host, parent.run.id).state, State::Succeeded);
+    let owner = agent_authority(&host, parent.agent.id);
+    let child = submit(
+        &host,
+        &owner,
+        Submit {
+            prompt: "SELF_RESUMED_TURN".into(),
+            idempotency_key: "child".into(),
+            ..request.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
+    let agent = child.agent.id;
+    let (record, _) = status(&host, &owner, agent).unwrap();
+    let Some(HostedSession::Chat(session)) = record.session else {
+        panic!("expected the agent's chat");
+    };
+    let handle = live_chat(&host, &session).unwrap();
+    eventually(|| handle.is_idle(), "the first turn stayed busy");
+    resume_provider_turn(root, &handle);
+    super::super::chat::process(
+        &host,
+        17,
+        ClientRequest::ChatAttach {
+            session: session.clone(),
+        },
+    )
+    .unwrap();
+    super::interactive(
+        &host,
+        17,
+        ClientRequest::ChatCommand {
+            chat_id: session.id,
+            command: Command::Prompt {
+                text: "I'll take it from here".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Send,
+            },
+        },
+        |_| Ok(ServerResponse::Accepted),
+    )
+    .unwrap();
+
+    let error = super::prompt(
+        &host,
+        &owner,
+        Submit {
+            destination: Destination::Existing(agent),
+            prompt: "Go another way".into(),
+            idempotency_key: "correction".into(),
+            ..request
+        },
+        true,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.starts_with(&format!("Nothing was stopped: {}. Run ", super::TAKEN_OVER)),
+        "{error}"
+    );
+    assert_eq!(handle.parent_activity(), Some(State::Running));
+    std::fs::write(root.join("resume-result"), "").unwrap();
+    eventually(|| handle.is_idle(), "the person's turn never ended");
+    assert!(!root.join("interrupts").exists(), "their turn was stopped");
+}
+
+#[test]
 fn an_interrupt_names_what_it_withdrew_and_what_runs_next() {
     if isolated("an_interrupt_names_what_it_withdrew_and_what_runs_next").is_some() {
         return;
