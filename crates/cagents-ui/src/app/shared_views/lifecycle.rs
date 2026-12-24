@@ -513,7 +513,7 @@ impl Cagents {
         if !active && current.is_empty() && view.panes.is_empty() {
             return Task::none();
         }
-        if active && index.is_none() {
+        if active && index.is_none() && !self.slots_shown() {
             self.place_window_pages(&mut current);
         }
         let mut tasks = Vec::new();
@@ -1808,7 +1808,10 @@ impl Cagents {
             return Task::none();
         };
         let panes = self.local_view_panes(&scope);
-        let visible = self.local_view_cards(&scope);
+        let mut visible = self.local_view_cards(&scope);
+        if matches!(scope, Scope::Worktree { .. }) && self.history_workspace().is_none() {
+            self.place_window_pages(&mut visible);
+        }
         let viewport = self.workspace.capture_viewport_anchor();
         self.project_shared_strip(&panes, &visible, &HashSet::new(), background_automation);
         self.finish_shared_viewport_projection(viewport)

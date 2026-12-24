@@ -12991,10 +12991,13 @@ fn window_pages_stay_on_a_project_page_across_view_edges() {
     view.revision += 1;
     view.panes.push(added.clone());
     drop(app.reconcile_shared_views());
-    assert_eq!(
-        app.workspace.order().collect::<HashSet<_>>(),
-        HashSet::from([pane.id, page, added.id])
-    );
+    let strip = [pane.id, page, added.id];
+    assert_eq!(app.workspace.order().collect::<Vec<_>>(), strip);
+    assert_eq!(app.workspace.focused(), Some(page));
+
+    // So does refreshing the strip after an agent's pane moved elsewhere.
+    drop(app.refresh_managed_display_strip(None));
+    assert_eq!(app.workspace.order().collect::<Vec<_>>(), strip);
     assert_eq!(app.workspace.focused(), Some(page));
 
     // The folder's last pane leaving does not take the page with it.
