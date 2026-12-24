@@ -3750,6 +3750,11 @@ pub(super) fn close_owned(
     if ended {
         super::chat::codex_reconnect::reconcile_startup(host, &registry, id)?;
         close_unpublished_startup()?;
+        // What was to reopen its conversation may have been killed since it
+        // ended, and nothing else lets go of that once the agent is closed.
+        if let Some(HostedSession::Chat(session)) = agent.session.as_ref() {
+            super::chat::retained_actor::release_ended_startups(host, session, false)?;
+        }
     }
     // A daemon stop already proved this agent's process ended and revoked its
     // authority; only its saved conversation remains to retire.
