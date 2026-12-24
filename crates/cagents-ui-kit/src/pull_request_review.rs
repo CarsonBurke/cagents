@@ -24,6 +24,8 @@ use cosmic::{
 };
 use url::Url;
 
+#[cfg(any(test, feature = "test-support"))]
+use crate::repository::RepositoryService;
 use crate::{
     design::{self, ROW_ICON_SIZE, space},
     github::{
@@ -33,8 +35,8 @@ use crate::{
     question::Question,
     repository::{
         CancellationToken, ChangeKind, DiffBasis, DiffEntry, Oid, PullRequestFetch,
-        PullRequestRange, RepoPath, RepositoryError, RepositoryService, ValidatedBranchName,
-        build_file_tree, line_change_counts,
+        PullRequestRange, RepoPath, RepositoryError, ValidatedBranchName, build_file_tree,
+        line_change_counts,
     },
     sidebar::{CheckStatus, FileListMode, WorktreePullRequestState, sidebar_button_style},
     ui_controls::{CheckState, Holds, Icon, field, icon_button},
