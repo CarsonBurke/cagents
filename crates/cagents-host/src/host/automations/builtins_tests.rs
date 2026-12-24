@@ -469,6 +469,26 @@ fn an_edit_of_something_else_keeps_an_automation_at_a_git_directory() {
     assert!(!moved.enabled);
 }
 
+#[test]
+fn a_built_in_added_at_a_git_directory_is_not_enabled_without_its_checkout() {
+    if crate::host::agent_execution::tests::isolated(
+        "host::automations::builtins::tests::a_built_in_added_at_a_git_directory_is_not_enabled_without_its_checkout",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, key, _) = seeded_at_a_git_directory();
+    let added = reviewer(&host);
+    assert_eq!(added.definition.agent.target.directory, key);
+    assert!(!added.enabled);
+    assert_eq!(
+        service::enabled(&host, added.id, added.revision, true, true).unwrap_err(),
+        crate::project_location::NO_MAIN_CHECKOUT
+    );
+    assert!(!reviewer(&host).enabled);
+}
+
 /// An update may have just handed the Permission reviewer's conversation to
 /// this daemon. Closing it records that first, with the lineage the update's
 /// census check needs, in the evidence the update reads; a conversation no

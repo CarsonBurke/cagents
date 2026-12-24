@@ -626,6 +626,7 @@ pub(super) fn enabled(
         }
         automation.definition.startable()?;
         validate_target(host, &automation.definition, &identity)?;
+        refuse_without_checkout(host, &automation.definition.agent.target)?;
         // Resolving an explicit saved account fails if that account was removed;
         // enabling never silently substitutes a project's new default account.
         agent_execution::selected_account(&automation.definition.agent)?;
@@ -639,6 +640,21 @@ pub(super) fn enabled(
     } else {
         registry.set_automation_enabled(id, revision, next, confirmed, now)
     }
+}
+
+/// Refuses to turn on work in a Git directory whose checkout can't be found,
+/// where a built-in is still added, off.
+fn refuse_without_checkout(
+    host: &SharedHost,
+    target: &crate::agent_execution::Target,
+) -> Result<(), String> {
+    let model = agent_execution::registry(host)?
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .model()?;
+    let project = crate::project_location::resolve(&target.repository, Some(&model))?;
+    crate::project_location::start_directory(target.directory.clone(), &project, &project.key)
+        .map(drop)
 }
 
 /// Where an automation added to, or moved to, the open project at
