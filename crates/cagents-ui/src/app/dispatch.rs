@@ -3488,9 +3488,9 @@ impl Cagents {
                             failure: crate::repository::MutationFailure::ConflictMarkers { paths },
                         }),
                     )
-                    .map(|report| MutationReport {
-                        cause: again,
-                        ..report
+                    .map(|mut report| {
+                        report.cause = again;
+                        report
                     });
                     handled!(self.index_mutation_settled(key, operation, report, false))
                 }
