@@ -22,6 +22,7 @@ use crate::{
     chat,
     commands::RunError,
     model::{AgentId, ChannelId, RunId},
+    workspace_model::TARGET_PROJECT_NOT_OPEN,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
@@ -349,7 +350,7 @@ impl Registry {
                     )
                     .map_err(|error| error.to_string())?;
                 if !exists {
-                    return Err("The target project is not open".into());
+                    return Err(TARGET_PROJECT_NOT_OPEN.into());
                 }
                 let mut left = None;
                 if let Destination::Saved(_, saved) = &request.destination {

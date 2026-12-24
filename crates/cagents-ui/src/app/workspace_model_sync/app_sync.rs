@@ -499,6 +499,7 @@ impl Cagents {
         if enclosing.is_none() {
             tasks.push(self.settle_fresh_chat_starts());
             tasks.push(self.settle_pane_resumes());
+            tasks.push(self.settle_agent_project_reopens());
         }
         (Task::batch(tasks), projection)
     }
@@ -576,10 +577,11 @@ impl Cagents {
         } else {
             let fresh = self.settle_fresh_chat_starts();
             let resumed = self.settle_pane_resumes();
-            if fresh.units() == 0 && resumed.units() == 0 {
+            let reopened = self.settle_agent_project_reopens();
+            if fresh.units() == 0 && resumed.units() == 0 && reopened.units() == 0 {
                 task
             } else {
-                Task::batch([task, fresh, resumed])
+                Task::batch([task, fresh, resumed, reopened])
             }
         };
         (task, projection.widen(settled_projection))

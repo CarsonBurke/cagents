@@ -944,14 +944,15 @@ impl Cagents {
                                     crate::ui_controls::button::secondary(label)
                                 }
                             };
-                            if !waiting_for_chat_start && self
+                            if !waiting_for_chat_start && let Some(blocked) = self
                                 .blocked_failure(id)
-                                .is_some_and(|blocked| blocked.reopen.reopens())
+                                .filter(|blocked| blocked.reopen.reopens())
                             {
+                                let label = blocked.reopen.reopen_label();
                                 controls.push(
-                                    button(&controls, chat_ui::blocked_recovery::REOPEN_LABEL)
+                                    button(&controls, label)
                                         .id(card_control_id(id, "chat.reopen"))
-                                        .name(chat_ui::blocked_recovery::REOPEN_LABEL)
+                                        .name(label)
                                         // Close owns the card until it settles.
                                         .on_press_maybe((!closing).then_some(Message::ChatUi(
                                             chat_ui::Action::ReopenStopped(id),

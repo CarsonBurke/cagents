@@ -984,6 +984,19 @@ impl Cagents {
                 }
                 let blocked = if unnamed_agent {
                     Some(blocked_recovery::Reopen::UnnamedAgent)
+                } else if account_source.is_none()
+                    // A managed Codex conversation's reconnect reports this
+                    // as one that may pass, which it can't by itself.
+                    && matches!(
+                        failure.recovery,
+                        chat::Recovery::Blocked | chat::Recovery::Retry
+                    )
+                    && crate::workspace_model::refused_for_closed_project(&failure.message)
+                    && self
+                        .closed_agent_project(target.card, &attempt.session)
+                        .is_some()
+                {
+                    Some(blocked_recovery::Reopen::ProjectClosed(attempt.intent))
                 } else {
                     blocked_recovery::Reopen::of(failure.recovery)
                 };

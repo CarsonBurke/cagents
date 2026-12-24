@@ -62,8 +62,8 @@ pub enum Action {
     /// Sends a first message the update restore refused, once the daemon no
     /// longer says that refusal stands.
     SendAgain(Target),
-    /// Starts again a conversation the update stopped (see
-    /// `blocked_recovery::Reopen::UpdateStopped`).
+    /// Starts again a conversation whose refusal the reader can lift (see
+    /// `blocked_recovery::Reopen::reopens`).
     ReopenStopped(CardId),
     FlowAvailable,
     /// Formulas have been rasterized, which drawing the visible

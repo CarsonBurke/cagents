@@ -535,6 +535,10 @@ impl Cagents {
         }
         let connected = matches!(self.cards.get(&card),
             Some(CardRuntime::Chat(runtime)) if runtime.connected());
+        // Its pane says what to do about the refusal, which another attempt
+        // would only meet again.
+        let blocked = matches!(self.cards.get(&card),
+            Some(CardRuntime::Chat(runtime)) if runtime.start_blocked.is_some());
         // The attempt reached no daemon to ask: its connection or handshake
         // failed, or closed as it was installed while the daemon is away.
         let unreached = match refused {
@@ -569,15 +573,16 @@ impl Cagents {
         } else if automatic {
             // A connection that closed as it was installed reports no
             // refusal, and is as worth another attempt as one that says so.
-            let again = refused.is_none_or(|recovery| {
-                matches!(
-                    recovery,
-                    chat::Recovery::Retry
-                        | chat::Recovery::Busy
-                        | chat::Recovery::Unresponsive
-                        | chat::Recovery::Unreached
-                )
-            });
+            let again = !blocked
+                && refused.is_none_or(|recovery| {
+                    matches!(
+                        recovery,
+                        chat::Recovery::Retry
+                            | chat::Recovery::Busy
+                            | chat::Recovery::Unresponsive
+                            | chat::Recovery::Unreached
+                    )
+                });
             // Only an attempt that can start nothing keeps asking through an
             // outage: one that may start the daemon stops after its delays,
             // as a daemon that cannot start would otherwise be started again
@@ -2281,6 +2286,34 @@ mod tests {
         assert_eq!(
             chat_runtime(&app, card).composer.text().trim_end(),
             "Keep this unsent note."
+        );
+    }
+
+    /// A managed Codex conversation's reconnect says that its closed project
+    /// may pass. Its pane offers the way back at once instead.
+    #[test]
+    fn a_closed_project_ends_the_attempts_and_its_pane_offers_to_reopen_it() {
+        let mut app = test_app();
+        let card = live_chat(&mut app, Some("thread"));
+        let agent = crate::app::channel_ui::close_tests::agent(&chat_runtime(&app, card).session);
+        app.workspace_model
+            .closed_projects
+            .push(agent.spec.target.repository.clone());
+        app.workspace_model.agents.push(agent);
+        lose(&mut app, card, Instant::now());
+        make_attempt(&mut app, card);
+        let target = attempt(&app, card).expect("an attempt is out");
+        answer_start(
+            &mut app,
+            target,
+            Err(chat::StartFailure::retry("The target project is not open")),
+        );
+        assert!(app.chat_ui.reattach.gave_up(card));
+        let runtime = chat_runtime(&app, card);
+        assert!(!runtime.rejoin.follows());
+        assert_eq!(
+            runtime.stopped(false, false).primary,
+            Some(("Reopen project", stopped::Press::Reopen, true))
         );
     }
 
