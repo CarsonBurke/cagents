@@ -1508,33 +1508,31 @@ impl Application for Editor {
                             };
                             cosmic::task::future(async move {
                                 let submitted = message.clone();
-                                let result = tokio::task::spawn_blocking(move || {
-                                    let service = RepositoryService::system("git");
-                                    let token = CancellationToken::default();
-                                    let staged = Index::new(&service)
-                                        .stage(
-                                            &StageRequest {
-                                                worktree: worktree.clone(),
-                                                selection,
-                                            },
-                                            &token,
-                                        )
-                                        .map_err(|error| error.to_string());
-                                    // Nothing is committed unless it all was
-                                    // staged.
-                                    if let Some(report) = sidebar::mutation_report(
-                                        sidebar::MutationOperation::Stage,
-                                        staged,
-                                    ) {
-                                        return Err(report.into_single_text(None));
-                                    }
-                                    HistoryMutations::new(&service)
-                                        .commit(&CommitRequest { worktree, message }, &token)
-                                        .map_err(|error| error.to_string())
-                                })
-                                .await
-                                .map_err(|error| error.to_string())
-                                .and_then(|result| result);
+                                let result =
+                                    tokio::task::spawn_blocking(move || {
+                                        match commit_all(
+                                            worktree,
+                                            message,
+                                            selection,
+                                            &CancellationToken::default(),
+                                            cagents_source_control::answer_repository,
+                                        ) {
+                                            CommitAll::Refused(reason) => Err(reason),
+                                            CommitAll::NotStaged(staged) => {
+                                                Err(sidebar::mutation_report(
+                                                    sidebar::MutationOperation::Stage,
+                                                    staged,
+                                                )
+                                                .map_or_else(String::new, |report| {
+                                                    report.into_single_text(None)
+                                                }))
+                                            }
+                                            CommitAll::Ran(outcome) => outcome,
+                                        }
+                                    })
+                                    .await
+                                    .map_err(|error| error.to_string())
+                                    .and_then(|result| result);
                                 Message::Committed(id, submitted, result)
                             })
                         }

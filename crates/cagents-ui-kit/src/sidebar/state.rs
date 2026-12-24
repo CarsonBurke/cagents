@@ -2320,11 +2320,8 @@ impl SidebarState {
     /// once per binding and never over the user's choice, so a view does
     /// not switch under the reader as files change.
     pub fn settle_changes_tab(&mut self, source: &SourceControlModel) {
-        if self.changes_tab_settled {
-            self.leave_empty_branch(source);
-            return;
-        }
-        if !matches!(source.data_state, SidebarDataState::Ready)
+        if self.changes_tab_settled
+            || !matches!(source.data_state, SidebarDataState::Ready)
             || self.active_worktree.as_ref() != Some(&source.key)
         {
             return;
@@ -2341,13 +2338,18 @@ impl SidebarState {
 
     /// Moves off a Branch view this picked itself once it has nothing to show
     /// and there are uncommitted changes: an agent's first edits in a new
-    /// worktree. A view with rows, or one the user chose, stays.
-    fn leave_empty_branch(&mut self, source: &SourceControlModel) {
+    /// worktree. A view with rows, or one the user chose, stays. Call it
+    /// once the branch comparison is known: a model just read has none yet.
+    pub fn leave_empty_branch(&mut self, source: &SourceControlModel) {
         if !self.changes_tab_chosen
             && self.changes_tab == ChangesTab::Branch
             && self.active_worktree.as_ref() == Some(&source.key)
             && source.has_uncommitted_changes()
-            && matches!(&source.branch_changes, BranchChanges::Ready(branch) if branch.listed().next().is_none())
+            && match &source.branch_changes {
+                BranchChanges::Ready(branch) => branch.listed().next().is_none(),
+                BranchChanges::Unavailable(_) | BranchChanges::OnBase => true,
+                BranchChanges::Loading(_) | BranchChanges::Error { .. } => false,
+            }
         {
             self.changes_tab = ChangesTab::Changes;
         }

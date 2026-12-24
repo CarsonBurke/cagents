@@ -2,6 +2,7 @@
 //! worktree rows, and the confirmations they open.
 use super::*;
 use crate::model::ChannelId;
+use cagents_source_control::{CommitAll, commit_all};
 use sidebar::{
     SelectionIntent, SelectionRow,
     navigation::{Activation, Current},
@@ -87,7 +88,12 @@ impl Cagents {
 
     fn activate_focused_sidebar_row(&mut self, row: SelectionRow) -> Task<Message> {
         let activation = match Current::find(&self.sidebar_model, row) {
-            Some(Current::Project(project)) => Activation::project_heading(project),
+            Some(Current::Project(project)) => Activation::project_heading(
+                project,
+                self.sidebar_state
+                    .worktree_display(project.id)
+                    .shows_checkouts(),
+            ),
             Some(current) => Some(Activation::open(current)),
             None => None,
         };
@@ -1008,27 +1014,20 @@ impl Cagents {
                     return ControlFlow::Break(Task::none());
                 };
                 let worktree = key.canonical_path.clone();
-                let stage = RepositoryRequest::Stage(StageRequest {
-                    worktree: worktree.clone(),
-                    selection,
-                });
-                let commit = RepositoryRequest::Commit {
-                    request: CommitRequest { worktree, message },
-                    amend: false,
-                    amends: None,
-                };
-                let cancellation = self.mutation_cancellation(&key, operation);
-                self.mutation_task(key, operation, MutationOperation::Commit, stage, move |reply| {
-                    let staged = reply.and_then(RepositoryReply::into_mutation);
-                    // Anything short of staging it all isn't what was asked
-                    // for, so it is reported and nothing is committed.
-                    if !matches!(staged, Ok(MutationOutcome::Applied { .. })) {
-                        return (mutation_report(MutationOperation::Stage, staged), false);
+                self.mutation_work(key, operation, MutationOperation::Commit, move |cancellation| {
+                    match commit_all(
+                        worktree,
+                        message,
+                        selection,
+                        cancellation,
+                        cagents_source_control::answer_repository,
+                    ) {
+                        CommitAll::Refused(reason) => commit_report(Err(reason)),
+                        CommitAll::NotStaged(staged) => {
+                            (mutation_report(MutationOperation::Stage, staged), false)
+                        }
+                        CommitAll::Ran(outcome) => commit_report(outcome),
                     }
-                    commit_report(
-                        cagents_source_control::answer_repository(commit, &cancellation)
-                            .and_then(RepositoryReply::into_commit),
-                    )
                 })
             }
             SidebarAction::Push {

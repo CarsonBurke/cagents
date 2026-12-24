@@ -54,7 +54,15 @@ enum Member {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Activation {
     destination: Arc<Destination>,
-    heading: Option<ProjectPrimary>,
+    heading: Option<Heading>,
+}
+
+/// What a project's heading does, and whether its checkouts were drawn under
+/// it when that was decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Heading {
+    primary: ProjectPrimary,
+    checkouts_shown: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,7 +73,7 @@ enum ProjectPrimary {
 }
 
 impl ProjectPrimary {
-    fn of(project: &SidebarProject) -> Option<Self> {
+    fn of(project: &SidebarProject, checkouts_shown: bool) -> Option<Self> {
         match project.stand_in() {
             Some(super::StandIn::Unreadable(_)) => {
                 return (!project.reloading).then_some(Self::Retry);
@@ -76,14 +84,16 @@ impl ProjectPrimary {
             // What it last listed folds as any project's does.
             None => {}
         }
-        // The heading stands for the project's own checkout, so with nothing
-        // else under it there is nothing to fold.
+        // The heading stands for the project's own checkout, so with no other
+        // row under it there is nothing to fold.
         let empty = project.channels.is_empty()
             && project.panes.is_empty()
-            && project
-                .worktrees
-                .iter()
-                .all(|worktree| project.is_primary_worktree(&worktree.path));
+            && project.operations.is_empty()
+            && (!checkouts_shown
+                || project
+                    .worktrees
+                    .iter()
+                    .all(|worktree| project.is_primary_worktree(&worktree.path)));
         Some(if empty { Self::OpenFolder } else { Self::Fold })
     }
 
@@ -107,10 +117,14 @@ impl Activation {
         }
     }
 
-    pub fn project_heading(project: &SidebarProject) -> Option<Self> {
+    /// `checkouts_shown` says whether the list draws the project's checkouts.
+    pub fn project_heading(project: &SidebarProject, checkouts_shown: bool) -> Option<Self> {
         Some(Self {
             destination: Arc::new(Current::Project(project).destination()),
-            heading: Some(ProjectPrimary::of(project)?),
+            heading: Some(Heading {
+                primary: ProjectPrimary::of(project, checkouts_shown)?,
+                checkouts_shown,
+            }),
         })
     }
 
@@ -119,13 +133,15 @@ impl Activation {
     }
 
     pub fn opens_workspace(&self) -> bool {
-        matches!(self.heading, None | Some(ProjectPrimary::OpenFolder))
+        self.heading
+            .is_none_or(|heading| heading.primary == ProjectPrimary::OpenFolder)
     }
 
     pub fn resolve<'a>(&self, model: &'a SidebarModel) -> Option<Current<'a>> {
         let current = self.destination.resolve(model)?;
         if let Some(heading) = self.heading
-            && ProjectPrimary::of(current.project()) != Some(heading)
+            && ProjectPrimary::of(current.project(), heading.checkouts_shown)
+                != Some(heading.primary)
         {
             return None;
         }
@@ -134,7 +150,7 @@ impl Activation {
 
     pub fn heading_action(&self, current: &Current<'_>) -> Option<SidebarAction> {
         self.heading
-            .map(|heading| heading.action(current.project()))
+            .map(|heading| heading.primary.action(current.project()))
     }
 }
 

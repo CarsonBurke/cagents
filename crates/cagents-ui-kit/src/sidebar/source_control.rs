@@ -706,16 +706,34 @@ impl SourceControlModel {
     pub fn commits_all(&self) -> bool {
         self.operation.is_none()
             && self.staged_count == 0
+            // A file staged a moment ago isn't counted until the next read.
+            && self.settled_clicks.is_empty()
             && self.conflict_count() == 0
             && !self.totals.untracked_omitted
             && self.commit_all_rows().next().is_some()
     }
 
-    fn commit_all_rows(&self) -> impl Iterator<Item = &ChangeRow> {
+    fn uncommitted_rows(&self) -> impl Iterator<Item = &ChangeRow> {
         [ChangeArea::Unstaged, ChangeArea::Untracked]
             .into_iter()
             .filter_map(|area| self.group(area))
             .flat_map(|group| &group.rows)
+    }
+
+    /// The rows [`Self::commit_all_selection`] takes. A repository inside this
+    /// one isn't a file of it: committing one records a pointer nobody asked
+    /// for, so it is staged by hand.
+    fn commit_all_rows(&self) -> impl Iterator<Item = &ChangeRow> {
+        self.uncommitted_rows().filter(|row| !row.entry.submodule)
+    }
+
+    /// How many files [`Self::commit_all_selection`] takes, and whether it
+    /// leaves out a repository inside this one.
+    pub fn commit_all_extent(&self) -> (usize, bool) {
+        (
+            self.commit_all_rows().count(),
+            self.uncommitted_rows().any(|row| row.entry.submodule),
+        )
     }
 
     /// Whether a commit with nothing staged concludes the operation's
@@ -954,6 +972,10 @@ impl IndexClicks {
         for path in paths {
             clicks.remove(path);
         }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.staging.is_empty() && self.unstaging.is_empty()
     }
 
     fn append(&mut self, later: &Self) {

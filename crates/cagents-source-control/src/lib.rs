@@ -1,6 +1,8 @@
 //! Runs source-control requests against the checkout that owns them.
 #![cfg(any(feature = "host", feature = "ui"))]
 
+#[cfg(feature = "ui")]
+mod commit_all;
 #[cfg(feature = "host")]
 pub mod device;
 #[cfg(feature = "ui")]
@@ -20,6 +22,8 @@ mod isolated_git;
 #[path = "../../../tests/support/repository_scale.rs"]
 mod scale_support;
 
+#[cfg(feature = "ui")]
+pub use commit_all::{CommitAll, commit_all};
 #[cfg(feature = "ui")]
 pub use device_review::{DeviceReview, device_polling_scope, review_outdated, window_review};
 pub use history_mutations::HistoryMutations;

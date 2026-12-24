@@ -179,6 +179,7 @@ impl Cagents {
                 // comparison are kept current exactly as a rebuild would.
                 self.apply_worktree_status(&key, &snapshot.status);
                 let branch = self.refresh_branch_changes(&snapshot);
+                self.leave_empty_branch();
                 let amended = self.load_amended_message(&key);
                 return ControlFlow::Continue(Task::batch([
                     branch,
@@ -209,10 +210,7 @@ impl Cagents {
             self.sidebar_state.adopt_operation_message(source);
         }
         let branch = self.refresh_branch_changes(&snapshot);
-        // The comparison above says whether the view it opened on is empty.
-        if let Some(source) = self.sidebar_model.source_control.as_ref() {
-            self.sidebar_state.settle_changes_tab(source);
-        }
+        self.leave_empty_branch();
         let amended = self.load_amended_message(&key);
         ControlFlow::Continue(Task::batch([branch, amended, self.load_deferred_files()]))
     }

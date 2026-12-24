@@ -114,7 +114,8 @@ If the agent you want isn't offered, see [If something goes wrong](#if-something
    `Alt+I`, or `Cmd+Option+I` on a Mac.
 2. Click that line to list the files, then click a file to see what changed in it.
    If something isn't right, tell the agent in the conversation.
-3. Write a line in **Commit subject** and choose **Commit all**.
+3. Write a line in **Commit subject** and choose the button under it,
+   such as **Commit 1 file**.
 
 To commit only some of the files, point at each one and click the **+** that appears.
 The button then says **Commit** and takes just those.

@@ -13944,7 +13944,7 @@ fn cached_project_list_preserves_actual_accessibility_press_focus_and_overlay_st
     let mut folder = project().with_kind(ProjectKind::Folder);
     folder.worktrees.clear();
     // Nothing is under this folder's heading, so pressing it opens the folder.
-    let expected = project_heading_action(&folder).unwrap();
+    let expected = project_heading_action(&folder, true).unwrap();
     let id = folder.chrome.open_id.clone();
     let name = format!("Project {}", folder.name);
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![folder]);
@@ -14625,7 +14625,7 @@ fn folder_root_attention_is_rendered_and_filtered_without_a_child_worktree() {
         ),
     );
     assert!(
-        actions.contains(&project_heading_action(&sidebar.model.projects[0]).unwrap()),
+        actions.contains(&project_heading_action(&sidebar.model.projects[0], true).unwrap()),
         "the unchanged actual Folder control folds it, as a repository's does"
     );
 }
@@ -14922,7 +14922,7 @@ fn folder_projects_remain_selectable_without_git_actions_in_both_sidebar_modes()
     entry.revoke_github();
     // A folder with nothing under its heading has nothing to fold, so its
     // heading opens it; once it holds a channel, its heading folds it.
-    let open = project_heading_action(&entry).unwrap();
+    let open = project_heading_action(&entry, true).unwrap();
     let empty = SidebarModel::ready(SidebarMode::Expanded, vec![entry.clone()]);
     entry.channels.push(SidebarChannel::new(
         ChannelId::from_uuid(Uuid::from_u128(21)),
@@ -14934,7 +14934,7 @@ fn folder_projects_remain_selectable_without_git_actions_in_both_sidebar_modes()
         true,
         1,
     ));
-    let toggle = project_heading_action(&entry).unwrap();
+    let toggle = project_heading_action(&entry, true).unwrap();
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
     let state = SidebarState::default();
     for compact in [false, true] {
@@ -14963,15 +14963,16 @@ fn a_repository_with_nothing_under_its_heading_opens() {
     entry.worktrees[0].path = entry.folder().to_owned();
     entry.channels.clear();
     entry.panes.clear();
-    let opens = |entry: &SidebarProject| {
-        navigation::Activation::project_heading(entry)
+    let opens = |entry: &SidebarProject, checkouts_shown| {
+        navigation::Activation::project_heading(entry, checkouts_shown)
             .unwrap()
             .opens_workspace()
     };
-    assert!(opens(&entry));
-    // Another worktree is a row to fold.
+    assert!(opens(&entry, true));
+    // Another worktree is a row to fold, where checkouts have rows.
     entry.worktrees.push(worktree(3, "fix-sidebar", true));
-    assert!(!opens(&entry));
+    assert!(!opens(&entry, true));
+    assert!(opens(&entry, false));
 }
 
 #[test]
@@ -14989,7 +14990,7 @@ fn an_unreadable_project_keeps_its_row_and_offers_try_again_and_remove() {
         1,
     ));
     entry.unreachable = Some("fatal: not a git repository".into());
-    let reload = project_heading_action(&entry).unwrap();
+    let reload = project_heading_action(&entry, true).unwrap();
     let remove = SidebarAction::ProjectCommand {
         project_id: entry.id,
         worktree_id: None,
@@ -15332,12 +15333,15 @@ fn a_project_waiting_on_its_device_keeps_its_listing_or_waits_quietly() {
     entry.unreachable = Some("lost the connection to studio".into());
     entry.awaiting = Some("studio".into());
     // What Try again presses for the same row once the device answers.
-    let retry = project_heading_action(&SidebarProject {
-        awaiting: None,
-        ..entry.clone()
-    })
+    let retry = project_heading_action(
+        &SidebarProject {
+            awaiting: None,
+            ..entry.clone()
+        },
+        true,
+    )
     .unwrap();
-    let fold = project_heading_action(&entry).unwrap();
+    let fold = project_heading_action(&entry, true).unwrap();
     assert_ne!(fold, retry);
     let failure = |name: &String| name.starts_with("Couldn’t read");
 
@@ -18119,9 +18123,9 @@ fn a_clean_worktree_opens_on_its_branch_once() {
             })));
         source
     };
-    state.settle_changes_tab(&compared(&["src/lib.rs"]));
+    state.leave_empty_branch(&compared(&["src/lib.rs"]));
     assert_eq!(state.changes_tab(), ChangesTab::Branch);
-    state.settle_changes_tab(&compared(&[]));
+    state.leave_empty_branch(&compared(&[]));
     assert_eq!(state.changes_tab(), ChangesTab::Changes);
 
     // Another worktree picks again; a read of a worktree not bound picks
@@ -18692,6 +18696,23 @@ fn commit_takes_everything_while_nothing_is_staged() {
         source.commit_all_selection().len(),
         changed.status.entries.len()
     );
+
+    // A repository inside this one is left to be staged by hand.
+    let mut nested = changed.clone();
+    for entry in &mut nested.status.entries {
+        entry.submodule = true;
+    }
+    assert!(presses(&nested).is_empty());
+    nested.status.entries[0].submodule = false;
+    let source = SourceControlModel::ready(main_key(), &nested);
+    assert_eq!(source.commit_all_extent(), (1, true));
+
+    // A file staged a moment ago, before the list was read again.
+    let mut source = SourceControlModel::ready(main_key(), &changed);
+    source
+        .settled_clicks
+        .extend(false, [changed.status.entries[0].path.clone()]);
+    assert!(!source.commits_all());
 
     // Files that weren't read can't be promised.
     changed.status.untracked_omitted = true;
