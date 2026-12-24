@@ -15,8 +15,8 @@ pub(super) struct Commands {
     pub(super) catalog: Catalog,
     /// A read is in flight; another change while it is reads once more
     /// after it, rather than racing it.
-    reading: bool,
-    stale: bool,
+    pub(super) reading: bool,
+    pub(super) stale: bool,
     pub(super) pane: crate::command_ui::State,
 }
 
