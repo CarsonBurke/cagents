@@ -979,7 +979,7 @@ fn withdraw(
             .is_some_and(|asked| u128::from(now_ms().abs_diff(asked)) < LATE.as_millis())
     {
         return Err(format!(
-            "{} may still be letting the phone in. It is asked again in a moment.",
+            "{} may still be letting the phone in. Ask it again in two minutes.",
             device.name
         ));
     }

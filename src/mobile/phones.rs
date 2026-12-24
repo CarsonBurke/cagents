@@ -164,12 +164,16 @@ pub fn allow_paired(
     })
 }
 
-/// Removes a phone, which ends its connection if it has one.
+/// Removes a phone, which ends its connection if it has one. An agent
+/// changes nothing.
 pub fn remove(
-    daemon: Result<impl AccessRecord, String>,
+    mut daemon: Result<impl AccessRecord, String>,
     keys: &AuthorizedKeys,
     key: &PublicKey,
 ) -> Result<(), String> {
+    if let Some(refusal) = refusal(&mut daemon) {
+        return Err(refusal);
+    }
     let removed = unpair(daemon, keys, key);
     forget_pushes(key);
     removed
@@ -183,6 +187,10 @@ pub fn forget_pushes(key: &PublicKey) {
     }
 }
 
+fn refusal(daemon: &mut Result<impl AccessRecord, String>) -> Option<String> {
+    daemon.as_mut().ok().and_then(AccessRecord::refusal)
+}
+
 /// Has the daemon allow a phone nothing and takes out its line, each whether
 /// or not the other could be done. An agent does neither.
 pub fn unpair(
@@ -190,7 +198,7 @@ pub fn unpair(
     keys: &AuthorizedKeys,
     key: &PublicKey,
 ) -> Result<(), String> {
-    if let Some(refusal) = daemon.as_mut().ok().and_then(AccessRecord::refusal) {
+    if let Some(refusal) = refusal(&mut daemon) {
         return Err(refusal);
     }
     let phone = key.fingerprint();
