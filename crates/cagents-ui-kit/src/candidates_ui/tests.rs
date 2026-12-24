@@ -162,6 +162,21 @@ fn pull_requests_are_listed_around_an_open_one() {
     state.show_board(Some(&Arc::new(board(&["atlas", "comet"], left.into()))));
     assert_eq!(beside(&state, "atlas", 9, true), [4]);
     assert_eq!(beside(&state, "atlas", 9, false), [4]);
+
+    // One branch checked out twice has two rows, and is passed over once.
+    let twice = vec![
+        with("atlas", "a", 5, 1),
+        with("atlas", "b", 6, 2),
+        with("atlas", "c", 5, 3),
+        with("atlas", "d", 7, 4),
+    ];
+    let mut state = viewing(board(&["atlas"], twice.clone()), Vec::new());
+    state.set_pull_request_filter(PullRequestFilter::Any);
+    state.go_on_from(CardRef::of(&twice[0]));
+    assert_eq!(beside(&state, "atlas", 5, true), [6, 7]);
+    state.go_on_from(CardRef::of(&twice[2]));
+    assert_eq!(beside(&state, "atlas", 5, true), [7]);
+    assert_eq!(beside(&state, "atlas", 5, false), [6]);
 }
 
 /// The line the keyboard is on.

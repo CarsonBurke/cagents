@@ -2077,10 +2077,14 @@ impl State {
             let open = self.item(row)?.pull_request.as_ref()?;
             row.pull_request.then(|| (row.card.clone(), open.number))
         };
-        let shown = self.lines.iter().position(|line| {
-            pull_request(line)
-                .is_some_and(|(card, listed)| listed == number && card.project.as_path() == project)
-        });
+        // A branch checked out twice has a row for each checkout.
+        let is_shown = |(card, listed): &(CardRef, u64)| {
+            *listed == number && card.project.as_path() == project
+        };
+        let shows = |line: &Line| pull_request(line).is_some_and(|row| is_shown(&row));
+        let shown = (self.cursor_line())
+            .filter(|line| shows(&self.lines[*line]))
+            .or_else(|| self.lines.iter().position(shows));
         let (before, after) = match shown {
             Some(line) => (line, line + 1),
             None => {
@@ -2088,14 +2092,12 @@ impl State {
                 (line, line)
             }
         };
+        let others = |line: &Line| pull_request(line).filter(|row| !is_shown(row));
         if forward {
-            self.lines[after..]
-                .iter()
-                .filter_map(pull_request)
-                .collect()
+            self.lines[after..].iter().filter_map(others).collect()
         } else {
             let before = self.lines[..before].iter().rev();
-            before.filter_map(pull_request).collect()
+            before.filter_map(others).collect()
         }
     }
 
