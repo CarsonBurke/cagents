@@ -227,18 +227,18 @@ occluded: minimized, fully covered, or on another desktop or space. On macOS
 and X11, where no frame callback throttles such a window, an activity spinner
 kept presenting frames nobody could see, every streamed update drew and
 presented the whole window. Once a window has presented, it now skips its
-frames while occluded or hidden and lets its animations and timed redraws
-lapse rather than waking the event loop; when it goes from occluded or hidden
-to visible it draws in full, and its widgets renew their requests. Program
-updates and window-state synchronization (such as OS window titles) still run
-while a window is occluded or hidden, while rebuilding its `UserInterface`
+frames while occluded or hidden and lets its animations and timed redraws lapse
+rather than waking the event loop; when it goes from occluded or hidden to
+visible it draws in full, and its widgets renew their requests. Program updates
+and window-state synchronization (such as OS window titles) still run while a
+window is occluded or hidden, while rebuilding its `UserInterface`
 (`program.view`, `UserInterface::build`, and drag-destination registration) is
 deferred by parking its `user_interface::Cache` until the window becomes
 visible again or receives an event, accessibility request, or `Action::Widget`
-operation (#8171). A window that has never presented draws and builds
-regardless, because first-frame observers such as the update probe wait for a
-present even when the app opens hidden, behind a locked screen or on another
-space.
+operation (#8171). A window that has never presented still draws its first
+frame, which builds its interface, because first-frame observers such as the
+update probe wait for a present even when the app opens hidden, behind a locked
+screen or on another space.
 
 On X11, compositing window managers redirect even depth-24 windows offscreen
 and withhold `VisibilityNotify`, and `winit-x11` ignores `_NET_WM_STATE`
@@ -323,14 +323,15 @@ pinned dependency paces frames itself.
 The pinned shell built and laid out every window's interface after every batch
 of messages, and then asked for a frame. Messages arrive on their own time, so
 a window following several agents built its interface several times for a frame
-that showed only the last. An update now parks the `user_interface::Cache` of a
-window that has presented, as #8171 does for one that cannot be seen, and the
-interface is built by whatever needs it first: the window's redraw, which the
-update still asks for at once, input, a widget operation, an accessibility
-request or a screenshot. Nothing waits for a timer, so an update is on screen
-in the same frame as before. Two kinds of window are still rebuilt with the
-update (`visibility::Visibility::defers_interface`): one that has yet to
-present, and one whose surface takes its size from its content, which has to
+that showed only the last. An update now parks the `user_interface::Cache` of
+each window, as #8171 does for one that cannot be seen, and the interface is
+built by whatever needs it first: the window's redraw, which the update still
+asks for at once, input, a widget operation or an accessibility request.
+Nothing waits for a timer, so an update is on screen in the same frame as
+before. That covers a window that has yet to present: an application that
+restores a large workspace is sent hundreds of messages before its first frame.
+Only a window whose surface takes its size from its content is still rebuilt
+with the update (`visibility::Visibility::defers_interface`), since it has to
 lay out before the surface can be resized. On Wayland, a compositor that
 withholds frame callbacks from a window it does not show now also spares it the
 rebuilds. The `window_visibility` contract covers the rules. Remove this
