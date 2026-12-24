@@ -591,7 +591,7 @@ fn a_committed_file_whose_name_is_not_utf_8_is_read_and_not_said_to_be_empty() {
     let listed = computer.changes(&item, Some(range.clone())).files;
     assert_eq!(listed[0].path, "caf\u{fffd}");
     let mut read = |path: &str| computer.file(&item, path, None, Some(range.clone()), None);
-    assert_eq!(text(&read("caf\u{fffd}").unwrap()), "@@ -0,0 +1 @@\n+one\n");
+    assert_eq!(text(&read("caf\u{fffd}").unwrap()), "@@ -0,0 +1,1 @@\n+one\n");
     // Which of two it is can't be told, nor what a name not listed is.
     assert_eq!(
         read("twin\u{fffd}").unwrap_err().code,
