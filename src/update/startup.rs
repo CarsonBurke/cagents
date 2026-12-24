@@ -151,7 +151,7 @@ impl Snapshot {
     }
     pub fn explanation(&self) -> String {
         if self.finished() {
-            return "Open your workspace to continue.".into();
+            return "Open cagents to continue.".into();
         }
         if self.helper_lock == LockState::Free && self.can_open() {
             return match self.job.as_ref() {
@@ -184,7 +184,7 @@ impl Snapshot {
         match job.phase {
             UpdatePhase::AwaitingConfirmation => "Open an existing window to review the update and approve its current impact. This window cannot approve changes on your behalf.".into(),
             UpdatePhase::ClosingWindows => "The update is waiting for windows to save and close. Drafts and their existing save guards remain in place.".into(),
-            UpdatePhase::Installing => "Keep this window open. It follows the update and opens your requested workspace once the same operation has completed.".into(),
+            UpdatePhase::Installing => "Keep this window open. It follows the update and opens your window when it is done.".into(),
             _ => "Progress updates automatically. No other updater or background service will be started while the installation is locked.".into(),
         }
     }

@@ -218,7 +218,7 @@ pub enum ControlError {
     #[error("the daemon returned a terminal list page that does not follow the previous one")]
     StalledListPage,
     #[cfg(feature = "ui")]
-    #[error("the window could not keep up with workspace changes during a daemon request")]
+    #[error("the window could not keep up with changes while it waited for the background service")]
     WorkspaceObservationOverflow,
     #[cfg(feature = "ui")]
     #[error("the window could not keep up with terminal creations during a daemon request")]

@@ -1111,7 +1111,7 @@ impl Cagents {
         )
         .unwrap_or_else(|_| WorkspaceCard {
             id: card.id,
-            accessible_name: "Workspace card".into(),
+            accessible_name: "Pane".into(),
             width: CardWidth::Fraction(0.5),
         })
     }
