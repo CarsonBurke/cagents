@@ -163,13 +163,16 @@ fn checks_stand_against_it_by_their_last_run() {
             // Run again, and not started yet.
             queued("deploy"),
             run("deploy", "COMPLETED", Some("CANCELLED"), 1),
+            // A run still going hides no failure.
+            run("e2e", "IN_PROGRESS", None, 1),
+            run("e2e", "COMPLETED", Some("FAILURE"), 2),
         ],
     ));
     assert_eq!(read.held, None);
     assert_eq!(
         said(&read.against),
         [
-            "2 checks didn't pass: docs, lint",
+            "3 checks didn't pass: docs, e2e, lint",
             "2 checks are still running: deploy, test"
         ]
     );
