@@ -222,13 +222,16 @@ internal data class OptionsState(
 /** What an agent can start with where it will work, loaded as a sheet asks. */
 internal class StartOptions(
     private val scope: CoroutineScope,
-    private val loadOptions: suspend (project: String, worktree: String?) -> WorkOptions,
+    private val loadOptions: suspend (project: String, worktree: String?, fresh: Boolean) -> WorkOptions,
     private val describe: (Exception) -> String,
 ) {
     private val _state = MutableStateFlow(OptionsState())
     val state: StateFlow<OptionsState> = _state.asStateFlow()
 
     private var loading: Job? = null
+
+    /** Whether what is loaded may be what the computer remembers, as when the connection was lost before it had read its models again. */
+    private var remembered = false
 
     /**
      * Loads what can start in [project], or its [worktree], unless that is
@@ -238,12 +241,15 @@ internal class StartOptions(
      */
     fun load(project: String, worktree: String?, again: Boolean = false) {
         val place = OptionsPlace(project, worktree)
-        if (!again && place == _state.value.place && _state.value.error == null) return
+        if (!again && place == _state.value.place && _state.value.error == null) {
+            if (remembered && loading?.isActive != true) loading = scope.launch { renew(place) }
+            return
+        }
         loading?.cancel()
         _state.update { OptionsState(place, it.options.takeIf { _ -> it.place?.project == project }, loading = true) }
         loading = scope.launch {
             val loaded = try {
-                loadOptions(project, worktree)
+                loadOptions(project, worktree, false)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -251,7 +257,22 @@ internal class StartOptions(
                 return@launch
             }
             _state.value = OptionsState(place, loaded)
+            remembered = true
+            renew(place)
         }
+    }
+
+    /** The computer may have read its models long ago, and reading them takes a while: what it offers stands meanwhile. */
+    private suspend fun renew(place: OptionsPlace) {
+        val renewed = try {
+            loadOptions(place.project, place.worktree, true)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return
+        }
+        _state.value = OptionsState(place, renewed)
+        remembered = false
     }
 
     /** Asks afresh for what was last loaded, whose choices the computer may have changed since. */

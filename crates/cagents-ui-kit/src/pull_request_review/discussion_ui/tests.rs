@@ -1706,10 +1706,23 @@ fn write_comment(state: &mut State, text: &str) {
     );
 }
 
+#[test]
+fn a_kept_comment_goes_on_from_its_end() {
+    let (state, _) = commented("Rename this");
+    let mut restored = ready_unselected();
+    restored.restore_drafts(state.local_drafts(), None);
+    write_comment(&mut restored, ", please");
+    assert_eq!(restored.answer_text().trim_end(), "Rename this, please");
+}
+
 /// What pressing `name` in the comment box asks for, unfenced, if it can be pressed.
 fn press_in_box(state: &State, name: &str) -> Option<Action> {
     let pressed = crate::pull_request_review::tests::press_named(
-        || state.comment_box().expect("a pull request is open"),
+        || {
+            state
+                .comment_box(widget::Id::unique())
+                .expect("a pull request is open")
+        },
         name,
     )?;
     let asked: Vec<_> = pressed
@@ -1765,7 +1778,9 @@ fn a_comment_that_was_not_posted_stays_in_the_box() {
     }));
     assert_eq!(state.discussion.comment.text(), "Reads well.");
     assert!(state.notice.is_none());
-    let texts = crate::pull_request_review::tests::element_texts(state.comment_box().unwrap());
+    let texts = crate::pull_request_review::tests::element_texts(
+        state.comment_box(widget::Id::unique()).unwrap(),
+    );
     assert!(
         texts.contains(&"Not posted. The conversation is locked.".to_owned()),
         "{texts:?}"

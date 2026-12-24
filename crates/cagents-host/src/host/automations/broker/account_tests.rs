@@ -130,7 +130,7 @@ impl Fixture {
     }
 
     fn fire_of(&self, automation: &Automation) -> Firing {
-        let routed = self.handle.route(&self.host, automation.id);
+        let routed = self.handle.route(&self.host, automation.id, None);
         let (claim, _) = self
             .handle
             .claim_manual(
@@ -426,6 +426,69 @@ fn a_new_run_starts_on_an_account_with_room() {
     eventually("the reservations ending", || {
         fixture.host.account_reservations().lock().unwrap().len() == 0
     });
+}
+
+/// One that works through every project's queue starts each item on the
+/// account chosen for the item's project, not on that of its own.
+#[test]
+fn a_run_in_another_project_starts_on_the_account_chosen_for_that() {
+    if isolated("host::automations::broker::account_tests::a_run_in_another_project_starts_on_the_account_chosen_for_that").is_some() {
+        return;
+    }
+    let fixture = Fixture::new("Read the owned fixture");
+    let Accounts { default, other, .. } = &fixture.accounts;
+    let own = &fixture.automation.definition.agent.target.repository;
+    let elsewhere = fixture.root.join("elsewhere");
+    fixture.accounts.edit(|registry| {
+        registry.set_project_default(own, default);
+        registry.set_project_default(&elsewhere, other);
+    });
+    let on = |project: Option<&Path>| {
+        let routed = fixture
+            .handle
+            .route(&fixture.host, fixture.automation.id, project);
+        match &routed.route {
+            AccountRoute::On(on) => on.account.clone(),
+            _ => panic!("an account with room takes the run"),
+        }
+    };
+    assert_eq!(on(None), default.id());
+    assert_eq!(on(Some(&elsewhere)), other.id());
+}
+
+/// What a run says of an account that is out is something the person can do:
+/// only a scheduled automation has a Run now, and a merge can't be repeated.
+#[test]
+fn a_waiting_run_advises_only_what_its_automation_offers() {
+    if isolated("host::automations::broker::account_tests::a_waiting_run_advises_only_what_its_automation_offers").is_some() {
+        return;
+    }
+    let fixture = Fixture::new("Read the owned fixture");
+    let default = &fixture.accounts.default;
+    fixture.accounts.keep(default, UsageStatus::Limited, 1.0);
+    let says = |when: When| {
+        let mut definition = fixture.automation.definition.clone();
+        definition.agent.account = Some(default.id());
+        definition.account_chosen = true;
+        definition.when = when;
+        match agent_execution::continuation::route(&fixture.host, &definition)
+            .unwrap()
+            .route
+        {
+            AccountRoute::Wait { wait, .. } => wait.why,
+            _ => panic!("its account is out"),
+        }
+    };
+    let scope = crate::automations::PromptScope::Project;
+    let scheduled = says(fixture.automation.definition.when.clone());
+    assert!(scheduled.ends_with("then press Run now."), "{scheduled}");
+    let steward = says(When::StewardQueue { scope, at_once: 1 });
+    assert!(
+        steward.contains("press Pause, choose Auto") && steward.ends_with("press Enable."),
+        "{steward}"
+    );
+    let merged = says(When::PullRequestMerged { scope });
+    assert!(!merged.contains("press"), "{merged}");
 }
 
 /// It stays there with room elsewhere, and says how it needn't.
