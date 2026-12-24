@@ -532,6 +532,36 @@ fn a_blocked_worktree_is_kept_with_its_reason() {
 }
 
 #[test]
+fn a_missing_worktree_cagents_can_still_put_back_is_not_to_be_unlocked() {
+    isolated(|fixture| {
+        let id = "6f1c1f0e-3a53-4d0c-9d5e-0d6c3f1b2a4a";
+        let reason = format!("cagents is deleting this worktree ({id})");
+        git(
+            &fixture.root,
+            &[
+                "worktree",
+                "lock",
+                "--reason",
+                &reason,
+                ".worktrees/feature",
+            ],
+        );
+        let records = fixture.root.join(".git/cagents/removals");
+        std::fs::create_dir_all(&records).unwrap();
+        std::fs::write(records.join(id), "damaged").unwrap();
+        std::fs::remove_dir_all(&fixture.worktree).unwrap();
+        let refusal = || review(&fixture.host, USER, &fixture.root, &fixture.worktree).unwrap_err();
+        let error = refusal();
+        assert!(error.contains("still has to finish"), "{error}");
+        assert!(error.contains(&id.replace('-', "")), "{error}");
+        std::fs::remove_file(records.join(id)).unwrap();
+        let error = refusal();
+        assert!(error.starts_with("This worktree is locked"), "{error}");
+        assert!(fixture.registered());
+    });
+}
+
+#[test]
 fn a_worktree_whose_folder_is_gone_loses_only_its_record() {
     isolated(|fixture| {
         std::fs::remove_dir_all(&fixture.worktree).unwrap();

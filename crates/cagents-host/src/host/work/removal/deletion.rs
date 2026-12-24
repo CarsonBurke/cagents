@@ -9,7 +9,7 @@ use std::{
 };
 
 use super::{
-    CancellationToken, ContentError, DISCARDING, abandoned_in, analysis, branch, forget_in,
+    CancellationToken, ContentError, DISCARDING, abandoned_in, analysis, branch, forget_in, restore,
 };
 use crate::{
     host::{
@@ -19,8 +19,8 @@ use crate::{
     },
     repository::{RepositoryService, WorktreeRecord, refuse_nested_worktrees},
     worktree_cleanup::{
-        FencedTarget, WORKTREE_CHANGED, WRITTEN_MEANWHILE, remove_confirmed, running_windows,
-        survey,
+        FencedTarget, Progress, WORKTREE_CHANGED, WRITTEN_MEANWHILE, recover_now, remove_confirmed,
+        running_windows, survey, underway,
     },
     worktree_content::{self, Verdict},
     worktree_deletion::{Confirmed, Content, Deleted, Reply, Review, Session},
@@ -98,8 +98,30 @@ fn locate(
     };
     if folder.is_none() {
         if record.lock.locked {
+            let reason = record.lock.reason.as_deref();
+            // As for a restore, asking again tries again.
+            if reason.is_some_and(|reason| {
+                matches!(
+                    underway(repository, path, reason),
+                    Some(Progress::Unfinished(_) | Progress::Decided(_))
+                )
+            }) {
+                recover_now(repository);
+            }
             return Err(
-                "This worktree is locked. Unlock it with git worktree unlock first.".into(),
+                match restore::progress(repository, path, reason, cancellation)? {
+                    Some(Progress::Running) => restore::right_now(path),
+                    // Unlocked, it could no longer be put back.
+                    Some(Progress::Unfinished(folder)) => {
+                        restore::unfinished(repository, path, &folder, false)
+                    }
+                    Some(Progress::Decided(folder)) => {
+                        restore::unfinished(repository, path, &folder, true)
+                    }
+                    Some(Progress::Abandoned) | None => {
+                        "This worktree is locked. Unlock it with git worktree unlock first.".into()
+                    }
+                },
             );
         }
         refuse_nested_worktrees(path, &records)?;

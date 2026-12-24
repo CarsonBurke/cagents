@@ -84,6 +84,7 @@ impl Fixture {
             admin: Vec::new(),
             made: Made { inode: 0, at: None },
             locks: Vec::new(),
+            within: None,
         };
         let mut removal = Removal::write(&self.common, made, record, UNCHECKED).unwrap();
         removal.keep = true;
@@ -92,6 +93,10 @@ impl Fixture {
 
     /// Has Git make the worktree `made` for an attempt that locks it so.
     fn make(&self, lock: &str) {
+        self.make_at("made", lock);
+    }
+
+    fn make_at(&self, made: &str, lock: &str) {
         self.git(&[
             "worktree",
             "add",
@@ -100,9 +105,26 @@ impl Fixture {
             "--lock",
             "--reason",
             lock,
-            "made",
+            made,
             "main",
         ]);
+    }
+
+    /// Makes a directory that stands for a disk of its own.
+    fn disk(&self) -> PathBuf {
+        let disk = self.repository.join("disk");
+        fs::create_dir(&disk).unwrap();
+        disk
+    }
+
+    /// Runs `test` while only what the disk is mounted on is there.
+    fn while_away(&self, disk: &Path, test: impl FnOnce()) {
+        let elsewhere = self.common.join("elsewhere");
+        fs::rename(disk, &elsewhere).unwrap();
+        fs::create_dir(disk).unwrap();
+        test();
+        fs::remove_dir(disk).unwrap();
+        fs::rename(&elsewhere, disk).unwrap();
     }
 
     /// Ends what a stopped daemon left, and waits until its files are gone.
@@ -121,12 +143,13 @@ impl Fixture {
             (read("notes.txt"), read("kept/ignored.txt")),
             ("new".into(), "mine".into())
         );
+        let worktree = self.worktree.to_str().unwrap();
         assert_eq!(
-            self.git(&["-C", "linked", "status", "--porcelain"]),
+            self.git(&["-C", worktree, "status", "--porcelain"]),
             " M notes.txt\n"
         );
         // Neither lock is in the way of a commit.
-        self.git(&["-C", "linked", "update-ref", "HEAD", "HEAD"]);
+        self.git(&["-C", worktree, "update-ref", "HEAD", "HEAD"]);
         assert!(!self.common.join("worktrees/linked/locked").exists());
         assert!(self.settled());
     }
@@ -271,7 +294,11 @@ fn a_running_removal_is_no_leftover() {
 #[test]
 fn a_folder_that_cannot_be_found_or_put_back_is_not_forgotten() {
     isolated!("a_folder_that_cannot_be_found_or_put_back_is_not_forgotten");
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new();
+    let disk = fixture.disk();
+    fixture.git(&["worktree", "move", "linked", "disk/linked"]);
+    fixture.worktree = disk.join("linked");
+    let fixture = fixture;
     let aside = fixture.interrupted(|removal| removal.set_aside().unwrap());
     let id = fs::read_dir(records(&fixture.common))
         .unwrap()
@@ -283,11 +310,8 @@ fn a_folder_that_cannot_be_found_or_put_back_is_not_forgotten() {
         fixture.git(&["worktree", "prune", "--expire", "now"]);
         assert!(fixture.git(&["worktree", "list"]).contains("linked"));
     };
-    // As when the disk with the worktree isn't mounted yet.
-    let elsewhere = fixture.common.join("elsewhere");
-    fs::rename(&aside, &elsewhere).unwrap();
-    kept();
-    fs::rename(&elsewhere, &aside).unwrap();
+    // The disk with the worktree isn't mounted yet.
+    fixture.while_away(&disk, kept);
     // Someone has made another folder in its place.
     fs::create_dir(&fixture.worktree).unwrap();
     fs::write(fixture.worktree.join("later.txt"), "later").unwrap();
@@ -594,28 +618,24 @@ fn files_stay_unless_the_record_says_that_they_go() {
 fn a_worktree_made_on_a_disk_that_is_away_is_not_forgotten() {
     isolated!("a_worktree_made_on_a_disk_that_is_away_is_not_forgotten");
     let fixture = Fixture::new();
-    let made = fixture.repository.join("made");
-    let elsewhere = fixture.common.join("elsewhere");
+    let disk = fixture.disk();
+    let made = disk.join("made");
     for checked in [false, true] {
         let mut removal = fixture.attempt(&made);
-        fixture.make(removal.reason().trim_end());
+        fixture.make_at("disk/made", removal.reason().trim_end());
         if checked {
             removal.adopt().unwrap();
             removal.take_unused(&made).unwrap();
         }
-        let id = removal.id;
-        let folder = if checked {
-            removal.aside()
-        } else {
-            made.clone()
-        };
+        let (id, aside) = (removal.id, removal.aside());
         drop(removal);
-        fs::rename(&folder, &elsewhere).unwrap();
-        resume(&fixture.common, id).unwrap_err();
-        assert!(fixture.common.join("worktrees/made/locked").exists());
-        fs::rename(&elsewhere, &folder).unwrap();
+        fixture.while_away(&disk, || {
+            resume(&fixture.common, id).unwrap_err();
+            assert!(fixture.common.join("worktrees/made/locked").exists());
+        });
         fixture.recover();
-        assert!(!made.exists() && !fixture.common.join("worktrees/made").exists());
+        assert!(!made.exists() && !aside.exists());
+        assert!(!fixture.common.join("worktrees/made").exists());
     }
 }
 
@@ -682,4 +702,161 @@ fn a_record_stays_while_its_lock_cannot_be_removed() {
     fs::set_permissions(&admin, fs::Permissions::from_mode(0o700)).unwrap();
     resume(&fixture.common, id).unwrap();
     assert!(!admin.join("locked").exists() && fixture.settled());
+}
+
+#[test]
+fn a_folder_deleted_by_hand_is_not_waited_for() {
+    isolated!("a_folder_deleted_by_hand_is_not_waited_for");
+    let fixture = Fixture::new();
+    let mut told_apart = false;
+    let aside = fixture.interrupted(|removal| {
+        removal.set_aside().unwrap();
+        told_apart = removal.record.within.is_some();
+    });
+    if !told_apart {
+        // Without the time a directory was made, a disk may just be away.
+        return;
+    }
+    fs::remove_dir_all(&aside).unwrap();
+    fixture.recover();
+    // What Git keeps of it is left to the person, who can remove it now.
+    assert!(!fixture.common.join("worktrees/linked/locked").exists());
+    assert!(fixture.git(&["worktree", "list"]).contains("linked"));
+    fixture.git(&["worktree", "remove", "linked"]);
+    fixture.assert_gone();
+
+    let made = fixture.repository.join("made");
+    let mut removal = fixture.attempt(&made);
+    fixture.make(removal.reason().trim_end());
+    removal.adopt().unwrap();
+    removal.take_unused(&made).unwrap();
+    fs::remove_dir_all(removal.aside()).unwrap();
+    drop(removal);
+    fixture.recover();
+    assert!(!fixture.common.join("worktrees/made/locked").exists());
+    fixture.git(&["worktree", "remove", "made"]);
+}
+
+#[test]
+fn a_decided_removal_ends_though_its_files_were_deleted_by_hand() {
+    isolated!("a_decided_removal_ends_though_its_files_were_deleted_by_hand");
+    let fixture = Fixture::new();
+    let mut told_apart = false;
+    let aside = fixture.interrupted(|removal| {
+        removal.set_aside().unwrap();
+        removal.decide().unwrap();
+        told_apart = removal.record.within.is_some();
+    });
+    if !told_apart {
+        return;
+    }
+    fs::remove_dir_all(&aside).unwrap();
+    fixture.recover();
+    fixture.assert_gone();
+}
+
+/// What stands in for a rename that replaces nothing where there is none.
+#[test]
+fn a_link_takes_no_name_that_something_has() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().canonicalize().unwrap();
+    let root = Root::open(&path).unwrap();
+    let (from, to) = (OsStr::new("unfinished"), OsStr::new("locked"));
+    fs::write(path.join(from), "ours").unwrap();
+    fs::write(path.join(to), "theirs").unwrap();
+    let error = link_name(&root, from, to).unwrap_err();
+    assert_eq!(error.to_string(), "it has been locked");
+    assert_eq!(fs::read_to_string(path.join(to)).unwrap(), "theirs");
+    fs::remove_file(path.join(to)).unwrap();
+    link_name(&root, from, to).unwrap();
+    fs::remove_file(path.join(from)).unwrap();
+    assert_eq!(fs::read_to_string(path.join(to)).unwrap(), "ours");
+}
+
+#[test]
+fn a_file_system_without_a_call_is_told_from_one_that_fails() {
+    for code in [libc::EINVAL, libc::ENOSYS, libc::EOPNOTSUPP] {
+        assert!(synced(Err(io::Error::from_raw_os_error(code))).is_ok());
+    }
+    for code in [libc::EIO, libc::ENOSPC] {
+        assert!(synced(Err(io::Error::from_raw_os_error(code))).is_err());
+    }
+}
+
+#[test]
+fn a_folder_is_only_where_it_was_seen() {
+    use Whereabouts::{Kept, Moved, Unknown};
+    let looks = [Some(true), Some(false), None];
+    let told = looks.map(|at_place| looks.map(|at_hidden| whereabouts(at_place, at_hidden)));
+    assert_eq!(
+        told,
+        [
+            [Unknown, Kept, Unknown],
+            [Moved, Unknown, Unknown],
+            [Unknown, Unknown, Unknown],
+        ]
+    );
+}
+
+#[test]
+fn a_folder_that_may_have_been_taken_away_keeps_its_record() {
+    isolated!("a_folder_that_may_have_been_taken_away_keeps_its_record");
+    let mut fixture = Fixture::new();
+    let disk = fixture.disk();
+    fixture.git(&["worktree", "move", "linked", "disk/linked"]);
+    fixture.worktree = disk.join("linked");
+    let allow = |mode| fs::set_permissions(&disk, fs::Permissions::from_mode(mode)).unwrap();
+    let mark = fixture.common.join("worktrees/linked/locked");
+    let mut id = None;
+    fixture.interrupted(|removal| {
+        id = Some(removal.id);
+        // Neither the rename nor a look at either place gets through.
+        allow(0);
+        let error = removal.set_aside().unwrap_err();
+        assert!(error.contains("It isn't certain"), "{error}");
+        assert!(error.contains(removal.aside().to_str().unwrap()), "{error}");
+        assert!(removal.keep && mark.exists());
+    });
+    let id = id.unwrap();
+    resume(&fixture.common, id).unwrap_err();
+    assert!(mark.exists() && records(&fixture.common).join(id.to_string()).exists());
+    allow(0o700);
+    resume(&fixture.common, id).unwrap();
+    fixture.assert_whole();
+}
+
+#[test]
+fn a_lock_that_cannot_be_read_is_not_taken_for_none() {
+    isolated!("a_lock_that_cannot_be_read_is_not_taken_for_none");
+    let fixture = Fixture::new();
+    let made = fixture.repository.join("made");
+    let removal = fixture.attempt(&made);
+    fixture.make(removal.reason().trim_end());
+    let id = removal.id;
+    drop(removal);
+    let mark = fixture.common.join("worktrees/made/locked");
+    fs::set_permissions(&mark, fs::Permissions::from_mode(0)).unwrap();
+    resume(&fixture.common, id).unwrap_err();
+    assert!(made.exists() && records(&fixture.common).join(id.to_string()).exists());
+    fs::set_permissions(&mark, fs::Permissions::from_mode(0o600)).unwrap();
+    fixture.recover();
+    assert!(!made.exists() && !mark.exists());
+}
+
+#[test]
+fn a_decided_removal_is_told_from_one_that_is_undone() {
+    isolated!("a_decided_removal_is_told_from_one_that_is_undone");
+    let fixture = Fixture::new();
+    let mut reason = String::new();
+    let aside = fixture.interrupted(|removal| {
+        removal.set_aside().unwrap();
+        removal.decide().unwrap();
+        reason = removal.reason();
+    });
+    assert_eq!(
+        underway(&fixture.repository, &fixture.worktree, &reason),
+        Some(Progress::Decided(aside))
+    );
+    fixture.recover();
+    fixture.assert_gone();
 }
