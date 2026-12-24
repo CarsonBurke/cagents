@@ -576,12 +576,16 @@ mod tests {
         }
     }
     fn within(store: &Store, query: &str, from: Start, bytes: usize) -> Found {
+        unhurried(store, &request(query, from), bytes)
+    }
+    /// An answer that no slow machine cuts short.
+    fn unhurried(store: &Store, request: &Request, bytes: usize) -> Found {
         store
             .reader()
             .read(|db| {
                 super::find(
                     db,
-                    &request(query, from),
+                    request,
                     Budget {
                         bytes,
                         until: Instant::now() + Duration::from_secs(60),
@@ -882,23 +886,20 @@ mod tests {
         // it is written.
         let quoted = within(&store, r#""the linker""#, Start::Newest, ANSWER_BYTES);
         assert_eq!(quoted.matches.len(), 0, "the quotes are part of it");
-        let asked = store
-            .reader()
-            .find(&Request {
-                query: r#""the linker" memory"#.into(),
-                words: true,
-                ..request("", Start::Newest)
-            })
-            .unwrap();
+        let asked = within(
+            &store,
+            r#""the linker" memory"#,
+            Start::Newest,
+            ANSWER_BYTES,
+        );
+        assert!(asked.words && asked.done);
         assert_eq!(ids(&asked), [("order", 0)]);
-        let phrase = store
-            .reader()
-            .find(&Request {
-                words: false,
-                ..request("linker memory", Start::Newest)
-            })
-            .unwrap();
-        assert!(phrase.matches.is_empty() && !phrase.words);
+        let phrase = Request {
+            words: false,
+            ..request("linker memory", Start::Newest)
+        };
+        let phrase = unhurried(&store, &phrase, ANSWER_BYTES);
+        assert!(phrase.done && phrase.matches.is_empty() && !phrase.words);
     }
 
     #[test]
