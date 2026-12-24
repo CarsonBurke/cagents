@@ -481,6 +481,65 @@ fn trust_leaves_codexs_permission_mode_as_it_was() {
     assert_eq!(modes(false), []);
 }
 
+/// A draft shows the modes the start then sends, or, where the person answered
+/// Codex and it sends none, the ones Codex goes by.
+#[test]
+fn a_draft_is_told_the_modes_its_start_sends() {
+    let fixture = Fixture::new();
+    fixture.write("worktree/src/main.rs", "");
+    let system = fixture.path("etc");
+    let recipe = fixture.recipe("worktree/src", &[]);
+    let place = fixture.place("worktree/src").unwrap();
+    let previews = || codex_starts_in(&recipe, &system);
+    let sent = |trusted| codex::modes(&recipe, &place, trusted, &system);
+    for settings in [
+        "",
+        "approval_policy = 'never'",
+        "sandbox_mode = 'workspace-write'",
+        "profile = 'fast'",
+        "sandbox_mode = ",
+    ] {
+        fixture.write("home/.codex/config.toml", settings);
+        assert_eq!(previews(), sent(true), "{settings:?}");
+        assert_eq!(previews(), sent(false), "{settings:?}");
+    }
+    let answer = |directory: &str, level: &str| {
+        format!(
+            "[projects.{:?}]\ntrust_level = {level:?}\n",
+            fixture.path(directory)
+        )
+    };
+    let modes =
+        |sandbox, approval| BTreeMap::from([("sandbox", sandbox), ("approvalPolicy", approval)]);
+    for (level, approval) in [("trusted", "on-request"), ("untrusted", "untrusted")] {
+        for directory in ["worktree/src", "project"] {
+            fixture.write("home/.codex/config.toml", &answer(directory, level));
+            assert_eq!(
+                previews(),
+                modes("workspace-write", approval),
+                "{directory}"
+            );
+        }
+    }
+    // Codex doesn't look here, and is told not to trust the project.
+    fixture.write("home/.codex/config.toml", &answer("worktree", "trusted"));
+    assert_eq!(previews(), modes("read-only", "on-request"));
+    // Two answers that differ leave it to Codex.
+    fixture.write("home/.codex/config.toml", &answer("project", "trusted"));
+    fixture.write("etc/config.toml", &answer("project", "untrusted"));
+    assert_eq!(previews(), BTreeMap::new());
+    fixture.write("etc/config.toml", "");
+    // A project may choose its own once it is trusted.
+    fixture.write(
+        "worktree/.codex/config.toml",
+        "sandbox_mode = 'danger-full-access'",
+    );
+    assert_eq!(
+        previews(),
+        BTreeMap::from([("approvalPolicy", "on-request")])
+    );
+}
+
 /// Linux refuses to start a program with an option of 128 KiB.
 #[test]
 fn a_project_cannot_make_a_launch_too_large_to_start() {
