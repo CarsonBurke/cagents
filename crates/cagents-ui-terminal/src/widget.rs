@@ -1545,17 +1545,21 @@ impl WidgetState {
     /// first.
     ///
     /// Deltas add. A newer absolute destination discards everything before it,
-    /// since nothing in between was ever presented. A delta after an absolute
-    /// destination cannot be folded at all, because only the terminal knows
-    /// which row that destination clamped to, so the pair is sent in order
-    /// rather than guessed at.
+    /// since nothing in between was ever presented. A delta after another kind
+    /// of move cannot be folded at all, because only the terminal knows which
+    /// row that move ends at, so the pair is sent in order rather than guessed
+    /// at.
     fn owe_scroll(&mut self, next: ViewportScroll) -> Option<ViewportScroll> {
         match (self.owed_scroll, next) {
             (Some(ViewportScroll::Lines(owed)), ViewportScroll::Lines(delta)) => {
                 self.owed_scroll = Some(ViewportScroll::Lines(owed.saturating_add(delta)));
                 None
             }
-            (owed, ViewportScroll::Lines(_)) => {
+            (Some(ViewportScroll::Prompts(owed)), ViewportScroll::Prompts(delta)) => {
+                self.owed_scroll = Some(ViewportScroll::Prompts(owed.saturating_add(delta)));
+                None
+            }
+            (owed, ViewportScroll::Lines(_) | ViewportScroll::Prompts(_)) => {
                 self.owed_scroll = Some(next);
                 owed
             }
@@ -4561,6 +4565,8 @@ fn map_iced_button(button: IcedMouseButton) -> MouseButton {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ViewportScroll {
     Lines(isize),
+    /// By this many shell prompts.
+    Prompts(isize),
     Row(u64),
     Top,
     Bottom,
@@ -4570,6 +4576,7 @@ impl ViewportScroll {
     fn apply(self, handle: &TerminalSurface) -> Result<(), TerminalSendError> {
         match self {
             Self::Lines(delta) => handle.scroll_lines(delta),
+            Self::Prompts(delta) => handle.scroll_prompts(delta),
             Self::Row(row) => handle.scroll_to_row(row),
             Self::Top => handle.scroll_to_top(),
             Self::Bottom => handle.scroll_to_bottom(),
@@ -4613,15 +4620,25 @@ enum WheelEffect {
 /// any.
 ///
 /// A page step keeps one row of overlap so the eye can stitch the two screens
-/// together, the way a pager's own paging does. Any modifier beyond shift
-/// belongs to the child: those are chords applications bind themselves.
+/// together, the way a pager's own paging does. With Ctrl as well, the page
+/// keys go from one shell prompt to the next. Any further modifier belongs to
+/// the child: those are chords applications bind themselves.
 fn viewport_scroll(
     key: &keyboard::Key,
     modifiers: keyboard::Modifiers,
     rows: u16,
 ) -> Option<ViewportScroll> {
-    if !modifiers.shift() || modifiers.control() || modifiers.alt() || modifiers.logo() {
+    if !modifiers.shift() || modifiers.alt() || modifiers.logo() {
         return None;
+    }
+    if modifiers.control() {
+        return match key.as_ref() {
+            keyboard::Key::Named(keyboard::key::Named::PageUp) => Some(ViewportScroll::Prompts(-1)),
+            keyboard::Key::Named(keyboard::key::Named::PageDown) => {
+                Some(ViewportScroll::Prompts(1))
+            }
+            _ => None,
+        };
     }
     let page = rows.saturating_sub(1).max(1) as isize;
     match key.as_ref() {

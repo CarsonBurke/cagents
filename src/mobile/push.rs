@@ -28,8 +28,8 @@ const BASE64: base64::engine::GeneralPurpose = base64::engine::general_purpose::
 /// The longest endpoint accepted. FCM's are about 200 bytes.
 pub const MAX_ENDPOINT: usize = 1024;
 const MAX_FILE: u64 = 64 * 1024;
-/// Phones one computer wakes at most; registering another replaces the
-/// oldest.
+/// Phones one computer wakes at most; registering another replaces those
+/// no longer paired, or else the oldest.
 const MAX_PHONES: usize = 8;
 
 /// One phone's push registration.
@@ -55,9 +55,10 @@ impl Enrolment {
     }
 }
 
-/// Every phone registered for wakes.
+/// Every phone registered for wakes. A newer cagents may have saved more, as
+/// before going back to this one, which leaves these phones to be woken still.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Enrolments {
     pub phones: Vec<Enrolment>,
 }
@@ -236,6 +237,11 @@ pub fn enrol(
     };
     Enrolments::update(path, |enrolments| {
         enrolments.phones.retain(|other| other.phone != phone);
+        if enrolments.phones.len() >= MAX_PHONES {
+            enrolments
+                .phones
+                .retain(|other| still_paired(keys, other) != Ok(false));
+        }
         if enrolments.phones.len() >= MAX_PHONES {
             enrolments.phones.remove(0);
         }

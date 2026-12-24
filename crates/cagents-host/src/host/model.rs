@@ -64,6 +64,7 @@ pub(super) mod floor;
 pub(super) use execution::{
     AuthorityError, ExecutionError, ResidentRelease, Retained, same_authenticated_terminal,
 };
+mod late_sync;
 mod limit_waits;
 mod lineage;
 mod mailbox;
@@ -72,6 +73,7 @@ pub(super) use execution::{
     AgentRunUpdateRisk, Cause, EARLIER_MESSAGES, HeldRun, RESUMED_SIGN_IN_KEY, Selection,
     UNVERIFIED_BEHIND, UpdateSuspension,
 };
+pub(in crate::host) use late_sync::LateSync;
 pub(super) use limit_waits::{AutomationWait, KeptSettings, LimitWait, WaitPhase, WaitsFor};
 pub(super) use mailbox::{ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff};
 pub(crate) use mailbox::{DeliveredFrames, MailPosted};
@@ -159,10 +161,11 @@ const DIRECTORY_MODE: u32 = 0o700;
 const FILE_MODE: u32 = 0o600;
 
 /// A registry locked, with its write turn, to be written under the host
-/// mutex. Unlocking it gives the turn back.
+/// mutex. Unlocking it gives the turn back, then syncs what was written.
 pub(in crate::host) struct HostWrites<'a> {
-    registry: std::sync::MutexGuard<'a, Registry>,
+    // Given back before the registry is unlocked and synced.
     _turn: super::lock::TakenTurn,
+    registry: LateSync<'a>,
 }
 
 impl std::ops::Deref for HostWrites<'_> {
@@ -282,6 +285,8 @@ pub(super) enum Pause {
     MailboxRead,
     BeforeCommit,
     AfterCommit,
+    BeforeSync,
+    BeforeCheckpoint,
     BeforeCompactionDelete,
 }
 
@@ -357,6 +362,11 @@ pub(crate) struct Registry {
     /// Shared by every connection opened from this one; see
     /// [`super::lock::WriteTurn`].
     write_turn: std::sync::Arc<super::lock::WriteTurn>,
+    /// What [`LateSync`] has yet to bring to the disk.
+    unsynced: std::sync::Arc<late_sync::Unsynced>,
+    /// Whether the daemon is closing its providers to exit, which is why a
+    /// turn cancelled from then on ended.
+    stopping: bool,
 }
 
 /// An edit's precondition refusal survives the transaction boundary, while
@@ -481,12 +491,14 @@ impl Registry {
             db,
             path: path.to_owned(),
             reserved_terminal_ids: Default::default(),
+            stopping: false,
             provisional_channels: Default::default(),
             concurrency: std::sync::Arc::new(crate::agent_execution::concurrency::Setting::fixed(
                 Default::default(),
             )),
             mail_posted: Default::default(),
             write_turn: super::lock::WriteTurn::for_database(path),
+            unsynced: std::sync::Arc::new(late_sync::Unsynced::new(path)),
         }
     }
 
@@ -584,11 +596,17 @@ impl Registry {
     pub(in crate::host) fn lock_for_host_writes(
         registry: &std::sync::Mutex<Self>,
     ) -> HostWrites<'_> {
-        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let registry = Self::lock_syncing_late(registry);
         HostWrites {
             _turn: registry.take_write_turn(),
             registry,
         }
+    }
+
+    /// Locks `registry` for writes that lock the host themselves; see
+    /// [`LateSync`].
+    pub(in crate::host) fn lock_syncing_late(registry: &std::sync::Mutex<Self>) -> LateSync<'_> {
+        LateSync::new(registry.lock().unwrap_or_else(|p| p.into_inner()))
     }
 
     /// This database's write turn, for a test that writes the host's own
@@ -715,7 +733,21 @@ impl Registry {
         &self,
         id: crate::model::TerminalId,
     ) -> Result<Option<ChannelId>, String> {
-        let Some(card) = views::store::chat_pane(&self.db, id)? else {
+        self.title_channel(views::store::chat_pane(&self.db, id)?)
+    }
+
+    pub(crate) fn title_channel_for_terminal(
+        &self,
+        id: crate::model::TerminalId,
+    ) -> Result<Option<ChannelId>, String> {
+        self.title_channel(views::store::terminal_pane(&self.db, id)?)
+    }
+
+    fn title_channel(
+        &self,
+        card: Option<crate::model::CardId>,
+    ) -> Result<Option<ChannelId>, String> {
+        let Some(card) = card else {
             return Ok(None);
         };
         match views::store::owner(&self.db, card)? {
@@ -1384,7 +1416,7 @@ impl Registry {
                         .into());
                 }
                 let view = views::read(&transaction, &crate::workspace_model::views::Scope::Channel(*id))?;
-                if view.revision != *expected_revision || view.primary_chat() != Some(*card) {
+                if view.revision != *expected_revision || !view.may_name_channel(*card) {
                     return Err(
                         "The channel's primary conversation changed; title suggestion refused"
                             .to_owned()

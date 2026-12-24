@@ -79,14 +79,14 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import dev.cagents.mobile.client.MergeQuestion
+import dev.cagents.mobile.client.RequestFailed
 import dev.cagents.mobile.client.RowMark
 import dev.cagents.mobile.client.RowState
 import dev.cagents.mobile.client.WorkFile
 import dev.cagents.mobile.client.WorkReading
-import dev.cagents.mobile.client.MergeQuestion
 import dev.cagents.mobile.client.WorkStep
 import dev.cagents.mobile.client.WorkSteps
-import dev.cagents.mobile.client.RequestFailed
 import dev.cagents.mobile.client.allowToMerge
 import dev.cagents.mobile.client.askAboutMerge
 import dev.cagents.mobile.client.committedCount
@@ -329,7 +329,7 @@ fun WorkItemScreen(
     val project = remember(work, item) { work.work?.projects?.firstOrNull { it.id == item?.project }?.name }
     val scroll = TopAppBarDefaults.pinnedScrollBehavior()
     val computer by vm.name.collectAsStateWithLifecycle()
-    val among by vm.among.collectAsStateWithLifecycle()
+    val among = vm.tellingApart(project)
     val sessions = remember(agents, item?.sessions) { agents?.tree?.sessions.orEmpty().filter { it.id in item?.sessions.orEmpty() } }
     if (publishes) {
         StepSheet(
@@ -368,7 +368,9 @@ fun WorkItemScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
-                                among?.let { OnComputer(it, onChoose = null) }
+                                among?.let {
+                                    Text(it, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
                             }
                         },
                         actions = {
@@ -681,7 +683,7 @@ private fun LazyListScope.problems(item: WorkItem, page: PullRequestPage?, onOpe
             item(key = "failed more", contentType = "problem") { ProblemRow("${count((failed.size - FAILED_SHOWN).toLong(), "more check")} failed") }
         }
     }
-    if (item.unpushed) {
+    if (item.unpushed && !(open && item.stepSaysUnpushed)) {
         item(key = "unpushed") { Quiet("The computer has commits this pull request lacks. They are shown here too.") }
     }
 }

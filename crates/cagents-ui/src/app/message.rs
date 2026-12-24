@@ -14,6 +14,17 @@ pub enum Message {
         card: CardId,
         collapsed: bool,
     },
+    /// A diff pane's header steps to the file after (`forward`) or before
+    /// its own among the changes it belongs to.
+    ReviewStepFile {
+        card: CardId,
+        forward: bool,
+    },
+    /// A diff pane's header stages or unstages its file and goes on to the
+    /// next one.
+    ReviewFinishFile {
+        card: CardId,
+    },
     ReviewFilePanelResize {
         card: CardId,
         width: f32,
@@ -255,6 +266,12 @@ pub enum Message {
     /// The person chose this pane: its tab, its row, a command or a link
     /// to it. See [`Cagents::placement_anchor`].
     FocusCard(CardId),
+    /// The person opened this pane with a key pressed in `list`, which keeps
+    /// the keyboard if all of it is still in view beside what it opened.
+    ShowBeside {
+        card: CardId,
+        list: CardId,
+    },
     /// A pane's own widget took the keyboard, which a hover handoff does
     /// too, so this focuses the pane without choosing it.
     PaneWidgetFocused(CardId),
@@ -428,6 +445,9 @@ pub enum Message {
     /// Reconcile the repositories whose background loads finished since the
     /// last reconciliation; see [`Cagents::defer_repository_reconciliation`].
     RepositoryReconciliationDue,
+    /// Run the full projection the background arrivals before this share;
+    /// see [`projection_state::SharedProjection`].
+    SharedProjectionDue,
     WorkspaceSwitcherSelected {
         since: Instant,
         index: usize,
@@ -501,12 +521,14 @@ pub enum Message {
         token: Option<String>,
     },
     OpenBrowserFromPage(Url),
-    /// Shows the window the page in pane `opener` opened, at its address.
+    /// Opens what the page in pane `opener` asked for beside it: the window
+    /// it has open at that address, or a pane that opens the address afresh.
     #[cfg(target_os = "linux")]
     OpenPageWindow {
         opener: CardId,
         url: Url,
-        window: crate::browser::PageWindow,
+        background: bool,
+        window: Option<crate::browser::PageWindow>,
     },
     /// The page in this pane closed itself, as a sign-in's window does.
     #[cfg(target_os = "linux")]
@@ -563,6 +585,9 @@ pub enum Message {
     BrowserForward(CardId),
     #[cfg(target_os = "linux")]
     BrowserReload(CardId),
+    /// Reloads from the page's servers rather than the cache.
+    #[cfg(target_os = "linux")]
+    BrowserReloadPastCache(CardId),
     #[cfg(target_os = "linux")]
     BrowserStop(CardId),
     #[cfg(target_os = "linux")]
@@ -607,7 +632,12 @@ pub enum Message {
         update: crate::browser::DownloadUpdate,
     },
     #[cfg(target_os = "linux")]
-    BrowserDocumentOpened(Result<(), String>),
+    /// A download or a browser pane's PDF opened in its application: the
+    /// file's name, and what the opener reported.
+    BrowserDocumentOpened {
+        name: String,
+        result: Result<file_manager::Opened, String>,
+    },
     #[cfg(target_os = "linux")]
     /// Which of the pane's own controls has the keyboard now.
     BrowserTyping {
@@ -627,6 +657,8 @@ pub enum Message {
         message: String,
     },
     ClipboardReadFailed,
+    /// The mouse's back or forward button, for the editor in front.
+    Travel(repository_widget::Travel),
     #[cfg(target_os = "linux")]
     ClipboardRead {
         card: CardId,

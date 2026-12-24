@@ -50,6 +50,10 @@ impl Cagents {
             // the reconciliation's own message came first.
             settled.push(self.update(Message::RepositoryReconciliationDue));
         }
+        if self.shared_projection.due_before(&message) {
+            // As above: the message finds the workspace already projected.
+            settled.push(self.update(Message::SharedProjectionDue));
+        }
         match self.hold(message) {
             ControlFlow::Continue(message) => {
                 ControlFlow::Continue((message, Task::batch(settled)))
@@ -302,6 +306,7 @@ impl Cagents {
                 | Message::InspectorSidebar(_, _)
                 | Message::FoldInProgress { .. }
                 | Message::FocusCard(_)
+                | Message::ShowBeside { .. }
                 | Message::PaneWidgetFocused(_)
                 | Message::TerminalReviewMode { .. }
                 | Message::FocusAdjacent(_)
@@ -576,8 +581,11 @@ impl Cagents {
             }
             Message::ExternalUrlOpened(result) => {
                 match result {
-                    Ok(file_manager::Opened::WithApplication | file_manager::Opened::ShownInFolder) => {
+                    Ok(file_manager::Opened::WithApplication) => {
                         self.status = Some(TransientNotice::success(Raised::Asked, "Opened in the system browser"));
+                    }
+                    Ok(file_manager::Opened::ShownInFolder(held)) => {
+                        self.status = Some(TransientNotice::warning(Raised::Asked, held.notice("This file")));
                     }
                     // The person closed the desktop's chooser: nothing to report.
                     Ok(file_manager::Opened::Dismissed) => {}
@@ -594,12 +602,16 @@ impl Cagents {
             #[cfg(target_os = "linux")]
             Message::BrowserFallbackOpened { result, reason } => {
                 self.status = Some(match result {
-                    Ok(file_manager::Opened::WithApplication | file_manager::Opened::ShownInFolder) => {
+                    Ok(file_manager::Opened::WithApplication) => {
                         TransientNotice::warning(
                             Raised::Asked,
                             "Opened in your system browser because the integrated browser wasn't available",
                         )
                         .with_details(reason.to_string())
+                    }
+                    Ok(file_manager::Opened::ShownInFolder(held)) => {
+                        TransientNotice::warning(Raised::Asked, held.notice("This file"))
+                            .with_details(reason.to_string())
                     }
                     // The chooser the person closed came from the fallback,
                     // so the notice still says why it appeared, without
@@ -949,6 +961,7 @@ impl Cagents {
                 self.handle_pull_request_review(card, action)
             }
             Message::Repository(RepositoryAction::ToggleTabFocus { .. }) => self.toggle_tab_focus(),
+            Message::Travel(travel) => self.travel(travel),
             Message::Repository(RepositoryAction::ZoomFont { card, delta }) => {
                 self.dispatch(Message::ZoomFont {
                     card,
@@ -1067,6 +1080,10 @@ impl Cagents {
                 // card, even if no view has observed its acknowledgment yet.
                 self.set_terminal_review_owner(None);
                 self.choose_workspace_card(id)
+            }
+            Message::ShowBeside { card, list } => {
+                self.set_terminal_review_owner(None);
+                self.show_beside(card, list)
             }
             Message::PaneWidgetFocused(id) => {
                 self.set_terminal_review_owner(None);
@@ -2050,6 +2067,13 @@ impl Cagents {
                 Task::none()
             }
             Message::RepositoryReconciliationDue => self.reconcile_pending_repositories(),
+            Message::SharedProjectionDue => {
+                projection = Projection::Unchanged;
+                if let Some(owed) = self.shared_projection.take() {
+                    self.owe_projection(owed);
+                }
+                Task::none()
+            }
             Message::ReportedTitleSaveDue => {
                 self.reported_title_save.scheduled = false;
                 if !self.reported_title_save.cards.is_empty() || self.reported_title_save.scroll {
@@ -2172,8 +2196,16 @@ impl Cagents {
             Message::OpenPageWindow {
                 opener,
                 url,
+                background,
                 window,
-            } => self.add_browser_pane(url, Some((opener, window))),
+            } => {
+                let page = super::pane_startup::OpenedByPage {
+                    opener,
+                    background,
+                    window,
+                };
+                self.add_browser_pane(url, Some(page))
+            }
             #[cfg(target_os = "linux")]
             Message::PageClosed(card) => self.page_closed(card),
             Message::OpenBrowserInSystem(card) => self.open_browser_in_system(card),
@@ -2221,13 +2253,8 @@ impl Cagents {
             } => {
                 match result {
                     Ok(file_manager::Opened::WithApplication | file_manager::Opened::Dismissed) => {}
-                    Ok(file_manager::Opened::ShownInFolder) => self.report_file_open(
-                        in_dialog,
-                        TransientNotice::warning(Raised::Asked, format!(
-                            "{name} can run as a program, so it is shown in your file \
-                             manager instead of opened"
-                        )),
-                    ),
+                    Ok(file_manager::Opened::ShownInFolder(held)) => self
+                        .report_file_open(in_dialog, TransientNotice::warning(Raised::Asked, held.notice(&name))),
                     Err(error) => self.report_file_open(
                         in_dialog,
                         TransientNotice::failure(
@@ -2276,14 +2303,21 @@ impl Cagents {
                 self.browser_toolbar_action(card, task)
             }
             #[cfg(target_os = "linux")]
-            Message::BrowserReload(card) => {
+            Message::BrowserReload(card) | Message::BrowserReloadPastCache(card) => {
+                let past_cache = matches!(message, Message::BrowserReloadPastCache(_));
                 if self.browser_input_waits_for_workspace(card) && self.refuse_workspace_write() {
                     return Task::none();
                 }
                 let task = self.person_load(
                     card,
                     crate::browser::DocumentArrival::Reload,
-                    |handle| handle.reload(),
+                    |handle| {
+                        if past_cache {
+                            handle.reload_past_cache()
+                        } else {
+                            handle.reload()
+                        }
+                    },
                     |handle| handle.reload_fresh(),
                 );
                 self.browser_toolbar_action(card, task)
@@ -2328,7 +2362,7 @@ impl Cagents {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) {
                     browser.typing = control;
                 }
-                Task::none()
+                self.focus_browser_pdf(card)
             }
             #[cfg(target_os = "linux")]
             Message::BrowserDocument(card, action) => self.update_browser_document(card, action),
@@ -2339,13 +2373,19 @@ impl Cagents {
                 self.browser_download_updated(id, update)
             }
             #[cfg(target_os = "linux")]
-            Message::BrowserDocumentOpened(result) => {
-                if let Err(error) = result {
-                    self.status = Some(TransientNotice::failure(
-                        Raised::Asked,
-                        "Couldn't open that file in its default app.",
-                        error,
-                    ));
+            Message::BrowserDocumentOpened { name, result } => {
+                match result {
+                    Ok(file_manager::Opened::WithApplication | file_manager::Opened::Dismissed) => {}
+                    Ok(file_manager::Opened::ShownInFolder(held)) => {
+                        self.status = Some(TransientNotice::warning(Raised::Asked, held.notice(&name)));
+                    }
+                    Err(error) => {
+                        self.status = Some(TransientNotice::failure(
+                            Raised::Asked,
+                            "Couldn't open that file in its default app.",
+                            error,
+                        ));
+                    }
                 }
                 Task::none()
             }
@@ -2384,7 +2424,8 @@ impl Cagents {
                             navigate,
                             iced::runtime::task::effect(iced::runtime::Action::widget(
                                 iced::advanced::widget::operation::focusable::unfocus(),
-                            )),
+                            ))
+                            .chain(self.focus_browser_pdf(card)),
                         ])
                     }
                     Err(_) => {
@@ -2912,6 +2953,13 @@ impl Cagents {
             Message::AgentAsked { card, ask, workers } => {
                 self.put_in_agents_chat(card, *ask, &workers)
             }
+            Message::ReviewStepFile { card, forward } => {
+                if self.modal_is_open() {
+                    return Task::none();
+                }
+                self.step_review_file(card, forward)
+            }
+            Message::ReviewFinishFile { card } => self.finish_review_file(card),
             Message::ReviewFilePanelToggle { card, collapsed } => {
                 if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
                     pane.file_panel_collapsed = Some(collapsed);
@@ -3239,9 +3287,14 @@ impl Cagents {
                 // while it is away, they wait for it and look again now and
                 // then.
                 let rejoin = self.terminal_daemon_health_changed(answered_again);
-                // And the closed panes' terminals it still owes a release.
+                // And the closed panes' terminals it still owes a release, and
+                // the saved ones it couldn't be asked about.
                 let rejoin = if answered_again {
-                    Task::batch([rejoin, self.release_owed_terminals()])
+                    Task::batch([
+                        rejoin,
+                        self.release_owed_terminals(),
+                        self.recheck_unavailable_saved_terminals(),
+                    ])
                 } else {
                     rejoin
                 };
@@ -3520,6 +3573,7 @@ impl Cagents {
         let UpdateEntry {
             channel_cleanup_paused,
             notice_control,
+            shares_projection,
             timed,
             settled_projection,
             #[cfg(any(test, feature = "development"))]
@@ -3559,9 +3613,15 @@ impl Cagents {
             projection = Projection::Full;
             camera_only = false;
         }
+        // A save, or a replica snapshot, reads what this update projects.
+        let shared = shares_projection
+            && projection == Projection::Full
+            && !(camera_only || save_view || model_update || settings_due || advanced || resumed);
         let _projection_trace = crate::ui_trace::projection(
             if camera_only && projection == Projection::Full {
                 "Camera"
+            } else if shared {
+                "Shared"
             } else {
                 projection.name()
             },
@@ -3629,6 +3689,14 @@ impl Cagents {
             // that releases a pane, so its worktree protection is kept.
             Projection::Full if camera_only => {
                 projection_stage!("worktree_protections", self.sync_worktree_protections())
+            }
+            Projection::Full if shared => {
+                let notices = projection_stage!("notice_popup", self.reconcile_notice_popup());
+                let due = self.shared_projection.owe(OwedProjection {
+                    reconcile_row_selection,
+                    ..OwedProjection::full()
+                });
+                Task::batch([notices, due])
             }
             Projection::Full => {
                 #[cfg(test)]

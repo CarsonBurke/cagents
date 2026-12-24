@@ -890,6 +890,9 @@ pub struct Unfinished {
     /// has a mark and a word of its own, from the row's
     /// [`AttentionSummary`].
     pub words: Option<Arc<str>>,
+    /// The words of a chat that has no usage left, which the row says beside
+    /// that mark whatever else its chats left.
+    limit: Option<Arc<str>>,
     /// What its tooltip and accessible name say.
     pub described: Arc<str>,
     /// The failures and limits `described` tells of, which a count beside it
@@ -940,11 +943,16 @@ impl Unfinished {
         if more != 0 {
             described.push_str(&format!("; and {more} more"));
         }
-        Some(Self {
-            words: facts
+        let said = |limit: bool| {
+            facts
                 .iter()
-                .find(|(failure, _)| failure.is_none())
-                .map(|(_, fact)| fact.words.as_str().into()),
+                .filter(|(failure, _)| failure.is_none())
+                .find(|(_, fact)| !limit || fact.kind == OUT_OF_USAGE)
+                .map(|(_, fact)| fact.words.as_str().into())
+        };
+        Some(Self {
+            words: said(false),
+            limit: said(true),
             described: described.into(),
             settles: facts.iter().any(|(_, fact)| can_be_settled(fact)),
             counted,
@@ -954,14 +962,15 @@ impl Unfinished {
     /// The words a row with `attention` shows. Whatever asks for the user or
     /// is going on there is what the row shows instead.
     fn shown(this: Option<&Self>, attention: AttentionSummary) -> Option<&str> {
-        this.filter(|left| match attention.state() {
-            None | Some(AttentionState::Unread | AttentionState::Background) => true,
+        this.and_then(|left| match attention.state() {
+            None | Some(AttentionState::Unread | AttentionState::Background) => {
+                left.words.as_deref()
+            }
             // The mark speaks for the limit, so no other stop's words may
             // stand beside it.
-            Some(AttentionState::Limited) => !left.settles,
-            _ => false,
+            Some(AttentionState::Limited) => left.limit.as_deref(),
+            _ => None,
         })
-        .and_then(|left| left.words.as_deref())
     }
 
     /// `attention` in words, without what [`Self::described`] says more of
@@ -1839,6 +1848,14 @@ pub struct SidebarEditor {
     pub id: String,
     pub name: String,
     pub icon: String,
+}
+
+impl SidebarEditor {
+    /// How a menu offers the editor among other commands, where its name
+    /// alone wouldn't say what choosing it does.
+    pub fn open_label(&self) -> String {
+        format!("Open in {}", self.name)
+    }
 }
 
 /// Worktree presentation data derived from a worktree record and its optional
@@ -3050,7 +3067,7 @@ use source_control_model::*;
 #[allow(unused_imports)]
 pub use source_control_model::{
     BranchChangeRow, BranchChanges, BranchChangesModel, ChangeGroup, ChangeRow, CommitChanges,
-    CommitRow, FileRow, FileSearch, FileTree, FolderListing, PublishDraft, ReviewFile,
+    CommitRow, FileRow, FileSearch, FileTree, FolderListing, PublishDraft, ReviewEntry, ReviewFile,
     ReviewPosition, ReviewScope, SourceControlModel, TreeGitStatus,
 };
 
@@ -3907,6 +3924,10 @@ pub struct SidebarState {
     failures: BTreeMap<CardId, Failure>,
     /// Cards whose agent asked for scheduled work the user has not decided.
     approval_requests: BTreeSet<CardId>,
+    /// Cards whose agent goes on by itself once its account has usage again.
+    /// The background service keeps the wait, so it outlasts the process that
+    /// met the limit.
+    usage_waits: BTreeSet<CardId>,
     agent_activity: BTreeMap<CardId, PaneActivity>,
     decisions: DecisionSummary,
     /// Keeps the strip's parts and height frozen while the pointer rests on

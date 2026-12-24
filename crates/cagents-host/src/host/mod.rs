@@ -1361,7 +1361,15 @@ fn initialize_serving_host(
         }
     };
     collect_transcript_caches(&paths.directory);
-    if let Err(error) = daemon::codex_temp::sweep() {
+    // There can be thousands, and nothing waits for them.
+    let swept = std::thread::Builder::new()
+        .name("cagents-codex-temp".into())
+        .spawn(|| {
+            if let Err(error) = daemon::codex_temp::sweep() {
+                tracing::warn!(%error, "stale Codex temporary directories could not be swept");
+            }
+        });
+    if let Err(error) = swept {
         tracing::warn!(%error, "stale Codex temporary directories could not be swept");
     }
     if let Err(error) = start_scope_collection() {
@@ -2595,6 +2603,12 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
             state.has_committed_upgrade(),
         )
     };
+    if !upgrading && let Some(registry) = host.services().execution_registry() {
+        registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_stopping();
+    }
     let mut result = state::finish_upgrade(host);
     for (session, chat, instance) in chats {
         #[cfg(target_os = "linux")]

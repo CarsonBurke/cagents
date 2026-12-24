@@ -84,7 +84,7 @@ pub(super) fn execute(command: AccountCommand) -> Result<CommandOutput, AppError
             };
             return removal::archive(account, move_to, yes);
         }
-        AccountCommand::LoginHistory { account } => return login_history(account.as_ref()),
+        AccountCommand::LoginHistory { named, account } => return login_history(named.or(account)),
         AccountCommand::Forecasts => return forecasts(),
         AccountCommand::List {
             provider,
@@ -101,12 +101,14 @@ pub(super) fn execute(command: AccountCommand) -> Result<CommandOutput, AppError
             return Ok(list::output(&report, provider, ids));
         }
         AccountCommand::Info {
+            named,
             provider,
             account,
             refresh,
             ids,
         } => {
-            let account = account
+            let account = named
+                .or(account)
                 .map(|account| reference::resolve_for_hint(account, provider))
                 .transpose()?;
             let (account, typed) = account.unzip();
@@ -290,7 +292,7 @@ fn human(
         ));
         let refresh = || {
             format!(
-                "`cagents account info --account {} --refresh`",
+                "`cagents account info {} --refresh`",
                 super::format::shell_word(&match typed {
                     Some(typed) => typed.to_owned(),
                     None => reference::typeable(account, &report.accounts, limited),
@@ -471,6 +473,7 @@ mod tests {
             parsed.command,
             TopCommand::Account {
                 command: AccountCommand::Info {
+                    named: None,
                     refresh: false,
                     account: None,
                     provider: None,
@@ -493,6 +496,16 @@ mod tests {
         assert!(
             Cli::try_parse_from(["cagents", "account", "info", "--provider", "invalid"]).is_err()
         );
+        // Named in place, as every other account command takes it.
+        for command in ["info", "login-history"] {
+            for named in [["claude/plan1", "--json"], ["--account", "claude/plan1"]] {
+                let line = ["cagents", "account", command].into_iter().chain(named);
+                assert!(Cli::try_parse_from(line).is_ok(), "{command} {named:?}");
+            }
+            let twice = ["cagents", "account", command, "plan1", "--account", "plan2"];
+            assert!(Cli::try_parse_from(twice).is_err(), "{command}");
+        }
+        assert!(Cli::try_parse_from(["cagents", "account", "info", "plan1", "--refresh"]).is_ok());
     }
     #[test]
     fn human_report_keeps_unknown_context_and_plan_distinct() {

@@ -84,7 +84,7 @@ impl Cagents {
         let omp = Account::system(Provider::Omp);
         if !choices.iter().any(|choice| choice.id == omp.id()) {
             choices.push(crate::automation_ui::AccountChoice {
-                label: "Omp (provider-managed login)".into(),
+                label: "Oh My Pi (its own sign-in)".into(),
                 provider: Provider::Omp,
                 id: omp.id(),
             });
@@ -442,6 +442,16 @@ impl Cagents {
         })
     }
 
+    /// Reads the registry again while its accounts are on show: `cagents
+    /// account` can change it from a terminal of this very window, which then
+    /// has no return to notice. A device's accounts come with its registry.
+    fn follow_registry(&mut self) -> Task<Message> {
+        if crate::device::is_remote() {
+            return Task::none();
+        }
+        self.reload_registry()
+    }
+
     /// Applies `change` to the registry on the blocking pool and reports the
     /// result as [`Action::Saved`].
     pub(super) fn save_registry(
@@ -573,7 +583,7 @@ impl Cagents {
         if !self.settings.show_status_bar {
             self.close_account_popover();
         }
-        self.locate_accounts()
+        Task::batch([self.follow_registry(), self.locate_accounts()])
     }
 
     /// Called with the main window's focus changes, after `refresh_ui` has
@@ -1664,8 +1674,9 @@ impl Cagents {
             Action::LeaveSignIn(card) => self.leave_sign_in(card),
             Action::SendAgainShown(card) => self.send_again_shown(card),
             Action::Tick => {
+                let registry = self.follow_registry();
                 let probe = self.probe_accounts(Trigger::Tick);
-                Task::batch([probe, self.refresh_forecasts()])
+                Task::batch([registry, probe, self.refresh_forecasts()])
             }
             Action::Forecasted(forecasts) => {
                 self.account_ui.forecasting = false;
@@ -2905,6 +2916,9 @@ impl Cagents {
 
     /// Finds the CLI to sign in with off the interface thread, as probes do.
     pub(super) fn sign_in(&mut self, id: AccountId, device: bool) -> Task<Message> {
+        // The computer this window shows signs Codex in with a code, so this
+        // computer's browser and its callback port have no part in it.
+        let device = device || crate::device::is_remote();
         self.sign_ins.asked_in = None;
         let Some(account) = self
             .account_ui

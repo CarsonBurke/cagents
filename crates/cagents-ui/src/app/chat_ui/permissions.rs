@@ -162,7 +162,7 @@ impl Runtime {
                 .align_y(Alignment::Center),
             )
             .padding(iced::Padding {
-                top: space::XXS,
+                top: space::S,
                 right: space::XXS,
                 bottom: 0.0,
                 left: design::POPOVER_ROW_INSET_X,
@@ -181,7 +181,7 @@ impl Runtime {
         }
         if self.commands.awaiting_permissions() {
             content.push(
-                widget::container(design::caption("Waiting for provider confirmation…"))
+                widget::container(design::caption("Waiting for the agent to confirm…"))
                     .padding([0.0, design::POPOVER_ROW_INSET_X])
                     .into(),
             );
@@ -292,14 +292,14 @@ impl Runtime {
                     .into(),
                 );
             } else {
-                details.push(design::caption("Exact input is unavailable. Review the tool in the transcript before authorizing a retry.").into());
+                details.push(design::caption("The input wasn't recorded. Find the tool in the chat before you allow a retry.").into());
             }
             details.push(
                 widget::row::with_children(vec![
                     crate::ui_controls::button::secondary("Review retry")
                         .id(denial_control_id(target.card, &denial.tool_use_id, true))
                         .disabled_reason(if enabled {
-                            "The exact input is unavailable"
+                            "The input wasn't recorded"
                         } else {
                             UNAVAILABLE
                         })

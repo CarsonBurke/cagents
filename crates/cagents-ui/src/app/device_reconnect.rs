@@ -2,8 +2,9 @@
 //! after a restart or an update of this computer. No window of this computer
 //! is open to explain it, so this one does, as a switch's own window would:
 //! it says why, offers **Update NAME** or **Install on NAME** when the
-//! device's cagents is the cause, and tries again. It never opens a window on
-//! this computer unless asked to.
+//! device's cagents is the cause, and tries again, by itself once a device
+//! that was asleep or off the network can be reached. It never opens a window
+//! on this computer unless asked to.
 
 use super::device_ui::{OpenFailure, cli_json, diagnose};
 use super::device_update_ui::{
@@ -13,6 +14,20 @@ use super::*;
 use crate::device::Reachability;
 use cosmic::app::cosmic::Cosmic;
 use cosmic::iced::futures::StreamExt;
+
+/// How long the screen waits between looking for a device that couldn't be
+/// reached, and for the window having opened some other way.
+const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What a look found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    /// Its window is open, or opening.
+    Open,
+    /// The device can be reached.
+    Reachable,
+    Away,
+}
 
 /// What the window that could not open hands this screen.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -42,6 +57,8 @@ impl Request {
 pub enum ReconnectMessage {
     Diagnosed(OpenFailure),
     Retry,
+    /// Looked again, for the wait numbered so.
+    Looked(u64, Look),
     Connected(Result<(), (String, Option<Reachability>)>),
     StartUpdate,
     UpdateProgress(String),
@@ -72,6 +89,12 @@ struct Reconnect {
     request: Request,
     phase: Phase,
     opening_here: bool,
+    /// The network didn't get to the device, so it may only be asleep.
+    away: bool,
+    /// Numbers the waits between looks; an older one's answer means nothing.
+    wait: u64,
+    /// The last look found the window open.
+    seen_open: bool,
     /// Why opening this computer's window failed.
     notice: Option<String>,
     /// How often, and when last, the person tried again. A device that
@@ -87,6 +110,8 @@ impl Reconnect {
         reachability: Option<Reachability>,
     ) -> Task<ReconnectMessage> {
         self.phase = Phase::Checking;
+        self.away = crate::device::may_be_asleep(reachability, &reason);
+        self.seen_open = false;
         let device = self.request.device.clone();
         cosmic::task::future(async move {
             let failure =
@@ -109,6 +134,34 @@ impl Reconnect {
             .unwrap_or_else(|error| Err((error.to_string(), None)));
             ReconnectMessage::Connected(result)
         })
+    }
+
+    /// Looks again in a while, leaving the screen and its buttons as they are.
+    fn look_later(&mut self) -> Task<ReconnectMessage> {
+        self.wait += 1;
+        let (wait, away) = (self.wait, self.away);
+        let Request { device, slot, .. } = self.request.clone();
+        cosmic::task::future(async move {
+            tokio::time::sleep(LOOK_AGAIN).await;
+            let open = tokio::task::spawn_blocking(move || {
+                crate::instance::window_running(&slot).unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false);
+            let look = if open {
+                Look::Open
+            } else if away && crate::device::answers(&device).await {
+                Look::Reachable
+            } else {
+                Look::Away
+            };
+            ReconnectMessage::Looked(wait, look)
+        })
+    }
+
+    /// Whether nothing is under way, so that a look may act on what it finds.
+    fn waiting(&self) -> bool {
+        !self.busy() && matches!(self.phase, Phase::Failed(_) | Phase::Needs { .. })
     }
 
     /// Opening the window or updating the device, which leaving now would
@@ -204,6 +257,9 @@ impl cosmic::Application for Reconnect {
             request,
             phase: Phase::Checking,
             opening_here: false,
+            away: false,
+            wait: 0,
+            seen_open: false,
             notice: None,
             retries: 0,
             last_retry: None,
@@ -235,7 +291,26 @@ impl cosmic::Application for Reconnect {
                     },
                     OpenFailure::Other(error) => Phase::Failed(error),
                 };
-                Task::none()
+                self.look_later()
+            }
+            ReconnectMessage::Looked(wait, _) if wait != self.wait => Task::none(),
+            // What is under way answers for itself; this only comes back to it.
+            ReconnectMessage::Looked(..) if !self.waiting() => self.look_later(),
+            ReconnectMessage::Looked(_, Look::Open) => {
+                // One that is only opening can still fail, and leaves this
+                // screen to say so.
+                if std::mem::replace(&mut self.seen_open, true) {
+                    return iced::exit();
+                }
+                self.look_later()
+            }
+            ReconnectMessage::Looked(_, look) => {
+                self.seen_open = false;
+                if look == Look::Reachable && matches!(self.phase, Phase::Failed(_)) {
+                    self.notice = None;
+                    return self.connect();
+                }
+                self.look_later()
             }
             ReconnectMessage::Retry => {
                 if self.busy() {
@@ -392,6 +467,14 @@ impl cosmic::Application for Reconnect {
                     }
                     None => rows.push(design::body(reason.clone()).into()),
                 }
+                if self.away {
+                    rows.push(
+                        design::body(format!(
+                            "This window opens by itself once {device} can be reached."
+                        ))
+                        .into(),
+                    );
+                }
             }
             Phase::Needs {
                 need,
@@ -528,6 +611,9 @@ mod tests {
             },
             phase,
             opening_here: false,
+            away: false,
+            wait: 0,
+            seen_open: false,
             notice: None,
             retries: 0,
             last_retry: None,
@@ -574,6 +660,58 @@ mod tests {
                 .tried_again()
                 .is_some_and(|tried| tried.starts_with("Tried again 2 times"))
         );
+    }
+
+    /// A laptop that was asleep when this computer restarted gets its window
+    /// back when it wakes, without a press and without counting as one.
+    #[test]
+    fn a_device_that_was_asleep_reconnects_by_itself_once_it_can_be_reached() {
+        let away = || {
+            let mut screen = screen(Phase::Checking);
+            let reason = "connect to host build-host port 22: No route to host";
+            drop(screen.diagnose(reason.into(), Some(Reachability::Unreachable)));
+            drop(
+                screen.update(ReconnectMessage::Diagnosed(OpenFailure::Other(
+                    reason.into(),
+                ))),
+            );
+            assert!(screen.away);
+            screen
+        };
+        let mut screen = away();
+        let first = screen.wait;
+        drop(screen.update(ReconnectMessage::Looked(first, Look::Away)));
+        assert!(matches!(screen.phase, Phase::Failed(_)));
+        assert!(!screen.busy(), "the buttons stay in reach while it waits");
+        drop(screen.update(ReconnectMessage::Looked(first, Look::Reachable)));
+        assert!(
+            matches!(screen.phase, Phase::Failed(_)),
+            "a wait that was replaced decides nothing"
+        );
+        drop(screen.update(ReconnectMessage::Looked(screen.wait, Look::Reachable)));
+        assert!(matches!(screen.phase, Phase::Connecting));
+        assert_eq!(screen.retries, 0);
+
+        // A refused login or a stuck service is no nap, and asking again by
+        // itself could get this computer locked out.
+        for (reason, reachability) in [
+            (
+                "me@build-host: Permission denied (publickey)",
+                Reachability::Unreachable,
+            ),
+            ("Connection timed out", Reachability::Unresponsive),
+        ] {
+            let mut screen = away();
+            drop(screen.diagnose(reason.into(), Some(reachability)));
+            assert!(!screen.away, "{reason}");
+        }
+
+        // Opening here meanwhile is the person's choice, and stands.
+        let mut screen = away();
+        drop(screen.update(ReconnectMessage::OpenHere));
+        drop(screen.update(ReconnectMessage::Looked(screen.wait, Look::Reachable)));
+        assert!(screen.opening_here);
+        assert!(matches!(screen.phase, Phase::Failed(_)));
     }
 
     #[test]

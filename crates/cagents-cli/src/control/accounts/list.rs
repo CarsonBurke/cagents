@@ -682,7 +682,9 @@ mod tests {
             assert!(longest_number < 9, "no raw epochs: {text}");
         }
         assert!(
-            info.contains("; stale, read it again with `cagents account info --account codex/system --refresh`"),
+            info.contains(
+                "; stale, read it again with `cagents account info codex/system --refresh`"
+            ),
             "{info}"
         );
         assert!(

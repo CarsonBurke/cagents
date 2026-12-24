@@ -54,7 +54,7 @@ person.
 | Importing browser logins: two browsers' profiles with several pages of sites, cookies that are skipped, or only a profile that can't be read | [`tests/fixtures/browser-import-profiles.py`](../tests/fixtures/browser-import-profiles.py), run with the fixture's HOME before **Find browsers**, with the app built `--integrated` |
 | A device window, connected to a second daemon on the same computer | [The fixture device](#a-device), `fixture-device`, reached through the fixture's offline `ssh` |
 | A device with projects and agent histories of its own, for Resume chat in a device window | `native-evidence seed-device fixture-device --profile website --seed 5`; see [A device](#a-device) |
-| A day of ten things handed to agents: a usage limit, a restart, a conflict, failed checks and two reviewers' "no", until all ten are merged; or ten things spread over three accounts | [`tests/fixtures/factory-day.py`](#a-day-of-ten-things-handed-over), run over plain SSH with a matched `cagents` and `cagentsd`; it needs no compositor |
+| A day of ten things handed to agents: a usage limit, a restart, a conflict, failed checks and two reviewers' "no", until all ten are merged; or ten things spread over three accounts; or ten items in the steward queue | [`tests/fixtures/factory-day.py`](#a-day-of-ten-things-handed-over), run over plain SSH with a matched `cagents` and `cagentsd`; it needs no compositor |
 | Test a script's contract without a compositor or Cargo | The stubbed Python suites in `tests/*.py`, such as `tests/native_evidence.py` |
 
 From a terminal or chat that cagents hosts, your shell carries
@@ -395,6 +395,10 @@ WebP dimensions and update the origin if the pane moves.
 | Devices and sidebar | Open the status bar's device menu for build-server. For the sidebar, enable the attention filter. |
 | Pull request | Run [the fresh review](#a-fresh-review-from-the-offline-forge) with `--live --website` and type an inline comment on PR #57 in `src/cache.rs`. |
 
+At output scale 2, click by pixel (`drive click 2300,1000`), because coordinates taken from
+accessibility names are doubled. A chat pane keeps an outline until someone has seen it, so click
+each pane once first.
+
 Move the pointer off every control before capturing. Park it with `evidence drive hover 1,1`. A pointer left
 over a pane body focuses that pane, because focus follows the mouse, and the
 tab highlight then marks it rather than the pane you clicked. To change theme, close the window, set `app_theme` in
@@ -495,6 +499,8 @@ starts and reaches a second daemon, with its own state and image store, over
 the same `cagents daemon bridge` a real device uses. OpenSSH multiplexing
 options are accepted and every SSH stream runs on its own; a window carries
 its daemon connections over one such stream, as it does with a real device.
+`ssh -W localhost:PORT` reaches that port on the build host, so a link to
+`localhost` in a device window opens a server you run beside the fixture.
 
 Save a profile whose host is `fixture-device` and whose command is the default
 `cagents`, through **Connect to a device…** or in the fixture's
@@ -683,6 +689,24 @@ how much of the first account's week expired unused and whether a reset was spen
 the script's own rule, which its header states with every number's meaning, so
 compare two builds with it rather than reading the percentages as a provider's.
 
+`--steward` runs a third day: an automation works through ten branches marked for
+the steward queue, three at once.
+
+```sh
+tests/fixtures/factory-day.py run --binaries DIR --steward --restart crash --out every
+```
+
+One asks a question, one fails, one has no worktree, one's pull request merges before
+its turn and one's branch goes before it. With three at work an account runs out
+(`--out one`, the default) or every account does (`--out every`), the daemon restarts
+as `--restart` says, and the channel of a run it cut into is deleted. It exits 1 unless
+all ten end as they should with nothing run twice, and lists what didn't in `wrong`;
+it also fails if one of those disturbances didn't happen. The one whose
+channel is deleted may end failed, saying so, if it was only waiting for its account.
+`items` has each one's story. Four can be at work for a while, as the one that asks
+gives its place to the next and goes on once answered; `over_at_start` lists those
+the queue started beside three others that still held a place.
+
 ## An offline GitHub
 
 The app can show a project's owner avatar as soon as `gh` resolves the
@@ -775,9 +799,11 @@ copy what it needs from the host's disk instead.
 
 Web links the app hands to the desktop, such as a Work card's pull request,
 reach the fixture's `xdg-open` through the desktop portal or the app's
-fallback. A local file or folder skips the portal, which refuses `file:`
-links, and reaches it directly; a program or another item that could run is
-only selected in the file manager instead. The recorder appends the link to
+fallback. A local item skips the portal, which refuses `file:` links: a folder
+reaches the recorder directly, and a document as the default application for
+its type, which the fixture's `config/mimeapps.list` sets for common types. A
+program, or a file that isn't a document the app recognizes, is only selected
+in the file manager instead. The recorder appends the link to
 `$CAGENTS_EVIDENCE_FIXTURE/state/opened-urls`, where a step can check it.
 
 Avatars never come from the network. Put an
@@ -2571,7 +2597,8 @@ starts with in a seed: in a running session, copy
 `tests/fixtures/update-review.json` there with mode 0600 (`evidence env` gives
 the path), then `stop`, `save-seed`, and start each side. A window that already
 shows a fixture review picks up a replaced file at its next status poll. The example includes
-running work, a blocked conversation, a daemon notice and a paused terminal.
+running work, a blocked conversation, a daemon notice, a paused terminal and
+two chats with the same title that only their names tell apart.
 The file must contain a job named `fixture-update-review`: either awaiting
 confirmation with a daemon preview, waiting for idle after confirmation
 (`tests/fixtures/update-waiting.json`, which the header shows as a waiting
@@ -2601,8 +2628,7 @@ available and offers "Copy installer command" instead of "Review update".
 This loads data into the actual native dialog and supports scrolling and Copy
 details. It does not run providers, inspect a live update inventory, perform an
 update, or exercise cancellation/recovery. The grouped Paused heading belongs
-to the CLI review. The native dialog currently omits saved stopped panes, so
-the fixture's paused terminal does not appear in that dialog.
+to the CLI review; the native dialog marks each such pane "Comes back paused".
 
 ## An update that stopped work in progress
 

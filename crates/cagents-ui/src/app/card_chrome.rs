@@ -207,15 +207,13 @@ impl Cagents {
         // A named card keeps its own title current beneath the name, which
         // clearing the name shows.
         if self.given_pane_name(id).is_none() {
-            let presentation = if self
+            let presentation = self
                 .card_state(id)
-                .is_some_and(|card| matches!(card.kind, CardKind::Browser(_)))
-            {
-                browser_host::TITLE
-            } else {
-                &title
-            };
-            let _ = self.workspace.rename_card(id, presentation.to_owned());
+                .map_or(title.as_str(), |card| {
+                    browser_host::presentation_title(&card.kind, &title)
+                })
+                .to_owned();
+            let _ = self.workspace.rename_card(id, presentation);
         }
         if self
             .card_state(id)
@@ -329,22 +327,7 @@ impl Cagents {
         {
             self.sync_terminal_ordinals();
         }
-        // Which terminal tabs show their numbers, before any is dressed.
         let held_closed = self.closed_cards_on_the_strip();
-        let terminal_titles = {
-            let roots = self.indexed_worktree_roots();
-            let channeled = worktree_ui::channeled_cards(&self.durable);
-            self.durable
-                .cards
-                .iter()
-                .filter_map(|card| {
-                    self.terminal_tab_title(card, &held_closed, &roots, &channeled)
-                        .map(|title| (card.id, title))
-                })
-                .collect()
-        };
-        self.chrome_ui.terminal_titles = terminal_titles;
-        self.find_ambiguous_terminals();
         // The first titled channel holding each card, as `card_display_title`
         // finds it, in one pass rather than one channel scan per chat.
         // And the first channel holding it at all, for where it works.
@@ -358,23 +341,30 @@ impl Cagents {
                 }
             }
         }
-        let chat_names = {
-            let roots = self.indexed_worktree_roots();
-            self.durable
-                .cards
-                .iter()
-                .filter_map(|card| {
-                    let name = self.chat_name_beside_others(
-                        card,
-                        titled_channels.get(&card.id).copied(),
-                        home_channels.get(&card.id).copied(),
-                        &held_closed,
-                        &roots,
-                    )?;
-                    Some((card.id, name))
-                })
-                .collect()
+        // Which tabs show their numbers, before any is dressed.
+        let (terminal_titles, chat_names) = {
+            let roots = self.lazy_worktree_roots();
+            let channeled = worktree_ui::channeled_cards(&self.durable);
+            let mut titles = HashMap::new();
+            let mut names = HashMap::new();
+            for card in &self.durable.cards {
+                if let Some(title) = self.terminal_tab_title(card, &held_closed, &roots, &channeled)
+                {
+                    titles.insert(card.id, title);
+                } else if let Some(name) = self.chat_name_beside_others(
+                    card,
+                    titled_channels.get(&card.id).copied(),
+                    home_channels.get(&card.id).copied(),
+                    &held_closed,
+                    &roots,
+                ) {
+                    names.insert(card.id, name);
+                }
+            }
+            (titles, names)
         };
+        self.chrome_ui.terminal_titles = terminal_titles;
+        self.chrome_ui.find_ambiguous_terminals();
         self.chrome_ui.chat_names.replace(chat_names);
         let positions = &self.card_indices.positions;
         let renumbered = self
@@ -619,7 +609,7 @@ impl Cagents {
         // ambiguous or plain again, which only the full pass renumbers.
         let mut retitled = false;
         let (titles, names) = {
-            let roots = self.indexed_worktree_roots();
+            let roots = self.lazy_worktree_roots();
             let channeled = worktree_ui::channeled_cards(&self.durable);
             let titles = cards
                 .iter()
@@ -661,7 +651,7 @@ impl Cagents {
                 };
             }
         }
-        if retitled && self.find_ambiguous_terminals() {
+        if retitled && self.chrome_ui.find_ambiguous_terminals() {
             return self.sync_chrome();
         }
         // So can a chat, for the chats beside it.
@@ -906,22 +896,6 @@ impl Cagents {
         })
     }
 
-    /// Finds the terminal tabs titled alike from `terminal_titles`, and
-    /// whether that changed which tabs show their number.
-    pub(super) fn find_ambiguous_terminals(&mut self) -> bool {
-        let mut seen = HashMap::<(&Path, &str), CardId>::new();
-        let mut ambiguous = HashSet::new();
-        for (id, title) in &self.chrome_ui.terminal_titles {
-            if let Some(first) = seen.insert((title.scope.as_path(), title.key.as_str()), *id) {
-                ambiguous.insert(first);
-                ambiguous.insert(*id);
-            }
-        }
-        let changed = ambiguous != self.chrome_ui.ambiguous_terminals;
-        self.chrome_ui.ambiguous_terminals = ambiguous;
-        changed
-    }
-
     /// What `card`'s caption is formatted from: the editor's file, a
     /// terminal's reported directory, or what the card's kind names.
     pub(super) fn card_caption_source<'a>(&'a self, card: &'a CardState) -> CaptionSource<'a> {
@@ -1161,10 +1135,12 @@ impl Cagents {
         }
         if let CardKind::Browser(session) = &card.kind {
             // An agent's page is named for its agent, as a delegated
-            // agent's pane is.
-            return self
-                .browser_agent_title(session.id)
-                .unwrap_or(browser_host::TITLE);
+            // agent's pane is, and any other for the site it shows.
+            return self.browser_agent_title(session.id).unwrap_or_else(|| {
+                #[cfg(target_os = "linux")]
+                let session = self.browser_stand_in(card.id).unwrap_or(session);
+                browser_host::site(session)
+            });
         }
         if let CardKind::Chat(session) = &card.kind {
             return self.chat_title(card, session, &card.title, leads());

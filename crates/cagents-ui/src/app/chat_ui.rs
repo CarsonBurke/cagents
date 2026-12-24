@@ -439,9 +439,7 @@ async fn rebind_receipt(
     tokio::task::spawn_blocking(move || {
         receipt
             .recv()
-            .map_err(|error| {
-                ChatRebindError::Failed(format!("Session writer disconnected: {error}"))
-            })
+            .map_err(|error| ChatRebindError::Failed(format!("Saving stopped: {error}")))
             .and_then(|result| result)
     })
     .await
@@ -695,6 +693,14 @@ struct AccountRecovery {
     submit: Option<AutomaticSend>,
 }
 
+impl AccountRecovery {
+    /// Whether `shown` is the conversation that this move to `replacement`
+    /// opened. The daemon saves an agent's pane with it before it replies.
+    fn opened(&self, replacement: &chat::Session, shown: &chat::Session) -> bool {
+        shown.id == replacement.id && chat::is_account_recovery(&self.source, shown)
+    }
+}
+
 /// Give higher-priority backups a brief chance once any backup is confirmed.
 const ROUTING_PRIORITY_GRACE: Duration = Duration::from_millis(350);
 
@@ -884,9 +890,9 @@ impl Phase {
     }
 }
 
-const REPLACED_DRAFT: &str = "This draft changed in another window. Nothing was started; your draft is retained, so review it and send again.";
+const REPLACED_DRAFT: &str = "This draft changed in another window. Nothing was started; your draft is kept, so review it and send again.";
 
-const PANE_MOVING: &str = "This pane is still moving to another channel. Nothing was started; your draft is retained, so send it again once the pane has moved.";
+const PANE_MOVING: &str = "This pane is still moving to another channel. Nothing was started; your draft is kept, so send it again once the pane has moved.";
 
 const ALREADY_STARTED: &str = "This chat has already started, so it can't start again here. Copy your draft into a new chat and send it there.";
 const FIRST_SEND_WORKSPACE_UNAVAILABLE: &str = "cagents couldn't reach its background service. Your draft is still here. Send it again after reconnecting.";
@@ -4229,24 +4235,6 @@ pub(super) enum IdleResumeAction {
     Command(Command),
 }
 
-fn command_wakes_parked_chat(command: &Command) -> bool {
-    matches!(
-        command,
-        Command::Prompt { .. }
-            | Command::Slash { .. }
-            | Command::Compact
-            | Command::Branch { .. }
-            | Command::ListBranches
-            | Command::SetModel { .. }
-            | Command::SetFastMode { .. }
-            | Command::SetPermissionMode { .. }
-            | Command::RefreshPermissions
-            | Command::UpdatePermissionSettings { .. }
-            | Command::DismissPermissionDenial { .. }
-            | Command::SetInterruptMode { .. }
-    )
-}
-
 /// The open model picker. Each opening starts afresh: the query typed last
 /// time and the provider browsed then are not what the reader looks for now.
 #[derive(Debug, Default)]
@@ -5125,7 +5113,7 @@ fn close_fresh_conversation(
 ) -> Result<(), String> {
     // Even abandoned Fresh cleanup must not follow an ID-only live handle.
     let source =
-        source.ok_or_else(|| "The hosted chat does not match the exact saved chat".to_owned())?;
+        source.ok_or_else(|| "The running chat isn't the one saved in this pane".to_owned())?;
     super::channel_ui::close_captured_chat(endpoint?, source)
 }
 

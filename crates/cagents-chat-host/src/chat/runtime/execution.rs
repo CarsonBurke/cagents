@@ -7,7 +7,8 @@ use std::{
 
 use crate::{
     agent_execution::{
-        MAX_DIAGNOSTIC_BYTES, MAX_RESULT_BYTES, ProviderExit, ResultSummary, State, Update,
+        CLOSED_UNREPORTED, MAX_DIAGNOSTIC_BYTES, MAX_RESULT_BYTES, ProviderExit, ResultSummary,
+        State, Update,
     },
     chat::{Event, ItemContent, Phase, Role, Usage},
     model::RunId,
@@ -72,10 +73,7 @@ impl Tracker {
             return Vec::new();
         }
         let (state, diagnostic) = if cancelled {
-            (
-                State::Cancelled,
-                "The agent was closed before its provider reported a final result".into(),
-            )
+            (State::Cancelled, CLOSED_UNREPORTED.into())
         } else if let Some(exit) = exit.and_then(ProviderExit::of) {
             let mut diagnostic = exit.diagnostic();
             if let Some(line) = last_error {

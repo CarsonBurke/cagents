@@ -155,6 +155,12 @@ pub enum GlobalShortcut {
     /// Makes Tab move focus out of a file editor rather than indent, or
     /// indent again.
     ToggleTabFocus,
+    /// Returns the focused editor to the place before its last jump.
+    GoBack,
+    /// Takes back [`Self::GoBack`].
+    GoForward,
+    /// Asks for a line of the focused editor's file to go to.
+    GoToLine,
 }
 
 /// Where a shortcut applies, which decides when its chord is withheld from
@@ -671,6 +677,24 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
         repeatable: false,
         scope: ShortcutScope::Editor,
     },
+    ShortcutDescriptor {
+        action: GlobalShortcut::GoBack,
+        label: "Go back",
+        repeatable: true,
+        scope: ShortcutScope::Editor,
+    },
+    ShortcutDescriptor {
+        action: GlobalShortcut::GoForward,
+        label: "Go forward",
+        repeatable: true,
+        scope: ShortcutScope::Editor,
+    },
+    ShortcutDescriptor {
+        action: GlobalShortcut::GoToLine,
+        label: "Go to line",
+        repeatable: false,
+        scope: ShortcutScope::Editor,
+    },
 ];
 
 /// A set of global shortcuts, such as those the owner does not offer now:
@@ -781,6 +805,9 @@ pub fn shortcut_keys(action: GlobalShortcut, shortcuts: &KeyboardShortcuts) -> &
         GlobalShortcut::NewTerminal => &shortcuts.new_terminal,
         GlobalShortcut::NewEditor => &shortcuts.new_editor,
         GlobalShortcut::ToggleTabFocus => &shortcuts.toggle_tab_focus,
+        GlobalShortcut::GoBack => &shortcuts.go_back,
+        GlobalShortcut::GoForward => &shortcuts.go_forward,
+        GlobalShortcut::GoToLine => &shortcuts.go_to_line,
         GlobalShortcut::NewChannel => &shortcuts.new_channel,
         GlobalShortcut::ClonePane => &shortcuts.clone_pane,
         GlobalShortcut::CloseFocusedCard => &shortcuts.close_focused_column,
@@ -3096,10 +3123,6 @@ struct WorkspaceSurface<'a, Message> {
     input: InputTrace,
     /// The strip viewport width the owner already holds, which is what the
     /// enclosing `view` laid this surface's content out against.
-    ///
-    /// Size reporting lives in this widget instead of a `widget::sensor`
-    /// wrapper because `sensor` reports no accessibility nodes, and wrapping
-    /// the strip in one hid every card from screen readers.
     reported_width: f32,
     on_resize: Box<dyn Fn(f32) -> Message + 'a>,
     initial_scroll: Option<(widget::Id, f32)>,

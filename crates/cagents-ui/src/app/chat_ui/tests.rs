@@ -3696,6 +3696,176 @@ fn messages_taken_back_together_survive_edits_while_others_are_on_their_way() {
     );
 }
 
+/// A picture still loading into the draft keeps its place there when a
+/// waiting message comes back to the composer, whichever way it comes.
+#[test]
+fn a_picture_still_loading_stays_in_the_draft_a_message_returns_to() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|image| {
+        let token = image.reference.as_ref().unwrap().token();
+        for way in ["take back", "take back all", "recovered queue"] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let (card, target, handle) =
+                provider_queue(&mut app, vec![provider_message("a", "alpha")]);
+            write(&mut app, card, "look at");
+            let ticket = app
+                .chat_runtime_mut(target)
+                .unwrap()
+                .begin_attachment_insert();
+            match way {
+                "take back" => {
+                    app.chat_runtime_mut(target).unwrap().take_back(
+                        "alpha",
+                        Vec::new(),
+                        PromptMode::Queue,
+                    );
+                }
+                "take back all" => {
+                    drop(app.handle_chat_ui(Action::TakeBackAllQueued(target)));
+                    settle(&mut app, card, Ok(()));
+                    provider_drops(&mut app, target, &handle, "a", Some(true));
+                }
+                _ => app
+                    .chat_runtime_mut(target)
+                    .unwrap()
+                    .insert_recovered_queue("alpha", Vec::new()),
+            }
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            assert!(runtime.composer.text().starts_with("alpha\n"), "{way}");
+            assert!(ticket.active(), "{way}: the picture goes on loading");
+            assert!(
+                runtime.finish_attachment_insert(&ticket, "", vec![image.clone()]),
+                "{way}"
+            );
+            assert!(
+                runtime
+                    .composer
+                    .text()
+                    .trim_end()
+                    .ends_with(&format!("look at {token}")),
+                "{way}: {:?}",
+                runtime.composer.text()
+            );
+            assert_eq!(runtime.attachments.len(), 1, "{way}");
+        }
+    });
+}
+
+/// In a draft that holds nothing yet, it goes after every message that comes
+/// back, not between them.
+#[test]
+fn a_picture_loading_into_an_empty_draft_follows_all_that_returns() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|image| {
+        let token = image.reference.as_ref().unwrap().token();
+        for stop in [true, false] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let (card, target, handle) = provider_queue(
+                &mut app,
+                vec![
+                    provider_message("a", "alpha"),
+                    provider_message("b", "beta"),
+                ],
+            );
+            let ticket = app
+                .chat_runtime_mut(target)
+                .unwrap()
+                .begin_attachment_insert();
+            if stop {
+                drop(app.handle_chat_ui(Action::TakeBackAllQueued(target)));
+                for _ in 0..2 {
+                    settle(&mut app, card, Ok(()));
+                }
+                for id in ["a", "b"] {
+                    provider_drops(&mut app, target, &handle, id, Some(true));
+                }
+            } else {
+                let runtime = app.chat_runtime_mut(target).unwrap();
+                runtime.insert_recovered_queue("alpha", Vec::new());
+                runtime.insert_recovered_queue("beta", Vec::new());
+            }
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            assert!(runtime.finish_attachment_insert(&ticket, "", vec![image.clone()]));
+            let text = runtime.composer.text();
+            assert!(text.starts_with("alpha\n"), "{text:?}");
+            assert!(
+                text.trim_end().ends_with(&format!("beta {token}")),
+                "{text:?}"
+            );
+        }
+    });
+}
+
+/// A Send that waits for a picture was for the draft as it stood: whatever
+/// comes back meanwhile, even without words of its own, asks for another.
+#[test]
+fn a_waiting_send_does_not_carry_off_what_returned_meanwhile() {
+    let _admission = attachment_draft::test_admission();
+    let quote = "About src/retry.rs:1, in unstaged changes:\n\n```rust\nlet a = 1;\n```\n\n";
+    for recovered in [false, true] {
+        let (mut app, card, target) = draft_app();
+        write(&mut app, card, "look at");
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        if recovered {
+            runtime.insert_recovered_queue("alpha", Vec::new());
+        }
+        let ticket = runtime.begin_attachment_insert();
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert!(runtime.attachment_inserts.admission.has_pending_send());
+        if recovered {
+            runtime.insert_recovered_queue("", vec![Attachment::file("/workspace/notes.txt")]);
+        } else {
+            runtime.take_back(quote, Vec::new(), PromptMode::Queue);
+            assert_eq!(runtime.composer.quotes().len(), 1);
+        }
+        assert!(!runtime.attachment_inserts.admission.has_pending_send());
+        assert_eq!(
+            runtime.composer_note(),
+            Some(attachment_inserts::SEND_AGAIN)
+        );
+        assert!(ticket.active());
+    }
+}
+
+/// The same holds for a name chosen from the list and for what another view
+/// adds to the draft.
+#[test]
+fn a_picture_still_loading_stays_where_a_name_or_a_question_joins_the_draft() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|image| {
+        let token = image.reference.as_ref().unwrap().token();
+        for name in [true, false] {
+            let (mut app, card, target) = draft_app();
+            write(&mut app, card, "look at ");
+            let ticket = app
+                .chat_runtime_mut(target)
+                .unwrap()
+                .begin_attachment_insert();
+            if name {
+                write(&mut app, card, "@re");
+                let caret = chat_runtime(&app, card).composer.cursor().position;
+                let word = completion::Token::at("look at @re", caret, &['@'], || false).unwrap();
+                app.chat_runtime_mut(target)
+                    .unwrap()
+                    .apply_completion(&word, "@readme.md");
+            } else {
+                app.add_to_draft(card, "And this?");
+            }
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            assert!(runtime.finish_attachment_insert(&ticket, "", vec![image.clone()]));
+            let expected = if name {
+                format!("look at {token} @readme.md ")
+            } else {
+                format!("look at {token} \n\nAnd this?")
+            };
+            assert_eq!(runtime.composer.text().trim_end(), expected.trim_end());
+            assert_eq!(runtime.attachments.len(), 1);
+            assert_eq!(runtime.composer_note(), None);
+        }
+    });
+}
+
 /// A second Ctrl+Up while the first one's messages are still coming back
 /// joins it: what it brings back goes after them, whatever order the
 /// provider lets go of them in.
@@ -17586,7 +17756,7 @@ pub(super) fn open_session_at(app: &mut Cagents, path: PathBuf, boot: &str) {
 }
 
 /// Waits up to ten seconds for `app`'s session writer to save what it holds.
-fn flush_session(app: &Cagents) {
+pub(super) fn flush_session(app: &Cagents) {
     app.session
         .as_ref()
         .unwrap()
@@ -17727,7 +17897,7 @@ fn an_open_chat_menu_holds_focus_against_the_hovering_pointer() {
     assert_eq!(app.workspace.focused(), Some(second));
 }
 
-fn account_commit_reply(task: Task<Message>) -> Message {
+pub(super) fn account_commit_reply(task: Task<Message>) -> Message {
     use cosmic::iced::futures::StreamExt;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -19921,7 +20091,7 @@ fn non_floor_read_only_snapshot_renders_without_index_reads_or_writer_permission
         let snapshot = Snapshot {
             session_id: runtime.session.launch.session_id.clone(),
             exited: true,
-            read_only_reason: Some("Saved history; no provider was started".into()),
+            read_only_reason: Some(chat::ReadOnlyReason::FolderMissing("/work/shed".into()).into()),
             ..Default::default()
         };
         // No floor record exists for this fixture's new allocation. The
@@ -20006,7 +20176,7 @@ fn saved_history_admits_attachment_chooser_and_completion_without_starting_or_se
         let snapshot = Snapshot {
             session_id: runtime.session.launch.session_id.clone(),
             exited: true,
-            read_only_reason: Some("Working directory no longer exists".into()),
+            read_only_reason: Some(chat::ReadOnlyReason::FolderMissing("/work/shed".into()).into()),
             ..Default::default()
         };
         runtime.connection = Connection::Live(Arc::new(ClientHandle::fixture(
@@ -20107,9 +20277,13 @@ fn saved_history_snapshot(source: &chat::Session) -> Snapshot {
     }
 }
 
-/// Puts `card`, reading `source`'s saved history, in a folder that is gone,
-/// as a daemon that gives `reason` for it does.
-fn lose_folder(app: &mut Cagents, card: CardId, source: &chat::Session, reason: &str) -> Snapshot {
+/// Has `card`'s reader of `source` say it is read-only for `reason`.
+fn read_only_because(
+    app: &mut Cagents,
+    card: CardId,
+    source: &chat::Session,
+    reason: &str,
+) -> Snapshot {
     let snapshot = Snapshot {
         read_only_reason: Some(reason.into()),
         ..saved_history_snapshot(source)
@@ -20136,7 +20310,7 @@ fn a_missing_folder_is_named_with_the_way_to_continue() {
         let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
         let source = reading_saved_history(&mut app, card);
         assert!(app.chat_takes_resume(card));
-        lose_folder(&mut app, card, &source, &reason);
+        read_only_because(&mut app, card, &source, &reason);
         let runtime = chat_runtime(&app, card);
         assert_eq!(
             runtime.stopped(false, false).guidance,
@@ -20158,7 +20332,7 @@ fn resume_says_when_its_folder_is_still_missing() {
         "That folder still isn't there. Restore it, then press Resume chat again.";
     let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
     let source = reading_saved_history(&mut app, card);
-    let missing = lose_folder(
+    let missing = read_only_because(
         &mut app,
         card,
         &source,
@@ -20204,6 +20378,128 @@ fn ready_provider(source: &chat::Session) -> Arc<ClientHandle> {
             ..Default::default()
         },
     ))
+}
+
+/// A message sent to a saved chat starts its provider and goes once that is
+/// up, as one sent to a chat that stopped does.
+#[test]
+fn sending_to_a_saved_chat_resumes_it_and_delivers() {
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+    let source = reading_saved_history(&mut app, card);
+    read_only_because(&mut app, card, &source, chat::ReadOnlyReason::NOT_STARTED);
+    write(&mut app, card, "Look at the second one again");
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.stopped(false, false).guidance,
+        "Claude Code stopped. Send a message to continue."
+    );
+    assert!(runtime.composer_submit_available());
+    let target = runtime.target;
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    let attempt = app.chat_ui.attempt(card).expect("a provider starts");
+    assert_eq!(attempt.intent, chat::Intent::Start);
+    let started = attempt.target;
+    assert_eq!(sent(&app, card), None);
+    assert_eq!(
+        chat_runtime(&app, card).stopped(true, false).guidance,
+        "Starting Claude Code again on this chat…"
+    );
+
+    answer_start(&mut app, started, Ok(ready_provider(&source)));
+    assert_eq!(
+        sent(&app, card).as_deref(),
+        Some("Look at the second one again")
+    );
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.composer.text().trim().is_empty());
+    assert_eq!(runtime.composer_note(), None);
+}
+
+/// A pane this window keeps as a reader is saved as resuming before anything
+/// starts. The message waits for that too.
+#[test]
+fn sending_to_a_saved_chat_waits_for_its_pane_to_be_saved() {
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+    let root = tempfile::tempdir().unwrap();
+    let (writer, _) = crate::session::SessionRuntime::open(
+        root.path().join("state.sqlite3"),
+        crate::model::BootId::new("history-resume-send"),
+    )
+    .unwrap();
+    app.session = Some(writer);
+    let source = reading_saved_history(&mut app, card);
+    app.retain_local_pane(card);
+    Arc::make_mut(&mut app.durable)
+        .history_chat_readers
+        .insert(card, crate::model::SavedHistoryChat::Reading(source.id));
+    write(&mut app, card, "Look at the second one again");
+    let target = chat_runtime(&app, card).target;
+
+    let save = app.handle_chat_ui(Action::Submit(target, PromptMode::Send));
+    assert!(app.chat_ui.attempt(card).is_none(), "storage answers first");
+    drop(app.dispatch(crate::app::tests::task_app_message(save)));
+    let attempt = app.chat_ui.attempt(card).expect("a provider starts");
+    assert_eq!(attempt.intent, chat::Intent::Start);
+    let started = attempt.target;
+    assert_eq!(sent(&app, card), None);
+
+    answer_start(&mut app, started, Ok(ready_provider(&source)));
+    assert_eq!(
+        sent(&app, card).as_deref(),
+        Some("Look at the second one again")
+    );
+}
+
+/// Nothing is sent, and the message stays, when the provider doesn't start or
+/// the folder turns out to be gone.
+#[test]
+fn a_message_to_a_saved_chat_that_does_not_resume_is_kept() {
+    let send = |app: &mut Cagents, card: CardId| {
+        write(app, card, "Look at the second one again");
+        let target = chat_runtime(app, card).target;
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    };
+    let kept = |app: &Cagents, card: CardId| {
+        assert_eq!(sent(app, card), None);
+        let runtime = chat_runtime(app, card);
+        assert_eq!(runtime.composer.text(), "Look at the second one again");
+        assert!(runtime.idle_resume.is_none());
+    };
+    let missing = String::from(chat::ReadOnlyReason::FolderMissing("/work/shed".into()));
+
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+    reading_saved_history(&mut app, card);
+    send(&mut app, card);
+    let started = app.chat_ui.attempt(card).unwrap().target;
+    answer_start(
+        &mut app,
+        started,
+        Err(chat::StartFailure::retry("Provider failed to start.")),
+    );
+    kept(&app, card);
+
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+    let source = reading_saved_history(&mut app, card);
+    send(&mut app, card);
+    let started = app.chat_ui.attempt(card).unwrap().target;
+    let gone = Snapshot {
+        read_only_reason: Some(missing.clone()),
+        ..saved_history_snapshot(&source)
+    };
+    answer_start(
+        &mut app,
+        started,
+        Ok(Arc::new(ClientHandle::fixture(source.clone(), gone))),
+    );
+    kept(&app, card);
+
+    // Known to be gone, it starts nothing.
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+    let source = reading_saved_history(&mut app, card);
+    read_only_because(&mut app, card, &source, &missing);
+    send(&mut app, card);
+    assert!(app.chat_ui.attempt(card).is_none());
+    kept(&app, card);
 }
 
 /// Resuming work an update stopped, in a tab reading saved history, starts
@@ -21206,6 +21502,59 @@ fn silently_parked_chat_hides_stopped_controls_at_rest_and_while_waking() {
         !runtime.commands.is_idle(),
         "draft was submitted on the resumed handle"
     );
+}
+
+/// A provider that ended with nothing wrong, as a finished automation run's
+/// does, is started again by the message sent to it. One that failed, or that
+/// still holds a message from before, is the reader's to start.
+#[test]
+fn sending_to_a_chat_that_ended_well_resumes_it_and_delivers() {
+    let stopped = |error: Option<&str>| {
+        let (mut app, card, target) = parked_claude_chat();
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        let mut stopped = (*handle.snapshot()).clone();
+        stopped.generation += 1;
+        stopped.provider_parked = false;
+        stopped.error = error.map(Into::into);
+        handle.publish_snapshot_for_test(stopped);
+        drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+        write(&mut app, card, "Look at the second one again");
+        (app, card, target)
+    };
+
+    let (mut app, card, target) = stopped(None);
+    let offer = chat_runtime(&app, card).stopped(false, false);
+    assert_eq!(
+        offer.guidance,
+        "Claude Code stopped. Send a message to continue."
+    );
+    assert_eq!(
+        offer.primary,
+        Some(("Resume chat", stopped::Press::Reconnect, true))
+    );
+    assert!(chat_runtime(&app, card).composer_submit_available());
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    let _live = finish_parked_resume(&mut app, card, true);
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer_note(), None);
+    assert!(runtime.composer.text().trim().is_empty());
+    assert!(!runtime.commands.is_idle(), "the message went");
+
+    let (mut app, card, target) = stopped(Some("Claude Code exited: exit status: 3"));
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    assert!(app.chat_ui.attempt(card).is_none());
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer.text(), "Look at the second one again");
+    assert!(runtime.composer_note().unwrap().contains("Resume chat"));
+
+    let (mut app, card, target) = stopped(None);
+    let anchor = chat_runtime(&app, card).held_prompt_anchor();
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .followups
+        .push(Followup::new(1, "Earlier".into(), Vec::new(), anchor));
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    assert!(app.chat_ui.attempt(card).is_none());
 }
 
 #[test]
@@ -32653,6 +33002,7 @@ fn a_switch_that_outlasts_the_daemon_is_reported_under_the_health_banner() {
     let health = State::Unresponsive {
         since: std::time::SystemTime::UNIX_EPOCH,
         timeout: Duration::from_secs(30),
+        disk: false,
     };
     let (mut app, id) = live_codex_terminal_app();
     let _ = app.update(Message::ChatUi(Action::Switch(id)));
@@ -32762,7 +33112,7 @@ fn a_chat_switch_names_the_unsent_attachment_blocker_before_clicking() {
     runtime
         .attachments
         .push(malformed_image("/tmp/unsent-attachment.png"));
-    let reason = "Send or remove the attached images before leaving the chat.";
+    let reason = "Send or remove the attached images first.";
     assert_eq!(app.chat_switch_blocker(card).as_deref(), Some(reason));
     assert!(!app.chat_switch_ready(card));
     let _ = app.update(Message::ChatUi(Action::Switch(card)));

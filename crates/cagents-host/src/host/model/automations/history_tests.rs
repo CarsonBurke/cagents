@@ -262,7 +262,12 @@ fn one_hundred_overlaps_keep_waiting_owner_and_one_exact_skip_group_after_reopen
         let untold = registry.untold_wait(occurrence.due_ms).unwrap();
         assert_eq!(untold.is_some(), index == 1);
         if let Some(told) = untold {
-            assert_eq!(told.skipped, Some(crate::automations::SkipReason::Overlap));
+            assert_eq!(
+                told.missed,
+                Some(crate::host::model::automation_sign_ins::Missed::Skipped(
+                    crate::automations::SkipReason::Overlap
+                ))
+            );
             registry.told_of_wait(&told).unwrap();
         }
         assert_eq!(
@@ -297,6 +302,11 @@ fn one_hundred_overlaps_keep_waiting_owner_and_one_exact_skip_group_after_reopen
     assert_eq!(
         registry.automation(enabled.id).unwrap().active_firing,
         Some(owner.firing.id)
+    );
+    // The list tells of the run under way, not of the times skipped for it.
+    assert_eq!(
+        registry.automations(None, 10).unwrap()[0].last_state,
+        Some(FiringState::Waiting)
     );
     let latest = history_occurrence(100);
     let replay = registry
@@ -551,6 +561,79 @@ fn a_precheck_launch_that_left_nothing_needs_no_retirement() {
             .unwrap()
             .is_protected()
     );
+}
+
+#[test]
+fn a_scheduled_run_waits_for_a_precheck_slot_while_it_may_still_start() {
+    let (mut registry, _directory, definition) = fixture();
+    let checked = history_precheck_definition(definition.clone());
+    let mut owners = Vec::new();
+    for _ in 0..crate::automations::MAX_CONCURRENT_PRECHECKS {
+        let owner = registry
+            .create_automation(checked.clone(), 0, test_identity())
+            .unwrap();
+        let revision = owner.execution_revision;
+        owners.push(history_claim_manual(&mut registry, owner.id, revision, 1).1);
+    }
+    let mut enable = |definition: Definition| {
+        let automation = registry
+            .create_automation(definition, 0, test_identity())
+            .unwrap();
+        registry
+            .set_automation_enabled(
+                automation.id,
+                automation.revision,
+                Some(history_occurrence(1)),
+                true,
+                1,
+            )
+            .unwrap()
+            .id
+    };
+    let waits = enable(checked);
+    let unchecked = enable(definition);
+    let due = |registry: &Registry, now| -> Vec<Uuid> {
+        let due = registry.due_automations(now, 4).unwrap();
+        due.iter().map(|automation| automation.id).collect()
+    };
+    let at = history_occurrence(1).due_ms;
+    assert_eq!(
+        due(&registry, at),
+        [unchecked],
+        "nor does it hold others up"
+    );
+    let automation = registry.automation(unchecked).unwrap();
+    registry
+        .set_automation_enabled(unchecked, automation.revision, None, false, at)
+        .unwrap();
+    // It is looked at again soon, not at once.
+    assert_eq!(
+        registry.next_automation_deadline(at).unwrap(),
+        Some(at + 1000)
+    );
+    // Once too late to start, its turn is recorded as missed.
+    let late = at + crate::automations::MISFIRE_GRACE_MS;
+    assert_eq!(due(&registry, late), [waits]);
+    assert!(!registry.awaits_precheck_slot(waits, late).unwrap());
+
+    history_stop_precheck(&mut registry, &owners[0].firing, at, true);
+    assert_eq!(due(&registry, at), [waits], "a slot is free");
+    // Another that takes it first leaves this one its turn.
+    let first = registry.automation(owners[0].firing.automation).unwrap();
+    history_claim_manual(&mut registry, first.id, first.execution_revision, at);
+    assert!(registry.awaits_precheck_slot(waits, at).unwrap());
+    // What it missed says that no slot was free, not that nothing ran.
+    let automation = registry.automation(waits).unwrap();
+    let skipped = registry
+        .skip_automation_deadlines(
+            waits,
+            automation.execution_revision,
+            &history_occurrence(1),
+            history_occurrence(17),
+            late,
+        )
+        .unwrap();
+    assert_eq!(skipped.skip, Some(crate::automations::SkipReason::Capacity));
 }
 
 #[test]
@@ -1447,6 +1530,7 @@ fn scoped_history_prune_work_does_not_grow_with_unrelated_inventory() {
                 diagnostic: None,
                 skipped_occurrences: None,
                 account: None,
+                said: None,
             };
             insert_firing(tx, &firing, &occurrence_key(1, &firing.trigger), None).unwrap();
         }

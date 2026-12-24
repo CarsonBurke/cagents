@@ -1325,6 +1325,10 @@ impl State {
                 .is_some_and(|snapshot| account::routing::available(snapshot, now))
     }
 
+    /// The account work on `current` goes to: the one the background service
+    /// would start a chat on, by the same ranking and what each account has
+    /// left. It also counts the work running on each and how fast each one's
+    /// work has drawn on it, which this window doesn't know.
     fn available_alternate(
         &self,
         current: &Account,
@@ -1332,8 +1336,53 @@ impl State {
         model: Option<&str>,
         now: Millis,
     ) -> Option<Account> {
-        self.alternates_offering(current, only, model, now)
+        let candidates: Vec<_> = self
+            .alternates_offering(current, only, model, now)
             .filter(|candidate| self.usage_available_for_routing(candidate, now))
+            .collect();
+        // Drawing a view asks this too, so one account isn't ranked.
+        if let [only] = candidates.as_slice() {
+            return Some(only.account.clone());
+        }
+        let accounts: Vec<_> = candidates
+            .iter()
+            .map(|candidate| account::routing::CommandAccount {
+                id: &candidate.id,
+                provider: current.provider,
+                label: None,
+                enabled: true,
+                // Its usage was just read, which takes a sign-in.
+                signed_in: true,
+                usage: candidate.usage().snapshot.as_ref(),
+                antigravity_models: None,
+                sessions: &[],
+                expected_subagents: 0,
+                evidence: None,
+            })
+            .collect();
+        let variant = account::routing::CommandVariant {
+            provider: current.provider,
+            model,
+            effort: None,
+        };
+        let evaluation = account::routing::route_command(
+            &[variant],
+            &accounts,
+            None,
+            account::routing::Proposal { autonomous: false },
+            now,
+        );
+        if let Some(chosen) = evaluation.chosen() {
+            return candidates
+                .iter()
+                .find(|candidate| candidate.id == chosen.account)
+                .map(|candidate| candidate.account.clone());
+        }
+        // The ranking refuses them all where it lacks figures for the model,
+        // as always for Antigravity, whose quotas belong to models. The one
+        // with the most left is tried then.
+        candidates
+            .into_iter()
             .max_by(|left, right| {
                 let allowance = |candidate: &AccountState| {
                     candidate
@@ -1649,7 +1698,7 @@ impl LoginConflict {
                 "Added as {added_as}, but its home is now signed in to {now}. Sign it in to {added_as} again, or remove it."
             ),
             Self::SameHome { with } => {
-                format!("This is the same provider home as {with}, so both rows are one login.")
+                format!("This is the same home as {with}, so both rows are one login.")
             }
             Self::SameLogin { with } => format!(
                 "Signed in to the same login as {with}. Both draw on one allowance. Use Archive duplicate in the extra home's menu to keep its files, or sign it in to another login."
@@ -4253,7 +4302,10 @@ enum Placement {
 /// check the account surfaces offer, since figures otherwise keep themselves
 /// current. While a retry would be refused as too soon after the last, it
 /// says so rather than doing nothing.
-fn retry_failed_check<'a>(account: &AccountState, now: Millis) -> Element<'a, Message> {
+fn retry_failed_check<'a>(
+    account: &AccountState,
+    now: Millis,
+) -> crate::ui_controls::button::Button<'a, Message> {
     crate::ui_controls::button::quiet("Try again")
         .on_press_maybe(
             account
@@ -4262,7 +4314,6 @@ fn retry_failed_check<'a>(account: &AccountState, now: Millis) -> Element<'a, Me
                 .then(|| Message::AccountUi(Action::Refresh(account.id.clone()))),
         )
         .disabled_reason("Checked moments ago")
-        .into()
 }
 
 fn usage_window_row<'a>(

@@ -2087,6 +2087,41 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
     );
 }
 
+/// With several accounts to go to, the one named for new chats is the one the
+/// background service would choose: whose allowance would otherwise expire
+/// unused, though another has more left.
+#[test]
+fn new_chats_are_said_to_start_where_the_background_service_starts_them() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.account_ui.now_ms = now_ms();
+    let provider = Provider::Claude;
+    let [default, fuller, sooner] =
+        [421, 422, 423].map(|key| app.account_ui.add_managed_fixture(provider, key));
+    let account = app.account_ui.account(&default).unwrap().account.clone();
+    app.choose_accounts_for_test(|registry| registry.set_default(&account));
+    const HOUR: i64 = 3_600;
+    for (id, used, resets_in) in [
+        (&default, 1.0, 72 * HOUR),
+        (&fuller, 0.2, 144 * HOUR),
+        (&sooner, 0.4, 72 * HOUR),
+    ] {
+        app.account_ui.set_session_usage_fixture(id, Some(used));
+        let now = unix_seconds(app.account_ui.now_ms);
+        let state = app.account_ui.account_mut(id).unwrap();
+        let snapshot = state.usage_for_test().snapshot.as_mut().unwrap();
+        let window = &mut snapshot.windows[0];
+        window.kind = account::WindowKind::Weekly;
+        window.span_secs = Some(7 * 24 * 3_600);
+        window.resets_at = Some(now + resets_in);
+    }
+    assert_eq!(
+        app.account_ui
+            .new_work_account(provider, app.account_ui.now_ms)
+            .id(),
+        sooner
+    );
+}
+
 /// While the reader's default is out, new chats start on another account.
 /// The default stays their choice, and the pane and the status bar's list
 /// both show where new chats start meanwhile.
@@ -2312,7 +2347,7 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
         assert!(shown.contains(&unavailable), "width {width}: {shown:?}");
         assert!(
             !shown.iter().any(|text| text.contains("History starts now")
-                || text.contains("Not enough history")
+                || text.contains("No pace yet")
                 || text.contains("too soon to tell")
                 || text.contains("Weekly forecast")),
             "width {width}: {shown:?}"
@@ -2471,7 +2506,13 @@ fn usage_history_shows_by_default_until_hidden() {
     app.account_ui.forecasts = Arc::new(forecasts);
     let shows = |app: &Cagents, provider| {
         let (_, layout) = table_layout(&app.account_ui, 1_400.0);
-        rendered_texts(group(app, provider, &layout, None), 1_400.0 - 2.0 * GUTTER)
+        let texts = rendered_texts(group(app, provider, &layout, None), 1_400.0 - 2.0 * GUTTER);
+        // What the chart waits for is said in its place, and nowhere else.
+        assert!(
+            !texts.iter().any(|text| text.contains("No pace yet")),
+            "{texts:?}"
+        );
+        texts
             .iter()
             .any(|text| text.contains("Nothing to chart from the last"))
     };

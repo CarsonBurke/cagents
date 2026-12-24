@@ -189,7 +189,8 @@ pub(super) fn drop_ended(
         crate::host::chat::require_ended_resume_terminal(host, console, proof, true)?;
     } else {
         // What this daemon has ends through its own workers.
-        finished = crate::host::chat::retained_actor::finish_exited_with_console(host, bound.id)?;
+        finished =
+            crate::host::chat::retained_actor::finish_exited_with_console(host, bound.id, console)?;
         if finished.is_none() {
             let this_boot = console
                 .continuity

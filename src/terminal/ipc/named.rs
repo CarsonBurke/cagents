@@ -1043,6 +1043,24 @@ impl Operation for ResolveExistingChat {
     type Reply = crate::chat::Session;
 }
 
+/// Finds one conversation the daemon hosts, for a client that shows it without
+/// a window. It also finds one whose provider the daemon let go while it was
+/// idle, which [`ChatList`](super::ClientRequest::ChatList) leaves out. The
+/// reply can be attached. A daemon without this capability is sent nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedChat {
+    pub chat: TerminalId,
+    /// Whether to resume such a conversation first, in its own pane and under
+    /// its own account and settings. The reply is then the conversation that
+    /// runs, whose ID can be new. Nothing is sent to its agent.
+    pub resume: bool,
+}
+
+impl Operation for HostedChat {
+    const CAPABILITY: Capability = Capability::HostedChat;
+    type Reply = crate::chat::Session;
+}
+
 /// Reopen a project only through the close this window observed at selection.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReopenObservedProject {
@@ -1964,6 +1982,48 @@ mod tests {
             },
             &ChatStopReply { late: true },
         );
+    }
+
+    #[test]
+    fn hosted_chat_frames_match_the_recording() {
+        // The session's encoding follows the protocol, which is pinned here.
+        let version = 330;
+        super::super::peer_encoding::encoding_for(version, || {
+            super::super::peer_encoding::decoding_from(version, || {
+                exchange_matches_its_recording(
+                    version,
+                    &HostedChat {
+                        chat: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+                        resume: true,
+                    },
+                    &crate::chat::Session {
+                        id: TerminalId::from_uuid(uuid::Uuid::from_u128(2)),
+                        launch: crate::chat::Launch {
+                            provider: crate::agent::Provider::Codex,
+                            recipe: crate::model::LaunchRecipe {
+                                program: "codex".into(),
+                                arguments: vec!["--remote".into(), "unix://".into()],
+                                working_directory: "/saved".into(),
+                                environment: Default::default(),
+                                unset_environment: Default::default(),
+                            },
+                            session_id: Some("abcdabcd-abcd-4abc-8abc-abcdabcdabcd".into()),
+                            draft_model: None,
+                        },
+                        proof: Some(HostSessionProof {
+                            host_session_id: "session".into(),
+                            boot_id: "boot".into(),
+                            host_incarnation: "incarnation".into(),
+                        }),
+                        terminal: None,
+                        owned_codex_listener: None,
+                        native_continuity: crate::chat::NativeContinuity::Durable {
+                            provider_version: "0.166.0".into(),
+                        },
+                    },
+                );
+            });
+        });
     }
 
     #[test]

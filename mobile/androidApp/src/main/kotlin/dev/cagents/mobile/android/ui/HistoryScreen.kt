@@ -2,7 +2,6 @@ package dev.cagents.mobile.android.ui
 
 import android.content.ClipData
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,7 +13,6 @@ import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.only
@@ -27,9 +25,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -39,7 +36,6 @@ import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -58,6 +54,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -70,80 +67,82 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
-import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.HistoryQuery
-import dev.cagents.mobile.client.HistoryResults
+import dev.cagents.mobile.client.historyHint
 import dev.cagents.mobile.client.pairAgainToStartWork
 import dev.cagents.mobile.client.placeOf
-import dev.cagents.mobile.client.promptProblem
 import dev.cagents.mobile.protocol.SavedConversation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.serialization.json.Json
 
 /**
- * The conversations the computer's providers keep, the newest first: one open
- * on the computer opens on its tab, and any other shows where it left off, to
+ * The conversations the computers' providers keep, the newest first: one open
+ * on its computer opens on its tab, and any other shows where it left off, to
  * go on with. They are searched with everything else, from Projects.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun HistoryScreen(
-    vm: MainViewModel,
+    app: AppViewModel,
     snackbar: SnackbarHostState,
     /** Null where the list it came from shows beside it. */
     onBack: (() -> Unit)?,
     /** Opens a session on its tab. */
-    onOpen: (session: String) -> Unit,
-    /** Changes which computer shows; null with only one. */
-    onChooseComputer: (() -> Unit)?,
+    onOpen: (MainViewModel, session: String) -> Unit,
     /** Goes on to search them. */
     onSearch: () -> Unit,
-    onSettings: () -> Unit,
+    /** Shows what to know or change of a computer. */
+    onComputer: (String) -> Unit,
 ) {
-    val link by vm.link.collectAsStateWithLifecycle()
-    val computer by vm.name.collectAsStateWithLifecycle()
-    val search = vm.history
-    val results by search.results.collectAsStateWithLifecycle()
-    var project by rememberSaveable { mutableStateOf<String?>(null) }
-    val projects = link.projects.orEmpty()
-    // One closed since is no longer there to look in.
-    val within = project?.takeIf { chosen -> projects.any { it.id == chosen } }
-    val wanted = HistoryQuery(project = within)
-    // Coming back to the screen, or to the computer, looks again: what it lists may have been gone on with.
-    LaunchedEffect(search, link.live) { if (link.live) search.ask(wanted, again = true) }
-    LaunchedEffect(search, wanted) { if (link.live) search.ask(wanted) }
+    val all = everyComputer(app)
+    val wanted = HistoryQuery()
+    val found = all.filter { it.link.history || !it.link.loaded }.map { on ->
+        key(on.id) {
+            val search = on.vm.history
+            // Coming back to the screen, or to the computer, looks again: what it lists may have been gone on with.
+            LaunchedEffect(search, on.link.live, on.link.history) { if (on.link.live && on.link.history) search.ask(wanted, again = true) }
+            val results by search.results.collectAsStateWithLifecycle()
+            FoundOn(on, search, results)
+        }
+    }
+    val chats = remember(found.map { it.results }) { SavedChats.of(found.map { it.on.id to it.results }) }
+    val several = all.sumOf { it.link.projects.orEmpty().size } > 1
 
-    val agents by vm.agents.collectAsStateWithLifecycle()
-    var chosen by rememberSaveable(stateSaver = ChosenSaver) { mutableStateOf<SavedConversation?>(null) }
+    var chosen by rememberSaveable(stateSaver = SavedChat.Saver) { mutableStateOf<SavedChat?>(null) }
     val scope = rememberCoroutineScope()
     chosen?.let { kept ->
-        SavedConversationSheet(
-            vm = vm,
-            // As the last search has it: gone on with elsewhere meanwhile, it is open now.
-            conversation = results.conversations.firstOrNull { it.id == kept.id } ?: kept,
-            computer = computer,
-            link = link,
-            running = { agents?.tree?.placeOf(it) != null },
-            onOpen = {
-                chosen = null
-                onOpen(it)
-            },
-            onDismiss = { chosen = null },
-        )
+        val one = found.firstOrNull { it.on.id == kept.computer }
+        if (one == null) {
+            LaunchedEffect(kept) { chosen = null }
+        } else {
+            val agents by one.on.vm.agents.collectAsStateWithLifecycle()
+            SavedConversationSheet(
+                vm = one.on.vm,
+                // As the last search has it: gone on with elsewhere meanwhile, it is open now.
+                conversation = one.results.conversations.firstOrNull { it.id == kept.chat.id } ?: kept.chat,
+                computer = one.on.name,
+                link = one.on.link,
+                running = { agents?.tree?.placeOf(it) != null },
+                onOpen = {
+                    chosen = null
+                    onOpen(one.on.vm, it)
+                },
+                onDismiss = { chosen = null },
+            )
+        }
     }
 
     Scaffold(
@@ -154,85 +153,64 @@ internal fun HistoryScreen(
                     navigationIcon = {
                         onBack?.let { IconButton(onClick = it) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back") } }
                     },
-                    title = {
-                        ScreenTitle("Resume chat", "On $computer", onChooseComputer)
-                    },
-                    actions = {
-                        // Projects has nothing to search until one is open.
-                        if (projects.isNotEmpty()) IconButton(onClick = onSearch) { Icon(Icons.Outlined.Search, "Search chats") }
-                    },
+                    title = { Text("Resume chat", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    actions = { IconButton(onClick = onSearch) { Icon(Icons.Outlined.Search, "Search chats") } },
                 )
-                ConnectionBanner(
-                    connection = link.connection,
-                    hasData = results.answers != null,
-                    live = link.live,
-                    lastHeard = link.lastHeard,
-                    computer = computer,
-                    onRetry = vm::retryNow,
-                    onSettings = onSettings,
-                    onReviewHostKey = vm::reviewHostKey,
-                )
-                Column(Modifier.clearOfSides()) {
-                    if (projects.size > 1) {
-                        Row(
-                            Modifier.horizontalScroll(rememberScrollState()).selectableGroup().padding(horizontal = 16.dp, vertical = 4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            FilterChip(selected = within == null, onClick = { project = null }, label = { Text("All projects") })
-                            projects.forEach { each ->
-                                FilterChip(
-                                    selected = within == each.id,
-                                    onClick = { project = each.id },
-                                    label = { Text(each.name.ifBlank { "Untitled project" }) },
-                                )
-                            }
-                        }
-                    }
-                    // In a place of its own, so the list doesn't move as each search starts and ends.
-                    Box(Modifier.fillMaxWidth().padding(top = 4.dp).heightIn(min = 4.dp)) {
-                        if (results.searching || results.reading) LinearProgressIndicator(Modifier.fillMaxWidth())
-                    }
+                ConnectionsBanner(all, onComputer, hasData = found.any { it.results.answers != null })
+                // In a place of its own, so the list doesn't move as each search starts and ends.
+                Box(Modifier.fillMaxWidth().clearOfSides().heightIn(min = 4.dp)) {
+                    if (found.any { it.results.searching || it.results.reading }) LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
             }
         },
     ) { padding ->
+        val asked = found.filter { it.on.link.live }
         when {
-            // Nothing was looked for since the words changed, so what shows would pass for what they match.
-            !link.live && results.answersAnother(wanted) -> EmptyState(
+            chats.chats.isNotEmpty() || (all.size > 1 && found.any { (it.on.standing.away && it.on.link.connection != ConnectionState.Offline) || it.results.failure != null }) ->
+                Conversations(found, chats, all, onComputer, place = { placeOf(it, all, several) }, padding) { picked ->
+                    val vm = all.firstOrNull { it.id == picked.computer }?.vm
+                    if (vm != null) scope.launch { vm.openFor(picked.chat)?.let { onOpen(vm, it) } ?: run { chosen = picked } }
+                }
+            asked.isEmpty() -> EmptyState(
                 Icons.Outlined.History,
                 "Not connected",
-                "These chats are listed once $computer is connected again.",
+                "Your chats are listed once connected again.",
                 Modifier.padding(padding),
             )
-            results.conversations.isNotEmpty() -> Conversations(
-                results, showProject = within == null && projects.size > 1, padding,
-                onMore = search::more,
-                onAgain = { search.ask(wanted, again = true) },
-                explain = vm::explainHistory,
-                onChoose = { conversation ->
-                    scope.launch { vm.openFor(conversation)?.let(onOpen) ?: run { chosen = conversation } }
-                },
-            )
-            results.failure != null -> EmptyState(
-                Icons.Outlined.History,
-                "No chats could be listed",
-                vm.explainHistory(results.failure!!),
-                Modifier.padding(padding),
-                action = { TextButton(onClick = { search.ask(wanted, again = true) }) { Text("Try again") } },
-            )
-            // Until the computer has read everything, nothing found yet isn't nothing to find.
-            results.answers == null || results.searching || results.reading ->
-                if (results.reading) {
-                    EmptyState(Icons.Outlined.History, "Looking for chats…", "$computer hasn't read them all yet.", Modifier.padding(padding))
+            asked.any { it.results.failure != null } -> asked.first { it.results.failure != null }.let { one ->
+                EmptyState(
+                    Icons.Outlined.History,
+                    "No chats could be listed",
+                    one.on.vm.explainHistory(one.results.failure!!),
+                    Modifier.padding(padding),
+                    action = { TextButton(onClick = one.search::again) { Text("Try again") } },
+                )
+            }
+            // Until the computers have read everything, nothing found yet isn't nothing to find.
+            asked.any { it.results.pending(wanted) } ->
+                if (asked.any { it.results.reading }) {
+                    EmptyState(Icons.Outlined.History, "Looking for chats…", "They haven't all been read yet.", Modifier.padding(padding))
                 }
             else -> EmptyState(
                 Icons.Outlined.History,
-                if (within == null) "No chats yet" else "No chats in ${projects.first { it.id == within }.name.ifBlank { "this project" }} yet",
-                "Chats with your agents appear here once they have started.",
+                "No chats yet",
+                listOfNotNull("Chats with your agents appear here once they have started.", withoutHistory(all)).joinToString(" "),
                 Modifier.padding(padding),
             )
         }
     }
+}
+
+/** What to update for the saved chats of every one of [all] to be found; null when they are. */
+internal fun withoutHistory(all: List<OnComputer>): String? =
+    all.filter { it.link.loaded && !it.link.history }.ifEmpty { null }?.let { old -> historyHint(old.joinToString(" and ") { it.name }) }
+
+/** Where a saved chat ran, with [several] projects to tell it from, and on which computer, where another has a project of that name. */
+@Composable
+internal fun placeOf(saved: SavedChat, all: List<OnComputer>, several: Boolean): String? {
+    val project = saved.chat.project.ifBlank { null }
+    val computer = all.firstOrNull { it.id == saved.computer }?.let { on -> key(on.id) { on.vm.tellingApart(project) } }
+    return listOfNotNull(project.takeIf { several }, computer).joinToString(" · ").ifEmpty { null }
 }
 
 /** One written to this recently may still be running elsewhere, as the desktop's Resume conversation says. */
@@ -241,61 +219,49 @@ private const val RECENT_MS = 2 * 60 * 1_000L
 /** The most characters looked for: a phrase, not a pasted page. */
 internal const val MAX_QUERY = 200
 
-internal val ChosenSaver: Saver<SavedConversation?, String> = Saver(
-    save = { chosen -> chosen?.let { Json.encodeToString(SavedConversation.serializer(), it) }.orEmpty() },
-    restore = { text -> text.ifEmpty { null }?.let { Json.decodeFromString(SavedConversation.serializer(), it) } },
-)
-
 @Composable
 private fun Conversations(
-    results: HistoryResults,
-    showProject: Boolean,
+    found: List<FoundOn>,
+    chats: SavedChats,
+    all: List<OnComputer>,
+    onComputer: (String) -> Unit,
+    place: @Composable (SavedChat) -> String?,
     padding: PaddingValues,
-    onMore: () -> Unit,
-    onAgain: () -> Unit,
-    explain: (Exception) -> String,
-    onChoose: (SavedConversation) -> Unit,
+    onChoose: (SavedChat) -> Unit,
 ) {
     val now = rememberNow()
-    // Another question's answers start at the top; the same one's stay where they were read to, as on coming back.
-    val list = rememberSaveable(results.answers, saver = LazyListState.Saver) { LazyListState() }
-    AskForMore(list, results, onMore)
+    val list = rememberLazyListState()
+    AskForMore(list, chats, found)
     LazyColumn(
         state = list,
         contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding() + 16.dp),
         modifier = Modifier.fillMaxSize().consumeWindowInsets(padding).imePadding(),
     ) {
-        results.failure?.takeUnless { results.failedMore }?.let { failure ->
-            item(key = "failure", contentType = "failure") { HistoryProblem(explain(failure), onAgain) }
-        }
-        items(results.conversations, key = { it.id }, contentType = { "conversation" }) { conversation ->
-            ConversationRow(conversation, showProject, now, onChoose)
-        }
-        if (results.more && !results.reading) moreConversations(results, explain, onAgain)
+        historyProblems(found.filter { !it.results.failedMore }, several = found.size > 1)
+        items(chats.chats, key = { it.key }, contentType = { "conversation" }) { ConversationRow(it.chat, place(it), now) { _ -> onChoose(it) } }
+        historyProblems(found.filter { it.results.failedMore }, several = found.size > 1)
+        if (chats.waitsFor != null) moreConversations()
+        withoutHistory(all)?.let { item(key = "outdated", contentType = "note") { FindNote(it) } }
+        unreached(all, onComputer)
     }
 }
 
-/** Asks for the next conversations once [list] shows within a screen of its end. */
+/** Asks the computer [chats] waits for its next ones, once [list] shows within a screen of its end. */
 @Composable
-internal fun AskForMore(list: LazyListState, results: HistoryResults, onMore: () -> Unit) {
-    val latestMore by rememberUpdatedState(onMore)
-    LaunchedEffect(list, results.conversations.size, results.reading, results.searching) {
+internal fun AskForMore(list: LazyListState, chats: SavedChats, found: List<FoundOn>) {
+    val one = found.firstOrNull { it.on.id == chats.waitsFor }
+    // Asked while an earlier answer is awaited, it would be dropped: it is asked again after that one.
+    LaunchedEffect(list, chats, one?.search, one?.results?.searching, one?.results?.reading, one?.on?.link?.live) {
+        val search = one?.takeIf { !it.results.searching }?.search ?: return@LaunchedEffect
         snapshotFlow { list.layoutInfo.run { (visibleItemsInfo.lastOrNull()?.index ?: 0) >= totalItemsCount - AHEAD } }
-            .collect { near -> if (near) latestMore() }
+            .collect { near -> if (near) search.more() }
     }
 }
 
-/** The end of a list with more to come: its next page on its way, or why that failed. */
-internal fun LazyListScope.moreConversations(results: HistoryResults, explain: (Exception) -> String, onAgain: () -> Unit) {
+/** The end of a list with more to come. */
+internal fun LazyListScope.moreConversations() {
     item(key = "more", contentType = "more") {
-        val failure = results.failure?.takeIf { results.failedMore }
-        if (failure != null) {
-            HistoryProblem(explain(failure), onAgain)
-        } else {
-            Box(Modifier.fillMaxWidth().heightIn(min = 56.dp), Alignment.Center) {
-                if (results.searching) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-            }
-        }
+        Box(Modifier.fillMaxWidth().heightIn(min = 56.dp), Alignment.Center) { CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp) }
     }
 }
 
@@ -311,16 +277,21 @@ private fun titleOf(conversation: SavedConversation): String =
  * the search found it, or last.
  */
 @Composable
-internal fun ConversationRow(conversation: SavedConversation, showProject: Boolean, now: Long, onChoose: (SavedConversation) -> Unit) {
+internal fun ConversationRow(
+    conversation: SavedConversation,
+    /** Where it ran, where that tells it from others. */
+    place: String?,
+    now: Long,
+    onChoose: (SavedConversation) -> Unit,
+) {
     val title = titleOf(conversation)
-    val project = conversation.project.takeIf { showProject && it.isNotBlank() }
     // One that is open opens there; whether it could go on without that is for when it has stopped.
     val cant = conversation.unavailable.takeIf { conversation.session == null }
     val said = conversation.passage ?: conversation.lastReply ?: conversation.lastPrompt?.takeIf { it != conversation.title }
     val spoken = listOfNotNull(
         title,
         conversation.providerLabel,
-        project,
+        place,
         conversation.worktree?.let { "worktree $it" },
         "open".takeIf { conversation.session != null },
         spokenAge(conversation.updatedAt, now),
@@ -357,14 +328,14 @@ internal fun ConversationRow(conversation: SavedConversation, showProject: Boole
                     Text(it, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
                 }
             }
-            if (project != null || conversation.worktree != null || conversation.session != null || cant != null) {
+            if (place != null || conversation.worktree != null || conversation.session != null || cant != null) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (conversation.session != null) {
                         Text("Open", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                     } else if (cant != null) {
                         Text("Can't resume", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.error)
                     }
-                    project?.let {
+                    place?.let {
                         Text(
                             it,
                             style = MaterialTheme.typography.bodySmall,
@@ -423,7 +394,6 @@ internal fun SavedConversationSheet(
     val latestOpened by rememberUpdatedState(opened)
     val latestBusy by rememberUpdatedState(busy)
     LaunchedEffect(going?.session) { going?.session?.let { latestOpened(it) } }
-    val focus = LocalFocusManager.current
     val dismiss = {
         if (!latestBusy) {
             dictating.stop()
@@ -500,25 +470,7 @@ internal fun SavedConversationSheet(
                     if (now - conversation.updatedAt < RECENT_MS) {
                         SheetNote("Active moments ago. It may still be running in another window or terminal.")
                     }
-                    val tooLong = promptProblem(message.text) != null
-                    DictationStatus(dictating)
-                    Spacer(Modifier.height(8.dp))
-                    MessageField(
-                        value = message.input,
-                        onValueChange = { message.input = it },
-                        placeholder = "What should it do next?",
-                        dictating = dictating,
-                        readOnly = !message.restored,
-                        enabled = !busy,
-                        isError = tooLong,
-                        minLines = 2,
-                        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                    )
-                    if (tooLong) Note("This message is too long to send from the phone.", error = true)
-                    GoOnButton("Resume", "Resuming…", busy, enabled = link.live && message.text.isNotBlank() && !tooLong) {
-                        dictating.stop()
-                        focus.clearFocus()
+                    ResumeBox(conversation, message, dictating, busy, link.live) {
                         message.keep()
                         vm.goOn(conversation, message.text)
                     }

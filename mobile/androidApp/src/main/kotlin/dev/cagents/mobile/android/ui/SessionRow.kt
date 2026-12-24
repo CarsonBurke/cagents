@@ -6,19 +6,15 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.CallSplit
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.Icon
@@ -29,101 +25,18 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.compose.ui.platform.LocalContext
-import dev.cagents.mobile.client.AgentsTree
 import dev.cagents.mobile.client.AttentionInbox
 import dev.cagents.mobile.client.problemText
-import dev.cagents.mobile.client.workHint
 import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.Session
 import dev.cagents.mobile.protocol.Surface as SessionSurface
-
-/**
- * What Work shows of a computer whose cagents doesn't list its work: the
- * linked worktrees agents work in, by branch, with those agents.
- */
-@Composable
-internal fun AgentBranches(
-    vm: MainViewModel,
-    computer: String,
-    selected: String?,
-    onOpen: (String) -> Unit,
-    padding: PaddingValues,
-) {
-    val agents by vm.agents.collectAsStateWithLifecycle()
-    val tree = agents?.tree
-    val now = rememberNow()
-    val branches = remember(tree) { tree?.let(::branches).orEmpty() }
-    val providers = remember(tree) { tree?.providers ?: 0 }
-    val channels = remember(tree) {
-        tree?.projects.orEmpty().flatMap { project -> project.channels.map { it.id to it.title.ifBlank { "New channel" } } }.toMap()
-    }
-    LazyColumn(
-        contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding() + 16.dp),
-        modifier = Modifier.fillMaxSize(),
-    ) {
-        item(key = "notice", contentType = "notice") {
-            Notice("${workHint(computer)} Until then, here are the branches your agents work in.")
-        }
-        if (branches.isEmpty()) {
-            item(key = "empty", contentType = "empty") {
-                Text(
-                    "No agent is working in a branch of its own.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.clearOfSides().padding(horizontal = 16.dp, vertical = 24.dp),
-                )
-            }
-        }
-        branches.forEach { branch ->
-            item(key = "branch/${branch.projectId}/${branch.name}", contentType = "branch") {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clearOfSides()
-                        .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 4.dp)
-                        .semantics(mergeDescendants = true) { heading() },
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(Icons.AutoMirrored.Outlined.CallSplit, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
-                    Spacer(Modifier.width(16.dp))
-                    Column {
-                        Text(branch.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(branch.project, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-            }
-            branch.sessions.forEach { session ->
-                item(key = "branch/${branch.projectId}/${branch.name}/${session.id}", contentType = "session") {
-                    SessionRow(session, branch.name, session.channel?.let(channels::get), selected = selected == session.id, now = now, onOpen = onOpen, showProvider = providers > 1)
-                }
-            }
-        }
-    }
-}
-
-private data class Branch(val projectId: String, val project: String, val name: String, val sessions: List<Session>)
-
-/**
- * Each linked worktree some session or agent works in, by project and
- * branch, in the sidebar's order. Only a project's sessions have one.
- */
-private fun branches(tree: AgentsTree): List<Branch> = tree.projects.flatMap { project ->
-    (project.channels.flatMap { it.entries } + project.loose)
-        .flatMap { listOf(it.session) + it.agents }
-        .mapNotNull { session -> session.worktree?.let { it to session } }
-        .groupBy({ it.first }, { it.second })
-        .map { (name, members) -> Branch(project.id, project.name, name, members.sortedWith(AgentsTree.SessionOrder)) }
-}
 
 private val Session.waiting: Boolean get() = activity == Activity.Waiting && !exited
 

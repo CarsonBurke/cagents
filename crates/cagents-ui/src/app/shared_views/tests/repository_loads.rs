@@ -2,6 +2,8 @@
 //! [`Cagents::defer_repository_reconciliation`].
 
 use super::*;
+use crate::app::projection_oracle::assert_projected;
+use crate::app::terminal_output_tests::projections;
 use crate::model::WorktreeId;
 use crate::workspace_model::{ModelChannel, ModelProject};
 
@@ -433,4 +435,92 @@ fn a_load_that_opens_cards_reconciles_at_once() {
         "the opened project's registry channel is adopted by the load itself"
     );
     assert_eq!(app.sidebar_model.project(project).unwrap().id, project);
+}
+
+/// A run of background loads projects once before the pass that reconciles
+/// them, however many there are. It leaves the workspace that projecting after
+/// each load leaves, with everything the window derives from it current.
+#[test]
+fn background_loads_share_one_projection() {
+    let workspace = RestoredWorkspace::new();
+    let run = |shares: bool| {
+        let (mut app, loads) = workspace.app();
+        let (sender, published) = test_model_channel();
+        app.workspace_model_tx = sender;
+        drop(app.project_workspace(false));
+        if shares {
+            app.shared_projection.enable();
+        }
+        let before = projections();
+        for load in loads {
+            drop(app.update(load));
+        }
+        let loading = projections() - before;
+        drop(app.update(Message::RepositoryReconciliationDue));
+        let reconciled = projections() - before;
+        // The run's own message finds nothing left owed.
+        drop(app.update(Message::SharedProjectionDue));
+        assert_eq!(projections() - before, reconciled);
+        assert_projected(&mut app);
+        ((loading, reconciled), self::reconciled(&app, &published))
+    };
+
+    let (passes, shared) = run(true);
+    assert_eq!(passes, (0, 2));
+    let (passes, each) = run(false);
+    assert_eq!(passes, (4, 5));
+    assert_eq!(shared.durable, each.durable);
+    assert_eq!(shared.model, each.model);
+    assert_eq!(shared.baseline, each.baseline);
+}
+
+/// A message that is no part of the run finds what the loads left owed both
+/// projected and reconciled, in that order.
+#[test]
+fn another_message_settles_the_loads_before_it() {
+    let (mut app, loads) = RestoredWorkspace::new().app();
+    drop(app.project_workspace(false));
+    app.shared_projection.enable();
+    let before = projections();
+    for load in loads {
+        drop(app.update(load));
+    }
+    assert!(!app.pending_repository_reconciliation.is_empty());
+    assert_eq!(projections() - before, 0);
+    // Owes nothing itself: the loads' projection and the reconciliation's.
+    drop(app.update(Message::NavigationSaveDue(u64::MAX)));
+    assert!(app.pending_repository_reconciliation.is_empty());
+    assert_eq!(projections() - before, 2);
+    assert_projected(&mut app);
+}
+
+/// Repaint ticks leave a run's projection owed; the run's own message, or any
+/// message that is no part of the run, runs it once.
+#[test]
+fn a_run_projects_once_it_ends() {
+    let arrival = || {
+        Message::GitUi(git_ui::Action::Remote {
+            project: ProjectId::new(),
+            generation: 1,
+            result: Err("answered after the project closed".into()),
+        })
+    };
+    let mut app = super::super::super::tests::context_inspector_test_app(false);
+    drop(app.project_workspace(false));
+    app.shared_projection.enable();
+
+    let before = projections();
+    for _ in 0..3 {
+        drop(app.update(arrival()));
+        drop(app.update(Message::ChatUi(chat_ui::Action::Tick)));
+    }
+    assert_eq!(projections() - before, 0);
+    drop(app.update(Message::SharedProjectionDue));
+    assert_eq!(projections() - before, 1);
+
+    drop(app.update(arrival()));
+    assert_eq!(projections() - before, 1);
+    // Owes nothing itself: what runs is what the arrival left.
+    drop(app.update(Message::NavigationSaveDue(u64::MAX)));
+    assert_eq!(projections() - before, 2);
 }

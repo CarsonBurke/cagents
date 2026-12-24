@@ -495,7 +495,7 @@ pub(super) fn initial_terminal_attachment(
         || !proof.is_complete()
         || !terminal.session.continuity.can_resume_live(proof)
     {
-        return Err("The initial terminal has ambiguous or unconfirmed issued ownership".into());
+        return Err("cagents can't confirm which terminal belongs to this pane".into());
     }
     Ok(Some(terminal.session.clone()))
 }
@@ -684,6 +684,13 @@ pub(super) fn recover_terminal(
     Ok((recovered, mode))
 }
 
+/// Why a device whose cagents predates [`RecoverTerminal`] can't look for a
+/// terminal its daemon doesn't list.
+///
+/// [`RecoverTerminal`]: crate::terminal_ipc::named::RecoverTerminal
+pub(super) const RECOVERY_NEEDS_UPDATE: &str =
+    "Update cagents on the selected device to recover this saved terminal";
+
 pub(super) fn recover_device_terminal(
     endpoint: crate::device::DeviceEndpoint,
     source: TerminalSession,
@@ -711,16 +718,14 @@ pub(super) fn recover_device_terminal_on(
     use crate::terminal_ipc::capabilities::Capability;
 
     if !client.supports(Capability::RecoverTerminal) {
-        let update_required =
-            "Update cagents on the selected device to recover this saved terminal";
         let proof = client.proof().clone();
         if !source.continuity.can_resume_live(&proof) {
-            return Err(update_required.into());
+            return Err(RECOVERY_NEEDS_UPDATE.into());
         }
         let terminals = client.list().map_err(|error| error.reason())?;
         let existing =
             crate::terminal::recovery::live_on_original_host(&source, &proof, &terminals)
-                .ok_or(update_required)?;
+                .ok_or(RECOVERY_NEEDS_UPDATE)?;
         return Ok(Some(shared_terminal_attachment(
             existing.session.clone(),
             proof,

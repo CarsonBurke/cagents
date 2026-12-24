@@ -420,12 +420,18 @@ impl Cagents {
                 else {
                     return Task::none();
                 };
-                viewer.update(action).map(move |action| {
+                let opening = viewer.page_count() == 0;
+                let task = viewer.update(action).map(move |action| {
                     cosmic::Action::App(Message::BrowserDocument(
                         card,
                         Action::Viewer(generation, action),
                     ))
-                })
+                });
+                if opening && viewer.page_count() > 0 {
+                    Task::batch([task, self.focus_browser_pdf(card)])
+                } else {
+                    task
+                }
             }
             Action::Download => self.save_browser_document(card, downloads_directory),
             Action::OpenExternally => self.open_browser_document(card),
@@ -519,6 +525,37 @@ impl Cagents {
         }
     }
 
+    /// The PDF pane `card` shows, once there are pages to read.
+    pub(super) fn browser_pdf(&self, card: CardId) -> Option<(u64, &PdfDocument)> {
+        let Some(CardRuntime::Browser(browser)) = self.cards.get(&card) else {
+            return None;
+        };
+        let document = browser.document.as_ref()?;
+        document
+            .viewer
+            .as_ref()
+            .filter(|viewer| viewer.page_count() > 0)
+            .map(|viewer| (document.generation, viewer))
+    }
+
+    /// Gives the PDF pane `card` shows the keyboard its page would have, so
+    /// the keys that scroll a page scroll it: once its pages open, and once
+    /// the address or find bar lets go. Any other control in use keeps it.
+    pub(super) fn focus_browser_pdf(&self, card: CardId) -> Task<Message> {
+        let typing = match self.cards.get(&card) {
+            Some(CardRuntime::Browser(browser)) => browser.typing.is_some(),
+            _ => return Task::none(),
+        };
+        if typing || self.browser_pdf(card).is_none() || !self.card_holds_keyboard(card) {
+            return Task::none();
+        }
+        workspace_widget::focus_after_loading(
+            self.card_header_widget_id(card),
+            self.card_keyboard_focus(card),
+        )
+        .map(cosmic::Action::App)
+    }
+
     /// Saves the file into the reader's downloads folder, fetching it first
     /// when it has not been.
     fn save_browser_document(
@@ -581,6 +618,7 @@ impl Cagents {
         let Ok(url) = Url::from_file_path(path) else {
             return Task::none();
         };
+        let name = super::file_ui::file_name(path);
         let opened = self.system_url_opener.open_tracked(url);
         cosmic::task::future(async move {
             let lease = cached.map(ReceivedFile::begin_external_open);
@@ -593,7 +631,10 @@ impl Cagents {
                         .is_none_or(|error| error.may_have_opened()),
                 );
             }
-            Message::BrowserDocumentOpened(result.map(drop).map_err(|error| error.into_message()))
+            Message::BrowserDocumentOpened {
+                name,
+                result: result.map_err(|error| error.into_message()),
+            }
         })
     }
 
@@ -896,7 +937,8 @@ mod tests {
         ));
         assert!(matches!(
             task_app_message(open),
-            Message::BrowserDocumentOpened(Ok(()))
+            Message::BrowserDocumentOpened { name, result: Ok(file_manager::Opened::WithApplication) }
+                if name == "paper.pdf"
         ));
         drop(runtime);
         assert_eq!(
@@ -905,6 +947,89 @@ mod tests {
         );
         assert_eq!(std::fs::read(path).unwrap(), b"%PDF-");
         assert_eq!(std::fs::read(saved).unwrap(), b"%PDF-");
+    }
+
+    /// The pages of a PDF scroll and zoom from the keyboard, as the page they
+    /// stand in for would.
+    #[test]
+    fn an_opened_pdf_takes_the_keys_its_page_had() {
+        use super::super::tests::{app_showing_a_page, task_focuses, task_focuses_from};
+        use cagents_ui_kit::editor::{DocumentPage, PageSize, PdfPage};
+        let (mut app, card) = app_showing_a_page();
+        let header = app.card_header_widget_id(card);
+        let page = Url::parse("https://example.test/paper.pdf").unwrap();
+        drop(app.browser_document_found(
+            card,
+            UnrenderableDocument::agent_pdf(page, "application/pdf".into(), String::new()),
+        ));
+        let (viewer, rendering) =
+            PdfDocument::open("paper.pdf".into(), crate::editor::PdfTone::Original, 1.0);
+        drop(rendering);
+        let pages = viewer.focus_id();
+        let document = app.browser_document_mut(card, None).unwrap();
+        document.viewer = Some(viewer);
+        let generation = document.generation;
+        assert_eq!(app.card_keyboard_focus(card), header, "no pages yet");
+
+        let size = PageSize {
+            width: 612.0,
+            height: 792.0,
+        };
+        let opened = app.update_browser_document(
+            card,
+            Action::Viewer(
+                generation,
+                PdfAction::Rendered {
+                    page: 0,
+                    request: 1,
+                    result: Ok(DocumentPage {
+                        pages: 1,
+                        sizes: [size].into(),
+                        page: PdfPage {
+                            index: 0,
+                            width: 1,
+                            height: 1,
+                            points_wide: size.width,
+                            rgba: vec![255; 4].into(),
+                        },
+                    }),
+                },
+            ),
+        );
+        assert_eq!(app.card_keyboard_focus(card), pages);
+        assert_eq!(task_focuses_from(opened, &pages, &header), (true, false));
+        assert_eq!(
+            task_focuses(app.focus_browser_pdf(card), &pages),
+            (false, true),
+            "a control in use keeps the keyboard"
+        );
+        let pressed = app.focus_pane_keyboard_after_press(card);
+        assert!(
+            cosmic::iced::runtime::task::into_stream(pressed).is_some(),
+            "a press on the viewer's own buttons returns the keyboard to it"
+        );
+        drop(app.update(Message::FocusBrowserAddress(card)));
+        assert_eq!(
+            task_focuses_from(app.focus_browser_pdf(card), &pages, &header),
+            (false, true),
+            "the address keeps what is typed in it"
+        );
+        let left = app.update(Message::BrowserTyping {
+            card,
+            control: None,
+        });
+        assert_eq!(task_focuses_from(left, &pages, &header), (true, false));
+        let returned = app.focus_pane_keyboard(card);
+        assert_eq!(task_focuses(returned, &pages), (true, false));
+
+        let zoom = |app: &mut Cagents, step| {
+            drop(app.update_browser_view(card, browser_view::Action::Zoom(step)));
+            app.browser_pdf(card).unwrap().1.zoom_fraction()
+        };
+        let fitted = zoom(&mut app, 0);
+        assert!(zoom(&mut app, 1) > fitted);
+        assert!(zoom(&mut app, -1) < zoom(&mut app, 1));
+        assert_eq!(zoom(&mut app, 0), fitted);
     }
 
     #[tokio::test]

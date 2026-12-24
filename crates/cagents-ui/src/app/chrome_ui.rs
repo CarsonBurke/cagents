@@ -173,6 +173,22 @@ pub(super) struct State {
 mod tests;
 
 impl State {
+    /// Finds the terminal tabs titled alike from `terminal_titles`, and
+    /// whether that changed which tabs show their number.
+    pub(super) fn find_ambiguous_terminals(&mut self) -> bool {
+        let mut seen = HashMap::<(&Path, &str), CardId>::new();
+        let mut ambiguous = HashSet::new();
+        for (id, title) in &self.terminal_titles {
+            if let Some(first) = seen.insert((title.scope.as_path(), title.key.as_str()), *id) {
+                ambiguous.insert(first);
+                ambiguous.insert(*id);
+            }
+        }
+        let changed = ambiguous != self.ambiguous_terminals;
+        self.ambiguous_terminals = ambiguous;
+        changed
+    }
+
     pub(super) fn with_user_titles(
         mut self,
         titles: HashMap<CardId, String>,
@@ -2955,16 +2971,14 @@ impl Cagents {
                         .on_submit(|_| Message::ChromeUi(Action::RenameSubmit))
                         .into(),
                     design::caption(caption).into(),
-                    widget::row::with_children(vec![
+                    dialog_ui::confirmation_actions(
                         crate::ui_controls::button::secondary("Cancel")
-                            .on_press(Message::ChromeUi(Action::RenameCancel))
-                            .into(),
+                            .on_press(Message::ChromeUi(Action::RenameCancel)),
                         crate::ui_controls::button::primary(submit.unwrap_or("Rename"))
-                            .on_press_maybe(submit.map(|_| Message::ChromeUi(Action::RenameSubmit)))
-                            .into(),
-                    ])
-                    .spacing(space::XS)
-                    .into(),
+                            .on_press_maybe(
+                                submit.map(|_| Message::ChromeUi(Action::RenameSubmit)),
+                            ),
+                    ),
                 ])
                 .spacing(space::S),
             )

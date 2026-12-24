@@ -2093,6 +2093,52 @@ fn a_login_change_is_confirmed_against_the_registry_on_disk() {
     assert_eq!(login_changes_noticed(&app), 1);
 }
 
+/// `cagents account` can add an account from a terminal of this very window,
+/// which never lost the focus that would have it look again.
+#[tokio::test]
+async fn an_account_added_from_a_terminal_joins_the_accounts_on_show() {
+    use cosmic::iced::futures::StreamExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let store = Store::at(directory.path().join("registry"));
+    app.account_ui.store = Some(store.clone());
+    let home = directory.path().join("work");
+    std::fs::create_dir(&home).unwrap();
+    let key = uuid::Uuid::from_u128(7);
+    store
+        .update(|registry| {
+            registry
+                .link(Provider::Codex, key, home.clone(), None, None, 3)
+                .unwrap();
+        })
+        .unwrap();
+    let added = |app: &Cagents| {
+        app.account_ui
+            .accounts
+            .iter()
+            .any(|state| state.account.resolved_home().as_deref() == Some(home.as_path()))
+    };
+    assert!(!added(&app));
+
+    let tick = app.update(Message::AccountUi(Action::Tick));
+    let mut stream = iced::runtime::task::into_stream(tick).expect("the list is read again");
+    let loaded = tokio::time::timeout(Duration::from_secs(60), async {
+        while let Some(action) = stream.next().await {
+            if let iced::runtime::Action::Output(cosmic::Action::App(message)) = action
+                && matches!(message, Message::AccountUi(Action::RegistryLoaded(_)))
+            {
+                return message;
+            }
+        }
+        panic!("the tick didn't read the list");
+    })
+    .await
+    .expect("the list wasn't read within 60 seconds");
+    drop(app.update(loaded));
+    assert!(added(&app));
+}
+
 #[test]
 fn a_login_change_the_registry_cannot_confirm_is_still_reported() {
     let directory = tempfile::tempdir().unwrap();

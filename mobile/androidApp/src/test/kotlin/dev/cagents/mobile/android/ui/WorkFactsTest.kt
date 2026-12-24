@@ -37,9 +37,16 @@ class WorkFactsTest {
             unpushed = true,
         )
         assertEquals(
-            listOf("Conflicts", "1 check failed", "Changes requested", "shop", "+14 −3", "1 file", "2 not committed", "Not all pushed"),
+            listOf("Conflicts", "1 check failed", "Changes requested", "2 not committed", "Not all pushed", "shop", "+14 −3"),
             facts(item, "shop"),
         )
+    }
+
+    @Test
+    fun whatTheStepSaysIsNotSaidTwice() {
+        val item = WorkItem("i", pullRequest = open, unpushed = true)
+        assertEquals(emptyList(), facts(item.copy(nextStep = NextStep(NextStepGroup.NeedsYou, "Has commits that aren't pushed"))))
+        assertEquals(listOf("Not all pushed"), facts(item.copy(nextStep = NextStep(NextStepGroup.UnderWay, "Waits for a review"))))
     }
 
     @Test

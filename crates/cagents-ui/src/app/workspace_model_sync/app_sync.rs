@@ -614,6 +614,7 @@ impl Cagents {
         });
         // A complete model or the daemon's answer moves a strip's panes too.
         let strip = self.strip_on_screen();
+        let strip = self.strip_after(strip, edit);
         let (task, projection) = self.project_workspace_model_update(update);
         let projection = projection.widen(settled);
         // An update that settled nothing keeps its own task as it is.
@@ -2703,7 +2704,9 @@ impl Cagents {
             .is_some_and(|current| current.same_process(&session))
             || agent.console.as_ref().is_some_and(|current| {
                 HostedSession::Terminal(current.clone()).same_process(&session)
-            });
+            })
+            || matches!(&session, HostedSession::Chat(reader)
+                if crate::workspace_model::views::reads_finished_run(agent, reader));
         let saved_matches = match display.pane.as_ref().map(|pane| &pane.kind) {
             Some(CardKind::Chat(current)) => {
                 HostedSession::Chat(current.clone()).same_process(&session)

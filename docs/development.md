@@ -1197,8 +1197,8 @@ The sentinel also reads GitHub's own runs on `main`, which test what landed but
 tell nobody when they fail. For each of the Rust, Script contracts, Script
 contracts, more, Mobile app and Deploy website to GitHub Pages workflows whose
 newest finished run failed, it keeps an issue titled **Main GitHub sentinel:
-WORKFLOW failed**, with a link to the run, the jobs and steps that failed, their
-failed tests or errors, and the commits since the last run that passed. A later
+WORKFLOW failed**, with a link to the run, the commits since the last run that
+passed, the jobs and steps that failed, and their failed tests or errors. A later
 run that passes closes it; a cancelled or replaced run changes nothing, and
 neither does a push that a workflow doesn't run for, such as one that leaves the
 website alone. It reads at the start of a tick and after each lane, at most once
@@ -1208,9 +1208,14 @@ requests, it waits as long as the answer says. What it last read is in
 `github-runs.json` in the state directory. See `scripts/github_runs.py`. The
 Rust workflow's issue lists each lane whose code failed, and `scripts/land-pr`
 [holds landings into those](#landing-a-pull-request). A lane stopped by
-something else, such as a full disk or a step that ran out of time, is named
-only in what the run said. It holds no landing unless its code had failed
-before: a lane that failed holds them until it passes.
+something else, such as a full disk or a step that ran out of time before any
+test had failed, is named only in what the run said. It holds no landing unless
+its code had failed before: a lane that failed holds them until it passes.
+
+When GitHub has said nothing for four hours, the sentinel opens **Main GitHub
+sentinel: no word on main**: either its runs could not be read, or no Rust run
+has ended since a commit that landed that long ago, as when the workflow is
+disabled or every run is cancelled. The next answer closes it.
 
 An error that stops the watcher itself opens a separate issue, **Main Rust
 build sentinel: watcher error**. The next completed tick comments and closes it.
@@ -2731,8 +2736,19 @@ print `skipped: ` and the reason, and add its tool to the workflow.
 A failed job's summary names the compiler errors and failed tests. Its
 `rust-LANE-ATTEMPT` artifact, kept for three days, holds the whole logs and
 `verdict.json`, whose fields `scripts/rust-ci --help` describes. The jobs have a
-read-only token, no secrets and no cache. They wait only for a runner, which they
-share with releases, Pages and the script contracts.
+read-only token and no secrets. They wait only for a runner, which they share with
+releases, Pages and the script contracts.
+
+A lane starts from what `main`'s last run of it built, so Cargo compiles only what
+changed since. Each run of `main` keeps its target directory as an artifact for
+a day, `rust-warm-LANE`; a branch's run keeps none, so no branch can put
+anything into another's build. Cargo goes by the files' times, which a new checkout
+doesn't have: `scripts/warm_target.py` gives each file the time its content first
+appeared in that chain of runs. Cargo can't see a change to the machine's own
+libraries, or a `m/mod.rs` added beside `m.rs`, so once a day a run of `main` builds everything again. When the output
+is missing or can't be read, the lane does too; its "Start from main's build
+output" step says which it was. To rule the warm start out as the cause of a
+failure, delete the repository's `rust-warm-LANE` artifacts and run the lane again.
 
 #### Script contracts
 
@@ -4366,14 +4382,24 @@ longer waits must have ended its run; a run that still reads as waiting, with
 nothing left to answer, fails the rehearsal. The report's Notes say which
 happened to each.
 
+`--automation-work` creates an automation that is on, runs in the background
+and has one run waiting for the person to allow a command. After the update the
+automation must be set up as it was and still be on, and the run must succeed
+once `agent answer` answers it, or have ended. A run that was interrupted turns
+its automation off, so it fails the rehearsal. A branch is then
+marked for the steward queue on NEW. It must still be marked after
+`--restart-after-update`, and after `--go-back unconverted` once NEW runs
+again. A converted store has no place for the queue, so
+`--go-back converted` empties it.
+
 `--go-back` returns to OLD once the update has been checked. `--go-back
 converted` follows [Daemon](daemon.md#failure-and-rollback): it closes the
 windows, stops NEW's daemon, runs NEW's `daemon downgrade-store` with the
 schema OLD's store had, and selects OLD, which must then serve every seeded
-agent and channel. `--go-back unconverted` leaves the conversion out. It
-records what OLD's windows show, selects NEW again and requires everything to
-be back. All three options record what
-they found in `unfinished.json`.
+agent, channel and automation. `--go-back unconverted` leaves the conversion
+out and records what OLD's windows show. Either then selects NEW again and
+requires everything to be back. All these options record what they found in
+`unfinished.json`.
 
 `--permission-reviewer` rehearses the Permission reviewer becoming a built-in
 automation (#7964). Use it with a source that still has the reviewer's own

@@ -331,6 +331,71 @@ fn a_definition_that_can_no_longer_start_pauses_before_its_precheck() {
     assert!(automation.next.is_none());
 }
 
+/// As when a system update takes a time zone away: that automation is paused
+/// and says why, and one due after it still has its turn.
+#[test]
+fn a_schedule_that_no_longer_resolves_pauses_only_its_own_automation() {
+    let (_directory, host, handle, broken) = manual_precheck_fixture();
+    let now = service::now().unwrap();
+    let registry = || handle.0.registry.lock().unwrap();
+    let mut definition = broken.definition.clone();
+    let due = overdue_daily_schedule(&mut definition, now);
+    let working = registry()
+        .create_automation(
+            definition.clone(),
+            now,
+            crate::automations::DirectoryIdentity {
+                device: 1,
+                inode: 1,
+            },
+        )
+        .unwrap();
+    definition.when.schedule_mut().unwrap().timezone = "Gone/Nowhere".into();
+    let broken = registry()
+        .create_automation(
+            definition,
+            now,
+            crate::automations::DirectoryIdentity {
+                device: 1,
+                inode: 1,
+            },
+        )
+        .unwrap();
+    for (automation, due_ms) in [(&broken, due.due_ms - 60_000), (&working, due.due_ms)] {
+        let due = crate::automations::Occurrence {
+            due_ms,
+            local: due.local.clone(),
+        };
+        registry()
+            .set_automation_enabled(automation.id, automation.revision, Some(due), true, now)
+            .unwrap();
+    }
+
+    handle.tick(&host).unwrap();
+
+    let paused = registry().automation(broken.id).unwrap();
+    assert!(!paused.enabled && paused.next.is_none());
+    let run = |id| {
+        let page = registry().automation_history(Some(id), None, 1).unwrap();
+        page.firings.into_iter().next().expect("a run")
+    };
+    let refused = run(broken.id);
+    assert_eq!(refused.state, FiringState::Failed);
+    assert!(refused.diagnostic.unwrap().contains("Gone/Nowhere"));
+    assert!(
+        !registry()
+            .pending_automation_notifications(100)
+            .unwrap()
+            .is_empty()
+    );
+    let next = registry().automation(working.id).unwrap();
+    assert!(
+        next.next.is_none_or(|next| next.due_ms > now),
+        "it had its turn"
+    );
+    run(working.id);
+}
+
 /// Only where runs are shown is recovered: a directory put in place of the
 /// approved one still waits for the person's review.
 #[test]

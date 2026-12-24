@@ -1067,20 +1067,29 @@ impl Cagents {
                     )
                     .into()
             });
-            let trailing: Vec<Element<'a, Message>> =
-                preview.into_iter().chain(toolbar_toggle()).collect();
+            // Before the toggles, which stay put as the readout's width
+            // changes.
+            let trailing: Vec<Element<'a, Message>> = self
+                .caret_readout(runtime)
+                .into_iter()
+                .chain(preview)
+                .chain(toolbar_toggle())
+                .collect();
             let trailing = (!trailing.is_empty()).then(|| {
                 widget::row::with_children(trailing)
                     .spacing(space::XXS)
                     .align_y(Alignment::Center)
                     .into()
             });
-            if let Some(toolbar) = repository_widget::selected_file_toolbar_mapped_with(
+            let chords =
+                crate::shortcut_hints::EditorChords::workspace(&self.settings.keyboard_shortcuts);
+            if let Some(toolbar) = repository_widget::selected_file_chrome_mapped_with(
                 id,
                 runtime,
                 trailing,
-                &crate::shortcut_hints::EditorChords::workspace(&self.settings.keyboard_shortcuts),
+                &chords,
                 self.tab_focus(),
+                runtime.shows_diff().then(|| self.diff_review(id, &chords)),
                 Message::Repository,
             ) {
                 rows.push(toolbar);

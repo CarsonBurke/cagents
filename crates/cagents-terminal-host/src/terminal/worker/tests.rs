@@ -723,6 +723,9 @@ fn a_recognized_agent_replaces_the_shells_title() {
     // The shell's location title, which the agent never replaces.
     worker.process_output(format!("\x1b]2;{}\x07", working.display()).into_bytes());
     assert_eq!(worker.display_title, "sh · casmi");
+    // As bash and zsh write it; `sh · casmi` still names the shell.
+    let located = format!("\x1b]2;marvin@fw16: {}\x07", working.display());
+    worker.process_output(located.clone().into_bytes());
     worker.write_pty(b"start\n", "fixture input");
     let deadline = Instant::now() + Duration::from_secs(3);
     while worker.agent_process.is_none() {
@@ -730,6 +733,8 @@ fn a_recognized_agent_replaces_the_shells_title() {
         assert!(Instant::now() < deadline, "the agent was never recognized");
         std::thread::sleep(Duration::from_millis(5));
     }
+    assert_eq!(worker.display_title, "claude · casmi");
+    worker.process_output(located.into_bytes());
     assert_eq!(worker.display_title, "claude · casmi");
     let _ = titles(&events);
 
@@ -3872,6 +3877,70 @@ fn frozen_viewport_keeps_the_row_of_an_unresolved_absolute_anchor() {
 }
 
 #[test]
+fn a_view_goes_from_prompt_to_prompt() {
+    use super::super::ipc::TerminalScroll::{self, Lines, Prompts};
+    use ghostty_vt::terminal::ScrollViewport;
+
+    let (mut worker, _) = capture_worker();
+    let rows = worker.current_size.rows;
+    let mut output = String::new();
+    for command in 0..3 {
+        output += &format!("\x1b]133;A\x07$ \x1b]133;B\x07run {command}\r\n\x1b]133;C\x07");
+        output += &format!("output of {command}\r\n").repeat(usize::from(rows) * 2);
+        output += "\x1b]133;D;0\x07";
+    }
+    worker.process_output(output.into_bytes());
+    let block = u64::from(rows) * 2 + 1;
+    let bottom = read_worker_viewport(&mut worker, None, rows, false);
+    let maximum = bottom.scroll.max_offset();
+
+    let mut view = None;
+    let mut go = |worker: &mut _, moves: &[TerminalScroll]| {
+        for scroll in moves {
+            view =
+                ViewportAnchor::for_scroll(view.as_deref(), *scroll, maximum, None).map(Arc::new);
+        }
+        let anchor = view.as_ref().unwrap();
+        let offset = read_anchored_viewport(worker, anchor, rows).scroll.offset;
+        (offset, anchor.follows())
+    };
+    assert_eq!(go(&mut worker, &[Prompts(-1)]), (block * 2, false));
+    // Presses between two frames each count.
+    assert_eq!(go(&mut worker, &[Prompts(-1), Prompts(-1)]), (0, false));
+    assert_eq!(go(&mut worker, &[Prompts(-1)]), (0, false), "the first");
+    // Back and at once forward again is where it was, not the bottom.
+    assert_eq!(go(&mut worker, &[Prompts(-1), Prompts(1)]), (0, false));
+    assert_eq!(go(&mut worker, &[Prompts(1)]), (block, false));
+    // So does the wheel, in the order it was turned.
+    assert_eq!(
+        go(&mut worker, &[Prompts(1), Lines(-3)]),
+        (block * 2 - 3, false)
+    );
+    assert_eq!(
+        go(&mut worker, &[Prompts(-1), Lines(-3), Prompts(-1)]),
+        (0, false)
+    );
+    assert_eq!(go(&mut worker, &[Prompts(2)]), (block * 2, false));
+    assert_eq!(
+        go(&mut worker, &[Prompts(1)]),
+        (maximum, true),
+        "past the last is the bottom"
+    );
+
+    // The grid's own view is only lent, wherever it is.
+    for own in [ScrollViewport::Bottom, ScrollViewport::Row(5)] {
+        worker.terminal.scroll_viewport(own);
+        let before = worker.terminal.scrollbar().unwrap().offset;
+        let anchor =
+            Arc::new(ViewportAnchor::for_scroll(None, Prompts(-1), maximum, None).unwrap());
+        let shown = read_anchored_viewport(&mut worker, &anchor, rows);
+        assert_eq!(shown.scroll.offset, block * 2);
+        assert_eq!(worker.terminal.scrollbar().unwrap().offset, before);
+    }
+    worker.run();
+}
+
+#[test]
 fn frozen_viewport_clamps_a_pending_relative_target_in_omitted_history() {
     let (mut worker, events) = capture_worker();
     let rows = 1;
@@ -4657,7 +4726,7 @@ fn agent_process_edges_wake_even_when_the_activity_scalar_is_unchanged() {
     assert_eq!(wakes.load(Ordering::Acquire), 2);
     assert_eq!(
         *worker.published.agent_process.lock().unwrap(),
-        Some(process)
+        Some(process.clone())
     );
     assert_eq!(
         events
@@ -4689,6 +4758,21 @@ fn agent_process_edges_wake_even_when_the_activity_scalar_is_unchanged() {
     worker.adopt_agent_process(None);
     assert_eq!(wakes.load(Ordering::Acquire), 3);
     assert!(worker.published.agent_process.lock().unwrap().is_none());
+    // The name outlives a moment without its agent, and goes with the next.
+    let names = |events: &Receiver<TerminalEvent>| {
+        events
+            .try_iter()
+            .filter_map(|event| match event {
+                TerminalEvent::ConversationTitleChanged(title) => Some(title),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    worker.adopt_agent_process(Some(process.clone()));
+    assert!(names(&events).is_empty());
+    process.start += 1;
+    worker.adopt_agent_process(Some(process));
+    assert_eq!(names(&events), [""]);
     worker.run();
 }
 
@@ -7731,6 +7815,39 @@ fn only_a_provider_terminal_credits_cagents_in_its_commits() {
         shell.get_env(ENVIRONMENT),
         Some(OsStr::new("'commit.gpgsign=false'"))
     );
+}
+
+/// Codex refuses a `CODEX_HOME` that doesn't exist, so without this the first
+/// sign-in on a computer fails.
+#[test]
+fn only_a_codex_terminal_creates_the_default_codex_home() {
+    use std::os::unix::fs::PermissionsExt;
+    let user = tempfile::tempdir().unwrap();
+    let default = user.path().join(".codex");
+    let linked = user.path().join("disk/codex");
+    let start = |program: &str, home: &std::path::Path| {
+        let mut command = CommandBuilder::new(program);
+        command.env("HOME", user.path());
+        command.env("CODEX_HOME", home);
+        let launch = LaunchRecipe {
+            program: program.to_owned(),
+            ..env_recipe(BTreeMap::new())
+        };
+        create_default_codex_home(&command, &launch);
+    };
+
+    start("/bin/bash", &default);
+    assert!(!default.exists());
+    start("/usr/bin/codex", &linked);
+    start("/usr/bin/codex", &user.path().join("codex-work"));
+    assert_eq!(std::fs::read_dir(user.path()).unwrap().count(), 0);
+
+    start("/usr/bin/codex", &default);
+    let mode = std::fs::metadata(&default).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    std::fs::write(default.join("kept"), "{}").unwrap();
+    start("/usr/bin/codex", &default);
+    assert!(default.join("kept").exists());
 }
 
 /// A worker that ends with a request still queued, as one whose program just

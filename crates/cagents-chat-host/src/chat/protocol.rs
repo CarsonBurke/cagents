@@ -253,6 +253,21 @@ pub trait LaunchCleanup: Send + Sync {
     fn startup_reaped(&self) -> bool {
         false
     }
+
+    /// The helper owning the startup, once it was reaped without saying how it
+    /// ended.
+    fn killed_startup(&self) -> Option<KilledStartup> {
+        None
+    }
+}
+
+/// A helper that was reaped without the exit by which it says how its startup
+/// ended. No further report of it can come.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KilledStartup {
+    pub terminal: crate::model::TerminalId,
+    /// Unknown when it was gone before its creation could be read.
+    pub helper: Option<crate::daemon::holder_registry::Process>,
 }
 
 #[derive(Default)]
@@ -450,6 +465,16 @@ impl ExecutionContext {
             .owner
             .as_ref()
             .is_some_and(|owner| owner.startup_reaped())
+    }
+
+    /// The startup's helper, once nothing more can come from it.
+    pub fn killed_startup(&self) -> Option<KilledStartup> {
+        self.ownership
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .owner
+            .as_ref()
+            .and_then(|owner| owner.killed_startup())
     }
 
     pub fn remember_startup_census(
@@ -1439,10 +1464,9 @@ pub fn create_history_for_start(
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
     match launch.provider {
         crate::agent::Provider::Claude => claude::create_history_for_start(launch),
-        crate::agent::Provider::Codex => codex::create_history_for_start(
-            launch,
-            "Saved conversation history is read-only; no provider was started.",
-        ),
+        crate::agent::Provider::Codex => {
+            codex::create_history_for_start(launch, crate::chat::ReadOnlyReason::NOT_STARTED)
+        }
         // An ACP agent replays a conversation only to the process serving it,
         // and keeps no history cagents could read without starting one.
         _ => {

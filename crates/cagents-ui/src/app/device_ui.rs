@@ -1080,7 +1080,7 @@ impl Cagents {
                 Ok(navigation)
             } else {
                 Err(ReadFailure::Failed(
-                    "The device returned a different project identity".into(),
+                    "The device answered for a different project".into(),
                 ))
             }
         }) {
@@ -1809,17 +1809,23 @@ impl Cagents {
         ])
     }
 
+    /// Says why this window can't leave for another device yet, where the
+    /// person who just asked it to sees it.
+    fn refuse_device_switch(&mut self, reason: &'static str) -> Task<Message> {
+        self.status = Some(
+            TransientNotice::warning(Raised::Asked, "This window can't switch devices yet")
+                .with_details(reason),
+        );
+        self.report_status_notice();
+        self.open_chrome_popup(chrome_ui::Popup::Notices)
+    }
+
     fn finish_device_switch(&mut self) -> Task<Message> {
         let Some(opened) = &self.device_ui.ready_switch else {
             return Task::none();
         };
         if let Some(reason) = self.device_switch_blocker() {
-            self.status = Some(
-                TransientNotice::warning(Raised::Asked, "This window can't switch devices yet")
-                    .with_details(reason),
-            );
-            self.report_status_notice();
-            return self.open_chrome_popup(chrome_ui::Popup::Notices);
+            return self.refuse_device_switch(reason);
         }
         let slot = opened.slot.clone();
         let window = self.core.main_window_id();
@@ -2001,15 +2007,9 @@ impl Cagents {
                 self.device_ui.busy = false;
                 match result {
                     Ok(true) => {
-                        if let Some(reason) = self.device_switch_blocker() {
+                        if self.device_switch_blocker().is_some() {
+                            // The banner says what it waits for.
                             self.device_ui.ready_switch = Some(opened);
-                            self.status = Some(
-                                TransientNotice::warning(
-                                    Raised::Asked,
-                                    "This window is still open",
-                                )
-                                .with_details(reason),
-                            );
                             return self.return_to_switch_source(source_token);
                         }
                         return self.commit_application_exit(opened.placement());
@@ -2142,18 +2142,9 @@ impl Cagents {
                 }
                 match result {
                     Ok(Some(opened)) => {
-                        if let Some(reason) = self.device_switch_blocker() {
+                        if self.device_switch_blocker().is_some() {
+                            // The banner says what it waits for.
                             self.device_ui.ready_switch = Some(opened);
-                            self.status = Some(
-                                TransientNotice::warning(
-                                    Raised::Asked,
-                                    format!(
-                                        "Opened {} in a separate window",
-                                        device_label(&device)
-                                    ),
-                                )
-                                .with_details(reason),
-                            );
                             return self.return_to_switch_source(source_token);
                         }
                         return self.commit_application_exit(opened.placement());
@@ -2197,14 +2188,7 @@ impl Cagents {
                     return Task::none();
                 }
                 if replace && let Some(reason) = self.device_switch_blocker() {
-                    self.status = Some(
-                        TransientNotice::warning(
-                            Raised::Asked,
-                            "This window can't switch devices yet",
-                        )
-                        .with_details(reason),
-                    );
-                    return Task::none();
+                    return self.refuse_device_switch(reason);
                 }
                 let source = (name
                     == crate::device::selected()
@@ -3447,7 +3431,7 @@ impl Cagents {
             self.device_ui.set_original(observed.clone());
             self.device_ui.file_revision = Some(revision);
             if content == observed {
-                self.device_ui.notice = Some("Saved text verified on device".into());
+                self.device_ui.notice = Some("Saved on the device".into());
                 return Task::none();
             }
         }
@@ -3601,17 +3585,22 @@ impl Cagents {
             return iced::widget::Space::new().height(Length::Shrink).into();
         };
         let enabled = !self.device_ui.busy && !self.modal_is_open();
+        // What holds the switch, for as long as it does. A switch finishing
+        // is itself a device operation, which isn't the person's to resolve.
+        let blocker = if self.device_ui.busy {
+            Some("Wait for the device operation to finish.")
+        } else {
+            self.device_switch_blocker()
+        };
         let description = widget::column::with_children(vec![
             design::heading(format!(
                 "{} is open in another window",
                 device_label(&opened.device)
             ))
             .into(),
-            design::body(
-                "Save or resolve your work here, then finish switching to close this window.",
-            )
-            .wrapping(iced::widget::text::Wrapping::Word)
-            .into(),
+            design::body(blocker.unwrap_or("Finish switching to close this window."))
+                .wrapping(iced::widget::text::Wrapping::Word)
+                .into(),
         ])
         .spacing(space::XXS)
         .width(Length::Fill);
@@ -3620,7 +3609,9 @@ impl Cagents {
                 .on_press_maybe(enabled.then_some(Message::Device(Action::KeepBothWindows)))
                 .into(),
             crate::ui_controls::button::primary("Finish switching")
-                .on_press_maybe(enabled.then_some(Message::Device(Action::FinishSwitch)))
+                .on_press_maybe(
+                    (enabled && blocker.is_none()).then_some(Message::Device(Action::FinishSwitch)),
+                )
                 .into(),
         ])
         .spacing(space::S)

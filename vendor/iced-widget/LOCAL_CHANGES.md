@@ -135,6 +135,18 @@ Coverage: `sidebar::tests::automations_counts_automations_paused_until_the_user_
 and `worktrees_ui::tests::a_projects_pull_requests_count_the_reviews_it_waits_for`
 in crates/cagents-ui-kit. Remove this when upstream's `Stack` forwards them.
 
+## Accessibility through sensors
+
+`Sensor` reports its content's accessibility nodes (`a11y_nodes`). Upstream it
+kept the trait's empty default, so whatever a sensor measured was missing from
+the accessibility tree.
+
+Why: the window's tab strip sits in a sensor that reports its width, so no
+screen reader could find a tab, its close button or the button that adds one.
+The result message in the Worktrees pane was silent for the same reason.
+Coverage: `tab_strip::tests::a_strip_built_for_its_width_names_its_tabs` in
+crates/cagents-ui-kit. Remove this when upstream's `Sensor` forwards them.
+
 ## A scrollable's content may draw past its edges (cagents #8824)
 
 `Scrollable::overhang` lets the content draw a little outside each side it

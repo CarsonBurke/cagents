@@ -195,6 +195,15 @@ pub(super) struct DiffFind {
     origin: Option<At>,
     /// The match to bring into view is one that a step just moved to.
     stepped: bool,
+    /// The search came along from another file, whose current match the
+    /// reader hasn't been taken to: the next step goes there, not past it.
+    arrived: bool,
+}
+
+/// A search going along to the next file.
+pub(super) struct CarriedFind {
+    query: String,
+    input_focused: bool,
 }
 
 impl DiffFind {
@@ -219,7 +228,10 @@ impl DiffFind {
         if total == 0 {
             return;
         }
-        self.current = if forward {
+        let arrived = std::mem::take(&mut self.arrived);
+        self.current = if forward && arrived {
+            self.current
+        } else if forward {
             (self.current + 1) % total
         } else {
             self.current.checked_sub(1).unwrap_or(total - 1)
@@ -236,6 +248,35 @@ impl RepositoryRuntime {
             && self.current_disk_comparison().is_none()
             && self.working_diff_failure().is_none()
             && self.diff_model().is_some_and(|model| !model.is_empty())
+    }
+
+    /// Whether a committed comparison is still being read. An open Find bar
+    /// stays over it, so that the keyboard stays in its field.
+    pub(super) fn committed_diff_loading(&self) -> bool {
+        self.source_surface == SourceSurface::Diff
+            && self.committed_selection.is_some()
+            && matches!(self.displayed_diff_state(), Some(DiffState::Loading { .. }))
+    }
+
+    pub(super) fn find_carried_to_next_diff(&self) -> Option<CarriedFind> {
+        (self.find_open && self.source_surface == SourceSurface::Diff).then(|| CarriedFind {
+            query: self.find_query.clone(),
+            input_focused: self.find_input_focused,
+        })
+    }
+
+    /// Goes on with a search in the comparison about to open, which opens
+    /// where it would have without one.
+    pub(super) fn carry_diff_find(&mut self, find: CarriedFind) {
+        self.find_open = true;
+        self.find_input_focused = find.input_focused;
+        self.last_editor_input = EditorInput::Find;
+        self.diff_find.query = Some(Query {
+            text: find.query.clone(),
+            options: self.find_options,
+        });
+        self.diff_find.arrived = true;
+        self.find_query = find.query;
     }
 
     /// Starts Find in the comparison at the selection, or at the top of the
@@ -438,6 +479,7 @@ impl RepositoryRuntime {
             self.diff_find.origin = self.diff_find_origin();
         }
         let find = &mut self.diff_find;
+        find.arrived &= same_query;
         find.query = Some(query);
         find.stale = false;
         (find.matches, find.error) = match result {
@@ -496,7 +538,11 @@ impl RepositoryRuntime {
         let shown = self.live_diff_viewport();
         let (top, height) = self.extent(row);
         let bottom = shown.offset + shown.height - crate::design::SCROLLBAR_GUTTER;
-        if (top < shown.offset || top + height > bottom)
+        // One taller than the screen is there once some of it is: the caret
+        // then brings the line it is on.
+        let fills = height > bottom - shown.offset && top < bottom && top + height > shown.offset;
+        if !fills
+            && (top < shown.offset || top + height > bottom)
             && let Some(layout) = self.diff_layout()
         {
             self.diff_viewport.offset = self.reachable_diff_offset(
