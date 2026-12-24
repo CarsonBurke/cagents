@@ -19,7 +19,7 @@ use crate::{
     },
     host::{
         agent_execution,
-        model::steward_queue::{PROJECT_CLOSED, Waiting, taker},
+        model::steward_queue::{AUTOMATION_BLOCKED, PROJECT_CLOSED, Waiting, taker},
         state::SharedHost,
     },
     work::{Board, Forge, Item, ItemKey, PullRequestState},
@@ -74,12 +74,24 @@ pub(super) fn tick(
             continue;
         }
         if !steward.has_room {
-            // Without that, only its turn is missing, whatever it said before.
-            let why = steward.blocked.then_some(AUTOMATION_BLOCKED);
+            // Without either, only its turn is missing, whatever it said before.
+            let now = super::service::now()?;
+            let lingers = steward
+                .holds_ended_ms
+                .is_some_and(|ended| now.saturating_sub(ended) >= LINGERS_MS);
+            let why = if steward.blocked {
+                Some(AUTOMATION_BLOCKED)
+            } else {
+                lingers.then_some(RUN_LINGERS)
+            };
             registry().steward_item_says(item.attempt, why)?;
             // A run ending wakes this through the automations changing; the
             // slow look is only in case that wake is missed.
-            again(BUSY_FALLBACK);
+            again(if steward.holds_ended_ms.is_some() {
+                RETRY
+            } else {
+                BUSY_FALLBACK
+            });
             continue;
         }
         let board = boards
@@ -165,15 +177,18 @@ const PROJECT_UNREAD: &str = "Its project can't be read. See the Candidates list
 const GITHUB_UNREAD: &str = "Its pull request can't be read from GitHub";
 const CHAT_WORKS: &str = "Waits for an agent already working in its worktree";
 const CHAT_ASKS: &str = "Waits for an agent in its worktree that needs you";
-const AUTOMATION_BLOCKED: &str = "Its automation stopped and needs you. Automations says why";
+const RUN_LINGERS: &str = "Waits for the run before it, whose agent still has work going on";
+/// How long after a run ended its agent is let go of in the ordinary way.
+const LINGERS_MS: u64 = 10_000;
 /// What may keep an item waiting where an automation would take it.
-const WAITS: [&str; 7] = [
+const WAITS: [&str; 8] = [
     PROJECT_CLOSED,
     FOLDER_IN_USE,
     PROJECT_UNREAD,
     GITHUB_UNREAD,
     CHAT_WORKS,
     CHAT_ASKS,
+    RUN_LINGERS,
     AUTOMATION_BLOCKED,
 ];
 

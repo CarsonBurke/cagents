@@ -85,6 +85,11 @@ pub(super) fn downgrade(tx: &Transaction<'_>) -> Result<(), String> {
 /// What an item whose project was closed waits for.
 pub(crate) const PROJECT_CLOSED: &str = "Its project is closed. It goes on once you open it again";
 
+/// What an item waits for whose automation stopped until the person has seen
+/// to it.
+pub(crate) const AUTOMATION_BLOCKED: &str =
+    "Its automation stopped and needs you. Automations says why";
+
 /// An automation that works through the queue now: on, and not removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Steward {
@@ -102,6 +107,9 @@ pub(crate) struct Steward {
     /// Whether an interrupted run keeps it from starting any until the person
     /// has seen to that one.
     pub(crate) blocked: bool,
+    /// When the first of its runs ended that it still holds, as while a
+    /// subagent of one is at work.
+    pub(crate) holds_ended_ms: Option<u64>,
 }
 
 /// Which of `stewards` takes an item of `project`: one that isn't blocked, then
@@ -261,6 +269,19 @@ pub(super) fn has_room(db: &Connection, automation: &Automation) -> Result<bool,
     Ok(held.len().saturating_sub(waiting) < automation.definition.when.at_once())
 }
 
+/// When the first of the runs ended that `automation` still holds.
+fn first_ended(db: &Connection, automation: &Automation) -> Result<Option<u64>, String> {
+    let held = serde_json::to_string(&automation.held().collect::<Vec<_>>())
+        .map_err(|error| error.to_string())?;
+    db.prepare_cached(
+        "SELECT min(json_extract(record, '$.finished_ms')) FROM automation_firings
+         WHERE id IN (SELECT value FROM json_each(?1))
+           AND json_extract(record, '$.release_pending') = 1",
+    )
+    .and_then(|mut query| query.query_row([held], |row| row.get(0)))
+    .map_err(|error| error.to_string())
+}
+
 /// Hands the item waiting as `attempt` to `firing`, in the transaction that
 /// claims that run.
 pub(super) fn claim(tx: &Transaction<'_>, attempt: Uuid, firing: &Firing) -> Result<(), String> {
@@ -308,14 +329,18 @@ pub(super) fn settle(tx: &Connection, automation: &Automation) -> Result<(), Str
             .map(serde_json::from_str)
             .transpose()
             .map_err(|error| error.to_string())?;
-        let standing = firing.as_ref().map_or_else(
-            || Standing::Ended {
+        let standing = match &firing {
+            Some(firing) => Standing::of(
+                automation,
+                firing,
+                super::automations::run_said(tx, firing)?,
+            ),
+            None => Standing::Ended {
                 state: State::NeedsMe,
                 note: Some("Its run is no longer in the automation's history".into()),
                 finished_ms: automation.updated_ms,
             },
-            |firing| Standing::of(automation, firing),
-        );
+        };
         standing.save(tx, &id)?;
     }
     Ok(())
@@ -336,7 +361,8 @@ enum Standing {
 }
 
 impl Standing {
-    fn of(automation: &Automation, firing: &Firing) -> Self {
+    /// `said` is how the last of what the run's agent said reads on a line.
+    fn of(automation: &Automation, firing: &Firing, said: Option<String>) -> Self {
         let note = firing.diagnostic.clone();
         let finished_ms = firing.finished_ms.unwrap_or(automation.updated_ms);
         let ended = |state, note| Self::Ended {
@@ -356,7 +382,15 @@ impl Standing {
                 state: State::NeedsMe,
                 note,
             },
-            FiringState::Succeeded => ended(State::Done, None),
+            // That it ended is no proof that it did what it was asked, so
+            // what its agent said is given as its own words.
+            FiringState::Succeeded => {
+                let stopped =
+                    note.filter(|note| note.starts_with(super::automations::STOPPED_WITH_IT));
+                let said = said.map(|said| format!("Its agent said: “{said}”"));
+                let notes: Vec<_> = stopped.into_iter().chain(said).collect();
+                ended(State::Done, (!notes.is_empty()).then(|| notes.join(". ")))
+            }
             FiringState::Interrupted => ended(
                 State::NeedsMe,
                 Some(note.unwrap_or_else(|| {
@@ -418,11 +452,17 @@ impl Registry {
             .into_iter()
             .map(|row| {
                 let mut entry = row.entry;
-                if entry.state == State::Queued {
-                    entry.automation = taker(&stewards, &entry.item.project).map(|steward| Taker {
+                if entry.state == State::Queued
+                    && let Some(steward) = taker(&stewards, &entry.item.project)
+                {
+                    entry.automation = Some(Taker {
                         id: steward.id,
                         name: steward.name.clone(),
                     });
+                    // Nothing else it waits for matters until then.
+                    if steward.blocked {
+                        entry.note = Some(AUTOMATION_BLOCKED.into());
+                    }
                 }
                 entry
             })
@@ -457,8 +497,13 @@ impl Registry {
                     Ok(has_room) => has_room,
                     Err(error) => return Some(Err(error)),
                 };
+                let holds_ended_ms = match first_ended(&self.db, &automation) {
+                    Ok(ended) => ended,
+                    Err(error) => return Some(Err(error)),
+                };
                 let blocked = automation.blocked.is_some();
                 Some(Ok(Steward {
+                    holds_ended_ms,
                     id: automation.id,
                     has_room: has_room && !blocked,
                     blocked,
@@ -697,6 +742,19 @@ impl Registry {
                      WHERE firing IS NULL AND finished_ms IS NULL
                        AND note IN (SELECT value FROM json_each(?1))",
                 [notes],
+            )
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Has an item marked by its branch, and since taken by a run, known by the
+    /// pull request opened from it as well.
+    pub(crate) fn steward_item_opened(&mut self, id: Uuid, address: &str) -> Result<(), String> {
+        self.db
+            .execute(
+                "UPDATE automation_steward_queue SET item = json_set(item, '$.pull_request', ?2)
+                     WHERE id = ?1 AND json_extract(item, '$.pull_request') IS NULL",
+                params![id.to_string(), address],
             )
             .map(drop)
             .map_err(|error| error.to_string())

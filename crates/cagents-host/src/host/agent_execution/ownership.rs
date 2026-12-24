@@ -503,6 +503,12 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
             if !snapshot.ready || snapshot.waiting || !snapshot.requests.is_empty() {
                 return Err("The provider is not idle; automatic cleanup did not stop it".into());
             }
+            // A turn can end with subagents still at work, which end by
+            // themselves: a run is let go of then, not reported as one that
+            // couldn't be closed. A removal is told of them instead, below.
+            if release == AutomationRelease::Fresh && snapshot.holds_work() {
+                return Ok(Reconciliation::Busy);
+            }
             Some(snapshot.generation)
         } else if release == AutomationRelease::Reuse {
             return Err("The provider ended and cannot accept another scheduled prompt".into());

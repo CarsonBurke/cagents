@@ -1389,6 +1389,36 @@ impl Registry {
         tx.commit().map_err(|e| e.to_string())
     }
 
+    /// Has a run whose chat was closed say what of its own was still running
+    /// and ended with it, as its agent may have finished only to wait for that.
+    pub(crate) fn automation_left_running(
+        &mut self,
+        firing_id: Uuid,
+        commands: &[String],
+        now_ms: u64,
+    ) -> Result<(), String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let mut firing = read_firing(&tx, firing_id)?;
+        let mut automation = read_automation(&tx, firing.automation)?;
+        let says = |note: &String| note != SLOT_WAITED;
+        // Why it failed matters more.
+        if !automation.holds(firing.id) || firing.diagnostic.as_ref().is_some_and(says) {
+            return Ok(());
+        }
+        let mut note = format!("{STOPPED_WITH_IT}{}", commands.join(", "));
+        if crate::agent_execution::truncate(&mut note, 400) {
+            note.push('…');
+        }
+        firing.diagnostic = Some(note);
+        automation.updated_ms = now_ms;
+        write_firing(&tx, &firing)?;
+        write_automation(&tx, &automation)?;
+        tx.commit().map_err(|error| error.to_string())
+    }
+
     pub(crate) fn block_automation_release(
         &mut self,
         firing_id: Uuid,
@@ -2444,7 +2474,7 @@ impl Registry {
         let more = firings.len() > limit;
         firings.truncate(limit);
         for firing in &mut firings {
-            firing.said = self.run_said(firing)?;
+            firing.said = run_said(&self.db, firing)?;
         }
         let next = more
             .then(|| {
@@ -2456,26 +2486,29 @@ impl Registry {
             .flatten();
         Ok(HistoryPage { firings, next })
     }
+}
 
-    /// How what the run of a finished `firing` said reads on a line, if it
-    /// said anything.
-    fn run_said(&self, firing: &Firing) -> Result<Option<String>, String> {
-        let Some(run) = firing.run.filter(|_| !firing.state.is_active()) else {
-            return Ok(None);
-        };
-        // A preview looks at no more than this many bytes of it.
-        let text: Option<String> = self
-            .db
-            .prepare_cached(
-                "SELECT substr(json_extract(record,'$.result.text'),1,8192) FROM agent_runs WHERE id=?1",
-            )
-            .and_then(|mut query| query.query_row([run.to_string()], |row| row.get(0)).optional())
-            .map_err(|error| error.to_string())?
-            .flatten();
-        Ok(text
-            .map(|text| crate::notifications::presentation::result_line(&text))
-            .filter(|said| !said.is_empty()))
-    }
+/// How what the run of a finished `firing` said reads on a line, if it said
+/// anything.
+pub(super) fn run_said(db: &Connection, firing: &Firing) -> Result<Option<String>, String> {
+    let Some(run) = firing.run.filter(|_| !firing.state.is_active()) else {
+        return Ok(None);
+    };
+    // A preview looks at no more than this many bytes of it.
+    let text: Option<String> = db
+        .prepare_cached(
+            "SELECT substr(json_extract(record,'$.result.text'),1,8192) FROM agent_runs WHERE id=?1",
+        )
+        .and_then(|mut query| {
+            query
+                .query_row([run.to_string()], |row| row.get(0))
+                .optional()
+        })
+        .map_err(|error| error.to_string())?
+        .flatten();
+    Ok(text
+        .map(|text| crate::notifications::presentation::result_line(&text))
+        .filter(|said| !said.is_empty()))
 }
 
 /// The proposal receipt and activation use the same transaction as creation.
@@ -3494,6 +3527,10 @@ pub(crate) struct AccountWait {
 /// What a firing that waited for an agent slot keeps once it starts, unless
 /// its run ends with a diagnostic of its own.
 pub(super) const SLOT_WAITED: &str = "Waited for an agent slot before starting.";
+
+/// What a run's note starts with that lists what ended with its chat.
+pub(super) const STOPPED_WITH_IT: &str =
+    "What its agent had left running in the background stopped with it: ";
 
 /// An active firing with no run that holds a precheck slot: in its precheck
 /// or awaiting that precheck's cleanup, not waiting for an agent slot.
