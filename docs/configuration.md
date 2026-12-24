@@ -85,7 +85,7 @@ it, without a restart:
   you wrote are lost. It happens whenever cagents keeps something there: a
   setting changed in the app, a font zoomed, a command run from the palette.
 - Agent permissions and models in the file apply to chats you start afterwards,
-  not to running ones, just as when they are chosen in Settings.
+  not to running ones, just as when they are chosen in a chat's menus.
 - Deleting the file changes nothing in open windows. The next save makes it
   again from the defaults and what was changed in that window.
 
@@ -238,6 +238,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `sidebar_worktrees_when_shown` | string | `"grouped"` | The mode showing worktrees again returns to: `"grouped"` or `"expanded"`. Written by cagents |
 | `sidebar_worktree_overrides.<project>` | string | absent | One project's own mode in place of `sidebar_worktrees`, by the project's ID. Set from the project's menu |
 | `show_worktree_changes_icons` | boolean | `true` | Marks worktrees with uncommitted changes in the sidebar |
+| `sidebar_titles` | string | `"two_lines"` | How the sidebar shows a chat's title that is longer than its row: over a second line (`"two_lines"`), or on one line that fades at its end (`"one_line"`) |
 | `default_worktree_pane` | string | `"native_chat"` | What an empty worktree opens with: `"native_chat"` or `"terminal"` |
 | `default_channel_pane` | string | `"native_chat"` | What an empty channel opens with: `"native_chat"` or `"terminal"` |
 | `editor_auto_save` | boolean | `true` | Saves edited files after a pause. Auto-save stops when there is a conflict or a save error |

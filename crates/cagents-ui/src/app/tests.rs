@@ -3444,6 +3444,47 @@ fn a_reload_gives_agents_no_more_than_a_start_does() {
     );
 }
 
+/// A default that skips approvals and was made at the desk is for this
+/// computer's windows alone. Read from the file, taken into another window
+/// with changes of its own and saved again, it reaches no further.
+#[test]
+fn a_reload_keeps_a_default_that_skips_approvals_with_this_computers_windows() {
+    use crate::agent::Provider;
+    use cagents::new_agents::Defaults;
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.save_settings_now().unwrap();
+    let mut other = settings::load(&path).unwrap();
+    other.make_default_permission_mode(Provider::Claude, "bypassPermissions");
+    other.sidebar_titles = settings::SidebarTitles::OneLine;
+    settings::save(&path, &other).unwrap();
+
+    // Not saved yet when the file is read.
+    app.settings.make_default_model(Provider::Codex, None, None);
+    app.settings
+        .make_default_permission_mode(Provider::Codex, "readOnly");
+    drop(read_settings_file(&mut app));
+    assert_eq!(
+        app.settings.sidebar_titles,
+        settings::SidebarTitles::OneLine
+    );
+    app.save_settings_now().unwrap();
+    for settings in [&app.settings, &settings::load(&path).unwrap()] {
+        assert_eq!(
+            Defaults::of(settings).chosen_permission_mode(Provider::Claude),
+            Some("bypassPermissions")
+        );
+        let elsewhere = Defaults::elsewhere(settings);
+        assert_eq!(elsewhere.chosen_permission_mode(Provider::Claude), None);
+        assert!(!elsewhere.sets_permission_mode(Provider::Claude));
+        assert_eq!(
+            elsewhere.chosen_permission_mode(Provider::Codex),
+            Some("readOnly")
+        );
+    }
+}
+
 /// Saves asked for by a new window or an update report elsewhere than a
 /// changed setting does, and their failure must not stop the window from
 /// following its file.
