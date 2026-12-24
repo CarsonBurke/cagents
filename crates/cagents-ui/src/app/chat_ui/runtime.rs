@@ -1021,7 +1021,7 @@ impl Runtime {
             || self
                 .followups
                 .iter()
-                .any(|followup| followup.restored.is_some() || followup.resumes_work)
+                .any(|followup| followup.held_for_update || followup.resumes_work)
     }
 
     /// Lets what this window holds go once `turn` has ended, however it does.
@@ -1030,10 +1030,32 @@ impl Runtime {
         self.followups_go = Some(turn);
     }
 
-    /// Whether what this window holds waits for the reader, no turn running
-    /// that could carry it.
+    /// Whether anything this window holds waits for the reader, no turn
+    /// running that could carry it.
     pub(super) fn followups_wait_for_reader(&self) -> bool {
-        self.followups_stopped && !self.followups.is_empty() && !self.snapshot.busy
+        !self.snapshot.busy
+            && self.followups.iter().any(|followup| {
+                self.followups_stopped || followup.restored == Some(update_held::Restored::Doubtful)
+            })
+    }
+
+    /// The reader sends all this window holds, also what the conversation
+    /// may already have.
+    pub(super) fn send_followups(&mut self) {
+        for followup in &mut self.followups {
+            if followup.restored == Some(update_held::Restored::Doubtful) {
+                followup.restored = Some(update_held::Restored::Checked);
+            }
+        }
+        self.release_followups(self.snapshot.turn_generation);
+    }
+
+    /// What this window holds that goes without the reader sending it: all
+    /// but what the conversation may already have.
+    pub(super) fn going_followups(&self) -> impl Iterator<Item = &Followup> {
+        self.followups
+            .iter()
+            .filter(|followup| followup.restored != Some(update_held::Restored::Doubtful))
     }
 
     /// Whether what this window holds waits for its account to have usage
@@ -1045,7 +1067,7 @@ impl Runtime {
     pub(super) fn followups_wait_for_usage(&self, snapshot: &Snapshot) -> bool {
         /// How long the daemon is given to judge a turn that just ended.
         const JUDGING_MS: u64 = 5_000;
-        if self.followups.is_empty() || snapshot.busy {
+        if snapshot.busy || self.going_followups().next().is_none() {
             return false;
         }
         if self.usage_limit.is_some() {
@@ -1858,6 +1880,7 @@ impl Runtime {
             files_elsewhere: None,
             usage_limit: None,
             limit_wait: Default::default(),
+            limit_ways: Default::default(),
             limit_refresh_pending: false,
             visible_limit_episode: None,
             sign_in_check: None,
@@ -1873,6 +1896,7 @@ impl Runtime {
             usage_rechecking: false,
             update_holds: false,
             followups_stopped: false,
+            woken_for_followups: false,
             followups_go: None,
             stop_named: None,
             routed_chat: None,
@@ -3076,7 +3100,7 @@ impl Runtime {
         mode: PromptMode,
         held_for_update: bool,
     ) -> bool {
-        ((held_for_update || !self.followups.is_empty()) && mode != PromptMode::Steer
+        ((held_for_update || self.going_followups().next().is_some()) && mode != PromptMode::Steer
             || mode == PromptMode::Queue
                 && !self.snapshot.capabilities.queue
                 && self.turn_under_way())
@@ -4076,7 +4100,7 @@ impl Runtime {
                     self.preparation.forget(key);
                     let mut cached = CachedItem::preparing(item, theme);
                     cached.reader_memory = self.scroll_memory.clone();
-                    cached.figures = self.figures.shared(false);
+                    cached.figures = self.figures.shared(false).finished(item.at);
                     cache.insert(key.to_owned(), cached);
                     presentation_changed = true;
                     if is_parent {
@@ -4122,7 +4146,7 @@ impl Runtime {
                     cached.diagnostic = true;
                     cached.item = Some(item.clone());
                     cached.reader_memory = self.scroll_memory.clone();
-                    cached.figures = self.figures.shared(context.is_some());
+                    cached.figures = self.figures.shared(context.is_some()).finished(item.at);
                     cached.reader_context.clone_from(&context);
                     cache.insert(key.to_owned(), cached);
                     presentation_changed = true;
@@ -4146,7 +4170,7 @@ impl Runtime {
                         CachedItem::updated(&item.content, theme, previous, false, false, None);
                     cached.item = Some(item.clone());
                     cached.reader_memory = self.scroll_memory.clone();
-                    cached.figures = self.figures.shared(context.is_some());
+                    cached.figures = self.figures.shared(context.is_some()).finished(item.at);
                     cached.reader_context.clone_from(&context);
                     cache.insert(key.to_owned(), cached);
                     presentation_changed = true;
@@ -4320,7 +4344,7 @@ impl Runtime {
                         cached.placeholder |= report_reveal;
                     }
                     cached.reader_memory = self.scroll_memory.clone();
-                    cached.figures = self.figures.shared(context.is_some());
+                    cached.figures = self.figures.shared(context.is_some()).finished(item.at);
                     cached.reader_context.clone_from(&context);
                     if self.preparation.was_deferred() {
                         // A saved row that waits is met again at the head of
@@ -4350,7 +4374,7 @@ impl Runtime {
                 });
             if let Some(cached) = cache.get_mut(key) {
                 cached.reader_memory = self.scroll_memory.clone();
-                cached.figures = self.figures.shared(context.is_some());
+                cached.figures = self.figures.shared(context.is_some()).finished(item.at);
                 cached.reader_context.clone_from(&context);
                 if is_picture(&item.content) {
                     // Snapshot items are immutable. A retained Arc makes the
@@ -4409,7 +4433,7 @@ impl Runtime {
             }
             cached.item = Some(item.clone());
             cached.reader_memory = self.scroll_memory.clone();
-            cached.figures = self.figures.shared(context.is_some());
+            cached.figures = self.figures.shared(context.is_some()).finished(item.at);
             cached.reader_context.clone_from(&context);
             cache.insert(key.to_owned(), cached);
             presentation_changed = true;

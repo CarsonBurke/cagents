@@ -1171,7 +1171,7 @@ pub(super) struct Consent {
     /// Open chats and terminals among them.
     conversations: usize,
     /// Editors whose work exists nowhere else yet, by the name shown for them.
-    unsaved: Vec<(CardId, String)>,
+    pub(super) unsaved: Vec<(CardId, String)>,
 }
 
 impl Consent {
@@ -1571,9 +1571,13 @@ impl Cagents {
             };
         }
         if self.window_exit.update_prepared
-            || self.focused_repository_is_saving()
             || (self.modal_is_open() && !action.answers_own_dialog())
         {
+            return Task::none();
+        }
+        // Declining a deletion waits for nothing.
+        if self.focused_repository_is_saving() && !matches!(action, Action::Dismiss) {
+            self.report_command_awaits_save();
             return Task::none();
         }
         match action {
@@ -2953,16 +2957,21 @@ impl Cagents {
 
     /// Why `cards` cannot be deleted with their channel yet, if anything.
     pub(super) fn channel_deletion_blocker(&self, cards: &[CardId]) -> Option<&'static str> {
-        if cards.iter().any(|card| self.pane_transfer_pending(*card)) {
-            Some("Wait for the pane move to finish before deleting this channel.")
-        } else if cards
+        self.channel_move_blocker(cards).or_else(|| {
+            cards
+                .iter()
+                .any(|&card| self.editor_holds_unsaved_work(card))
+                .then_some("Save or discard the unsaved editor changes in this channel before deleting it.")
+        })
+    }
+
+    /// Why `cards` cannot be deleted with their channel yet, apart from
+    /// unsaved editors, which a confirmation offers to save.
+    pub(super) fn channel_move_blocker(&self, cards: &[CardId]) -> Option<&'static str> {
+        cards
             .iter()
-            .any(|&card| self.editor_holds_unsaved_work(card))
-        {
-            Some("Save or discard the unsaved editor changes in this channel before deleting it.")
-        } else {
-            None
-        }
+            .any(|card| self.pane_transfer_pending(*card))
+            .then_some("Wait for the pane move to finish before deleting this channel.")
     }
 
     /// The open conversations - chats and terminals - that deleting
@@ -3944,7 +3953,7 @@ impl Cagents {
         if let Some(kept) = &dialog.kept {
             rows.push(design::caption(kept.as_str()).into());
         }
-        if let Some(unsaved) = unsaved_editors_notice(&dialog.consent.unsaved) {
+        if let Some(unsaved) = unsaved_editors_notice(&dialog.consent.unsaved, 1) {
             rows.push(super::notice_warning(unsaved));
         }
         if dialog.changed {
@@ -4585,23 +4594,32 @@ pub(super) fn closing_note(channels: usize, chats: usize, terminals: usize) -> S
 }
 
 /// What the delete confirmation says about unsaved editors, naming each.
-fn unsaved_editors_notice(unsaved: &[(CardId, String)]) -> Option<String> {
+/// `channels` counts what the confirmation deletes.
+pub(super) fn unsaved_editors_notice<'a>(
+    unsaved: impl IntoIterator<Item = &'a (CardId, String)>,
+    channels: usize,
+) -> Option<String> {
+    let deleted = if channels == 1 {
+        "the channel is deleted"
+    } else {
+        "the channels are deleted"
+    };
     let names = unsaved
-        .iter()
+        .into_iter()
         .map(|(_, name)| format!("\"{name}\""))
         .collect::<Vec<_>>();
     let list = match names.as_slice() {
         [] => return None,
         [one] => {
             return Some(format!(
-                "{one} has unsaved changes. You can save or discard them before the channel is deleted."
+                "{one} has unsaved changes. You can save or discard them before {deleted}."
             ));
         }
         [first, second] => format!("{first} and {second}"),
         [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
     };
     Some(format!(
-        "{list} have unsaved changes. You can save or discard each before the channel is deleted."
+        "{list} have unsaved changes. You can save or discard each before {deleted}."
     ))
 }
 

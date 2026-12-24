@@ -12,11 +12,20 @@ fun diffHint(computer: String): String = "Diffs need a newer cagents on ${named(
 /** Where a transcript image would open. */
 fun imageHint(computer: String): String = "Images need a newer cagents on ${named(computer)}"
 
+/** Said beneath an answer whose pictures the computer doesn't send. */
+fun pictureHint(computer: String): String = "Update cagents on ${named(computer)} to see the pictures here."
+
+/** Said beneath an answer whose pictures this phone isn't allowed to see. */
+fun allowPicturesHint(computer: String): String = "To see the pictures here, allow this phone to start work in cagents on ${named(computer)}."
+
 /** For attaching a photo. */
 fun photoHint(computer: String): String = "Update cagents on ${named(computer)} to send photos."
 
 /** For attaching a file. */
 fun fileHint(computer: String): String = "Update cagents on ${named(computer)} to send files."
+
+/** Where a new chat would take photos and files, but [computer]'s cagents takes them only in one that has started. */
+fun startAttachmentsHint(computer: String): String = "Update cagents on ${named(computer)} to start a chat with photos or files."
 
 /** Where the changes and pull requests in progress would be listed. */
 fun workHint(computer: String): String = "Update cagents on ${named(computer)} to read changes and pull requests here."

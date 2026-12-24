@@ -259,6 +259,10 @@ pub struct WorkChanges {
     /// How many files the two lists leave out.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub more_files: u32,
+    /// How many of `more_files` aren't committed. Sent whenever files are left
+    /// out; a computer from before this doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more_uncommitted: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -329,9 +333,13 @@ pub struct PushOffer {
     /// What the remote lacks, newest first, without merges.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commits: Vec<WorkCommit>,
-    /// It lacks older commits that `commits` leaves out.
+    /// It lacks older commits that `commits` leaves out, or may do where
+    /// nothing says what it has.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub more_commits: bool,
+    /// How many older ones, without merges, where that is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earlier_commits: Option<u32>,
     /// The remote's name on the computer, and where it is, without any
     /// credentials.
     pub remote: String,

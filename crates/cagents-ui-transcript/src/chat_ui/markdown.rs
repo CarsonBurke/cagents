@@ -24,7 +24,7 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 */
-use super::{math, pull_request_links};
+use super::{image_preview, math, pull_request_links};
 use crate::ui_controls::ReferenceState;
 use cosmic::iced::widget::{span, text};
 use cosmic::iced::{Font, font};
@@ -328,6 +328,9 @@ impl Content {
         let mut table_tail = None;
         let input_origin = self.state.leftover_origin;
         let previous_references = self.state.references.clone();
+        self.state
+            .pictured
+            .retain(|_, shown| shown.at < input_origin);
 
         // Re-parse the unfinished source, including a table whose next row
         // was not yet recognizable at the preceding publication boundary.
@@ -342,7 +345,11 @@ impl Content {
                     .rsplit('\n')
                     .next()
                     .is_some_and(|line| line.trim().is_empty());
-                if separated || !matches!(unit.as_slice(), [Item::Paragraph(_)]) {
+                // A paragraph's linked pictures stand beside or for it.
+                let paragraph = unit
+                    .iter()
+                    .all(|item| matches!(item, Item::Paragraph(_) | Item::Image { .. }));
+                if separated || !paragraph {
                     table_tail = None;
                 }
             }
@@ -508,6 +515,7 @@ impl Content {
         self.state.leftover = String::new();
         self.state.references = Arc::default();
         self.state.external_references = None;
+        self.state.pictured = HashMap::new();
         self.incomplete = HashMap::new();
         self.open_fence = None;
         self.open_plain = false;
@@ -526,6 +534,7 @@ impl Content {
             || self.state.references.capacity() != 0
             || self.state.external_references.is_some()
             || self.state.images.capacity() != 0
+            || self.state.pictured.capacity() != 0
             || self.open_fence.is_some()
     }
     #[cfg(any(test, feature = "test-support"))]
@@ -756,6 +765,8 @@ pub enum Item {
         title_text: Box<Text>,
         /// The alternative text of the image.
         alt: Box<Text>,
+        /// How the answer came to show it.
+        place: Place,
     },
     /// A quote.
     Quote(Vec<Item>),
@@ -768,6 +779,47 @@ pub enum Item {
         /// The rows of the table.
         rows: Vec<Row>,
     },
+}
+
+/// How an answer came to show an image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Place {
+    /// It was written as an image, so one that can't be shown says why.
+    Written,
+    /// The text above links or names its file. Without a picture there,
+    /// nothing is added to that text.
+    Beneath,
+    /// It stands for the link it was written as, which is its title's text.
+    /// Without a picture there, that link is shown alone.
+    Instead,
+}
+
+impl Item {
+    pub fn is_image(&self) -> bool {
+        matches!(self, Self::Image { .. })
+    }
+
+    /// The text drawn above an image, which a reader can select and find:
+    /// its title, the link it stands for, or, `together` with other images,
+    /// its alternative text. Text above one that is [`Place::Beneath`] it
+    /// already says what it is.
+    pub fn caption(&self, together: bool) -> Option<&Text> {
+        let Self::Image {
+            title,
+            title_text,
+            alt,
+            place,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if !title.is_empty() || *place == Place::Instead {
+            return Some(title_text);
+        }
+        (together && *place == Place::Written && alt.with_str(|alt| !alt.trim().is_empty()))
+            .then_some(&**alt)
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -797,11 +849,13 @@ impl Clone for Item {
                 title,
                 title_text,
                 alt,
+                place,
             } => Self::Image {
                 url: url.clone(),
                 title: title.clone(),
                 title_text: title_text.clone(),
                 alt: alt.clone(),
+                place: *place,
             },
             Self::Quote(items) => Self::Quote(items.clone()),
             Self::Rule => Self::Rule,
@@ -1266,6 +1320,36 @@ impl Text {
     pub fn literal(text: String) -> Self {
         Self::literal_linked(text, None)
     }
+    /// The pictures this paragraph links and what it calls each, and whether
+    /// it is nothing but links to pictures, each in words of its own. A path
+    /// written out is text the reader may want, so it isn't one of those.
+    fn linked_pictures(&self) -> (Vec<(Uri, String)>, bool) {
+        let mut links: Vec<(Uri, String)> = Vec::new();
+        let mut alone = true;
+        let mut continues = false;
+        for span in self.spans.iter() {
+            let Some(link) = &span.run.link else {
+                alone &= !span.text.contains(char::is_alphanumeric);
+                continues = false;
+                continue;
+            };
+            match links.last_mut() {
+                Some((last, words)) if continues && *last == *link => words.push_str(span.text),
+                _ => links.push((link.clone(), span.text.to_owned())),
+            }
+            continues = true;
+        }
+        links.retain_mut(|(link, words)| {
+            let shown = image_preview::shows_link(link, words);
+            alone &= shown && words.as_str() != &**link && !words.trim().is_empty();
+            if words.as_str() == &**link {
+                *words = image_preview::file_name(link).to_owned();
+            }
+            shown
+        });
+        alone &= !links.is_empty();
+        (links, alone)
+    }
     pub fn literal_linked(text: String, link: Option<Uri>) -> Self {
         Self::new(vec![Span::Standard {
             text,
@@ -1705,6 +1789,19 @@ impl ReferenceDefinitions {
     }
 }
 
+/// An image already shown.
+#[derive(Debug, Clone, Copy)]
+struct Pictured {
+    /// Where in the source it was first shown.
+    at: usize,
+    /// Whether a link or a path showed it, rather than an image.
+    linked: bool,
+}
+
+/// The most pictures an answer shows for its links and paths. The rest stay
+/// links, so a list of files doesn't become a wall of pictures.
+const MAX_LINKED_PICTURES: usize = 8;
+
 #[derive(Debug, Default, Clone)]
 struct State {
     leftover: String,
@@ -1712,6 +1809,8 @@ struct State {
     references: Arc<HashMap<ReferenceLabel, Reference>>,
     external_references: Option<Arc<ReferenceDefinitions>>,
     images: Arc<HashSet<Uri>>,
+    /// The images shown so far, so a later link to one doesn't show it again.
+    pictured: HashMap<Uri, Pictured>,
     /// How pull request links read; see [`super::pull_request_links`].
     labels: Arc<pull_request_links::Labels>,
     /// Which repository a reference by number is in.
@@ -1794,6 +1893,75 @@ fn collect_images<'a>(items: impl IntoIterator<Item = &'a Item>, images: &mut Ha
             _ => {}
         }
     }
+}
+
+/// `items`, which start at `at` in the source, with the pictures their
+/// paragraphs link shown beneath the text. A paragraph that is nothing but
+/// links to pictures gives its place to them, provided each is shown. A
+/// picture shown earlier isn't shown again, no more than
+/// [`MAX_LINKED_PICTURES`] are, and a table's cells keep to their text.
+fn with_linked_pictures(
+    state: &mut State,
+    items: Vec<Item>,
+    at: usize,
+    in_table: bool,
+) -> Vec<Item> {
+    for item in &items {
+        if let Item::Image { url, .. } = item {
+            state
+                .pictured
+                .entry(url.clone())
+                .or_insert(Pictured { at, linked: false });
+        }
+    }
+    let mut shown = Vec::with_capacity(items.len());
+    for item in items {
+        let (links, alone) = match &item {
+            Item::Paragraph(text) if !in_table => text.linked_pictures(),
+            _ => (Vec::new(), false),
+        };
+        if links.is_empty() {
+            shown.push(item);
+            continue;
+        }
+        let count = links.len();
+        let already = state.pictured.values().filter(|shown| shown.linked).count();
+        let mut left = MAX_LINKED_PICTURES.saturating_sub(already);
+        let pictures: Vec<_> = links
+            .into_iter()
+            .filter(|(url, _)| {
+                if left == 0 || state.pictured.contains_key(url) {
+                    return false;
+                }
+                left -= 1;
+                state
+                    .pictured
+                    .insert(url.clone(), Pictured { at, linked: true });
+                true
+            })
+            .collect();
+        let place = if alone && pictures.len() == count {
+            Place::Instead
+        } else {
+            shown.push(item);
+            Place::Beneath
+        };
+        for (url, name) in pictures {
+            Arc::make_mut(&mut state.images).insert(url.clone());
+            let title_text = match place {
+                Place::Instead => Text::literal_linked(name.clone(), Some(url.clone())),
+                Place::Written | Place::Beneath => Text::literal(String::new()),
+            };
+            shown.push(Item::Image {
+                url,
+                title: String::new(),
+                title_text: Box::new(title_text),
+                alt: Box::new(Text::literal(name)),
+                place,
+            });
+        }
+    }
+    shown
 }
 
 /// Parser-local text and ranges. Text fragments enter their final backing
@@ -2379,6 +2547,13 @@ fn parse_with<'a>(
             if items.is_empty() {
                 return None;
             }
+            let in_table = matches!(stack.last(), Some(Scope::Table { .. }));
+            let items = with_linked_pictures(
+                state,
+                items,
+                origin.unwrap_or_default() + source.start,
+                in_table,
+            );
             if let Some(scope) = stack.last_mut() {
                 for item in items {
                     match &mut *scope {
@@ -2483,6 +2658,16 @@ fn parse_with<'a>(
                     id,
                     ..
                 } if !metadata => {
+                    // Only the space between two images isn't text to draw,
+                    // so images written on one line go together.
+                    if spans.is_blank()
+                        && matches!(
+                            RefCell::borrow(&inline_items).last(),
+                            Some(Item::Image { .. })
+                        )
+                    {
+                        spans.clear();
+                    }
                     if !spans.is_empty() {
                         let text = spans.finish(true);
                         RefCell::borrow_mut(&inline_items).push(match inline_heading {
@@ -2697,6 +2882,7 @@ fn parse_with<'a>(
                         title,
                         title_text: Box::new(title_text),
                         alt: Box::new(alt),
+                        place: Place::Written,
                     });
                     None
                 }

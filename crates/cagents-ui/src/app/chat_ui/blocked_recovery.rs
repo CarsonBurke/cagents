@@ -1093,30 +1093,16 @@ impl Cagents {
         // mistaken for a repeat of the new conversation's first message.
         self.carry_unsent_chat(card, false);
         self.chat_ui.resuming_on_attach.remove(&card);
-        // Update-held prompts belong to the replaced conversation. The new
+        // Saved prompts belong to the replaced conversation. The new
         // runtime must receive them as draft text, never as a send queue.
-        let resume = self.chat_ui.held_for_start.remove(&card);
-        let held = self
-            .chat_ui
-            .held_for_update
-            .remove(&card)
-            .unwrap_or_default();
-        if resume.is_some() || !held.is_empty() {
+        self.draft_saved_queue(card);
+        if let Some(resume) = self.chat_ui.held_for_start.remove(&card) {
             let draft = self.chat_ui.drafts.entry(card).or_default();
-            *draft = resume
-                .iter()
-                .map(|resume| resume.text.as_str())
-                .chain(held.iter().map(|prompt| prompt.text.as_str()))
-                .chain(std::iter::once(draft.as_str()))
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n");
-            for attachment in held.into_iter().flat_map(|prompt| prompt.attachments) {
-                let attachments = self.chat_ui.draft_attachments.entry(card).or_default();
-                if !attachments.contains(&attachment) {
-                    attachments.push(attachment);
-                }
-            }
+            *draft = if draft.is_empty() {
+                resume.text
+            } else {
+                format!("{}\n{draft}", resume.text)
+            };
         }
         let kept = self.chat_ui.drafts.contains_key(&card)
             || self.chat_ui.draft_attachments.contains_key(&card);

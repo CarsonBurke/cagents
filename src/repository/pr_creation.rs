@@ -12,6 +12,10 @@ pub struct PrWorktreeCreationConsent {
     expected_head: Oid,
     remote: String,
     track: bool,
+    /// The branch is gone from GitHub, so the reviewed commit itself is
+    /// fetched and the new branch has no upstream.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    head_branch_deleted: bool,
 }
 
 impl PrWorktreeCreationConsent {
@@ -28,9 +32,23 @@ impl PrWorktreeCreationConsent {
             expected_head,
             remote,
             track,
+            head_branch_deleted: false,
         };
         consent.validate()?;
         Ok(consent)
+    }
+
+    /// Consent for a pull request whose branch no longer exists on GitHub.
+    pub fn of_deleted_branch(
+        head_repository: GitHubRepoKey,
+        head_branch: ValidatedBranchName,
+        expected_head: Oid,
+        remote: String,
+    ) -> Result<Self, ValidationError> {
+        Ok(Self {
+            head_branch_deleted: true,
+            ..Self::new(head_repository, head_branch, expected_head, remote, false)?
+        })
     }
 
     pub fn head_repository(&self) -> &GitHubRepoKey {
@@ -57,6 +75,11 @@ impl PrWorktreeCreationConsent {
         Oid::parse_object(self.expected_head.as_str())?;
         ValidatedBranchName::parse(self.head_branch.as_str())?;
         BaseRevision::remote_ref(self.remote_ref())?;
+        if self.track && self.head_branch_deleted {
+            return Err(ValidationError::InvalidBase(
+                "A branch deleted from GitHub can't be the new branch's upstream".into(),
+            ));
+        }
         if self.remote.starts_with('-') || self.remote.starts_with('/') || self.remote.contains(':')
         {
             return Err(ValidationError::InvalidRemote(self.remote.clone()));
@@ -279,6 +302,16 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             .into());
         }
         let alias = format!("cagents-pr-create-{}", Uuid::new_v4().simple());
+        let (source, fetched) = if consent.head_branch_deleted {
+            let commit = consent.expected_head.as_str().to_owned();
+            (commit.clone(), commit)
+        } else {
+            let tracking = consent.remote_ref();
+            (
+                format!("{}:{tracking}", consent.head_branch.full_ref()),
+                tracking,
+            )
+        };
         // Carry the captured raw endpoint in environment config. Git applies
         // ordinary URL rewrites once; a delayed remote.name.url change cannot
         // redirect this fetch. Credentials never enter argv or failure logs.
@@ -290,15 +323,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     "--quiet".into(),
                     "--no-tags".into(),
                     "--no-recurse-submodules".into(),
+                    "--no-write-fetch-head".into(),
                     "--refmap=".into(),
                     "--end-of-options".into(),
                     alias.clone().into(),
-                    format!(
-                        "{}:{}",
-                        consent.head_branch.full_ref(),
-                        consent.remote_ref()
-                    )
-                    .into(),
+                    source.into(),
                 ],
             )
             .env("GIT_CONFIG_COUNT", (count + 1).to_string())
@@ -334,11 +363,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 return Err(failure.into());
             }
         }
-        let fetched = self.resolve_optional_revision(
-            &request.repository,
-            &consent.remote_ref(),
-            cancellation,
-        )?;
+        let fetched =
+            self.resolve_optional_revision(&request.repository, &fetched, cancellation)?;
         if fetched.as_ref() != Some(&consent.expected_head) {
             return Err(ValidationError::InvalidBase(
                 "The fetched PR branch differs from the reviewed commit; wait for the review to update and try again. No worktree was created".into(),

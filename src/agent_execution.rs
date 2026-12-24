@@ -471,6 +471,25 @@ impl Submit {
     }
 }
 
+/// The most images and files a new agent's first message carries.
+pub const MAX_START_ATTACHMENTS: usize = 32;
+
+/// Why `attachments` can't go with a new agent's first message.
+pub fn check_start_attachments(attachments: &[chat::Attachment]) -> Result<(), String> {
+    if attachments.len() > MAX_START_ATTACHMENTS {
+        return Err(format!(
+            "A first message carries at most {MAX_START_ATTACHMENTS} images and files"
+        ));
+    }
+    if attachments
+        .iter()
+        .any(|attachment| !attachment.path.is_absolute())
+    {
+        return Err("Name each attached file by its absolute path".into());
+    }
+    Ok(())
+}
+
 /// Prefixes the idempotency key of the run an agent takes a message as, so
 /// each message becomes at most one run. Only the daemon's courier makes such
 /// keys: [`Submit::validate_client`] refuses them from clients, so no client

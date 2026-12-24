@@ -97,6 +97,9 @@ impl Cagents {
             {
                 activity.is_some_and(goes_on)
                     || self.chat_working_session(card).is_some()
+                    // Its messages wait here to be sent.
+                    || matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime))
+                        if runtime.sends_while_hidden())
                     // The one in front is being looked at.
                     || (self.sidebar_state.has_card_update(card)
                         && self.workspace.focused() != Some(card))

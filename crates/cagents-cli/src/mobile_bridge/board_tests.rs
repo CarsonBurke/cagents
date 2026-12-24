@@ -6,7 +6,7 @@ use cagents::{
     github,
     model::TerminalId,
     process::CancellationToken,
-    repository::RepositoryService,
+    repository::{DiffEntry, RepositoryService},
     work::{
         self, Activity, ActivitySource, Comparison, Dirty, Head, HeadComparison, ItemKey, Session,
         Worktree, holders::SendBack,
@@ -823,5 +823,28 @@ fn an_answer_lists_so_many_files_and_says_how_many_more() {
     };
     let changes = work_changes(None, (0..MAX_FILES + 3).map(file).collect());
     assert_eq!(changes.uncommitted.len(), MAX_FILES);
-    assert_eq!(changes.more_files, 3);
+    assert_eq!((changes.more_files, changes.more_uncommitted), (3, Some(3)));
+
+    // Those left out of what the commits change are told apart.
+    let committed = |files: usize| WorkRange {
+        head: Oid::parse("b".repeat(40)).unwrap(),
+        merge_base: Oid::parse("a".repeat(40)).unwrap(),
+        entries: (0..files)
+            .map(|index| DiffEntry {
+                path: RepoPath::parse(format!("committed/{index}")).unwrap(),
+                old_path: None,
+                kind: ChangeKind::Added,
+                added_lines: Some(1),
+                removed_lines: Some(0),
+            })
+            .collect(),
+        commits: Vec::new(),
+        more_commits: false,
+        earlier_commits: None,
+    };
+    let changes = work_changes(Some(committed(MAX_FILES)), (0..2).map(file).collect());
+    assert_eq!(changes.files.len(), MAX_FILES - 2);
+    assert_eq!((changes.more_files, changes.more_uncommitted), (2, Some(0)));
+    let changes = work_changes(Some(committed(1)), (0..2).map(file).collect());
+    assert_eq!((changes.more_files, changes.more_uncommitted), (0, None));
 }

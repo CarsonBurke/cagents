@@ -95,7 +95,7 @@ fn an_unloaded_codex_child_does_not_count_as_live_mobile_work() {
 
 #[test]
 fn a_watch_starts_with_everything_and_then_streams_text_as_appends() {
-    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place());
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
     let first = mirror
         .update("s", &snapshot(vec![text("a", "Hello")]), true)
         .unwrap();
@@ -146,7 +146,7 @@ fn an_expired_claude_login_says_where_to_sign_in_without_terminal_commands() {
     let shown = |provider, error: &str| {
         let mut failed = snapshot(Vec::new());
         failed.error = Some(error.into());
-        Mirror::new(provider, place())
+        Mirror::new(provider, place(), true)
             .update("s", &failed, true)
             .unwrap()
             .state
@@ -169,7 +169,7 @@ fn an_expired_claude_login_says_where_to_sign_in_without_terminal_commands() {
         cagents::agent::Provider::Claude,
         &mut said
     ));
-    let update = Mirror::new(cagents::agent::Provider::Claude, place())
+    let update = Mirror::new(cagents::agent::Provider::Claude, place(), true)
         .update("s", &snapshot(vec![said]), true)
         .unwrap();
     let api::ItemBody::Delivery { body, .. } = &update.items[0].body else {
@@ -180,7 +180,7 @@ fn an_expired_claude_login_says_where_to_sign_in_without_terminal_commands() {
 
 #[test]
 fn nothing_is_sent_when_nothing_the_phone_shows_changed() {
-    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place());
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
     let held = snapshot(vec![text("a", "Hello")]);
     mirror.update("s", &held, true).unwrap();
     let mut republished = held.clone();
@@ -190,7 +190,7 @@ fn nothing_is_sent_when_nothing_the_phone_shows_changed() {
 
 #[test]
 fn a_turn_that_ends_after_its_last_text_is_sent_as_idle() {
-    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place());
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
     let mut streaming = snapshot(vec![text("a", "The answer")]);
     streaming.busy = true;
     mirror.update("s", &streaming, true).unwrap();
@@ -207,7 +207,7 @@ fn a_turn_that_ends_after_its_last_text_is_sent_as_idle() {
 
 #[test]
 fn new_items_and_rewritten_ones_are_sent_whole_with_the_new_order() {
-    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place());
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
     mirror
         .update("s", &snapshot(vec![text("a", "Hello")]), true)
         .unwrap();
@@ -966,7 +966,7 @@ fn the_catalog_names_permission_modes_as_the_desktop_does_and_omits_what_cant_be
 
 #[test]
 fn the_catalog_is_sent_with_a_reset_and_again_only_when_it_changes() {
-    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place());
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
     let mut held = snapshot(vec![text("a", "Hello")]);
     held.capabilities.permission_modes = vec!["default".into()];
     let first = mirror.update("s", &held, true).unwrap();
@@ -1374,7 +1374,7 @@ fn a_settled_conversation_says_how_its_last_turn_ended() {
 
     // The outcome is kept from when the turn ended: only the provider's own
     // later account of it moves an ordinary finish.
-    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place());
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
     let first = mirror.update("s", &ended("", None), true).unwrap();
     assert_eq!(
         first.state.finished.map(|finished| finished.outcome),
@@ -1401,7 +1401,7 @@ fn a_settled_conversation_says_how_its_last_turn_ended() {
 /// translated again, and a reset still sends it.
 #[test]
 fn an_unchanged_item_is_sent_again_only_on_a_reset() {
-    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place());
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
     let first = snapshot(vec![command("c", "out")]);
     mirror.update("s", &first, true).unwrap();
     let mut next = first.clone();
@@ -1427,4 +1427,158 @@ fn an_unchanged_item_is_sent_again_only_on_a_reset() {
     replaced.items[0] = Arc::new((*next.items[0]).clone());
     let reset = mirror.update("s", &replaced, true).unwrap();
     assert!(reset.items[0].step.is_some());
+}
+
+#[test]
+fn an_answers_picture_is_looked_at_again_when_the_phone_follows_it_anew() {
+    let folder = tempfile::tempdir().unwrap();
+    let shot = folder.path().join("shot.gif");
+    std::fs::write(&shot, b"GIF89a\x04\x00\x03\x00").unwrap();
+    let mut mirror = Mirror::new(
+        Provider::Claude,
+        Place {
+            directory: folder.path().into(),
+            home: None,
+        },
+        true,
+    );
+    let shows = snapshot(vec![text("answer", "Done. ![After](shot.gif)")]);
+    let first = mirror.update("session", &shows, true).unwrap();
+    let [picture] = &first.items[0].pictures[..] else {
+        panic!("one picture")
+    };
+    assert_eq!((picture.width, picture.height), (4, 3));
+    assert_eq!(picture.address, "shot.gif");
+
+    std::fs::remove_file(&shot).unwrap();
+    // Not with every word of the turn after it.
+    assert!(mirror.update("session", &shows, false).is_none());
+    let again = mirror.update("session", &shows, true).unwrap();
+    assert!(again.items[0].pictures[0].unavailable.is_some());
+}
+
+#[test]
+fn a_picture_arriving_in_text_is_sent_with_its_item_rather_than_as_an_append() {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("shot.gif"), b"GIF89a\x04\x00\x03\x00").unwrap();
+    let mut mirror = Mirror::new(
+        Provider::Claude,
+        Place {
+            directory: folder.path().into(),
+            home: None,
+        },
+        true,
+    );
+    let mut update = |body: &str| {
+        mirror
+            .update("session", &snapshot(vec![text("answer", body)]), false)
+            .unwrap()
+    };
+    update("Done. ![Aft");
+    let whole = update("Done. ![After](shot.gif)");
+    assert!(whole.appends.is_empty());
+    assert_eq!(whole.items[0].pictures.len(), 1);
+    let more = update("Done. ![After](shot.gif) Say");
+    assert!(more.items.is_empty());
+    assert_eq!(more.appends.len(), 1);
+}
+
+#[test]
+fn an_image_a_tool_returned_can_be_read() {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("shot.gif"), b"GIF89a\x04\x00\x03\x00").unwrap();
+    let mut mirror = Mirror::new(
+        Provider::Claude,
+        Place {
+            directory: folder.path().into(),
+            home: None,
+        },
+        true,
+    );
+    let mut image = text("image", "");
+    image.content = chat::ItemContent::Image {
+        path: "shot.gif".into(),
+        description: "A screenshot".into(),
+        reference: None,
+        steered: false,
+    };
+    let update = mirror
+        .update("session", &snapshot(vec![image]), true)
+        .unwrap();
+    assert!(matches!(
+        update.items[0].body,
+        api::ItemBody::Image {
+            available: true,
+            ..
+        }
+    ));
+    assert_eq!(update.items[0].pictures[0].height, 3);
+}
+
+#[test]
+fn a_phone_shown_no_files_still_reads_the_images_the_computer_stored() {
+    let mut mirror = Mirror::new(Provider::Claude, place(), false);
+    let mut image = text("image", "");
+    image.role = chat::Role::User;
+    let mut told = |reference| {
+        image.content = chat::ItemContent::Image {
+            path: "shot.gif".into(),
+            description: "A photo".into(),
+            reference,
+            steered: false,
+        };
+        let update = mirror
+            .update("session", &snapshot(vec![image.clone()]), true)
+            .unwrap();
+        let api::ItemBody::Image { available, .. } = update.items[0].body else {
+            panic!("an image")
+        };
+        (available, update.items[0].pictures.len())
+    };
+    let stored = chat::ImageReference {
+        id: uuid::Uuid::nil(),
+        number: 1,
+        device: uuid::Uuid::nil(),
+        name: "shot".into(),
+        sha256: String::new(),
+        extension: "gif".into(),
+    };
+    assert_eq!(told(Some(stored)), (true, 0));
+    assert_eq!(told(None), (false, 0));
+}
+
+#[test]
+fn text_still_arriving_keeps_what_was_told_of_its_pictures() {
+    let folder = tempfile::tempdir().unwrap();
+    let shot = folder.path().join("shot.gif");
+    std::fs::write(&shot, b"GIF89a\x04\x00\x03\x00").unwrap();
+    let mut mirror = Mirror::new(
+        Provider::Claude,
+        Place {
+            directory: folder.path().into(),
+            home: None,
+        },
+        true,
+    );
+    let shows = |body: &str| snapshot(vec![text("answer", body)]);
+    mirror
+        .update("session", &shows("![After](shot.gif)"), true)
+        .unwrap();
+    std::fs::remove_file(&shot).unwrap();
+    let more = mirror
+        .update("session", &shows("![After](shot.gif) Say"), false)
+        .unwrap();
+    assert!(more.items.is_empty());
+    assert_eq!(more.appends.len(), 1);
+    // One named since is looked for.
+    let another = mirror
+        .update(
+            "session",
+            &shows("![After](shot.gif) Say ![B](b.gif)"),
+            false,
+        )
+        .unwrap();
+    let pictures = &another.items[0].pictures;
+    assert!(pictures[0].unavailable.is_none());
+    assert!(pictures[1].unavailable.is_some());
 }

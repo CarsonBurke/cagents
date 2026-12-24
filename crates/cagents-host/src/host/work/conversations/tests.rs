@@ -67,6 +67,7 @@ fn facts(directory: &str) -> Facts {
         project_known: true,
         project: Some(ProjectFacts {
             id: ProjectId::new(),
+            git_directory: PathBuf::from("/w/app/.git"),
             snapshot: Some(Arc::new(forge::Snapshot {
                 repository: repo("me"),
                 remotes: vec![repo("me"), repo("upstream")],
@@ -1827,6 +1828,146 @@ fn an_edit_stays_with_the_pull_request_it_was_made_for_and_not_with_a_reused_nam
     let list_now = list(&mut watched, &at_merge);
     assert!(edited_two(&list_now));
     assert_eq!(list_now.worktrees[0].pull_request, Some(2));
+}
+
+#[test]
+fn edits_stay_with_their_merged_pull_request_after_a_restart_without_the_worktree() {
+    use super::super::holders::tests::{
+        Daemon, FIRST, SECOND, append, called, git, list, pull_request, stamp, unmerged,
+    };
+    let mut daemon = Daemon::new();
+    daemon.checked_out_since(1);
+    // The first edits `fix/login` before #7 merges, the second after.
+    let chats = [(FIRST, 5), (SECOND, 15)].map(|(conversation, minute)| {
+        let chat = daemon.open(Provider::Claude, conversation);
+        append(
+            &daemon.claude(conversation),
+            &called(
+                minute,
+                &daemon.root.join("app"),
+                "Edit",
+                serde_json::json!({"file_path": daemon.login().join("login.rs")}),
+                serde_json::json!({"content": "", "is_error": false}),
+            ),
+        );
+        daemon.turn(chat);
+        chat
+    });
+    git(
+        &daemon.root.join("app"),
+        &["worktree", "remove", "--force", "../login"],
+    );
+    daemon.restart();
+    // The name was used again, for #9.
+    list(
+        &daemon.work,
+        &daemon.repository(),
+        vec![
+            unmerged(9, "me", "fix/login"),
+            pull_request(
+                7,
+                "me",
+                "fix/login",
+                serde_json::json!({
+                    "state": "MERGED", "mergedAt": stamp(10), "closedAt": stamp(10),
+                }),
+            ),
+        ],
+    );
+
+    let edited = chats.map(|chat| {
+        let delivery = Arc::new(DeliveryQueue::new(1, 16));
+        daemon
+            .work
+            .watch_conversation(&daemon.host, 1, chat, Arc::downgrade(&delivery))
+            .unwrap();
+        daemon
+            .work
+            .conversation_pass(&daemon.host, &mut files::Watches::new(|| {}));
+        rows(
+            daemon.work.conversations().watched[&chat]
+                .sent
+                .as_ref()
+                .unwrap(),
+        )
+    });
+    assert_eq!(
+        edited,
+        [
+            vec![(7, Relation::Edited, false, false)],
+            vec![(9, Relation::Edited, false, false)],
+        ]
+    );
+}
+
+#[test]
+fn a_saved_edit_s_branch_is_asked_about_when_the_board_lists_no_pull_request_of_it() {
+    let mut facts = facts("/w/app");
+    let project = facts.project.as_mut().unwrap();
+    let mut snapshot = (**project.snapshot.as_ref().unwrap()).clone();
+    snapshot.pull_requests.clear();
+    project.snapshot = Some(Arc::new(snapshot));
+    let facts = Arc::new(facts);
+    let merged_at = 1_795_478_400_000;
+    let mut watched = Watched::new();
+    watched.saved = Some(saved::Edits::of(
+        vec![super::super::store::Touch {
+            target: "/w/app/.git:old".to_owned(),
+            relation: Relation::Edited,
+            at_unix_ms: merged_at - 1,
+            by_subagent: true,
+        }],
+        "/w/app/.git:",
+    ));
+    watched.facts = Some((0, Some(facts.clone())));
+    let conversation = TerminalId::new();
+    let mut state = State::default();
+    state.watched.insert(conversation, watched);
+    let asked = |state: &State| {
+        let facts = BTreeMap::from([(conversation, Some(facts.clone()))]);
+        state.due_lookups(&[conversation], &facts).0
+    };
+    let base = RepoKeyOrd::from(&repo("me"));
+    assert!(
+        asked(&state)
+            == vec![(
+                Relation::Edited,
+                Lookup::Branch {
+                    base: base.clone(),
+                    head: base.clone(),
+                    branch: "old".to_owned(),
+                },
+            )]
+    );
+
+    // GitHub's answer is kept for it, and lists the pull request.
+    let mut old = listed(2, "old", "MERGED");
+    old.merged_at = Some("2026-11-24T00:00:00Z".to_owned());
+    state
+        .observed
+        .insert(key("me", 2), observed_now(&old, merged_at, None));
+    state.branches.insert(
+        (base, "old".to_owned()),
+        BranchLookup {
+            number: Some(2),
+            checked: Instant::now(),
+            failures: 0,
+        },
+    );
+    // Reads that no watch names go once there are too many.
+    state.watched.get_mut(&conversation).unwrap().watchers = BTreeMap::from([(1, Weak::new())]);
+    state.prune_caches();
+    assert!(asked(&state).is_empty());
+    let list = assemble(
+        &state.watched[&conversation],
+        Some(&facts),
+        &state.observed,
+        &state.branches,
+        None,
+        &BTreeMap::new(),
+        &bases::Heads::default(),
+    );
+    assert_eq!(rows(&list), vec![(2, Relation::Edited, false, true)]);
 }
 
 /// A checkout of `old` in its own worktree, at `oid` committed at

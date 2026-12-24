@@ -3,7 +3,6 @@ use thiserror::Error;
 
 const DEFAULT_COMMAND_CAPACITY: usize = 256;
 const DEFAULT_PTY_CAPACITY: usize = 64;
-const DEFAULT_TRANSCRIPT_CAPACITY: usize = 64;
 use super::{
     DEFAULT_TRANSCRIPT_MAX_BYTES,
     theme::{TerminalMinimumContrast, TerminalTheme},
@@ -22,7 +21,6 @@ pub struct TerminalConfig {
     pub minimum_contrast: TerminalMinimumContrast,
     pub command_capacity: usize,
     pub pty_capacity: usize,
-    pub transcript_capacity: usize,
     /// Cap on PTY bytes per transcript, including output already on disk.
     /// When output crosses the cap, the writer appends a truncation marker.
     pub transcript_max_bytes: u64,
@@ -62,7 +60,6 @@ impl Default for TerminalConfig {
             minimum_contrast: TerminalMinimumContrast::default(),
             command_capacity: DEFAULT_COMMAND_CAPACITY,
             pty_capacity: DEFAULT_PTY_CAPACITY,
-            transcript_capacity: DEFAULT_TRANSCRIPT_CAPACITY,
             transcript_max_bytes: DEFAULT_TRANSCRIPT_MAX_BYTES,
             execution_environment: None,
             agent_authority: Default::default(),

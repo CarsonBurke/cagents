@@ -1,5 +1,9 @@
 use super::*;
 
+fn stopped_by_updates(saved_root: Option<&Path>) -> HashSet<String> {
+    saved_root.map_or_else(HashSet::new, crate::update::stopped_turns::load)
+}
+
 impl History {
     /// About how many items the links not handed over hold, once a page of
     /// `links` of them held `items`: exact when none are left. Links hold
@@ -99,8 +103,16 @@ impl History {
                 None
             })
             .unwrap_or_default();
-        let mut history = Self::index_for_start(file, id, 32 * 1024 * 1024, 200_000, stops)
-            .map_err(HistoryUnavailable::Unreadable)?;
+        let mut history = Self::index_through(
+            file,
+            id,
+            32 * 1024 * 1024,
+            200_000,
+            stops,
+            &stopped_by_updates(saved_root),
+            None,
+        )
+        .map_err(HistoryUnavailable::Unreadable)?;
         history.subagent_dir = Some(path.with_extension("").join("subagents"));
         history.blocked_calls = saved_root
             .map(|root| blocked_calls::load(root, id))
@@ -135,6 +147,7 @@ impl History {
         Self::index_for_start(file, id, tool_bytes_limit, tool_count_limit, Vec::new())
             .map_err(|error| error.to_string())
     }
+    #[cfg(test)]
     pub(super) fn index_for_start(
         file: File,
         id: &str,
@@ -142,7 +155,15 @@ impl History {
         tool_count_limit: usize,
         stops: Vec<StopReceipt>,
     ) -> Result<Self, super::super::SetupError> {
-        Self::index_through(file, id, tool_bytes_limit, tool_count_limit, stops, None)
+        Self::index_through(
+            file,
+            id,
+            tool_bytes_limit,
+            tool_count_limit,
+            stops,
+            &HashSet::new(),
+            None,
+        )
     }
 
     pub(super) fn index_through(
@@ -151,6 +172,7 @@ impl History {
         tool_bytes_limit: usize,
         tool_count_limit: usize,
         mut stops: Vec<StopReceipt>,
+        stopped_by_updates: &HashSet<String>,
         through: Option<u64>,
     ) -> Result<Self, super::super::SetupError> {
         use std::io::BufRead as _;
@@ -861,6 +883,11 @@ impl History {
             .max();
         let stop_markers =
             index_stop_markers(stops, &nodes, &chain, &provider_stops, &refused_results);
+        let update_stops = provider_stops
+            .iter()
+            .filter(|(_, uuid)| stopped_by_updates.contains(*uuid))
+            .map(|(offset, _)| *offset)
+            .collect();
         let stopped_tools =
             index_stopped_tools(&nodes, &stop_markers, &provider_stops, &result_calls);
         let active_offsets: HashSet<u64> = seen
@@ -919,6 +946,7 @@ impl History {
             result_calls,
             steers,
             stop_markers,
+            update_stops,
             stopped_tools,
             unavailable_results,
             tool_identities,
@@ -1481,6 +1509,7 @@ impl History {
                 32 * 1024 * 1024,
                 200_000,
                 stops,
+                &stopped_by_updates(saved_root),
                 Some(tail.at + line.len() as u64),
             )?;
             if let Some(at) = indexed
@@ -1574,6 +1603,7 @@ impl History {
                         frame,
                         steered: self.steers.contains(&offset),
                         stop_markers: self.stop_markers.get(&offset).cloned().unwrap_or_default(),
+                        stopped_by_update: self.update_stops.contains(&offset),
                         stopped_tools: self
                             .stopped_tools
                             .get(&offset)
@@ -1591,6 +1621,7 @@ impl History {
                     frame: Value::Null,
                     steered: false,
                     stop_markers: Vec::new(),
+                    stopped_by_update: false,
                     stopped_tools: HashSet::new(),
                     unavailable_results: HashSet::new(),
                     tool_calls: HashMap::new(),

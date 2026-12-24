@@ -1,4 +1,4 @@
-use super::*;
+use super::{super::files, *};
 use std::{
     os::unix::net::UnixStream,
     path::Path,
@@ -14,7 +14,10 @@ use cagents::{
         ClientEnvelope, ClientRequest, FrameCodec, MAX_FRAME_BYTES, PROTOCOL_VERSION,
         ProtocolError, ProtocolErrorCode, ServerEnvelope, ServerMessage, ServerResponse,
         capabilities::Capabilities,
-        named::{AccountModels, Frame, ListedModels, NamedEnvelope, Operation as _},
+        named::{
+            AccountModels, Frame, ListedModels, NamedEnvelope, Operation as _, StartAttached,
+            StartAttachedReply,
+        },
         read_frame, write_frame,
     },
     workspace_model::{CheckoutFixture, ModelChannel},
@@ -102,6 +105,8 @@ struct Computer {
     accounts_renewed: Option<serde_json::Value>,
     models_asked: Arc<Mutex<Vec<AccountId>>>,
     start: Start,
+    /// The starts whose first message carries files, as the daemon got them.
+    attached: Arc<Mutex<Vec<StartAttached>>>,
     make_worktree: MakeWorktree,
     /// A channel creation the daemon keeps out of the model, as it does
     /// a deleted channel's ID.
@@ -156,6 +161,7 @@ impl Computer {
             accounts_renewed: None,
             models_asked: Arc::default(),
             start: Start::Accept,
+            attached: Arc::default(),
             make_worktree: MakeWorktree::Make,
             deleted: None,
             histories: Vec::new(),
@@ -196,11 +202,22 @@ impl Computer {
         op: &str,
         params: serde_json::Value,
     ) -> (Result<Done, api::Error>, Vec<ClientRequest>) {
+        self.ask_with(op, params, &files::Files::default())
+    }
+
+    /// [`Self::ask`] from a phone that staged `files`.
+    fn ask_with(
+        &self,
+        op: &str,
+        params: serde_json::Value,
+        files: &files::Files,
+    ) -> (Result<Done, api::Error>, Vec<ClientRequest>) {
         let call: api::Call = serde_json::from_value(json!({"op": op, "params": params})).unwrap();
-        let request = match Request::of(call).expect("a start-work call") {
+        let mut request = match Request::of(call).expect("a start-work call") {
             Ok(request) => request,
             Err(error) => return (Err(error), Vec::new()),
         };
+        request.take_files(files);
         let (bridge_end, daemon_end) = UnixStream::pair().unwrap();
         let daemon = self.daemon(daemon_end);
         let mut control = ControlClient::from_stream(bridge_end).unwrap();
@@ -216,6 +233,7 @@ impl Computer {
         let accounts_renewed = self.accounts_renewed.clone();
         let models_asked = Arc::clone(&self.models_asked);
         let start = self.start;
+        let attached = Arc::clone(&self.attached);
         let make_worktree = self.make_worktree;
         let deleted = self.deleted;
         let mut histories = self.histories.clone().into_iter();
@@ -246,6 +264,39 @@ impl Computer {
             {
                 let request: ClientEnvelope = match frame {
                     Frame::Baseline(request) => request,
+                    Frame::Named(named)
+                        if named.capability() == Some(StartAttached::CAPABILITY) =>
+                    {
+                        let asked: StartAttached = named.decode_payload().unwrap();
+                        attached.lock().unwrap().push(asked.clone());
+                        match start {
+                            Start::Accept => {
+                                let started = NamedEnvelope::new(
+                                    PROTOCOL_VERSION,
+                                    named.request_id,
+                                    proof(),
+                                    StartAttached::CAPABILITY,
+                                    StartAttachedReply {
+                                        accepted: accepted(asked.request),
+                                    },
+                                )
+                                .unwrap();
+                                write_frame(&mut writer, &started.wire()).unwrap();
+                                continue;
+                            }
+                            Start::Refuse => {
+                                let refusal = ServerMessage::Error(ProtocolError {
+                                    code: ProtocolErrorCode::InvalidRequest,
+                                    message: "No such directory".into(),
+                                    retryable: false,
+                                });
+                                write_frame(&mut writer, &envelope(named.request_id, refusal))
+                                    .unwrap();
+                                continue;
+                            }
+                            _ => break,
+                        }
+                    }
                     Frame::Named(named) => {
                         let AccountModels { accounts: asked } = named.decode_payload().unwrap();
                         models_asked.lock().unwrap().extend(asked);
@@ -1219,6 +1270,132 @@ fn a_start_the_daemon_refused_says_why_and_one_whose_answer_was_lost_may_have_ha
         assert_eq!(code_, api::ErrorCode::OutcomeUnknown);
         assert!(matches!(asked.last(), Some(ClientRequest::Agent { .. })));
     }
+}
+
+fn attached_params(channel: ChannelId) -> serde_json::Value {
+    let mut params = start_params(channel, "claude");
+    params.as_object_mut().unwrap().remove("surface");
+    params
+}
+
+/// What the person attached is accepted with the start or not at all, and a
+/// start whose answer was lost is found again without the files.
+#[test]
+fn a_start_carries_its_images_and_files_and_a_repeat_needs_neither() {
+    let mut computer = Computer::new();
+    let repository = computer.checkout.repository.clone();
+    let channel = computer.channel(&repository, None, false);
+    let upload = uuid::Uuid::new_v4();
+    let staged = files::Files::holding(upload, "/fixture/uploads/build.log");
+    let mut params = attached_params(channel);
+    params["images"] = json!([super::super::details::fixture_image("screen.png")]);
+    params["files"] = json!([upload.to_string()]);
+    let start = |computer: &Computer, staged: &files::Files| {
+        cagents::chat::attachment_assets::with_test_image(|_| {
+            computer.ask_with("session.start_attached", params.clone(), staged)
+        })
+    };
+
+    // Refused, it leaves the file to go with another try.
+    computer.start = Start::Refuse;
+    let (done, _) = start(&computer, &staged);
+    assert_eq!(done.unwrap_err().code, api::ErrorCode::BadRequest);
+
+    // The daemon may have the start and its file, whose answer was lost.
+    computer.start = Start::Lose;
+    let (done, asked) = start(&computer, &staged);
+    assert_eq!(done.unwrap_err().code, api::ErrorCode::OutcomeUnknown);
+    assert!(
+        !asked.iter().any(|request| matches!(
+            request,
+            ClientRequest::Agent {
+                operation: Operation::Submit(_),
+                ..
+            }
+        )),
+        "never started without its files: {asked:?}"
+    );
+    let attached = computer.attached.lock().unwrap().clone();
+    let [_, lost] = &attached[..] else {
+        panic!("{attached:?}");
+    };
+    assert_eq!(lost.request.prompt, "Fix the login page");
+    let [image, file] = &lost.attachments[..] else {
+        panic!("{lost:?}");
+    };
+    assert!(image.reference.is_some());
+    assert_eq!(
+        *file,
+        cagents::chat::Attachment::file("/fixture/uploads/build.log")
+    );
+
+    // It hadn't started: the phone is asked for the file, and nothing starts
+    // without it.
+    let (done, _) = start(&computer, &staged);
+    assert_eq!(done.unwrap_err().code, api::ErrorCode::NotFound);
+    assert_eq!(computer.attached.lock().unwrap().len(), 2);
+
+    // It had: the daemon compares the repeat with it and answers its agent.
+    computer.start = Start::Accept;
+    computer.submitted = Some(Submitted {
+        request: lost.request.clone(),
+        accepted: accepted(lost.request.clone()),
+    });
+    let (done, asked) = start(&computer, &staged);
+    assert!(matches!(done, Ok(Done::Started { .. })), "{done:?}");
+    assert!(matches!(
+        asked.last(),
+        Some(ClientRequest::Agent {
+            operation: Operation::Submit(again),
+            ..
+        }) if *again == lost.request
+    ));
+    assert_eq!(computer.attached.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn a_first_message_with_nothing_or_too_much_attached_is_refused_unasked() {
+    let mut computer = Computer::new();
+    let repository = computer.checkout.repository.clone();
+    let channel = computer.channel(&repository, None, false);
+    let image = super::super::details::fixture_image("screen.png");
+    let with = |key: &str, value: serde_json::Value| {
+        let mut params = attached_params(channel);
+        params["images"] = json!([image]);
+        params[key] = value;
+        params
+    };
+    for params in [
+        attached_params(channel),
+        with("images", json!(vec![&image; api::MAX_UPLOAD_IMAGES + 1])),
+        with(
+            "files",
+            json!(vec![
+                uuid::Uuid::new_v4().to_string();
+                api::MAX_UPLOAD_FILES + 1
+            ]),
+        ),
+        with("prompt", json!(" ")),
+        with("prompt", json!("a".repeat(api::MAX_IMAGE_TEXT_BYTES + 1))),
+        with(
+            "images",
+            json!([{"name": "a".repeat(api::MAX_IMAGE_NAME_BYTES + 1), "png_base64": ""}]),
+        ),
+    ] {
+        let (code_, asked) = code(computer.ask("session.start_attached", params));
+        assert_eq!(code_, api::ErrorCode::BadRequest);
+        assert!(asked.is_empty(), "{asked:?}");
+    }
+    // One that isn't an image is never given to the daemon.
+    let (code_, _) = code(computer.ask(
+        "session.start_attached",
+        with(
+            "images",
+            json!([{"name": "a.png", "png_base64": "c2NyZWVu"}]),
+        ),
+    ));
+    assert_eq!(code_, api::ErrorCode::BadRequest);
+    assert!(computer.attached.lock().unwrap().is_empty());
 }
 
 #[test]
