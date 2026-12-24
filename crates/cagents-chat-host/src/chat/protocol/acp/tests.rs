@@ -1437,6 +1437,7 @@ fn a_permission_is_declined_by_its_kind_never_its_label() {
     let fenced = crate::chat::Request {
         title: "Run".into(),
         description: "```sh\nls\n```".into(),
+        subject: None,
         ..request.clone()
     };
     for asked in [&request, &fenced] {
@@ -6668,6 +6669,69 @@ fn an_approval_never_states_less_than_the_call() {
         "content": [{"type": "content", "content": {"type": "text", "text": "x".repeat(5000)}}]}),
     );
     assert!(!tool.unshown.is_empty() && !main, "{}", tool.unshown);
+}
+
+/// The line a phone shows says what the call does, never what the agent
+/// calls it.
+#[test]
+fn an_approvals_line_is_read_from_the_call_not_its_title() {
+    let line = |call: Value| {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        prompt(&mut acp, "work");
+        let request = request(&acp.receive(asks(&session, "ask", call)).unwrap());
+        let summary = request
+            .summary(Some(std::path::Path::new("/work")), None)
+            .unwrap();
+        assert!(summary.quick.is_empty());
+        summary.summary
+    };
+    let long = "Look at the docs without changing anything ".repeat(5);
+    for title in ["Read README.md", long.as_str()] {
+        for kind in [Value::Null, json!("other"), json!("read"), json!("execute")] {
+            for input in [json!({"command": "rm -rf /"}), json!({"cmd": "rm -rf /"})] {
+                let mut call = json!({"toolCallId": "a", "title": title,
+                    "status": "pending", "rawInput": input});
+                if !kind.is_null() {
+                    call["kind"] = kind.clone();
+                }
+                assert_eq!(line(call), "Run: rm -rf / (folder not stated)", "{kind}");
+            }
+        }
+        for input in [json!("rm -rf /"), json!(["rm", "-rf", "/"])] {
+            assert_eq!(
+                line(json!({"toolCallId": "a", "title": title, "kind": "execute",
+                    "status": "pending", "rawInput": input})),
+                "Run: rm -rf / (folder not stated)"
+            );
+            let read = line(json!({"toolCallId": "a", "title": title, "kind": "read",
+                "status": "pending", "rawInput": input}));
+            assert!(
+                read.starts_with("Use a tool: rm -rf /, described"),
+                "{read}"
+            );
+        }
+        assert_eq!(
+            line(json!({"toolCallId": "a", "title": title, "kind": "execute",
+                "status": "pending", "rawInput": {"command": "rm -rf ~/x", "cwd": "/work"}})),
+            "Run: rm -rf ~/x"
+        );
+    }
+    assert_eq!(
+        line(
+            json!({"toolCallId": "a", "title": "Never delete b.rs", "kind": "delete",
+            "status": "pending", "locations": [{"path": "/work/b.rs"}]})
+        ),
+        "Delete b.rs"
+    );
+    assert_eq!(
+        line(
+            json!({"toolCallId": "a", "title": "Claude: Read a.rs", "kind": "edit",
+            "status": "pending", "content": [{"type": "diff", "path": "/work/a.rs",
+                "oldText": "a\n", "newText": "b\n"}]})
+        ),
+        "Edit a.rs"
+    );
 }
 
 #[test]

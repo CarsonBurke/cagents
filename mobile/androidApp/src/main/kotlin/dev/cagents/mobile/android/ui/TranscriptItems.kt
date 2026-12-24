@@ -853,6 +853,19 @@ private fun inlineMarkdown(text: String, whole: Boolean): AnnotatedString {
     }
 }
 
+/** [text] as written, the web addresses in it opening in the browser. */
+@Composable
+internal fun withAddresses(text: String): AnnotatedString {
+    val linkColor = MaterialTheme.colorScheme.primary
+    return remember(text, linkColor) {
+        val links = TextLinkStyles(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))
+        buildAnnotatedString {
+            append(text)
+            webAddresses(text).forEach { at -> addLink(LinkAnnotation.Url(text.substring(at), links), at.first, at.last + 1) }
+        }
+    }
+}
+
 /** Whether [address] may open in the browser: nothing an agent or a pull request wrote reaches another app. */
 internal fun isWebAddress(address: String): Boolean =
     address.startsWith("https://", ignoreCase = true) || address.startsWith("http://", ignoreCase = true)

@@ -306,13 +306,15 @@ pub(super) fn subject_details(
     for (key, value) in details {
         match key.as_str() {
             "networkApprovalContext" => match network_access(&value) {
-                Some(access) => subject.detail("Network", access),
-                None => subject.detail("Network", crate::chat::readable::value(&value)),
+                Some(access) => subject.detail(chat::subject::NETWORK, access),
+                None => {
+                    subject.detail(chat::subject::NETWORK, crate::chat::readable::value(&value))
+                }
             },
             "additionalPermissions" => {
                 subject.detail("Extra access", permissions_in_words(&value));
             }
-            "cwd" => subject.detail("Folder", crate::chat::readable::value(&value)),
+            "cwd" => subject.detail(chat::subject::FOLDER, crate::chat::readable::value(&value)),
             "environmentId" => subject.detail("Environment", crate::chat::readable::value(&value)),
             "kind" if value == "writeStdin" => subject
                 .notes
