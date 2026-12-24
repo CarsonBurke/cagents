@@ -716,11 +716,6 @@ pub enum Message {
     SelectSettingsCategory(SettingsCategory),
     SettingsSearchChanged(String),
     SelectConflictLayout(cagents_ui_settings::ConflictLayout),
-    /// A change to what new chats start with, from Settings.
-    NewChats(cagents_ui_settings::NewChatsAction),
-    /// The permission modes this computer's policy lets each agent's new
-    /// chats start in.
-    StartableModesRead(BTreeMap<crate::agent::Provider, Vec<String>>),
     KeyboardLayoutChanged(window::Id, Option<iced::core::keyboard::Layout>),
     SettingsChanged {
         field: SettingsField,
@@ -751,6 +746,13 @@ pub enum Message {
     PullRequestReview {
         card: CardId,
         action: pull_request_review::Action,
+    },
+    /// Whose work the pull request an agent is asked about on `card` is, the
+    /// session that has it now first.
+    AgentAsked {
+        card: CardId,
+        ask: Box<pull_request_review::AgentAsk>,
+        workers: Vec<TerminalId>,
     },
     NativeWindowAction(cosmic::app::Action),
     ChatUi(chat_ui::Action),
@@ -805,7 +807,7 @@ pub enum Message {
     WorktreesUi(crate::worktrees_ui::Action),
     CandidatesUi(crate::candidates_ui::Action),
     AgentsUi(crate::agents_ui::Action),
-    DecisionInbox(decision_inbox::Action),
+    DecisionInbox(decision_inbox::Way),
     AutomationApproval(automation_approval::Action),
     /// The shell's light or dark mode changed, so a rendered document page no
     /// longer matches the surface it sits on.

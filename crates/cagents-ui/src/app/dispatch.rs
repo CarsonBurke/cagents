@@ -2843,22 +2843,13 @@ impl Cagents {
                 self.settings_ui.search.clear();
                 self.settings_ui.shortcut_conflict_layout = cagents_ui_settings::ConflictLayout::Active;
                 self.settings_ui.category = category;
-                Task::batch([
-                    crate::settings_widgets::reveal_content_start(),
-                    self.read_startable_modes(),
-                ])
+                crate::settings_widgets::reveal_content_start()
             }
             Message::SettingsSearchChanged(query) => {
                 self.palette.clear_pressed_key_filter();
                 self.settings_ui.shortcut_conflict_layout = cagents_ui_settings::ConflictLayout::Active;
-                // A search reaches the New chats settings from any page.
-                let modes = if self.settings_ui.search.is_empty() {
-                    self.read_startable_modes()
-                } else {
-                    Task::none()
-                };
                 self.settings_ui.search = query;
-                Task::batch([crate::settings_widgets::reveal_content_start(), modes])
+                crate::settings_widgets::reveal_content_start()
             }
             Message::SelectConflictLayout(layout) => {
                 self.palette.clear_pressed_key_filter();
@@ -2868,11 +2859,6 @@ impl Cagents {
                 crate::settings_widgets::reveal_content_start()
             }
             Message::SettingsChanged { field, value } => self.apply_setting_input(field, value),
-            Message::NewChats(change) => self.change_new_chats(change),
-            Message::StartableModesRead(modes) => {
-                self.settings_ui.startable_modes = modes;
-                Task::none()
-            }
             Message::SettingsDraftChanged { field, value } => {
                 self.queue_setting_input(field, value)
             }
@@ -2907,6 +2893,9 @@ impl Cagents {
             ),
             Message::PullRequestReview { card, action } => {
                 self.handle_pull_request_review(card, action)
+            }
+            Message::AgentAsked { card, ask, workers } => {
+                self.put_in_agents_chat(card, *ask, &workers)
             }
             Message::ReviewFilePanelToggle { card, collapsed } => {
                 if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
@@ -3017,7 +3006,7 @@ impl Cagents {
             Message::WorktreesUi(action) => self.update_worktrees_ui(action),
             Message::CandidatesUi(action) => self.update_candidates_ui(action),
             Message::AgentsUi(action) => self.update_agents_ui(action),
-            Message::DecisionInbox(action) => self.update_decision_inbox(action),
+            Message::DecisionInbox(way) => self.open_agent_beside(way),
             Message::GitUi(git_ui::Action::Changed) => {
                 // Untracked paths alone only owe the Changes panel a read.
                 if !self.git_watch_changed() && !self.update_tail_may_close_or_commit() {

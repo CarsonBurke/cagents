@@ -143,6 +143,7 @@ use cagents_ui_transcript::chat_ui::{
 };
 use draft_images::TrayPlace;
 mod ask_about_lines;
+mod ask_about_pull_request;
 mod asked_steps;
 mod attachment_inserts;
 mod auth_recovery;
@@ -198,7 +199,6 @@ mod logical_prose;
 mod make_default;
 pub use make_default::DefaultPart;
 mod new_chat_scope;
-mod new_chats_settings;
 mod new_defaults;
 use new_chat_scope::carry_project_unchosen;
 pub use new_chat_scope::{DeviceWindow, ScopeKind};
@@ -4235,8 +4235,6 @@ pub(super) struct Runtime {
     /// Whether the person picked this draft's permission mode, rather than
     /// new chats starting in it.
     draft_mode_chosen: bool,
-    /// What the open menu's "Make default" took the place of, for its Undo.
-    replaced_default: Option<make_default::Replaced>,
     /// The remembered model and effort this unchosen draft would start on, if
     /// its account listed the model. Kept so that a list that arrives later,
     /// or the account it came from, brings the choice back.
@@ -4299,6 +4297,10 @@ pub(super) struct Runtime {
     /// beside its transcript, as it was when the transcript was last drawn:
     /// the transcript's closing line then leaves counting them to that list.
     agents_beside: std::cell::Cell<bool>,
+    /// The worktree that holds the folder, and whether lines can be asked
+    /// about, as [`Runtime::show_patches_of`] last had them.
+    worktree: std::cell::RefCell<Option<PathBuf>>,
+    quotable: std::cell::Cell<bool>,
     /// Whether each subagent status counts has a row in the transcript, for
     /// the snapshot and grouping it was read from.
     helper_rows: std::cell::RefCell<Option<(std::sync::Weak<Snapshot>, revised::Stamp, bool)>>,
@@ -4923,6 +4925,8 @@ fn bypasses_approvals(recipe: &LaunchRecipe) -> bool {
         .is_some_and(|mode| mode == "bypassPermissions")
 }
 
+const UNCONFIRMED_CONVERSION: &str = "Can't switch to chat yet: cagents couldn't confirm which chat this terminal is in now. Send Claude a message here, then switch again.";
+
 pub(super) fn conversion(session: &TerminalSession) -> Result<chat::Session, String> {
     let recipe = session
         .agent_resume_recipe()
@@ -4935,6 +4939,17 @@ pub(super) fn conversion(session: &TerminalSession) -> Result<chat::Session, Str
         .ok_or("This terminal isn't running an agent that chat supports.")?;
     if !provider.has_native_chat() {
         return Err(provider.native_chat_refusal());
+    }
+    // The chat this command names is one the agent may have left, as by
+    // `/clear`, and Claude is in no other that cagents knows of. Once it has
+    // stopped, a new chat is all that is left to open.
+    if provider == Provider::Claude
+        && session.continuity.live_proof().is_some()
+        && session.resume_hint.as_deref().is_some_and(|hint| {
+            crate::model::agent_recovery::reopens_unconfirmed_conversation(hint, &recipe)
+        })
+    {
+        return Err(UNCONFIRMED_CONVERSION.into());
     }
     let identity_flag = provider.resume_flag();
     let session_id = session.agent_resume_recipe().and_then(|recipe| {

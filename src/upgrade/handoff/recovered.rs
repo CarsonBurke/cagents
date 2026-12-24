@@ -162,7 +162,7 @@ fn archive_store(root: &fs_safety::Root, lineage: uuid::Uuid) -> Result<Option<S
         };
     let metadata = directory.metadata().map_err(|error| error.to_string())?;
     if metadata.uid() != crate::daemon::current_uid() || metadata.mode() & 0o077 != 0 {
-        return Err("Recovered conversation archive is not privately owned".into());
+        return Err("Recovered chat archive is not privately owned".into());
     }
     Ok(Some(Store::from_root(directory)))
 }
@@ -182,7 +182,7 @@ fn read_shard(
             || source.source.proof.as_ref() != Some(proof)
             || source.launch >= shard.launches.len()
     }) {
-        return Err("Recovered conversation shard has inconsistent source ownership".into());
+        return Err("Recovered chat shard has inconsistent source ownership".into());
     }
     Ok(shard)
 }
@@ -349,7 +349,7 @@ impl StoredChat {
             return Ok(VisibleSources::default());
         };
         let archive = archive_store(root, stamp.lineage)?
-            .ok_or("Published recovered conversation archive is missing")?;
+            .ok_or("Published recovered chat archive is missing")?;
         let shard = read_shard(&archive, &proof_file(proof)?, source.id, proof)?;
         Ok(VisibleSources {
             shard,
@@ -681,7 +681,7 @@ impl Store {
         let report: UnattachedReport<Vec<StoredChat>> =
             serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
         if report.version != 1 || report.conversations.len() > MAX_CHATS {
-            return Err("Unsupported recovered conversation evidence; it was preserved".into());
+            return Err("Unsupported recovered chat evidence; it was preserved".into());
         }
         let bindings = if report
             .conversations
@@ -706,8 +706,7 @@ impl Store {
             }
             if entries.insert(saved.entry.replacement.id, saved).is_some() {
                 return Err(
-                    "Recovered conversation evidence has duplicate replacements; it was preserved"
-                        .into(),
+                    "Recovered chat evidence has duplicate replacements; it was preserved".into(),
                 );
             }
         }
@@ -721,7 +720,7 @@ impl Store {
         let report: RetiredReport =
             serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
         if report.version != RETIRED_VERSION || report.retired.len() > MAX_CHATS {
-            return Err("Unsupported deliberately closed conversation evidence".into());
+            return Err("Unsupported deliberately closed chat evidence".into());
         }
         Ok(report.retired)
     }
@@ -745,7 +744,7 @@ impl Store {
         let mut head = match self.read_recovered() {
             Ok(head) => head,
             Err(error) => {
-                tracing::warn!(%error, "recovered conversation evidence is unreadable");
+                tracing::warn!(%error, "recovered chat evidence is unreadable");
                 return Ok(false);
             }
         };
@@ -756,7 +755,7 @@ impl Store {
             return Ok(false);
         };
         let mut retired = self.read_retired().unwrap_or_else(|error| {
-            tracing::warn!(%error, "replacing unreadable deliberately closed conversation evidence");
+            tracing::warn!(%error, "replacing unreadable deliberately closed chat evidence");
             Vec::new()
         });
         retired.retain(|kept| {
@@ -764,7 +763,7 @@ impl Store {
                 && kept.entry.replacement.proof.as_ref() == Some(serving)
         });
         if retired.len() >= MAX_CHATS {
-            return Err("Too many deliberately closed conversations to record".into());
+            return Err("Too many deliberately closed chats to record".into());
         }
         retired.push(RetiredChat {
             reason,
@@ -795,7 +794,7 @@ impl Store {
                 version: RETIRED_VERSION,
                 retired,
             },
-            "Deliberately closed conversations exceed their 8 MiB byte limit",
+            "Deliberately closed chats exceed their 8 MiB byte limit",
         )?;
         self.write_named(RETIRED_FILE, &bytes)
     }
@@ -815,7 +814,7 @@ impl Store {
             // Unreadable retirements prove nothing; a chat that needed one is
             // then reported missing, never accounted for.
             retired: self.read_retired().unwrap_or_else(|error| {
-                tracing::warn!(%error, "deliberately closed conversation evidence is unreadable");
+                tracing::warn!(%error, "deliberately closed chat evidence is unreadable");
                 Vec::new()
             }),
             root: Some(self.root.try_clone().map_err(|error| error.to_string())?),
@@ -852,7 +851,7 @@ impl Store {
             && let Err(error) = self
                 .prune_retired_for_proofs(&publication.current_proofs, &publication.source_proofs)
         {
-            tracing::warn!(%error, "could not prune superseded retired conversation evidence");
+            tracing::warn!(%error, "could not prune superseded retired chat evidence");
         }
         Ok(())
     }
@@ -872,7 +871,7 @@ impl Store {
             Ok(Some(entries)) => Some(entries.into_iter().map(|entry| entry.summary.id).collect()),
             Ok(None) => Some(std::collections::BTreeSet::new()),
             Err(error) => {
-                tracing::warn!(%error, "unattached conversation evidence is unreadable; skipping stale recovery pruning");
+                tracing::warn!(%error, "unattached chat evidence is unreadable; skipping stale recovery pruning");
                 None
             }
         }
@@ -887,7 +886,7 @@ impl Store {
         let mut retired = match self.read_retired() {
             Ok(retired) => retired,
             Err(error) => {
-                tracing::warn!(%error, "deliberately closed conversation evidence is unreadable; skipping pruning");
+                tracing::warn!(%error, "deliberately closed chat evidence is unreadable; skipping pruning");
                 return Ok(());
             }
         };
@@ -1117,7 +1116,7 @@ impl Store {
                 || (entry.replacement.launch.recipe != entry.evidence.source.launch.recipe
                     && !chat::is_upgrade_recovery(&entry.evidence.source, &entry.replacement))
             {
-                return Err("Recovered conversation evidence changed its exact identity".into());
+                return Err("Recovered chat evidence changed its exact identity".into());
             }
             let mut entry = entry.clone();
             if entry
@@ -1151,9 +1150,7 @@ impl Store {
                     && old.entry.evidence.launch == entry.evidence.launch;
                 let follows = retries_same_checkpoint || entry.follows(&old.entry.replacement);
                 if follows && !entry.continues_launch(&old.entry) {
-                    return Err(
-                        "Recovered conversation lineage changed its effective launch".into(),
-                    );
+                    return Err("Recovered chat lineage changed its effective launch".into());
                 }
                 if follows {
                     let next = match old.archive {
@@ -1162,7 +1159,7 @@ impl Store {
                             revision: previous
                                 .revision
                                 .checked_add(1)
-                                .ok_or("Recovered conversation revision exhausted")?,
+                                .ok_or("Recovered chat revision exhausted")?,
                         },
                         None => {
                             use sha2::{Digest, Sha256};
@@ -1212,7 +1209,7 @@ impl Store {
                 } else {
                     BindingsUpdate::Write(encode_bounded(
                         &bindings,
-                        "Recovered conversation bindings exceed their 8 MiB byte limit",
+                        "Recovered chat bindings exceed their 8 MiB byte limit",
                     )?)
                 }
             } else {
@@ -1235,7 +1232,7 @@ impl Store {
         let existing = previous
             .map(|previous| {
                 let archive = archive_store(&self.root, previous.lineage)?
-                    .ok_or("Published recovered conversation archive is missing")?;
+                    .ok_or("Published recovered chat archive is missing")?;
                 if archive
                     .root
                     .metadata()
@@ -1244,7 +1241,7 @@ impl Store {
                     & 0o300
                     != 0o300
                 {
-                    return Err("Recovered conversation archive is not writable".into());
+                    return Err("Recovered chat archive is not writable".into());
                 }
                 Ok::<_, String>(archive)
             })
@@ -1252,9 +1249,7 @@ impl Store {
         let mut grouped = BTreeMap::new();
         for source in sources {
             if source.source.id != id {
-                return Err(
-                    "Recovered conversation archive source has a different session ID".into(),
-                );
+                return Err("Recovered chat archive source has a different session ID".into());
             }
             if let Some(proof) = source
                 .source
@@ -1371,7 +1366,7 @@ impl Store {
                 } else {
                     let bytes = encode_bounded(
                         &bindings,
-                        "Recovered conversation bindings exceed their 8 MiB byte limit",
+                        "Recovered chat bindings exceed their 8 MiB byte limit",
                     )?;
                     self.write_named(BINDINGS_FILE, &bytes)?;
                 }
@@ -1426,7 +1421,7 @@ impl Store {
             } else {
                 encode_bounded(
                     &bindings,
-                    "Recovered conversation bindings exceed their 8 MiB byte limit",
+                    "Recovered chat bindings exceed their 8 MiB byte limit",
                 )
                 .and_then(|bytes| self.write_named(BINDINGS_FILE, &bytes))
             };

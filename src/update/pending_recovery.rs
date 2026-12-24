@@ -54,7 +54,7 @@ pub(crate) fn run(
         RetirementGuard::acquire(&store.path).map_err(invalid)?
     else {
         return Err(invalid(
-            "The serving daemon is finishing the previous update. Your saved work was kept; retry after it finishes",
+            "The serving background service is finishing the previous update. Your saved work was kept; retry after it finishes",
         ));
     };
     let (pending, archived) = match PendingRecovery::inspect().map_err(invalid)? {
@@ -85,12 +85,12 @@ pub(crate) fn run(
         // been closed or started yet, so this recovery can simply be repeated.
         Err(error @ UpdateError::SourceBusy { .. }) => {
             return Err(invalid(format!(
-                "{error}. Nothing was closed or started; repeat this recovery once the daemon finishes"
+                "{error}. Nothing was closed or started; repeat this recovery once the background service finishes"
             )));
         }
         Err(error) if archived => {
             return Err(invalid(format!(
-                "The archived recovery's serving daemon could not be verified: {error}. Its saved work was kept"
+                "The archived recovery's serving background service could not be verified: {error}. Its saved work was kept"
             )));
         }
         Err(_) => None,
@@ -133,7 +133,7 @@ pub(crate) fn run(
                 Ok(message)
             }
             Err(error @ UpdateError::SourceBusy { .. }) => Err(invalid(format!(
-                "Recovery could not be verified: {error}. The serving daemon was kept; repeat this recovery once the daemon finishes"
+                "Recovery could not be verified: {error}. The serving background service was kept; repeat this recovery once the background service finishes"
             ))),
             Err(error) => Err(error),
         };
@@ -154,10 +154,10 @@ pub(crate) fn run(
     let previous_link = previous_link.as_deref();
     let paths = crate::daemon::RuntimePaths::discover().map_err(|e| invalid(e.to_string()))?;
     let handoff = LeaseHandoff::try_acquire(&paths).map_err(|e| invalid(e.to_string()))?
-        .ok_or_else(|| invalid("A daemon is serving or starting. It was kept running; inspect `cagents --no-start daemon status` before repeating recovery"))?;
+        .ok_or_else(|| invalid("A background service is serving or starting. It was kept running; inspect `cagents --no-start daemon status` before repeating recovery"))?;
     if crate::descriptor::connect_settled(&paths.socket).is_ok() {
         return Err(invalid(
-            "A daemon still answers on the socket; explicit recovery did not replace it",
+            "A background service still answers on the socket; explicit recovery did not replace it",
         ));
     }
     let fresh = PendingRecovery::inspect()
@@ -332,7 +332,7 @@ pub(crate) fn run(
                 // Only the check was refused. Recovery may already serve the
                 // target daemon and its windows; repeating it verifies them.
                 UpdateError::SourceBusy { .. } => format!(
-                    "Recovery could not be verified: {error}. Retained checkpoint {checkpoint} and its exact owner evidence were kept. No provider was replayed or started. Run '{} --no-start daemon status' to see what is serving, then repeat this recovery once the daemon finishes",
+                    "Recovery could not be verified: {error}. Retained checkpoint {checkpoint} and its exact owner evidence were kept. No provider was replayed or started. Run '{} --no-start daemon status' to see what is serving, then repeat this recovery once the background service finishes",
                     cli.display()
                 ),
                 _ => format!(
@@ -440,7 +440,9 @@ fn verify_mode(
         || client.protocol() != crate::terminal_ipc::PROTOCOL_VERSION
         || client.startup_state()? != crate::terminal_ipc::StartupState::Ready
     {
-        return Err(invalid("The selected target daemon is not Ready"));
+        return Err(invalid(
+            "The selected target background service is not Ready",
+        ));
     }
     // The fence is asked again while the daemon finishes another operation,
     // which refuses it before issuing anything, rather than failing recovery.
@@ -490,7 +492,7 @@ fn report(receipt: &recovery::Receipt) -> String {
             paused_chats,
             ..
         } => format!(
-            "The target daemon is Ready with {terminals} live terminals and {chats} live conversations. Paused: {} terminals, {} conversations; these remain available for explicit continuation, and their providers were not started.",
+            "The target background service is Ready with {terminals} live terminals and {chats} live chats. Paused: {} terminals, {} chats; these remain available for explicit continuation, and their providers were not started.",
             paused_terminals.len(),
             paused_chats.len()
         ),

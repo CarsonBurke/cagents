@@ -24,6 +24,7 @@ use std::{
 };
 
 mod adapter;
+mod ends;
 mod events;
 mod images;
 mod reports;
@@ -684,6 +685,7 @@ fn create_inner(
             requests: BTreeMap::new(),
             request_limit_notified: false,
             terminals: terminals::Terminals::new(joined_server),
+            ends: ends::Ends::default(),
             active_items: BTreeMap::new(),
             unknown_kinds: BTreeMap::new(),
             output_streams: BTreeMap::new(),
@@ -1190,6 +1192,7 @@ struct Codex {
     requests: BTreeMap<String, PendingRequest>,
     request_limit_notified: bool,
     terminals: terminals::Terminals,
+    ends: ends::Ends,
     active_items: BTreeMap<String, Item>,
     /// For each running file change, the entries whose kind this version
     /// doesn't know, by their place in its changes, with the kind as Codex

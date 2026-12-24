@@ -102,7 +102,7 @@ fn minute(calendar: &Calendar) -> Minute {
 #[derive(PartialEq)]
 pub(super) struct AutomationsKey {
     rows: u64,
-    awaiting_slot: u64,
+    waits: u64,
     unseen_pauses: u64,
     search: String,
     minute: Minute,
@@ -165,7 +165,7 @@ impl State {
     pub(super) fn automation_rows(&self, calendar: &Calendar) -> Rc<Vec<AutomationRow>> {
         let key = AutomationsKey {
             rows: self.rows.version,
-            awaiting_slot: self.awaiting_slot.version,
+            waits: self.waits.version,
             unseen_pauses: self.unseen_pauses.version,
             search: self.search.clone(),
             minute: minute(calendar),

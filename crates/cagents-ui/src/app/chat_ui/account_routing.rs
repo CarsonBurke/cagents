@@ -588,8 +588,8 @@ impl Cagents {
     }
 
     /// Starts the next conversation of `provider` on `model` at `reasoning`,
-    /// or on the provider's default where no model is named, unless new ones
-    /// start with defaults set for them.
+    /// or on the provider's default where no model is named, unless the
+    /// person made a default.
     pub(super) fn remember_chat_model(
         &mut self,
         provider: Provider,
@@ -597,7 +597,7 @@ impl Cagents {
         reasoning: Option<String>,
     ) -> Task<Message> {
         self.chat_ui.rejected_draft_models.remove(&provider);
-        if !self.remembers_chat_choices() {
+        if self.new_chat_defaults().sets_model(provider) {
             return Task::none();
         }
         self.settings
@@ -606,18 +606,17 @@ impl Cagents {
     }
 
     /// Starts new conversations of `provider` in `mode`, which the reader
-    /// chose for one of its conversations, unless they start with defaults
-    /// set for them. Plan mode is a stance taken for
-    /// one task, and leaving it returns to the mode it replaced, so a new
-    /// conversation never starts in it. Nor does an approval and sandbox
-    /// pair a Codex thread was already running in, which a draft doesn't
-    /// offer, so the mode remembered before stays.
+    /// chose for one of its conversations, unless they made a default. Plan
+    /// mode is a stance taken for one task, and leaving it returns to the
+    /// mode it replaced, so a new conversation never starts in it. Nor does
+    /// an approval and sandbox pair a Codex thread was already running in,
+    /// which a draft doesn't offer, so the mode remembered before stays.
     pub(super) fn remember_chat_permission_mode(
         &mut self,
         provider: Provider,
         mode: &str,
     ) -> Task<Message> {
-        if !self.remembers_chat_choices()
+        if self.new_chat_defaults().sets_permission_mode(provider)
             || mode == PLAN_MODE
             || provider == Provider::Codex
                 && !draft_permission_modes(provider)
@@ -2276,7 +2275,7 @@ impl Cagents {
         let session = runtime.session.clone();
         if disconnected {
             self.decision_inbox
-                .note_disconnected(card, session.id, pending_before_disconnect);
+                .note_disconnected(session.id, pending_before_disconnect);
         }
         self.commit_chat_session(card, session);
         self.observe_agent_activity_for_card(card, None);

@@ -95,7 +95,7 @@ impl Action {
             | Self::PermissionBehavior(..)
             | Self::PermissionSetting(..)
             | Self::MakeDefault(..)
-            | Self::UndoDefault(_)
+            | Self::RemoveDefault(..)
             | Self::PromptAnswering(..)
             | Self::ChooseProject(..)
             | Self::OpenProjectFolder(_)

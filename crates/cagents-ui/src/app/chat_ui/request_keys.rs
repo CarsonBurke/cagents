@@ -216,7 +216,6 @@ impl Cagents {
         self.validate_answer_submission(&submission).ok()?;
         let AnswerSubmission {
             target,
-            session,
             request,
             action,
             ..
@@ -245,7 +244,6 @@ impl Cagents {
             }
             return None;
         };
-        self.decision_inbox.note_answer_sent(session, &request.id);
         if let Some(runtime) = self.chat_runtime(target) {
             runtime.rest_composer_keys();
         }

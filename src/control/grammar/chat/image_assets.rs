@@ -1,7 +1,7 @@
 #[derive(Debug, clap::Subcommand)]
 #[command(defer = true)]
 pub enum ImageAssetCommand {
-    /// List private image receipts and quota usage.
+    /// List private image receipts and the space they use.
     #[command(after_help = "Never prints image bytes or source paths. Lists the newest first.")]
     List {
         #[arg(long, value_name = "N", help = crate::control::grammar::LIMIT_HELP)]

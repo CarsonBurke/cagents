@@ -742,10 +742,7 @@ impl Cagents {
                 };
                 Task::batch([Self::reset_files_scroll_for(scope, &key), followup])
             }
-            SidebarAction::OpenSettings => Task::batch([
-                self.open_utility_card(CardKind::Settings),
-                self.read_startable_modes(),
-            ]),
+            SidebarAction::OpenSettings => self.open_utility_card(CardKind::Settings),
             SidebarAction::OpenAutomations => self.open_automations(),
             SidebarAction::OpenWork => self.open_work(false),
             SidebarAction::NextDecision => self.open_next_decision(),

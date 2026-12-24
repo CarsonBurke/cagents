@@ -1945,8 +1945,8 @@ impl Cagents {
                 }
             }
             Action::MakeDefault(target, part) => return self.make_default(target, part),
-            Action::UndoDefault(target) => return self.undo_default(target),
-            Action::OpenNewChatsSettings => return self.open_new_chats_settings(),
+            Action::RemoveDefault(target, part) => return self.remove_default(target, part),
+            Action::OpenAgentSettings => return self.open_agent_settings(),
             Action::PermissionRuleText(target, text) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.permissions_form.rule = text;
@@ -2457,7 +2457,16 @@ impl Cagents {
             }
             Action::ChangePatchView(target, event) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.changes.patch_view.apply(event);
+                    let place = runtime.patch_place();
+                    if event
+                        == patch_view::Event::Text(repository_widget::DiffTextCommand::AskAgent)
+                    {
+                        return match runtime.changes.quote(&place.folder) {
+                            Some(quote) => self.quote_in_chat(target, quote),
+                            None => Task::none(),
+                        };
+                    }
+                    return runtime.changes.update_patch(event, &place);
                 }
             }
             Action::ChangesRecoloured(target, id, models, theme) => {
@@ -2926,9 +2935,6 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return remember;
                 };
-                let answered_request = pending.request.clone();
-                let answer_session = runtime.session.id;
-                let answer_ok = result.is_ok();
                 let mut followups_sent = false;
                 let mut resave = false;
                 let mut due = Task::none();
@@ -3185,25 +3191,6 @@ impl Cagents {
                         None
                     }
                 };
-                let (live_requests, hydrated) = self
-                    .chat_runtime(target)
-                    .map(|runtime| {
-                        (
-                            runtime.snapshot.requests.clone(),
-                            runtime.is_hydrated_live(),
-                        )
-                    })
-                    .unwrap_or_default();
-                if let Some(request_id) = answered_request {
-                    self.decision_inbox.note_answer_finished(
-                        answer_session,
-                        &request_id,
-                        answer_ok,
-                        &live_requests,
-                        hydrated,
-                    );
-                    self.sync_decision_inbox_summary();
-                }
                 // Sent follow-ups were saved with the draft, so a restart
                 // before the next save would offer them to send again. So
                 // was one now in doubt, which is no longer to be offered.
@@ -4433,7 +4420,10 @@ impl Cagents {
             }
             Action::RequestFile(target, serial, file, event) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.request_cards.change_file(serial, file, event);
+                    let place = runtime.patch_place();
+                    return runtime
+                        .request_cards
+                        .change_file(serial, file, event, &place);
                 }
             }
             Action::RequestEndSeen(target, serial) => {

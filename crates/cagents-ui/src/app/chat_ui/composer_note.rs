@@ -426,7 +426,7 @@ impl Runtime {
         }
         let note = replaced
             .iter()
-            .map(|replaced| replaced.sentence(crate::new_agents::Subject::ThisOne))
+            .map(|replaced| replaced.sentence())
             .collect::<Vec<_>>()
             .join(" ");
         self.composer_notes

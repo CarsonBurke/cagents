@@ -85,6 +85,7 @@ impl Codex {
         if !self.turn_boundary.confirm_start(id) {
             return false;
         }
+        self.reports_taken(step);
         TurnBoundary::Started.publish(&mut step.events);
         TurnBoundary::StartConfirmed.publish(&mut step.events);
         true
