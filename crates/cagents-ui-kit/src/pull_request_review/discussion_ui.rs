@@ -2545,6 +2545,8 @@ impl State {
                         .into(),
                 ])
                 .spacing(space::S)
+                // Every one stays in reach in a narrow pane.
+                .wrap()
                 .into(),
             );
         }
