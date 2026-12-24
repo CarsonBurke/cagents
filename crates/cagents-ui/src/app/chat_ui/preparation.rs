@@ -2501,23 +2501,28 @@ pub(super) fn drain_fixture(runtime: &mut Runtime) {
 /// preparations, such as a measurement of a long one.
 #[cfg(test)]
 pub(super) fn drain_fixture_within(runtime: &mut Runtime, limit: usize) {
-    let permits = Arc::new(tokio::sync::Semaphore::new(1));
     for _ in 0..limit {
-        let Some((id, run, shared)) = runtime
-            .preparation
-            .entries
-            .iter()
-            .find(|(_, entry)| entry.running)
-            .map(|(id, entry)| (id.clone(), entry.run, entry.shared.clone()))
-        else {
+        let Some((id, run, ready)) = next_fixture(runtime) else {
             return;
         };
-        let permit = iced::futures::executor::block_on(permits.clone().acquire_owned())
-            .expect("fixture retirement releases the same real admission");
-        let ready = Ready::new(execute(shared, permit));
         runtime.markdown_prepared(runtime.target, &id, run, ready);
     }
     panic!("fixture preparation did not quiesce");
+}
+
+/// Parses one message that waits for a parser, for the caller to install.
+#[cfg(test)]
+pub(super) fn next_fixture(runtime: &Runtime) -> Option<(String, u64, Ready)> {
+    let (id, run, shared) = runtime
+        .preparation
+        .entries
+        .iter()
+        .find(|(_, entry)| entry.running)
+        .map(|(id, entry)| (id.clone(), entry.run, entry.shared.clone()))?;
+    let permit = Arc::new(tokio::sync::Semaphore::new(1))
+        .try_acquire_owned()
+        .expect("a new semaphore has its permit");
+    Some((id, run, Ready::new(execute(shared, permit))))
 }
 
 /// Drive the production parser admission as the application's subscriptions

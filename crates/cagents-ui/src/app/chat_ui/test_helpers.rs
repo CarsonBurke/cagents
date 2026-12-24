@@ -44,6 +44,50 @@ pub(in crate::app) fn drain_preparation_for_test(app: &mut Cagents) {
     }
 }
 
+/// Opens a live chat for `session`, not shown yet and with nothing parsed, on
+/// a transcript of `turns` exchanges, and returns the connection that
+/// publishes to it.
+#[cfg(all(test, feature = "measurements"))]
+pub(in crate::app) fn open_long_chat_for_test(
+    app: &mut Cagents,
+    target: Target,
+    session: chat::Session,
+    turns: usize,
+) -> Arc<ClientHandle> {
+    let (runtime, handle) = view::long_runtime_for_test(target, session, turns);
+    app.cards
+        .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
+    handle
+}
+
+/// Parses one message for each visible chat that waits for a parser, as its
+/// workers do beside the window's thread, and returns the messages that
+/// deliver them.
+#[cfg(all(test, feature = "measurements"))]
+pub(in crate::app) fn parse_for_test(app: &mut Cagents) -> Vec<super::Message> {
+    app.cards
+        .values()
+        .filter_map(|card| match card {
+            CardRuntime::Chat(runtime) if runtime.visible.load(Ordering::Relaxed) => {
+                let (id, run, ready) = preparation::next_fixture(runtime)?;
+                Some(super::Message::ChatUi(Action::MarkdownPrepared(
+                    runtime.target,
+                    id,
+                    run,
+                    ready,
+                )))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether `card` is a chat on screen.
+#[cfg(all(test, feature = "measurements"))]
+pub(in crate::app) fn shown_for_test(card: &CardRuntime) -> bool {
+    matches!(card, CardRuntime::Chat(runtime) if runtime.visible.load(Ordering::Relaxed))
+}
+
 /// The reason draft `card` last failed to start, which it shows.
 #[cfg(test)]
 pub(in crate::app) fn draft_error_for_test(app: &mut Cagents, card: CardId) -> &mut Option<String> {

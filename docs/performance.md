@@ -803,6 +803,24 @@ without a screen reader spends none of it. The scene turns it off for every step
 but switching, which finds channels by name; do the same in another scene before
 ranking costs by its `A11y` and `Operate` phases.
 
+## The window's budget
+
+`mise run budget:ui` runs the whole application headless in a large workspace,
+with twenty chats at work and three of them side by side, and does what a
+person does there: opens and switches between long chats, types, scrolls, moves
+the pointer and lets agents go on. It counts the instructions the window's
+thread retires, which a loaded machine does not change, and prints for each
+scene the whole cost and the longest single update or frame, in millions. It
+fails when either is over the budget recorded in
+`crates/cagents-ui/src/app/channel_open_workload/budget.rs`, so one build of
+the branch gives the answer.
+
+Run it for a change to an update, a view, layout, drawing or the workspace
+projection. It leaves out what the application hands to workers, presenting to
+the compositor, and any wait for a lock or the disk, so a native session still
+has to show how the window feels. It needs a Linux hardware counter, which the
+build host has and most virtual machines don't.
+
 ## Launching and opening in a busy workspace
 
 `tests/fixtures/busy-workspace-scene.sh` times what a person waits for in a
