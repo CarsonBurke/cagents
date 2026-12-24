@@ -190,15 +190,46 @@ impl Rollout {
     /// Index whole turns and physical line numbers. Cold cursor reads also
     /// capture potential explicit IDs without decoding ordinary records.
     pub fn batches(&self, target_bytes: u64, capture_ids: bool) -> std::io::Result<Vec<Batch>> {
+        self.batches_from(Position::default(), target_bytes, capture_ids)
+    }
+
+    /// The batches of a rollout that has only grown since `known` were
+    /// indexed with the same target. The last of them can have grown too, so
+    /// reading starts over from there.
+    pub fn grown_batches(
+        &self,
+        known: &[Batch],
+        target_bytes: u64,
+        capture_ids: bool,
+    ) -> std::io::Result<Vec<Batch>> {
+        let Some((last, whole)) = known.split_last() else {
+            return self.batches(target_bytes, capture_ids);
+        };
+        let mut batches = whole.to_vec();
+        batches.extend(self.batches_from(last.start, target_bytes, capture_ids)?);
+        Ok(batches)
+    }
+
+    /// Index from `first`, which has to begin the file or a turn.
+    fn batches_from(
+        &self,
+        first: Position,
+        target_bytes: u64,
+        capture_ids: bool,
+    ) -> std::io::Result<Vec<Batch>> {
         const TURN_MARKER_BYTES: u64 = 4096;
         let record_bytes = if capture_ids {
             ID_RECORD_BYTES
         } else {
             TURN_MARKER_BYTES
         };
-        let mut reader = BufReader::with_capacity(64 * 1024, self.span(0, self.metadata.len()));
+        let length = self.metadata.len().saturating_sub(first.byte);
+        let mut reader = BufReader::with_capacity(64 * 1024, self.span(first.byte, length));
         let mut batches = Vec::new();
-        let mut start = Boundary::default();
+        let mut start = Boundary {
+            position: first,
+            ..Boundary::default()
+        };
         let mut turn = start;
         let mut next = start;
         let mut explicit = capture_ids.then(Vec::new);
@@ -291,6 +322,24 @@ impl Rollout {
         Ok(items)
     }
 
+    /// What the rollout ended on when it was opened.
+    pub fn ending(&self) -> std::io::Result<Ending> {
+        const BYTES: u64 = 4096;
+        let end = self.metadata.len();
+        let mut bytes = vec![0; end.min(BYTES) as usize];
+        let start = end - bytes.len() as u64;
+        self.file.read_exact_at(&mut bytes, start)?;
+        Ok(Ending { end, bytes })
+    }
+
+    /// Whether the rollout still holds `ending` where it was. Codex only
+    /// appends to a rollout, so one that does still has all that came before.
+    pub fn continues(&self, ending: &Ending) -> bool {
+        let mut bytes = vec![0; ending.bytes.len()];
+        let start = ending.end - ending.bytes.len() as u64;
+        self.file.read_exact_at(&mut bytes, start).is_ok() && bytes == ending.bytes
+    }
+
     fn span(&self, offset: u64, bytes: u64) -> std::io::Take<Positioned<'_>> {
         Positioned {
             file: &self.file,
@@ -319,13 +368,28 @@ struct Position {
     line: usize,
 }
 
+/// The last bytes of a rollout and where they ended.
+pub struct Ending {
+    end: u64,
+    bytes: Vec<u8>,
+}
+
+impl Ending {
+    /// How long the rollout was.
+    pub fn end(&self) -> u64 {
+        self.end
+    }
+}
+
 /// A range beginning at the file's start or a confirmed turn boundary.
+#[derive(Clone)]
 pub struct Batch {
     start: Position,
     end: Position,
     explicit: ExplicitIds,
 }
 
+#[derive(Clone)]
 enum ExplicitIds {
     Unscanned,
     Known(Arc<[IdHint]>),
@@ -1717,13 +1781,51 @@ mod tests {
     }
 
     #[test]
+    fn an_index_follows_a_growing_rollout_as_if_read_whole() {
+        use std::io::Write as _;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("rollout.jsonl");
+        let mut records = String::new();
+        for turn in 0..40 {
+            records.push_str("{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n");
+            // Turns under, around and well over the size of a batch.
+            for reply in 0..turn % 7 {
+                let text = format!("Reply {turn}.{reply} {}", "x".repeat(turn * 5));
+                records.push_str(&message("assistant", &text).to_string());
+                records.push('\n');
+            }
+        }
+        let spans = |batches: &[Batch]| {
+            batches
+                .iter()
+                .map(|batch| (batch.start.byte, batch.start.line, batch.end.byte))
+                .collect::<Vec<_>>()
+        };
+        std::fs::write(&path, "").unwrap();
+        let mut known = Vec::new();
+        // Pieces end within records as well as between them.
+        for piece in records.as_bytes().chunks(701) {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(piece)
+                .unwrap();
+            let rollout = Rollout::open(&path).unwrap();
+            known = rollout.grown_batches(&known, 600, true).unwrap();
+            assert_eq!(spans(&known), spans(&rollout.batches(600, true).unwrap()));
+        }
+        assert!(known.len() > 10);
+    }
+
+    #[test]
     fn a_long_finished_conversation_opens_on_its_end_and_loads_what_came_before() {
         use crate::chat::{Command, Event, Launch};
-        let id = "01234567-89ab-7def-8123-456789abcdef";
+        let id = "01a1b0ba-e200-7000-8000-000000000002";
         let root = tempfile::tempdir().unwrap();
-        let day = root.path().join("sessions/2026/12/24");
+        let day = root.path().join("sessions/2026/11/06");
         std::fs::create_dir_all(&day).unwrap();
-        let path = day.join(format!("rollout-2026-12-24T12-00-00-{id}.jsonl"));
+        let path = day.join(format!("rollout-2026-11-06T12-00-00-{id}.jsonl"));
         let mut records = format!(
             "{}\n",
             json!({"type":"session_meta","payload":{"id":id,"cwd":"/tmp"}})
