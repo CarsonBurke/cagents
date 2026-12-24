@@ -3730,7 +3730,7 @@ pub(super) struct DiffReviewContext<'a> {
     path: &'a str,
     line_counts: [usize; 2],
     /// Not while a review read offline waits for GitHub to verify it, nor
-    /// where the lines are an earlier version's.
+    /// where the lines are an earlier version's or another comparison's.
     takes_comments: bool,
 }
 
@@ -3749,7 +3749,8 @@ impl<'a> DiffReviewContext<'a> {
             path,
             line_counts: Self::line_counts(runtime, review, model),
             takes_comments: review.has_discussion_authority()
-                && review.is_current(&runtime.diff_basis),
+                && review.is_current(&runtime.diff_basis)
+                && !runtime.shows_earlier_rows(),
         }
     }
 

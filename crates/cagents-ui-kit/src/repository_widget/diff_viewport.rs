@@ -1376,6 +1376,15 @@ impl RepositoryRuntime {
         })
     }
 
+    /// Whether the rows on screen are still those of the comparison before
+    /// this one, whose line numbers may name other lines here.
+    pub(super) fn shows_earlier_rows(&self) -> bool {
+        !matches!(
+            self.diff_state(&self.diff_basis),
+            Some(DiffState::Ready(..))
+        ) && self.retained_diff().is_some_and(|kept| !kept.restyle)
+    }
+
     pub(super) fn displayed_diff_state(&self) -> Option<&DiffState> {
         let current = self.diff_state(&self.diff_basis);
         if matches!(current, Some(DiffState::Ready(..))) {

@@ -1549,6 +1549,16 @@ fn a_comparison_since_viewed_takes_comments_on_new_lines_only() {
         [false, false],
         "an earlier version's lines aren't the pull request's any more"
     );
+    let since_viewed = since(&range.head);
+    let text = ("old\n", "new\n");
+    read_committed(&mut runtime, card, "a.rs", &since_viewed, text);
+    assert_eq!(
+        offers(&mut runtime, range.basis()),
+        [false, false],
+        "the rows are still those of the comparison before"
+    );
+    read_committed(&mut runtime, card, "a.rs", &range.basis(), text);
+    assert_eq!(offers(&mut runtime, range.basis()), [true, true]);
 
     // So a comment being written on one stands above an earlier version.
     drop(review.update(Action::SelectFile(RepoPath::parse("a.rs").unwrap())));
