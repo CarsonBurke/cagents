@@ -3514,7 +3514,7 @@ impl State {
         widget::column::with_capacity(4)
             .push_maybe(self.description_row(modal_open))
             .push(toolbar)
-            .push(widget::container(widget::column::with_children(status)))
+            .push(widget::container(widget::column::with_children(status)).padding([0.0, space::M]))
             .push(list)
             .width(Length::Fill)
             .height(Length::Fill)
