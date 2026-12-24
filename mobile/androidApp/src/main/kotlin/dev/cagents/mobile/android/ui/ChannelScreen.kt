@@ -390,7 +390,7 @@ private fun Tabs(
             val limit = if (state == RowState.Limited) limitHeadline(showing, rememberLocalClock()) else null
             SessionBar(
                 heading = if (conversation != null) {
-                    SessionHeading.of(showingView, conversation.state, note, failed, limit)
+                    SessionHeading.of(showingView, conversation.state, note, failed, limit, conversation.catalog)
                 } else {
                     SessionHeading.of(showing, note, kind = "Terminal".takeIf { showsTerminal(showing) }, failed = failed, limit = limit)
                 },
