@@ -21,6 +21,8 @@
 mod board;
 mod census;
 mod conversations;
+#[cfg(target_os = "linux")]
+mod dead_locks;
 mod forge;
 mod holders;
 mod items;
@@ -2123,6 +2125,12 @@ impl Handle {
         while let Some(job) = self.0.jobs.next() {
             let started = Instant::now();
             let result = super::service::attempt("Work board scan", || {
+                // A lock from before a crash can only be there at the first
+                // look since the computer started.
+                #[cfg(target_os = "linux")]
+                if job.previous.is_none() {
+                    dead_locks::clear(&job.repository);
+                }
                 scan::scan(scan::Input {
                     id: job.id,
                     repository: &job.repository,
