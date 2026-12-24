@@ -3444,9 +3444,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             return Ok(BaseRevision::object_id(head.to_string())?);
         }
         if refs.local.is_empty() && refs.remote.is_empty() {
-            return Err(match remotes {
-                [] => ValidationError::NoCommits,
-                [remote, ..] => ValidationError::NothingFetched(remote.name.clone()),
+            return Err(match remote.or(remotes.first()) {
+                None => ValidationError::NoCommits,
+                Some(remote) => ValidationError::NothingFetched(remote.name.clone()),
             }
             .into());
         }

@@ -154,7 +154,7 @@ mod portal {
             .choices(dialog.choices)
             .filters(dialog.filters)
             .current_filter(dialog.current_filter)
-            .current_folder(dialog.directory)
+            .current_folder::<std::path::PathBuf>(dialog.directory)
             .map_err(Error::Open)?
             .send()
             .await

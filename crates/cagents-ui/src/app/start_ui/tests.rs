@@ -307,7 +307,8 @@ fn a_look_for_an_installed_agent_waits_for_the_one_before() {
     assert_eq!(app.watch_for_installed().units(), 0);
 }
 
-/// Someone who installs an agent from a terminal beside the window comes back to a page that has looked again, though it was never covered.
+/// Someone who installs an agent from a terminal beside the window comes back
+/// to a page that has looked again, though it was never covered.
 #[test]
 fn coming_back_to_a_window_in_view_looks_for_agents_again() {
     let come_back = |app: &mut Cagents| {
@@ -328,6 +329,23 @@ fn coming_back_to_a_window_in_view_looks_for_agents_again() {
     drop(app.main_window_occlusion_changed(false));
     assert!(!app.start_page_lists_agents());
     assert!(!come_back(&mut app));
+}
+
+/// Signing in from a terminal is noticed on the way back, whether the window
+/// stayed in view or is only now known to be.
+#[test]
+fn coming_back_asks_a_signed_out_agent_again() {
+    for in_view in [true, false] {
+        let mut app = app_with(&[(Provider::Codex, UsageStatus::NeedsLogin)]);
+        app.refresh_ui.focused = true;
+        if in_view {
+            drop(app.main_window_occlusion_changed(false));
+        }
+        assert!(!app.account_ui.awaits_login_for_test(Provider::Codex));
+        drop(app.main_window_focus_changed(false));
+        drop(app.main_window_focus_changed(true));
+        assert!(app.account_ui.awaits_login_for_test(Provider::Codex));
+    }
 }
 
 /// Where the person chose a terminal to open first, an agent becoming ready

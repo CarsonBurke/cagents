@@ -994,12 +994,16 @@ impl Cagents {
             // picker.
             tasks.push(self.reread_open_permission_settings());
         }
+        // An agent may have been installed or signed in to from a terminal,
+        // perhaps one beside the window, which then stayed in view.
+        let agents_listed = regained_focus && self.start_page_lists_agents();
+        if agents_listed {
+            self.recheck_signed_out_accounts();
+        }
         if regained_watching {
             tasks.push(self.catch_up_watching());
-        } else if regained_focus && self.start_page_lists_agents() {
-            // An agent installed or signed in to from a terminal beside the
-            // window, which stayed in view all along.
-            tasks.push(self.agents_changed_elsewhere());
+        } else if agents_listed {
+            tasks.push(self.accounts_watching_regained());
         }
         Task::batch(tasks)
     }

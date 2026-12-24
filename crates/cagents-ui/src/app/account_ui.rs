@@ -362,6 +362,16 @@ impl State {
         });
     }
 
+    /// Whether a sign-in to the CLI's own account may have finished elsewhere.
+    #[cfg(test)]
+    pub(in crate::app) fn awaits_login_for_test(&self, provider: Provider) -> bool {
+        let id = Account::system(provider).id();
+        self.accounts
+            .iter()
+            .find(|state| state.probe.account_id() == &id)
+            .is_some_and(|state| state.schedule().awaiting_login(now_ms()))
+    }
+
     /// Marks what discovery found as waiting for the shell's `PATH`.
     #[cfg(test)]
     pub(in crate::app) fn set_provisional_for_test(&mut self) {

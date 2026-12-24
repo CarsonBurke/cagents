@@ -964,7 +964,7 @@ mod tests {
         assert_eq!(
             refused(),
             ValidationError::NothingFetched("origin".into()),
-            "a first commit here would share nothing with the remote's history"
+            "the remote may have commits, or be as empty as this repository"
         );
     }
 

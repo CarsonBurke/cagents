@@ -25,7 +25,9 @@ pub enum ValidationError {
         "This repository has no commits yet. Commit something first, then create the worktree."
     )]
     NoCommits,
-    #[error("Nothing has been fetched from {0} yet. Fetch from it first, then create the worktree.")]
+    #[error(
+        "This repository has no commits yet. Fetch from {0} if it already has some, or commit something first, then create the worktree."
+    )]
     NothingFetched(String),
     #[error("tracking requires a local or remote branch base")]
     TrackingRequiresBranch,

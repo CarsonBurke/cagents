@@ -128,7 +128,7 @@ same place offers to push it.
 - **Work on several things at once.** Give each its own worktree, a second copy of
   the project on its own branch, so agents don't edit the same files. Right-click
   the project and choose **New worktree**. When the work is good, open a pull
-  request, or ask the agent to merge its branch into yours if you don't use GitHub.
+  request, or ask the agent to merge it into your main branch if you don't use GitHub.
   See [Worktrees](user-guide.md#worktrees).
 - **Bring in a conversation you already had** in a terminal, from
   [Resume a saved conversation](user-guide.md#resume-a-saved-conversation).
