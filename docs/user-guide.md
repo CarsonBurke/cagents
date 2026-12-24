@@ -128,6 +128,10 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
   you are doing, with the picture on the clipboard already in it. **Enter**
   starts the chat in the sidebar and puts you back where you were; **Escape**
   closes it and keeps what you wrote.
+- Deleting a channel in the app stops and closes its chats and terminals. You can
+  open the chats again from **Resume chat**, but the channel and its terminals
+  can't be brought back. `cagents channel close` removes the channel without
+  stopping them, so close them first.
 
 ### Move and reorder panes
 
@@ -167,9 +171,17 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
   positions.
 - Right-click project or worktree rows for their actions. Icon tooltips appear
   after 300 milliseconds.
-- Deleting a worktree warns about uncommitted files and unsaved editor changes.
-  Confirming discards those changes and removes the worktree, while retaining
-  its branch. The primary worktree cannot be deleted, nor one locked with
+- Deleting a worktree first shows what it holds. Uncommitted changes, and commits
+  on no branch, are saved in a snapshot. **Restore** in the notice afterwards
+  brings them back, as does
+  [`cagents work restore`](#restore-what-a-removal-kept). Unsaved editor changes
+  are lost, and so is what a snapshot can't hold, such as an ignored `.env` or a
+  nested repository; the dialog names the first few and counts the rest. A linked
+  device with an older cagents takes no snapshot, and keeps a worktree that has
+  uncommitted changes. The branch stays unless
+  **Delete the branch … too** is ticked. Deleting one worktree offers that when
+  the branch's work is also somewhere else, and ticks it when its pull request
+  has merged. The primary worktree cannot be deleted, nor one locked with
   `git worktree lock`; a lock that an interrupted creation left behind is
   cleared for you. Pending editor saves must finish first.
 - Contextual external-editor icons open the current project, worktree, or file
@@ -652,23 +664,26 @@ Comment where the feedback belongs:
 - **The pull request:** open **Review** under the title and write a comment
   there.
 
-**Save pending comment** keeps a line or file comment in your GitHub draft
-review; **Preview** renders its Markdown before saving. Existing discussions
+**Comment** posts a line or file comment to GitHub at once, and so does
+`Ctrl+Enter`. To keep it as a draft until you submit your review, choose **Add to
+review** instead. Once you have a draft review, **Add to review** is the main
+button, `Ctrl+Enter` adds to the draft, and **Comment now** posts at once. Replies
+work the same way. **Preview** renders the Markdown first. Existing discussions
 appear below their lines, with file and outdated threads above the file.
 Resolved threads collapse. You can reply, resolve or reopen a thread, and edit
 or delete your own pending comments. Threads whose lines are unavailable,
 including non-text files, also appear above the file so their replies and
 resolution controls remain reachable.
 
-Submission stays out of the way until you want it. **Review** opens a popover
-with an optional pull request comment and **Comment**, **Approve**, or
-**Request changes**; once you have pending comments the button becomes
-**Finish review** with their count. Save or cancel an open composer first.
-**Submit review** then confirms the repository, pull request, exact commit,
-event, comment, and pending count. The app rechecks the repository, signed-in
-account, commit, and pending comment contents before sending. If a request's
-answer is lost, the pane asks you to check GitHub rather than silently posting
-it again. The same controls are available in ceditor's Pull requests panel.
+**Review** opens a popover with an optional pull request comment and
+**Comment**, **Approve**, or **Request changes**; once you have pending
+comments the button becomes **Finish review** with their count. Save or cancel
+an open composer first. **Submit review** then confirms the repository, pull
+request, exact commit, event, comment, and pending count. The app rechecks the
+repository, signed-in account, commit, and pending comment contents before
+sending. If a request's answer is lost, the pane asks you to check GitHub
+rather than silently posting it again. The same controls are available in
+ceditor's Pull requests panel.
 
 ### Merge a pull request
 
@@ -711,10 +726,11 @@ menu.
 
 ### Work on a pull request's code
 
-Use **Create worktree from reviewed commit** in the PR header to work on that
-exact revision. The suggested branch includes the PR number and commit prefix;
-choose a new branch and destination before confirming. A later force-push does
-not change the checkout. Cagents uses its regular worktree creation flow;
+**Check out pull request** in the PR header opens the pull request's own branch in
+a worktree. Commits that you or an agent push from there go to that pull request.
+If you can't push to it, or its branch was deleted, you get a local `pr/N` branch
+instead. If a worktree already has the branch, you can update it or keep your
+local work. Cagents uses its regular worktree creation flow;
 Ceditor previews the resolved destination, creates the worktree, and offers
 **Open worktree**. Both preserve the original checkout and record interrupted
 creation for reconciliation instead of silently repeating it.
@@ -730,6 +746,8 @@ To create one, right-click the project and choose **New worktree…**, or open t
 Worktrees pane with `Ctrl+Shift+E` and choose **New worktree…**. Name it, choose
 **Create worktree**, and start a chat or terminal there. To delete one, open the
 **⋯** menu on its row in the Worktrees pane and choose **Delete worktree…**.
+Its uncommitted changes are saved first, and you can
+[restore them](#restore-what-a-removal-kept).
 [Removing a worktree](#removing-a-worktree) covers doing it from a terminal.
 
 ### Names and locations for new worktrees
@@ -745,7 +763,12 @@ reached, the dialog says so and the branch is the ID, with the title from a URL.
 The dialog says what it will create: a new branch and what that starts from, or
 a branch that exists already, here or on a remote. A base such as `main` means
 your local branch. If it is behind its remote copy, as last fetched, the dialog
-says by how many commits and offers the remote one.
+says by how many commits and offers the remote one. A branch that starts from a
+remote one, as a new branch does by default, starts from what the remote has at
+that moment, if your repository fetches that branch. If the remote can't be reached within ten seconds or would need you
+to sign in, it starts from the last fetch and the notice says so. If the branch
+has a worktree already, the dialog says where, and **Open worktree** takes you
+there.
 
 What the new branch started from is also what its changes are compared with
 afterwards. Once another branch shares a later commit with it, such as `main`
@@ -1407,8 +1430,7 @@ in folders that tools recreate, such as `node_modules`, `build` or `dist`, are
 not kept.
 
 The daemon looks every 10 minutes and deletes one worktree at a time, with a
-rest after each. Its log names each one it deleted, and why a finished one
-stays.
+rest after each.
 Turning the setting off stops it before the next one.
 
 Everything is checked again right before the deletion. A program outside cagents
@@ -1970,9 +1992,14 @@ or run on the account whose usage resets soonest.
 **New command…** and **Manage commands** in the palette open the **Commands**
 view of the Automations pane. There you write a command's name, instructions
 and what it runs on, and choose its agents in order of preference, each
-with its own model, reasoning effort and permissions. **Automatic**
+with its own model, reasoning effort and permissions. The instructions can be
+plain words: the agent is also given the pull request or issue it runs on and
+what you typed for it. To place those yourself, as a slash command needs,
+write a name such as `{{pr.url}}` or `{{input}}`; the editor lists the ones a
+command can use. **Automatic**
 accounts lets the daemon pick the account with the most usage to spare for
 the time left in its window; you can pin it to chosen accounts instead.
+A command's page lists its recent runs; press one to open its agent.
 Commands an agent asks to save wait under **Waiting for approval** until you
 approve or decline them.
 
@@ -2044,19 +2071,22 @@ copies, Codex's independent configuration option, and keyring isolation.
 
 ### After you remove an account
 
-Removing a managed account prevents new launches and probes from recreating its
-home. Existing processes remain attachable. If a saved chat needs that removed
-account, its error offers other accounts from the same provider, including the
-available system/default account. Choosing one tries to resume the exact saved
-chat; its account and runtime identity change only after the provider
-confirms that chat. A failed or mismatched resume keeps the original
-saved descriptor. This cannot recover chat files deleted with the old
-home if the provider cannot access them from the selected account.
+Close the chats and terminals that use an account before you remove it. Removing
+a Claude or Codex account signs it out and moves it to **Archived**. Its files
+stay on the computer it is on, where you can restore it and sign in again. If the
+account has saved chats, the dialog offers to
+[copy them to another account](account-configuration.md#archiving-a-managed-account)
+of the same provider. For a linked home or an Antigravity account, the menu says
+**Forget** instead: that only takes it out of cagents, and its sign-in and files
+stay as they are.
 
-Account loading also removes unregistered managed homes older than 24 hours.
-Pending sign-ins, registered accounts, homes referenced by linked accounts, and
-arbitrary external directories are preserved. Missing, unreadable, or newer
-account registries prevent this orphan cleanup.
+A saved chat that needs a removed account offers **Restore account** when the
+account can be restored. For Claude and Codex, it also offers your other accounts
+with that provider. Choosing one tries to resume the same chat there. If that
+fails, the saved chat stays on its original account.
+
+A sign-in you abandon can leave its folder on the computer, and the folder may
+hold credentials. Cagents doesn't delete it.
 
 ### Choose which alerts you get
 
@@ -2117,7 +2147,8 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   to save manually.
 - Unsaved edits are kept in a private file on this computer while you type. If
   the app or the computer goes down, opening the file again brings them back as
-  unsaved edits, and you choose between them and the file.
+  unsaved edits, and you choose between them and the file. Copies are deleted
+  after 30 days.
 - A read-only file is never written over by autosave. Saving it asks first.
 - **Wrap long lines** is off by default. Editor and terminal text default to 14
   logical pixels; a terminal font size you already saved is kept.
@@ -2274,7 +2305,7 @@ chat history from the configured Claude, Codex, and OMP accounts. It
 keeps the exact chat, original account, and working directory; an
 already-open chat takes you to its existing pane. A chat whose
 agent has ended in a terminal pane continues in chat in that pane's place, as
-**Switch to native chat** on the pane does. Claude's terminal
+**Switch to chat** on the pane does. Claude's terminal
 resume picker excludes SDK sessions, so use this picker for native Claude chats.
 Closing a pane does not delete its saved chat.
 
@@ -2532,8 +2563,8 @@ operations and remaining provider-specific differences.
 
 Speak messages directly into a native chat composer without sending audio off
 your machine. Speech recognition runs locally in the companion `cagents-dictate`
-helper, which starts when you dictate and exits when you stop so it uses no
-memory while idle.
+helper, which starts when you dictate. The microphone stops when you do. The
+helper stays ready for two minutes, using about 900 MB of memory, and then exits.
 
 - **Start and stop:** click the microphone button beside the chat composer,
   press `Ctrl+Shift+Space` (`Cmd+Shift+Space` on macOS), or run **Dictate** from
@@ -2778,9 +2809,9 @@ across native and CLI views automatically.
   chat, as `agy --conversation ID` does, since `agy` reports no other
   sign of which chat it is in. On macOS such a terminal can't switch,
   as cagents can't confirm there that `agy` is still in that chat.
-  Antigravity has no accounts of its own in cagents: chats use the Google
-  sign-in `agy` keeps in `~/.gemini`, and **Sign in** in the Accounts pane runs
-  `agy acp --login`.
+  Unless you choose another account, chats use the Google sign-in `agy` keeps in
+  `~/.gemini`, and **Sign in** on its row in the Accounts pane runs
+  `agy acp --login`. **Add account** there adds more.
 - **Muse** uses the same stop-and-resume handoff, except on macOS, where its
   terminal can't switch for the same reason as Antigravity's. Before returning
   to the terminal, choose a permission mode in chat that Muse's terminal also
@@ -2960,7 +2991,8 @@ not started again unasked, and neither is the chat of an agent started with
 it, and keeps **Reconnect** otherwise. A window opened on another device does
 not reconnect its chats by itself; use **Reconnect** there.
 Transcripts use a private disk-backed cache and pageable display windows; use
-**Load earlier history** and **Jump to latest** to navigate. The cache is not a
+**Load earlier history** to go back and **New activity**, shown when something
+arrives below where you are reading, to jump to the latest. The cache is not a
 permanent archive or a fixed disk quota: explicitly closing the chat releases
 it, and provider session storage remains the source for resumed history.
 
