@@ -533,18 +533,20 @@ impl Cagents {
         target: Target,
         account: Option<Account>,
     ) -> Task<Message> {
-        self.start_chat_draft_as(target, account, TerminalId::new())
+        self.start_chat_draft_as(target, account, false, TerminalId::new())
     }
 
     /// Starts the draft under `id`, the identity its account was routed and
-    /// reserved for.
+    /// reserved for. `permissions_read` says that `account`'s configuration was
+    /// read and can start the draft as it shows.
     pub(super) fn start_chat_draft_as(
         &mut self,
         target: Target,
         account: Option<Account>,
+        permissions_read: bool,
         id: TerminalId,
     ) -> Task<Message> {
-        self.start_chat_draft_with(target, account, draft_start_backend(), id)
+        self.start_chat_draft_with(target, account, permissions_read, draft_start_backend(), id)
     }
 
     #[cfg(test)]
@@ -554,13 +556,14 @@ impl Cagents {
         account: Option<Account>,
         backend: Option<(String, String, String)>,
     ) -> Task<Message> {
-        self.start_chat_draft_with(target, account, backend, TerminalId::new())
+        self.start_chat_draft_with(target, account, false, backend, TerminalId::new())
     }
 
     fn start_chat_draft_with(
         &mut self,
         target: Target,
         account: Option<Account>,
+        permissions_read: bool,
         backend: Option<(String, String, String)>,
         id: TerminalId,
     ) -> Task<Message> {
@@ -812,7 +815,7 @@ impl Cagents {
             // can't keep as it is can still start on its own. A mode drafts
             // don't offer can't be asked of the other account at all.
             if !draft_permission_modes(provider).contains(&shown) {
-                return self.start_chat_draft_with(target, None, backend, id);
+                return self.start_chat_draft_with(target, None, false, backend, id);
             }
             clear_draft_permission_override(recipe, provider);
             if backend.is_some() {
@@ -931,6 +934,7 @@ impl Cagents {
             model,
             expected_permission,
             unnamed_arguments: None,
+            unread_account: automatic_account && !permissions_read,
             automatic_account,
         };
         if let Some((shown, account)) = verify_route {
@@ -949,13 +953,17 @@ impl Cagents {
         mut pending: DraftStartCheckpoint,
     ) -> Task<Message> {
         // The draft was read some time ago, and Codex may have been told to
-        // trust its project since. What reads "Read only" starts that way.
-        let shown = self
-            .chat_runtime(pending.target)
-            .and_then(|runtime| runtime.chosen_permission_mode());
-        let launch = &mut pending.candidate.launch;
-        pending.unnamed_arguments =
-            name_shown_read_only(&mut launch.recipe, launch.provider, shown);
+        // trust its project since. What reads "Read only" starts that way. An
+        // account whose configuration nobody read may be stricter, so there
+        // the mode is only checked once Codex reports it.
+        if !pending.unread_account {
+            let shown = self
+                .chat_runtime(pending.target)
+                .and_then(|runtime| runtime.chosen_permission_mode());
+            let launch = &mut pending.candidate.launch;
+            pending.unnamed_arguments =
+                name_shown_read_only(&mut launch.recipe, launch.provider, shown);
+        }
         match self.check_project_trust(pending) {
             Ok(checking) => checking,
             Err(pending) => self.save_draft_start(*pending),
@@ -1100,7 +1108,7 @@ impl Cagents {
             Err(error) => {
                 tracing::warn!(%error, "could not check the Device account's draft permissions");
                 if self.draft_can_stay(target) {
-                    return self.start_routed_draft(target, None, checkpoint.candidate.id);
+                    return self.start_routed_draft(target, None, false, checkpoint.candidate.id);
                 }
                 return self.decline_send(target, SendRefusal::DevicePermissionUnconfirmed, "The device couldn't check the available account's permissions. Your message wasn't sent.");
             }
@@ -1108,7 +1116,7 @@ impl Cagents {
         let effective = resolution.mode.as_deref();
         if !draft_permission_preserves_authority(provider, Some(&shown), effective) {
             if self.draft_can_stay(target) {
-                return self.start_routed_draft(target, None, checkpoint.candidate.id);
+                return self.start_routed_draft(target, None, false, checkpoint.candidate.id);
             }
             return self.decline_send(target, SendRefusal::PermissionModeChanged, "The available account couldn't keep this draft's permissions. Your message wasn't sent.");
         }
@@ -1211,7 +1219,7 @@ impl Cagents {
         if let Some(shown_mode) = shown.as_deref() {
             if !draft_permission_preserves_authority(provider, Some(shown_mode), effective) {
                 if account.is_some() && self.draft_can_stay(target) {
-                    return self.start_routed_draft(target, None, checkpoint.candidate.id);
+                    return self.start_routed_draft(target, None, false, checkpoint.candidate.id);
                 }
                 let note = if account.is_some() {
                     "The available account couldn't keep this draft's permissions. Your message wasn’t sent."

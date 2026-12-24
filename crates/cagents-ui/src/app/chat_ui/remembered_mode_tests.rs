@@ -1631,15 +1631,33 @@ fn a_codex_draft_stays_where_its_permissions_hold() {
     let elsewhere = |app: &Cagents| app.permissions_elsewhere(chat_runtime(app, card));
     assert!(!elsewhere(&app).unwrap().kept_on(&other.id()));
     assert!(elsewhere(&app).unwrap().kept_on(&shown.id()));
-    std::fs::write(root.join("other").join("config.toml"), &trusted).unwrap();
+    let configure_other =
+        |config: &str| std::fs::write(root.join("other").join("config.toml"), config).unwrap();
+    configure_other(&trusted);
     assert!(elsewhere(&app).unwrap().kept_on(&other.id()));
-    // Read only goes with the draft to any account.
     let set_mode = |app: &mut Cagents, mode: &str| {
         let runtime = app.chat_runtime_mut(target).unwrap();
         Arc::make_mut(&mut runtime.snapshot).permission_mode = Some(mode.into());
     };
+    // Naming read-only narrows what allows changes. It would ask less than a
+    // stricter read-only mode, or than permissions nobody can tell.
     set_mode(&mut app, "readOnly");
-    assert!(elsewhere(&app).is_none());
+    for (config, kept) in [
+        ("", true),
+        (trusted.as_str(), true),
+        (
+            "approval_policy = \"untrusted\"\nsandbox_mode = \"read-only\"\n",
+            false,
+        ),
+        ("default_permissions = \":read-only\"\n", false),
+    ] {
+        configure_other(config);
+        assert_eq!(
+            elsewhere(&app).unwrap().kept_on(&other.id()),
+            kept,
+            "{config}"
+        );
+    }
     set_mode(&mut app, "workspaceWrite");
 
     let send = |app: &mut Cagents| {

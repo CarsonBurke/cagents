@@ -9190,6 +9190,31 @@ fn automatic_first_send_refuses_a_different_inherited_permission_mode_on_the_bac
     );
 }
 
+/// An account the window finds by itself may have a stricter configuration
+/// than the draft shows, which naming the draft's mode would replace.
+#[test]
+fn a_read_only_draft_names_no_mode_on_an_account_nobody_read() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let directory = tempfile::tempdir().unwrap();
+    open_session(&mut app, directory.path());
+    let backup = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    let backup = app.known_account(&backup).unwrap();
+    let card = draft_chat(&mut app);
+    write(&mut app, card, "Ask as this account does");
+    let runtime = chat_runtime_mut(&mut app, card);
+    Arc::make_mut(&mut runtime.snapshot).permission_mode = Some("readOnly".into());
+    let target = runtime.target;
+
+    drop(app.start_chat_draft_for_account(target, Some(backup)));
+    let pending = &app.chat_ui.draft_checkpoints[&card];
+    assert_eq!(
+        recipe_permission_mode(&pending.candidate.launch.recipe, Provider::Codex),
+        PermissionPreview::ReadConfig
+    );
+    // Codex says what it started in before it gets the message.
+    assert_eq!(pending.expected_permission.as_deref(), Some("readOnly"));
+}
+
 #[test]
 fn automatic_first_send_can_be_cancelled_on_either_side_of_the_checkpoint_reply() {
     for (checkpoint_answered, provider_started) in [(false, false), (true, false), (true, true)] {

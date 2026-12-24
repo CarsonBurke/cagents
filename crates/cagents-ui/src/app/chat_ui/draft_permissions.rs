@@ -258,6 +258,29 @@ pub(super) fn draft_permission_preserves_authority(
             ))
 }
 
+/// Whether an account whose own configuration starts a Codex draft in
+/// `configured` can start it in `shown`. A start names a read-only mode, which
+/// can only narrow one that allows changes, but could ask less than another
+/// read-only one, or than one that can't be told.
+pub(super) fn codex_keeps_shown_mode(shown: &str, configured: Option<&str>) -> bool {
+    use chat::permission_mode::codex_reads_only;
+    draft_permission_preserves_authority(Provider::Codex, Some(shown), configured)
+        || codex_reads_only(shown) && configured.is_some_and(|mode| !codex_reads_only(mode))
+}
+
+/// The mode a Claude or Codex draft launched as `launch` starts in, by the
+/// configuration of the machine that runs it. `None` where a device can't say.
+/// It blocks.
+pub(super) fn launch_permission_mode(launch: chat::Launch) -> Option<String> {
+    if !crate::device::is_remote() {
+        return draft_permission_mode(&launch.recipe, launch.provider);
+    }
+    cagents_conversation_history::remote::draft_permission(launch).unwrap_or_else(|error| {
+        tracing::warn!(%error, "the device's draft permissions could not be read");
+        None
+    })
+}
+
 /// The recipe last considered for a preview, including a resolved absence.
 #[derive(Default)]
 pub(super) struct DraftPermissionPreview {

@@ -928,6 +928,9 @@ struct DraftStartCheckpoint {
     /// The candidate's arguments before its start named the read-only mode
     /// the draft shows, which nobody chose.
     unnamed_arguments: Option<Vec<String>>,
+    /// Whether the draft goes to another account whose configuration wasn't
+    /// read for the permissions it starts with.
+    unread_account: bool,
     automatic_account: bool,
 }
 
