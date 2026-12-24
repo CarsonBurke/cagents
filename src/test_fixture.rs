@@ -401,6 +401,15 @@ mod tests {
         let saved = fixture.path().join("saved");
         fs::create_dir(&saved).unwrap();
         fs::copy(first.join(KEPT_MARKER), saved.join(KEPT_MARKER)).unwrap();
+        // The oldest by any clock.
+        for directory in [&first, &saved] {
+            fs::File::options()
+                .write(true)
+                .open(directory.join(KEPT_MARKER))
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH)
+                .unwrap();
+        }
         let failed: Vec<_> = (0..KEPT_FAILURES + 3).map(|_| fail()).collect();
         assert!(!first.exists());
         assert!(failed.last().unwrap().is_dir());
