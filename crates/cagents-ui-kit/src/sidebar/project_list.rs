@@ -671,9 +671,9 @@ pub(super) fn header<'a>(
             actions.push(crate::ui_controls::popover(
                 search_button,
                 (state.nav.controls_expanded && !modal_open).then(|| {
-                    widget::container(search(state, false))
-                        .width(DEFAULT_EXPANDED_WIDTH)
-                        .into()
+                    crate::input_trace::sidebar_popover(
+                        widget::container(search(state, false)).width(DEFAULT_EXPANDED_WIDTH),
+                    )
                 }),
                 widget::popover::Position::Point(cosmic::iced::Point::new(COMPACT_WIDTH, 0.0)),
                 // Escape hides it as the toggle does, back on the toggle.

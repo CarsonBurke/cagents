@@ -82,6 +82,7 @@ impl KeyboardPlace {
 }
 
 static SIDEBAR: LazyLock<Id> = LazyLock::new(|| Id::new("keyboard-place.sidebar"));
+static SIDEBAR_POPOVER: LazyLock<Id> = LazyLock::new(|| Id::new("keyboard-place.sidebar-popover"));
 static INSPECTOR: LazyLock<Id> = LazyLock::new(|| Id::new("keyboard-place.inspector"));
 
 /// Marks `content` as the sidebar, for [`InputTrace::keyboard`].
@@ -89,6 +90,14 @@ pub fn sidebar<'a, Message: 'static>(
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     cosmic::widget::id_container(content, SIDEBAR.clone()).into()
+}
+
+/// Marks `content`, which the sidebar draws in a popover over the window, as
+/// part of the sidebar, for [`InputTrace::keyboard`].
+pub fn sidebar_popover<'a, Message: 'static>(
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    cosmic::widget::id_container(content, SIDEBAR_POPOVER.clone()).into()
 }
 
 /// Marks `content` as a pane's inspector, for [`InputTrace::keyboard`].
@@ -132,6 +141,7 @@ impl Operation for FindKeyboard {
         self.entering = id.filter(|_| self.within.is_none()).and_then(|id| {
             [
                 (&*SIDEBAR, KeyboardPlace::SidebarField),
+                (&*SIDEBAR_POPOVER, KeyboardPlace::SidebarField),
                 (&*INSPECTOR, KeyboardPlace::InspectorField),
             ]
             .into_iter()
@@ -228,6 +238,9 @@ struct Sample {
     composing: bool,
     /// Where the keyboard was at the latest press a shortcut may be on.
     keyboard: KeyboardPlace,
+    /// Where an overlay that let that press through had the keyboard, until
+    /// the content beneath gets it.
+    in_overlay: Option<KeyboardPlace>,
 }
 
 impl InputTrace {
@@ -309,6 +322,14 @@ impl InputTrace {
     pub(crate) fn set_keyboard(&self, keyboard: KeyboardPlace) {
         self.0.set(Sample {
             keyboard,
+            in_overlay: None,
+            ..self.0.get()
+        });
+    }
+
+    fn set_in_overlay(&self, in_overlay: Option<KeyboardPlace>) {
+        self.0.set(Sample {
+            in_overlay,
             ..self.0.get()
         });
     }
@@ -409,7 +430,8 @@ impl<Message> Widget<Message, Theme, Renderer> for Observed<'_, Message> {
                 renderer,
                 &mut find,
             );
-            self.trace.set_keyboard(find.place);
+            let in_overlay = self.trace.0.get().in_overlay;
+            self.trace.set_keyboard(in_overlay.unwrap_or(find.place));
         }
         self.content.as_widget_mut().update(
             &mut tree.children[0],
@@ -562,9 +584,21 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for ObservedOverlay<'_,
         shell: &mut Shell<'_, Message>,
     ) {
         self.trace.record(event);
+        let shortcut = matches!(event, Event::Keyboard(press) if may_be_shortcut(press));
+        let mut find = FindKeyboard::default();
+        if shortcut {
+            self.content
+                .as_overlay_mut()
+                .operate(layout, renderer, &mut find);
+        }
         self.content
             .as_overlay_mut()
             .update(event, layout, cursor, renderer, clipboard, shell);
+        if shell.is_event_captured() {
+            self.trace.set_in_overlay(None);
+        } else if shortcut && find.place != KeyboardPlace::Pane {
+            self.trace.set_in_overlay(Some(find.place));
+        }
     }
 
     fn mouse_interaction(
@@ -719,6 +753,76 @@ mod tests {
         // An overlay took this one.
         trace.record(&Event::Keyboard(chord.clone()));
         assert_eq!(trace.keyboard(&chord), KeyboardPlace::Pane);
+    }
+
+    #[test]
+    fn a_chord_in_a_sidebar_popover_is_placed_in_the_sidebar() {
+        use cosmic::iced::advanced::{clipboard, widget::operation::focusable::focus};
+        use cosmic::widget::{popover, space, text_input};
+
+        let id = Id::unique();
+        let trace = InputTrace::default();
+        let mut window = observe(
+            sidebar(
+                popover(space::horizontal().width(40.0))
+                    .popup(sidebar_popover(
+                        text_input("", "text").id(id.clone()).on_input(|_| ()),
+                    ))
+                    .position(popover::Position::Bottom),
+            ),
+            &trace,
+        );
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let viewport = Rectangle::with_size(Size::new(400.0, 400.0));
+        let mut tree = Tree::new(&window);
+        let node = window.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let press = pressed("f", keyboard::Modifiers::CTRL);
+        let event = Event::Keyboard(press.clone());
+        let mut send = |focused: bool| {
+            // As the runtime does: the overlay first, then the content.
+            {
+                let mut overlay = window
+                    .as_widget_mut()
+                    .overlay(
+                        &mut tree,
+                        Layout::new(&node),
+                        &renderer,
+                        &viewport,
+                        Vector::ZERO,
+                    )
+                    .expect("the popover is open");
+                let overlay = overlay.as_overlay_mut();
+                let node = overlay.layout(&renderer, viewport.size());
+                let mut target = focus::<()>(if focused { id.clone() } else { Id::unique() });
+                overlay.operate(Layout::new(&node), &renderer, &mut target);
+                overlay.update(
+                    &event,
+                    Layout::new(&node),
+                    mouse::Cursor::Unavailable,
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut Shell::new(&mut Vec::new()),
+                );
+            }
+            window.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut Vec::new()),
+                &viewport,
+            );
+            trace.keyboard(&press)
+        };
+        assert_eq!(send(true), KeyboardPlace::SidebarField);
+        // The next chord is placed anew.
+        assert_eq!(send(false), KeyboardPlace::Pane);
     }
 
     #[test]

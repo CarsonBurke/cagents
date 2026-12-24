@@ -451,38 +451,41 @@ fn untitled_card_title(kind: &CardKind) -> &'static str {
     }
 }
 
-// These shortcuts act on the focused pane. Do not advertise them on an
-// unrelated tab's context menu as if they targeted that tab.
+/// The shortcuts a tab's menu names: those that act on the pane, which only
+/// the focused one, `focused`, has, and that the pane leaves to the
+/// application, as a terminal doesn't leave the keys shells use.
 ///
 /// In the workspace, the close shortcut takes the pane's slot away.
 fn pane_menu_bindings(
     id: CardId,
-    focused: bool,
+    focused: Option<workspace_widget::FocusedPane>,
     workspace_slot: bool,
     shortcuts: &crate::settings::KeyboardShortcuts,
 ) -> HashMap<widget::menu::KeyBind, PaneMenu> {
-    if !focused {
+    use workspace_widget::GlobalShortcut;
+    let Some(focused) = focused else {
         return HashMap::new();
-    }
+    };
     let close = if workspace_slot {
         PaneMenuCommand::RemoveFromWorkspace
     } else {
         PaneMenuCommand::Close
     };
-    crate::interaction::menu_shortcuts([
+    let keys = [
+        (GlobalShortcut::RenamePane, PaneMenuCommand::Rename),
+        (GlobalShortcut::ClonePane, PaneMenuCommand::Clone),
+        (GlobalShortcut::CloseFocusedCard, close),
+    ]
+    .map(|(action, command)| {
         (
-            shortcuts.rename_pane.as_slice(),
-            PaneMenu(id, PaneMenuCommand::Rename),
-        ),
-        (
-            shortcuts.clone_pane.as_slice(),
-            PaneMenu(id, PaneMenuCommand::Clone),
-        ),
-        (
-            shortcuts.close_focused_column.as_slice(),
-            PaneMenu(id, close),
-        ),
-    ])
+            workspace_widget::shortcut_keys_in(action, shortcuts, focused),
+            command,
+        )
+    });
+    crate::interaction::menu_shortcuts(
+        keys.iter()
+            .map(|(chords, command)| (&**chords, PaneMenu(id, *command))),
+    )
 }
 
 impl widget::menu::Action for PaneMenu {
@@ -3248,7 +3251,7 @@ impl Cagents {
             widget::menu::items(
                 &pane_menu_bindings(
                     id,
-                    focused,
+                    focused.then(|| self.focused_pane()),
                     self.is_workspace_slot(id),
                     &self.settings.keyboard_shortcuts,
                 ),
