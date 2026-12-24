@@ -509,7 +509,7 @@ fn remote_association_requires_public_github_or_a_known_enterprise_host() {
     assert!(
         !service
             .has_associated_remote(
-                &[remote("https://gitlab.com/owner/repo")],
+                &[remote("https://git.example.com/owner/repo")],
                 &CancellationToken::new()
             )
             .unwrap()
@@ -522,6 +522,68 @@ fn remote_association_requires_public_github_or_a_known_enterprise_host() {
             )
             .unwrap()
     );
+    // Another forge's own host is ruled out without gh, which may be missing.
+    let fake = Arc::new(FakeExecutor::default());
+    let service = GitHubService::new("gh", fake.clone());
+    for url in [
+        "https://gitlab.com/owner/repo",
+        "git@bitbucket.org:owner/repo.git",
+        "https://codeberg.org/owner/repo.git",
+    ] {
+        assert!(
+            !service
+                .has_associated_remote(&[remote(url)], &CancellationToken::new())
+                .unwrap(),
+            "{url}"
+        );
+    }
+    assert!(fake.commands.lock().unwrap().is_empty());
+}
+
+#[test]
+fn only_a_failure_to_connect_blames_the_connection() {
+    for (detail, connection) in [
+        ("gh: error connecting to api.github.com", true),
+        (
+            "gh: GraphQL: Could not resolve to a Repository with the name 'o/r'. (repository)",
+            false,
+        ),
+    ] {
+        let failed = GitHubAvailability::Failed {
+            detail: detail.into(),
+        };
+        let guidance = failed.guidance();
+        assert!(guidance.contains(detail), "{guidance}");
+        for said in [failed.label(), &guidance] {
+            assert_eq!(said.contains("Check your connection"), connection, "{said}");
+            assert_eq!(said.contains("gh auth status"), !connection, "{said}");
+        }
+    }
+}
+
+#[test]
+fn only_what_the_person_can_change_or_wait_out_is_a_refusal() {
+    for availability in [
+        GitHubAvailability::MissingCli,
+        GitHubAvailability::UnsupportedCli,
+        GitHubAvailability::Unauthenticated,
+        GitHubAvailability::Failed {
+            detail: "offline".into(),
+        },
+    ] {
+        assert_eq!(availability.refusal(), Some(availability.label()));
+    }
+    for availability in [
+        GitHubAvailability::NotAssociated,
+        GitHubAvailability::Loading { confirmed: None },
+        GitHubAvailability::Ready {
+            repository_key: repository(),
+            pull_requests: Vec::new(),
+            read: None,
+        },
+    ] {
+        assert_eq!(availability.refusal(), None);
+    }
 }
 
 #[test]
@@ -941,6 +1003,106 @@ fn nonzero_create_after_launch_is_conservatively_unknown() {
         service.create(&request, &CancellationToken::new()).unwrap(),
         PullRequestCreationOutcome::OutcomeUnknown { .. }
     ));
+}
+
+/// What gh wrote decides whether a failed creation made nothing. Anything it
+/// doesn't settle stays unknown, so nobody is invited to create a second one.
+#[test]
+fn a_refused_creation_is_told_from_an_unknown_one() {
+    let request = CreatePullRequestRequest {
+        repository: repository(),
+        base: "main".into(),
+        head: "feature".into(),
+        title: "Title".into(),
+        body: String::new(),
+        draft: false,
+        labels: Vec::new(),
+        reviewers: Vec::new(),
+    };
+    let open = "https://github.com/owner/repo/pull/7";
+    for (stderr, refusal) in [
+        (
+            "a pull request for branch \"feature\" into branch \"main\" already exists:\nhttps://github.com/owner/repo/pull/7\n",
+            Some(CreationRefusal::AlreadyOpen {
+                url: Some(Url::parse(open).unwrap()),
+            }),
+        ),
+        (
+            "pull request create failed: GraphQL: A pull request already exists for owner:feature. (createPullRequest)\n",
+            Some(CreationRefusal::AlreadyOpen { url: None }),
+        ),
+        (
+            "pull request create failed: GraphQL: Head sha can't be blank, Base sha can't be blank, No commits between main and feature, Head ref must be a branch (createPullRequest)\n",
+            Some(CreationRefusal::HeadMissing),
+        ),
+        (
+            "pull request create failed: GraphQL: Head sha can't be blank, No commits between main and feature (createPullRequest)\n",
+            Some(CreationRefusal::HeadMissing),
+        ),
+        (
+            "pull request create failed: GraphQL: Head sha can't be blank, Base sha can't be blank, No commits between main and feature, Base ref must be a branch (createPullRequest)\n",
+            Some(CreationRefusal::BaseMissing),
+        ),
+        (
+            "pull request create failed: GraphQL: No commits between main and feature (createPullRequest)\n",
+            Some(CreationRefusal::NothingToMerge),
+        ),
+        (
+            "pull request create failed: GraphQL: Resource not accessible by personal access token (createPullRequest)\n",
+            Some(CreationRefusal::NotAllowed),
+        ),
+        (
+            "pull request create failed: GraphQL: octo does not have the correct permissions to execute `CreatePullRequest` (createPullRequest)\n",
+            Some(CreationRefusal::NotAllowed),
+        ),
+        // The mutation ran, so there is a pull request.
+        (
+            "pull request create failed: GraphQL: Resource not accessible by integration (createPullRequest.pullRequest)\n",
+            None,
+        ),
+        (
+            "pull request create failed: GraphQL: Resource not accessible by integration (createPullRequest), Resource not accessible by integration (createPullRequest.pullRequest.id)\n",
+            None,
+        ),
+        // It isn't said to be the mutation that was refused.
+        (
+            "pull request create failed: GraphQL: Resource not accessible by integration (repository.id)\n",
+            None,
+        ),
+        (
+            "pull request create failed: GraphQL: Something went wrong while executing your query.\n",
+            None,
+        ),
+        (
+            "pull request create failed: HTTP 502: Bad Gateway (https://api.github.com/graphql)\n",
+            None,
+        ),
+        (
+            "pull request update failed: GraphQL: Resource not accessible by integration (requestReviews)\n",
+            None,
+        ),
+    ] {
+        let fake = Arc::new(FakeExecutor::with_outputs(vec![Ok(ProcessOutput {
+            exit_code: Some(1),
+            signal: None,
+            success: false,
+            stdout: Vec::new(),
+            stderr: stderr.into(),
+        })]));
+        let service = GitHubService::new("gh", fake);
+        let outcome = service.create(&request, &CancellationToken::new()).unwrap();
+        match (&outcome, &refusal) {
+            (PullRequestCreationOutcome::NotCreated { failure }, Some(_))
+            | (PullRequestCreationOutcome::OutcomeUnknown { failure }, None) => {
+                assert_eq!(CreationRefusal::of(failure), refusal, "{stderr}");
+            }
+            _ => panic!("{stderr}: {outcome:?}"),
+        }
+    }
+    // gh stopped part way proves nothing, whatever it had written.
+    let mut stopped = started_failure(ProcessFailureKind::Cancelled, true);
+    stopped.stderr = b"pull request create failed: No commits between main and feature".to_vec();
+    assert_eq!(CreationRefusal::of(&stopped), None);
 }
 
 #[test]

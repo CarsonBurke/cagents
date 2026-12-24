@@ -1,6 +1,7 @@
 //! Schedule descriptions, relative timestamps, timezone matching, and shared controls.
 
 use super::*;
+use crate::chat::permission_mode;
 
 /// A schedule as a person reads it, in its own timezone.
 pub(super) fn schedule_phrase(pattern: &SchedulePattern) -> String {
@@ -191,10 +192,9 @@ pub(super) fn while_asking(stewards: bool, merges: bool) -> &'static str {
     }
 }
 
-/// What a run whose agent has `mode` may do with nobody there, and what
-/// becomes of it when it has to ask, and `meanwhile` of the runs after it.
-pub(super) fn permission_effect(provider: Provider, mode: Option<&str>, meanwhile: &str) -> String {
-    let allows = match mode {
+/// What an agent of `provider` started with permission `mode` may do.
+pub fn permission_allows(provider: Provider, mode: Option<&str>) -> String {
+    match mode {
         None => format!("What {}'s own settings allow", provider.label()),
         Some(mode) => match (provider, mode) {
             (Provider::Codex, "never" | "on-request" | "on-failure" | "untrusted") => {
@@ -205,7 +205,13 @@ pub(super) fn permission_effect(provider: Provider, mode: Option<&str>, meanwhil
             _ => permission_mode::description(provider, permission_mode::meaning(provider, mode))
                 .to_owned(),
         },
-    };
+    }
+}
+
+/// What a run whose agent has `mode` may do with nobody there, and what
+/// becomes of it when it has to ask, and `meanwhile` of the runs after it.
+pub(super) fn permission_effect(provider: Provider, mode: Option<&str>, meanwhile: &str) -> String {
+    let allows = permission_allows(provider, mode);
     if mode.is_some_and(|mode| permission_mode::never_asks(provider, mode)) {
         format!("{allows}. A run never stops for approval.")
     } else {
@@ -227,24 +233,24 @@ pub(super) fn folder_name(path: &std::path::Path) -> String {
 pub(super) struct PauseCause {
     pub(super) id: Uuid,
     pub(super) updated_ms: u64,
-    pub(super) cause: Option<crate::automations::LifecycleCause>,
+    pub(super) pause: Option<SystemPause>,
 }
 
-/// The system's cause of the last pause in `events`, newest first: the first
-/// receipt that paused without the user, unless the user paused it or it was
-/// enabled again since.
-pub(super) fn system_pause(
+/// With what the system paused an automation, and when.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SystemPause {
+    pub(super) cause: crate::automations::LifecycleCause,
+    pub(super) occurred_ms: u64,
+}
+
+/// The system's last pause of an automation, of `events` newest first.
+pub(super) fn last_system_pause(
     events: &[crate::automations::LifecycleEvent],
-) -> Option<crate::automations::LifecycleCause> {
-    use crate::automations::LifecycleCause as Cause;
-    events
-        .iter()
-        .take_while(|event| !event.enabled)
-        .find(|event| {
-            event.cause.pause_reason().is_some()
-                || matches!(event.cause, Cause::Created | Cause::Disabled)
-        })
-        .and_then(|event| event.cause.pause_reason().map(|_| event.cause))
+) -> Option<SystemPause> {
+    crate::automations::system_pause(events.iter().cloned()).map(|event| SystemPause {
+        cause: event.cause,
+        occurred_ms: event.occurred_ms,
+    })
 }
 
 pub(super) fn progress_label(pending: Pending) -> &'static str {

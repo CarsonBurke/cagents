@@ -1630,11 +1630,7 @@ impl ShapeLine {
     }
 
     /// Shape a line into a set of spans, using a scratch buffer. If [`unicode_bidi::BidiInfo`]
-    /// detects multiple paragraphs, they will be joined.
-    ///
-    /// # Panics
-    ///
-    /// Will panic if `line` contains multiple paragraphs that do not have matching direction
+    /// detects multiple paragraphs, they will be joined, in the direction of the first.
     pub fn new(
         font_system: &mut FontSystem,
         line: &str,
@@ -1650,10 +1646,6 @@ impl ShapeLine {
     /// See [`Self::new`].
     ///
     /// Reuses as much of the pre-existing internal allocations as possible.
-    ///
-    /// # Panics
-    ///
-    /// Will panic if `line` contains multiple paragraphs that do not have matching direction
     pub fn build(
         &mut self,
         font_system: &mut FontSystem,
@@ -1732,7 +1724,24 @@ impl ShapeLine {
             })
             .map(|reuse| reuse.unchanged);
 
-        let bidi = needs_bidi.then(|| unicode_bidi::BidiInfo::new(line, None));
+        // cagents: a line is laid out in one direction, its first paragraph's.
+        // Others among its paragraphs may run the other way, since U+2029 and
+        // U+0085 end a paragraph without ending the line.
+        let bidi = needs_bidi.then(|| {
+            let bidi = unicode_bidi::BidiInfo::new(line, None);
+            let level = bidi.paragraphs.first().map(|paragraph| paragraph.level);
+            match level {
+                Some(level)
+                    if bidi
+                        .paragraphs
+                        .iter()
+                        .any(|paragraph| paragraph.level.is_rtl() != level.is_rtl()) =>
+                {
+                    unicode_bidi::BidiInfo::new(line, Some(level))
+                }
+                _ => bidi,
+            }
+        });
         let rtl = bidi
             .as_ref()
             .and_then(|bidi| bidi.paragraphs.first())
@@ -1743,8 +1752,6 @@ impl ShapeLine {
         if let Some(bidi) = &bidi {
             for para_info in &bidi.paragraphs {
                 let line_rtl = para_info.level.is_rtl();
-                assert_eq!(line_rtl, rtl);
-
                 let line_range = para_info.range.clone();
                 let levels = Self::adjust_levels(&unicode_bidi::Paragraph::new(bidi, para_info));
 

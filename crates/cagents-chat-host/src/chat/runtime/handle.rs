@@ -1475,6 +1475,10 @@ impl Handle {
     pub fn lost_helper(&self) -> bool {
         matches!(&self.0, Owner::Remote(remote) if remote.state().helper_lost)
     }
+    /// Whether the daemon lost touch with the provider, which may work on.
+    pub fn is_out_of_reach(&self) -> bool {
+        matches!(&self.0, Owner::Remote(remote) if remote.state().attachment_lost)
+    }
     /// Model the death of the helper process, which a fixture shares with
     /// the test.
     #[cfg(any(test, feature = "test-support"))]

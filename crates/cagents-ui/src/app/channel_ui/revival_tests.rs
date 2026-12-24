@@ -2290,3 +2290,51 @@ fn a_window_on_the_device_starting_up_keeps_a_channel_the_fleet_window_shows() {
     assert!(retirements(&received).is_empty());
     assert!(there.app.workspace_model.channel(there.channel).is_some());
 }
+
+/// Going to a chat in a channel that shows another gives it the keyboard,
+/// whichever way it was reached: entering the channel focuses the chat last in
+/// front there too, and what is typed next must not go to that one.
+#[test]
+fn a_chat_opened_in_a_channel_showing_another_takes_the_keyboard() {
+    use crate::app::tests::Keyboard;
+    type Route = fn(&mut Cagents, SavedConversation, CardId, ChannelId) -> Task<Message>;
+    let routes: [(&str, Route); 4] = [
+        ("Resume chat", |app, saved, _, _| {
+            app.resume_saved_conversation(saved)
+        }),
+        ("Reopen", |app, _, _, _| {
+            app.run_workspace_command(Command::ReopenPane, keyboard::Modifiers::empty())
+        }),
+        ("its row, a link or a notification", |app, _, beside, _| {
+            app.update(Message::FocusCard(beside))
+        }),
+        ("its channel", |app, _, _, channel| {
+            app.select_channel(channel)
+        }),
+    ];
+    for (route, go) in routes {
+        let mut fixture = fixture_with(true);
+        let saved = fixture.saved();
+        let beside = fixture.unsent.unwrap();
+        let channel = fixture.channel;
+        // The unsent chat beside it keeps the channel, which so isn't retired.
+        fixture.app.workspace.request_close(fixture.card).unwrap();
+        drop(fixture.app.commit_card_removal(fixture.card, None).unwrap());
+        let _other = fixture.enter_other_project();
+        drop(fixture.app.workspace.resize_viewport(1600.0));
+        let mut window = Keyboard::new(&mut fixture.app);
+        let task = go(window.app, saved, beside, channel);
+        window.run(task);
+        let front = window.app.workspace.focused().unwrap();
+        assert_eq!(window.app.durable.active_channel, Some(channel), "{route}");
+        let own = [
+            window.app.card_keyboard_focus(front),
+            window.app.card_header_widget_id(front),
+        ];
+        let held = window.focused();
+        assert!(
+            held.as_ref().is_some_and(|held| own.contains(held)),
+            "{route}: {held:?} has the keyboard rather than the pane in front"
+        );
+    }
+}

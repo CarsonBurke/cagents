@@ -2572,6 +2572,12 @@ pub struct UnsentText {
     /// Commit messages typed in a device's files.
     #[serde(default)]
     pub device_commits: Vec<UnsentDeviceCommit>,
+    /// Pull requests, one for each checkout and branch.
+    #[serde(default)]
+    pub pull_requests: Vec<UnsentPullRequest>,
+    /// Answers begun to the questions agents ask in chats.
+    #[serde(default)]
+    pub answers: Vec<UnsentAnswer>,
     /// The chat being written over the window, in no channel yet.
     #[serde(default)]
     pub chat: Option<UnsentChat>,
@@ -2588,6 +2594,8 @@ impl UnsentText {
             && self.runs.is_empty()
             && self.commits.is_empty()
             && self.device_commits.is_empty()
+            && self.pull_requests.is_empty()
+            && self.answers.is_empty()
             && self.chat.is_none()
     }
 }
@@ -2627,6 +2635,43 @@ pub struct UnsentDeviceCommit {
     /// The folder that was open there, the only one it is put back in.
     pub directory: PathBuf,
     pub message: String,
+}
+
+/// An answer a person began to one field of an agent's question and has not
+/// sent. A secret one is never kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsentAnswer {
+    pub chat: TerminalId,
+    pub request: String,
+    pub field: String,
+    /// A digest of what was asked, the only question it is put back to.
+    pub asked: String,
+    pub values: Vec<String>,
+}
+
+/// A pull request a person wrote and has not created.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsentPullRequest {
+    pub project: ProjectId,
+    /// The checkout it was written for, or `None` for the whole project.
+    #[serde(default)]
+    pub worktree: Option<PathBuf>,
+    /// The branch that was checked out there, the only one it is put back
+    /// for. Empty when none was known.
+    #[serde(default)]
+    pub branch: String,
+    pub base: String,
+    pub head: String,
+    pub title: String,
+    pub body: String,
+    #[serde(default)]
+    pub draft: bool,
+    /// The candidate it is opened from.
+    #[serde(default)]
+    pub candidate: Option<crate::candidates::CandidateId>,
+    /// Whether it was sent and GitHub's answer isn't known, so it may exist.
+    #[serde(default)]
+    pub sent: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

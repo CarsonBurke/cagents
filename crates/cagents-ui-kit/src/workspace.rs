@@ -157,6 +157,22 @@ impl WorkspaceCard {
             width: width.validate()?,
         })
     }
+
+    /// The card for a pane as it was saved or reported, which must open
+    /// whatever it says: a title with nothing to read becomes "Pane", and a
+    /// width that isn't one becomes half the window's.
+    pub fn from_saved(id: CardId, title: &str, width_fraction: f32) -> Self {
+        let width = if width_fraction.is_finite() && width_fraction > 0.0 {
+            width_fraction.min(1.0)
+        } else {
+            0.5
+        };
+        Self {
+            id,
+            accessible_name: normalize_card_name(title).unwrap_or_else(|| "Pane".into()),
+            width: CardWidth::Fraction(width),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
