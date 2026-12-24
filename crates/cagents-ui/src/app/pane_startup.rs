@@ -1572,7 +1572,7 @@ impl Cagents {
             )
         })?;
         if let Some((there, here)) = opened.moved {
-            self.status = Some(TransientNotice::information(
+            self.status = Some(TransientNotice::success(
                 Raised::Asked,
                 format!(
                     "Port {there} is in use on this computer, so {}'s opens on port {here}.",

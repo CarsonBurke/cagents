@@ -311,10 +311,15 @@ fn failure_page(ends: &Ends, said: &str) -> String {
                 "Its SSH server refuses to forward connections, so port {port} there can’t be opened here. AllowTcpForwarding in its sshd_config decides that."
             ),
         )
-    } else if ssh_diagnostics::never_answered(said) {
+    } else if let Some(reason) = ssh_reason(said) {
+        let next = if network_failure(&reason) {
+            format!("Port {port} is on {name}. Reload once it is back.")
+        } else {
+            escaped(&ssh_diagnostics::ssh_remedy(&reason, &ends.device.host))
+        };
         (
             format!("Can’t reach {name}"),
-            format!("Port {port} is on {name}. Reload once it is back."),
+            format!("SSH says: {}. {next}", escaped(&reason)),
         )
     } else {
         (
@@ -437,7 +442,10 @@ mod tests {
 
     #[tokio::test]
     async fn what_the_server_says_crosses_unchanged() {
-        assert_eq!(answer(b"HTTP/1.1 200 OK\r\n\r\nhi", b"").await, "HTTP/1.1 200 OK\r\n\r\nhi");
+        assert_eq!(
+            answer(b"HTTP/1.1 200 OK\r\n\r\nhi", b"").await,
+            "HTTP/1.1 200 OK\r\n\r\nhi"
+        );
     }
 
     #[tokio::test]
@@ -453,6 +461,10 @@ mod tests {
             ),
             (
                 "ssh: connect to host build-host port 22: No route to host\r\n",
+                "Can’t reach build &#60;host&#62;",
+            ),
+            (
+                "me@build-host: Permission denied (publickey).\r\n",
                 "Can’t reach build &#60;host&#62;",
             ),
         ] {
