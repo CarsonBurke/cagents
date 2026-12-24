@@ -1685,7 +1685,7 @@ An item's row shows whether it is queued, running, finished, failed or needs you
 because its run asks something, or was cut off and may have left work half done.
 A run that waits for your answer doesn't count towards **At once**, so one
 question doesn't hold up the items after it; an automation still has at most 8
-runs open. Answer it in its chat, or with `cagents agent requests` and
+runs open. Answer the question in its chat, or with `cagents agent requests` and
 `cagents agent answer`. An item also waits while another agent is working in its
 worktree, or needs you there. A row that waits for more than its turn says
 **held up**, or **no automation on**, and hovering over it says why. While an
