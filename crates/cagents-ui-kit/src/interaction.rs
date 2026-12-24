@@ -490,6 +490,25 @@ pub fn keyed_list_rows_with_spacing<'a, Message: 'a>(
     keyed_list::view(rows, spacing)
 }
 
+/// A column `width` wide whose rows keep their state under any key: a page of
+/// a long list, whose rows change places as others mount and unmount.
+pub fn keyed_column<'a, Key, Message: 'a>(
+    rows: Vec<(Key, Element<'a, Message>)>,
+    width: impl Into<Length>,
+) -> Element<'a, Message>
+where
+    Key: Copy + Eq + std::hash::Hash + 'static,
+{
+    keyed_list::vertical_observed(
+        rows,
+        0.0,
+        cosmic::iced::Padding::ZERO,
+        width.into(),
+        None,
+        None,
+    )
+}
+
 /// Keyed horizontal controls retain native focus when their order changes.
 pub fn keyed_control_row<'a, Message: 'a>(
     controls: Vec<([u8; 32], Element<'a, Message>)>,

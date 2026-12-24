@@ -15,7 +15,7 @@ use crate::repository::{
     CancellationToken, DiffBasis, DiffContent, DiffRequest, RepoPath, RepositoryService,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DiffMode {
     Inline,
     Split,

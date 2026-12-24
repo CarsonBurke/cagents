@@ -2329,10 +2329,30 @@ fn notice<'a>(
     .into()
 }
 
+/// What one child of a diff's column is, so that it keeps its shaped text,
+/// focus and hover when rows mounted or unfolded above it move it to another
+/// place among them.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum DiffChild {
+    /// The discussions above the first row.
+    Leading,
+    /// The room of the rows above the mounted ones.
+    Above,
+    /// A row of the model, which each layout numbers its own way.
+    Code(DiffMode, usize),
+    /// What is left folded of an unchanged run. It has at most one fold, which
+    /// stays the same control as lines are revealed from either end.
+    Fold(usize),
+    /// The room of the rows below the mounted ones.
+    Below,
+    /// The room of the horizontal scrollbar.
+    Rail,
+}
+
 /// The buffer against the newer file on disk, read-only, in the comparison
 /// layout the reader chose for diffs: lines only on disk are removed, lines
 /// only in the buffer are added.
-fn disk_comparison_view<'a>(
+pub(super) fn disk_comparison_view<'a>(
     _card: CardId,
     runtime: &'a RepositoryRuntime,
     comparison: &'a DiskComparison,
@@ -2384,12 +2404,16 @@ fn disk_comparison_view<'a>(
         }
         let visible = visible_diff_rows(rows, viewport);
         let palette = DiffPalette::new(&cosmic::theme::active());
-        let mut children = Vec::with_capacity(visible.end - visible.start + 3);
+        let mut children: Vec<(DiffChild, Element<'a, RepositoryAction>)> =
+            Vec::with_capacity(visible.end - visible.start + 3);
         if visible.top_space > 0.0 {
-            children.push(iced::widget::Space::new().height(visible.top_space).into());
+            children.push((
+                DiffChild::Above,
+                iced::widget::Space::new().height(visible.top_space).into(),
+            ));
         }
         for row in visible.start..visible.end {
-            children.push(match mode {
+            let code = match mode {
                 DiffMode::Inline => inline_diff_row_with_review(
                     model,
                     &model.inline_rows[row],
@@ -2410,25 +2434,26 @@ fn disk_comparison_view<'a>(
                     None,
                     typography,
                 ),
-            });
+            };
+            children.push((DiffChild::Code(mode, row), code));
         }
         if visible.bottom_space > 0.0 {
-            children.push(
+            children.push((
+                DiffChild::Below,
                 iced::widget::Space::new()
                     .height(visible.bottom_space)
                     .into(),
-            );
+            ));
         }
         // The horizontal thumb's rail, as in `diff_model_view`.
-        children.push(
+        children.push((
+            DiffChild::Rail,
             iced::widget::Space::new()
                 .height(crate::design::SCROLLBAR_GUTTER)
                 .into(),
-        );
+        ));
         let canvas = Element::new(DiffHorizontalContent {
-            content: widget::column::with_children(children)
-                .width(viewport_width)
-                .into(),
+            content: crate::interaction::keyed_column(children, viewport_width),
             width: Length::Fixed(size.width + overflow),
             content_width: viewport_width,
             offset: -horizontal,
@@ -3548,14 +3573,18 @@ pub(super) fn diff_model_view<'a>(
                 })
                 .map(|(row, height)| (*row, *height))
                 .collect();
-            let mut children = Vec::with_capacity(visible.end - visible.start + 3);
+            let mut children: Vec<(DiffChild, Element<'a, RepositoryAction>)> =
+                Vec::with_capacity(visible.end - visible.start + 4);
             let mut slots = Vec::new();
             if let Some(ctx) = context.filter(|ctx| ctx.has_leading_annotation()) {
                 slots.push((children.len(), None));
-                children.push(ctx.annotation(None, None, true));
+                children.push((DiffChild::Leading, ctx.annotation(None, None, true)));
             }
             if visible.top_space > 0.0 {
-                children.push(iced::widget::Space::new().height(visible.top_space).into());
+                children.push((
+                    DiffChild::Above,
+                    iced::widget::Space::new().height(visible.top_space).into(),
+                ));
             }
             for index in visible.start..visible.end {
                 let row = match folded.row(index) {
@@ -3591,7 +3620,10 @@ pub(super) fn diff_model_view<'a>(
                             gutter,
                             viewport_width,
                         );
-                        children.push(iced::widget::stack([row, wash]).into());
+                        children.push((
+                            DiffChild::Fold(fold),
+                            iced::widget::stack([row, wash]).into(),
+                        ));
                         continue;
                     }
                 };
@@ -3632,23 +3664,24 @@ pub(super) fn diff_model_view<'a>(
                     Some(hunk) => hunk_controls(card, runtime, hunk, code, typography),
                     None => code,
                 };
-                if let Some(ctx) = context.filter(|ctx| ctx.has_annotation(old, new)) {
-                    slots.push((children.len(), Some((index, rows.code_height(index)))));
-                    children.push(
+                let code: Element<'a, RepositoryAction> =
+                    if let Some(ctx) = context.filter(|ctx| ctx.has_annotation(old, new)) {
+                        slots.push((children.len(), Some((index, rows.code_height(index)))));
                         widget::column::with_children([code, ctx.annotation(old, new, false)])
                             .width(Length::Fill)
-                            .into(),
-                    );
-                } else {
-                    children.push(code);
-                }
+                            .into()
+                    } else {
+                        code
+                    };
+                children.push((DiffChild::Code(runtime.diff_mode, row), code));
             }
             if visible.bottom_space > 0.0 {
-                children.push(
+                children.push((
+                    DiffChild::Below,
                     iced::widget::Space::new()
                         .height(visible.bottom_space)
                         .into(),
-                );
+                ));
             }
             // Both thumbs float over this content, so each axis reserves its
             // own rail: the bottom one here, the right one in
@@ -3656,14 +3689,13 @@ pub(super) fn diff_model_view<'a>(
             // reserve the same space, but the canvas's own coordinates are
             // derived from `viewport_width`, so the reservation has to be
             // visible to that arithmetic rather than applied above it.
-            children.push(
+            children.push((
+                DiffChild::Rail,
                 iced::widget::Space::new()
                     .height(crate::design::SCROLLBAR_GUTTER)
                     .into(),
-            );
-            let column = widget::column::with_children(children)
-                .width(viewport_width)
-                .into();
+            ));
+            let column = crate::interaction::keyed_column(children, viewport_width);
             let content = if let Some(ctx) = context {
                 Element::new(DiffAnnotationMeasure {
                     content: column,

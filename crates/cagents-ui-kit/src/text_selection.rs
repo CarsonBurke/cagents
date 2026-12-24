@@ -42,6 +42,19 @@ pub type Paragraph = <Renderer as iced::advanced::text::Renderer>::Paragraph;
 const CLICK_SLOP: f32 = 3.0;
 const CARET_WIDTH: f32 = 1.5;
 
+#[cfg(test)]
+std::thread_local! {
+    /// How many paragraphs [`rich`] texts have shaped on this thread.
+    pub(crate) static SHAPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Lays `text` out afresh, which costs far more than keeping a paragraph.
+fn shaped<Link>(text: iced::advanced::Text<&[Span<'_, Link>], Font>) -> Paragraph {
+    #[cfg(test)]
+    SHAPED.set(SHAPED.get() + 1);
+    Paragraph::with_spans(text)
+}
+
 /// Rich text a surrounding [`scope`] can select.
 pub struct Rich<'a, Link, Message> {
     spans: Box<dyn AsRef<[Span<'a, Link>]> + 'a>,
@@ -320,7 +333,7 @@ where
             let bounds = limits.max();
             if state.spans.as_slice() != spans {
                 state.text.paragraph =
-                    Paragraph::with_spans(text(spans, bounds, size, font, wrapping, line_height));
+                    shaped(text(spans, bounds, size, font, wrapping, line_height));
                 state.link_lines.take();
                 state.spans = spans.iter().cloned().map(Span::to_static).collect();
                 let plain: String = spans.iter().map(|span| span.text.as_ref()).collect();
@@ -347,14 +360,8 @@ where
                         state.link_lines.take();
                     }
                     iced::advanced::text::Difference::Shape => {
-                        state.text.paragraph = Paragraph::with_spans(text(
-                            spans,
-                            bounds,
-                            size,
-                            font,
-                            wrapping,
-                            line_height,
-                        ));
+                        state.text.paragraph =
+                            shaped(text(spans, bounds, size, font, wrapping, line_height));
                         state.link_lines.take();
                     }
                 }

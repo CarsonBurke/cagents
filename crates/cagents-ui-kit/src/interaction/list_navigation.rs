@@ -184,6 +184,7 @@ impl UniformRows {
             children,
             self.gap,
             self.column_padding(),
+            iced::Length::Fill,
             Some(Box::new(move |child| {
                 on_focus(child.and_then(|index| focus_rows[index].map(|(position, _)| position)))
             })),
