@@ -505,6 +505,17 @@ pub(crate) const NOT_CONTINUED_AFTER_UPDATE: &str =
 /// The rest of [`NOT_CONTINUED_AFTER_UPDATE`], after the reason.
 const QUEUE_GOES_ON: &str = "Prompts queued behind it are sent after the update, in order";
 
+/// Whether a cagents update alone cut `run` short, or left unrecorded how it
+/// ended, rather than anyone who meant to stop it.
+pub(in crate::host) fn ended_by_update(run: &Run) -> bool {
+    run.state == State::Cancelled
+        && run.result.diagnostic.as_deref().is_some_and(|diagnostic| {
+            diagnostic == CARRIED_THROUGH_UPDATE
+                || diagnostic != STOPPED_FOR_UPDATE_BRIEF
+                    && diagnostic.starts_with(STOPPED_FOR_UPDATE_BRIEF)
+        })
+}
+
 /// Runs that go on with the turn a confirmed update stopped: each was taken
 /// back into its agent's queue, at its head, so whichever daemon serves next
 /// asks its conversation to carry on rather than sending its prompt again.

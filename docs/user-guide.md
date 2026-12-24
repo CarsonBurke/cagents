@@ -967,6 +967,24 @@ sessions did, and `forge_error` says why GitHub could not be asked. When GitHub
 never said which pull request it is, sessions that worked on it can be missing,
 which `holders_incomplete` marks.
 
+### A chat goes on when its agents finish
+
+A chat that started agents with cagents can end its turn and carries on by itself
+when they finish, fail or ask it something. You don't have to tell it. Ends that
+come close together come as one message from cagents, which also says how many
+agents haven't finished. This works after an update or a restart too, and uses
+your allowance as any turn does.
+
+A Codex chat goes on the same way when its own subagents or a command it left
+running end. Claude already does that by itself.
+
+A chat you stopped stays stopped until you write to it, press **Send now** or have
+it go on after a usage limit, and is then told what ended in the last seven days.
+One you closed stays closed, and opening it again just to read it sets nothing off:
+it too waits until you write. A chat whose last turn failed isn't told either, until
+you take it up again. While a chat asks you something, or a message of yours waits
+in it, the news waits as well. At a usage limit it comes once the chat can go on.
+
 ### Problems go back to the agent
 
 When a pull request you handed over conflicts with its base branch, fails a check
@@ -992,16 +1010,16 @@ turn:
   who can push to the repository.
 
 An agent hears of a problem once at each commit. After two tries at the same
-problem, or six messages about one pull request within 24 hours, it needs you.
-A message of yours waiting for the agent goes first, and so does a question it
+problem, or six messages about one pull request within 24 hours, it needs you. A
+message of yours waiting for the agent goes first, and so does a question it
 asked you. An agent at its usage limit is told once the limit is over. One you
-closed is left as it is, and one that runs in a terminal is never told. One you
-stopped is left until it works again, as when you write to it, and so are the
-agents it started. A message cagents left it that it had not begun on when you
-stopped it is never given to it, and still counts as sent. When cagents
-can't tell for certain which agent a pull request belongs to, it tells nobody.
-Each computer counts its own messages, so two computers with agents on the same
-pull request can each send that many.
+closed is left as it is, also once you open it again, until you write to it, and
+one that runs in a terminal is never told. One you stopped is left until it works
+again, as when you write to it, and so are the agents it started. A message
+cagents left it that it had not begun on when you stopped it is never given to
+it, and still counts as sent. When cagents can't tell for certain which agent a
+pull request belongs to, it tells nobody. Each computer counts its own messages,
+so two computers with agents on the same pull request can each send that many.
 
 The Work board and `cagents work` say with the pull request how it stands, such as
 "Sent back to its agent" or "Needs you: `test` still fails after two tries". Where
@@ -2628,7 +2646,9 @@ preserving the original line wrapping and column coordinates.
 - `Alt+Shift+A` goes through every agent to look at, in any project: those
   waiting for you first, then the failed ones, then the finished ones you
   haven't read, and around again. `Alt+Shift+Z` goes back. The command palette
-  has both, as **Next agent to look at** and **Previous agent to look at**.
+  has both, as **Next agent to look at** and **Previous agent to look at**. To
+  return to where you were, press `Alt+Tab`, or `Ctrl+Tab` for a tab of the same
+  channel.
 - **Mark as read** in a channel's or worktree's menu clears what is unread
   there, and **Mark all as read** in the command palette clears all of it. A
   failure stays until you deal with it.

@@ -48,6 +48,7 @@ use crate::{
     host::{
         chat::Availability,
         model::{HeldRun, KeptSettings as Kept, LimitWait, Registry, WaitPhase, WaitsFor},
+        unfinished::{self, Who},
     },
     model::{AgentId, RunId, TerminalId},
     moment::{Calendar, timestamp_ms},
@@ -2721,7 +2722,12 @@ fn refused_before_it_began(failure: Option<&str>) -> bool {
 /// cagents itself wrote to it stays unsaid. The caller doesn't hold the
 /// registry.
 pub(in crate::host) fn interrupted(host: &SharedHost, chat: TerminalId) {
-    super::super::unfinished::interrupted(host, chat);
+    interrupted_by(host, chat, Who::Person);
+}
+
+/// [`interrupted`], by `who`.
+pub(super) fn interrupted_by(host: &SharedHost, chat: TerminalId, who: Who) {
+    unfinished::interrupted(host, chat, who);
     mailbox::interrupted(host, chat);
     if let Some(courier) = host.services().mailbox() {
         courier
@@ -2729,6 +2735,16 @@ pub(in crate::host) fn interrupted(host: &SharedHost, chat: TerminalId) {
             .end(chat, Turn::of(host, chat), Ending::Interrupt);
         waits::interrupted(&courier, host, chat);
     }
+}
+
+/// `chat` was closed for good, rather than parked, replaced or ended with the
+/// daemon. That counts as the person's Stop, so opening it again just to read
+/// it doesn't set it to work. The caller holds neither the host nor the
+/// registry.
+pub(in crate::host) fn closed_for_good(host: &SharedHost, chat: TerminalId) {
+    unfinished::closed(host, chat);
+    unfinished::interrupted(host, chat, Who::Person);
+    mailbox::interrupted(host, chat);
 }
 
 /// The person closes `chat`. Returns where to close it, if it is on its way to
@@ -2866,7 +2882,7 @@ fn close_there(host: &SharedHost, session: &chat::Session) -> Result<(), Protoco
     }?;
     super::super::chat::close_captured(host, target)?;
     super::super::schedules::closed(host, session.id);
-    super::super::unfinished::closed(host, session.id);
+    closed_for_good(host, session.id);
     Ok(())
 }
 
