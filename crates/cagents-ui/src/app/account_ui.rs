@@ -2742,21 +2742,16 @@ impl Chip {
 /// when, where that is known.
 ///
 /// `shown` is the window its summary leads with, or one the reader chose for
-/// the bar: a model's own there says when that model is back.
+/// the bar. For a model's own, the time is when that model is back, which
+/// other limits can put off.
 fn out_of_usage(snapshot: &UsageSnapshot, shown: Option<&UsageWindow>, now: Millis) -> String {
     let back = match shown {
-        Some(window)
-            if window.kind == account::WindowKind::Scoped
-                && window.used >= 1.0
-                && !snapshot
-                    .lead_window(now)
-                    .is_some_and(|lead| std::ptr::eq(lead, window)) =>
-        {
-            window.reset_ms()
+        Some(window) if window.kind == account::WindowKind::Scoped => {
+            snapshot.model_back_at(window, now)
         }
         _ => snapshot.back_at(now),
     };
-    match back.filter(|at| *at > now) {
+    match back {
         Some(at) => format!(
             "Out of usage until {}",
             account::format_local_moment(unix_seconds(at), unix_seconds(now))
@@ -3519,7 +3514,7 @@ fn account_gauge(
             "Usage refilled since last checked".to_owned(),
         ),
     };
-    if limited && lead.is_some() {
+    if lead.is_some() && is_out(snapshot, lead, now) {
         label = format!("{}, {label}", out());
     }
     if stale && lead.is_some() {

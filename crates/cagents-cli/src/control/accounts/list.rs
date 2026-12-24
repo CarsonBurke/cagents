@@ -602,6 +602,10 @@ mod tests {
                 .filter(|cell| !cell.is_empty())
                 .collect();
             assert_eq!(cells[cells.len() - 2..], [left, resets], "{row}");
+            if resets == "-" {
+                let info = super::super::human(&report, false, None, None, None);
+                assert!(info.contains("% left; reset 1 hr ago ("), "{info}");
+            }
             if let Some(back_at) = back_at {
                 assert_eq!(
                     listed.data["accounts"][0]["left"]["resets_at"],

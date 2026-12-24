@@ -1436,6 +1436,24 @@ impl UsageSnapshot {
             .filter(|at| *at > now)
     }
 
+    /// When the model whose own allowance `window` is can work again on this
+    /// account, out as of `now`: once the account is back and every limit of
+    /// the model's own has reset. None as for [`Self::back_at`].
+    pub fn model_back_at(&self, window: &UsageWindow, now: u64) -> Option<u64> {
+        let model = model_of(window);
+        self.windows_with_resets(now)
+            .filter(|(other, reset)| {
+                other.kind == WindowKind::Scoped
+                    && model_of(other) == model
+                    && other.used >= 1.0
+                    && !reset
+            })
+            .try_fold(self.back_at(now)?, |last, (other, _)| {
+                let at = other.reset_ms().filter(|at| *at > now)?;
+                Some(last.max(at))
+            })
+    }
+
     /// The provider's word that [`Self::summary_status`] goes by.
     fn verdict(&self) -> Verdict {
         Verdict {
@@ -1682,6 +1700,11 @@ fn standing<'a>(
     }
 }
 
+/// What tells a model's own windows from those of the others.
+fn model_of(window: &UsageWindow) -> &str {
+    model_pool(window).unwrap_or(&window.key)
+}
+
 /// The used-up window whose reset gives an account that is out its usage
 /// back, or none while no such window holds it.
 ///
@@ -1698,7 +1721,7 @@ fn holding<'a>(
     let mut models = std::collections::BTreeMap::<&str, Option<&UsageWindow>>::new();
     for (window, reset) in leading(windows) {
         let model = match window.kind {
-            WindowKind::Scoped => model_pool(window).unwrap_or(&window.key),
+            WindowKind::Scoped => model_of(window),
             _ => "",
         };
         let last = models.entry(model).or_default();
@@ -2108,6 +2131,11 @@ mod tests {
         // Gemini is back only at 500, so the other models are first.
         assert_eq!(usage.back_at(0), Some(400_000));
         assert_eq!(usage.lead_window(0).unwrap().key, "agy:Others:weekly");
+        // Whichever of Gemini's limits is asked about.
+        for gemini in &usage.windows[..2] {
+            assert_eq!(usage.model_back_at(gemini, 0), Some(500_000));
+        }
+        assert_eq!(usage.model_back_at(&usage.windows[3], 0), Some(400_000));
         assert_eq!(usage.summary_status(200_000), UsageStatus::Limited);
         assert_eq!(usage.back_at(200_000), Some(400_000));
         assert_eq!(usage.summary_status(400_000), UsageStatus::Ok);
@@ -2115,9 +2143,25 @@ mod tests {
         // A pool whose reset nobody named isn't the first back.
         usage.windows[3].resets_at = None;
         assert_eq!(usage.back_at(0), Some(500_000));
+        assert_eq!(usage.model_back_at(&usage.windows[3], 0), None);
         usage.windows[0].resets_at = None;
         assert_eq!(usage.back_at(0), None);
         assert_eq!(usage.summary_status(0), UsageStatus::Limited);
+    }
+
+    #[test]
+    fn a_model_is_back_once_its_account_and_its_own_limit_are() {
+        let mut usage = snapshot(vec![
+            window("weekly", WindowKind::Weekly, 1.0, Some(500)),
+            window("weekly_scoped:a", WindowKind::Scoped, 1.0, Some(300)),
+            window("weekly_scoped:b", WindowKind::Scoped, 1.0, Some(900)),
+        ]);
+        usage.status = UsageStatus::Limited;
+        assert_eq!(usage.model_back_at(&usage.windows[1], 0), Some(500_000));
+        assert_eq!(usage.model_back_at(&usage.windows[2], 0), Some(900_000));
+        // Nothing says when a refusal with some left ends.
+        usage.windows[0].used = 0.5;
+        assert_eq!(usage.model_back_at(&usage.windows[1], 0), None);
     }
 
     /// No account that routing turns down may read as having usage, and both

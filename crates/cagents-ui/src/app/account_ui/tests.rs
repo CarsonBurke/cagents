@@ -1052,7 +1052,8 @@ fn a_refused_account_is_out_of_usage_wherever_it_is_named() {
 }
 
 /// The bar, the ring and the pickers all give the time an account is back, not
-/// that of the first of its limits to reset.
+/// that of the first of its limits to reset. A model's limit chosen for the
+/// bar gives the time that model is back.
 #[test]
 fn an_account_that_is_out_says_everywhere_when_it_is_back() {
     let now = unix_seconds(NOW);
@@ -1071,14 +1072,17 @@ fn an_account_that_is_out_says_everywhere_when_it_is_back() {
             resets_in,
         )
     };
-    for (provider, windows, lead, back) in [
+    for (provider, windows, lead, back, chosen, model_back) in [
         (
             Provider::Claude,
             vec![
                 limit("session", session, "Session", 7_200),
                 limit("weekly", weekly, "Weekly", 259_200),
+                limit("weekly_scoped:fable", WindowKind::Scoped, "Fable", 3_600),
             ],
             "Weekly",
+            259_200,
+            2,
             259_200,
         ),
         (
@@ -1090,8 +1094,12 @@ fn an_account_that_is_out_says_everywhere_when_it_is_back() {
             ],
             "Others · Weekly",
             172_800,
+            0,
+            259_200,
         ),
     ] {
+        let selected = vec![preview_window_key(provider, &windows[chosen])];
+        let chosen = windows[chosen].label.clone();
         let mut app = context_inspector_test_app(false);
         app.account_ui.now_ms = NOW;
         let id = app.account_ui.add_managed_fixture(provider, 6);
@@ -1111,8 +1119,15 @@ fn an_account_that_is_out_says_everywhere_when_it_is_back() {
         assert_eq!(account.headline(NOW).unwrap().label, lead);
         let bar = chip(account, "Fixture", NOW, mode);
         assert!(bar.text.ends_with(&until), "{}", bar.text);
+        assert_eq!(
+            preview_chips(account, "Fixture", NOW, Some(&selected), mode)[0].text,
+            format!(
+                "{chosen}: Out of usage until {}",
+                account::format_local_moment(now + model_back, now)
+            )
+        );
         let gauge = account_gauge(account, NOW, mode).unwrap();
-        assert!(gauge.label.contains(&until), "{}", gauge.label);
+        assert!(gauge.label.starts_with(&until), "{}", gauge.label);
         let choice = app.account_ui.choices(mode).0[&provider]
             .accounts
             .iter()
