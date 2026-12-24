@@ -247,8 +247,8 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `default_worktree_pane` | string | `"native_chat"` | What an empty worktree opens with: `"native_chat"` or `"terminal"` |
 | `default_channel_pane` | string | `"native_chat"` | What an empty channel opens with: `"native_chat"` or `"terminal"` |
 | `editor_auto_save` | boolean | `true` | Saves edited files after a pause. Auto-save stops when there is a conflict or a save error |
-| `editor_wrap_lines` | boolean | `false` | Wraps long lines in the native editor. When it is off, you scroll sideways |
-| `editor_wrap_prose` | boolean | `true` | Wraps Markdown and plain-text (`.txt`, `.text`) files even when `editor_wrap_lines` is off. Code files follow `editor_wrap_lines` only |
+| `editor_wrap_lines` | boolean | `false` | Wraps long lines in the native editor and its diffs. When it is off, you scroll sideways. A diff's own **Wrap long lines** button changes it for that pane |
+| `editor_wrap_prose` | boolean | `true` | Wraps Markdown and plain-text (`.txt`, `.text`) files and their diffs even when `editor_wrap_lines` is off. Code files follow `editor_wrap_lines` only |
 | `diff_hide_unchanged` | boolean | `true` | Folds the unchanged lines between changes in diffs |
 | `expand_description_sections` | boolean | `false` | Whether the sections of a pull request's description start open instead of folded to a line each. The description's **Expand all sections** and **Collapse all sections** button sets it |
 | `editor_find_options` | table | all options `false` | Persisted Find matching options; see the three fields below |

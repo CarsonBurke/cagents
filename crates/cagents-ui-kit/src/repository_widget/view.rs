@@ -2055,6 +2055,7 @@ fn disk_comparison_view<'a>(
         let viewport_width = geometry.viewport_width;
         let overflow = geometry.overflow(code_width);
         let horizontal = comparison.live_horizontal().clamp(0.0, overflow);
+        let drawn = DrawnCode::one_line(code_width, horizontal);
         let rows = layout.rows(mode);
         let mut viewport = comparison.live_viewport();
         if size.height.is_finite() && size.height > 0.0 {
@@ -2079,8 +2080,7 @@ fn disk_comparison_view<'a>(
                     None,
                     &palette,
                     gutter,
-                    code_width,
-                    horizontal,
+                    drawn,
                     None,
                     typography,
                 ),
@@ -2090,8 +2090,7 @@ fn disk_comparison_view<'a>(
                     None,
                     &palette,
                     gutter,
-                    code_width,
-                    horizontal,
+                    drawn,
                     None,
                     typography,
                 ),
@@ -2711,6 +2710,16 @@ fn diff_review_controls<'a>(
                 )
                 .into(),
         ]),
+        toolbar_group(vec![
+            icon_button(Icon::Wrap, "Wrap long lines")
+                .selected(runtime.can_change_diff_layout() && runtime.wraps_diff())
+                .on_press_maybe(
+                    runtime
+                        .can_change_diff_layout()
+                        .then_some(RepositoryAction::ToggleDiffWrap { card }),
+                )
+                .into(),
+        ]),
         // Navigation commands are a plain cluster, distinct from mode choices.
         toolbar_group(vec![
             icon_button(Icon::ChevronUp, "Previous change")
@@ -3012,8 +3021,18 @@ pub(super) fn diff_model_view<'a>(
             // counter-translates the fixed gutters/center; only code moves in X.
             let typography = runtime.diff_typography();
             let gutter = typography.gutter_width(model.row_count(DiffMode::Inline));
-            let code_width = typography.code_width(model);
             let geometry = DiffScrollGeometry::new(size.width, gutter, runtime.diff_mode);
+            // A hunk's buttons lie over the end of its first row, and a
+            // wrapped line can't be scrolled out from under them.
+            let available = geometry.code_viewport
+                - 2.0 * DIFF_ROW_PADDING
+                - hunk_controls_width(runtime.hunk_offers());
+            // Until the lines are measured they are drawn whole.
+            let wrapped = runtime
+                .diff_layout()
+                .and_then(|layout| layout.wrapped(runtime.diff_mode));
+            let code_width =
+                wrapped.map_or_else(|| typography.code_width(model), |wrapped| wrapped.width);
             let viewport_width = geometry.viewport_width;
             let overflow = geometry.overflow(code_width);
             let horizontal = runtime.live_diff_horizontal().clamp(0.0, overflow);
@@ -3109,6 +3128,11 @@ pub(super) fn diff_model_view<'a>(
                     }
                 };
                 let (old, new) = diff_row_lines(model, runtime.diff_mode, row);
+                let drawn = DrawnCode {
+                    width: code_width,
+                    horizontal,
+                    wrapped: wrapped.map(|_| rows.lines(index)),
+                };
                 let code = match runtime.diff_mode {
                     DiffMode::Inline => inline_diff_row_with_review(
                         model,
@@ -3116,8 +3140,7 @@ pub(super) fn diff_model_view<'a>(
                         Some((runtime, row)),
                         &palette,
                         gutter,
-                        code_width,
-                        horizontal,
+                        drawn,
                         context.and_then(|ctx| ctx.line_action(old, new)),
                         typography,
                     ),
@@ -3127,8 +3150,7 @@ pub(super) fn diff_model_view<'a>(
                         Some((runtime, row)),
                         &palette,
                         gutter,
-                        code_width,
-                        horizontal,
+                        drawn,
                         context.map(|ctx| (ctx.line_action(old, None), ctx.line_action(None, new))),
                         typography,
                     ),
@@ -3145,7 +3167,7 @@ pub(super) fn diff_model_view<'a>(
                 if let Some(ctx) =
                     context.filter(|ctx| ctx.review.has_annotation(ctx.path, old, new, false))
                 {
-                    slots.push((children.len(), Some(index)));
+                    slots.push((children.len(), Some((index, rows.code_height(index)))));
                     children.push(
                         widget::column::with_children([code, ctx.annotation(old, new, false)])
                             .width(Length::Fill)
@@ -3184,7 +3206,6 @@ pub(super) fn diff_model_view<'a>(
                     mode: runtime.diff_mode,
                     layout_revision: runtime.diff_layout_revision,
                     review_revision: ctx.review.annotation_revision(),
-                    row_height: typography.line_height,
                     expected_leading: rows.leading_height(),
                     expected: rows.annotations().clone(),
                     retained,
@@ -3218,22 +3239,29 @@ pub(super) fn diff_model_view<'a>(
                 .collect();
             let observed = Element::new(DiffScrollObserver {
                 content: scrollable,
-                policy: Some(DiffScrollPolicy::new(
-                    &runtime.diff_scroll_seen,
-                    rows,
-                    &visible,
-                    viewport,
-                    typography.line_height,
-                    horizontal,
-                    overflow,
-                    Some(DiffViewportReport {
-                        card,
-                        pending_anchor: runtime.pending_diff_anchor.is_some()
-                            || runtime.pending_diff_source.is_some(),
-                        current_change: runtime.diff_change,
-                        change_offsets,
-                    }),
-                )),
+                policy: Some(
+                    DiffScrollPolicy::new(
+                        &runtime.diff_scroll_seen,
+                        rows,
+                        &visible,
+                        viewport,
+                        typography.line_height,
+                        horizontal,
+                        overflow,
+                        Some(DiffViewportReport {
+                            card,
+                            pending_anchor: runtime.pending_diff_anchor.is_some()
+                                || runtime.pending_diff_source.is_some(),
+                            current_change: runtime.diff_change,
+                            change_offsets,
+                        }),
+                    )
+                    .measuring_wrap(
+                        runtime
+                            .needs_diff_wrap(available)
+                            .then_some((card, available)),
+                    ),
+                ),
             });
             let body = crate::text_selection::document::document(
                 observed,
@@ -3718,8 +3746,7 @@ pub(super) fn inline_diff_row<'a>(
         None,
         &palette,
         gutter,
-        code_width,
-        horizontal,
+        DrawnCode::one_line(code_width, horizontal),
         None,
         DiffTypography::default(),
     )
@@ -3732,8 +3759,7 @@ pub(super) fn inline_diff_row_with_review<'a>(
     document: Option<(&'a RepositoryRuntime, usize)>,
     palette: &DiffPalette,
     gutter: f32,
-    code_width: f32,
-    horizontal: f32,
+    drawn: DrawnCode,
     action: Option<RepositoryAction>,
     typography: DiffTypography,
 ) -> Element<'a, RepositoryAction> {
@@ -3776,17 +3802,17 @@ pub(super) fn inline_diff_row_with_review<'a>(
                 ),
                 row.kind,
                 palette,
-                code_width,
-                horizontal,
+                drawn,
                 (row.old_line, row.new_line),
                 document.map(|(document, row)| (document, diff_selection::UNIFIED, row)),
                 typography,
             ),
         ])
-        .align_y(Alignment::Center),
+        // Numbers and markers stay beside a wrapped line's first.
+        .align_y(Alignment::Start),
         palette.row_background(row.kind),
         Length::FillPortion(1),
-        typography,
+        drawn.height(typography),
     )
 }
 
@@ -3805,8 +3831,7 @@ pub(super) fn split_diff_row<'a>(
         None,
         &palette,
         gutter,
-        code_width,
-        horizontal,
+        DrawnCode::one_line(code_width, horizontal),
         None,
         DiffTypography::default(),
     )
@@ -3819,8 +3844,7 @@ pub(super) fn split_diff_row_with_review<'a>(
     document: Option<(&'a RepositoryRuntime, usize)>,
     palette: &DiffPalette,
     gutter: f32,
-    code_width: f32,
-    horizontal: f32,
+    drawn: DrawnCode,
     actions: Option<(Option<RepositoryAction>, Option<RepositoryAction>)>,
     typography: DiffTypography,
 ) -> Element<'a, RepositoryAction> {
@@ -3844,8 +3868,7 @@ pub(super) fn split_diff_row_with_review<'a>(
             old_kind,
             palette,
             gutter,
-            code_width,
-            horizontal,
+            drawn,
             old_action,
             document
                 .filter(|_| row.old_text.is_some())
@@ -3854,7 +3877,7 @@ pub(super) fn split_diff_row_with_review<'a>(
         ),
         widget::container(iced::widget::Space::new())
             .width(DIFF_SPLIT_DIVIDER)
-            .height(typography.line_height)
+            .height(drawn.height(typography))
             .class(cosmic::theme::Container::custom(|theme| {
                 let mut color: iced::Color = theme.current_container().on.into();
                 color.a = crate::design::DIFF_DIVIDER_ALPHA;
@@ -3872,8 +3895,7 @@ pub(super) fn split_diff_row_with_review<'a>(
             new_kind,
             palette,
             gutter,
-            code_width,
-            horizontal,
+            drawn,
             new_action,
             document
                 .filter(|_| row.new_text.is_some())
@@ -3881,7 +3903,7 @@ pub(super) fn split_diff_row_with_review<'a>(
             typography,
         ),
     ])
-    .height(typography.line_height)
+    .height(drawn.height(typography))
     .into()
 }
 
@@ -3894,8 +3916,7 @@ fn diff_half<'a>(
     kind: DiffRowKind,
     palette: &DiffPalette,
     gutter: f32,
-    code_width: f32,
-    horizontal: f32,
+    drawn: DrawnCode,
     action: Option<RepositoryAction>,
     document: DiffRowPlace<'a>,
     typography: DiffTypography,
@@ -3904,14 +3925,13 @@ fn diff_half<'a>(
         widget::row::with_children(vec![
             diff_review_gutter(lines.0.or(lines.1), gutter, action, typography),
             diff_text(
-                text, changed, syntax, kind, palette, code_width, horizontal, lines, document,
-                typography,
+                text, changed, syntax, kind, palette, drawn, lines, document, typography,
             ),
         ])
-        .align_y(Alignment::Center),
+        .align_y(Alignment::Start),
         palette.row_background(kind),
         Length::FillPortion(1),
-        typography,
+        drawn.height(typography),
     )
 }
 
@@ -3955,6 +3975,29 @@ fn diff_gutter(
     .into()
 }
 
+/// How a row's code is drawn: `width` of it, shifted by `horizontal`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct DrawnCode {
+    width: f32,
+    horizontal: f32,
+    /// The lines it takes, where long lines wrap at `width`.
+    wrapped: Option<u16>,
+}
+
+impl DrawnCode {
+    pub(super) fn one_line(width: f32, horizontal: f32) -> Self {
+        Self {
+            width,
+            horizontal,
+            wrapped: None,
+        }
+    }
+
+    fn height(self, typography: DiffTypography) -> f32 {
+        typography.line_height * f32::from(self.wrapped.unwrap_or(1))
+    }
+}
+
 /// The comparison a drawn text belongs to, with its side and row there.
 type DiffRowPlace<'a> = Option<(
     &'a RepositoryRuntime,
@@ -3969,8 +4012,7 @@ fn diff_text<'a>(
     syntax: &[SyntaxSpan],
     kind: DiffRowKind,
     palette: &DiffPalette,
-    code_width: f32,
-    horizontal: f32,
+    drawn: DrawnCode,
     lines: (Option<u32>, Option<u32>),
     document: DiffRowPlace<'a>,
     typography: DiffTypography,
@@ -3987,7 +4029,11 @@ fn diff_text<'a>(
         .size(typography.size)
         .font(typography.font)
         .line_height(typography.line_box())
-        .wrapping(iced::widget::text::Wrapping::None);
+        .wrapping(if drawn.wrapped.is_some() {
+            iced::widget::text::Wrapping::WordOrGlyph
+        } else {
+            iced::widget::text::Wrapping::None
+        });
     if let Some((document, side, row)) = document {
         code = code
             .row(std::rc::Rc::new(document), side, row)
@@ -3995,12 +4041,12 @@ fn diff_text<'a>(
     }
     Element::new(DiffHorizontalContent {
         content: widget::container(code)
-            .width(code_width + 2.0 * DIFF_ROW_PADDING)
+            .width(drawn.width + 2.0 * DIFF_ROW_PADDING)
             .padding([0.0, DIFF_ROW_PADDING])
             .into(),
         width: Length::Fill,
-        content_width: code_width + 2.0 * DIFF_ROW_PADDING,
-        offset: horizontal,
+        content_width: drawn.width + 2.0 * DIFF_ROW_PADDING,
+        offset: drawn.horizontal,
         accessible_text: Some(DiffAccessibleText {
             text,
             lines,
@@ -4017,7 +4063,7 @@ fn diff_container<'a>(
     content: impl Into<Element<'a, RepositoryAction>>,
     background: iced::Color,
     width: Length,
-    typography: DiffTypography,
+    height: f32,
 ) -> Element<'a, RepositoryAction> {
     widget::container(content)
         .class(cosmic::theme::Container::custom(move |_| {
@@ -4026,7 +4072,7 @@ fn diff_container<'a>(
                 ..Default::default()
             }
         }))
-        .height(typography.line_height)
+        .height(height)
         .width(width)
         .clip(true)
         .into()
@@ -4051,6 +4097,8 @@ pub(super) struct DiffScrollPolicy<'a> {
     pub(super) mounted_horizontal: f32,
     pub(super) max_horizontal: f32,
     pub(super) diff_report: Option<DiffViewportReport>,
+    /// The width the comparison's lines have yet to be wrapped for.
+    measure_wrap: Option<(CardId, f32)>,
 }
 
 pub(super) struct DiffViewportReport {
@@ -4099,7 +4147,14 @@ impl<'a> DiffScrollPolicy<'a> {
             mounted_horizontal,
             max_horizontal,
             diff_report,
+            measure_wrap: None,
         }
+    }
+
+    /// Asks for the lines to be broken at a width once it has been drawn.
+    fn measuring_wrap(mut self, request: Option<(CardId, f32)>) -> Self {
+        self.measure_wrap = request;
+        self
     }
 }
 
@@ -4311,6 +4366,14 @@ impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffScrollObs
         let Some(policy) = &self.policy else {
             return;
         };
+        if let Some((card, available)) = policy.measure_wrap
+            && matches!(
+                event,
+                iced::Event::Window(iced::window::Event::RedrawRequested(_))
+            )
+        {
+            shell.publish(RepositoryAction::MeasureDiffWrap { card, available });
+        }
         let mut after = OuterScrollableProbe::new();
         self.content
             .as_widget_mut()
@@ -4465,12 +4528,12 @@ pub(super) struct DiffAnnotationMeasure<'a> {
     pub(super) mode: DiffMode,
     pub(super) layout_revision: u64,
     pub(super) review_revision: (u64, u64),
-    /// The code row's own height; the rest of a slot is its annotation.
-    pub(super) row_height: f32,
     pub(super) expected_leading: f32,
     pub(super) expected: BTreeMap<usize, f32>,
     pub(super) retained: BTreeMap<usize, f32>,
-    pub(super) slots: Vec<(usize, Option<usize>)>,
+    /// The children that hold annotations: the leading one, or a row's, with
+    /// the height of the row's own code.
+    pub(super) slots: Vec<(usize, Option<(usize, f32)>)>,
     pub(super) pending_anchor: bool,
 }
 
@@ -4540,8 +4603,8 @@ impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffAnnotatio
             }) {
                 let height = child.bounds().height;
                 match row {
-                    Some(row) => {
-                        rows.insert(*row, (height - self.row_height).max(0.0));
+                    Some((row, code)) => {
+                        rows.insert(*row, (height - code).max(0.0));
                     }
                     None => leading = height,
                 }

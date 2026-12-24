@@ -30,6 +30,9 @@ impl RepositoryRuntime {
         {
             // What the reader unfolded survives whatever the viewport awaits.
             layout.carry_reveals(model, (previous, previous_layout));
+            if self.wraps_diff() {
+                layout.carry_wrapping(model, (previous, previous_layout));
+            }
             self.carry_diff_selection(previous, model);
             // A pending anchor is logical and is applied below as it stands.
             if self.pending_diff_anchor.is_none() {
@@ -677,6 +680,7 @@ impl RepositoryRuntime {
     pub(super) fn apply_diff_viewport(&mut self, anchor: DiffViewportAnchor) {
         self.diff_viewport.height = self.live_diff_viewport().height;
         self.diff_scroll_seen.set(None);
+        self.opened_diff_offset = None;
         if anchor.first_change {
             self.diff_horizontal = anchor.horizontal;
             self.diff_change = 0;
@@ -685,6 +689,7 @@ impl RepositoryRuntime {
             // at the top, file-level threads measured later belong above it.
             self.pending_diff_anchor = offset.is_none_or(|offset| offset == 0.0).then_some(anchor);
             self.diff_viewport.offset = offset.unwrap_or(0.0);
+            self.opened_diff_offset = offset;
             return;
         }
         let awaiting_geometry = anchor.row.is_some()
@@ -708,12 +713,21 @@ impl RepositoryRuntime {
         self.diff_change = anchor.change;
     }
 
+    /// Whether the comparison is still where a first visit put it.
+    pub(super) fn rests_on_first_change(&self) -> bool {
+        self.diff_change == 0
+            && self
+                .opened_diff_offset
+                .is_some_and(|opened| (opened - self.live_diff_viewport().offset).abs() < 1.0)
+    }
+
     /// Where a first visit to the current comparison starts: its first
     /// change, below its [`diff_layout::FOLD_CONTEXT`] rows of context and
     /// the row before them, which is the fold when one precedes the context,
     /// so the reader sees what was folded away. A change that close to the
     /// top starts at the top, which keeps any file-level review threads above
-    /// the first row in view. `None` while the comparison is still loading.
+    /// the first row in view. Context that wraps gives way where it would push
+    /// the change down the screen. `None` while the comparison is still loading.
     pub(super) fn first_change_offset(&self) -> Option<f32> {
         let (model, layout) = match self.diff_state(&self.diff_basis)? {
             DiffState::Ready(RenderedDiff::Text { model, .. }, layout) => (model, layout),
@@ -723,15 +737,21 @@ impl RepositoryRuntime {
         let Some(&first) = model.change_starts(self.diff_mode).first() else {
             return Some(0.0);
         };
-        let row = layout
-            .folded(self.diff_mode)
-            .display(first)
-            .saturating_sub(diff_layout::FOLD_CONTEXT + 1);
+        let change = layout.folded(self.diff_mode).display(first);
+        let row = change.saturating_sub(diff_layout::FOLD_CONTEXT + 1);
         let rows = layout.rows(self.diff_mode);
-        Some(if row == 0 {
+        let offset = if row == 0 { 0.0 } else { rows.offset(row) };
+        let wraps = (row..change).any(|row| rows.lines(row) > 1);
+        let half = self.live_diff_viewport().height / 2.0;
+        let offset = if wraps && half > 0.0 {
+            offset.max(rows.offset(change) - half)
+        } else {
+            offset
+        };
+        Some(if offset == 0.0 {
             0.0
         } else {
-            self.reachable_diff_offset(rows, rows.offset(row))
+            self.reachable_diff_offset(rows, offset)
         })
     }
 

@@ -505,7 +505,8 @@ impl Document for RepositoryRuntime {
         let height = self.diff_typography().line_height;
         self.diff_layout().map_or((0.0, height), |layout| {
             let display = layout.folded(self.diff_mode).display(row);
-            (layout.rows(self.diff_mode).offset(display), height)
+            let rows = layout.rows(self.diff_mode);
+            (rows.offset(display), rows.code_height(display))
         })
     }
 

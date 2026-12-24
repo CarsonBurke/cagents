@@ -72,47 +72,33 @@ restart the UI while your agents keep working.
 
 ## Install
 
-cagents runs on **Linux x86_64 with Wayland**, glibc 2.35 or newer, and Git 2.36
-or newer. The **Apple Silicon Mac** preview requires macOS 13 or newer.
-The installers download releases with `curl` and work without a GitHub account.
+**Linux** (x86_64, in a Wayland session): download the
+[AppImage](https://github.com/CarsonBurke/cagents/releases/latest/download/cagents-x86_64.AppImage),
+allow it to run as a program in your file manager, and open it.
 
-Follow the installation guide for the checksum-verified installer
-[on Linux](https://cagents.carsonburke.com/docs/installation/#install-with-the-verified-installer) or
-[on a Mac](https://cagents.carsonburke.com/docs/installation/#install-on-apple-silicon-macos). Both install
-as your user without root. On Linux you can also download the AppImage, Debian
-package, or portable archive from
-[Releases](https://github.com/CarsonBurke/cagents/releases).
+**Mac** (Apple Silicon, macOS 13 or newer; a preview): download the
+[disk image](https://github.com/CarsonBurke/cagents/releases/latest/download/Cagents-arm64.dmg),
+drag Cagents to Applications, and open it there.
+If macOS blocks it, choose **Open Anyway** in **System Settings → Privacy & Security**.
 
-Install the agent CLIs you want to use and sign in with your own accounts.
+It installs for your own account, without root, and updates inside the app. You need
+Git 2.36 or newer, and the agents you want to use, such as Claude Code or Codex.
+[Installation](https://cagents.carsonburke.com/docs/installation/) has the Debian
+package, an installer for the terminal that checks its download, updating and
+uninstalling.
 
 ## Your first session
 
-Launch **cagents** from your application menu, open **Cagents** from
-Applications on a Mac, or run:
-
-```sh
-cagents ui
-```
+1. Open **cagents** from your application menu, or **Cagents** from Applications on
+   a Mac.
+2. Choose **Open folder…** and pick your project. The same page shows which of your
+   agents are ready, and how to sign in to or install the others.
+3. The folder opens on a new conversation. Say what you want done.
 
 [Getting started](https://cagents.carsonburke.com/docs/getting-started/) goes from
-here to a first finished piece of work. In short: choose **Open folder…** to add
-a project. The same page shows which of your agents are ready, and how to sign
-in to or install the others. With one ready, the folder opens on a new
-conversation. Open a terminal beside it with `Ctrl+Shift+T` on Linux or
-`Cmd+Shift+T` on a Mac.
-
-Choose **New tab → Resume chat** to reopen a saved chat, including
-conversations from configured provider history. Move between panes with
-`Alt+Q` and `Alt+R` (or `Ctrl+PageUp` and `Ctrl+PageDown`). Use the command
-palette's **Cycle pane width** action to resize the focused pane, and
-**Fit panes to window** (`Alt+Shift+W`) to show as many panes side by side as
-fit, up to the **Panes side by side** setting.
-On a Mac, move between panes with `Cmd+Option+Left` and `Cmd+Option+Right`,
-change the focused pane's width with `Cmd+Option+R`, and fit the panes to the
-window with `Cmd+Option+Shift+R`. The command palette
-shows each action's shortcut, and the
-[user guide](https://cagents.carsonburke.com/docs/shortcuts/) covers the rest of the workspace
-and its shortcuts.
+there to a first commit. `Ctrl+Shift+T` (`Cmd+Shift+T` on a Mac) opens a terminal
+beside the conversation, and the
+[shortcuts](https://cagents.carsonburke.com/docs/shortcuts/) cover the rest.
 
 To inspect the daemon and its terminals:
 
