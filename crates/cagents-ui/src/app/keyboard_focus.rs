@@ -1,6 +1,7 @@
 //! Keyboard navigation, shortcut dispatch, and pane focus handoff for [`Cagents`].
 
 use super::*;
+use crate::repository_widget::text_editor::{HistoryCommand, history_chord};
 use cosmic::app::Task;
 use cosmic::iced::{keyboard, widget};
 
@@ -12,6 +13,9 @@ pub(super) struct State {
     /// was focused, which takes the keyboard once it is; see
     /// [`Cagents::focus_pane_keyboard`].
     pub(super) keyboard_owed: Option<CardId>,
+    /// The hand-overs of the keyboard to the pane last given it, which end if
+    /// another pane is given it; see [`Cagents::hand_over_to_pane`].
+    hand_overs: HandOvers,
     /// Whether a surface, such as an account popover or the image dialog,
     /// has just answered an Escape on its own, so the key reaching the
     /// window after is spent rather than answered a second time.
@@ -43,6 +47,18 @@ pub(super) struct State {
     /// control that had it went as they opened: the opener of the menu an
     /// item of which asked for the dialog, or what the palette opened over.
     dialog_opener: Option<widget::Id>,
+}
+
+/// How many hand-overs to one pane are kept to end. One that ran long ago
+/// has nothing left to end, and few can be waiting at once.
+const KEPT_HAND_OVERS: usize = 8;
+
+/// The hand-overs of the keyboard to one pane, some of which may still be
+/// waiting to run.
+#[derive(Default)]
+struct HandOvers {
+    card: Option<CardId>,
+    tasks: VecDeque<iced::task::Handle>,
 }
 
 /// A file's comparison and the pane whose inspector it was opened from. It
@@ -201,6 +217,35 @@ impl Cagents {
         )
     }
 
+    /// `focus`, which gives pane `card` the keyboard, in place of any earlier
+    /// hand-over to another pane that hasn't run yet.
+    ///
+    /// One update can hand the keyboard over more than once: resuming a chat
+    /// into another channel enters the channel, which focuses the pane last in
+    /// front there, and then focuses the chat. The tasks of a batch run in no
+    /// set order, so the pane left behind could otherwise be the one that ends
+    /// up with the keyboard.
+    fn hand_over_to_pane(&mut self, card: CardId, focus: Task<Message>) -> Task<Message> {
+        if focus.units() == 0 {
+            return focus;
+        }
+        let hand_overs = &mut self.input_focus.hand_overs;
+        if hand_overs.card != Some(card) {
+            hand_overs.card = Some(card);
+            for earlier in hand_overs.tasks.drain(..) {
+                earlier.abort();
+            }
+        }
+        // Not awaited through a future, which would run after what else its
+        // batch focuses, such as a field in the pane.
+        let (focus, handle) = focus.abortable();
+        hand_overs.tasks.push_back(handle);
+        if hand_overs.tasks.len() > KEPT_HAND_OVERS {
+            hand_overs.tasks.pop_front();
+        }
+        focus
+    }
+
     /// Gives the keyboard to the focused pane's own control: a chat's message
     /// input, a terminal, an editor. Every path that focuses a pane hands the
     /// keyboard over through here or through the pointer and window variants
@@ -224,6 +269,7 @@ impl Cagents {
             iced::widget::operation::focus(self.pane_control_for_keys(card))
                 .map(cosmic::Action::App)
         };
+        let focus = self.hand_over_to_pane(card, focus);
         Task::batch([claim, focus])
     }
 
@@ -276,11 +322,12 @@ impl Cagents {
     ) -> Task<Message> {
         self.type_in_page(card);
         self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
-        self.focus_unless_held_outside(
+        let focus = self.focus_unless_held_outside(
             self.card_keyboard_focus(card),
             Some(Message::HoverKeyboardHeldOutside(card)),
             None,
-        )
+        );
+        self.hand_over_to_pane(card, focus)
     }
 
     /// Focuses `target` unless a control outside the panes and their tabs
@@ -323,11 +370,12 @@ impl Cagents {
             return Task::none();
         }
         self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
-        workspace_widget::focus_card_if_outside(
+        let focus = workspace_widget::focus_card_if_outside(
             self.card_container_id(card),
             self.card_keyboard_focus(card),
         )
-        .map(cosmic::Action::App)
+        .map(cosmic::Action::App);
+        self.hand_over_to_pane(card, focus)
     }
 
     /// The keyboard after the pointer moved into `card` and focused it. It
@@ -340,11 +388,12 @@ impl Cagents {
         if !self.automation_pane_needs_open(card) {
             return self.focus_pane_keyboard_unless_held_outside(card);
         }
-        self.focus_unless_held_outside(
+        let focus = self.focus_unless_held_outside(
             self.card_keyboard_focus(card),
             Some(Message::HoverKeyboardHeldOutside(card)),
             Some(Message::AutomationPaneHoverReady(card)),
-        )
+        );
+        self.hand_over_to_pane(card, focus)
     }
 
     /// The keyboard after the window is activated: the focused pane's own
@@ -357,7 +406,9 @@ impl Cagents {
             return Task::none();
         }
         self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
-        workspace_widget::focus_if_unheld(self.card_keyboard_focus(card)).map(cosmic::Action::App)
+        let focus = workspace_widget::focus_if_unheld(self.card_keyboard_focus(card))
+            .map(cosmic::Action::App);
+        self.hand_over_to_pane(card, focus)
     }
 
     /// Keeps the keyboard in reach once an Enter or Space that a control took
@@ -1051,6 +1102,30 @@ impl Cagents {
                 self.handle_terminal_find(terminal_ui::Action::Close(card)),
                 Projection::Full,
             );
+        }
+        // A comparison of the open buffer has no editor to take Undo and
+        // Redo, so they step the buffer from here, ahead of the workspace's
+        // actions on the same chords. The Find field keeps its own.
+        if !captured
+            && let keyboard::Event::KeyPressed {
+                key,
+                physical_key,
+                modifiers,
+                ..
+            } = &event
+            && let Some(command) = history_chord(key, *physical_key, *modifiers)
+            && !self.input_focus.input_trace.keyboard(&event).in_field()
+            && let Some(card) = self.workspace.focused()
+            && !self.pane_content_inputs_blocked(card)
+            && let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card)
+            && !runtime.find_input_is_focused()
+            && runtime.steps_history_in_diff(command == HistoryCommand::Redo)
+        {
+            let step = match command {
+                HistoryCommand::Undo => RepositoryAction::Undo { card },
+                HistoryCommand::Redo => RepositoryAction::Redo { card },
+            };
+            return (self.dispatch(Message::Repository(step)), Projection::Full);
         }
         // The focused Find field also captures F3. Consult the binding so
         // the workspace keeps both the initial press and repeats of its chord.

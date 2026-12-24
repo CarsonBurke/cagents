@@ -181,15 +181,18 @@ impl Runtime {
                 })
     }
 
-    /// Whether this Codex chat runs, or will start, in permissions that no
-    /// mode names: its settings were read, or Codex reported, and neither
-    /// told one. `false` while that is still awaited, and for a draft whose
-    /// last-used mode couldn't be checked, which Codex's own don't replace.
-    pub(super) fn keeps_codex_permissions(&self) -> bool {
+    /// Whether this chat runs, or will start, in permissions of the
+    /// provider's own that no mode names. For Codex only once its settings
+    /// were read, or it reported, and neither told one: until then an unset
+    /// draft may still turn out to be read-only, and a last-used mode that
+    /// couldn't be checked isn't replaced by Codex's own.
+    pub(super) fn keeps_own_permissions(&self) -> bool {
         let launch = &self.session.launch;
-        launch.provider == Provider::Codex
-            && self.chosen_permission_mode().is_none()
-            && if self.is_draft() {
+        if self.chosen_permission_mode().is_some() {
+            return false;
+        }
+        launch.provider != Provider::Codex
+            || if self.is_draft() {
                 let preview = &self.draft_permission;
                 preview.matches(launch.provider, &launch.recipe)
                     && preview.pending.is_none()

@@ -3840,6 +3840,7 @@ fn left_fact(words: &str, detail: Option<&str>) -> crate::chat::unfinished::Fact
         unfinished: true,
         at_ms: None,
         detail: detail.map(str::to_owned),
+        restarted_at_ms: None,
         pull_request: None,
     }
 }
@@ -5653,6 +5654,35 @@ fn project_drag_label_stays_plain_and_inset_navigation_states_are_rounded() {
             state.border_radius,
             theme.cosmic().corner_radii.radius_s.into()
         );
+    }
+}
+
+/// A header that pins sits flush with the top of its scroll area, whose clip
+/// takes whatever is drawn outside it.
+#[test]
+fn a_row_of_a_list_whose_headers_pin_is_ringed_inside_itself() {
+    let theme = cosmic::Theme::dark();
+    for style in [
+        row_button_style::<false, false, PINNING_FILL>(false),
+        pinning_row_style(false),
+        pinning_row_style(true),
+    ] {
+        let theme::Button::Custom {
+            active,
+            hovered,
+            pressed,
+            ..
+        } = style
+        else {
+            unreachable!();
+        };
+        for state in [active, hovered, pressed] {
+            assert_eq!(state(false, &theme).border_width, 0.0);
+            let focused = state(true, &theme);
+            assert_eq!(focused.outline_width, 0.0);
+            assert!(focused.border_width > 0.0);
+            assert_eq!(focused.border_color, design::accent_color(&theme));
+        }
     }
 }
 

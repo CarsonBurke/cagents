@@ -89,6 +89,7 @@ pub enum Capability {
     ShowDeviceNotices,
     AttendedSide,
     WorktreeCreation,
+    AgentStandings,
 }
 
 impl Capability {
@@ -169,6 +170,7 @@ impl Capability {
         Self::ShowDeviceNotices,
         Self::AttendedSide,
         Self::WorktreeCreation,
+        Self::AgentStandings,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -251,6 +253,7 @@ impl Capability {
             Self::ShowDeviceNotices => "notifications.device.v1",
             Self::AttendedSide => "notifications.attended.v1",
             Self::WorktreeCreation => "device.worktree.creation.v1",
+            Self::AgentStandings => "agent.standing.v1",
         }
     }
 

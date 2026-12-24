@@ -148,6 +148,11 @@ pub fn label(provider: Provider, mode: &str) -> &str {
     }
 }
 
+/// What stands for a mode `provider` runs in that cagents can't tell.
+pub fn own(provider: Provider) -> String {
+    format!("{}’s own permissions", provider.label())
+}
+
 fn generic_label(mode: &str) -> &str {
     match mode {
         "default" | "manual" => "Ask before edits",
@@ -156,7 +161,7 @@ fn generic_label(mode: &str) -> &str {
         "acceptEdits" => "Auto-accept edits",
         "auto" => "Auto",
         "plan" => "Plan",
-        "dontAsk" => "Don't ask",
+        "dontAsk" => "Allowed actions only",
         "bypassPermissions" | "yolo" => "YOLO",
         _ => mode,
     }
@@ -307,7 +312,7 @@ mod tests {
         for (mode, muse, claude) in [
             ("manual", "Ask before unmatched", "Ask before edits"),
             ("auto", "Ask on request", "Auto"),
-            ("dontAsk", "Deny unmatched", "Don't ask"),
+            ("dontAsk", "Deny unmatched", "Allowed actions only"),
             ("bypassPermissions", "Allow all", "YOLO"),
         ] {
             assert_eq!(label(Provider::Muse, mode), muse);

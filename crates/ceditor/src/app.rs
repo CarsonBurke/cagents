@@ -1022,7 +1022,7 @@ impl Editor {
         for (shortcut, action) in [
             (
                 EditorShortcut::ReviewToggleViewed,
-                pull_request_review::Action::ToggleViewedAndAdvance,
+                pull_request_review::Action::MarkViewedAndAdvance,
             ),
             (
                 EditorShortcut::ReviewNextFile,

@@ -7885,10 +7885,6 @@ fn permissions_codex_does_not_name_are_said_to_be_its_own() {
         .draft_permission
         .select(Provider::Codex, &recipe, None);
     assert_eq!(says(&runtime), (false, true));
-
-    let (mut claude, _handle) = furnished_runtime();
-    Arc::make_mut(&mut claude.snapshot).permission_mode = None;
-    assert_eq!(says(&claude), (false, true));
 }
 
 /// One press asks for "Workspace write", remembered as the menu's choice is.
