@@ -3,18 +3,20 @@ use crate::{agent::Provider, chat::Session, fs_safety};
 use std::{
     ffi::OsStr,
     fs,
-    io::{self, Read, Seek, Write},
+    io::{self, Read, Seek},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
-const MAX_TRANSCRIPT: u64 = 256 * 1024 * 1024;
+/// How much of two histories is compared at a time.
+const COMPARED: usize = 64 * 1024;
 /// Names a staged copy beside its destination, which no provider reads.
 const STAGED_PREFIX: &str = ".cagents-handoff-";
 /// How old a staged copy is before it counts as abandoned.
 const ABANDONED: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
-type TranscriptReader = fn(&Path) -> io::Result<Vec<u8>>;
+/// Reads a transcript that is stored in another encoding.
+type Decode = for<'a> fn(&'a fs::File) -> io::Result<Box<dyn Read + 'a>>;
 
 /// A conversation's history copied beside its place on the alternate account
 /// while the original conversation still runs. Committing publishes the final
@@ -23,7 +25,10 @@ type TranscriptReader = fn(&Path) -> io::Result<Vec<u8>>;
 #[must_use = "a staged transcript is removed unless it is committed"]
 pub struct Staged {
     source: PathBuf,
-    verification_reader: Option<TranscriptReader>,
+    /// How the source is encoded, when it isn't stored as the destination is.
+    decode: Option<Decode>,
+    /// Only a destination that already holds this history will do.
+    verify_only: bool,
     destination: PathBuf,
     accept_extension: bool,
     /// The copy, until it is renamed into place or removed.
@@ -194,54 +199,109 @@ fn open_transcript(path: &Path) -> io::Result<fs::File> {
         .open(path)
 }
 
-fn bounded_transcript(file: &fs::File) -> io::Result<()> {
+fn require_regular(file: &fs::File) -> io::Result<fs::Metadata> {
     let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() > MAX_TRANSCRIPT {
-        return Err(io::Error::other("Transcript is not a bounded regular file"));
+    if !metadata.is_file() {
+        return Err(io::Error::other("Transcript is not a regular file"));
     }
-    Ok(())
+    Ok(metadata)
 }
 
-fn read_transcript(path: &Path) -> io::Result<Vec<u8>> {
-    let file = open_transcript(path)?;
-    bounded_transcript(&file)?;
-    let mut bytes = Vec::new();
-    file.take(MAX_TRANSCRIPT + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_TRANSCRIPT {
-        return Err(io::Error::other(
-            "Transcript grew beyond the account-switch limit",
-        ));
-    }
-    Ok(bytes)
+/// An open transcript, up to the length it had then. A conversation can grow
+/// for as long as it is used, so it is read in pieces and never held whole.
+struct History {
+    file: fs::File,
+    length: u64,
+    decode: Option<Decode>,
 }
 
-/// How much of `bytes` the open file already holds, or None if it diverges.
-/// A pending archive may accept an exact copy that the target has extended.
-fn existing_prefix(
-    file: &mut fs::File,
-    bytes: &[u8],
-    accept_extension: bool,
-) -> io::Result<Option<usize>> {
-    let mut previous = file.take(MAX_TRANSCRIPT + 1);
-    let mut buffer = [0; 16 * 1024];
+impl History {
+    fn open(path: &Path, decode: Option<Decode>) -> io::Result<Self> {
+        Self::of(open_transcript(path)?, decode)
+    }
+
+    fn of(file: fs::File, decode: Option<Decode>) -> io::Result<Self> {
+        let length = require_regular(&file)?.len();
+        Ok(Self {
+            file,
+            length,
+            decode,
+        })
+    }
+
+    /// The stored bytes from `offset` on.
+    fn stored(&self, offset: u64) -> io::Result<io::Take<&fs::File>> {
+        let mut file = &self.file;
+        file.seek(io::SeekFrom::Start(offset))?;
+        Ok(file.take(self.length.saturating_sub(offset)))
+    }
+
+    /// The history from its start.
+    fn read(&self) -> io::Result<Box<dyn Read + '_>> {
+        let stored = self.stored(0)?;
+        match self.decode {
+            Some(decode) => decode(&self.file),
+            None => Ok(Box::new(stored)),
+        }
+    }
+
+    /// Makes `copy` hold exactly this history, keeping what it has of it.
+    fn copy_to(&self, copy: &mut fs::File) -> io::Result<()> {
+        copy.rewind()?;
+        let kept = match overlap(copy, &mut self.stored(0)?)? {
+            Overlap::Same => self.length,
+            Overlap::Start(kept) => kept,
+            Overlap::Extended | Overlap::Divergent => 0,
+        };
+        copy.set_len(kept)?;
+        copy.seek(io::SeekFrom::Start(kept))?;
+        // On Linux this shares the blocks where the file system can.
+        if io::copy(&mut self.stored(kept)?, copy)? != self.length - kept {
+            return Err(io::Error::other(
+                "The conversation history changed while it was copied",
+            ));
+        }
+        copy.sync_all()
+    }
+}
+
+/// What an existing copy holds of a history.
+enum Overlap {
+    Same,
+    /// Only the start of it, this many bytes.
+    Start(u64),
+    /// All of it, and more after it.
+    Extended,
+    Divergent,
+}
+
+fn overlap(existing: &mut impl Read, history: &mut impl Read) -> io::Result<Overlap> {
+    let mut held = Vec::with_capacity(COMPARED);
+    let mut wanted = Vec::with_capacity(COMPARED);
     let mut length = 0;
     loop {
-        let count = match previous.read(&mut buffer) {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            result => result?,
-        };
-        if count == 0 {
-            return Ok(Some(length));
+        held.clear();
+        wanted.clear();
+        existing
+            .by_ref()
+            .take(COMPARED as u64)
+            .read_to_end(&mut held)?;
+        history
+            .by_ref()
+            .take(COMPARED as u64)
+            .read_to_end(&mut wanted)?;
+        let shared = held.len().min(wanted.len());
+        if held[..shared] != wanted[..shared] {
+            return Ok(Overlap::Divergent);
         }
-        let matched = count.min(bytes.len() - length);
-        let end = length + matched;
-        if bytes[length..end] != buffer[..matched] {
-            return Ok(None);
+        length += shared as u64;
+        match held.len().cmp(&wanted.len()) {
+            std::cmp::Ordering::Less => return Ok(Overlap::Start(length)),
+            std::cmp::Ordering::Greater => return Ok(Overlap::Extended),
+            // Both ended here, or neither has ended yet.
+            std::cmp::Ordering::Equal if shared < COMPARED => return Ok(Overlap::Same),
+            std::cmp::Ordering::Equal => {}
         }
-        if matched < count {
-            return Ok(accept_extension.then_some(end));
-        }
-        length = end;
     }
 }
 
@@ -253,17 +313,20 @@ enum Destination {
 
 fn destination_status(
     file: io::Result<fs::File>,
-    bytes: &[u8],
+    history: &History,
     accept_extension: bool,
 ) -> io::Result<Destination> {
     match file.and_then(|file| {
-        bounded_transcript(&file)?;
+        require_regular(&file)?;
         Ok(file)
     }) {
-        Ok(mut file) => match existing_prefix(&mut file, bytes, accept_extension)? {
-            Some(length) if length == bytes.len() => Ok(Destination::Complete(file)),
-            Some(_) => Ok(Destination::Prefix),
-            None => Err(io::Error::other(
+        Ok(mut file) => match overlap(&mut file, &mut history.read()?)? {
+            Overlap::Same => Ok(Destination::Complete(file)),
+            // A pending archive may accept an exact copy that the target has
+            // extended.
+            Overlap::Extended if accept_extension => Ok(Destination::Complete(file)),
+            Overlap::Start(_) => Ok(Destination::Prefix),
+            Overlap::Extended | Overlap::Divergent => Err(io::Error::other(
                 "Alternate account has divergent conversation history; refusing to overwrite it",
             )),
         },
@@ -278,7 +341,7 @@ enum Staging {
 }
 
 fn stage_transcript(source: PathBuf, destination: PathBuf, staging: Staging) -> io::Result<Staged> {
-    let bytes = read_transcript(&source)?;
+    let history = History::open(&source, None)?;
     let accept_extension = matches!(
         staging,
         Staging::Idle {
@@ -287,7 +350,7 @@ fn stage_transcript(source: PathBuf, destination: PathBuf, staging: Staging) -> 
         }
     );
     let complete = matches!(
-        destination_status(open_transcript(&destination), &bytes, accept_extension)?,
+        destination_status(open_transcript(&destination), &history, accept_extension)?,
         Destination::Complete(_)
     );
     let temporary = match (complete, staging) {
@@ -295,18 +358,18 @@ fn stage_transcript(source: PathBuf, destination: PathBuf, staging: Staging) -> 
         // A live provider can write during shutdown. Stage a copy when
         // possible so a final append does not need space for the full history.
         // Matching history already works on a read-only destination.
-        (true, Staging::Active) => write_stage(&destination, &bytes, false).ok(),
+        (true, Staging::Active) => write_stage(&destination, &history, false).ok(),
         (false, staging) => {
             let clean = matches!(staging, Staging::Active | Staging::Idle { clean: true, .. });
-            Some(write_stage(&destination, &bytes, clean)?)
+            Some(write_stage(&destination, &history, clean)?)
         }
     };
     Ok(Staged {
         source,
+        decode: None,
         // A complete destination on a pending retry may hold newer work.
         // If it changes format before commit, never recreate an older copy.
-        verification_reader: (complete && accept_extension)
-            .then_some(read_transcript as TranscriptReader),
+        verify_only: complete && accept_extension,
         destination,
         accept_extension,
         temporary,
@@ -318,18 +381,19 @@ fn stage_transcript(source: PathBuf, destination: PathBuf, staging: Staging) -> 
 fn verify_existing_transcript(
     source: PathBuf,
     destination: PathBuf,
-    read_source: TranscriptReader,
+    decode: Decode,
 ) -> io::Result<Staged> {
-    let bytes = read_source(&source)?;
+    let history = History::open(&source, Some(decode))?;
     if !matches!(
-        destination_status(open_transcript(&destination), &bytes, true)?,
+        destination_status(open_transcript(&destination), &history, true)?,
         Destination::Complete(_)
     ) {
         return Err(changed_verification_target());
     }
     Ok(Staged {
         source,
-        verification_reader: Some(read_source),
+        decode: Some(decode),
+        verify_only: true,
         destination,
         accept_extension: true,
         temporary: None,
@@ -341,10 +405,9 @@ fn changed_verification_target() -> io::Error {
     io::Error::other("The target transcript changed before it could be verified")
 }
 
-fn write_stage(destination: &Path, bytes: &[u8], clean: bool) -> io::Result<Temporary> {
+fn write_stage(destination: &Path, history: &History, clean: bool) -> io::Result<Temporary> {
     let (temporary, _, mut file) = prepare_copy(destination, clean)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
+    history.copy_to(&mut file)?;
     Ok(temporary)
 }
 
@@ -455,17 +518,17 @@ fn commit_transcript(
     staged: &mut Staged,
     sync_directory: impl FnOnce(&fs_safety::Root) -> io::Result<()>,
 ) -> io::Result<Publication> {
-    let bytes = staged.verification_reader.unwrap_or(read_transcript)(&staged.source)?;
+    let history = History::open(&staged.source, staged.decode)?;
     if let Destination::Complete(file) = destination_status(
         open_transcript(&staged.destination),
-        &bytes,
+        &history,
         staged.accept_extension,
     )? {
         staged.publish_sidecar()?;
         let parent = open_read_parent(&staged.destination)?;
         return sync_existing(file, &parent, &staged.destination, sync_directory);
     }
-    if staged.verification_reader.is_some() {
+    if staged.verify_only {
         return Err(changed_verification_target());
     }
     // If identical history could not be staged, a final append needs a
@@ -481,10 +544,9 @@ fn commit_transcript(
             if !metadata.is_file()
                 || identity(&metadata) != temporary.identity
                 || metadata.nlink() != 1
-                || metadata.len() > MAX_TRANSCRIPT
             {
                 return Err(io::Error::other(
-                    "The staged history is no longer a bounded regular file",
+                    "The staged history is no longer a regular file",
                 ));
             }
             (parent, file)
@@ -497,22 +559,12 @@ fn commit_transcript(
     };
     // Reuse a matching prefix on the held descriptor. A shortened or rewritten
     // source replaces the staged bytes on that same descriptor.
-    let written = match existing_prefix(&mut file, &bytes, false)? {
-        Some(written) => written,
-        None => {
-            file.set_len(0)?;
-            file.rewind()?;
-            0
-        }
-    };
-    file.write_all(&bytes[written..])?;
-    file.sync_all()?;
+    history.copy_to(&mut file)?;
     staged.publish_sidecar()?;
     let publication = publish(
         staged.temporary.as_ref().unwrap(),
         &parent,
         &staged.destination,
-        &bytes,
         staged.accept_extension,
         sync_directory,
     )?;
@@ -524,13 +576,15 @@ fn publish(
     temporary: &Temporary,
     parent: &fs_safety::Root,
     destination: &Path,
-    bytes: &[u8],
     accept_extension: bool,
     sync_directory: impl FnOnce(&fs_safety::Root) -> io::Result<()>,
 ) -> io::Result<Publication> {
     let name = destination
         .file_name()
         .ok_or_else(|| io::Error::other("Missing transcript name"))?;
+    let staged = fs_safety::open_beneath(parent, Path::new(temporary.name()))
+        .map_err(io::Error::other)
+        .and_then(|file| History::of(file, None))?;
     // Check the destination through the same directory as the rename. A
     // concurrent writer may have changed it while the staged copy was synced.
     let existing = fs_safety::open_beneath(parent, Path::new(name)).map_err(|error| {
@@ -540,7 +594,7 @@ fn publish(
             io::Error::other(error)
         }
     });
-    let rename = match destination_status(existing, bytes, accept_extension)? {
+    let rename = match destination_status(existing, &staged, accept_extension)? {
         Destination::Complete(file) => {
             return sync_existing(file, parent, destination, sync_directory);
         }
@@ -608,6 +662,12 @@ mod tests {
 
     fn stage_at(source: &Path, destination: &Path) -> io::Result<Staged> {
         stage_transcript(source.to_owned(), destination.to_owned(), Staging::Active)
+    }
+
+    fn history(bytes: &[u8]) -> History {
+        let mut file = tempfile::tempfile().unwrap();
+        io::Write::write_all(&mut file, bytes).unwrap();
+        History::of(file, None).unwrap()
     }
 
     fn copy_transcript(source: &Path, destination: &Path) -> io::Result<()> {
@@ -710,7 +770,7 @@ mod tests {
     }
 
     #[test]
-    fn existing_history_comparison_refuses_fifo_directory_and_oversized_files() {
+    fn existing_history_comparison_refuses_a_fifo_and_a_directory() {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
 
@@ -718,22 +778,16 @@ mod tests {
         let source = directory.path().join("source.jsonl");
         let target = directory.path().join("target.jsonl");
         let fifo = directory.path().join("fifo.jsonl");
-        let oversized = directory.path().join("oversized.jsonl");
         fs::write(&source, b"source\n").unwrap();
         fs::write(&target, b"retained\n").unwrap();
         let name = CString::new(fifo.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-        fs::File::create(&oversized)
-            .unwrap()
-            .set_len(MAX_TRANSCRIPT + 1)
-            .unwrap();
-        for rejected in [fifo.as_path(), directory.path(), oversized.as_path()] {
+        for rejected in [fifo.as_path(), directory.path()] {
             assert!(stage_at(&source, rejected).is_err());
             assert!(stage_at(rejected, &target).is_err());
         }
         assert_eq!(fs::read(&target).unwrap(), b"retained\n");
         assert_eq!(fs::read(&source).unwrap(), b"source\n");
-        assert_eq!(fs::metadata(&oversized).unwrap().len(), MAX_TRANSCRIPT + 1);
     }
 
     #[test]
@@ -822,30 +876,29 @@ mod tests {
     }
 
     #[test]
-    fn source_growth_beyond_limit_leaves_previous_history_and_removes_stage() {
-        let directory = tempfile::tempdir().unwrap();
-        let source = directory.path().join("source.jsonl");
-        let target = directory.path().join("target.jsonl");
-        fs::write(&source, b"one\ntwo\n").unwrap();
-        fs::write(&target, b"one\n").unwrap();
-        let staged = stage_at(&source, &target).unwrap();
-        let temporary = staged.temporary.as_ref().unwrap().path.clone();
-        fs::File::options()
-            .write(true)
-            .open(&source)
-            .unwrap()
-            .set_len(MAX_TRANSCRIPT + 1)
-            .unwrap();
-
-        assert!(
-            staged
-                .commit(&open_directory(directory.path()).unwrap())
-                .unwrap_err()
-                .contains("bounded regular file")
-        );
-        assert_eq!(fs::metadata(&source).unwrap().len(), MAX_TRANSCRIPT + 1);
-        assert_eq!(fs::read(&target).unwrap(), b"one\n");
-        assert!(!temporary.exists());
+    fn overlap_compares_across_and_exactly_at_the_ends_of_pieces() {
+        let long: Vec<u8> = (0..3 * COMPARED).map(|at| (at / 251) as u8).collect();
+        for length in [0, 1, COMPARED - 1, COMPARED, COMPARED + 1, 2 * COMPARED] {
+            let start = &long[..length];
+            assert!(matches!(
+                overlap(&mut &*start, &mut &*start).unwrap(),
+                Overlap::Same
+            ));
+            assert!(matches!(
+                overlap(&mut &*start, &mut &*long).unwrap(),
+                Overlap::Start(held) if held == length as u64
+            ));
+            assert!(matches!(
+                overlap(&mut &*long, &mut &*start).unwrap(),
+                Overlap::Extended
+            ));
+        }
+        let mut other = long.clone();
+        *other.last_mut().unwrap() ^= 1;
+        assert!(matches!(
+            overlap(&mut &*other, &mut &*long).unwrap(),
+            Overlap::Divergent
+        ));
     }
 
     #[test]
@@ -882,10 +935,10 @@ mod tests {
         let target = directory.path().join("target.jsonl");
         let bytes = b"original history\n";
         assert!(matches!(
-            destination_status(open_transcript(&target), bytes, false).unwrap(),
+            destination_status(open_transcript(&target), &history(bytes), false).unwrap(),
             Destination::Missing
         ));
-        let temporary = write_stage(&target, bytes, false).unwrap();
+        let temporary = write_stage(&target, &history(bytes), false).unwrap();
         let parent = temporary.parent().unwrap();
 
         fs::write(&target, b"another writer\n").unwrap();
@@ -893,7 +946,6 @@ mod tests {
             &temporary,
             &parent,
             &target,
-            bytes,
             true,
             fs_safety::sync_directory,
         ) else {
@@ -910,7 +962,6 @@ mod tests {
                 &temporary,
                 &parent,
                 &target,
-                bytes,
                 true,
                 fs_safety::sync_directory,
             )
@@ -1042,12 +1093,12 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let target = directory.path().join("target.jsonl");
         let bytes = b"history\n";
-        let temporary = write_stage(&target, bytes, false).unwrap();
+        let temporary = write_stage(&target, &history(bytes), false).unwrap();
         let parent = temporary.parent().unwrap();
         fs::write(&target, bytes).unwrap();
         let published = identity(&fs::metadata(&target).unwrap());
 
-        let outcome = publish(&temporary, &parent, &target, bytes, false, |_| {
+        let outcome = publish(&temporary, &parent, &target, false, |_| {
             Err(io::Error::other("injected directory sync failure"))
         })
         .unwrap();

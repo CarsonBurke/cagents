@@ -9,7 +9,7 @@ use std::{
 };
 use uuid::Uuid;
 
-use super::super::{MAX_TRANSCRIPT, bounded_transcript, open_transcript};
+use super::super::{open_transcript, require_regular};
 
 const COMPRESSED: &str = ".zst";
 const STATE_DB: &str = "state_5.sqlite";
@@ -67,7 +67,7 @@ enum HistoryMode {
 
 pub(super) fn check_metadata(path: &Path, id: Uuid) -> Result<(), String> {
     let file = open_transcript(path).map_err(|error| error.to_string())?;
-    bounded_transcript(&file).map_err(|error| error.to_string())?;
+    require_regular(&file).map_err(|error| error.to_string())?;
     if path.extension().is_some_and(|ext| ext == "zst") {
         read_metadata(decoder(file).map_err(|error| error.to_string())?, id)
     } else {
@@ -75,25 +75,15 @@ pub(super) fn check_metadata(path: &Path, id: Uuid) -> Result<(), String> {
     }
 }
 
-fn decoder(file: fs::File) -> io::Result<impl io::Read> {
+fn decoder<R: io::Read>(file: R) -> io::Result<impl io::Read> {
     let mut decoder = zstd::Decoder::new(file)?;
     decoder.window_log_max(27)?;
     Ok(decoder)
 }
 
-pub(super) fn read_compressed_transcript(path: &Path) -> io::Result<Vec<u8>> {
-    let file = open_transcript(path)?;
-    bounded_transcript(&file)?;
-    let mut bytes = Vec::new();
-    decoder(file)?
-        .take(MAX_TRANSCRIPT + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_TRANSCRIPT {
-        return Err(io::Error::other(
-            "Decoded transcript exceeds the account-switch limit",
-        ));
-    }
-    Ok(bytes)
+/// Reads a compressed rollout from its start.
+pub(super) fn decoded(file: &fs::File) -> io::Result<Box<dyn io::Read + '_>> {
+    Ok(Box::new(decoder(file)?))
 }
 
 fn read_metadata(reader: impl io::Read, id: Uuid) -> Result<(), String> {
@@ -197,7 +187,7 @@ fn configured_index_home(config: &Path) -> Result<Option<PathBuf>, String> {
     };
     // Managed homes can share this user-authored configuration.
     let mut file = open_transcript(&path).map_err(|error| error.to_string())?;
-    bounded_transcript(&file).map_err(|error| error.to_string())?;
+    require_regular(&file).map_err(|error| error.to_string())?;
     let bytes = crate::fs_safety::read_bounded(&mut file, METADATA_LIMIT)
         .map_err(|error| error.to_string())?;
     if bytes.len() as u64 > METADATA_LIMIT {

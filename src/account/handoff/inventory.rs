@@ -209,7 +209,7 @@ impl Inventory {
                     verify_existing_transcript(
                         source,
                         destination,
-                        codex::read_compressed_transcript,
+                        codex::decoded,
                     )
                 }
                 .map_err(|error| {
