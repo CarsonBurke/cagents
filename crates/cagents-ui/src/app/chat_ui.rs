@@ -143,6 +143,7 @@ use cagents_ui_transcript::chat_ui::{
 };
 use draft_images::TrayPlace;
 mod ask_about_lines;
+mod ask_about_pull_request;
 mod asked_steps;
 mod attachment_inserts;
 mod auth_recovery;

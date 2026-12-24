@@ -108,13 +108,29 @@ pub struct Draft {
     pub destination: Destination,
     pub body: String,
 }
+/// Which of the [`Drafts`] a write to GitHub carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Sent {
+    Composer,
+    Summary,
+    Comment,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Drafts {
     pub composer: Option<Draft>,
     pub summary: String,
     pub event: crate::github::ReviewEvent,
+    /// Why it isn't known whether a write reached GitHub. Saved before each
+    /// write that carries a draft, until GitHub answers it.
     #[serde(default)]
     pub unknown: Option<String>,
+    /// The draft the write in `unknown` carried, if it did and is known.
+    #[serde(default)]
+    pub sent: Option<Sent>,
+    /// What is written in the comment box beneath the description.
+    #[serde(default)]
+    pub comment: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +185,7 @@ impl Snapshot {
         self.key.validate().map_err(|error| error.to_string())?;
         if self.drafts.as_ref().is_some_and(|drafts| {
             drafts.summary.len() > 65536
+                || drafts.comment.len() > 65536
                 || drafts
                     .unknown
                     .as_ref()
@@ -541,6 +558,24 @@ mod tests {
         snapshot.selected = Some(RepoPath::parse("missing.rs").unwrap());
         assert!(store.save(&snapshot, &WriteOrder::fixture(2)).is_err());
     }
+
+    #[test]
+    fn a_comment_is_limited_as_the_other_drafts_are() {
+        let mut snapshot = fixture();
+        let mut commented = |length: usize| {
+            snapshot.drafts = Some(Drafts {
+                composer: None,
+                summary: String::new(),
+                event: crate::github::ReviewEvent::Comment,
+                unknown: None,
+                sent: None,
+                comment: "a".repeat(length),
+            });
+            snapshot.validate()
+        };
+        assert!(commented(65536).is_ok());
+        assert!(commented(65537).is_err());
+    }
 }
 
 /// Ceditor's bounded, atomic review.json lane. A private advisory lock
@@ -746,6 +781,8 @@ mod draft_durability_tests {
             summary: "Keep my draft".into(),
             event: crate::github::ReviewEvent::Comment,
             unknown: Some("unresolved receipt".into()),
+            sent: None,
+            comment: String::new(),
         });
         draft.drafts_changed = true;
         store.save(&draft, &cache::WriteOrder::fixture(1)).unwrap();
@@ -781,6 +818,8 @@ pub fn assert_draft_protection(store: &dyn Store) {
             summary: body.into(),
             event: crate::github::ReviewEvent::Comment,
             unknown: Some("unresolved receipt".into()),
+            sent: None,
+            comment: String::new(),
         });
         snapshot.drafts_changed = true;
         snapshot.drafts_owner = Some(owner.into());

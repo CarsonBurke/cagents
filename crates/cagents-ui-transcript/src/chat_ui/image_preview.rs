@@ -14,7 +14,7 @@ use std::path::Path;
 use url::Url;
 
 /// The tallest an image is drawn in a conversation.
-pub const MAX_HEIGHT: f32 = 360.0;
+pub const MAX_HEIGHT: f32 = super::picture_grid::TALLEST;
 
 /// How an image's destination is reached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

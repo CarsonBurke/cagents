@@ -45,6 +45,15 @@ pub enum Action {
     ConfirmDiscard,
     CancelDiscard,
     Summary(text_editor::Action),
+    /// Writes in the comment box beneath the description.
+    CommentBox(text_editor::Action),
+    /// Posts what is in the comment box on the pull request itself.
+    PostComment,
+    /// Hands what is in the comment box to an agent's chat, unsent.
+    AskAgent,
+    /// [`Self::AskAgent`] is answered: this text of the box is in a chat now,
+    /// or none of it is.
+    HandedOver(Option<String>),
     Event(ReviewEvent),
     /// Shows or hides the review submission popover.
     ToggleReview,
@@ -60,7 +69,11 @@ pub enum Action {
         generation: u64,
         outcome: Outcome,
     },
-    AcknowledgeUnknown,
+    /// The person looked for the write GitHub never answered, and whether it
+    /// is there.
+    Settle {
+        arrived: bool,
+    },
     OpenLink(String),
 }
 
@@ -122,6 +135,10 @@ impl From<&Mutation> for Write {
         const POSTED: &str = "Comment posted to GitHub.";
         const ADDED: &str = "Added to your pending review.";
         let (sending, applied) = match mutation {
+            Mutation::OnPullRequest { .. } => (
+                "Your comment is still being sent. Try again once it's posted.",
+                POSTED,
+            ),
             Mutation::Comment { single: true, .. } | Mutation::FileComment { single: true, .. } => {
                 (
                     "Your comment is still being sent. Try again once it's posted.",
@@ -174,12 +191,10 @@ impl From<&Mutation> for Write {
     }
 }
 
-/// The button that settles a write GitHub never answered.
-const CHECKED_GITHUB: &str = "I checked GitHub; continue";
 // What something else has to wait for. Each of these is also said away from
 // the review, whose files can be hidden, and the button it names with them.
-/// Waits for [`CHECKED_GITHUB`].
-const UNCONFIRMED: &str = "GitHub didn't confirm your last review change. Check it there, then press “I checked GitHub; continue” above the review's files. If they're hidden, press Show review files first.";
+/// Waits for [`Action::Settle`].
+const UNCONFIRMED: &str = "GitHub didn't confirm your last review change. Look for it there, then answer the question above the review's files. If they're hidden, press Show review files first.";
 /// Waits for a draft that couldn't be saved. Trying again doesn't always
 /// help, and the reason, which is beside the button, says what does.
 const UNSAVED: &str = "Your review draft couldn't be saved. The reason and Retry saving draft are above the review's files. If they're hidden, press Show review files first.";
@@ -202,6 +217,12 @@ pub(super) struct DiscussionState {
     /// Why GitHub refused the last submission, shown inside the popover.
     submit_error: Option<String>,
     summary: text_editor::Content<cosmic::Renderer>,
+    /// The comment box beneath the description.
+    comment: text_editor::Content<cosmic::Renderer>,
+    /// Why the comment box's last comment wasn't posted.
+    comment_error: Option<String>,
+    /// What is in the comment box is on its way to a chat.
+    asking: bool,
     event: ReviewEvent,
     confirmation: Option<(
         Authority,
@@ -210,7 +231,11 @@ pub(super) struct DiscussionState {
     )>,
     busy: bool,
     submitting: bool,
-    saving_composer: bool,
+    /// The draft the write in flight, or the last one, carries.
+    sent: Option<cache::Sent>,
+    /// The version of the drafts that is saved as being sent while the write
+    /// is in flight.
+    receipt: Option<String>,
     discarding: bool,
     /// The open discard confirmation was reached from the composer.
     discard_from_composer: bool,
@@ -238,11 +263,15 @@ impl Default for DiscussionState {
             discard_confirmation: None,
             submit_error: None,
             summary: text_editor::Content::new(),
+            comment: text_editor::Content::new(),
+            comment_error: None,
+            asking: false,
             event: ReviewEvent::Comment,
             confirmation: None,
             busy: false,
             submitting: false,
-            saving_composer: false,
+            sent: None,
+            receipt: None,
             discarding: false,
             discard_from_composer: false,
             write: Write::default(),
@@ -261,6 +290,7 @@ impl DiscussionState {
         Self {
             composer: self.composer.take(),
             summary: std::mem::take(&mut self.summary),
+            comment: std::mem::take(&mut self.comment),
             event: self.event,
             review_open: self.review_open,
             drafts_saved: self.drafts_saved,
@@ -287,8 +317,15 @@ impl DiscussionState {
         self.conversation.is_some()
     }
 
+    /// Whether a draft is saved as being sent, or is about to be.
+    pub(super) fn has_receipt(&self) -> bool {
+        self.receipt.is_some()
+    }
+
     pub(super) fn has_local_work(&self) -> bool {
-        self.composer.is_some() || !self.summary.text().is_empty()
+        self.composer.is_some()
+            || !self.summary.text().is_empty()
+            || !self.comment.text().is_empty()
     }
 
     /// Whether there is anything a save of the draft would keep.
@@ -331,6 +368,8 @@ impl State {
             summary: self.discussion.summary.text(),
             event: self.discussion.event,
             unknown: self.discussion.unknown.clone(),
+            sent: self.discussion.unknown.as_ref().and(self.discussion.sent),
+            comment: self.discussion.comment.text(),
         })
     }
     pub(super) fn restore_drafts(
@@ -346,8 +385,10 @@ impl State {
             return;
         };
         self.discussion.summary = text_editor::Content::with_text(&drafts.summary);
+        self.discussion.comment = text_editor::Content::with_text(&drafts.comment);
         self.discussion.event = drafts.event;
         self.discussion.unknown = drafts.unknown;
+        self.discussion.sent = drafts.sent;
         self.discussion.composer = drafts.composer.map(|draft| Composer {
             authority: Authority {
                 target,
@@ -530,8 +571,34 @@ impl State {
         self.discussion_write_blocker().is_none()
     }
 
+    /// Whether `draft` stays as it is: a write is on its way, or this is what
+    /// the last one carried and nobody knows yet whether GitHub has it.
+    fn holds(&self, draft: cache::Sent) -> bool {
+        self.discussion.busy
+            || (self.discussion.unknown.is_some() && self.discussion.sent == Some(draft))
+    }
+
     fn can_discard_draft(&self) -> bool {
         !self.discussion.busy && self.discussion.unknown.is_none()
+    }
+
+    /// What to save before a draft goes to GitHub, and where: the drafts as
+    /// they are, with the one being sent waiting for an answer. Whoever reads
+    /// it before GitHub's answer replaces it, in another window or after this
+    /// one died, can't send the draft again unwarned. A review too large to be
+    /// saved leaves no draft for them to read.
+    fn receipt(&self) -> Option<(Arc<dyn cache::Store>, cache::Snapshot)> {
+        if self.files.len() > cache::MAX_CACHED_FILES {
+            return None;
+        }
+        let cache = self.cache.clone()?;
+        let mut snapshot = self.snapshot()?;
+        let drafts = snapshot.drafts.as_mut()?;
+        drafts.unknown = Some("GitHub hadn't answered yet.".into());
+        drafts.sent = self.discussion.sent;
+        snapshot.drafts_changed = true;
+        snapshot.drafts_version = Some(uuid::Uuid::new_v4().to_string());
+        Some((cache, snapshot))
     }
 
     fn send_discussion(&mut self, authority: Authority, mutation: Mutation) -> ActionTask {
@@ -541,13 +608,23 @@ impl State {
         self.force_conversation = true;
         self.discussion.busy = true;
         self.discussion.submitting = matches!(mutation, Mutation::Submit { .. });
-        self.discussion.saving_composer = matches!(
-            mutation,
+        self.discussion.sent = match &mutation {
+            Mutation::OnPullRequest { .. } => Some(cache::Sent::Comment),
             Mutation::Comment { .. }
-                | Mutation::FileComment { .. }
-                | Mutation::Reply { .. }
-                | Mutation::Edit { .. }
-        );
+            | Mutation::FileComment { .. }
+            | Mutation::Reply { .. }
+            | Mutation::Edit { .. } => Some(cache::Sent::Composer),
+            // An approval needs no summary.
+            Mutation::Submit { request, .. } => {
+                (!request.body.trim().is_empty()).then_some(cache::Sent::Summary)
+            }
+            Mutation::Delete { .. } | Mutation::Discard { .. } | Mutation::Resolve { .. } => None,
+        };
+        let receipt = self.discussion.sent.and_then(|_| self.receipt());
+        if let Some((_, snapshot)) = &receipt {
+            self.discussion.receipt = snapshot.drafts_version.clone();
+            self.next_cache_order();
+        }
         self.discussion.discarding = matches!(mutation, Mutation::Discard { .. });
         self.discussion.write = Write::from(&mutation);
         // A load started before this write must not install an older pending count.
@@ -563,6 +640,14 @@ impl State {
         ActionTask::perform(
             async move {
                 let outcome = tokio::task::spawn_blocking(move || {
+                    // Ordered here, not when it was pressed: this window
+                    // saves nothing else meanwhile.
+                    if let Some((cache, snapshot)) = receipt
+                        && let Err(error) = cache::WriteOrder::capture()
+                            .and_then(|order| cache.save(&snapshot, &order))
+                    {
+                        return Outcome::Unsent(error);
+                    }
                     discussion::execute(
                         api.as_ref(),
                         git.as_ref(),
@@ -583,7 +668,7 @@ impl State {
     }
 
     pub(super) fn update_discussion(&mut self, action: Action) -> ActionTask {
-        let text_edit = matches!(&action, Action::Composer(action) | Action::Summary(action) if action.is_edit());
+        let text_edit = matches!(&action, Action::Composer(action) | Action::Summary(action) | Action::CommentBox(action) if action.is_edit());
         self.discussion.revision = self.discussion.revision.wrapping_add(1);
         if matches!(
             &action,
@@ -593,7 +678,7 @@ impl State {
                 | Action::Reply(_)
                 | Action::Edit(_)
                 | Action::Reanchor
-                | Action::AcknowledgeUnknown
+                | Action::Settle { .. }
         ) {
             self.discussion.composer_revision = self.discussion.composer_revision.wrapping_add(1);
         }
@@ -601,8 +686,9 @@ impl State {
             || matches!(
                 &action,
                 Action::Cancel
+                    | Action::HandedOver(_)
                     | Action::Finished { .. }
-                    | Action::AcknowledgeUnknown
+                    | Action::Settle { .. }
                     | Action::Event(_)
                     | Action::Begin(_)
                     | Action::BeginFile(_)
@@ -682,15 +768,23 @@ impl State {
                 }
                 self.discussion.busy = false;
                 self.discussion.confirmation = None;
+                if let Some(saved) = self.discussion.receipt.take()
+                    && !matches!(outcome, Outcome::Unsent(_))
+                {
+                    self.discussion.cache_version = Some(saved);
+                }
                 match outcome {
                     Outcome::Applied => {
-                        if self.discussion.saving_composer {
+                        if self.discussion.sent == Some(cache::Sent::Composer) {
                             self.discussion.composer = None;
                         }
                         // Discarding is a detour, wherever it started; the
                         // composer it leads back to is under the popover.
                         if self.discussion.discarding {
                             self.discussion.review_open = false;
+                        }
+                        if self.discussion.sent == Some(cache::Sent::Comment) {
+                            self.discussion.comment = text_editor::Content::new();
                         }
                         self.notice = Some(if self.discussion.submitting {
                             self.discussion.summary = text_editor::Content::new();
@@ -707,8 +801,17 @@ impl State {
                         self.discussion.submit_error =
                             Some(format!("GitHub didn’t accept the review. {message}"))
                     }
+                    Outcome::Unsent(message) if self.discussion.submitting => {
+                        self.discussion.submit_error = Some(format!("Not sent. {message}"))
+                    }
+                    // Beside what was written, which is still there.
+                    Outcome::Refused(message) | Outcome::Unsent(message)
+                        if self.discussion.sent == Some(cache::Sent::Comment) =>
+                    {
+                        self.discussion.comment_error = Some(format!("Not posted. {message}"))
+                    }
                     // Out from under the popover, where its notice shows.
-                    Outcome::Refused(message) => {
+                    Outcome::Refused(message) | Outcome::Unsent(message) => {
                         if self.discussion.discarding {
                             self.discussion.review_open = false;
                         }
@@ -733,9 +836,19 @@ impl State {
                 self.refreshing = false;
                 self.load_started = None;
             }
-            Action::AcknowledgeUnknown if !self.discussion.busy => {
+            Action::Settle { arrived } if !self.discussion.busy => {
                 self.discussion.unknown = None;
-                self.discussion.composer = None;
+                // Only the draft that was sent can be on GitHub.
+                match self.discussion.sent.take().filter(|_| arrived) {
+                    Some(cache::Sent::Composer) => self.discussion.composer = None,
+                    Some(cache::Sent::Summary) => {
+                        self.discussion.summary = text_editor::Content::new();
+                    }
+                    Some(cache::Sent::Comment) => {
+                        self.discussion.comment = text_editor::Content::new();
+                    }
+                    None => {}
+                }
                 self.discussion.confirmation = None;
                 return self.refresh();
             }
@@ -784,7 +897,7 @@ impl State {
             // Drafting is local until it is saved, so a background refresh
             // must not swallow keystrokes. Only an in-flight write, whose
             // completion replaces the draft, holds them back.
-            Action::Composer(action) if !self.discussion.busy => {
+            Action::Composer(action) if !self.holds(cache::Sent::Composer) => {
                 if let Some(composer) = &mut self.discussion.composer {
                     composer.content.perform(action);
                 }
@@ -800,8 +913,32 @@ impl State {
                     }
                 }
             }
-            Action::Summary(action) if !self.discussion.busy => {
+            Action::Summary(action) if !self.holds(cache::Sent::Summary) => {
                 self.discussion.summary.perform(action)
+            }
+            Action::CommentBox(action) if self.can_write_comment() => {
+                self.discussion.comment.perform(action)
+            }
+            Action::AskAgent => {
+                if !self.discussion.asking
+                    && !self.holds(cache::Sent::Comment)
+                    && let Some(target) = &self.target
+                {
+                    self.discussion.asking = true;
+                    self.effects.push(Effect::AskAgent(AgentAsk {
+                        target: target.clone(),
+                        text: self.discussion.comment.text(),
+                    }));
+                }
+            }
+            // What was written since stays.
+            Action::HandedOver(text) => {
+                self.discussion.asking = false;
+                if !self.holds(cache::Sent::Comment) && text == Some(self.discussion.comment.text())
+                {
+                    self.discussion.comment = text_editor::Content::new();
+                    self.discussion.comment_error = None;
+                }
             }
             // Discarding a draft sends nothing, so a refresh does not hold it.
             // A write whose outcome was lost does: the draft is what the
@@ -955,7 +1092,21 @@ impl State {
                     fences: crate::code_fence::Fences::default(),
                 });
             }
-            Action::Composer(_) | Action::Preview | Action::Summary(_) | Action::Cancel => {}
+            Action::Composer(_)
+            | Action::Preview
+            | Action::Summary(_)
+            | Action::CommentBox(_)
+            | Action::Cancel => {}
+            Action::PostComment => {
+                let body = self.discussion.comment.text();
+                if body.trim().is_empty() {
+                    return ActionTask::none();
+                }
+                if let Some(authority) = self.authority() {
+                    self.discussion.comment_error = None;
+                    return self.send_discussion(authority, Mutation::OnPullRequest { body });
+                }
+            }
             Action::Event(event) => {
                 self.discussion.event = event;
                 self.discussion.confirmation = None;
@@ -1143,7 +1294,11 @@ impl State {
                         authority.context.pending.as_ref(),
                     ) {
                         Ok(comments) => comments,
-                        Err(Outcome::Refused(message) | Outcome::Unknown(message)) => {
+                        Err(
+                            Outcome::Refused(message)
+                            | Outcome::Unsent(message)
+                            | Outcome::Unknown(message),
+                        ) => {
                             self.notice = Some(message);
                             return self.reload_keeping_notice();
                         }
@@ -1161,13 +1316,84 @@ impl State {
                     return self.send_discussion(authority, Mutation::Submit { request, comments });
                 }
             }
-            Action::AcknowledgeUnknown
+            Action::Settle { .. }
             | Action::ToggleReview
             | Action::CloseReview
             | Action::DismissReview(_)
             | Action::CancelSubmit => {}
         }
         ActionTask::none()
+    }
+
+    /// Whether what the person wrote about `target` is still to go to an
+    /// agent: the page shows it, and asked for that since.
+    pub fn is_asking(&self, target: &ReviewTarget) -> bool {
+        self.discussion.asking
+            && self.target.as_ref().is_some_and(|shown| {
+                shown.repository == target.repository
+                    && shown.pull_request.number == target.pull_request.number
+            })
+    }
+
+    /// Whether the comment box takes text: not while what is in it is, or may
+    /// have been, posted, nor before the text kept from last time is back in it.
+    fn can_write_comment(&self) -> bool {
+        self.load == LoadState::Ready && !self.holds(cache::Sent::Comment)
+    }
+
+    /// One place to answer the pull request from, whether GitHub or an agent
+    /// is to have what is written.
+    pub(super) fn comment_box(&self) -> Option<Element<'_, super::Action>> {
+        let target = self.target.as_ref()?;
+        let mut editor = crate::ui_controls::field::editor("Comment", &self.discussion.comment)
+            .placeholder("Write a comment, or what an agent should do")
+            .height(COMMENT_BOX_HEIGHT);
+        if self.can_write_comment() {
+            editor = editor.on_action(Action::CommentBox);
+        }
+        let written = !self.discussion.comment.text().trim().is_empty();
+        let post = crate::ui_controls::button::secondary("Comment on GitHub")
+            .instead(
+                "Posting…",
+                self.discussion.busy && self.discussion.sent == Some(cache::Sent::Comment),
+            )
+            .on_press_maybe(
+                (written && self.can_mutate_discussion()).then_some(Action::PostComment),
+            );
+        let post = match &self.context {
+            Some(context) if self.can_mutate_discussion() => crate::interaction::tooltip(
+                post,
+                format!(
+                    "Posts to {}/{} #{} as {}",
+                    target.repository.owner,
+                    target.repository.name,
+                    target.pull_request.number,
+                    context.viewer
+                ),
+            ),
+            _ => self.read_only_reason(post),
+        };
+        let ask = crate::interaction::tooltip(
+            crate::ui_controls::button::secondary("Ask an agent")
+                .instead("Opening…", self.discussion.asking)
+                .on_press_maybe(
+                    (!self.holds(cache::Sent::Comment) && !self.discussion.asking)
+                        .then_some(Action::AskAgent),
+                ),
+            "Puts this in a chat, where you send it",
+        );
+        let mut rows = widget::column::with_capacity(3)
+            .push(editor)
+            .spacing(space::S);
+        if let Some(error) = &self.discussion.comment_error {
+            rows = rows.push(
+                design::caption(error.as_str())
+                    .class(cosmic::theme::Text::Custom(design::warning_text))
+                    .wrapping(iced::widget::text::Wrapping::Word),
+            );
+        }
+        let element: Element<'_, Action> = rows.push(popup_actions(ask, post)).into();
+        Some(element.map(|action| self.review_action(action)))
     }
 
     /// GitHub accepts no new comment into a pending review of an older head.
@@ -1350,10 +1576,10 @@ impl State {
                     rows.push(design::caption("GitHub allows comments on your own pull request, but not approval or requests for changes.").into());
                 }
                 let mut editor = text_editor::TextEditor::new(&self.discussion.summary)
-                    .placeholder("Leave a comment on the pull request (optional)")
+                    .placeholder("Write a review summary (optional)")
                     .padding(space::M)
                     .height(96);
-                if !self.discussion.busy {
+                if !self.holds(cache::Sent::Summary) {
                     editor = editor.on_action(Action::Summary);
                 }
                 rows.push(editor.into());
@@ -1399,7 +1625,7 @@ impl State {
                     if let Some(composer) = &self.discussion.composer {
                         let mut editor =
                             text_editor::TextEditor::new(&composer.content).height(100);
-                        if !self.discussion.busy {
+                        if !self.holds(cache::Sent::Composer) {
                             editor = editor.on_action(Action::Composer);
                         }
                         rows.push(editor.into());
@@ -1600,18 +1826,43 @@ impl State {
     /// pane's notices rather than inside a surface that may be closed.
     pub(super) fn discussion_notice(&self, modal_open: bool) -> Option<Element<'_, super::Action>> {
         let message = self.discussion.unknown.as_ref()?;
+        let what = match self.discussion.sent {
+            Some(cache::Sent::Comment) => "Your comment may have been posted. Is it on GitHub?",
+            Some(cache::Sent::Composer) => {
+                "Your review comment may have been posted. Is it on GitHub?"
+            }
+            Some(cache::Sent::Summary) => "Your review may have been submitted. Is it on GitHub?",
+            None => "Your last review change may have reached GitHub. Check there, then continue.",
+        };
+        // What isn't there stays here, to be sent again.
+        let answers: &[(&str, bool)] = match self.discussion.sent {
+            Some(_) => &[("It's there", true), ("It isn't there", false)],
+            None => &[("I checked GitHub; continue", true)],
+        };
+        let on_github = self.target.as_ref().map(|target| {
+            crate::ui_controls::button::quiet("Open on GitHub").on_press_maybe(
+                (!modal_open)
+                    .then(|| Action::OpenLink(target.pull_request.url.as_str().to_owned())),
+            )
+        });
         let element: Element<'_, Action> = widget::column::with_children(vec![
-            design::caption(format!(
-                "GitHub may have received the last review change. Check the discussion before continuing. {message}"
-            ))
-            .class(cosmic::theme::Text::Custom(design::warning_text))
-            .wrapping(iced::widget::text::Wrapping::Word)
-            .width(Length::Fill)
-            .into(),
-            crate::ui_controls::button::quiet(CHECKED_GITHUB)
-                .on_press_maybe(
-                    (!modal_open && !self.discussion.busy).then_some(Action::AcknowledgeUnknown),
-                )
+            design::caption(format!("{what}\n{message}"))
+                .class(cosmic::theme::Text::Custom(design::warning_text))
+                .wrapping(iced::widget::text::Wrapping::Word)
+                .width(Length::Fill)
+                .into(),
+            widget::row::with_capacity(3)
+                .push_maybe(on_github)
+                .extend(answers.iter().map(|(label, arrived)| {
+                    crate::ui_controls::button::quiet(*label)
+                        .on_press_maybe(
+                            (!modal_open && !self.discussion.busy)
+                                .then_some(Action::Settle { arrived: *arrived }),
+                        )
+                        .into()
+                }))
+                .spacing(space::S)
+                .wrap()
                 .into(),
         ])
         .spacing(space::XS)
@@ -1627,6 +1878,8 @@ const READ_ONLY_UNTIL_ANSWERED: &str = "Read only until GitHub answers";
 /// Where the submission popover opens, below its anchor button.
 const REVIEW_POPUP_OFFSET: f32 = 30.0;
 const REVIEW_POPUP_WIDTH: f32 = 380.0;
+/// A few lines, for an answer in a sentence or two.
+const COMMENT_BOX_HEIGHT: f32 = 72.0;
 
 fn comment_count(count: u64) -> String {
     match count {
@@ -2146,7 +2399,7 @@ impl State {
                 let mut editor = text_editor::TextEditor::new(&composer.content)
                     .placeholder("Leave a review comment…")
                     .height(140);
-                if !self.discussion.busy {
+                if !self.holds(cache::Sent::Composer) {
                     editor = editor.on_action(Action::Composer);
                 }
                 rows.push(editor.into());

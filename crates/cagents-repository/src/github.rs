@@ -1252,6 +1252,19 @@ pub trait GitHubReviewApi: Send + Sync {
         ))
     }
 
+    /// Comments on the pull request itself, outside any review.
+    fn add_comment(
+        &self,
+        _repository: &GitHubRepoKey,
+        _pull_request_id: &str,
+        _body: &str,
+        _cancellation: &CancellationToken,
+    ) -> Result<ReviewMutationOutcome<()>, GitHubError> {
+        Err(GitHubError::Inspection(
+            "Comments are unavailable with this review service".into(),
+        ))
+    }
+
     fn reply_to_thread(
         &self,
         repository: &GitHubRepoKey,
@@ -3243,6 +3256,25 @@ impl<E: ProcessExecutor + Send + Sync> GitHubReviewApi for GitHubService<E> {
         cancellation: &CancellationToken,
     ) -> Vec<(String, Result<ReviewMutationOutcome<()>, GitHubError>)> {
         self.viewed_batch(repository, pr, paths, viewed, cancellation)
+    }
+
+    fn add_comment(
+        &self,
+        repository: &GitHubRepoKey,
+        pull_request_id: &str,
+        body: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<ReviewMutationOutcome<()>, GitHubError> {
+        validate_node_id("pull_request_id", pull_request_id)?;
+        validate_comment_body(body)?;
+        let outcome = self.mutate(
+            repository,
+            "mutation($pull:ID!,$body:String!){addComment(input:{subjectId:$pull,body:$body}){clientMutationId}}",
+            vec![("pull", pull_request_id.into()), ("body", body.into())],
+            "/addComment",
+            cancellation,
+        )?;
+        Ok(outcome.map(drop))
     }
 
     fn reply_to_thread(
