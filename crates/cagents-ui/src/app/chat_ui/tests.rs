@@ -34680,6 +34680,48 @@ fn a_message_refused_for_its_sign_in_outlasts_the_resume() {
             if saved { "" } else { "Then add the forecast" }
         );
         assert_eq!(runtime.composer_note().is_some(), !saved);
+        // Either way it is settled, so nothing brings it back later.
+        assert!(app.chat_ui.kept_messages.is_empty());
+    }
+}
+
+/// A resume that fails before it reads the conversation keeps the message for
+/// the next one, and a pane scrolled up to older messages keeps none of them.
+#[test]
+fn a_resume_keeps_only_what_the_chat_was_asked_last() {
+    for scrolled_up in [false, true] {
+        let (mut app, card, target, handle) = history_app_for(Provider::Antigravity);
+        let mut asked = presentation_text("refused", "Then add the forecast");
+        Arc::make_mut(&mut asked).role = chat::Role::User;
+        let signed_out = Some(format!(
+            "{}: sign in to Antigravity from cagents, then try again.",
+            chat::ACP_SIGN_IN_PREFIX
+        ));
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.has_earlier = false;
+            snapshot.has_later = scrolled_up;
+            snapshot.items = vec![asked.clone()].into();
+            snapshot.error = signed_out.clone();
+            snapshot.exited = true;
+        });
+        for _ in 0..2 {
+            let target = chat_runtime(&app, card).target;
+            drop(app.handle_chat_ui(Action::ResumeAfterSignIn(target)));
+            assert_eq!(app.chat_ui.kept_messages.is_empty(), scrolled_up);
+            let attempt = app.chat_ui.attempt(card).expect("the chat resumes");
+            let (resuming, session) = (attempt.target, attempt.session.clone());
+            let mut snapshot = (*handle.snapshot()).clone();
+            snapshot.generation += 1;
+            snapshot.has_later = false;
+            snapshot.items = Vec::new().into();
+            snapshot.ready = false;
+            snapshot.error = signed_out.clone();
+            snapshot.exited = true;
+            let refused = Arc::new(ClientHandle::fixture(session, snapshot));
+            answer_start(&mut app, resuming, Ok(refused));
+        }
+        assert_eq!(app.chat_ui.kept_messages.is_empty(), scrolled_up);
+        assert_eq!(chat_runtime(&app, card).composer.text().trim(), "");
     }
 }
 

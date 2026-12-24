@@ -51,18 +51,21 @@ struct RefusedMessage {
 
 /// The messages of the reader's in `items`, each as the parts it has.
 fn messages(provider: Provider, items: &[Arc<chat::Item>]) -> Vec<Vec<&Arc<chat::Item>>> {
-    let key = |item: &chat::Item| {
-        cagents_ui_composer::history::message_key(provider, &item.id).map(str::to_owned)
-    };
     let mut messages: Vec<Vec<&Arc<chat::Item>>> = Vec::new();
-    let mut last = None;
-    for item in items.iter().filter(|item| item.reader_message()) {
-        let own = key(item);
+    let mut before: Option<&Arc<chat::Item>> = None;
+    for item in items {
+        if !item.reader_message() {
+            before = None;
+            continue;
+        }
+        let continues = before.is_some_and(|before| {
+            cagents_ui_composer::history::one_message(provider, before, item)
+        });
         match messages.last_mut() {
-            Some(message) if own.is_some() && own == last => message.push(item),
+            Some(message) if continues => message.push(item),
             _ => messages.push(vec![item]),
         }
-        last = own;
+        before = Some(item);
     }
     messages
 }
@@ -184,6 +187,9 @@ pub(super) struct Kept {
     /// Whether it goes back at once. Otherwise only the chat's transcript
     /// tells whether it is needed.
     lost: bool,
+    /// The process the chat was in, where it starts again on the same account.
+    /// What its next one shows is settled, as nothing can yet move the chat.
+    restarts: Option<Target>,
 }
 
 /// What becomes of what is [`Kept`] now.
@@ -202,6 +208,9 @@ impl Kept {
         if self.lost {
             return Fate::Returns;
         }
+        if self.restarts == Some(runtime.target) {
+            return Fate::Waits;
+        }
         let snapshot = &runtime.snapshot;
         let shows_all = !runtime.disconnected
             && !runtime.presentation_evicted
@@ -218,7 +227,7 @@ impl Kept {
         let shown = &*shown;
         let last = messages.last().map(|message| &shown[message.at]);
         // A move that is still under way can yet take them away.
-        let ends_with_them = last.is_some() && after.last() == last;
+        let ends_with_them = self.restarts.is_none() && last.is_some() && after.last() == last;
         let complete = !snapshot.has_earlier;
         let there = |message: &RefusedMessage| still_there(shown, message.at, &after, complete);
         if messages.iter().all(there) {
@@ -583,26 +592,45 @@ impl Cagents {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
             return;
         };
-        if runtime.auth_error().is_none() {
+        // Scrolled up, the pane doesn't hold what was asked last, and an older
+        // message was answered.
+        if runtime.auth_error().is_none() || runtime.snapshot.has_later {
+            return;
+        }
+        // Kept over an earlier try that didn't get as far as the transcript,
+        // which this one may no longer show.
+        let kept = self.chat_ui.kept_messages.get(&card);
+        if kept.is_some_and(|kept| kept.restarts.is_some()) {
             return;
         }
         let refused = Refused::of(runtime.session.launch.provider, &runtime.snapshot);
-        self.keep_refused(card, refused, String::new(), false);
+        let kept = Kept {
+            restarts: Some(runtime.target),
+            refused,
+            note: String::new(),
+            lost: false,
+        };
+        self.keep(card, kept);
     }
 
     /// Keeps what `card`'s chat may have lost until it is back in the
     /// composer.
     fn keep_refused(&mut self, card: CardId, refused: Refused, note: String, lost: bool) {
-        if refused.returning() > 0
+        let kept = Kept {
+            refused,
+            note,
+            lost,
+            restarts: None,
+        };
+        self.keep(card, kept);
+    }
+
+    fn keep(&mut self, card: CardId, kept: Kept) {
+        if kept.refused.returning() > 0
             && self
                 .card_state(card)
                 .is_some_and(|state| state.existence.is_open())
         {
-            let kept = Kept {
-                refused,
-                note,
-                lost,
-            };
             self.chat_ui.kept_messages.insert(card, kept);
             self.return_kept_messages();
         }
