@@ -3853,6 +3853,9 @@ fn resetting_settings_restores_autosave_for_an_already_open_editor() {
                         }) => {
                             format!("Err(Recovery({message:?})), recovery_present=true")
                         }
+                        Err(crate::editor::retained_save::RetainedSaveError::WriteProtected) => {
+                            "Err(WriteProtected), recovery_present=false".into()
+                        }
                     };
                     Some(format!(
                         "RetainedSaveFinished card_matches={}, generation={}, ticket={ticket}, revision={revision}, saved_text={saved_text:?}, result={disposition}",
@@ -14790,6 +14793,7 @@ async fn cancelling_from_the_panel_stops_the_running_hook() {
             },
             amend: false,
             amends: None,
+            shown: None,
         },
         |reply| commit_report(reply.and_then(RepositoryReply::into_commit)),
     );
@@ -19846,6 +19850,36 @@ fn a_restored_title_is_normalised_before_it_reaches_any_surface() {
     // Nothing legible survived, so the card is named for its kind rather
     // than losing its header, its accessible name and the window title.
     assert_eq!(state.cards[2].title, "Repository");
+}
+
+/// A window seeds the daemon with what it restored, so a title an earlier
+/// build saved must be gone before that.
+#[test]
+fn a_restored_browser_card_is_named_by_its_site() {
+    let mut state = WorkspaceState {
+        cards: vec![CardState {
+            id: CardId::new(),
+            generation: 1,
+            title: "Reset code 4711".into(),
+            width_fraction: 0.7,
+            existence: Existence::Open,
+            kind: CardKind::Browser(crate::model::BrowserSession {
+                id: crate::model::BrowserId::new(),
+                current_url: "https://www.example.test/mail?token=s".parse().unwrap(),
+                history: vec![],
+                history_index: 0,
+                scroll_x: 0.,
+                scroll_y: 0.,
+                fidelity: crate::model::BrowserRestoreFidelity::UrlOnly,
+            }),
+        }]
+        .into(),
+        ..WorkspaceState::default()
+    };
+
+    normalize_restored_titles(&mut state);
+
+    assert_eq!(state.cards[0].title, "example.test");
 }
 
 #[test]

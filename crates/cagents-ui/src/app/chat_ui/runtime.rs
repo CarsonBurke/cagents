@@ -535,6 +535,7 @@ impl Runtime {
         if !edited {
             self.mutate_attachment_draft(draft_input::Mutation::Attachments);
         }
+        self.attachment_inserts.keep_moved(&cleanup.cancelled);
         self.cleanup_attachment_input(cleanup);
         if changed {
             self.sync_thumbnails();
@@ -1905,12 +1906,15 @@ impl Runtime {
             self.end_colour_waits();
             self.selection_document.get_mut().retarget();
             self.file_suggestions.clear();
+            self.attachment_inserts.keep_reopened();
             self.mutate_attachment_draft(draft_input::Mutation::Replace(target.into()));
             if self.draft_permission.pending.is_some() {
                 // A failed first send can restore this recipe under the new
                 // target. The old target's worker cannot answer it.
                 self.draft_permission = DraftPermissionPreview::default();
             }
+            // The same goes for the model its settings name.
+            self.configured_model.retarget();
             self.target = target;
         }
     }
@@ -1981,6 +1985,8 @@ impl Runtime {
         let mut runtime = Self {
             preparation: preparation::State::default(),
             draft_permission: DraftPermissionPreview::default(),
+            configured_model: ConfiguredModel::default(),
+            project_trust: None,
             draft_plan: None,
             draft_model_chosen: false,
             draft_mode_chosen: false,
@@ -2007,6 +2013,7 @@ impl Runtime {
             limit_wait: Default::default(),
             limit_ways: Default::default(),
             continuing: Default::default(),
+            cut_off: Default::default(),
             limit_refresh_pending: false,
             visible_limit_episode: None,
             sign_in_check: None,
@@ -2510,6 +2517,13 @@ impl Runtime {
         if let Some(recipe) = queued.device_draft_recipe.take() {
             queued.draft.launch.recipe = recipe;
         }
+        // The effort the start put in the launch is the draft's to change.
+        if queued.draft.launch.provider == Provider::Claude
+            && self.draft_model_chosen
+            && queued.chosen.0.is_none()
+        {
+            super::draft_start::set_launch_effort(&mut queued.draft.launch.recipe, None);
+        }
         Some(queued.draft)
     }
     /// A conversation that has not started, showing `snapshot` until it does.
@@ -2573,8 +2587,9 @@ impl Runtime {
                 .is_some()
     }
 
+    /// The requests on screen that an answer can still reach.
     pub(in crate::app) fn snapshot_requests(&self) -> &[crate::chat::Request] {
-        &self.snapshot.requests
+        self.snapshot.open_requests()
     }
 
     pub(in crate::app) fn is_read_only_or_stopped(&self) -> bool {

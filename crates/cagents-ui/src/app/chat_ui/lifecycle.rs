@@ -84,7 +84,10 @@ impl Cagents {
         else {
             return None;
         };
-        if modifiers.alt() || modifiers.shift() || modifiers.logo() {
+        let primary =
+            crate::settings::primary_alone(modifiers.control(), modifiers.alt(), modifiers.logo());
+        let chord = modifiers.control() || modifiers.alt() || modifiers.logo();
+        if modifiers.shift() || (chord && !primary) {
             return None;
         }
         let card = self.workspace.focused()?;
@@ -101,16 +104,14 @@ impl Cagents {
         use keyboard::key::Named;
         let id = card_control_id(card, "chat-transcript");
         let task = match key {
-            Named::PageUp | Named::PageDown if !modifiers.control() => {
-                iced::widget::scrollable::scroll_by(
-                    id,
-                    iced::widget::scrollable::AbsoluteOffset {
-                        x: 0.0,
-                        y: runtime.active_scroll().page_height()
-                            * if *key == Named::PageUp { 1.0 } else { -1.0 },
-                    },
-                )
-            }
+            Named::PageUp | Named::PageDown if !chord => iced::widget::scrollable::scroll_by(
+                id,
+                iced::widget::scrollable::AbsoluteOffset {
+                    x: 0.0,
+                    y: runtime.active_scroll().page_height()
+                        * if *key == Named::PageUp { 1.0 } else { -1.0 },
+                },
+            ),
             // End of a window that is not the conversation's newest is not
             // the end: it is the newest history the reader wants.
             Named::End if runtime.selected_subagent.is_none() && runtime.snapshot.has_later => {
@@ -600,6 +601,7 @@ impl Cagents {
                 && runtime.choosing()
                 && runtime.composer.is_empty()
                 && runtime.attachments.is_empty()
+                && !runtime.attachment_inserts.owes_device()
                 && runtime.commands.is_idle())
             && !self.chat_start_pending(card)
     }
@@ -1907,6 +1909,9 @@ impl Cagents {
         if let Some(attachments) = self.chat_ui.draft_attachments.remove(&card) {
             runtime.replace_attachments(attachments);
         }
+        if let Some(unsent) = self.chat_ui.unsent_attachments.remove(&card) {
+            runtime.attachment_inserts.unsent = Some(unsent);
+        }
         // Told until the conversation shows the message, just below or later.
         if sending_on_close.is_some() || delivery.is_some() {
             runtime.note_may_have_arrived(
@@ -2102,12 +2107,16 @@ impl Cagents {
         let sending = self.chat_ui.sending_on_close.remove(&from);
         let text = self.chat_ui.drafts.remove(&from);
         let attachments = self.chat_ui.draft_attachments.remove(&from);
+        let unsent = self.chat_ui.unsent_attachments.remove(&from);
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&to) {
             if let Some(text) = text {
                 runtime.replace_draft(text_editor::Content::with_text(&text));
             }
             if let Some(attachments) = attachments {
                 runtime.replace_attachments(attachments);
+            }
+            if unsent.is_some() {
+                runtime.attachment_inserts.unsent = unsent;
             }
             if sending.is_some() || delivery.is_some() {
                 runtime.note_may_have_arrived(
@@ -2132,6 +2141,9 @@ impl Cagents {
         }
         if let Some(attachments) = attachments {
             self.chat_ui.draft_attachments.insert(to, attachments);
+        }
+        if let Some(unsent) = unsent {
+            self.chat_ui.unsent_attachments.insert(to, unsent);
         }
         if let Some(sending) = sending {
             self.chat_ui.sending_on_close.insert(to, sending);
@@ -2283,6 +2295,11 @@ impl Cagents {
                 self.chat_ui.draft_attachments.remove(&card);
             } else {
                 self.chat_ui.draft_attachments.insert(card, attachments);
+            }
+            if let Some(unsent) = runtime.attachment_inserts.left_unsent() {
+                self.chat_ui.unsent_attachments.insert(card, unsent);
+            } else {
+                self.chat_ui.unsent_attachments.remove(&card);
             }
             if draft.is_empty() {
                 self.chat_ui.drafts.remove(&card);
@@ -3147,7 +3164,8 @@ impl Cagents {
     }
     /// The conversation a close of `card` would stop while it is working, or
     /// while something it left running goes on, and whether that is known.
-    /// This window may be unable to tell: it is still attaching, failed to
+    /// This window may be unable to tell: it is still attaching, lost the
+    /// connection and is getting it back, can't reach the daemon, failed to
     /// attach to a start made elsewhere, or still holds the draft that start
     /// came from.
     pub(in crate::app) fn chat_working_session(&self, card: CardId) -> Option<(TerminalId, bool)> {
@@ -3197,8 +3215,10 @@ impl Cagents {
                     }
                 }
             }
-            // A pane that lost its connection or provider says so already, and
-            // closing is how the reader clears it.
+            _ if self.chat_out_of_reach(card) => false,
+            // A pane whose provider stopped, or whose connection nothing is
+            // bringing back, says so already, and closing is how the reader
+            // clears it.
             Some(CardRuntime::Chat(runtime))
                 if runtime.disconnected
                     || runtime
@@ -3213,6 +3233,15 @@ impl Cagents {
             _ => return None,
         };
         Some((session.id, certain))
+    }
+
+    /// Whether `card`'s agent is held up until the person answers it.
+    pub(in crate::app) fn chat_waits_on_person(&self, card: CardId) -> bool {
+        matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime))
+            if runtime.connected()
+                && runtime
+                    .handle()
+                    .is_some_and(|handle| handle.snapshot().activity().waits_on_user()))
     }
 
     /// What `card`'s agent has going in the background while it does nothing

@@ -11,16 +11,37 @@ const INPUT_WORKER_CLOSED: &str = "the terminal worker has closed";
 const OUTPUT_COMPLETED: &str = "terminal output has completed";
 const SHUTDOWN_COMMITTED: &str = "The background service is stopping or updating, so it isn't taking requests. Try again in a moment.";
 
-/// Reads a refusal's message, with a stopping daemon's fixed sentence in the
-/// words a person reads, whichever version sent it.
+/// What a person reads where the daemon had no room to store a request.
+pub const DISK_FULL: &str = "The disk is full. Free up some space, then try again.";
+
+/// How SQLite and the system end their reports that a write found no room.
+const NO_ROOM: [&str; 3] = [
+    "database or disk is full",
+    "No space left on device (os error 28)",
+    "Disk quota exceeded (os error 122)",
+];
+
+/// Whether a storage failure's `message` says that a write found no room: the
+/// same write may go through once there is some.
+pub fn says_disk_is_full(message: &str) -> bool {
+    message.ends_with(DISK_FULL) || NO_ROOM.iter().any(|report| message.ends_with(report))
+}
+
+/// Reads a refusal's message, with a stopping daemon's fixed sentence and a
+/// full disk in the words a person reads, whichever version sent it.
 pub(super) fn message_for_a_person<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<String, D::Error> {
     let message = <String as serde::Deserialize>::deserialize(deserializer)?;
-    Ok(match message.strip_prefix(super::DAEMON_DRAINING) {
-        Some(advice) => format!("{}{advice}", super::DAEMON_STOPPING),
-        None => message,
-    })
+    if let Some(advice) = message.strip_prefix(super::DAEMON_DRAINING) {
+        return Ok(format!("{}{advice}", super::DAEMON_STOPPING));
+    }
+    // What came before the report says which store it was, and stays.
+    Ok(NO_ROOM
+        .iter()
+        .find_map(|report| message.strip_suffix(report))
+        .map(|store| format!("{store}{DISK_FULL}"))
+        .unwrap_or(message))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,6 +211,32 @@ fn legacy_refusal(code: ProtocolErrorCode, message: &str, retryable: bool) -> Pr
 #[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_disk_reads_as_one_whichever_layer_reported_it() {
+        let read = |message: &str| {
+            let sent = ProtocolError::new(ProtocolErrorCode::Internal, message, false);
+            let sent = serde_json::to_string(&sent).unwrap();
+            serde_json::from_str::<ProtocolError>(&sent)
+                .unwrap()
+                .message
+        };
+        for report in NO_ROOM {
+            assert!(says_disk_is_full(report));
+            assert_eq!(read(report), DISK_FULL);
+        }
+        let named = read("Work board store: database or disk is full");
+        assert_eq!(named, format!("Work board store: {DISK_FULL}"));
+        assert!(says_disk_is_full(&named));
+        for other in [
+            "database is locked",
+            "Image storage is full.",
+            "\"database or disk is full\" isn't a channel",
+        ] {
+            assert!(!says_disk_is_full(other));
+            assert_eq!(read(other), other);
+        }
+    }
 
     #[test]
     fn historical_refusals_keep_their_recovery_and_wire_fields() {

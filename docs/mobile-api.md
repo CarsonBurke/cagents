@@ -843,6 +843,9 @@ provider does with what the person writes while a turn runs:
 | `send_queued_now` | `conversation.send_queued_now` can be asked for now: something is queued, and the provider takes it into the running turn or, holding it after a stop, starts the next one with it. It is false while an earlier request is under way or was declined, and while a stop settles. |
 | `compact` | `conversation.compact` can summarise the history between turns. |
 
+A message in `state.queued` names the files that go with it in `files`, absent
+when there are none; its `text` names its images.
+
 Offer only what the conversation's controls allow. `send_queued_now` sends
 every queued message, not one, so label it that way. `state.send_now` then says
 how it went: `requested`, `delivering` (the turn takes them in without
@@ -1393,7 +1396,7 @@ choose for the agent, as the desktop's new conversation offers it:
 | Field | Meaning |
 | --- | --- |
 | `models` | The models it lists, as a conversation's catalog has them: `id`, `label`, and `reasoning`, the efforts the model takes. `default_reasoning` is the effort it uses when none is chosen. Absent while the computer doesn't know the list, which it learns as the provider runs; `model` is then the only one to offer beside the provider's default. |
-| `default_model` | The `id` in `models` of the one the provider uses when none is chosen. |
+| `default_model` | The `id` in `models` of the one the provider uses when none is chosen. Claude lists its own default as a model called `default`, and its settings can start it on another: this is then that one, or absent when `models` doesn't have it. |
 | `accounts` | The person's accounts with the provider, when it has more than one to choose from. Each has an `id`, a `label` (the name the person gave it, else the address it is signed in as), and, when known, its `plan` and an `allowance`: the `label` of the limit nearest to stopping it, `left_percent`, and `resets_at` in milliseconds. `limited` says it can't take work until a limit resets and `signed_out` that it needs signing in on the computer; the person may still choose either. |
 | `default_account` | The `id` in `accounts` of the one the agent runs and stays on when `session.start` names none: the one the person chose for the project. Absent when the computer picks one as the agent starts; it may then move a Claude or Codex agent to another between turns. |
 | `preferred_account` | When `default_account` is absent, the `id` in `accounts` of the one the computer picks while that account is signed in and has usage left: the person's default for the provider. Absent when they have none and the computer compares the accounts. |

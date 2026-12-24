@@ -933,6 +933,8 @@ enum class FastModeState(override val wire: String) : WireEnum {
 data class QueuedMessage(
     val id: String,
     val text: String = "",
+    /** The names of files that go with it; [text] names its images itself. */
+    val files: List<String> = emptyList(),
     /** Already sent into the running turn, for the agent to read at its next step: it can't be removed. */
     @SerialName("with_agent") val withAgent: Boolean = false,
 )

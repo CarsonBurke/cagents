@@ -781,7 +781,7 @@ async fn unavailable_explicit_file_protection_replaces_pixels_and_fences_old_rea
 }
 use std::collections::BTreeSet;
 
-use crate::lsp::{LspRange, LspSnippet, LspSnippetStop};
+use crate::lsp::{LspCompletionEdit, LspRange, LspSnippet, LspSnippetStop};
 use crate::model::ProjectId;
 
 /// A runtime whose working-tree comparison describes the live buffer.
@@ -9399,6 +9399,66 @@ fn a_completion_whose_edits_overlap_is_refused_rather_than_half_applied() {
         "a refused completion is not a document change"
     );
     assert!(!runtime.is_dirty());
+}
+
+#[test]
+fn a_servers_layout_is_one_step_that_leaves_the_caret_on_its_text() {
+    let edit = |from: (u32, u32), to: (u32, u32), new_text: &str| LspTextEdit {
+        range: LspRange::new(
+            LspPosition::new(from.0, from.1),
+            LspPosition::new(to.0, to.1),
+        ),
+        new_text: new_text.into(),
+    };
+    let text = "fn a(){\r\nb( );\r\n}\r\n";
+    let laid_out = "fn a() {\r\n    b();\r\n}\r\n";
+    for edits in [
+        // Each change by itself, as rust-analyzer answers.
+        vec![
+            edit((0, 6), (0, 6), " "),
+            edit((1, 0), (1, 0), "    "),
+            edit((1, 2), (1, 3), ""),
+        ],
+        // The whole text again, as others do, which moves the caret alike.
+        vec![edit((0, 0), (3, 0), "fn a() {\n    b();\n}\n")],
+    ] {
+        let card = CardId::new();
+        let (mut runtime, _) = RepositoryRuntime::lsp_open_fixture(card, text);
+        drop(runtime.take_lsp_intents());
+        assert!(runtime.move_cursor_to(LspPosition::new(1, 4)));
+        assert!(runtime.apply_formatting(&edits));
+        assert_eq!(buffer_text(&runtime), laid_out);
+        assert_eq!(runtime.cursor_position(), Some(LspPosition::new(1, 7)));
+        assert_eq!(runtime.take_lsp_intents().len(), 1);
+        // Text that is laid out already is not an edit.
+        assert!(!runtime.apply_formatting(&[edit((0, 0), (0, 2), "fn")]));
+        assert!(!runtime.apply_formatting(&[]));
+        assert!(runtime.take_lsp_intents().is_empty());
+        let _ = runtime.update(RepositoryAction::Undo { card });
+        assert_eq!(buffer_text(&runtime), text);
+        assert!(!runtime.is_dirty());
+    }
+}
+
+/// Past the number of changes made one by one, a line added above still moves
+/// the caret with its text.
+#[test]
+fn a_caret_keeps_its_line_through_thousands_of_changes() {
+    let text = |changed: &str| {
+        (0..6000)
+            .map(|line| format!("{line}{}\n", if line % 2 == 0 { changed } else { "" }))
+            .collect::<String>()
+    };
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::lsp_open_fixture(card, &text(" ;"));
+    assert!(runtime.move_cursor_to(LspPosition::new(4001, 2)));
+    let laid_out = format!("added\n{}", text(";"));
+    assert!(runtime.apply_formatting(&[LspTextEdit {
+        range: LspRange::new(LspPosition::new(0, 0), LspPosition::new(6000, 0)),
+        new_text: laid_out.clone(),
+    }]));
+    assert_eq!(buffer_text(&runtime), laid_out);
+    assert_eq!(runtime.cursor_position(), Some(LspPosition::new(4002, 2)));
 }
 
 #[test]

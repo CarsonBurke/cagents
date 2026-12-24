@@ -152,6 +152,70 @@ fn a_chat_with_messages_waiting_keeps_going_without_its_tab() {
     assert_eq!(app.durable.kept_chat_drafts[&card].text, "next task");
 }
 
+/// A chat whose connection was lost may be at work all the same, so its tab
+/// closes alone while the window is getting it back (#2254). One whose agent
+/// had stopped has nothing to keep.
+#[test]
+fn a_chat_that_lost_its_connection_keeps_going_unless_its_agent_had_stopped() {
+    use crate::chat::client::Wake;
+    for exited in [false, true] {
+        let mut app = context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some("lost"));
+        let other = live_chat(&mut app, Some("other"));
+        in_channels(&mut app, &[card, other], &[]);
+        drop(app.focus_workspace_card(card));
+        let runtime = chat_runtime_mut(&mut app, card);
+        let target = runtime.target;
+        let handle = runtime.handle().unwrap().clone();
+        let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.generation += 1;
+        snapshot.exited = exited;
+        handle.publish_snapshot_for_test(snapshot);
+        drop(app.update(Message::ChatUi(chat_ui::Action::Wake(
+            target,
+            Wake::Disconnected("fixture: the daemon went away".into()),
+        ))));
+
+        assert_eq!(app.keeps_going(card), !exited, "exited {exited}");
+        if !exited {
+            drop(app.update(Message::CloseCard(card)));
+            assert!(is_open(&app, card));
+            assert!(!has_tab(&app, card));
+        }
+    }
+}
+
+/// A chat this window couldn't attach to closes, except while the daemon that
+/// would know what it is doing can't be reached.
+#[test]
+fn a_chat_nobody_can_ask_about_keeps_going() {
+    let mut app = context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some("unreached"));
+    in_channels(&mut app, &[card], &[]);
+    app.cards
+        .insert(card, CardRuntime::Failed("fixture: no daemon".into()));
+    app.sidebar_state.clear_agent_activity(card);
+    assert!(!app.keeps_going(card));
+
+    app.daemon_health_ui.health = crate::daemon_health::State::Unreachable {
+        since: std::time::SystemTime::now(),
+    };
+    assert!(app.keeps_going(card));
+}
+
+/// A chat that continues by itself once there is usage again looks idle until
+/// then, and closing its tab doesn't call that off.
+#[test]
+fn a_chat_waiting_for_usage_keeps_going() {
+    use crate::app::chat_ui::limit_wait::SaidOut;
+    let mut app = context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some("limited"));
+    in_channels(&mut app, &[card], &[]);
+    assert!(!app.keeps_going(card));
+    chat_runtime_mut(&mut app, card).wait_for_usage_for_test(SaidOut::Own);
+    assert!(app.keeps_going(card));
+}
+
 /// A chat that is done and seen closes as it always did.
 #[test]
 fn closing_a_finished_chat_ends_it() {

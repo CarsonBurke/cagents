@@ -17,6 +17,13 @@ import tomllib
 DAEMON_EXCLUDED_PACKAGES: frozenset[str] = frozenset({"ghostty-vt", "ghostty-vt-sys"})
 # The lanes GitHub's Rust workflow builds, lints and tests on main; see scripts/rust-ci.
 GITHUB_LANES: tuple[str, ...] = ("cli", "editor", "ui", "host")
+# The package and executable each of those lanes ships.
+PRODUCTS: dict[str, tuple[str, str]] = {
+    "cli": ("cagents-cli", "cagents"),
+    "editor": ("ceditor", "ceditor"),
+    "ui": ("cagents-ui", "cagents-ui"),
+    "host": ("cagents-host", "cagentsd"),
+}
 
 
 @dataclass(frozen=True)

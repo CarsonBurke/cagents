@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,7 @@ import warm_target as warm  # noqa: E402
 
 ci = script_loader.load_repo_script(ROOT, "scripts/rust-ci", name="rust_ci", register=False)
 WORKFLOW = (ROOT / ".github/workflows/rust.yml").read_text()
+COMPILE_WORKFLOW = (ROOT / ".github/workflows/rust-compile.yml").read_text()
 SHA = "a" * 40
 
 
@@ -121,7 +123,7 @@ class Requests(unittest.TestCase):
         self.now += seconds
 
     def add(self, lanes, status="queued", conclusion=None, sha=SHA, branch="fix/it", event="workflow_dispatch",
-            age=600, did=(ci.PLAN_STEP, "Build and lint", "Test")):
+            age=600, did=(ci.PLAN_STEP, *ci.RUST_STEPS)):
         """A run with a job for each of LANES, the first in STATUS and any others queued, AGE seconds old."""
         created = datetime.fromtimestamp(self.now - age, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         run = {"id": len(self.runs) + 1, "event": event, "status": status, "head_sha": sha, "head_branch": branch,
@@ -293,6 +295,37 @@ class Running(unittest.TestCase):
                 self.assertEqual(ci.lane_command(ROOT, lane)[1:],
                                  ["--gate", "cargo", "test", "--no-fail-fast", *tasks["vars"][lane].split(), "--all-targets",
                                   *features])
+
+    def test_a_lane_checks_the_executable_a_release_builds(self):
+        release = (ROOT / "scripts/package-linux.sh").read_text()
+        for lane in ci.LANES:
+            with self.subTest(lane=lane):
+                command = ci.shipped_command(ROOT, lane)
+                self.assertEqual(command[:5], [str(ROOT / "scripts/cargo-lane"), "--gate", "cargo", "check", "--locked"])
+                # This workspace's code without what only debug assertions keep, and other packages' as the tests built it.
+                self.assertEqual(command[5:9], ["--config", "profile.dev.debug-assertions=false",
+                                                "--config", 'profile.dev.package."*".debug-assertions=true'])
+                _, package, _, executable = command[9:]
+                # With the features a release gives it, the defaults, and no test target, which would add others.
+                self.assertRegex(release, rf"\$\(build_target {executable} (-p|--package) {package} --bin {executable}\)")
+                self.assertEqual(command[9::2], ["--package", "--bin"])
+                self.assertIn(package, ci.lane_manifest.load_lanes(ROOT)[lane].packages)
+        with tempfile.TemporaryDirectory(prefix="rust-ci-") as out, mock.patch.dict(os.environ, {"RUST_CI_OUT": out}), \
+                mock.patch.object(ci, "lane_environment", lambda lane: {"LANE": lane}), \
+                mock.patch.object(ci, "run", lambda *run: self.assertEqual(
+                    run, (ci.shipped_command(ROOT, "host"), Path(out, "shipped.log"), {"LANE": "host"})) or 7):
+            self.assertEqual(ci.main(["shipped", "host"]), 7)
+
+    def test_a_check_compiles_what_the_tests_do_and_fails_on_a_warning(self):
+        with tempfile.TemporaryDirectory(prefix="rust-ci-") as out, mock.patch.dict(os.environ, {"RUST_CI_OUT": out}), \
+                mock.patch.object(ci, "lane_environment", lambda lane: {}), mock.patch.object(ci, "run", return_value=7) as run:
+            for lane in ci.LANES:
+                self.assertEqual(ci.main(["check", lane]), 7)
+                command, log, _ = run.call_args.args
+                self.assertEqual(log, Path(out, "check.log"))
+                tests = ci.lane_command(ROOT, lane)
+                self.assertEqual(command, ["check" if word == "test" else word for word in tests if word != "--no-fail-fast"])
+                self.assertNotIn("--allow-warnings", command)
 
     def test_the_build_leaves_warnings_to_the_test_step_which_fails_on_them(self):
         commands = []
@@ -526,11 +559,45 @@ class Verdicts(unittest.TestCase):
 
     def test_a_lane_that_does_not_compile_names_the_errors(self):
         self.assertEqual(self.judged(101, None, BROKEN), ("failed", "build"))
+        # The build allows warnings, so whatever ended this with 1 was not the code.
+        self.assertEqual(self.judged(1, None, WARNED + CLOSING), ("none", "build"))
         for quoted in ("No space left on device", "signal: 9"):
             for sign in "|~+-":
                 self.assertEqual(self.judged(101, None, BROKEN + f'7 {sign}     fail("{quoted}");\n'), ("failed", "build"))
         self.assertEqual(self.verdict(101, None, BROKEN)["diagnostics"],
                          [{"level": "error", "message": "mismatched types", "path": "src/a.rs", "line": 7}])
+
+    def compiled(self, check, shipped, check_log="", shipped_log=""):
+        out = Path(tempfile.mkdtemp(prefix="rust-ci-"))
+        self.addCleanup(shutil.rmtree, out)
+        for name, status, log in (("check", check, check_log), ("shipped", shipped, shipped_log)):
+            if log or status is not None:
+                (out / f"{name}.log").write_text(log)
+            if status is not None:
+                (out / f"{name}.exit").write_text(f"{status}\n")
+        return ci.compile_verdict(SHA, "cli", out)
+
+    def test_a_lane_compiles_when_its_targets_and_its_executable_do(self):
+        warned = WARNED + CLOSING
+        killed = BROKEN + "  (signal: 9, SIGKILL: kill)\n"
+        for steps_, expected in (((0, 0), ("passed", None)),
+                                 ((101, 0, BROKEN), ("failed", "check")),
+                                 ((0, 101, "", BROKEN), ("failed", "shipped")),
+                                 ((1, 0, warned), ("failed", "lint")),
+                                 ((0, 1, "", warned), ("failed", "shipped")),
+                                 # An error outranks a warning, whichever step has it, and an answer none.
+                                 ((1, 101, warned, BROKEN), ("failed", "shipped")),
+                                 ((None, 101, "", BROKEN), ("failed", "shipped")),
+                                 ((101, 0, killed), ("none", "check")),
+                                 ((0, 2), ("none", "setup")),
+                                 ((0, None, "Checking", "Checking"), ("none", "shipped")),
+                                 ((None, None), ("none", "setup"))):
+            with self.subTest(steps=steps_[:2], expected=expected):
+                found = self.compiled(*steps_)
+                self.assertEqual((found["result"], found["step"]), expected)
+        found = self.compiled(1, 101, warned, BROKEN)
+        self.assertEqual({entry["level"] for entry in found["diagnostics"]}, {"error", "warning"})
+        self.assertEqual(set(found), set(self.verdict(0, 0)))
 
     def test_failed_tests_are_named_with_their_harness(self):
         found = self.verdict(0, 101, WARNED, FAILED)
@@ -661,9 +728,9 @@ class Verdicts(unittest.TestCase):
 KEEPING = ["Pack the build output for later runs", "Keep the build output"]
 
 
-def steps():
-    """The workflow's steps, by name: each one's text."""
-    return dict(re.findall(r"^      - name: (.+)\n((?:(?!      - name: ).*\n)*)", WORKFLOW, re.MULTILINE))
+def steps(workflow=WORKFLOW):
+    """The WORKFLOW's steps, by name: each one's text."""
+    return dict(re.findall(r"^      - name: (.+)\n((?:(?!      - name: ).*\n)*)", workflow, re.MULTILINE))
 
 
 def step_script(name):
@@ -777,6 +844,7 @@ class Workflow(unittest.TestCase):
     def test_a_failed_step_fails_its_lane(self):
         for step, command in (("Build and lint", "build"), ("Test", "test")):
             text = re.sub(r"^        timeout-minutes: \d+\n", "", steps()[step], flags=re.MULTILINE)
+            text = re.sub(r"\n(?:      # .+\n)+$", "\n", text)
             self.assertEqual(text, ("        id: build\n" if command == "build" else "") +
                              "        if: steps.plan.outputs.needed == 'true'\n"
                              f"        run: python3 -I -B scripts/rust-ci {command} ${{{{ matrix.lane }}}}\n\n")
@@ -837,12 +905,127 @@ class Workflow(unittest.TestCase):
                       steps()["Decide whether the lane has to run"])
 
     def test_landings_made_while_main_is_tested_share_the_next_run(self):
-        self.assertIn("  group: rust-${{ github.event_name == 'push' && 'main' || github.run_id }}\n", WORKFLOW)
+        # Two groups, so that one run of main compiles while the other tests.
+        group = " ".join(re.search(r"^  group: >-\n((?:    .*\n)+)", WORKFLOW, re.MULTILINE)[1].split())
+        even = " || ".join(f"endsWith(github.run_number, '{digit}')" for digit in "02468")
+        self.assertEqual(group, "rust-${{ github.event_name != 'push' && github.run_id "
+                                f"|| ({even}) && 'main-even' || 'main-odd' }}}}")
         self.assertNotIn("cancel-in-progress", WORKFLOW)
 
     def test_a_job_waits_only_for_a_runner(self):
         # A group for the jobs would have them wait for one another first.
         self.assertEqual(re.findall(r"^( *)concurrency:", WORKFLOW, re.MULTILINE), [""])
+
+
+class CompileWorkflow(unittest.TestCase):
+    """What says whether main compiles, beside the workflow that tests it."""
+
+    def test_it_runs_for_main_alone_in_a_queue_of_its_own(self):
+        triggers = COMPILE_WORKFLOW[COMPILE_WORKFLOW.index("\non:"):COMPILE_WORKFLOW.index("\npermissions:")]
+        self.assertEqual(re.findall(r"^  (\w+):", triggers, re.MULTILINE), ["push"])
+
+        def ignored(workflow):
+            return re.search(r"^    branches:\n      - main\n    paths-ignore:\n(?:      - .*\n)+", workflow, re.MULTILINE)[0]
+
+        self.assertEqual(ignored(COMPILE_WORKFLOW), ignored(WORKFLOW))
+        self.assertEqual(re.findall(r"^ *concurrency:\n(?:.*#.*\n)*(.+)\n", COMPILE_WORKFLOW, re.MULTILINE), ["  group: rust-compile-main"])
+        self.assertNotIn("cancel-in-progress", COMPILE_WORKFLOW)
+        self.assertIn(f"        lane: [{', '.join(ci.LANES)}]\n", COMPILE_WORKFLOW)
+        self.assertIn("    name: Compile ${{ matrix.lane }}\n", COMPILE_WORKFLOW)
+
+    def test_nothing_in_it_can_be_stolen_or_replaced(self):
+        self.assertEqual(re.findall(r"permissions:\n((?:  +.+\n)+)", COMPILE_WORKFLOW),
+                         ["  contents: read\n  # To start from what an earlier run of main left.\n  actions: read\n"])
+        self.assertNotIn("secrets.", COMPILE_WORKFLOW)
+        self.assertNotIn("actions/cache", COMPILE_WORKFLOW)
+        self.assertIsNone(re.search(r"^\s*ref:", COMPILE_WORKFLOW, re.MULTILINE))
+        self.assertEqual(COMPILE_WORKFLOW.count("uses: actions/checkout@"), COMPILE_WORKFLOW.count("persist-credentials: false"))
+        for action in re.findall(r"uses: (\S+)", COMPILE_WORKFLOW):
+            self.assertIn(action, re.findall(r"uses: (\S+)", WORKFLOW))
+        for step in steps(COMPILE_WORKFLOW).values():
+            for expression in re.findall(r"\$\{\{\s*(.+?)\s*\}\}", step.partition("        run: ")[2]):
+                self.assertEqual(expression, "matrix.lane")
+
+    def test_it_builds_with_what_the_tests_build_with(self):
+        def script(workflow, name):
+            return steps(workflow)[name].split("        run: ")[1].split("\n      #")[0].strip()
+
+        for name in ("Install the pinned toolchain", "Download crates", "Download Ghostty's release", "Install the pinned Zig",
+                     "Verify the source remains unchanged", "Pack the build output for later runs"):
+            self.assertEqual(script(COMPILE_WORKFLOW, name), script(WORKFLOW, name))
+
+        def libraries(workflow, name):
+            return set(re.findall(r"\S+-dev\b", steps(workflow)[name]))
+
+        self.assertEqual(libraries(COMPILE_WORKFLOW, "Install native build dependencies"),
+                         libraries(WORKFLOW, "Install native build and test dependencies"))
+        environment = r"^env:\n(?:  .+\n)+"
+        self.assertEqual(re.search(environment, COMPILE_WORKFLOW, re.MULTILINE)[0], re.search(environment, WORKFLOW, re.MULTILINE)[0])
+
+    def test_either_step_fails_the_lane_and_both_run(self):
+        found = steps(COMPILE_WORKFLOW)
+        names = list(found)
+        checks = {"Check and lint every target": "check", "Check the executable as it ships": "shipped"}
+        # Before anything can fail, since the verdict is recorded there.
+        self.assertEqual(names[1], "Choose where the logs go")
+        for name, command in checks.items():
+            self.assertIn(f"        run: python3 -I -B scripts/rust-ci {command} ${{{{ matrix.lane }}}}\n", found[name])
+            self.assertLess(names.index("Install the pinned Zig"), names.index(name))
+            self.assertLess(names.index(name), names.index("Record the verdict"))
+        conditions = {name: re.findall(r"^        if: (.+)$", text, re.MULTILINE) for name, text in found.items()}
+        self.assertEqual({name: condition for name, condition in conditions.items() if condition}, {
+            "Download Ghostty's release": ["matrix.lane == 'host'"], "Install the pinned Zig": ["matrix.lane == 'host'"],
+            "Check the executable as it ships": ["steps.check.outcome != 'skipped' && !cancelled()"],
+            "Record the verdict": ["always()"], "Keep the verdict and logs": ["always()"],
+            # Unquoted, a leading ! would be YAML's.
+            "Verify the source remains unchanged": ["${{ !cancelled() }}"],
+            KEEPING[0]: ["steps.check.outcome != 'skipped' && steps.source.outcome == 'success' && !cancelled()"],
+            KEEPING[1]: ["steps.keep.outcome == 'success' && !cancelled()"]})
+        self.assertEqual([name for name, text in found.items() if "continue-on-error: true" in text],
+                         ["Start from main's build output", "Keep the verdict and logs", *KEEPING])
+        self.assertNotIn("|| true", COMPILE_WORKFLOW)
+        self.assertNotIn("shell:", COMPILE_WORKFLOW)
+        [job] = re.findall(r"^    timeout-minutes: (\d+)$", COMPILE_WORKFLOW, re.MULTILINE)
+        self.assertLessEqual(sum(map(int, re.findall(r"^        timeout-minutes: (\d+)$", COMPILE_WORKFLOW, re.MULTILINE))) + 5, int(job))
+
+    def test_its_output_is_its_own(self):
+        found = steps(COMPILE_WORKFLOW)
+        self.assertIn("rust-ci warm --compile ${{ matrix.lane }}\n", found["Start from main's build output"])
+        self.assertIn("rust-ci verdict --compile ${{ matrix.lane }}\n", found["Record the verdict"])
+        for workflow, path in ((COMPILE_WORKFLOW, warm.COMPILE_WORKFLOW), (WORKFLOW, warm.WORKFLOW)):
+            name = re.search(r"^          name: (rust-warm-.+)$", workflow, re.MULTILINE)[1]
+            self.assertEqual(name.replace("${{ matrix.lane }}", "ui"), warm.artifact_name("ui", path))
+            self.assertTrue((ROOT / path).is_file())
+
+    def test_the_commands_ask_for_what_the_step_names(self):
+        said = {"stopped": [], "skipped_tests": []}
+        for options, workflow in (([], warm.WORKFLOW), (["--compile"], warm.COMPILE_WORKFLOW)):
+            with self.subTest(options=options), tempfile.TemporaryDirectory(prefix="rust-ci-") as out, \
+                    mock.patch.dict(os.environ, RUST_CI_OUT=out, GITHUB_EVENT_NAME="push"), \
+                    mock.patch.object(ci.warm_target, "start", return_value="") as start, \
+                    mock.patch.object(ci, "verdict", return_value=said) as tested, \
+                    mock.patch.object(ci, "compile_verdict", return_value=said) as compiled, \
+                    mock.patch.object(ci, "summary", return_value=""), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(ci.main(["warm", *options, "ui"]), 0)
+                self.assertEqual(start.call_args.args[4].workflow, workflow)
+                self.assertEqual(ci.main(["verdict", *options, "ui"]), 0)
+                self.assertEqual((tested.called, compiled.called), (not options, bool(options)))
+
+    def test_it_starts_only_from_its_own_workflows_output(self):
+        ours = {"head_branch": "main", "head_repository_id": 1, "repository_id": 1}
+        for workflow, other in ((warm.WORKFLOW, warm.COMPILE_WORKFLOW), (warm.COMPILE_WORKFLOW, warm.WORKFLOW)):
+            github, asked = warm.GitHub("o/r", workflow), []
+
+            def read(path):
+                asked.append(path)
+                if path.startswith("actions/artifacts"):
+                    return {"artifacts": [{"id": run, "created_at": str(run), "expired": False, "workflow_run": {**ours, "id": run}}
+                                          for run in (1, 2)]}
+                return {"event": "push", "path": other if path.endswith("/2") else f"{workflow}@refs/heads/main"}
+
+            with self.subTest(workflow=workflow), mock.patch.object(github, "read", read):
+                self.assertEqual(github.newest("ui", "main")["id"], 1)
+                self.assertTrue(asked[0].endswith(f"name={warm.artifact_name('ui', workflow)}"), asked)
 
 
 class WarmStart(unittest.TestCase):

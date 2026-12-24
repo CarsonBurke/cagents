@@ -1,6 +1,7 @@
 //! Native repository-card state, asynchronous file review tasks, and focused UI.
 
 use std::{
+    borrow::Cow,
     cell::Cell,
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     ops::Range,
@@ -28,12 +29,14 @@ mod match_target;
 mod runtime;
 mod save_and_reload;
 mod trail;
+mod typing;
 mod update;
 mod view;
 pub use device_host::{EarlierSaves, SelectedDevice, UnreachableDevice};
 pub use file_host::{DeviceFiles, FileHost};
 pub use match_target::{MatchMiss, MatchTarget};
 pub use trail::Travel;
+pub use typing::LineEdit;
 #[cfg(test)]
 use view::{
     DIFF_MARKER_WIDTH, DIFF_ROW_PADDING, DiffAnnotationMeasure, DiffFold, DiffHorizontalContent,
@@ -96,9 +99,7 @@ use crate::{
         language::{self, DocumentLanguage},
     },
     editor_history::{EditBuffer, EditKind, History, Replay, TextChange},
-    lsp::{
-        LspCompletionEdit, LspCompletionItem, LspDocumentId, LspPosition, LspRange, LspTextEdit,
-    },
+    lsp::{LspCompletionItem, LspDocumentId, LspPosition, LspRange, LspTextEdit},
     model::{CardId, RepositoryView},
     repository::{
         CancellationToken, ChangeArea, ChangeKind, ChangedPath, ConflictKind, DiffBasis,
@@ -559,6 +560,8 @@ pub enum EditorLspAction {
     Hover(Option<LspPosition>),
     Definition(Option<LspPosition>),
     References(Option<LspPosition>),
+    /// Lays the whole file out.
+    Format,
     Diagnostics,
     Diagnostic(bool),
     Choose {
@@ -844,6 +847,11 @@ pub enum RepositoryAction {
         ticket: u64,
         before: Arc<str>,
         result: Result<Option<WorkingDiffOutcome>, String>,
+    },
+    /// Edits whole lines, those the caret or the selection is on.
+    EditLines {
+        card: CardId,
+        edit: LineEdit,
     },
     EditorAction {
         card: CardId,
@@ -1260,6 +1268,7 @@ impl RepositoryAction {
             | Self::OpenCommittedFile { card, .. }
             | Self::SelectBranchBase { card, .. }
             | Self::EditorAction { card, .. }
+            | Self::EditLines { card, .. }
             | Self::Language { card, .. }
             | Self::ContextMenuAt { card, .. }
             | Self::DiffText { card, .. }
@@ -1504,6 +1513,25 @@ struct EditorDocument {
     disk_version: Option<DiskVersion>,
     /// Why the file can't be read, while the buffer keeps its text.
     disk_problem: Option<DiskProblem>,
+    /// The earlier version of the file recovered edits were made to, until
+    /// the reader has chosen between them and the file. It outlasts
+    /// `disk_version`, which follows the file as it changes, goes and returns.
+    superseded: Option<blake3::Hash>,
+    /// Where the history holds edits recovered over a newer file, and that
+    /// file's version. Undoing them settles the choice, and redoing them asks
+    /// for it again.
+    recovered_edits: Option<RecoveredEdits>,
+    /// The copy kept of the unsaved text, while no file is about to hold it.
+    unsaved_copy: crate::editor::unsaved::UnsavedCopy,
+    /// The reader saved this text to the file it came from although the link
+    /// they opened no longer leads there, so the link being broken is not
+    /// news again.
+    left_link: bool,
+    /// Whether the file may be saved although its permissions say read-only.
+    write_protection: WriteProtection,
+    /// The bits of the file's mode that let it run, which it gets again when
+    /// it is created again.
+    executable: u32,
     /// The history revision a reload from disk replaced, and the disk
     /// version it took, while that is still the file's version. Undoing back
     /// to it reverts a change made outside the editor, which autosave must
@@ -1528,6 +1556,13 @@ struct EditorDocument {
     /// buffer whose lines showed none is not read whole again; only the
     /// lines around the caret are, for indentation typed or pasted since.
     indentation_read: bool,
+    /// Whether an opening bracket or quote brings its closer with it.
+    auto_close: bool,
+    /// The closers typing put in on the caret's line and has not typed over.
+    closers: typing::Closers,
+    /// The brackets last found beside the caret, for the text and caret they
+    /// were found at.
+    matched_brackets: std::cell::Cell<Option<typing::MatchedBrackets>>,
 }
 
 /// What a save whose disk didn't confirm it means for the text. The write
@@ -1556,6 +1591,17 @@ enum DiskProblem {
     NotText { cause: String },
 }
 
+/// What the reader decided about a file whose permissions make it read-only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum WriteProtection {
+    #[default]
+    Unasked,
+    /// A save was refused, and the notice asks.
+    Refused,
+    /// The reader saves it anyway, for as long as it stays open.
+    Allowed,
+}
+
 impl DiskProblem {
     /// What a read answered in place of `document`'s file. A read of the same
     /// file's text is no problem, and is answered as the link leading
@@ -1567,11 +1613,7 @@ impl DiskProblem {
             // A row that led to the file says nothing of the file itself.
             Err(FileIoError::Missing(_)) if linked => Self::Relinked { opens: false },
             Ok(LoadedFile {
-                content:
-                    FileContent::ReadOnly(ReadOnlyReason::Symlink {
-                        refusal: LinkRefusal::Dangling,
-                        ..
-                    }),
+                content: FileContent::ReadOnly(ReadOnlyReason::Symlink { .. }),
                 ..
             }) if linked => Self::Relinked { opens: false },
             Err(FileIoError::Missing(_)) => Self::Deleted,
@@ -1605,7 +1647,7 @@ impl DiskProblem {
             Self::Deleted => "Deleted on disk",
             Self::Unreadable { .. } => "Can't read the file",
             Self::Relinked { opens: true } => "The link leads elsewhere",
-            Self::Relinked { opens: false } => "The link is broken",
+            Self::Relinked { opens: false } => "The link no longer opens",
             Self::NotText { .. } => "No longer a text file",
         }
     }
@@ -1646,7 +1688,7 @@ impl DiskProblem {
 }
 
 /// A file as a notice names it.
-fn file_name(path: &Path) -> std::borrow::Cow<'_, str> {
+fn file_name(path: &Path) -> Cow<'_, str> {
     path.file_name()
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
@@ -1657,9 +1699,39 @@ struct DiskVersion {
     text: String,
     disk_hash: blake3::Hash,
     device_revision: Option<crate::fs_safety::FileRevision>,
-    /// The reader undid a reload, rather than the file changing under
-    /// their edits.
-    undone: bool,
+    origin: DiskVersionOrigin,
+}
+
+/// Edits of an earlier version of a file, put over a newer one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RecoveredEdits {
+    /// The history revision that holds them.
+    revision: u64,
+    /// The version they were made to.
+    base: blake3::Hash,
+    /// The version they were put over.
+    over: blake3::Hash,
+}
+
+/// How the buffer and the file on disk came to differ, with the reader asked
+/// which to keep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiskVersionOrigin {
+    /// The file changed under unsaved edits.
+    Changed,
+    /// The reader undid a reload.
+    Undone,
+    /// A window that ended before saving them left these edits.
+    Recovered,
+}
+
+impl DiskVersion {
+    /// Whether the file is as the buffer last read it, so that the buffer
+    /// returning to that text settles the question, and a read finding that
+    /// text again does not.
+    fn is_baseline(&self) -> bool {
+        self.origin != DiskVersionOrigin::Changed
+    }
 }
 
 /// What one editor action did to the buffer's text.
@@ -2462,14 +2534,54 @@ fn protocol_edit(
 /// Byte range one completion edit replaces, or `None` when it cannot be
 /// addressed against `text` at all.
 ///
-/// [`LspCompletionEdit::replace_range`] is deliberately ignored: choosing the
+/// [`crate::lsp::LspCompletionEdit::replace_range`] is deliberately ignored: choosing the
 /// wider replace range over the insert range is a user preference nothing in
 /// this application exposes yet, and guessing it would silently eat the
 /// identifier the caret sits inside.
-fn completion_span(text: &str, edit: &LspCompletionEdit) -> Option<Range<usize>> {
+fn completion_span(text: &str, edit: &crate::lsp::LspCompletionEdit) -> Option<Range<usize>> {
     let start = byte_offset(text, edit.range.start)?;
     let end = byte_offset(text, edit.range.end)?;
     (start <= end).then_some(start..end)
+}
+
+/// `text` with `edits` made, each addressing `text` as it stands, and their
+/// new text put in as `ending` answers for the line it goes to. `None` when an
+/// edit names no place in `text` or two overlap, which has no defined meaning.
+///
+/// Read in one pass, as a server may answer with thousands of edits.
+fn with_edits<'t>(
+    text: &str,
+    edits: &'t [LspTextEdit],
+    ending: impl Fn(usize, &'t str) -> Cow<'t, str>,
+) -> Option<String> {
+    let mut starts = vec![0];
+    starts.extend(text.match_indices('\n').map(|(at, _)| at + 1));
+    let offset = |at: LspPosition| {
+        let line = usize::try_from(at.line).ok()?;
+        let start = *starts.get(line)?;
+        let end = starts.get(line + 1).map_or(text.len(), |next| next - 1);
+        let content = &text[start..end];
+        let content = content.strip_suffix('\r').unwrap_or(content);
+        Some(start + byte_column(content, at.character))
+    };
+    let mut spans = edits
+        .iter()
+        .map(|edit| {
+            let (start, end) = (offset(edit.range.start)?, offset(edit.range.end)?);
+            (start <= end).then_some((start..end, edit))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    // Stable, as edits inserting at one place go in the order given.
+    spans.sort_by_key(|(span, _)| (span.start, span.end));
+    let mut updated = String::with_capacity(text.len());
+    let mut taken = 0;
+    for (span, edit) in spans {
+        updated.push_str(text.get(taken..span.start)?);
+        updated.push_str(&ending(edit.range.start.line as usize, &edit.new_text));
+        taken = span.end;
+    }
+    updated.push_str(&text[taken..]);
+    Some(updated)
 }
 
 enum FileListState {
@@ -3226,6 +3338,7 @@ pub struct RepositoryRuntime {
     /// be, while that is the whole story of the diff surface.
     basis_resolution: Option<BasisResolution>,
     auto_save: bool,
+    auto_close: bool,
     wrap: crate::settings::EditorWrap,
     /// Whether comparisons wrap in this pane, once the reader chose.
     wrap_diff: Option<bool>,
@@ -3733,7 +3846,7 @@ fn resolve_basis(worktree: &Path, choice: CommittedChoice) -> Result<ResolvedBas
                     &cancellation,
                 )
                 .map_err(|error| error.to_string())?;
-            Ok(match snapshot.default_branch_base() {
+            Ok(match snapshot.comparison_base() {
                 Some(base_ref) => return resolved_branch_basis(worktree, base_ref.clone()),
                 None => ResolvedBasis::NeedsBase {
                     candidates: base_candidates(&snapshot),

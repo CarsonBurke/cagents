@@ -342,6 +342,33 @@ impl Snapshot {
         Ok(LspRange::new(start, end))
     }
 
+    /// As [`Self::native_range`], with a position past the end of its line or
+    /// of the document taken as that end, which is how a server that answers
+    /// with the whole text again often names it.
+    fn native_range_within(&self, range: lsp_types::Range) -> Result<LspRange, LspError> {
+        let within = |at: lsp_types::Position| {
+            let line = at.line.min(self.line_count().saturating_sub(1));
+            let length = self.line_content(line).map_or(0, |content| {
+                content
+                    .chars()
+                    .map(|character| u32::try_from(character.len_utf16()).unwrap_or(1))
+                    .sum()
+            });
+            lsp_types::Position::new(
+                line,
+                if line < at.line {
+                    length
+                } else {
+                    at.character.min(length)
+                },
+            )
+        };
+        self.native_range(lsp_types::Range::new(
+            within(range.start),
+            within(range.end),
+        ))
+    }
+
     /// Editor-native position to a byte offset into [`Snapshot::text`].
     fn byte_offset(&self, position: LspPosition) -> Result<usize, LspError> {
         let span = self
@@ -770,6 +797,7 @@ enum StagedClass {
     Diagnostics(LspDocumentId),
     Status(LspDocumentId),
     Progress(LspDocumentId),
+    Message(LspDocumentId),
     Resources(LspDocumentId),
 }
 
@@ -804,7 +832,9 @@ impl PendingInner {
 
     fn accepts(&self, event: &LspEvent) -> bool {
         match event {
-            LspEvent::Status { doc, delivery, .. } | LspEvent::Progress { doc, delivery, .. } => {
+            LspEvent::Status { doc, delivery, .. }
+            | LspEvent::Progress { doc, delivery, .. }
+            | LspEvent::ServerMessage { doc, delivery, .. } => {
                 delivery.active() && self.deliveries.get(doc) == Some(delivery)
             }
             _ => true,
@@ -828,6 +858,7 @@ impl PendingInner {
             }
             LspEvent::Status { doc, .. } => StagedClass::Status(*doc),
             LspEvent::Progress { doc, .. } => StagedClass::Progress(*doc),
+            LspEvent::ServerMessage { doc, .. } => StagedClass::Message(*doc),
             LspEvent::Resources { doc } => StagedClass::Resources(*doc),
             _ => {
                 // Terminal: dropping one would leave the application waiting
@@ -873,6 +904,7 @@ impl PendingInner {
             StagedClass::Diagnostics(doc),
             StagedClass::Status(doc),
             StagedClass::Progress(doc),
+            StagedClass::Message(doc),
             StagedClass::Resources(doc),
         ] {
             self.replaceable.remove(&class);
@@ -881,6 +913,7 @@ impl PendingInner {
             StagedClass::Diagnostics(at)
             | StagedClass::Status(at)
             | StagedClass::Progress(at)
+            | StagedClass::Message(at)
             | StagedClass::Resources(at) => *at != doc,
         });
         self.diagnostic_versions.remove(&doc);
@@ -897,8 +930,10 @@ fn event_doc(event: &LspEvent) -> Option<LspDocumentId> {
         | LspEvent::Completion { doc, .. }
         | LspEvent::Hover { doc, .. }
         | LspEvent::Locations { doc, .. }
+        | LspEvent::Formatting { doc, .. }
         | LspEvent::Status { doc, .. }
         | LspEvent::Progress { doc, .. }
+        | LspEvent::ServerMessage { doc, .. }
         | LspEvent::RequestFailed { doc, .. }
         | LspEvent::DocumentDesynced { doc, .. } => Some(*doc),
     }
@@ -1178,6 +1213,8 @@ enum RequestKind {
     Hover,
     Definition,
     References,
+    /// Layout for the whole document.
+    Formatting,
 }
 
 /// One client request, already converted to protocol coordinates.
@@ -1189,6 +1226,8 @@ struct PendingRequest {
     worktree: Arc<Path>,
     kind: RequestKind,
     position: lsp_types::Position,
+    /// What a level of indentation is, for a request to lay text out.
+    indentation: crate::editor_indent::Indentation,
     /// Snapshot version the position was converted against; a result that
     /// arrives after the document moved on is refused.
     version: i32,
@@ -1242,20 +1281,22 @@ struct InFlight {
     abort: tokio::task::AbortHandle,
 }
 
-/// Raw server answers, unified so one code path converts all four.
+/// Raw server answers, unified so one code path converts them all.
 enum RawResult {
     Completion(Option<lsp_types::CompletionResponse>),
     Hover(Option<lsp_types::Hover>),
     Definition(Option<lsp_types::GotoDefinitionResponse>),
     References(Option<Vec<lsp_types::Location>>),
+    Formatting(Option<Vec<lsp_types::TextEdit>>),
 }
 
-/// Issues one position request against an owned socket, so the returned
+/// Issues one request about a document against an owned socket, so the returned
 /// future borrows nothing from the session state.
 async fn perform(
     server: ServerSocket,
     kind: RequestKind,
     position: lsp_types::TextDocumentPositionParams,
+    indentation: crate::editor_indent::Indentation,
 ) -> Result<RawResult, async_lsp::Error> {
     match kind {
         RequestKind::Completion => server
@@ -1293,6 +1334,18 @@ async fn perform(
             })
             .await
             .map(RawResult::References),
+        RequestKind::Formatting => server
+            .request::<request::Formatting>(lsp_types::DocumentFormattingParams {
+                text_document: position.text_document,
+                options: lsp_types::FormattingOptions {
+                    tab_size: u32::from(indentation.width),
+                    insert_spaces: !indentation.tabs,
+                    ..Default::default()
+                },
+                work_done_progress_params: lsp_types::WorkDoneProgressParams::default(),
+            })
+            .await
+            .map(RawResult::Formatting),
     }
 }
 
@@ -1311,6 +1364,9 @@ fn request_error(error: async_lsp::Error) -> LspError {
                 || response.code == ErrorCode::SERVER_CANCELLED =>
         {
             LspError::Cancelled
+        }
+        async_lsp::Error::Response(response) if response.code == ErrorCode::METHOD_NOT_FOUND => {
+            LspError::Unsupported
         }
         error => LspError::Protocol(error.to_string()),
     }
@@ -1384,7 +1440,10 @@ fn build_router(context: &SessionContext) -> Router<RouterState> {
         publish_progress(state, &params);
         ControlFlow::Continue(())
     });
-    router.notification::<notification::ShowMessage>(|_, _| ControlFlow::Continue(()));
+    router.notification::<notification::ShowMessage>(|state, params| {
+        publish_message(state, &params);
+        ControlFlow::Continue(())
+    });
     router.notification::<notification::LogMessage>(|_, _| ControlFlow::Continue(()));
     router.notification::<notification::TelemetryEvent>(|_, _| ControlFlow::Continue(()));
     router.notification::<notification::LogTrace>(|_, _| ControlFlow::Continue(()));
@@ -1508,6 +1567,33 @@ fn publish_progress(state: &mut RouterState, params: &lsp_types::ProgressParams)
     }
 }
 
+/// The most of a server's message that is kept.
+const MAX_MESSAGE_CHARS: usize = 4096;
+
+/// Passes on an error the server asks to have shown. Servers send warnings and
+/// information about their routine work, which would replace something worth
+/// reading.
+fn publish_message(state: &mut RouterState, params: &lsp_types::ShowMessageParams) {
+    let text = params.message.trim();
+    if params.typ != lsp_types::MessageType::ERROR
+        || text.is_empty()
+        || state.retired.load(Ordering::Acquire)
+    {
+        return;
+    }
+    let text: String = text.chars().take(MAX_MESSAGE_CHARS).collect();
+    for doc in state.snapshots.docs_for_session(&state.key) {
+        let Some(delivery) = state.events.session_delivery(doc, &state.retired) else {
+            continue;
+        };
+        state.events.emit_now(LspEvent::ServerMessage {
+            doc,
+            text: text.clone(),
+            delivery,
+        });
+    }
+}
+
 fn client_capabilities() -> lsp_types::ClientCapabilities {
     lsp_types::ClientCapabilities {
         text_document: Some(lsp_types::TextDocumentClientCapabilities {
@@ -1550,6 +1636,9 @@ fn client_capabilities() -> lsp_types::ClientCapabilities {
                 ..Default::default()
             }),
             references: Some(lsp_types::ReferenceClientCapabilities {
+                dynamic_registration: Some(false),
+            }),
+            formatting: Some(lsp_types::DocumentFormattingClientCapabilities {
                 dynamic_registration: Some(false),
             }),
             ..Default::default()
@@ -2103,7 +2192,7 @@ impl SessionState {
         // meaningful.
         let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
-            let mut call = Box::pin(perform(server, request.kind, position));
+            let mut call = Box::pin(perform(server, request.kind, position, request.indentation));
             let mut settled: Option<Result<RawResult, async_lsp::Error>> = None;
             std::future::poll_fn(|context| {
                 if let Poll::Ready(value) = call.as_mut().poll(context) {
@@ -2166,6 +2255,7 @@ impl SessionState {
             RequestKind::Hover,
             RequestKind::Definition,
             RequestKind::References,
+            RequestKind::Formatting,
         ] {
             if let Some(entry) = self.in_flight.remove(&(doc, kind)) {
                 self.by_request.remove(&entry.id);
@@ -3410,6 +3500,21 @@ impl LspManager {
         self.request(doc, at, RequestKind::References)
     }
 
+    /// Asks for the edits that lay the whole document out, with levels of
+    /// `indentation` where the server leaves that to the editor.
+    pub fn request_formatting(
+        &mut self,
+        doc: LspDocumentId,
+        indentation: crate::editor_indent::Indentation,
+    ) -> LspRequestId {
+        self.request_with(
+            doc,
+            LspPosition::new(0, 0),
+            RequestKind::Formatting,
+            indentation,
+        )
+    }
+
     /// Cancels an in-flight request, sending `$/cancelRequest` to the server
     /// that owns it.
     pub fn cancel(&mut self, request: LspRequestId) {
@@ -3630,6 +3735,16 @@ impl LspManager {
     }
 
     fn request(&mut self, doc: LspDocumentId, at: LspPosition, kind: RequestKind) -> LspRequestId {
+        self.request_with(doc, at, kind, Default::default())
+    }
+
+    fn request_with(
+        &mut self,
+        doc: LspDocumentId,
+        at: LspPosition,
+        kind: RequestKind,
+        indentation: crate::editor_indent::Indentation,
+    ) -> LspRequestId {
         let id = LspRequestId(self.next_request);
         self.next_request += 1;
         let fail = |events: &EventSink, error: LspError| {
@@ -3662,6 +3777,7 @@ impl LspManager {
                 worktree: Arc::clone(&reference.worktree),
                 kind,
                 position,
+                indentation,
                 version: snapshot.version,
             }))
         {

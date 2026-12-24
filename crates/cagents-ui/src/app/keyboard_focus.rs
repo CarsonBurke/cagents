@@ -1234,8 +1234,10 @@ fn typed(event: &keyboard::Event) -> Option<&str> {
     else {
         return None;
     };
-    let chord = modifiers.control() || modifiers.alt() || modifiers.logo();
-    (!chord && !text.is_empty() && !text.chars().any(char::is_control)).then_some(text.as_str())
+    (!crate::interaction::is_chord(*modifiers)
+        && !text.is_empty()
+        && !text.chars().any(char::is_control))
+    .then_some(text.as_str())
 }
 
 #[cfg(test)]

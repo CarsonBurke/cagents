@@ -34,24 +34,44 @@ pub(super) fn history(
     reply::<AccountsHistory>(frame, proof, history, Vec::new())
 }
 
-pub(super) fn routing_usage(
+pub(super) fn report(
     host: &SharedHost,
     client_id: ClientId,
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
-    use crate::account::{cache::Cache, home::Homes, probe, registry::Store};
-
-    let request = payload::<RoutingUsage>(frame)?;
+    let AccountReport {
+        authority,
+        query,
+        archived,
+    } = payload::<AccountReport>(frame)?;
+    // Held through a refresh, as the baseline read holds it.
     let gate = control_gate(host);
-    let shared = gate.try_shared().ok_or_else(control_gate::busy)?;
+    let _shared = gate.shared();
     admit_shared_request(
         host,
         client_id,
-        &ClientRequest::DeviceOperation {
-            operation: device_service::Operation::AccountsRead,
+        &ClientRequest::Agent {
+            authority: authority.clone(),
+            operation: crate::agent_execution::Operation::AccountInfo(query.clone()),
         },
     )?;
+    let report = crate::host::agent_execution::account_report(host, &authority, query, archived)
+        // Refused as the baseline read is.
+        .map_err(|error| super::super::agent_acceptance_refusal(error.into()))?;
+    reply::<AccountReport>(frame, proof, AccountReportReply(report), Vec::new())
+}
+
+/// The account the device lists as `id`, at the `home` the caller last knew,
+/// when no change to it is under way. `noun` is what an error calls it.
+fn listed_account(
+    host: &SharedHost,
+    id: &crate::account::AccountId,
+    home: Option<std::path::PathBuf>,
+    noun: &str,
+) -> Result<crate::account::Account, ProtocolError> {
+    use crate::account::{home::Homes, registry::Store};
+
     let invalid = |message| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false);
     let registry = Store::installation()
         .ok_or_else(|| invalid("The account registry is unavailable".into()))?
@@ -65,15 +85,72 @@ pub(super) fn routing_usage(
     let account = registry
         .accounts(Homes::installation().as_ref())
         .into_iter()
-        .find(|account| !account.is_brokered() && account.id() == request.id)
-        .ok_or_else(|| invalid("The alternate account is no longer available".into()))?;
-    let home = account.resolved_home();
-    if (request.home.is_some() || !account.is_system()) && request.home != home {
-        return Err(invalid(
-            "The alternate account's home changed. Refresh Accounts and try again.".into(),
-        ));
+        .find(|account| !account.is_brokered() && account.id() == *id)
+        .ok_or_else(|| invalid(format!("The {noun} is no longer available")))?;
+    let current = account.resolved_home();
+    if (home.is_some() || !account.is_system()) && home != current {
+        return Err(invalid(format!(
+            "The {noun}'s home changed. Refresh Accounts and try again."
+        )));
     }
-    crate::host::account_lifecycle::ensure_paths(host, home)?;
+    crate::host::account_lifecycle::ensure_paths(host, current)?;
+    Ok(account)
+}
+
+/// Checks one account for a window that says what it knows of a sign-in.
+pub(super) fn check(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::account::{cache::Cache, probe};
+
+    let request = payload::<AccountCheck>(frame)?;
+    let gate = control_gate(host);
+    let shared = gate.shared();
+    // Admitted as reading the accounts is, and as the checks before this one.
+    admit_shared_request(
+        host,
+        client_id,
+        &ClientRequest::DeviceOperation {
+            operation: device_service::Operation::AccountsRead,
+        },
+    )?;
+    let account = listed_account(host, &request.id, request.home, "account")?;
+    let cache = Cache::installation();
+    device_service::prepare_check(&account, cache.as_ref(), request.sign_in)
+        .map_err(|message| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false))?;
+    // As for a routing read, nothing waits while the provider answers.
+    drop(shared);
+    let outcome = crate::host::account_refresh::run_foreground(
+        host,
+        probe::run(account, cache, request.force),
+    )?;
+    let checked = AccountCheckReply(AccountChecked::new(outcome));
+    reply::<AccountCheck>(frame, proof, checked, Vec::new())
+}
+
+pub(super) fn routing_usage(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::account::{cache::Cache, probe};
+
+    let request = payload::<RoutingUsage>(frame)?;
+    let gate = control_gate(host);
+    let shared = gate.try_shared().ok_or_else(control_gate::busy)?;
+    admit_shared_request(
+        host,
+        client_id,
+        &ClientRequest::DeviceOperation {
+            operation: device_service::Operation::AccountsRead,
+        },
+    )?;
+    let invalid = |message| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false);
+    let account = listed_account(host, &request.id, request.home, "alternate account")?;
     // The probe has its own account-home lock and launch admission.
     // After validating the request, let shutdown and other control
     // operations proceed while the provider reads usage.
