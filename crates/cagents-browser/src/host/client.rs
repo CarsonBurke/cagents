@@ -773,8 +773,14 @@ wrap_request_handler! {
             let apart = background
                 || target_disposition == WindowOpenDisposition::NEW_FOREGROUND_TAB
                 || target_disposition == WindowOpenDisposition::NEW_WINDOW;
-            // A page can press its own links, but not open panes by it.
-            if !apart || user_gesture == 0 || url.is_empty() || host::is_retiring(self.pane.0) {
+            // A page can press its own links, but not open panes by it, nor
+            // have one open what Chromium keeps pages from going to.
+            if !apart
+                || user_gesture == 0
+                || url.is_empty()
+                || url.starts_with("data:")
+                || host::is_retiring(self.pane.0)
+            {
                 return 0;
             }
             let (pane, url) = (self.pane.0, Some(url));

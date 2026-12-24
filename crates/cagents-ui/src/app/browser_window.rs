@@ -82,12 +82,21 @@ mod tests {
 
     /// Opens a window for `page`'s page, and returns its pane.
     fn open(app: &mut Cagents, page: CardId) -> CardId {
+        open_with(app, page, false, Some(PageWindow::fixture()))
+    }
+
+    fn open_with(
+        app: &mut Cagents,
+        page: CardId,
+        background: bool,
+        window: Option<PageWindow>,
+    ) -> CardId {
         let before: HashSet<_> = app.durable.cards.iter().map(|card| card.id).collect();
         drop(app.update(Message::OpenPageWindow {
             opener: page,
             url: blank(),
-            background: false,
-            window: Some(PageWindow::fixture()),
+            background,
+            window,
         }));
         let opened = app
             .durable
@@ -159,19 +168,17 @@ mod tests {
         assert_eq!(app.workspace.focused(), Some(ids[3]));
     }
 
-    /// A link opened behind its page waits there, and the person reads on.
+    /// Links opened behind their page line up there, and the person reads on.
     #[test]
     fn a_link_opened_behind_its_page_leaves_the_keyboard_there() {
         let (mut app, ids) = super::super::tests::four_terminals();
         let page = ids[0];
         drop(app.update(Message::FocusCard(page)));
-        drop(app.update(Message::OpenPageWindow {
-            opener: page,
-            url: blank(),
-            background: true,
-            window: None,
-        }));
-        assert_eq!(app.durable.cards.len(), ids.len() + 1);
+        let first = open_with(&mut app, page, true, None);
+        let second = open_with(&mut app, page, true, None);
+        assert_eq!(order(&app)[..4], [page, first, second, ids[1]]);
+        let saved: Vec<_> = app.durable.cards.iter().map(|card| card.id).collect();
+        assert_eq!(saved, order(&app));
         assert_eq!(app.workspace.focused(), Some(page));
     }
 

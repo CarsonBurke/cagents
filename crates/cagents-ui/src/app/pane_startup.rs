@@ -1574,6 +1574,25 @@ impl Cagents {
         self.add_browser_pane(url, None)
     }
 
+    /// The last of the panes beside `opener` that its page opened, or
+    /// `opener` itself: links opened behind a page line up in the order the
+    /// person pressed them.
+    #[cfg(target_os = "linux")]
+    fn last_page_opened_by(&self, opener: CardId) -> CardId {
+        self.workspace
+            .order()
+            .skip_while(|card| *card != opener)
+            .skip(1)
+            .take_while(|card| {
+                matches!(
+                    self.cards.get(card),
+                    Some(CardRuntime::Browser(browser)) if browser.opener == Some(opener)
+                )
+            })
+            .last()
+            .unwrap_or(opener)
+    }
+
     /// Opens `url`, for the page that asked if one did, in the window that
     /// page already has open for it if there is one. Its pane goes beside its
     /// page's, wherever that is filed, and takes the keyboard only from it: a
@@ -1677,7 +1696,13 @@ impl Cagents {
         let width_fraction = self.new_pane_fraction(self.settings.default_column_fraction);
         let (index, durable_index) = opener.map_or_else(
             || self.pane_insertion_indices(),
-            |opener| self.pane_insertion_indices_after(opener),
+            |opener| {
+                self.pane_insertion_indices_after(if background {
+                    self.last_page_opened_by(opener)
+                } else {
+                    opener
+                })
+            },
         );
         let durable_index = opener
             .filter(|_| !shown)
