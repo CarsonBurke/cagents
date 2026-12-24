@@ -2970,6 +2970,20 @@ fn answerable_status(
     Ok((agent, run))
 }
 
+/// Tells whoever reads an interrupted `run` that a person took its agent over
+/// since, ahead of why it ended.
+fn note_takeover(registry: &Registry, run: &mut Run) -> Result<(), String> {
+    use crate::agent_execution::TAKEN_OVER_AFTER_INTERRUPTION;
+    if run.state == State::Interrupted && registry.agent_is_interactive(run.agent)? {
+        let ended = run.result.diagnostic.take();
+        run.result.diagnostic = Some(ended.map_or_else(
+            || TAKEN_OVER_AFTER_INTERRUPTION.into(),
+            |ended| format!("{TAKEN_OVER_AFTER_INTERRUPTION}\n{ended}"),
+        ));
+    }
+    Ok(())
+}
+
 /// A live parent turn can be working ahead of the standing run. Preserve
 /// a blocking interruption so an owner can still resolve it.
 pub(super) fn agent_state(host: &SharedHost, agent: &Agent, recorded: State) -> State {
@@ -4179,17 +4193,24 @@ pub(super) fn process(
             process_request(host, authority, operation).map_err(String::from)
         }
         Operation::Status(id) => {
-            answerable_status(host, &authority, id).map(|(agent, run)| Reply::Status { agent, run })
+            let (agent, mut run) = answerable_status(host, &authority, id)?;
+            let registry = registry(host)?;
+            note_takeover(
+                &registry.lock().unwrap_or_else(|p| p.into_inner()),
+                &mut run,
+            )?;
+            Ok(Reply::Status { agent, run })
         }
         Operation::Run(id) => {
             let answerer = Answerer::of(host, &authority)?;
             let registry = registry(host)?;
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            let run = registry.agent_run(id)?;
+            let mut run = registry.agent_run(id)?;
             let agent = registry.agent(run.agent)?;
             if !answerer.may_answer(&agent) {
                 return Err(unowned_status(agent.id));
             }
+            note_takeover(&registry, &mut run)?;
             Ok(Reply::Status { agent, run })
         }
         Operation::Submitted(key) => {

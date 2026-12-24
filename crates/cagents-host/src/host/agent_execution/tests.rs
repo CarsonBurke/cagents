@@ -6997,6 +6997,55 @@ fn an_owner_answers_and_interrupts_only_its_own_active_run() {
     );
 }
 
+/// The person may have had it finish the work, which its owner would otherwise
+/// start again.
+#[test]
+fn an_interrupted_runs_owner_is_told_that_a_person_took_the_agent_over() {
+    use crate::agent_execution::TAKEN_OVER_AFTER_INTERRUPTION;
+    if isolated("an_interrupted_runs_owner_is_told_that_a_person_took_the_agent_over").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let owner = Authority::default();
+    let accepted = submit(&host, &owner, request.clone()).unwrap();
+    assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+    let agent = accepted.agent.id;
+    std::fs::write(path.parent().unwrap().join("exit-before-result"), "").unwrap();
+    let cut_short = submit(
+        &host,
+        &owner,
+        Submit {
+            destination: Destination::Existing(agent),
+            idempotency_key: "cut-short".into(),
+            ..request
+        },
+    )
+    .unwrap();
+    let ended = settled(&host, cut_short.run.id);
+    assert_eq!(ended.state, State::Interrupted, "{ended:?}");
+    let reason = ended.result.diagnostic.unwrap_or_default();
+    let said = |operation| match process(&host, owner.clone(), operation) {
+        Ok(Reply::Status { run, .. }) => run.result.diagnostic.unwrap_or_default(),
+        reply => panic!("{reply:?}"),
+    };
+    let reads = [Operation::Status(agent), Operation::Run(ended.id)];
+    for read in reads.clone() {
+        assert_eq!(said(read), reason);
+    }
+
+    registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .claim_agent_interaction(agent, None)
+        .unwrap();
+    for read in reads {
+        let said = said(read);
+        assert!(said.starts_with(TAKEN_OVER_AFTER_INTERRUPTION), "{said}");
+        assert!(said.ends_with(&reason), "{said}");
+    }
+}
+
 #[test]
 fn a_project_is_found_by_its_name() {
     if isolated("a_project_is_found_by_its_name").is_some() {
