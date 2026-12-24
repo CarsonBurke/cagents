@@ -148,8 +148,8 @@ impl Cagents {
     }
 }
 
-/// The sessions that worked on the pull request and still remember it, the
-/// one that has it now first.
+/// The sessions that made the pull request's changes and still remember it,
+/// the one that has it now first.
 fn workers(context: &Context, asked: Asked) -> Result<Vec<TerminalId>, String> {
     // With no daemon running there is no agent to ask either.
     let mut client = context.connect_for(false, Purpose::Read, Activity::ViewWork)?;
@@ -160,7 +160,13 @@ fn workers(context: &Context, asked: Asked) -> Result<Vec<TerminalId>, String> {
     Ok(shown
         .holder
         .into_iter()
-        .chain(shown.others)
+        // One that only reviewed or merged it knows less than its maker.
+        .chain(
+            shown
+                .others
+                .into_iter()
+                .filter(|worker| worker.relation.holds()),
+        )
         .filter(|worker| !worker.moved_on)
         .map(|worker| worker.session)
         .collect())

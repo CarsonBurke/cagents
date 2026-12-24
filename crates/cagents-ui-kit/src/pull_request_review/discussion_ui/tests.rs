@@ -901,7 +901,6 @@ fn a_write_under_way_is_named_for_what_it_is() {
         let write = Write::from(&mutation);
         assert!(write.sending.starts_with(named), "{}", write.sending);
     }
-    assert!(UNCONFIRMED.contains(CHECKED_GITHUB));
 }
 
 /// A review with a write under way isn't left, and names what it is sending.
@@ -1729,8 +1728,31 @@ fn a_comment_that_was_not_posted_stays_in_the_box() {
     assert_eq!(state.discussion.comment.text(), "Reads well.");
     drop(state.update_discussion(Action::PostComment));
     assert!(!state.discussion.busy, "it may have been posted");
-    drop(state.update_discussion(Action::AcknowledgeUnknown));
-    assert_eq!(state.discussion.comment.text(), "");
+
+    // Until the person has looked, what was sent is what they look for.
+    write_comment(&mut state, " And more.");
+    drop(state.update_discussion(Action::AskAgent));
+    assert!(!state.discussion.asking);
+    assert_eq!(state.discussion.comment.text(), "Reads well.");
+
+    // It isn't on GitHub, so it is still here to post.
+    let pressed = crate::pull_request_review::tests::press_named(
+        || state.discussion_notice(false).expect("a lost answer"),
+        "It isn't there",
+    );
+    assert!(
+        matches!(
+            pressed.as_deref(),
+            Some([super::super::Action::Discussion(Action::Fenced { action, .. })])
+                if matches!(&**action, Action::Settle { arrived: false })
+        ),
+        "{pressed:?}"
+    );
+    drop(state.update_discussion(Action::Settle { arrived: false }));
+    assert_eq!(state.discussion.comment.text(), "Reads well.");
+    state.load = LoadState::Ready;
+    drop(state.update_discussion(Action::PostComment));
+    assert!(state.discussion.busy, "it can be sent again");
 }
 
 /// Only the draft that may be on GitHub goes once the reader has looked
@@ -1771,7 +1793,7 @@ fn checking_github_clears_only_the_draft_that_was_sent() {
         "{pressed:?}"
     );
 
-    drop(restored.update_discussion(Action::AcknowledgeUnknown));
+    drop(restored.update_discussion(Action::Settle { arrived: true }));
     assert_eq!(restored.discussion.comment.text(), "");
     let composer = restored.discussion.composer.as_ref().unwrap();
     assert_eq!(composer.content.text(), "Why here?");

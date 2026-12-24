@@ -69,7 +69,11 @@ pub enum Action {
         generation: u64,
         outcome: Outcome,
     },
-    AcknowledgeUnknown,
+    /// The person looked for the write GitHub never answered, and whether it
+    /// is there.
+    Settle {
+        arrived: bool,
+    },
     OpenLink(String),
 }
 
@@ -187,12 +191,10 @@ impl From<&Mutation> for Write {
     }
 }
 
-/// The button that settles a write GitHub never answered.
-const CHECKED_GITHUB: &str = "I checked GitHub; continue";
 // What something else has to wait for. Each of these is also said away from
 // the review, whose files can be hidden, and the button it names with them.
-/// Waits for [`CHECKED_GITHUB`].
-const UNCONFIRMED: &str = "GitHub didn't confirm your last review change. Check it there, then press “I checked GitHub; continue” above the review's files. If they're hidden, press Show review files first.";
+/// Waits for [`Action::Settle`].
+const UNCONFIRMED: &str = "GitHub didn't confirm your last review change. Look for it there, then answer the question above the review's files. If they're hidden, press Show review files first.";
 /// Waits for a draft that couldn't be saved. Trying again doesn't always
 /// help, and the reason, which is beside the button, says what does.
 const UNSAVED: &str = "Your review draft couldn't be saved. The reason and Retry saving draft are above the review's files. If they're hidden, press Show review files first.";
@@ -547,6 +549,13 @@ impl State {
         self.discussion_write_blocker().is_none()
     }
 
+    /// Whether `draft` stays as it is: a write is on its way, or this is what
+    /// the last one carried and nobody knows yet whether GitHub has it.
+    fn holds(&self, draft: cache::Sent) -> bool {
+        self.discussion.busy
+            || (self.discussion.unknown.is_some() && self.discussion.sent == Some(draft))
+    }
+
     fn can_discard_draft(&self) -> bool {
         !self.discussion.busy && self.discussion.unknown.is_none()
     }
@@ -554,8 +563,12 @@ impl State {
     /// What to save before a draft goes to GitHub, and where: the drafts as
     /// they are, with the one being sent waiting for an answer. Whoever reads
     /// it before GitHub's answer replaces it, in another window or after this
-    /// one died, can't send the draft again unwarned.
+    /// one died, can't send the draft again unwarned. A review too large to be
+    /// saved leaves no draft for them to read.
     fn receipt(&self) -> Option<(Arc<dyn cache::Store>, cache::Snapshot)> {
+        if self.files.len() > cache::MAX_CACHED_FILES {
+            return None;
+        }
         let cache = self.cache.clone()?;
         let mut snapshot = self.snapshot()?;
         let drafts = snapshot.drafts.as_mut()?;
@@ -643,7 +656,7 @@ impl State {
                 | Action::Reply(_)
                 | Action::Edit(_)
                 | Action::Reanchor
-                | Action::AcknowledgeUnknown
+                | Action::Settle { .. }
         ) {
             self.discussion.composer_revision = self.discussion.composer_revision.wrapping_add(1);
         }
@@ -653,7 +666,7 @@ impl State {
                 Action::Cancel
                     | Action::HandedOver(_)
                     | Action::Finished { .. }
-                    | Action::AcknowledgeUnknown
+                    | Action::Settle { .. }
                     | Action::Event(_)
                     | Action::Begin(_)
                     | Action::BeginFile(_)
@@ -801,10 +814,10 @@ impl State {
                 self.refreshing = false;
                 self.load_started = None;
             }
-            Action::AcknowledgeUnknown if !self.discussion.busy => {
+            Action::Settle { arrived } if !self.discussion.busy => {
                 self.discussion.unknown = None;
                 // Only the draft that was sent can be on GitHub.
-                match self.discussion.sent.take() {
+                match self.discussion.sent.take().filter(|_| arrived) {
                     Some(cache::Sent::Composer) => self.discussion.composer = None,
                     Some(cache::Sent::Summary) => {
                         self.discussion.summary = text_editor::Content::new();
@@ -862,7 +875,7 @@ impl State {
             // Drafting is local until it is saved, so a background refresh
             // must not swallow keystrokes. Only an in-flight write, whose
             // completion replaces the draft, holds them back.
-            Action::Composer(action) if !self.discussion.busy => {
+            Action::Composer(action) if !self.holds(cache::Sent::Composer) => {
                 if let Some(composer) = &mut self.discussion.composer {
                     composer.content.perform(action);
                 }
@@ -878,7 +891,7 @@ impl State {
                     }
                 }
             }
-            Action::Summary(action) if !self.discussion.busy => {
+            Action::Summary(action) if !self.holds(cache::Sent::Summary) => {
                 self.discussion.summary.perform(action)
             }
             Action::CommentBox(action) if self.can_write_comment() => {
@@ -886,6 +899,7 @@ impl State {
             }
             Action::AskAgent => {
                 if !self.discussion.asking
+                    && !self.holds(cache::Sent::Comment)
                     && let Some(target) = &self.target
                 {
                     self.discussion.asking = true;
@@ -898,7 +912,8 @@ impl State {
             // What was written since stays.
             Action::HandedOver(text) => {
                 self.discussion.asking = false;
-                if !self.discussion.busy && text == Some(self.discussion.comment.text()) {
+                if !self.holds(cache::Sent::Comment) && text == Some(self.discussion.comment.text())
+                {
                     self.discussion.comment = text_editor::Content::new();
                     self.discussion.comment_error = None;
                 }
@@ -1279,7 +1294,7 @@ impl State {
                     return self.send_discussion(authority, Mutation::Submit { request, comments });
                 }
             }
-            Action::AcknowledgeUnknown
+            Action::Settle { .. }
             | Action::ToggleReview
             | Action::CloseReview
             | Action::DismissReview(_)
@@ -1298,10 +1313,10 @@ impl State {
             })
     }
 
-    /// Whether the comment box takes text: not while what is in it is being
-    /// posted, nor before the text kept from last time is back in it.
+    /// Whether the comment box takes text: not while what is in it is, or may
+    /// have been, posted, nor before the text kept from last time is back in it.
     fn can_write_comment(&self) -> bool {
-        self.load == LoadState::Ready && !self.discussion.busy
+        self.load == LoadState::Ready && !self.holds(cache::Sent::Comment)
     }
 
     /// One place to answer the pull request from, whether GitHub or an agent
@@ -1340,7 +1355,8 @@ impl State {
             crate::ui_controls::button::secondary("Ask an agent")
                 .instead("Opening…", self.discussion.asking)
                 .on_press_maybe(
-                    (!self.discussion.busy && !self.discussion.asking).then_some(Action::AskAgent),
+                    (!self.holds(cache::Sent::Comment) && !self.discussion.asking)
+                        .then_some(Action::AskAgent),
                 ),
             "Puts this in a chat, where you send it",
         );
@@ -1541,7 +1557,7 @@ impl State {
                     .placeholder("Write a review summary (optional)")
                     .padding(space::M)
                     .height(96);
-                if !self.discussion.busy {
+                if !self.holds(cache::Sent::Summary) {
                     editor = editor.on_action(Action::Summary);
                 }
                 rows.push(editor.into());
@@ -1587,7 +1603,7 @@ impl State {
                     if let Some(composer) = &self.discussion.composer {
                         let mut editor =
                             text_editor::TextEditor::new(&composer.content).height(100);
-                        if !self.discussion.busy {
+                        if !self.holds(cache::Sent::Composer) {
                             editor = editor.on_action(Action::Composer);
                         }
                         rows.push(editor.into());
@@ -1789,16 +1805,17 @@ impl State {
     pub(super) fn discussion_notice(&self, modal_open: bool) -> Option<Element<'_, super::Action>> {
         let message = self.discussion.unknown.as_ref()?;
         let what = match self.discussion.sent {
-            Some(cache::Sent::Comment) => {
-                "Your comment may have been posted. Check GitHub, then continue, which clears it here."
-            }
+            Some(cache::Sent::Comment) => "Your comment may have been posted. Is it on GitHub?",
             Some(cache::Sent::Composer) => {
-                "Your review comment may be on GitHub. Check there, then continue, which clears it here."
+                "Your review comment may have been posted. Is it on GitHub?"
             }
-            Some(cache::Sent::Summary) => {
-                "Your review may have been submitted. Check GitHub, then continue, which clears its summary here."
-            }
+            Some(cache::Sent::Summary) => "Your review may have been submitted. Is it on GitHub?",
             None => "Your last review change may have reached GitHub. Check there, then continue.",
+        };
+        // What isn't there stays here, to be sent again.
+        let answers: &[(&str, bool)] = match self.discussion.sent {
+            Some(_) => &[("It's there", true), ("It isn't there", false)],
+            None => &[("I checked GitHub; continue", true)],
         };
         let on_github = self.target.as_ref().map(|target| {
             crate::ui_controls::button::quiet("Open on GitHub").on_press_maybe(
@@ -1812,14 +1829,16 @@ impl State {
                 .wrapping(iced::widget::text::Wrapping::Word)
                 .width(Length::Fill)
                 .into(),
-            widget::row::with_capacity(2)
+            widget::row::with_capacity(3)
                 .push_maybe(on_github)
-                .push(
-                    crate::ui_controls::button::quiet(CHECKED_GITHUB).on_press_maybe(
-                        (!modal_open && !self.discussion.busy)
-                            .then_some(Action::AcknowledgeUnknown),
-                    ),
-                )
+                .extend(answers.iter().map(|(label, arrived)| {
+                    crate::ui_controls::button::quiet(*label)
+                        .on_press_maybe(
+                            (!modal_open && !self.discussion.busy)
+                                .then_some(Action::Settle { arrived: *arrived }),
+                        )
+                        .into()
+                }))
                 .spacing(space::S)
                 .wrap()
                 .into(),
@@ -2358,7 +2377,7 @@ impl State {
                 let mut editor = text_editor::TextEditor::new(&composer.content)
                     .placeholder("Leave a review comment…")
                     .height(140);
-                if !self.discussion.busy {
+                if !self.holds(cache::Sent::Composer) {
                     editor = editor.on_action(Action::Composer);
                 }
                 rows.push(editor.into());
