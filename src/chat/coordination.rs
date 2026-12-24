@@ -408,7 +408,10 @@ pub fn may_recognize(item: &Item, provider: Provider) -> bool {
                     | "listAgents"
             ),
             Provider::Omp => matches!(name.as_str(), "task" | "hub"),
-            Provider::Antigravity => name == ANTIGRAVITY_SUBAGENT,
+            Provider::Antigravity => matches!(
+                name.as_str(),
+                ANTIGRAVITY_SUBAGENT | ANTIGRAVITY_MESSAGE | ANTIGRAVITY_MANAGE
+            ),
             // Its coordination tools aren't read yet.
             Provider::Muse => false,
         },
@@ -1337,6 +1340,8 @@ fn native(
 /// The title Antigravity gives its `invoke_subagent` call, which the ACP
 /// adapter shows as the step's name.
 const ANTIGRAVITY_SUBAGENT: &str = "Run invoke_subagent";
+const ANTIGRAVITY_MESSAGE: &str = "Run send_message";
+const ANTIGRAVITY_MANAGE: &str = "Run manage_subagents";
 
 fn field<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or_default()
@@ -1872,10 +1877,13 @@ fn omp_message(output: &str) -> Option<Received> {
 /// own state is how the step stands. The ACP adapter lists the subagent
 /// under the step's ID.
 fn antigravity(id: &str, name: &str, input: &str) -> Option<Coordination> {
-    if name != ANTIGRAVITY_SUBAGENT {
-        return None;
-    }
     let input: Value = serde_json::from_str(input).ok()?;
+    match name {
+        ANTIGRAVITY_SUBAGENT => {}
+        ANTIGRAVITY_MESSAGE => return antigravity_message(&input),
+        ANTIGRAVITY_MANAGE => return antigravity_managed(&input),
+        _ => return None,
+    }
     let model = field(&input, "Model");
     Some(Coordination {
         kind: Kind::Spawn(Spawn {
@@ -1890,6 +1898,63 @@ fn antigravity(id: &str, name: &str, input: &str) -> Option<Coordination> {
         }),
         outcome: Outcome::default(),
         subagents: vec![id.to_owned()],
+        cli: false,
+        sequence: None,
+    })
+}
+
+/// A message one of Antigravity's agents sends another. The chat names those
+/// it lists by its own ID for them; any other keeps its conversation's.
+fn antigravity_message(input: &Value) -> Option<Coordination> {
+    let to = field(input, "Recipient").trim();
+    let body = field(input, "Message").trim();
+    if body.is_empty() {
+        return None;
+    }
+    let agent = to.contains(':') || uuid::Uuid::try_parse(to).is_ok();
+    Some(Coordination {
+        kind: Kind::Message(Outbound {
+            kind: OutboundKind::Send,
+            to: to.into(),
+            body: Text::Inline(body.into()),
+            summary: String::new(),
+            waits: false,
+        }),
+        outcome: Outcome::default(),
+        subagents: agent.then(|| to.to_owned()).into_iter().collect(),
+        cli: false,
+        sequence: None,
+    })
+}
+
+/// What Antigravity's `manage_subagents` did, whose output is its record of
+/// the agents.
+fn antigravity_managed(input: &Value) -> Option<Coordination> {
+    let agents: Vec<String> = input["ConversationIds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    let (act, subagents) = match field(input, "Action") {
+        "list" | "list_peers" => (Act::Agents, Vec::new()),
+        "kill" => (
+            Act::Close {
+                agents: agents.clone(),
+            },
+            agents,
+        ),
+        "kill_all" => (Act::Close { agents: Vec::new() }, Vec::new()),
+        _ => return None,
+    };
+    Some(Coordination {
+        kind: Kind::Act(act),
+        outcome: Outcome {
+            agent_states: true,
+            ..Outcome::default()
+        },
+        subagents,
         cli: false,
         sequence: None,
     })
@@ -2914,6 +2979,45 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn antigravity_messages_and_managed_agents_are_read() {
+        let read = |name, input| native(Provider::Antigravity, "tool:m", name, input, "");
+        for (to, subagents) in [
+            ("tool:call_1", vec!["tool:call_1"]),
+            (
+                "9f0c1a52-6d0e-4b86-9a53-0f4d5a1c2b3e",
+                vec!["9f0c1a52-6d0e-4b86-9a53-0f4d5a1c2b3e"],
+            ),
+            ("the main conversation", vec![]),
+        ] {
+            let input =
+                serde_json::json!({"Recipient": to, "Message": "How far are you?"}).to_string();
+            let sent = read(ANTIGRAVITY_MESSAGE, &input).unwrap();
+            assert_eq!(sent.subagents, subagents);
+            let Kind::Message(message) = &sent.kind else {
+                panic!("a message");
+            };
+            assert_eq!(message.to, to);
+            assert_eq!(message.body, Text::Inline("How far are you?".into()));
+        }
+        let stopped = read(
+            ANTIGRAVITY_MANAGE,
+            r#"{"Action":"kill","ConversationIds":["tool:call_1"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            stopped.kind,
+            Kind::Act(Act::Close {
+                agents: vec!["tool:call_1".into()]
+            })
+        );
+        assert!(stopped.output_is_agent_states());
+        let listed = read(ANTIGRAVITY_MANAGE, r#"{"Action":"list"}"#).unwrap();
+        assert_eq!(listed.kind, Kind::Act(Act::Agents));
+        // An action a later version adds keeps its plain row.
+        assert!(read(ANTIGRAVITY_MANAGE, r#"{"Action":"pause"}"#).is_none());
     }
 
     #[test]
