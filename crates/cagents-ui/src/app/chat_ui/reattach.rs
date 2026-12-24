@@ -1033,6 +1033,25 @@ mod tests {
         due
     }
 
+    /// Between attempts and during one, nobody can say what the agent does, so
+    /// it keeps one name and place rather than flicker to "starting".
+    #[test]
+    fn a_chat_being_reconnected_is_not_called_starting() {
+        use crate::agent::standing::Standing;
+        let mut app = test_app();
+        let card = live_chat(&mut app, Some("thread"));
+        lose(&mut app, card, Instant::now());
+        app.observe_agent_activity_for_card(card, None);
+        let standing = |app: &Cagents| {
+            let state = app.card_state(card).expect("the chat's card");
+            app.card_agent(state).map(|(_, standing)| standing)
+        };
+        assert_eq!(standing(&app), Some(Standing::NotConnected));
+        make_attempt(&mut app, card);
+        assert!(app.chat_start_pending(card));
+        assert_eq!(standing(&app), Some(Standing::NotConnected));
+    }
+
     #[test]
     fn a_due_reattach_keeps_its_attempt_until_the_workspace_is_writable() {
         let mut app = test_app();
