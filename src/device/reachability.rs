@@ -4,6 +4,8 @@ use std::{fmt, io};
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "ui")]
+use super::ssh_diagnostics::network_failure;
 use super::ssh_diagnostics::ssh_remedy;
 use super::{Device, Reached, answer_wait, ssh_command_hint};
 
@@ -67,6 +69,17 @@ impl Reachability {
             None
         }
     }
+}
+
+/// Whether `message`, with which a device couldn't be reached, says the
+/// network didn't get there, as while it sleeps. Trying again later can help
+/// then; a refused login it would only repeat.
+#[cfg(feature = "ui")]
+pub fn may_be_asleep(reachability: Option<Reachability>, message: &str) -> bool {
+    reachability == Some(Reachability::Unreachable)
+        && (network_failure(message)
+            || message.contains(&UnreachableReason::TimedOut.to_string())
+            || message.contains(&UnreachableReason::PeerOffline.to_string()))
 }
 
 pub fn reachability_kind(error: &io::Error) -> Option<Reachability> {

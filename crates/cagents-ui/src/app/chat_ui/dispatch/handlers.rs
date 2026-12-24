@@ -730,7 +730,10 @@ impl Cagents {
         if runtime.is_draft() {
             return self.route_chat_draft(target);
         }
-        if runtime.can_send_after_idle_resume() || runtime.sends_by_reconnecting() {
+        if runtime.can_send_after_idle_resume()
+            || runtime.sends_by_reconnecting()
+            || runtime.sends_by_resuming_saved()
+        {
             let revision = runtime.revision;
             return self.wake_parked_chat(target, IdleResumeAction::Submit { revision, mode });
         }
