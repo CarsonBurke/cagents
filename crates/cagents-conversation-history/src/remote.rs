@@ -299,10 +299,22 @@ pub fn draft_model(launch: crate::chat::Launch) -> Result<Option<String>, String
 /// computer this window shows, this one included: its daemon keeps what was
 /// said.
 pub fn messages(query: String) -> Result<crate::wire::Messages, Unheard> {
-    let reply = connect().and_then(|mut daemon| ask(&mut daemon, &Request::Messages { query }));
+    let too_old = std::cell::Cell::new(false);
+    let connection = ReadConnection::open(
+        crate::terminal_ipc::CONVERSATION_HISTORY_PROTOCOL,
+        |device| {
+            too_old.set(true);
+            outdated(device)
+        },
+    );
+    let reply = connection
+        .map_err(connection_failure)
+        .and_then(|mut daemon| ask(&mut daemon, &Request::Messages { query }));
     match reply {
         Ok(Reply::Messages(messages)) => Ok(messages),
-        Err(error) if error.contains(crate::wire::UNKNOWN) => Err(Unheard::Outdated),
+        Err(error) if too_old.get() || error.contains(crate::wire::UNKNOWN) => {
+            Err(Unheard::Outdated)
+        }
         reply => {
             tracing::warn!(error = ?reply.err(), "what was said in chats was not searched");
             Err(Unheard::Failed)

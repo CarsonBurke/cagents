@@ -12,14 +12,17 @@ use cagents_conversation_history::{
     wire::{Heard, Messages, Passage},
 };
 use std::sync::atomic::AtomicU64;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long the reader pauses before the daemon is asked.
 const PAUSE: Duration = Duration::from_millis(120);
-/// How soon it is asked again while it still reads the transcripts.
+/// How soon it is asked again while it still reads the transcripts, or when it
+/// couldn't answer; then twice as late each time, up to [`LATEST`] times.
 const AGAIN: Duration = Duration::from_secs(3);
-/// A shorter search is in nearly every conversation.
-const SHORTEST: usize = 2;
+const LATEST: u32 = 16;
+/// How long the daemon rests between two questions asked again, in times what
+/// it took to answer the last.
+const REST: u32 = 4;
 
 pub type Answer = Result<Messages, Unheard>;
 
@@ -32,6 +35,10 @@ pub(super) struct Listening {
     turn: Arc<tokio::sync::Mutex<()>>,
     /// Whether the latest question has no answer yet.
     waiting: bool,
+    /// When the latest question is put to the daemon.
+    asked: Option<Instant>,
+    /// How many questions in a row it couldn't answer.
+    failures: u32,
     /// The search the answer is to, as [`Query::text`] has it.
     answered: String,
     conversations: HashMap<String, Heard>,
@@ -65,16 +72,18 @@ impl Listening {
 
     /// Whether the search may yet find more.
     pub(super) fn pending(&self) -> bool {
-        self.waiting || self.reading.is_some()
+        self.waiting || self.progress().is_some()
     }
 
-    /// How much of what was said has been read, while some isn't.
+    /// How much of what was said has been read, while much isn't: the chats
+    /// at work always have something new.
     pub(super) fn progress(&self) -> Option<String> {
         let (read, total) = self.reading?;
-        Some(match (read * 100).checked_div(total) {
-            Some(percent) => format!("reading messages, {percent}%"),
-            None => "reading messages…".to_owned(),
-        })
+        match (read * 100).checked_div(total) {
+            Some(99..) => None,
+            Some(percent) => Some(format!("still reading older chats, {percent}%")),
+            None => Some("still reading older chats".to_owned()),
+        }
     }
 
     /// Why what was said wasn't all searched, for the reader.
@@ -84,7 +93,7 @@ impl Listening {
         }
         let only = "Only titles and excerpts were searched.";
         Some(match self.unheard? {
-            Unheard::Failed => format!("{only} Search again to try the messages."),
+            Unheard::Failed => format!("{only} Trying the messages again…"),
             Unheard::Outdated => match crate::device::selected() {
                 Some(device) => format!(
                     "{only} Update cagents on {} to search every message.",
@@ -108,6 +117,7 @@ impl Listening {
             Some(heard) if self.answered == query.text() => Told {
                 words: heard.words,
                 whole: heard.whole,
+                together: heard.together,
             },
             Some(heard) => query.told(heard.passages.iter().map(|passage| passage.text.as_str())),
             None => Told::default(),
@@ -121,9 +131,13 @@ impl Listening {
 
     fn take(&mut self, query: &Query, answer: Answer) {
         self.waiting = false;
-        self.answered = query.text().to_owned();
+        self.failures = match answer {
+            Err(Unheard::Failed) => self.failures.saturating_add(1),
+            _ => 0,
+        };
         match answer {
             Ok(messages) => {
+                self.answered = query.text().to_owned();
                 self.reading = messages.reading.then_some((messages.read, messages.total));
                 self.partly = messages.failed;
                 self.unheard = None;
@@ -133,13 +147,30 @@ impl Listening {
                     .map(|heard| (heard.conversation.clone(), heard))
                     .collect();
             }
-            Err(unheard) => {
+            // It is asked again, and what it said before still holds.
+            Err(Unheard::Failed) => {
                 self.reading = None;
                 self.partly = false;
-                self.unheard = Some(unheard);
+                self.unheard = Some(Unheard::Failed);
+            }
+            Err(Unheard::Outdated) => {
+                self.reading = None;
+                self.partly = false;
+                self.unheard = Some(Unheard::Outdated);
                 self.conversations.clear();
             }
         }
+    }
+
+    /// How long to wait before the same question is asked again, if another
+    /// answer may say more.
+    fn again(&self) -> Option<Duration> {
+        if self.failures > 0 {
+            let times = 1_u32.checked_shl(self.failures - 1).unwrap_or(LATEST);
+            return Some(AGAIN * times.min(LATEST));
+        }
+        let took = self.asked.map_or(Duration::ZERO, |asked| asked.elapsed());
+        self.reading.map(|_| AGAIN.max(took * REST))
     }
 }
 
@@ -149,18 +180,20 @@ impl Cagents {
     pub(super) fn listen(&mut self) -> Task<Message> {
         let query = Query::new(&self.resume_ui.query);
         let listening = &mut self.resume_ui.listening;
-        let length = query.text().chars().count();
-        if (1..SHORTEST).contains(&length) {
+        // One letter is in nearly every conversation. In other scripts one
+        // character, of more bytes, can be a word.
+        if query.text().len() == 1 {
             listening.clear();
             return Task::none();
         }
-        listening.waiting = length > 0;
+        listening.waiting = !query.text().is_empty();
         self.ask_what_was_said(&query, PAUSE)
     }
 
     fn ask_what_was_said(&mut self, query: &Query, after: Duration) -> Task<Message> {
         let listening = &mut self.resume_ui.listening;
         let question = listening.next();
+        listening.asked = Some(Instant::now() + after);
         // A test answers for the daemon.
         if cfg!(test) {
             return Task::none();
@@ -189,19 +222,32 @@ impl Cagents {
             return Task::none();
         }
         let query = Query::new(&state.query);
-        // More of the same search arrives while the reader looks at the list,
-        // so the row they see highlighted stays the one Enter opens.
-        if state.listening.answered == query.text() && !state.visible.is_empty() {
-            state.selected = Some(state.selected_index());
+        // The answer arrives while the reader looks at the list, so the row
+        // they see highlighted stays the one Enter opens, unless it only has
+        // the letters of what they typed.
+        let highlighted = state.selected_index();
+        let pinned = state.selected.is_none()
+            && !query.text().is_empty()
+            && state.selected_row().is_some_and(|row| {
+                let told = state.listening.told(row, &query);
+                query.fit_told(&row.keys, told) != Some(Fit::Loose)
+            });
+        if pinned {
+            state.selected = Some(highlighted);
         }
         let selected = state.selection_to_keep();
         state.listening.take(&query, answer);
-        let reading = state.listening.reading.is_some();
+        let again = state.listening.again();
         self.resume_rows_changed(selected);
-        if reading && !query.text().is_empty() {
-            self.ask_what_was_said(&query, AGAIN)
+        let moved = pinned && self.resume_ui.selected_index() != highlighted;
+        let reveal = if moved {
+            self.reveal_resume_selection()
         } else {
             Task::none()
+        };
+        match again.filter(|_| !query.text().is_empty()) {
+            Some(after) => Task::batch([reveal, self.ask_what_was_said(&query, after)]),
+            None => reveal,
         }
     }
 }

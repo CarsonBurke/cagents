@@ -90,8 +90,12 @@ pub enum Fit {
     InTitle,
     /// Its title and place have every word.
     Named,
-    /// What was said in it has the query as typed.
+    /// What its keys keep of what was said has the query as typed.
     Said,
+    /// Something else that was said has it as typed.
+    Heard,
+    /// One message has every word.
+    Together,
     /// Its title, place and what was said in it have every word.
     Words,
     /// Some word is only its agent, model, account, branch or folder.
@@ -138,6 +142,7 @@ impl Query {
         for passage in passages {
             let passage = passage.to_lowercase();
             told.whole |= passage.contains(&self.whole);
+            told.together |= self.words.iter().all(|word| passage.contains(word));
             for (index, word) in self.words.iter().enumerate().take(64) {
                 told.words |= u64::from(passage.contains(word.as_str())) << index;
             }
@@ -166,8 +171,15 @@ impl Query {
             return Some(Fit::Named);
         }
         let has = |key: &str, text: &str| memmem::find(key.as_bytes(), text.as_bytes()).is_some();
-        if more.whole || has(&keys.said, &self.whole) {
+        if has(&keys.said, &self.whole) {
             return Some(Fit::Said);
+        }
+        if more.whole {
+            return Some(Fit::Heard);
+        }
+        let together = |message: &str| self.words.iter().all(|word| has(message, word));
+        if more.together || keys.said.lines().any(together) {
+            return Some(Fit::Together);
         }
         let told = |(index, word): (usize, &String)| {
             keys.name(word) || has(&keys.said, word) || more.has(index)
@@ -203,6 +215,18 @@ impl Query {
         shown: &[&str],
         lead: usize,
     ) -> Option<String> {
+        self.passage_of(keys, said, shown, lead)
+            .map(|(_, passage)| passage)
+    }
+
+    /// A [`Self::passage`], and which of the messages in `said` it is from.
+    pub fn passage_of(
+        &self,
+        keys: &Keys,
+        said: &[&str],
+        shown: &[&str],
+        lead: usize,
+    ) -> Option<(usize, String)> {
         let mut lacking = self.words.iter().filter(|word| !keys.name(word)).peekable();
         lacking.peek()?;
         let shown: Vec<_> = shown
@@ -213,7 +237,10 @@ impl Query {
         if seen(&self.whole) {
             return None;
         }
-        let find = |text: &String| said.iter().find_map(|said| around(said, text, lead));
+        let find = |text: &String| {
+            let mut said = said.iter().enumerate();
+            said.find_map(|(index, said)| Some((index, around(said, text, lead)?)))
+        };
         find(&self.whole).or_else(|| lacking.filter(|word| !seen(word)).find_map(find))
     }
 }
@@ -234,6 +261,8 @@ pub struct Told {
     pub words: u64,
     /// Whether one has it as typed.
     pub whole: bool,
+    /// Whether one has all of its words.
+    pub together: bool,
 }
 
 impl Told {
@@ -610,6 +639,7 @@ mod tests {
             keys("Fix preinvoice rounding", "shop", ""),
             keys("Rounding of an invoice", "shop", ""),
             keys("Tidy up", "shop", "why is invoice rounding off"),
+            keys("Tidy up", "shop", "rounding of an invoice"),
             // One message ends as the next begins.
             keys("Tidy up", "shop", "check the invoice\nrounding is off"),
             Keys::new(
@@ -630,6 +660,7 @@ mod tests {
                 Fit::InTitle,
                 Fit::Named,
                 Fit::Said,
+                Fit::Together,
                 Fit::Words,
                 Fit::Facts
             ]
@@ -648,16 +679,26 @@ mod tests {
     fn what_was_said_beyond_the_keys_counts_as_said() {
         let query = Query::new("invoice rounding");
         let titled = keys("Invoice list", "shop", "tidy the list");
-        let told = |words, whole| query.fit_told(&titled, Told { words, whole });
-        assert_eq!(told(0, false), None);
-        assert_eq!(told(0b01, false), None, "the title has that word");
-        assert_eq!(told(0b10, false), Some(Fit::Words));
-        assert_eq!(told(0b11, true), Some(Fit::Said));
+        let told = |words, together, whole| {
+            let more = Told {
+                words,
+                whole,
+                together,
+            };
+            query.fit_told(&titled, more)
+        };
+        assert_eq!(told(0, false, false), None);
+        assert_eq!(told(0b01, false, false), None, "the title has that word");
+        assert_eq!(told(0b10, false, false), Some(Fit::Words));
+        assert_eq!(told(0b11, false, false), Some(Fit::Words));
+        assert_eq!(told(0b11, true, false), Some(Fit::Together));
+        assert_eq!(told(0b11, true, true), Some(Fit::Heard));
         // The title still says more.
         let named = keys("Invoice rounding", "", "");
         let all = Told {
             words: 0b11,
             whole: true,
+            together: true,
         };
         assert_eq!(query.fit_told(&named, all), Some(Fit::Title));
 
@@ -667,10 +708,13 @@ mod tests {
             longer.told(["the invoice\u{2026}", "ROUNDING offers"]),
             Told {
                 words: 0b111,
-                whole: false
+                whole: false,
+                together: false,
             }
         );
         assert!(query.told(["an Invoice rounding"]).whole);
+        let apart = query.told(["rounding an invoice"]);
+        assert!(apart.together && !apart.whole);
         assert_eq!(query.told([]), Told::default());
     }
 

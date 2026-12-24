@@ -3816,6 +3816,7 @@ fn said_in(app: &Cagents, title: &str, words: u32, line: &str) -> Heard {
         conversation: row.conversation().unwrap().into(),
         words: (1 << words) - 1,
         whole: true,
+        together: true,
         passages: vec![Passage {
             by_reader: false,
             text: line.into(),
@@ -3900,7 +3901,7 @@ fn what_is_heard_later_does_not_move_the_choice() {
     assert!(listening.pending());
     assert_eq!(
         listening.progress().as_deref(),
-        Some("reading messages, 50%")
+        Some("still reading older chats, 50%")
     );
 
     hears(&mut app, vec![first, second.clone()], false);
@@ -3918,6 +3919,44 @@ fn what_is_heard_later_does_not_move_the_choice() {
     let _ = app.update_resume(Action::Heard(asked, Ok(late)));
     assert!(!app.resume_ui.open);
     assert!(!app.resume_ui.listening.pending());
+}
+
+/// The first answer can put a chat above the one highlighted since the reader
+/// typed, which stays the one Enter opens.
+#[test]
+fn the_first_answer_does_not_move_the_highlight_to_another_chat() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = searching(directory.path(), &["Sweep warnings", "Port a rewrite"]);
+    // The agent of both.
+    let _ = app.update_resume(Action::Query("claude".into()));
+    assert_eq!(listed(&app), ["Sweep warnings", "Port a rewrite"]);
+    let told = said_in(&app, "Port a rewrite", 1, "ask claude");
+    hears(&mut app, vec![told], false);
+    assert_eq!(listed(&app), ["Port a rewrite", "Sweep warnings"]);
+    let chosen = app.resume_ui.selected_row().unwrap();
+    assert_eq!(chosen.title, "Sweep warnings");
+
+    // Another search begins at its best again.
+    let _ = app.update_resume(Action::Query("ask claude".into()));
+    let chosen = app.resume_ui.selected_row().unwrap();
+    assert_eq!(chosen.title, "Port a rewrite");
+}
+
+/// What was found stays listed while the daemon can't be asked.
+#[test]
+fn a_question_that_failed_keeps_what_was_heard() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = searching(directory.path(), &["Sweep warnings", "Port a rewrite"]);
+    let _ = app.update_resume(Action::Query("clause".into()));
+    let told = said_in(&app, "Port a rewrite", 1, "a clause");
+    hears(&mut app, vec![told.clone()], true);
+    let question = app.resume_ui.listening.question();
+    let _ = app.update_resume(Action::Heard(question, Err(Unheard::Failed)));
+    assert_eq!(listed(&app), ["Port a rewrite"]);
+    assert_eq!(app.resume_unlisted().len(), 1);
+    hears(&mut app, vec![told], false);
+    assert_eq!(listed(&app), ["Port a rewrite"]);
+    assert!(app.resume_unlisted().is_empty());
 }
 
 #[test]
@@ -3940,7 +3979,11 @@ fn a_search_that_could_not_hear_everything_says_so() {
     let _ = app.update_resume(Action::Heard(question, Err(Unheard::Failed)));
     assert_eq!(
         app.resume_unlisted(),
-        ["Only titles and excerpts were searched. Search again to try the messages."]
+        ["Only titles and excerpts were searched. Trying the messages again…"]
+    );
+    assert!(
+        app.resume_ui.listening.question() > question,
+        "it is asked again"
     );
 
     let _ = app.update_resume(Action::Query("sweep warnings".into()));

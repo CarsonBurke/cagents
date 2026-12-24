@@ -943,12 +943,19 @@ impl<'a> Search<'a> {
         summary: &scan::Summary,
         beside: &[&str],
     ) -> Option<(bool, String)> {
-        let passage = |said: &[&str]| self.query.passage(&row.keys, said, beside, LEAD);
-        let asked: Vec<_> = summary.asked.lines().collect();
-        passage(&asked).map(|asked| (true, asked)).or_else(|| {
-            let mut heard = self.heard.passages(row).iter();
-            heard.find_map(|heard| Some((heard.by_reader, passage(&[&heard.text])?)))
-        })
+        let heard = self.heard.passages(row);
+        let (by_reader, said): (Vec<_>, Vec<_>) = summary
+            .asked
+            .lines()
+            .map(|asked| (true, asked))
+            .chain(
+                heard
+                    .iter()
+                    .map(|heard| (heard.by_reader, heard.text.as_str())),
+            )
+            .unzip();
+        let (index, passage) = self.query.passage_of(&row.keys, &said, beside, LEAD)?;
+        Some((by_reader[index], passage))
     }
 
     /// What was said in `row`, or else which of its facts, the search found
