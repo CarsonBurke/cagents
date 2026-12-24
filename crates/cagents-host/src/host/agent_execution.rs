@@ -3765,17 +3765,25 @@ pub(super) fn process(
         }
         Operation::Run(id) => {
             let origin = origin(host, &authority)?;
-            let (agent, run) = {
+            let (agent, run, given) = {
                 let registry = registry(host)?;
                 let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
                 let run = registry.agent_run(id)?;
-                (registry.agent(run.agent)?, run)
+                let mut given = id;
+                // The end of a run is that of the prompts its turn took in.
+                if run.state.is_terminal()
+                    && let Some(last) = registry.last_given_run(run.agent)?
+                    && registry.agent_run(last)?.taken_into() == Some(id)
+                {
+                    given = last;
+                }
+                (registry.agent(run.agent)?, run, given)
             };
             if agent.origin != origin {
                 return Err("This caller does not own the agent".into());
             }
             if run.state.is_terminal() {
-                owner_read_end(host, &agent, Some(id));
+                owner_read_end(host, &agent, Some(given));
             }
             Ok(Reply::Status { agent, run })
         }

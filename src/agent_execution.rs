@@ -1176,8 +1176,9 @@ pub enum Start {
     /// Dispatch began immediately. `resumed` when the agent's process had
     /// ended, so its conversation was reopened to take the prompt.
     Sent { resumed: bool },
-    /// It waits, unsent, until the agent's current work ends: the named run,
-    /// or a turn no run started, such as one a background task woke.
+    /// It waits, unsent, for the agent's current work: the named run, or a turn
+    /// no run started, such as one a background task woke. It goes into that
+    /// turn where the provider takes it, or else starts once the work ends.
     Queued { behind: Option<RunId> },
 }
 

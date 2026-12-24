@@ -1612,21 +1612,25 @@ fn a_follow_up_says_whether_it_went_now_or_waits() {
     assert!(interrupt);
 
     assert_eq!(
-        start_phrase(&Start::Sent { resumed: false }, Handles::default()),
+        start_phrase(&Start::Sent { resumed: false }, false, Handles::default()),
         "; sending it to the agent"
     );
-    assert!(start_phrase(&Start::Sent { resumed: true }, Handles::default()).contains("reopened"));
+    assert!(start_phrase(&Start::Sent { resumed: true }, false, Handles::default()).contains("reopened"));
     let run = cagents::model::RunId::new();
+    let behind = Start::Queued { behind: Some(run) };
+    let name = Handles::default().name(run);
     assert_eq!(
-        start_phrase(&Start::Queued { behind: Some(run) }, Handles::default()),
-        format!(
-            "; it waits, unsent, until run {} ends, then starts",
-            Handles::default().name(run)
-        )
+        start_phrase(&behind, false, Handles::default()),
+        format!("; the agent takes it at its next step if it can, or once run {name} ends")
+    );
+    // One that stops the turn is not for that turn to read.
+    assert_eq!(
+        start_phrase(&behind, true, Handles::default()),
+        format!("; it waits, unsent, until run {name} ends, then starts")
     );
     assert_eq!(
-        start_phrase(&Start::Queued { behind: None }, Handles::default()),
-        "; it waits, unsent, until the agent's current turn ends, then starts"
+        start_phrase(&Start::Queued { behind: None }, false, Handles::default()),
+        "; the agent takes it at its next step if it can, or once the agent's current turn ends"
     );
 }
 

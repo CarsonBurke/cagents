@@ -82,9 +82,11 @@ pub enum AgentCommand {
     /// Send a follow-up prompt to an owned agent.
     #[command(
         after_help = "An idle agent starts a run with it now, reopening its chat \
-        if its process stopped. A busy one holds it, unsent, and runs it as soon as its \
-        current work ends. --model, --effort and --fast change the agent's settings first, \
-        as `agent set` does, so this run and the ones after it use them. A refused setting \
+        if its process stopped. A busy one takes it at its next step where its provider \
+        takes prompts during a turn, and that turn's answer is then the answer to it too. \
+        Otherwise it runs as soon as the current work ends. --model, --effort and --fast \
+        change the agent's settings first, as `agent set` does, so this run and the ones \
+        after it use them; it then waits for a turn of its own. A refused setting \
         sends nothing; settings that took stay changed even if the prompt is then refused."
     )]
     Send {

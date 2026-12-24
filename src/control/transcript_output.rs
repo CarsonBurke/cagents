@@ -125,7 +125,8 @@ pub enum Arrival {
     User,
     /// The agent cagents hosts for it took it as a run, which started now.
     Started,
-    /// That agent takes it as its next run once its current work ends.
+    /// That agent takes it as its next run: into the turn it is working on
+    /// where its provider allows, or once that work ends.
     Queued,
     /// That agent takes it as a run once the messages sent to it earlier have
     /// become runs.
@@ -246,7 +247,9 @@ pub fn arrival_phrase(arrival: Arrival) -> &'static str {
         }
         Arrival::NextSession => "no session of it runs now; the next one to start receives it",
         Arrival::Started => "that agent started a run with it now",
-        Arrival::Queued => "that agent takes it as its next run once its current work ends",
+        Arrival::Queued => {
+            "that agent takes it at its next step if it can, or once its current work ends"
+        }
         Arrival::Behind => "that agent takes it as a run after the messages sent to it earlier",
         Arrival::NoSlot => "every agent slot is taken; that agent takes it as a run once one frees",
         Arrival::Ended => "that agent received it as a run, which has ended",
@@ -254,6 +257,11 @@ pub fn arrival_phrase(arrival: Arrival) -> &'static str {
         Arrival::Read => "that agent read it with `cagents inbox`",
     }
 }
+
+/// How [`arrival_phrase`] put [`Arrival::Queued`] in the transcripts of
+/// conversations from before an agent took messages during its work.
+#[cfg(any(test, feature = "ui", feature = "test-support"))]
+const QUEUED_BEFORE: &str = "that agent takes it as its next run once its current work ends";
 
 /// The receipt in a sent or replied line.
 #[cfg(any(test, feature = "ui", feature = "test-support"))]
@@ -284,9 +292,11 @@ pub fn read_sent_line(line: &str) -> Option<Receipt> {
         Arrival::Read,
     ]
     .into_iter()
-    .find_map(|arrival| {
+    .map(|arrival| (arrival_phrase(arrival), arrival))
+    .chain([(QUEUED_BEFORE, Arrival::Queued)])
+    .find_map(|(phrase, arrival)| {
         let recipient = rest
-            .strip_suffix(arrival_phrase(arrival))?
+            .strip_suffix(phrase)?
             .strip_suffix("; ")?;
         Some((recipient, arrival))
     })?;

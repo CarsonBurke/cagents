@@ -2717,11 +2717,17 @@ impl Registry {
         agent_hold(&self.db, agent)
     }
 
+    /// The agent's latest run, but for those that went into another's turn:
+    /// what the agent does, and how that ends, is the other's.
     pub(crate) fn latest_agent_run(&self, agent: AgentId) -> Result<Run, String> {
         let record: String = self
             .db
             .query_row(
-                "SELECT record FROM agent_runs WHERE agent = ?1 ORDER BY rowid DESC LIMIT 1",
+                &format!(
+                    "SELECT r.record FROM agent_runs r WHERE r.agent = ?1 AND NOT ({taken})
+                     ORDER BY r.rowid DESC LIMIT 1",
+                    taken = steers::is_taken("r"),
+                ),
                 [agent.to_string()],
                 |row| row.get(0),
             )
@@ -2729,7 +2735,7 @@ impl Registry {
         decode(&record)
     }
 
-    /// The ID and state of the agent's latest run, without its record, or
+    /// The ID and state of [`Self::latest_agent_run`], without its record, or
     /// `None` for an agent that has no run.
     pub(crate) fn latest_agent_run_state(
         &self,
@@ -2737,9 +2743,11 @@ impl Registry {
     ) -> Result<Option<(RunId, State)>, String> {
         let Some((run, state)) = self
             .db
-            .prepare_cached(
-                "SELECT id, state FROM agent_runs WHERE agent = ?1 ORDER BY rowid DESC LIMIT 1",
-            )
+            .prepare_cached(&format!(
+                "SELECT r.id, r.state FROM agent_runs r WHERE r.agent = ?1 AND NOT ({taken})
+                 ORDER BY r.rowid DESC LIMIT 1",
+                taken = steers::is_taken("r"),
+            ))
             .and_then(|mut query| {
                 query
                     .query_row([agent.to_string()], |row| {
@@ -2784,8 +2792,8 @@ impl Registry {
             .transpose()
     }
 
-    /// The unacknowledged interruption, if it is blocking work, or the
-    /// latest run.
+    /// The unacknowledged interruption, if it is blocking work, or
+    /// [`Self::latest_agent_run`].
     pub(crate) fn standing_agent_run(&self, agent: AgentId) -> Result<Run, String> {
         let record: String = self.standing_agent_run_value(agent, "r.record", |row| row.get(0))?;
         decode(&record)
@@ -2812,8 +2820,9 @@ impl Registry {
     ) -> Result<T, String> {
         self.db
             .prepare_cached(&format!(
-                "SELECT {columns} FROM agent_runs r WHERE r.agent = ?1
-                 ORDER BY ({UNACKNOWLEDGED_INTERRUPTION}) DESC, r.rowid DESC LIMIT 1"
+                "SELECT {columns} FROM agent_runs r WHERE r.agent = ?1 AND NOT ({taken})
+                 ORDER BY ({UNACKNOWLEDGED_INTERRUPTION}) DESC, r.rowid DESC LIMIT 1",
+                taken = steers::is_taken("r"),
             ))
             .and_then(|mut query| query.query_row([agent.to_string()], read))
             .map_err(|error| error.to_string())

@@ -21,7 +21,8 @@ const BATCH: usize = 1_000;
 /// Whether run `r` of agent `a` has expired: `a` is closed and `r` finished
 /// before `:before`. These stay:
 /// - each agent's first run, which names it and its task, should an update's
-///   floor restore reopen it, and its newest run, which its status reads;
+///   floor restore reopen it, and its newest run, which its status reads, with
+///   those after it, which went into its turn;
 /// - interrupted runs, since an unacknowledged one is the agent's standing run;
 /// - every run of an agent with unfinished work;
 /// - every run another record names: a command run, an automation firing or
@@ -37,7 +38,9 @@ const EXPIRED: &str = "a.closed = 1
       AND coalesce(json_extract(r.record, '$.finished_ms'),
                    json_extract(r.record, '$.accepted_ms')) < :before
       AND r.rowid > (SELECT min(edge.rowid) FROM agent_runs edge WHERE edge.agent = a.id)
-      AND r.rowid < (SELECT max(edge.rowid) FROM agent_runs edge WHERE edge.agent = a.id)
+      AND r.rowid < (SELECT max(edge.rowid) FROM agent_runs edge WHERE edge.agent = a.id
+          AND coalesce(CASE WHEN json_valid(edge.record)
+              THEN json_extract(edge.record, '$.provider_key') END, '') NOT LIKE 'taken-into:%')
       AND NOT EXISTS(SELECT 1 FROM agent_runs unfinished WHERE unfinished.agent = a.id
           AND unfinished.state IN ('accepted', 'running', 'waiting'))
       AND NOT EXISTS(SELECT 1 FROM native_actor_ownerships o WHERE o.allocation = a.session_id

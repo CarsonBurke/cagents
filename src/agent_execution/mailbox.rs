@@ -311,8 +311,8 @@ pub enum Handoff {
         run: RunId,
         start: super::Start,
     },
-    /// The message waits until the agent's current work ends, and then
-    /// becomes its next run.
+    /// The message becomes a run of the agent's, into its current work or
+    /// after it, once the agent can be given one.
     Waiting {
         agent: AgentId,
         behind: Option<RunId>,

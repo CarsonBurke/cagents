@@ -1134,7 +1134,7 @@ mod tests {
                     .lines()
                     .next()
                     .unwrap()
-                    .ends_with("that agent takes it as its next run once its current work ends"),
+                    .ends_with("that agent takes it at its next step if it can, or once its current work ends"),
                 "{lines}"
             );
         }

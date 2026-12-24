@@ -11,7 +11,7 @@
 
 use super::{
     ExecutionError, HostedSession, Registry, Settler, UNACKNOWLEDGED_INTERRUPTION, UNSENT,
-    agent_is_interactive_in, decode, is_live_agent, limits, read_agent, read_agent_run,
+    agent_is_interactive_in, decode, ended_by_update, is_live_agent, limits, read_agent, read_agent_run,
     run_is_unsent, same_dispatch_agent, waits_to_go_on, withdraw_unsent_in, write_run,
 };
 use crate::{
@@ -33,7 +33,10 @@ pub(super) const STEERED: &str = "r.state = 'accepted'
 /// Whether another's turn has the prompt of the run in the table `run`. It ends
 /// with that one, which alone decides whether its turn goes on.
 pub(super) fn is_taken(run: &str) -> String {
-    format!("COALESCE(json_extract({run}.record, '$.provider_key'), '') LIKE '{TAKEN_INTO}%'")
+    format!(
+        "COALESCE(CASE WHEN json_valid({run}.record)
+             THEN json_extract({run}.record, '$.provider_key') END, '') LIKE '{TAKEN_INTO}%'"
+    )
 }
 
 /// A prompt waiting for its agent, with what was asked of it.
@@ -52,6 +55,16 @@ fn pointer(into: RunId) -> ResultSummary {
         )),
         ..Default::default()
     }
+}
+
+/// How a run taken into `into`, which has ended, ends: as it did, and naming
+/// it. What a cagents update cut short says so of each.
+fn as_ended(into: &Run) -> (State, ResultSummary) {
+    let mut result = pointer(into.id);
+    if ended_by_update(into) {
+        result.diagnostic.clone_from(&into.result.diagnostic);
+    }
+    (into.state, result)
 }
 
 fn end(
@@ -90,24 +103,30 @@ pub(super) fn end_with(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for record in taken {
         let run = decode(&record).map_err(ExecutionError::Reject)?;
-        end(tx, run, into.state, pointer(into.id), now_ms)?;
+        let (state, result) = as_ended(into);
+        end(tx, run, state, result, now_ms)?;
     }
     Ok(())
 }
 
-fn state_of(db: &Connection, run: RunId) -> Result<Option<State>, ExecutionError> {
-    let state: Option<String> = db
+/// How a run taken into `into` ends, or `None` while that one is unfinished.
+/// Nobody can say how a run without a record ended.
+fn outcome_of(
+    db: &Connection,
+    into: RunId,
+) -> Result<Option<(State, ResultSummary)>, ExecutionError> {
+    let record: Option<String> = db
         .query_row(
-            "SELECT state FROM agent_runs WHERE id = ?1",
-            [run.to_string()],
+            "SELECT record FROM agent_runs WHERE id = ?1",
+            [into.to_string()],
             |row| row.get(0),
         )
         .optional()?;
-    state
-        .map(|state| {
-            State::from_key(&state).ok_or_else(|| "Stored agent run state is invalid".into())
-        })
-        .transpose()
+    let Some(record) = record else {
+        return Ok(Some((State::Interrupted, pointer(into))));
+    };
+    let into: Run = decode(&record).map_err(ExecutionError::Reject)?;
+    Ok(into.state.is_terminal().then(|| as_ended(&into)))
 }
 
 /// Ends `run`, if another's turn has it and that one is over: its provider can
@@ -120,12 +139,10 @@ pub(super) fn settle_taken(
     let Some(into) = run.taken_into() else {
         return Ok(run);
     };
-    // Nobody can say how a run without a record ended.
-    let state = state_of(tx, into)?.unwrap_or(State::Interrupted);
-    if !state.is_terminal() {
-        return Ok(run);
+    match outcome_of(tx, into)? {
+        Some((state, result)) => end(tx, run, state, result, now_ms),
+        None => Ok(run),
     }
-    end(tx, run, state, pointer(into), now_ms)
 }
 
 /// How `run` ends, reported as `state` with `result`, where it went into a
@@ -145,12 +162,12 @@ pub(super) fn finish(
     settler: Settler,
 ) -> Result<Option<Run>, ExecutionError> {
     if let Some(into) = run.taken_into() {
-        let state = match state_of(tx, into)?.unwrap_or(state) {
-            ended if ended.is_terminal() => ended,
-            _ if matches!(settler, Settler::Daemon | Settler::Close) => state,
-            _ => return Ok(Some(run.clone())),
+        let (state, result) = match outcome_of(tx, into)? {
+            Some(ended) => ended,
+            None if matches!(settler, Settler::Daemon | Settler::Close) => (state, pointer(into)),
+            None => return Ok(Some(run.clone())),
         };
-        return end(tx, run.clone(), state, pointer(into), now_ms).map(Some);
+        return end(tx, run.clone(), state, result, now_ms).map(Some);
     }
     if state != State::Interrupted || !was_steered(tx, run)? {
         return Ok(None);

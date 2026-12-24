@@ -2095,6 +2095,16 @@ after the stop** while it stops and **Waiting for you** once it has. **Send
 now** sends them then, and so does the next message you send, also one written
 while the turn is stopping. A turn that ends by itself sends the queue as usual.
 
+### Messages agents send each other
+
+A message another agent sends reaches a Claude, Codex or Antigravity agent at
+its next step while it works, and so does a prompt from the agent that started
+it. Several that wait go together, oldest first, and the answer it is working
+on may take them into account. Agents of other providers read them after the
+turn. What you wrote yourself goes first, and a message neither answers a
+question put to you nor starts an agent you stopped. See
+[Agent execution](agent-execution.md) for the commands.
+
 ### Branches and child agents
 
 The branch control opens a separate Codex conversation, either from the whole

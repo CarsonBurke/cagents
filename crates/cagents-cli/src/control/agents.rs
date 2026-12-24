@@ -466,6 +466,27 @@ impl WaitTarget {
     }
 }
 
+/// Reads the run of `target`. One that went into another's turn ends without
+/// an answer of its own, so a wait for the agent goes on with the other.
+fn read_target(
+    client: &mut ControlClient,
+    authority: &Authority,
+    target: &mut WaitTarget,
+    deadline: Instant,
+) -> Result<Reply, ControlError> {
+    let query = Operation::Run(target.run());
+    let reply = client.agent_before(authority.clone(), query, Some(deadline))?;
+    if let WaitTarget::Agent { run, .. } = target
+        && let Reply::Status { run: read, .. } = &reply
+        && let Some(into) = read.taken_into()
+    {
+        *run = into;
+        let query = Operation::Run(into);
+        return client.agent_before(authority.clone(), query, Some(deadline));
+    }
+    Ok(reply)
+}
+
 /// Reuse one owned-agent listing for all live observations in a wait pass.
 /// The run record is read separately and can stay cached once it finishes.
 fn observe_wait_turn(
@@ -550,6 +571,7 @@ impl WaitAgents for ControlClient {
         timeout: Duration,
     ) -> Result<Waited, AppError> {
         let deadline = Instant::now() + timeout;
+        let mut targets = targets.to_vec();
         let mut statuses = Vec::with_capacity(targets.len());
         let waited = |statuses, timed_out, messages| {
             Ok(Waited {
@@ -559,9 +581,8 @@ impl WaitAgents for ControlClient {
             })
         };
         let mut initial_summaries = None;
-        for &target in targets {
-            let query = Operation::Run(target.run());
-            let mut status = match self.agent_before(authority.clone(), query, Some(deadline)) {
+        for target in &mut targets {
+            let mut status = match read_target(self, &authority, target, deadline) {
                 Ok(reply) => status_reply(reply)?,
                 Err(error) if is_timeout_error(&error) => {
                     return waited(statuses, true, Vec::new());
@@ -571,7 +592,7 @@ impl WaitAgents for ControlClient {
             match observe_wait_turn(
                 self,
                 &authority,
-                target,
+                *target,
                 &mut status,
                 &mut initial_summaries,
                 deadline,
@@ -632,11 +653,10 @@ impl WaitAgents for ControlClient {
                 return waited(statuses, true, Vec::new());
             }
             let mut summaries = None;
-            for (&target, status) in targets.iter().zip(statuses.iter_mut()) {
+            for (target, status) in targets.iter_mut().zip(statuses.iter_mut()) {
                 let mut next = None;
                 if !status.run.state.is_terminal() {
-                    let query = Operation::Run(target.run());
-                    match self.agent_before(authority.clone(), query, Some(deadline)) {
+                    match read_target(self, &authority, target, deadline) {
                         Ok(reply) => next = Some(status_reply(reply)?),
                         Err(error) if is_timeout_error(&error) => {
                             return waited(statuses, true, Vec::new());
@@ -645,7 +665,7 @@ impl WaitAgents for ControlClient {
                     }
                 }
                 let sampled = next.as_mut().unwrap_or(&mut *status);
-                match observe_wait_turn(self, &authority, target, sampled, &mut summaries, deadline)
+                match observe_wait_turn(self, &authority, *target, sampled, &mut summaries, deadline)
                 {
                     Ok(()) => {}
                     Err(error) if is_timeout_error(&error) => {
@@ -2110,8 +2130,13 @@ fn ended_run(error: &AppError) -> bool {
         .any(|prefix| error.message.starts_with(prefix))
 }
 
-/// How a follow-up's acceptance line reports whether dispatch started or waits.
-fn start_phrase(start: &cagents::agent_execution::Start, handles: Handles) -> String {
+/// How a follow-up's acceptance line reports whether dispatch started or
+/// waits. One that `interrupts` never goes into the turn it stops.
+fn start_phrase(
+    start: &cagents::agent_execution::Start,
+    interrupts: bool,
+    handles: Handles,
+) -> String {
     use cagents::agent_execution::Start;
     match start {
         Start::Sent { resumed: false } => "; sending it to the agent".into(),
@@ -2128,7 +2153,11 @@ fn start_phrase(start: &cagents::agent_execution::Start, handles: Handles) -> St
                 Some(run) => format!("run {}", handles.name(*run)),
                 None => "the agent's current turn".into(),
             };
-            format!("; it waits, unsent, until {ahead} ends, then starts")
+            if interrupts {
+                format!("; it waits, unsent, until {ahead} ends, then starts")
+            } else {
+                format!("; the agent takes it at its next step if it can, or once {ahead} ends")
+            }
         }
     }
 }
@@ -2248,7 +2277,7 @@ fn acceptance(
         handles.name(accepted.run.id)
     );
     if let Some(start) = &start {
-        human.push_str(&start_phrase(start, handles));
+        human.push_str(&start_phrase(start, interrupts, handles));
     }
     let mut steps = run_steps(
         &program,
@@ -2292,6 +2321,15 @@ fn acceptance(
             state: accepted.run.state,
         });
         human = status.lines(timed_out, show, handles, true);
+        // The answer to this prompt too, where the agent took it into a turn.
+        if status.run.state.is_terminal()
+            && let Some(into) = status.run.taken_into()
+            && let Ok(answer) = session.call(Operation::Run(into)).and_then(status_reply)
+        {
+            human.push_str("\n\n");
+            human.push_str(&answer.lines(false, show, handles, false));
+            data["taken_into"] = json!(answer.run);
+        }
         let ObservedStatus { agent, run, .. } = status;
         human.push_str(&arrived_lines(&messages));
         let steps = arrived_steps(
@@ -2618,6 +2656,18 @@ pub(super) fn arrived_lines(messages: &[cagents::agent_execution::mailbox::Messa
 }
 
 impl ObservedStatus {
+    /// What to run next, as [`run_steps`] says, after where the answer is of a
+    /// run that ended in another's turn.
+    fn steps(&self, program: &str, agent: &str) -> Vec<(String, &'static str)> {
+        let answer = self
+            .run
+            .taken_into()
+            .filter(|_| self.run.state.is_terminal())
+            .map(|into| (format!("{program} agent wait {into}"), "shows the answer"));
+        let steps = run_steps(program, agent, self.agent.spec.provider, self.state);
+        answer.into_iter().chain(steps).collect()
+    }
+
     fn lines(&self, timed_out: bool, show: ShowArgs, handles: Handles, hint: bool) -> String {
         let Self { agent, run, state } = self;
         let agent_name = handles.name(agent.id);
@@ -2646,17 +2696,19 @@ impl ObservedStatus {
                 "\nThe provider is working."
             });
         }
+        if let Some(into) = run.taken_into()
+            && !run.state.is_terminal()
+        {
+            lines.push_str(&format!(
+                "\nThe agent took it into the turn of run {into}, and it ends with that run."
+            ));
+        }
         if let Some(diagnostic) = &run.result.diagnostic {
             lines.push('\n');
             lines.push_str(diagnostic);
         }
         if hint {
-            let steps = run_steps(
-                &super::format::program(),
-                &agent_name,
-                agent.spec.provider,
-                *state,
-            );
+            let steps = self.steps(&super::format::program(), &agent_name);
             if !steps.is_empty() {
                 lines.push('\n');
                 lines.push_str(&super::format::hint(&steps));
@@ -2710,9 +2762,9 @@ fn runs_steps(
     // A placeholder no handle contains marks where each step names its agent.
     const MARK: &str = "\u{0}";
     let mut steps: Vec<(String, &'static str, Vec<String>)> = Vec::new();
-    for ObservedStatus { agent, state, .. } in statuses {
-        let name = handles.name(agent.id);
-        for (template, does) in run_steps(program, MARK, agent.spec.provider, *state) {
+    for status in statuses {
+        let name = handles.name(status.agent.id);
+        for (template, does) in status.steps(program, MARK) {
             match steps.iter_mut().find(|(known, _, _)| *known == template) {
                 Some((_, _, agents)) if !agents.contains(&name) => agents.push(name.clone()),
                 Some(_) => {}

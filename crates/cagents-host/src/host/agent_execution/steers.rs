@@ -427,9 +427,12 @@ impl mailbox::Handle {
                 });
             if !refused {
                 left = true;
-            } else if let Err(error) = self.registry().release_unanswered(run) {
+                continue;
+            }
+            let mut registry = self.registry();
+            if let Err(error) = registry.release_unanswered(run) {
                 tracing::warn!(%error, %run, "cannot have a refused prompt wait again");
-                self.registry().await_unanswered([run]);
+                registry.await_unanswered([run]);
                 left = true;
             }
         }
