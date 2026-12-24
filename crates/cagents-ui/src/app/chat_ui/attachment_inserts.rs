@@ -1231,7 +1231,7 @@ impl Runtime {
         self.follow_caret_reference();
         self.revision = self.revision.wrapping_add(1);
         self.completion.restart(true);
-        self.end_history_walk();
+        self.adopt_recalled_prompt();
         match applied {
             Some(change) => draft_input::AppliedInput::Text(change),
             None if self.attachments.len() != attachment_count => {
