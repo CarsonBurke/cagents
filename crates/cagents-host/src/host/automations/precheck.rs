@@ -34,7 +34,8 @@ pub(super) fn run(
         // predicate. The eventual accepted agent gets its own real authority.
         .env_remove(AUTHORITY_ENV)
         .timeout(Duration::from_secs(u64::from(precheck.timeout_seconds)))
-        .output_limits(MAX_DIAGNOSTIC_BYTES, MAX_DIAGNOSTIC_BYTES);
+        // How it exits decides, however much it prints.
+        .keep_output_ends();
     match executor.execute(&command, cancellation) {
         Ok(output) if output.success => Outcome::Passed,
         Ok(output) => Outcome::Stopped {
@@ -96,6 +97,27 @@ mod tests {
         assert!(
             matches!(result, Outcome::Stopped { state: FiringState::Skipped, skip: Some(SkipReason::PrecheckExit), diagnostic } if diagnostic.contains("status 7") && diagnostic.contains("not ready"))
         );
+    }
+
+    #[test]
+    fn how_much_a_precheck_prints_does_not_decide() {
+        let run = |command: &str| {
+            run(
+                &SystemProcessExecutor,
+                &Precheck {
+                    command: format!("yes noise | head -c 1048576; {command}"),
+                    timeout_seconds: 30,
+                },
+                Path::new("/"),
+                &CancellationToken::default(),
+            )
+        };
+        assert_eq!(run("exit 0"), Outcome::Passed);
+        assert!(matches!(
+            run("echo not ready >&2; exit 7"),
+            Outcome::Stopped { state: FiringState::Skipped, diagnostic, .. }
+                if diagnostic.contains("not ready") && diagnostic.len() <= MAX_DIAGNOSTIC_BYTES
+        ));
     }
 
     #[test]
