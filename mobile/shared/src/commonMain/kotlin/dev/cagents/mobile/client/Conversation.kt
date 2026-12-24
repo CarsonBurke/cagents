@@ -7,6 +7,7 @@ import dev.cagents.mobile.protocol.Item
 import dev.cagents.mobile.protocol.ItemBody
 import dev.cagents.mobile.protocol.Role
 import dev.cagents.mobile.protocol.TextAppend
+import kotlin.time.TimeMark
 
 /**
  * What the app holds of one watched conversation: its items in display order
@@ -23,16 +24,19 @@ data class Conversation(
     /** The presentation this watch permits a visible reader to acknowledge. */
     val readCheckpoint: String? = null,
     /**
-     * Whether what is held may be out of date: its watch ended, with the
-     * connection or in the background, and no fresh reset has come since.
-     * Its requests can't be answered on what it shows.
+     * When what is held was last current, once it may be out of date: its
+     * watch ended, with the connection, in the background or on leaving it,
+     * and no fresh reset has come since.
      */
-    val stale: Boolean = false,
+    val staleSince: TimeMark? = null,
     /** The last catalog the watch sent; a reset without one means a computer that sends none. */
     val catalog: Catalog = Catalog(),
     /** Assistant prose still arriving, even when a steering message follows it. */
     val streamingTextId: String? = null,
 ) {
+    /** Whether what is held may be out of date. Its requests can't be answered on what it shows. */
+    val stale: Boolean get() = staleSince != null
+
     /** The result of applying an update: the next conversation, and whether it fell out of step. */
     data class Applied(val conversation: Conversation, val desynced: Boolean)
 
@@ -77,7 +81,7 @@ data class Conversation(
                 loaded = true,
                 ended = null,
                 readCheckpoint = if (update.reset) update.readCheckpoint else readCheckpoint,
-                stale = stale && !update.reset,
+                staleSince = staleSince.takeUnless { update.reset },
                 catalog = update.catalog ?: if (update.reset) Catalog() else catalog,
                 streamingTextId = nextStreamingTextId(update, placed),
             ),

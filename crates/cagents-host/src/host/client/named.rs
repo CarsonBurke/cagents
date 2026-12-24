@@ -269,6 +269,9 @@ fn dispatch(
         Some(device_service::editor::Request::CAPABILITY) => {
             device::edit_file(host, client_id, frame, proof)
         }
+        Some(device_service::file_replace::Request::CAPABILITY) => {
+            device::replace_file(host, client_id, frame, proof)
+        }
         Some(device_service::worktree_removal::Request::CAPABILITY) => {
             worktrees::remove(host, client_id, frame, proof)
         }

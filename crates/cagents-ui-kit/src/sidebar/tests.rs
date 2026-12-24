@@ -1931,6 +1931,25 @@ fn compact_search_mounts_matching_rows_without_open_panes_or_attention() {
 }
 
 #[test]
+fn a_worktree_two_projects_list_has_a_row_in_each() {
+    let worktree = WorktreeId::from_uuid(Uuid::from_u128(3));
+    assert_ne!(
+        selection_row_focus_id(SelectionRow::Worktree(project_id(1), worktree)),
+        selection_row_focus_id(SelectionRow::Worktree(project_id(2), worktree)),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn changed_files_whose_names_read_alike_keep_their_own_controls() {
+    let key = |bytes: &[u8]| {
+        source_control_model::path_key(&crate::repository::RepoPath::from_bytes(bytes).unwrap())
+    };
+    assert_ne!(key(b"caf\xe8.txt"), key(b"caf\xe9.txt"));
+    assert_eq!(key("café.txt".as_bytes()), "café.txt");
+}
+
+#[test]
 fn ranked_search_prefers_prefixes_then_substrings_then_abbreviations_and_paths() {
     let mut entry = project();
     entry.worktrees = vec![
@@ -4058,7 +4077,7 @@ fn a_row_offers_to_settle_and_read_what_it_shows() {
             false,
             true,
             true,
-            false,
+            GitHubOffer::Absent,
             ProjectMenus::default(),
             Some(1),
             RowOffers { unread, unfinished },
@@ -4400,7 +4419,7 @@ fn row_quick_delete_centers_its_glyph_in_the_whole_hit_area() {
             false,
             None,
             false,
-            true,
+            GitHubOffer::Ready,
             ProjectMenus::default(),
             WorktreeRowState::default(),
             false,
@@ -4436,7 +4455,7 @@ fn worktree_changes_icons_can_be_hidden_without_hiding_activity() {
                 false,
                 None,
                 false,
-                false,
+                GitHubOffer::Absent,
                 ProjectMenus::default(),
                 WorktreeRowState::default(),
                 compact,
@@ -4496,7 +4515,7 @@ fn only_merged_nonprimary_worktree_rows_expose_delete_quick_action() {
             primary,
             None,
             false,
-            true,
+            GitHubOffer::Ready,
             ProjectMenus::default(),
             WorktreeRowState::default(),
             false,
@@ -5440,7 +5459,7 @@ fn long_worktree_labels_cannot_paint_over_status_or_badges() {
             true,
             None,
             false,
-            false,
+            GitHubOffer::Absent,
             ProjectMenus::default(),
             WorktreeRowState {
                 has_panes: true,
@@ -5651,6 +5670,35 @@ fn project_drag_label_stays_plain_and_inset_navigation_states_are_rounded() {
             state.border_radius,
             theme.cosmic().corner_radii.radius_s.into()
         );
+    }
+}
+
+/// A header that pins sits flush with the top of its scroll area, whose clip
+/// takes whatever is drawn outside it.
+#[test]
+fn a_row_of_a_list_whose_headers_pin_is_ringed_inside_itself() {
+    let theme = cosmic::Theme::dark();
+    for style in [
+        row_button_style::<false, false, PINNING_FILL>(false),
+        pinning_row_style(false),
+        pinning_row_style(true),
+    ] {
+        let theme::Button::Custom {
+            active,
+            hovered,
+            pressed,
+            ..
+        } = style
+        else {
+            unreachable!();
+        };
+        for state in [active, hovered, pressed] {
+            assert_eq!(state(false, &theme).border_width, 0.0);
+            let focused = state(true, &theme);
+            assert_eq!(focused.outline_width, 0.0);
+            assert!(focused.border_width > 0.0);
+            assert_eq!(focused.border_color, design::accent_color(&theme));
+        }
     }
 }
 
@@ -6483,7 +6531,7 @@ fn a_merged_worktrees_wide_status_hides_under_its_delete() {
             false,
             None,
             false,
-            true,
+            GitHubOffer::Ready,
             ProjectMenus::default(),
             row_state.clone(),
             false,
@@ -6510,7 +6558,7 @@ fn a_merged_worktrees_wide_status_hides_under_its_delete() {
         let delete = collect
             .controls
             .iter()
-            .find(|(id, _)| *id == worktree.chrome.delete_id)
+            .find(|(id, _)| *id == worktree_row_id("worktree.delete", project_id(1), worktree.id))
             .expect("the row mounts its delete button")
             .1;
         // The fill behind the button: the narrowest box that ends with the
@@ -8539,7 +8587,7 @@ fn the_main_checkout_offers_no_deletion() {
             project_id(1),
             Some(WorktreeId::from_uuid(Uuid::from_u128(2))),
             true,
-            true,
+            GitHubOffer::Ready,
             ProjectMenus {
                 primary,
                 ..ProjectMenus::default()
@@ -8563,7 +8611,7 @@ fn a_worktrees_menu_offers_to_steward_its_work_where_there_is_a_queue() {
             project_id(1),
             worktree,
             git,
-            true,
+            GitHubOffer::Ready,
             ProjectMenus {
                 primary,
                 steward,
@@ -8612,16 +8660,17 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
         icon: "code".into(),
     }];
     let worktree = Some(WorktreeId::from_uuid(Uuid::from_u128(2)));
-    let labels = |worktree_id, github_ready, device| {
+    let labels = |worktree_id, github, device| {
         project_menu_commands(
             project_id(1),
             worktree_id,
             true,
-            github_ready,
+            github,
             ProjectMenus {
                 editors: &editors,
                 device,
                 primary: false,
+                known_pull_request: false,
                 steward: false,
             },
             Some(1),
@@ -8630,7 +8679,7 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
         .map(|(label, _, command)| (label, command))
         .collect::<Vec<_>>()
     };
-    let local = labels(worktree, true, None);
+    let local = labels(worktree, GitHubOffer::Ready, None);
     for command in [
         ProjectCommand::NewWorktreeFromBranch,
         ProjectCommand::PullRequest,
@@ -8647,9 +8696,13 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
         "Open in Code".into(),
         ProjectCommand::OpenEditor("code".into())
     )));
-    for github_ready in [false, true] {
+    for github in [
+        GitHubOffer::Absent,
+        GitHubOffer::Refused("Sign in with gh auth login"),
+        GitHubOffer::Ready,
+    ] {
         for row in [worktree, None] {
-            let device = labels(row, github_ready, Some("amd"));
+            let device = labels(row, github, Some("amd"));
             let offers = |command| device.iter().any(|(_, listed)| *listed == command);
             assert!(
                 device.contains(&("Browse files on amd".into(), ProjectCommand::Reveal)),
@@ -8658,12 +8711,12 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
             assert_eq!(offers(ProjectCommand::NewWorktreeFromBranch), row.is_some());
             assert_eq!(
                 offers(ProjectCommand::PullRequest),
-                github_ready && row.is_some(),
+                github != GitHubOffer::Absent && row.is_some(),
                 "{device:?}"
             );
             assert_eq!(
                 offers(ProjectCommand::RepositoryUrl),
-                github_ready,
+                github == GitHubOffer::Ready,
                 "{device:?}"
             );
             assert!(
@@ -8756,6 +8809,70 @@ fn chosen_in_menu(
     Some(messages)
 }
 
+/// A project on GitHub keeps its pull request entry while GitHub's tool is
+/// missing or signed out: greyed, with what to do about it, on which device.
+#[test]
+fn a_refused_pull_request_entry_says_why_and_sends_nothing() {
+    const PULL_REQUEST: &str = "Open or create pull request…";
+    const REASON: &str = "Sign in with gh auth login";
+    let (project, worktree) = (project_id(17), worktree(1, "feature", false).id);
+    let checkout = |has_branch, github, device, known_pull_request| {
+        context_controls(
+            widget::Space::new().width(900).height(900),
+            project,
+            Some(worktree),
+            false,
+            true,
+            has_branch,
+            github,
+            ProjectMenus {
+                device,
+                known_pull_request,
+                ..ProjectMenus::default()
+            },
+            Some(1),
+            RowOffers::default(),
+        )
+    };
+    let refused = GitHubOffer::Refused(REASON);
+    for (device, reason) in [
+        (None, REASON.to_owned()),
+        (Some("amd"), format!("On amd: {REASON}")),
+    ] {
+        for text in [PULL_REQUEST, &reason] {
+            assert_eq!(
+                chosen_in_menu(checkout(true, refused, device, false), text),
+                Some(Vec::new()),
+                "{text}"
+            );
+        }
+    }
+    // A checkout without a branch has its own reason.
+    assert_eq!(
+        chosen_in_menu(checkout(false, refused, None, false), REASON),
+        None
+    );
+    assert_eq!(
+        chosen_in_menu(
+            checkout(true, GitHubOffer::Absent, None, false),
+            PULL_REQUEST
+        ),
+        None
+    );
+    // A pull request already known opens whatever became of gh.
+    for (github, known) in [(GitHubOffer::Ready, false), (refused, true)] {
+        assert_eq!(
+            chosen_in_menu(checkout(true, github, None, known), PULL_REQUEST),
+            Some(vec![SidebarAction::ProjectCommand {
+                project_id: project,
+                worktree_id: Some(worktree),
+                command: ProjectCommand::PullRequest,
+            }]),
+            "{github:?}"
+        );
+    }
+}
+
 #[test]
 fn project_menu_renders_copy_path_and_dispatches_its_original_project() {
     let element = context_controls(
@@ -8765,7 +8882,7 @@ fn project_menu_renders_copy_path_and_dispatches_its_original_project() {
         false,
         true,
         true,
-        false,
+        GitHubOffer::Absent,
         ProjectMenus::default(),
         Some(1),
         RowOffers::default(),
@@ -8810,7 +8927,7 @@ fn context_menu_preserves_child_cursors_and_primary_clicks() {
         false,
         true,
         true,
-        false,
+        GitHubOffer::Absent,
         ProjectMenus::default(),
         Some(1),
         RowOffers::default(),
@@ -10995,7 +11112,7 @@ fn context_rows_survive_opening_and_closing_a_modal() {
             modal,
             true,
             true,
-            true,
+            GitHubOffer::Ready,
             ProjectMenus::default(),
             Some(1),
             RowOffers::default(),
@@ -15983,7 +16100,7 @@ fn terminal_pull_request_rows_hide_retained_review_and_check_badges() {
             false,
             None,
             false,
-            true,
+            GitHubOffer::Ready,
             ProjectMenus::default(),
             WorktreeRowState {
                 has_panes: true,

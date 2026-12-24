@@ -321,10 +321,8 @@ impl ProjectSchedule {
                 .get(&project)
                 .is_none_or(|&(known, deadline)| known != ready_at || deadline <= now)
             {
-                self.host_ready.insert(
-                    project,
-                    (ready_at, now + Duration::from_secs(ready_at - wall_now)),
-                );
+                let wait = crate::github::polling::wait_for(ready_at, wall_now);
+                self.host_ready.insert(project, (ready_at, now + wait));
             }
         }
         self.host_ready
@@ -1508,9 +1506,7 @@ mod tests {
             CardKind::Terminal(terminal) => terminal,
             _ => unreachable!("test terminal card has a terminal session"),
         };
-        app.terminal_recovery
-            .pending_handoffs
-            .insert(terminal.id, terminal);
+        app.terminal_recovery.owe_handoff(&terminal);
         app.sync_refresh_reconciliation_deadline();
         assert_ne!(app.refresh_subscription().units(), 0);
     }
@@ -2511,6 +2507,19 @@ mod tests {
             Some(reached + Duration::from_secs(1)),
             "the same past deadline would never fire again"
         );
+    }
+
+    #[test]
+    fn a_host_pause_no_clock_can_hold_still_wakes_the_window() {
+        let mut schedule = ProjectSchedule::default();
+        let project = ProjectId::new();
+        let start = Instant::now();
+        schedule.observe_host_ready([(project, Some(u64::MAX))], 1_000, start);
+        let first = schedule.host_ready_at(project).unwrap();
+        assert!(first > start);
+        // Still paused when that wait is over: wait again.
+        schedule.observe_host_ready([(project, Some(u64::MAX))], 100_000, first);
+        assert!(schedule.host_ready_at(project).unwrap() > first);
     }
 
     #[test]

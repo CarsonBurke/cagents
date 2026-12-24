@@ -553,20 +553,7 @@ impl Runtime {
             for field in &request.fields {
                 self.answers
                     .entry((request.id.clone(), field.id.clone()))
-                    .or_insert_with(|| {
-                        // A preset a choices-only field would refuse is not
-                        // shown as an answer the reader could not have given.
-                        let refused = field.choices_only
-                            && !field
-                                .choices
-                                .iter()
-                                .any(|choice| choice.id == field.initial);
-                        if field.initial.is_empty() || refused {
-                            Vec::new()
-                        } else {
-                            vec![field.initial.clone()]
-                        }
-                    });
+                    .or_insert_with(|| unsent_answers::initial(field));
             }
         }
         self.request_cards
@@ -747,6 +734,7 @@ impl Runtime {
             .map(|item| (item.id.clone(), view::later_history(&snapshot)));
         self.snapshot = snapshot;
         self.mark_snapshot_synced();
+        self.put_answers_back();
         self.unfold_emptied_queue();
         drop(retired_metadata);
         self.presentation_evicted = false;

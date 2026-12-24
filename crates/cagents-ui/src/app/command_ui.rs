@@ -8,6 +8,7 @@ use super::request_failure::{self, Activity};
 use super::*;
 use crate::command_ui::{Catalog, Effect};
 use crate::commands::{MAX_PAGE, Request, Response, Summary};
+use crate::model::AgentId;
 
 #[derive(Default)]
 pub(super) struct Commands {
@@ -162,6 +163,7 @@ impl Cagents {
                     action,
                     crate::command_ui::Action::New
                         | crate::command_ui::Action::Edit
+                        | crate::command_ui::Action::EditSaved(_)
                         | crate::command_ui::Action::Select(_)
                 ) {
                     self.refresh_command_choices();
@@ -200,6 +202,7 @@ impl Cagents {
             Some(Effect::Run(command)) => self.start_command_run(
                 super::palette_ui::command_run::Chosen::from_command(&command),
             ),
+            Some(Effect::OpenAgent(id)) => self.open_command_agent(id),
             Some(Effect::Show(section)) => self.update_automation_ui(section.enter()),
             Some(Effect::Reload) => {
                 self.commands.catalog = Catalog::Reading;
@@ -217,6 +220,45 @@ impl Cagents {
             }
             Some(Effect::Focus(id)) => iced::widget::operation::focus(id).map(cosmic::Action::App),
         }
+    }
+
+    /// The session of an agent whose pane was closed, as far as this window
+    /// remembers it.
+    fn closed_agent_session(&self, id: AgentId) -> Option<TerminalId> {
+        let card = CardId::from_uuid(id.as_uuid());
+        let closed = match self.card_state(card) {
+            Some(state) => (!state.existence.is_open()).then_some(state),
+            None => self
+                .recently_closed
+                .iter()
+                .rev()
+                .map(|(state, _)| state)
+                .find(|state| state.id == card),
+        };
+        closed.and_then(notification_ui::card_session)
+    }
+
+    /// Opens the agent of a past run, bringing back its chat if that was
+    /// closed since.
+    fn open_command_agent(&mut self, id: AgentId) -> Task<Message> {
+        if let Some(session) = self.closed_agent_session(id) {
+            return self.open_session_link(session.to_string());
+        }
+        let agent = self
+            .workspace_model
+            .agents
+            .iter()
+            .find(|agent| agent.id == id)
+            .cloned();
+        let Some(agent) = agent else {
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                "This run's agent was closed, and this window has no record of its chat.",
+            ));
+            return Task::none();
+        };
+        self.open_agent_pane(&agent, " Its run stays in the command's history.")
+            .unwrap_or_else(Task::none)
     }
 
     /// Shows the Automations pane on its Commands view, opening the pane if
@@ -251,10 +293,10 @@ impl Cagents {
         Task::batch([show, self.command_pane_effect(effect)])
     }
 
-    /// Opens the Commands view on one command's page.
+    /// Opens the Commands view on one command's editor.
     pub(super) fn edit_command(&mut self, id: uuid::Uuid) -> Task<Message> {
         let show = self.show_commands();
-        let effect = self.commands.pane.select(id);
+        let effect = self.commands.pane.edit_saved(id);
         Task::batch([show, self.command_pane_effect(effect)])
     }
 

@@ -5,7 +5,7 @@ use std::{fs::File, sync::Arc};
 use uuid::Uuid;
 
 use crate::{
-    automations::{Automation, Definition},
+    automations::{Automation, Definition, StartProblem},
     host::{agent_execution, state::SharedHost},
 };
 
@@ -97,7 +97,7 @@ fn process_user(
         &request,
         Request::Edit { .. } | Request::Remove { .. } | Request::SetEnabled { enabled: true, .. }
     );
-    let response = match request {
+    let mut response = match request {
         Request::Propose { .. } => {
             return Err(
                 "Prepare automation approval requests from a live hosted conversation".into(),
@@ -179,13 +179,10 @@ fn process_user(
                 .map_err(Into::into);
         }
         Request::Show { id } => {
-            return registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .automation(id)
-                .map(Box::new)
-                .map(Response::Automation)
-                .map_err(Into::into);
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            let mut automation = registry.automation(id)?;
+            registry.explain_pause(&mut automation);
+            return Ok(Response::Automation(Box::new(automation)));
         }
         Request::History { id, before, limit } => {
             return registry
@@ -268,6 +265,12 @@ fn process_user(
     };
     if resolves_attention && let Some(broker) = host.services().notifications() {
         broker.reconcile_automation_attention();
+    }
+    if let Response::Automation(automation) = &mut response {
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .explain_pause(automation);
     }
     super::wake(host);
     Ok(response)
@@ -378,8 +381,10 @@ fn process_hosted(
         Request::List { after, limit } => registry.lock().unwrap_or_else(|p| p.into_inner())
             .project_automations(&repository, after, limit).map(Response::Listed).map_err(Into::into),
         Request::Show { id } => {
-            let automation = registry.lock().unwrap_or_else(|p| p.into_inner()).automation(id)?;
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            let mut automation = registry.automation(id)?;
             require_scope(&automation.definition.agent.target.repository)?;
+            registry.explain_pause(&mut automation);
             Ok(Response::Automation(Box::new(automation)))
         }
         Request::History { id: Some(id), before, limit } => registry.lock().unwrap_or_else(|p| p.into_inner())
@@ -773,19 +778,30 @@ pub(super) fn prepare_builtin(
             .map_err(|error| format!("Cannot open the automation directory: {error}"))?;
     let directory = target::open(&definition.agent.target.directory).map_err(|e| e.to_string())?;
     let identity = target::Identity::capture(&directory).map_err(|e| e.to_string())?;
-    validate_open_target(host, &definition, &directory, &identity)?;
+    validate_open_target(host, &definition, &directory, &identity).map_err(|(why, _)| why)?;
     Ok((definition, identity))
 }
 
-/// The retained descriptor is passed to the execution service's actual spawn
-/// boundary. Providers that re-resolve paths also validate it before commands.
 pub(super) fn validate_target(
     host: &SharedHost,
     definition: &Definition,
     identity: &target::Identity,
 ) -> Result<(Arc<File>, target::Identity), String> {
-    let (directory, current) =
-        target::verify(&definition.agent.target.directory, identity).map_err(|e| e.to_string())?;
+    target_to_start(host, definition, identity).map_err(|(why, _)| why)
+}
+
+/// As [`validate_target`], with what a refusal says is wrong: only the folder
+/// itself is a problem with the folder.
+///
+/// The retained descriptor is passed to the execution service's actual spawn
+/// boundary. Providers that re-resolve paths also validate it before commands.
+pub(super) fn target_to_start(
+    host: &SharedHost,
+    definition: &Definition,
+    identity: &target::Identity,
+) -> Result<(Arc<File>, target::Identity), (String, StartProblem)> {
+    let (directory, current) = target::verify(&definition.agent.target.directory, identity)
+        .map_err(|error| (error.to_string(), StartProblem::Folder))?;
     validate_open_target(host, definition, &directory, &current)?;
     Ok((directory, current))
 }
@@ -795,22 +811,37 @@ fn validate_open_target(
     definition: &Definition,
     directory: &File,
     identity: &target::Identity,
-) -> Result<(), String> {
-    let projects = agent_execution::registry(host)?
+) -> Result<(), (String, StartProblem)> {
+    let other = |error: String| (error, StartProblem::Other);
+    let projects = agent_execution::registry(host)
+        .map_err(other)?
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .projects()?;
+        .projects()
+        .map_err(other)?;
+    let place = &definition.agent.target;
     agent_execution::working_directory::ensure_in_project(
-        &definition.agent.target.directory,
-        &definition.agent.target.repository,
+        &place.directory,
+        &place.repository,
         &projects,
-    )?;
+    )
+    .map_err(|error| {
+        let open = projects
+            .iter()
+            .any(|project| project.repository == place.repository);
+        let problem = if open {
+            StartProblem::Folder
+        } else {
+            StartProblem::Other
+        };
+        (error, problem)
+    })?;
     // Detect replacement during discovery too; retain the original descriptor.
-    target::reopen(&definition.agent.target.directory, identity.raw())
-        .map_err(|e| e.to_string())?;
+    target::reopen(&place.directory, identity.raw())
+        .map_err(|error| (error.to_string(), StartProblem::Folder))?;
     // Prechecks run here directly; accepted work is refused again at launch.
     crate::host::worktree_removal::ensure_outside_directory(host, directory)
-        .map_err(|error| error.message)
+        .map_err(|error| other(error.message))
 }
 
 pub(super) fn now() -> Result<u64, String> {

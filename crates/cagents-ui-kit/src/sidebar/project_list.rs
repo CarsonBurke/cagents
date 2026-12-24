@@ -214,6 +214,7 @@ impl SidebarProjectsProps {
             editors: &self.external_editors,
             device: self.device.as_deref(),
             primary: false,
+            known_pull_request: false,
             steward: self.steward_queue,
         }
     }
@@ -352,7 +353,14 @@ pub(super) fn view_inner<'a>(
     let bar = state.decision_bar();
     let list_region: Element<'a, SidebarAction> = if bar.shown() {
         widget::column::with_children(vec![
-            decision_strip(state.decisions, bar, compact, modal_open),
+            // Down goes on to the rows, as it does from the search field.
+            crate::interaction::focused_unclaimed_key(
+                decision_strip(state.decisions, bar, compact, modal_open),
+                |event| {
+                    crate::interaction::is_plain_down(event)
+                        .then_some(SidebarAction::FocusFirstSearchResult)
+                },
+            ),
             project_area,
         ])
         .width(Length::Fill)
@@ -533,7 +541,7 @@ impl StripStep {
             rail::Badges::default()
         };
         crate::interaction::tooltip(
-            rail::control(rail::cell(self.glyph(ROW_ICON_SIZE), badges), false)
+            rail::control(rail::cell(self.glyph(ROW_ICON_SIZE), badges), false, false)
                 .id(self.id)
                 .name(self.name)
                 .on_press_maybe(
@@ -1748,12 +1756,12 @@ impl RowGrid {
         selected: bool,
     ) -> button::Button<'a, SidebarAction> {
         if self.compact {
-            return rail::control(content.into(), selected);
+            return rail::control(content.into(), selected, self.kind == RowKind::Project);
         }
         button::custom(content)
             .class(match self.kind {
-                RowKind::Project => row_button_style::<false, false, SIDEBAR_FILL>(selected),
-                RowKind::Child => row_button_style::<true, false, SIDEBAR_FILL>(selected),
+                RowKind::Project => row_button_style::<false, false, PINNING_FILL>(selected),
+                RowKind::Child => sidebar_button_style(selected),
             })
             .selected(selected)
             .padding([0.0, self.gutter()])
@@ -2912,7 +2920,7 @@ pub(super) fn project_view<'a>(
         modal_open,
         entity.kind == ProjectKind::Git,
         true,
-        entity.github_ready,
+        entity.github_offer(),
         project.menus,
         nav.rows.group_size(SelectionRow::Project(project_id)),
         nav.checkout_choices(entity.id),
@@ -2964,7 +2972,7 @@ pub(super) fn project_view<'a>(
                         entity.is_primary_worktree(&worktree.path),
                         selection,
                         modal_open,
-                        entity.github_ready,
+                        entity.github_offer(),
                         project.menus,
                         nav.worktree_row_state(project_id, worktree.id),
                         false,
@@ -3222,7 +3230,7 @@ fn compact_project<'a>(
                     entity.is_primary_worktree(&worktree.path),
                     selection,
                     modal_open,
-                    entity.github_ready,
+                    entity.github_offer(),
                     project.menus,
                     nav.worktree_row_state(entity.id, worktree.id),
                     true,
@@ -3291,7 +3299,7 @@ fn compact_project<'a>(
         modal_open,
         entity.kind == ProjectKind::Git,
         true,
-        entity.github_ready,
+        entity.github_offer(),
         project.menus,
         nav.rows.group_size(SelectionRow::Project(entity.id)),
         nav.checkout_choices(entity.id),
@@ -5008,7 +5016,7 @@ pub(super) fn worktree_view(
     primary: bool,
     selection: Option<SidebarSelection>,
     modal_open: bool,
-    github_ready: bool,
+    github: GitHubOffer,
     menus: ProjectMenus<'_>,
     row_state: WorktreeRowState,
     compact: bool,
@@ -5164,7 +5172,7 @@ pub(super) fn worktree_view(
     let inert = modal_open || deleting;
     let action = grid
         .control(content, selected)
-        .id(chrome.open_id.clone())
+        .id(worktree_row_id("worktree.open", project_id, worktree.id))
         .name(with_deletion_name(
             worktree_accessible_name(worktree, &row_state),
             "worktree",
@@ -5204,7 +5212,7 @@ pub(super) fn worktree_view(
                 },
                 inert,
             ),
-            chrome.delete_id.clone(),
+            worktree_row_id("worktree.delete", project_id, worktree.id),
             grid,
             selected,
             status_width,
@@ -5220,8 +5228,12 @@ pub(super) fn worktree_view(
             inert,
             true,
             worktree.branch.is_some(),
-            github_ready,
-            ProjectMenus { primary, ..menus },
+            github,
+            ProjectMenus {
+                primary,
+                known_pull_request: worktree.pull_request().is_some(),
+                ..menus
+            },
             selection_count,
             RowOffers {
                 unread: row_state.unread,
@@ -5242,7 +5254,7 @@ pub(super) fn worktree_view(
                 },
                 modal_open,
             ),
-            retry_id: entity_id("worktree.retry-delete", worktree.id),
+            retry_id: worktree_row_id("worktree.retry-delete", project_id, worktree.id),
             dismiss: gated(
                 SidebarAction::DismissWorktreeDeletion {
                     project_id,
@@ -5250,7 +5262,7 @@ pub(super) fn worktree_view(
                 },
                 modal_open,
             ),
-            dismiss_id: entity_id("worktree.dismiss-delete", worktree.id),
+            dismiss_id: worktree_row_id("worktree.dismiss-delete", project_id, worktree.id),
         },
     ))
 }

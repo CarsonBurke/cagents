@@ -660,7 +660,7 @@ enum Unit {
 
 impl Unit {
     fn range(self, text: &str, byte: usize) -> Range<usize> {
-        let byte = byte.min(text.len());
+        let byte = text.floor_char_boundary(byte);
         match self {
             Self::Character => byte..byte,
             // The end of a block, where a drag past it lands, reads only its

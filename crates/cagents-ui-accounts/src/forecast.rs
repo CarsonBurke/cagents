@@ -45,6 +45,11 @@ pub fn default_span(kind: WindowKind) -> u64 {
     }
 }
 
+/// The shortest period a window is drawn with. The provider names the length,
+/// and a chart marks every reset it spans: a one-second window would ask for
+/// millions of them, holding the window until they were all placed.
+const SHORTEST_PERIOD: u64 = HOUR;
+
 /// How fast a window's use grows, in fraction of the window per second.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Pace {
@@ -257,7 +262,8 @@ impl WindowForecast {
         let period = window
             .span_secs
             .filter(|span| *span > 0)
-            .unwrap_or_else(|| default_span(window.kind));
+            .unwrap_or_else(|| default_span(window.kind))
+            .max(SHORTEST_PERIOD);
         let reported_reset = window.resets_at.and_then(|reset| u64::try_from(reset).ok());
         let resets_at = reported_reset.filter(|reset| *reset > observed_at);
         let pace = series.map_or(
