@@ -762,6 +762,24 @@ fn moving_a_terminal_no_pane_shows_opens_its_pane_in_the_channel() {
         .collect();
     assert_eq!(panes, [(&Scope::Channel(channels[1]), opened.pane.id)]);
 
+    // One whose conversation has a pane is that pane's; once that pane is gone
+    // it gets one of its own.
+    let (returned, _still_running) = terminal(&host, &project, "cat");
+    let handed_over = |card| {
+        let mut state = host.lock().unwrap();
+        state.terminals.get_mut(&returned.id).unwrap().chat_handoff =
+            Some((card, TerminalId::new()));
+    };
+    handed_over(opened.pane.id);
+    let refusal = move_to(returned.id, channels[0]).unwrap_err();
+    assert!(
+        refusal.message.contains("a pane of its own"),
+        "{}",
+        refusal.message
+    );
+    handed_over(CardId::new());
+    assert!(move_to(returned.id, channels[0]).unwrap().opened);
+
     // One in no open project has no channel to go to.
     let (outside, _running) = terminal(&host, &elsewhere, "cat");
     let refusal = move_to(outside.id, channels[0]).unwrap_err();

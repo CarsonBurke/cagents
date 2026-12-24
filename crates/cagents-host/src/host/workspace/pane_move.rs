@@ -505,9 +505,11 @@ fn locate<'a>(
         }
     }
     let Some(id) = pane else {
-        return Err(refused(
-            "Your session has no saved pane in a channel yet, so it can't move. Ask the person to move it from the window",
-        ));
+        return unshown_terminal(host, model, session)?.ok_or_else(|| {
+            refused(
+                "Your session has no saved pane in a channel yet, so it can't move. Ask the person to move it from the window",
+            )
+        });
     };
     let found = match unshown(host, model, session)? {
         None => unshown_terminal(host, model, session)?,
@@ -656,12 +658,21 @@ fn unshown_terminal(
         if record.handle.is_completed() {
             return Err(refused(format!("Terminal {session} has ended")));
         }
-        // Its conversation's pane is on its way to showing this terminal.
-        if record.chat_handoff.is_some()
-            || crate::agent_execution::console_agent(&record.session.launch).is_some()
-        {
+        if state.removal_in_transition(session) {
             return Err(refused(format!(
-                "Terminal {session} belongs to a conversation, whose pane shows it; move that pane"
+                "Terminal {session} is starting or closing; run the move again in a moment"
+            )));
+        }
+        // The pane its conversation had is on its way to showing it.
+        let returning = record.chat_handoff.is_some_and(|(card, _)| {
+            model
+                .views
+                .iter()
+                .any(|view| view.panes.iter().any(|pane| pane.id == card))
+        });
+        if returning || crate::agent_execution::console_agent(&record.session.launch).is_some() {
+            return Err(refused(format!(
+                "Terminal {session} runs a conversation that has a pane of its own; move that pane"
             )));
         }
         state.descriptor_as(false, session)?.session

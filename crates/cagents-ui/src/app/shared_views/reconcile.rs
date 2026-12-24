@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// The name a person gave a pane of this window's own, for the shared pane
+/// that takes its place.
+pub(super) struct CarriedName {
+    scope: Scope,
+    card: CardId,
+    name: String,
+}
+
 impl Cagents {
     pub(in crate::app) fn reconcile_shared_views(&mut self) -> Task<Message> {
         let _timing = Pass::start(
@@ -522,7 +530,9 @@ impl Cagents {
                 .collect::<HashSet<_>>()
         };
         if let Some(topology) = topology {
-            let adoptions = self.prepare_shared_aliases_in(&views, &owned, selected, topology);
+            let (adoptions, names) =
+                self.prepare_shared_aliases_in(&views, &owned, selected, topology);
+            self.publish_carried_names(&mut views, names);
             self.publish_adopted_seed_layouts(&mut views, &mut owned, selected, &adoptions);
         }
         if !presentation {
@@ -720,7 +730,7 @@ impl Cagents {
         owned: &HashSet<CardId>,
         selected: Option<&HashSet<Scope>>,
         topology: &ViewScopeTopology<'_>,
-    ) -> HashMap<Scope, HashMap<CardId, CardId>> {
+    ) -> (HashMap<Scope, HashMap<CardId, CardId>>, Vec<CarriedName>) {
         self.shared_views.reset_blocked_scopes();
         let display_index = views::ManagedDisplayIndex::new(&self.workspace_model);
         let fenced_before = std::mem::replace(
@@ -848,6 +858,7 @@ impl Cagents {
             }
         }
         let mut adopted_for_layout = HashMap::<Scope, HashMap<CardId, CardId>>::new();
+        let mut names = Vec::new();
         for (scope, alias, shared, move_draft) in adoptions {
             if self.shared_views.blocked.contains(&scope) {
                 continue;
@@ -861,6 +872,15 @@ impl Cagents {
             if let CardKind::Terminal(session) = &shared.kind {
                 if !self.rekey_shared_terminal_draft(alias, shared.id) {
                     continue;
+                }
+                if shared.user_title.is_none()
+                    && let Some(name) = self.chrome_ui.user_titles.get(&alias)
+                {
+                    names.push(CarriedName {
+                        scope: scope.clone(),
+                        card: shared.id,
+                        name: name.clone(),
+                    });
                 }
                 self.shared_views
                     .adoptions
@@ -896,7 +916,34 @@ impl Cagents {
                     .insert(alias, shared.id);
             }
         }
-        adopted_for_layout
+        (adopted_for_layout, names)
+    }
+
+    /// Gives shared panes the names a person gave this window's own panes for
+    /// the same terminals, which they took the place of.
+    fn publish_carried_names(&mut self, views: &mut [View], names: Vec<CarriedName>) {
+        if names.is_empty() {
+            return;
+        }
+        let Some(admission) = self.workspace_write_admission() else {
+            return;
+        };
+        for CarriedName { scope, card, name } in names {
+            let Some(view) = views.iter_mut().find(|view| view.scope == scope) else {
+                continue;
+            };
+            let revision = view.revision;
+            let Some(pane) = view.panes.iter_mut().find(|pane| pane.id == card) else {
+                continue;
+            };
+            let before = pane.clone();
+            pane.user_title = Some(name);
+            let change = Change::Update {
+                before,
+                pane: pane.clone(),
+            };
+            let _ = self.enqueue_view_change(&admission, &scope, revision, change);
+        }
     }
 
     pub(super) fn publish_adopted_seed_layouts(
