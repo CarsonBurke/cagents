@@ -1714,6 +1714,60 @@ fn the_preview_counts_what_blocks_it_and_copies_as_one_text() {
     ));
 }
 
+/// The review tells chats of one project apart by the names the sidebar has
+/// for them, and says which panes the update leaves for the person to reopen,
+/// also those without a session in the daemon, as the terminal's review does.
+#[test]
+fn the_review_names_panes_as_the_sidebar_does_and_says_which_come_back_paused() {
+    use crate::update::{
+        impact::Disposition,
+        source_inspection::{StoppedKind, StoppedPane},
+    };
+    let first = session("Codex · project", Disposition::Resumes);
+    let second = session("Codex · project", Disposition::Resumes);
+    let blocked = session("Shell · project", Disposition::Blocked);
+    let gone = crate::model::TerminalId::new();
+    let mut confirmation = daemon_preview(vec![first.clone(), second.clone(), blocked]);
+    let preview = &mut confirmation.preview;
+    preview.labels.names = [
+        (first.id, "Fix the parser".to_owned()),
+        (second.id, "Write the docs".to_owned()),
+    ]
+    .into();
+    for (pane, label) in [(second.id, "saved name"), (gone, "Deploy notes")] {
+        preview.stopped.push(StoppedPane {
+            pane,
+            kind: StoppedKind::Chat,
+            label: label.into(),
+            reason: "its conversation could not be confirmed".into(),
+            recovery: "Reopen its tab after the update.".into(),
+        });
+    }
+
+    let recovery = "Its conversation could not be confirmed. Reopen its tab after the update.";
+    let details = preview_details(preview);
+    assert!(
+        details.contains("\nFix the parser — Resumes\n"),
+        "{details}"
+    );
+    for name in ["Write the docs", "Deploy notes"] {
+        assert!(
+            details.contains(&format!("\n{name} — Comes back paused\n{recovery}\n")),
+            "{details}"
+        );
+    }
+    assert!(!details.contains("Codex · project"), "{details}");
+    assert!(!details.contains("saved name"), "{details}");
+
+    // Without a daemon to replace, a pane may still need its hand.
+    preview.daemon = None;
+    let details = preview_details(preview);
+    assert!(
+        details.contains(&format!("\nDeploy notes — Comes back paused\n{recovery}\n")),
+        "{details}"
+    );
+}
+
 #[test]
 fn copied_review_keeps_diagnostics_out_and_preserves_recovery_actions() {
     use crate::update::impact::{Disposition, STOPPED_WITH_UNSETTLED_WORK};

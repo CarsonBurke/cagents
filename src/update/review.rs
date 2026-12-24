@@ -261,6 +261,62 @@ impl From<&Preview> for Review {
     }
 }
 
+/// A pane the update stops, or finds stopped, and leaves for the person to
+/// reopen: what it is called and how it comes back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recovery {
+    pub id: crate::model::TerminalId,
+    pub label: String,
+    /// Why it stops and what to do then, after what holds it now, if anything.
+    pub detail: String,
+    /// Whether that is all there is to say of it: it isn't at work.
+    pub paused: bool,
+}
+
+impl Preview {
+    /// The panes that need a hand after the update, in the review's order and
+    /// words, whether or not the daemon still holds a session for them.
+    pub fn recoveries(&self) -> Vec<Recovery> {
+        let stopped: BTreeSet<_> = self.stopped.iter().map(|pane| pane.pane).collect();
+        items(self)
+            .into_iter()
+            .filter(|item| item.outcome == Outcome::Paused || stopped.contains(&item.id))
+            // What the service stops is told as that alone.
+            .filter(|item| !item.detail.is_empty())
+            .map(|item| Recovery {
+                id: item.id,
+                label: item.label,
+                detail: sentence(&item.detail),
+                paused: item.outcome == Outcome::Paused,
+            })
+            .collect()
+    }
+
+    /// What the review calls `session`: the name its pane has in the sidebar
+    /// where one shows it, which tells untitled chats of a project apart.
+    pub fn session_name(&self, session: &super::impact::SessionImpact) -> String {
+        self.labels
+            .names
+            .get(&session.id)
+            .map_or_else(|| session.title.clone(), |name| name.as_str().to_owned())
+    }
+
+    /// What the review says beside its panes, except how long it waits for
+    /// tasks, which [`super::impact::DaemonImpact::task_wait_notice`] has.
+    pub fn notices(&self) -> Vec<String> {
+        let waits = self
+            .daemon
+            .as_ref()
+            .and_then(super::impact::DaemonImpact::task_wait_notice);
+        Review::from(self)
+            .notices
+            .into_iter()
+            .filter(|notice| Some(notice) != waits.as_ref())
+            .map(|notice| sentence(&notice))
+            .collect()
+    }
+}
+
 /// Describe what happens to the reviewed panes without consulting live state.
 pub fn render_review(preview: &Preview) -> String {
     let review = Review::from(preview);
@@ -571,6 +627,14 @@ fn clause(reason: &str) -> String {
 pub(super) fn recovery_detail(reason: &str, recovery: &str) -> String {
     let reason = clause(reason);
     format!("{reason}. {recovery}")
+}
+
+/// `detail`, which may begin as the clause after a pane's name, by itself.
+pub(super) fn sentence(detail: &str) -> String {
+    let mut chars = detail.chars();
+    chars.next().map_or_else(String::new, |first| {
+        format!("{}{}", first.to_uppercase(), chars.as_str())
+    })
 }
 
 fn group(output: &mut String, name: &str, count: usize, description: &str, members: &[String]) {
