@@ -335,9 +335,9 @@ downloaded or copied there with `env`, and dictates from
 `$CAGENTS_EVIDENCE_FIXTURE/dictation-input.wav` when that file exists.
 
 Without arguments, `check:cli`, `check:host` and `check:ui` check all targets,
-tests included, and `check` runs all three. Before it lands, a change needs to
-compile once in the lane it mainly changes; [`main`'s runs](#rust-lanes-in-ci)
-cover the rest. A lane's test task, without arguments, does the
+tests included, and `check` runs all three. A reviewed change
+[lands without them](#landing-a-pull-request); [`main`'s runs](#rust-lanes-in-ci)
+compile and test it. A lane's test task, without arguments, does the
 same and runs the tests: the gate compiles `test` builds through Clippy's
 driver, so one build lints every target and makes the tests, and its warnings
 fail the task as the check's do. `test:host` and `test:ui` add the opt-in
@@ -1337,8 +1337,7 @@ sentinel's last report. Other successful commits need no GitHub API call.
 Notification failures retain the completed result for retry without rebuilding;
 rate limits defer attempts until the reset from `gh api rate_limit`. Other
 notification attempts wait at least two minutes. A main force-push resets the
-baseline to its new tip. This detects failures after merge; it does not replace
-checking an up-to-date branch before merge.
+baseline to its new tip.
 
 The offline regression uses disposable Git history and stand-ins for the gate
 and GitHub: `python3 -I -B tests/main_build_sentinel.py -v`. It does not compile
@@ -3309,9 +3308,12 @@ Logs stay in `.git/merge-train/UNION/`. Offline coverage:
 
 ### Landing a pull request
 
-Land a PR once its reviewer agrees with the concept and the overall
-implementation. Smaller findings can follow in another PR. There is no CI to
-wait for: `main` is built and tested [after it lands](#watching-main-after-merges).
+Land a PR once an independent reviewer approves its exact final head, having read
+its Rust as the compiler would. Smaller findings can follow in another PR. There
+is no CI to wait for and no build to make: `main` is compiled and tested
+[after it lands](#watching-main-after-merges), and the author follows up there.
+Compile first, with one narrow check or test, only a data migration or deletion,
+a change to a permission or security boundary, or one to shutdown or update.
 
 ```sh
 scripts/land-pr 1234 -R CarsonBurke/cagents
