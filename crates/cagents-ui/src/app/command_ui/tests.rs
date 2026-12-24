@@ -113,3 +113,17 @@ fn the_commands_view_shows_until_the_pane_goes_back_to_automations() {
     );
     assert!(!app.automation_ui.shows_commands());
 }
+
+/// New command, chosen while the pane is already in front, leaves the keyboard
+/// on the command's name rather than on the pane it is in.
+#[test]
+fn a_new_commands_name_keeps_the_keyboard_in_a_pane_already_open() {
+    let mut app = app();
+    app.commands.catalog = Catalog::Read;
+    drop(app.show_commands());
+    drop(app.workspace.resize_viewport(1600.0));
+    let mut window = crate::app::tests::Keyboard::new(&mut app);
+    let task = window.app.new_command();
+    window.run(task);
+    assert_eq!(window.focused(), Some(crate::command_ui::name_id()));
+}

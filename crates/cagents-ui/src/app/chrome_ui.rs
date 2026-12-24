@@ -1555,8 +1555,14 @@ impl Cagents {
         }
         // One that opened by itself becomes the reader's, keyboard and all.
         let adopted = self.chrome_ui.popup == Some(popup) && self.chrome_ui.popup_opened_itself;
+        // Going between an account and the list of them stays in one popup.
+        let opened_for = self
+            .chrome_ui
+            .opened_for
+            .filter(|_| self.chrome_ui.popup == Some(popup));
         self.chrome_ui.close();
         self.chrome_ui.popup = Some(popup);
+        self.chrome_ui.opened_for = opened_for;
         #[cfg(target_os = "linux")]
         let adopted = if adopted {
             self.adopt_chrome_popup_surface(popup)

@@ -215,10 +215,17 @@ fn escape_in_the_accounts_popup_a_chat_opened_returns_to_the_message() {
     drop(app.workspace.resize_viewport(1600.0));
     let composer = card_control_id(card, "chat-composer");
     let mut window = Keyboard::new(&mut app);
-    window.focus(&composer);
-    window.update(Message::RunCommand(GlobalShortcut::ChatAccount));
-    assert!(window.app.accounts_popup_is_open());
-    window.press(Named::Escape);
-    assert!(!window.app.accounts_popup_is_open());
-    assert_eq!(window.focused(), Some(composer));
+    for all_accounts in [false, true] {
+        window.focus(&composer);
+        window.update(Message::RunCommand(GlobalShortcut::ChatAccount));
+        if all_accounts {
+            window.update(Message::AccountUi(
+                crate::app::account_ui::Action::AccountList,
+            ));
+        }
+        assert!(window.app.accounts_popup_is_open());
+        window.press(Named::Escape);
+        assert!(!window.app.accounts_popup_is_open());
+        assert_eq!(window.focused(), Some(composer.clone()));
+    }
 }

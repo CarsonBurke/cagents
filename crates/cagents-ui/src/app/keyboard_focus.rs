@@ -12,9 +12,9 @@ pub(super) struct State {
     /// was focused, which takes the keyboard once it is; see
     /// [`Cagents::focus_pane_keyboard`].
     pub(super) keyboard_owed: Option<CardId>,
-    /// The pane last given the keyboard, which any earlier hand-over still
-    /// waiting to run gives way to; see [`Cagents::hand_over_to_pane`].
-    pane_asked: Arc<Mutex<Option<CardId>>>,
+    /// The hand-overs of the keyboard to the pane last given it, which end if
+    /// another pane is given it; see [`Cagents::hand_over_to_pane`].
+    hand_overs: HandOvers,
     /// Whether a surface, such as an account popover or the image dialog,
     /// has just answered an Escape on its own, so the key reaching the
     /// window after is spent rather than answered a second time.
@@ -46,6 +46,18 @@ pub(super) struct State {
     /// control that had it went as they opened: the opener of the menu an
     /// item of which asked for the dialog, or what the palette opened over.
     dialog_opener: Option<widget::Id>,
+}
+
+/// How many hand-overs to one pane are kept to end. One that ran long ago
+/// has nothing left to end, and few can be waiting at once.
+const KEPT_HAND_OVERS: usize = 8;
+
+/// The hand-overs of the keyboard to one pane, some of which may still be
+/// waiting to run.
+#[derive(Default)]
+struct HandOvers {
+    card: Option<CardId>,
+    tasks: VecDeque<iced::task::Handle>,
 }
 
 /// A file's comparison and the pane whose inspector it was opened from. It
@@ -204,35 +216,33 @@ impl Cagents {
         )
     }
 
-    /// `focus`, which gives pane `card` the keyboard, unless another pane is
-    /// given it before `focus` runs.
+    /// `focus`, which gives pane `card` the keyboard, in place of any earlier
+    /// hand-over to another pane that hasn't run yet.
     ///
     /// One update can hand the keyboard over more than once: resuming a chat
     /// into another channel enters the channel, which focuses the pane last in
     /// front there, and then focuses the chat. The tasks of a batch run in no
     /// set order, so the pane left behind could otherwise be the one that ends
     /// up with the keyboard.
-    fn hand_over_to_pane(&self, card: CardId, focus: Task<Message>) -> Task<Message> {
+    fn hand_over_to_pane(&mut self, card: CardId, focus: Task<Message>) -> Task<Message> {
         if focus.units() == 0 {
             return focus;
         }
-        let asked = Arc::clone(&self.input_focus.pane_asked);
-        *asked
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(card);
-        let mut focus = Some(focus);
-        cosmic::iced::Task::future(async move {
-            *asked
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                == Some(card)
-        })
-        .then(move |still_asked| {
-            focus
-                .take()
-                .filter(|_| still_asked)
-                .unwrap_or_else(Task::none)
-        })
+        let hand_overs = &mut self.input_focus.hand_overs;
+        if hand_overs.card != Some(card) {
+            hand_overs.card = Some(card);
+            for earlier in hand_overs.tasks.drain(..) {
+                earlier.abort();
+            }
+        }
+        // Not awaited through a future, which would run after what else its
+        // batch focuses, such as a field in the pane.
+        let (focus, handle) = focus.abortable();
+        hand_overs.tasks.push_back(handle);
+        if hand_overs.tasks.len() > KEPT_HAND_OVERS {
+            hand_overs.tasks.pop_front();
+        }
+        focus
     }
 
     /// Gives the keyboard to the focused pane's own control: a chat's message
@@ -260,7 +270,8 @@ impl Cagents {
                 .unwrap_or_else(|| self.card_keyboard_focus(card));
             iced::widget::operation::focus(control).map(cosmic::Action::App)
         };
-        Task::batch([claim, self.hand_over_to_pane(card, focus)])
+        let focus = self.hand_over_to_pane(card, focus);
+        Task::batch([claim, focus])
     }
 
     /// Browser pane `card`'s page takes the typing, not a control over it.

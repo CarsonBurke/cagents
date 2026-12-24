@@ -1887,7 +1887,9 @@ impl Cagents {
                 self.escape_account_popup(opener)
             }
             Action::Dismiss(opener) => {
-                let opened_for = self.popup_opened_for();
+                let opened_for = self
+                    .popup_opened_for()
+                    .filter(|_| self.accounts_popup_is_open());
                 let open = self.close_account_popover()
                     | std::mem::take(&mut self.account_ui.table.add_menu)
                     | self.account_ui.table.menu.take().is_some()
