@@ -1084,10 +1084,20 @@ pub(super) fn remote_records(
     }
 }
 
-/// Parses `git ls-files -t -z` index records into each path and whether its
-/// entry is skip-worktree (`S`). Conflict stages repeat a path.
+/// What `git ls-files -t` says of an index entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[doc(hidden)]
-pub fn parse_tagged_index_paths(output: &[u8]) -> Result<Vec<(RepoPath, bool)>, GitParseError> {
+pub enum IndexTag {
+    Merged,
+    SkipWorktree,
+    /// In conflict: the path has an entry for each side that has the file.
+    Unmerged,
+}
+
+/// Parses `git ls-files -t -z` index records into each path and its entry's
+/// tag. Conflict stages repeat a path.
+#[doc(hidden)]
+pub fn parse_tagged_index_paths(output: &[u8]) -> Result<Vec<(RepoPath, IndexTag)>, GitParseError> {
     const FORMAT: &str = "git ls-files -t";
     let mut paths = Vec::new();
     for (record, field) in nul_fields(output, FORMAT)?.into_iter().enumerate() {
@@ -1099,7 +1109,11 @@ pub fn parse_tagged_index_paths(output: &[u8]) -> Result<Vec<(RepoPath, bool)>, 
         }
         paths.push((
             repo_path_field(&field[2..], FORMAT, record)?,
-            field[0] == b'S',
+            match field[0] {
+                b'S' => IndexTag::SkipWorktree,
+                b'M' => IndexTag::Unmerged,
+                _ => IndexTag::Merged,
+            },
         ));
     }
     Ok(paths)

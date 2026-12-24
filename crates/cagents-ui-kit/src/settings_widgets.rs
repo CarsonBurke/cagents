@@ -462,6 +462,8 @@ pub fn editor_options<'a, Message: Clone + 'static>(
     wrap: crate::settings::EditorWrap,
     syntax: EditorSyntaxTheme,
     on_save: impl Fn(bool) -> Message + 'a,
+    auto_close: bool,
+    on_close: impl Fn(bool) -> Message + 'a,
     on_wrap: impl Fn(bool) -> Message + 'a,
     on_wrap_prose: impl Fn(bool) -> Message + 'a,
     on_syntax: impl Fn(EditorSyntaxTheme) -> Message + Send + Sync + 'static,
@@ -474,6 +476,13 @@ pub fn editor_options<'a, Message: Clone + 'static>(
             on_save,
         )
         .keywords("Auto-save auto_save"),
+        toggle(
+            "Close brackets and quotes",
+            "Typing an opening one adds the closing one after it.",
+            auto_close,
+            on_close,
+        )
+        .keywords("Auto-close auto_close pairs"),
         toggle(
             "Wrap long lines",
             "In editors and diffs.",
@@ -587,14 +596,17 @@ mod tests {
             crate::settings::EditorWrap::default(),
             EditorSyntaxTheme::default(),
             |_| (),
+            true,
+            |_| (),
             |_| (),
             |_| (),
             |_| (),
         );
         for (index, queries) in [
             (0, ["auto-save", "auto_save", "Save files automatically"]),
-            (1, ["word wrap", "word_wrap", "Wrap long lines"]),
-            (2, ["word wrap", "markdown", "Wrap Markdown and text"]),
+            (1, ["auto-close", "auto_close", "Close brackets and quotes"]),
+            (2, ["word wrap", "word_wrap", "Wrap long lines"]),
+            (3, ["word wrap", "markdown", "Wrap Markdown and text"]),
         ] {
             for query in queries {
                 assert!(settings[index].matches("Editor", query), "{query}");
@@ -778,6 +790,8 @@ mod tests {
             crate::settings::EditorWrap::default(),
             EditorSyntaxTheme::default(),
             |_| (),
+            true,
+            |_| (),
             |_| (),
             |_| (),
             |_| (),
@@ -791,6 +805,8 @@ mod tests {
             false,
             crate::settings::EditorWrap::default(),
             EditorSyntaxTheme::default(),
+            |_| (),
+            true,
             |_| (),
             |_| (),
             |_| (),

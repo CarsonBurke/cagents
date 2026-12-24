@@ -22,6 +22,7 @@ pub mod managed_permission;
 pub mod notification;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod omp_rpc;
+pub mod omp_task_result;
 pub mod permission_mode;
 #[cfg(any(test, feature = "ui", feature = "host", feature = "test-support"))]
 pub mod plan;
@@ -1728,6 +1729,12 @@ pub struct AgentAddress {
     pub subagent: String,
 }
 
+/// The tool an Antigravity step ran. The ACP adapter shows its name, or the
+/// title Antigravity gives it, "Run send_message", where that came alone.
+pub fn antigravity_tool(name: &str) -> &str {
+    name.strip_prefix("Run ").unwrap_or(name)
+}
+
 /// The task a Codex agent was given, in words, as its agent path names it:
 /// `/root/descendants_design` reads as Descendants design. Codex's second
 /// multi-agent version gives each agent a path from the root agent, whose
@@ -1949,7 +1956,13 @@ impl Snapshot {
     /// apart from its background children: the states in which it takes no
     /// prompt, and which no usage limit from an earlier turn stops.
     pub fn turn_accepted(&self) -> bool {
-        self.busy || self.waiting || !self.requests.is_empty()
+        self.busy || self.waiting || !self.open_requests().is_empty()
+    }
+    /// The requests an answer can still reach. One whose provider exited
+    /// stays among `requests` for its reader, with whatever they typed for
+    /// it, but nothing waits on it any more.
+    pub fn open_requests(&self) -> &[Request] {
+        if self.exited { &[] } else { &self.requests }
     }
     /// Whether closing the conversation now would end or abandon something:
     /// its turn, a question to the user, or a subagent working or waiting on

@@ -228,14 +228,18 @@ impl Log<'_> {
             return Ok(false);
         }
         let keep = usize::try_from(self.max_bytes / 2).unwrap_or(usize::MAX);
-        let earlier = if skipped {
-            0
-        } else {
-            self.written.min(self.max_bytes)
-        };
+        let earlier = self.written.min(self.max_bytes);
         let mut printed = vec![0; earlier as usize];
         self.file
             .read_exact_at(&mut printed, self.written - earlier)?;
+        if skipped {
+            // Of what is recorded, only the size still holds, unless `bytes`
+            // open with the one that followed.
+            printed = match opening_size(bytes) {
+                Some(_) => Vec::new(),
+                None => last_size(&printed).to_vec(),
+            };
+        }
         printed.extend_from_slice(bytes);
         let recorded = [TRANSCRIPT_TRUNCATED_MARKER, &end_of(&printed, keep)].concat();
         // In place: a file that replaced it would not be the one others

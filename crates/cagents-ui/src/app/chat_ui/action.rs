@@ -259,6 +259,12 @@ pub enum Action {
     /// How much of an attachment being sent to a device window's device has
     /// arrived there: bytes received, of how many.
     AttachmentProgress(draft_input::InputId, u64, u64),
+    /// Stops the attachments still loading and the Send waiting for them.
+    CancelAttachmentTransfers(Target),
+    /// Sends again what a device didn't receive.
+    RetryUnsentAttachments(Target),
+    /// Forgets what a device didn't receive.
+    DiscardUnsentAttachments(Target),
     Submit(Target, PromptMode),
     RoutingUsageReady(Target, Arc<()>),
     RoutingUsageTimedOut(Target, Arc<()>),
@@ -1023,6 +1029,9 @@ impl Action {
             Self::AttachmentsPrepared(..) => "AttachmentsPrepared",
             Self::DropPrepared(..) => "DropPrepared",
             Self::AttachmentProgress(..) => "AttachmentProgress",
+            Self::CancelAttachmentTransfers(..) => "CancelAttachmentTransfers",
+            Self::RetryUnsentAttachments(..) => "RetryUnsentAttachments",
+            Self::DiscardUnsentAttachments(..) => "DiscardUnsentAttachments",
             Self::Submit(..) => "Submit",
             Self::RoutingUsageReady(..) => "RoutingUsageReady",
             Self::RoutingUsageTimedOut(..) => "RoutingUsageTimedOut",
