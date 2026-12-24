@@ -207,6 +207,7 @@ impl Cagents {
         if let Some(source) = self.sidebar_model.source_control.as_ref() {
             self.sidebar_state.settle_changes_tab(source);
             self.sidebar_state.settle_pull_choice(source);
+            self.sidebar_state.retain_picked_changes(source);
             self.sidebar_state.adopt_operation_message(source);
         }
         let branch = self.refresh_branch_changes(&snapshot);
@@ -755,6 +756,7 @@ impl Cagents {
                 None
             }
         };
+        self.sidebar_state.retain_picked_changes(&entry.model);
         if let Some(status) = status {
             self.apply_worktree_status(&key, &status);
         }

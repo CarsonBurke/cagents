@@ -680,3 +680,91 @@ pub(super) fn file_context_controls<'a>(
         })
     })
 }
+
+/// A menu entry that does what a control elsewhere on its row does.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RunAction<'a>(pub(super) &'a SidebarAction);
+
+impl PartialEq for RunAction<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.0, other.0)
+    }
+}
+
+impl Eq for RunAction<'_> {}
+
+impl widget::menu::Action for RunAction<'_> {
+    type Message = SidebarAction;
+
+    fn message(&self) -> SidebarAction {
+        self.0.clone()
+    }
+}
+
+/// One entry of a changed file's menu; `None` between groups.
+pub(super) type ChangeEntry = Option<(String, Icon, Option<SidebarAction>, Option<ChangeKey>)>;
+
+/// The keys that do the same on the row, as its menu shows them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChangeKey {
+    Space,
+    Delete,
+    Escape,
+    Select,
+    SelectAll,
+}
+
+impl ChangeKey {
+    fn bind(self) -> widget::menu::KeyBind {
+        use cosmic::iced::keyboard::{Key, key::Named};
+        use widget::menu::key_bind::Modifier;
+        widget::menu::KeyBind {
+            modifiers: match self {
+                Self::Space | Self::Delete | Self::Escape => Vec::new(),
+                Self::Select => vec![Modifier::Shift],
+                Self::SelectAll if cfg!(target_os = "macos") => vec![Modifier::Super],
+                Self::SelectAll => vec![Modifier::Ctrl],
+            },
+            key: match self {
+                Self::Space | Self::Select => Key::Character(" ".into()),
+                Self::SelectAll => Key::Character("a".into()),
+                Self::Delete => Key::Named(Named::Delete),
+                Self::Escape => Key::Named(Named::Escape),
+            },
+        }
+    }
+}
+
+/// The right-click menu of a changed file's row, whose `entries` are read as
+/// it opens. An entry without an action is shown as unavailable.
+pub(super) fn change_context_controls<'a>(
+    content: Element<'a, SidebarAction>,
+    entries: impl Fn() -> Vec<ChangeEntry> + 'a,
+) -> Element<'a, SidebarAction> {
+    use widget::menu::Item;
+    crate::interaction::context_menu_lazy(content, move || {
+        let entries = entries();
+        let keys = entries
+            .iter()
+            .flatten()
+            .filter_map(|(_, _, action, key)| Some(((*key)?.bind(), RunAction(action.as_ref()?))))
+            .collect();
+        // Shown, never run: a disabled entry still needs an action.
+        let unavailable = SidebarAction::Refresh;
+        let items = entries
+            .iter()
+            .map(|entry| match entry {
+                None => Item::Divider,
+                Some((label, icon, Some(action), _)) => {
+                    Item::Button(label.clone(), Some(icon.handle()), RunAction(action))
+                }
+                Some((label, icon, None, _)) => Item::ButtonDisabled(
+                    label.clone(),
+                    Some(icon.handle()),
+                    RunAction(&unavailable),
+                ),
+            })
+            .collect();
+        widget::menu::items(&keys, items)
+    })
+}
