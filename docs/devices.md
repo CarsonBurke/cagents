@@ -377,10 +377,14 @@ Then a session on this computer uses the device as you would:
 
 ```console
 cagents --device build-host agent spawn --provider codex --project /home/user/projects/example 'Run the tests'
-cagents --device build-host agent wait AGENT
-cagents --device build-host agent send AGENT 'Fix the failure too'
-cagents --device build-host agent close AGENT
+cagents agent wait build-host:AGENT
+cagents agent send build-host:AGENT 'Fix the failure too'
+cagents agent close build-host:AGENT
 ```
+
+`build-host:AGENT` is short for `--device build-host` with `AGENT`, wherever
+`send`, `ask`, `transcript`, `compact`, `resume` or `agent` takes a session, agent
+or run. Without either, it is looked up on this computer only.
 
 On the device, the session has a session's scope: it may start, message, wait
 for and close its own agents and terminals there, and message other sessions.
