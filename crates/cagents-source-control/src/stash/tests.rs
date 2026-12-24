@@ -354,19 +354,30 @@ fn a_file_that_became_a_folder_comes_back_as_one() {
 }
 
 #[test]
-fn ignored_files_in_a_file_s_place_are_never_lost() {
-    let fixture = Fixture::new();
-    fixture.write(".git/info/exclude", "ignored\n");
-    fs::remove_file(fixture.work.join("tracked")).unwrap();
-    fs::create_dir(fixture.work.join("tracked")).unwrap();
-    fixture.write("tracked/ignored", "only here\n");
+fn files_in_a_tracked_file_s_place_are_never_lost() {
+    for name in ["tracked/ignored", "tracked/ignored/file", "tracked/new"] {
+        let fixture = Fixture::new();
+        fixture.write(".git/info/exclude", "ignored\n");
+        fs::remove_file(fixture.work.join("tracked")).unwrap();
+        fs::create_dir_all(fixture.work.join(name).parent().unwrap()).unwrap();
+        fixture.write(name, "only here\n");
 
-    let reason = refused(fixture.push("folder"));
-    assert!(reason.starts_with("tracked"), "{reason}");
-    assert_eq!(
-        fixture.read("tracked/ignored").as_deref(),
-        Some("only here\n")
-    );
+        let reason = refused(fixture.push("folder"));
+        assert!(reason.starts_with(name), "{reason}");
+        assert_eq!(fixture.read(name).as_deref(), Some("only here\n"));
+        assert!(fixture.list().is_empty());
+    }
+}
+
+#[test]
+fn a_repository_in_a_tracked_file_s_place_is_never_lost() {
+    let fixture = Fixture::new();
+    fs::remove_file(fixture.work.join("tracked")).unwrap();
+    git(&fixture.work, &["init", "tracked"]);
+
+    let reason = refused(fixture.push("repository"));
+    assert!(reason.contains("Git repository"), "{reason}");
+    assert!(fixture.work.join("tracked/.git").is_dir());
     assert!(fixture.list().is_empty());
 }
 

@@ -370,13 +370,21 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
                     files.insert(file);
                 }
                 Some(Obstacle::Folder) => {
+                    // Git lists nothing of another repository, and deletes it.
+                    let git = self.worktree.join(path.as_path()).join(".git");
+                    if git.symlink_metadata().is_ok() {
+                        return Ok(Some(format!(
+                            "{path} was a file and is a Git repository of its own now, which stashing would delete. Move it away first."
+                        )));
+                    }
                     folders.insert(path);
                 }
                 Some(Obstacle::File(_)) | None => {}
             }
         }
+        // With `--directory`, Git leaves out a folder whose name it tracks.
         if let Some(path) = self
-            .listed(&UNTRACKED_IN, &folders, cancellation)?
+            .listed(&["ls-files", "--others", "-z"], &folders, cancellation)?
             .into_iter()
             .next()
         {
@@ -495,7 +503,7 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
                 // The stash is the only place that has it.
                 if !index && self.staged_otherwise(stash, observation).unwrap_or(true) {
                     return Ok(partly(
-                        "The files are back, but not the older versions of them that were staged. The stash has those, and stays listed until you delete it.",
+                        "The files are back, but not what was staged. The stash still has that, and stays listed until you delete it.",
                         None,
                     ));
                 }
