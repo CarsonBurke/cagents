@@ -1254,6 +1254,14 @@ fn window_database_paths_at(primary: PathBuf, include_devices: bool) -> io::Resu
     Ok(paths)
 }
 
+/// Whether window `slot` is open, or opening.
+#[cfg(feature = "ui")]
+pub fn window_running(slot: &str) -> io::Result<bool> {
+    Ok(running_window_slots(&runtime_directory()?)?
+        .iter()
+        .any(|running| running == slot))
+}
+
 fn running_window_slots(runtime: &Path) -> io::Result<Vec<String>> {
     require_owned_runtime_directory(runtime)?;
     let prefix = format!("{APPLICATION_LOCK_FILE}.");

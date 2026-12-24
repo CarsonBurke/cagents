@@ -33,7 +33,8 @@ pub struct SendArgs {
     /// An open agent's name, a session, lineage or agent ID (or at least four
     /// characters of one), or `parent` for the one that started you.
     /// For a shared name, your own agent wins. Use a full ID if a name and ID
-    /// prefix point to different recipients.
+    /// prefix point to different recipients. `DEVICE:NAME` is one on a saved
+    /// device, as with `--device DEVICE`.
     #[arg(value_name = "SESSION")]
     pub to: String,
     #[command(flatten)]
