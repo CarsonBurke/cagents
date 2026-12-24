@@ -810,7 +810,10 @@ async fn a_fix_that_reaches_a_file_the_server_has_not_read_lands_in_the_right_pl
         selected_file: Some("main.rs".into()),
         reveal: None,
     });
-    let task = runtime.open_file(card, "main.rs".into());
+    let task = runtime.update(RepositoryAction::OpenFile {
+        card,
+        path: "main.rs".into(),
+    });
     drop(finish(&mut runtime, task).await);
     assert!(runtime.configure_save_recovery(Default::default(), vec![worktree.clone()]));
     drop(runtime.take_lsp_intents());
