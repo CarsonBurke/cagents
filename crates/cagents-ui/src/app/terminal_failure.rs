@@ -825,9 +825,8 @@ fn device_transcript_folder(
         })?,
     };
     let listed = ControlClient::connect(&socket).and_then(|mut client| {
-        client.device_operation(crate::device_service::Operation::List {
-            path: folder.clone(),
-        })
+        let paged = client.protocol() >= crate::terminal_ipc::DIRECTORY_PAGE_PROTOCOL;
+        client.device_operation(transcript_listing(folder.clone(), &name, paged))
     });
     match &listed {
         Ok(_)
@@ -865,11 +864,34 @@ fn device_transcript(
     }
 }
 
+/// The listing that shows whether `folder` has `name`. A device that lists a
+/// page at a time is asked for the page that starts at `name`, since a folder
+/// of saved transcripts outgrows the one listing an older device answers with.
+fn transcript_listing(
+    folder: PathBuf,
+    name: &str,
+    paged: bool,
+) -> crate::device_service::Operation {
+    use crate::device_service::Operation;
+    if !paged {
+        return Operation::List { path: folder };
+    }
+    // `name` without its last letter sorts just ahead of it.
+    let mut before = name.to_owned();
+    before.pop();
+    Operation::ListPage {
+        path: folder,
+        after: Some(before),
+    }
+}
+
+/// Whether the device listed the transcript `name` as a plain file.
 fn lists_transcript(
     listed: Result<crate::device_service::Reply, crate::control::ControlError>,
     name: &str,
 ) -> bool {
-    matches!(listed, Ok(crate::device_service::Reply::Directory { entries, .. })
+    use crate::device_service::Reply;
+    matches!(listed, Ok(Reply::Directory { entries, .. } | Reply::DirectoryPage { entries, .. })
         if entries.iter().any(|entry| entry.name == name && !entry.directory && !entry.symlink))
 }
 
