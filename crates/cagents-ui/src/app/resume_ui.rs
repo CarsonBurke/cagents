@@ -2749,7 +2749,7 @@ impl Cagents {
         .then_some(proof)
     }
 
-    fn refuse_busy_resume(&mut self) -> bool {
+    pub(super) fn refuse_busy_resume(&mut self) -> bool {
         if !self.resume_ui.loading {
             return false;
         }

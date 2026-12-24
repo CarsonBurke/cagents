@@ -4,7 +4,10 @@ impl Cagents {
     pub(super) fn handle_chat_switch(&mut self, card: CardId) -> Task<Message> {
         if let Some(reason) = self.chat_switch_blocker(card) {
             self.status = Some(
-                if self.chat_start_pending(card) || self.pending_terminal_spawn(card) {
+                if self.chat_start_pending(card)
+                    || self.codex_ending_for_chat(card)
+                    || self.pending_terminal_spawn(card)
+                {
                     TransientNotice::warning(Raised::Asked, reason.into_owned())
                 } else {
                     TransientNotice::error(Raised::Asked, reason.into_owned())
@@ -106,6 +109,13 @@ impl Cagents {
                         },
                     ));
                     return self.insert_chat_card(fresh, Some(card), draft_from);
+                }
+                if source.is_some()
+                    && session.launch.provider == Provider::Codex
+                    && !codex_cli_view(terminal, &session)
+                {
+                    let terminal = terminal.id;
+                    return self.end_codex_for_chat(card, terminal);
                 }
                 // The daemon reattaches its exact managed thread automatically.
                 // Unmanaged terminals are never matched by directory or recency.

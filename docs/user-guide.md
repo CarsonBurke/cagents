@@ -2567,13 +2567,12 @@ across native and CLI views automatically.
   terminal, choose a permission mode in chat that Muse's terminal also has.
 - **Codex** threads use a cagents-owned local server, so native and CLI views
   attach to the same thread, even mid-response, and switching keeps drafts,
-  attachments, and pending native commands. A Codex terminal can switch to
-  chat when it is such a CLI view: a chat returned to its terminal, or an
-  agent run in one. Codex started any other way in a terminal, such as by
-  typing `codex` in a shell, keeps its conversation inside its own
-  process, so its switch is unavailable and says what to do instead: quit
-  Codex and open the conversation from **Resume chat**, which
-  continues it in chat.
+  attachments, and pending native commands. A chat returned to its terminal, or an
+  agent run in one, is such a CLI view. Codex started any other way in a
+  terminal, such as by typing `codex` in a shell, keeps its conversation
+  inside its own process, so switching ends that terminal and continues its
+  conversation in chat. It is refused, and Codex keeps running, while Codex
+  works, before its first message, or while the terminal runs something else.
   cagents never picks a thread by directory or recency.
 
 The handoff keeps the source process's provider account, environment, and trust
