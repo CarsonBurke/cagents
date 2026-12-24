@@ -106,6 +106,7 @@ pub fn commits(candidate: &Candidate) -> Result<Vec<Commit>, String> {
         &candidate.project,
         vec![
             "log".into(),
+            crate::repository::git_read::NO_SIGNATURES.into(),
             "--no-color".into(),
             "-z".into(),
             COMMIT_FORMAT.into(),
@@ -127,6 +128,7 @@ pub fn describe(project: &Path, oids: &[String]) -> HashMap<String, Commit> {
     let git = service();
     let mut arguments: Vec<OsString> = vec![
         "log".into(),
+        crate::repository::git_read::NO_SIGNATURES.into(),
         "--no-color".into(),
         "--no-walk=unsorted".into(),
         "-z".into(),
