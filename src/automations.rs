@@ -23,6 +23,9 @@ pub const MAX_LIFECYCLE_EVENTS: usize = 256;
 pub const MAX_CONCURRENT_PRECHECKS: usize = 4;
 pub const DEFAULT_PRECHECK_SECONDS: u32 = 30;
 pub const MAX_PRECHECK_SECONDS: u32 = 300;
+/// What a run's diagnostic starts with that lists what ended with its chat.
+pub const STOPPED_WITH_IT: &str =
+    "What its agent had left running in the background stopped with it: ";
 pub const MISFIRE_GRACE_MS: u64 = 15 * 60 * 1000;
 /// The longest [`Definition::reuse_minutes`]: thirty days.
 pub const MAX_REUSE_MINUTES: u32 = 30 * 24 * 60;
