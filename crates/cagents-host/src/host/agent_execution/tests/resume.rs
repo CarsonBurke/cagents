@@ -1200,6 +1200,30 @@ fn after_a_reboot_the_pane_of_an_agent_in_a_terminal_shows_its_conversation() {
             .clone()
     };
 
+    // An automation's run keeps its terminal, which holds its saved output.
+    let store = registry(host).unwrap();
+    let path = store.lock().unwrap().path().to_owned();
+    let started_by = |origin: Origin| {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE agents SET origin=?2,
+                     record=json_set(record,'$.origin',json(?2)) WHERE id=?1",
+                rusqlite::params![
+                    ended.agent.to_string(),
+                    serde_json::to_string(&origin).unwrap()
+                ],
+            )
+            .unwrap();
+    };
+    let console = || store.lock().unwrap().agent(ended.agent).unwrap().console;
+    started_by(Origin::Automation {
+        id: uuid::Uuid::new_v4(),
+    });
+    crate::host::agent_execution::resume_after_boot(Arc::downgrade(host));
+    assert!(console().is_some_and(|kept| kept.id == ended.console.id));
+    started_by(Origin::User);
+
     // Twice, as a daemon restarted within the boot does it again.
     for _ in 0..2 {
         crate::host::agent_execution::resume_after_boot(Arc::downgrade(host));

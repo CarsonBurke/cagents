@@ -1812,7 +1812,8 @@ pub(super) struct Pass {
 
 /// Once the daemon serves, puts away the consoles an earlier boot ran. Then
 /// resumes, if the person opted in and this is the first daemon of this boot to
-/// get this far, stopped conversations from an earlier boot. The scheduler retains control of untouched fresh runs.
+/// get this far, stopped conversations from an earlier boot. The scheduler
+/// retains control of untouched fresh runs.
 /// Each failed resume is announced and stays listed by `cagents resume`.
 pub(in crate::host) fn resume_after_boot(host: std::sync::Weak<crate::host::state::HostLock>) {
     if let Some(host) = host.upgrade()

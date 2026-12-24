@@ -214,7 +214,8 @@ pub(super) fn drop_ended(
 /// Drops the consoles that ended with an earlier boot, as the next prompt to
 /// their agents would. Nothing runs in one, and starting its command again
 /// would show an agent that doesn't run, so its pane shows the saved
-/// conversation, which goes on from there.
+/// conversation, which goes on from there. An automation's run is its
+/// automation's to put away, and keeps its terminal for the saved output.
 pub(super) fn drop_from_earlier_boots(host: &SharedHost) -> Result<(), String> {
     let registry = registry(host)?;
     let agents = registry
@@ -225,7 +226,9 @@ pub(super) fn drop_from_earlier_boots(host: &SharedHost) -> Result<(), String> {
         let (Some(_), Some(HostedSession::Chat(session))) = (&agent.console, &agent.session) else {
             continue;
         };
-        if !crate::host::chat::from_earlier_boot(host, session) {
+        if matches!(agent.origin, Origin::Automation { .. })
+            || !crate::host::chat::from_earlier_boot(host, session)
+        {
             continue;
         }
         match mailbox::with_control(host, || drop_ended(host, &registry, session)) {
