@@ -5,7 +5,8 @@
 // bridge('paste', 'primary') for the primary selection's,
 // and bridge('read') asks the person whether the page may have it. Each
 // returns a token the returned function is later called with, with the text,
-// or null, and for a read, true.
+// or null, and for a read, true. bridge('unpasted') says that a middle click
+// began no paste.
 //
 // The page runs after this and may replace any built-in, so everything used
 // later is taken now and called through `apply`.
@@ -169,14 +170,18 @@
   // Reads waiting for the person's answer, by token.
   const reads = create(null);
   let middleClick = false;
+  let middlePasted = false;
   listen(
     'mouseup',
     (event) => {
       if (event.isTrusted && get(event, button) === 1) {
         middleClick = true;
+        middlePasted = false;
         apply(setTimer, view, [
           () => {
             middleClick = false;
+            // The browser holds input back for a paste that isn't coming.
+            if (!middlePasted) bridge('unpasted');
           },
           0,
         ]);
@@ -191,6 +196,7 @@
       apply(stopImmediatePropagation, event, []);
       apply(preventDefault, event, []);
       const token = middleClick ? bridge('paste', 'primary') : bridge('paste');
+      middlePasted = middleClick;
       if (typeof token === 'number') {
         const path = apply(composedPath, event, []);
         pastes[token] = { target: path[0] || get(event, eventTarget), focus: activeElement() };

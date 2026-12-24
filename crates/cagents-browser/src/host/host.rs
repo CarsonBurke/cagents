@@ -117,8 +117,8 @@ struct Pane {
     /// When the person last pressed a button or key in the pane. A click
     /// reaches the page before the UI says the pane has focus.
     last_press: Option<Instant>,
-    /// When the person last pressed or let go of what selects text: a key,
-    /// or the left button.
+    /// When the person last pressed a key, or pressed or let go of the left
+    /// button, which select text.
     last_select: Option<Instant>,
     /// When the person last pressed a button, or a key other than a
     /// modifier or clipboard key, which may have moved the page's focus.
@@ -219,18 +219,25 @@ impl Pane {
     /// selects unless they had just used what selects text: Chromium doesn't
     /// say who made it.
     fn selected(&mut self, text: Option<String>) {
-        let secure = self.input.field.as_ref().is_some_and(|field| field.secure);
         let recent = self
             .last_select
             .is_some_and(|input| input.elapsed() < PRESS_FOCUSES);
         self.selection_new =
-            text.is_some() && !self.driven && !secure && (self.selecting() || recent);
+            text.is_some() && !self.driven && !self.in_password() && (self.selecting() || recent);
         self.selection = text;
+    }
+
+    fn in_password(&self) -> bool {
+        self.input.field.as_ref().is_some_and(|field| field.secure)
     }
 
     /// The selection the person made and has finished making, once.
     fn finished_selection(&mut self) -> Option<String> {
         if self.selecting() || !std::mem::take(&mut self.selection_new) {
+            return None;
+        }
+        // The field is reported apart from its selection, perhaps after it.
+        if self.driven || self.in_password() {
             return None;
         }
         self.selection.clone()
@@ -1869,9 +1876,20 @@ pub fn release_held(pane: PaneId, generation: Option<u64>) {
         }
     });
     // A held key may begin another paste, which holds the rest again.
-    for request in held.map(|held| held.keys).unwrap_or_default() {
+    let Some(held) = held else {
+        return;
+    };
+    for request in held.keys {
         handle(Some(request));
     }
+    // A held key pressed before the pane lost focus is let go of elsewhere.
+    with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        if !state.focused {
+            state.input.modifiers = wire::Modifiers::default();
+        }
+        Some(())
+    });
 }
 
 /// A frame finished a paste. Input waits on while another paste is pending.
@@ -2040,13 +2058,15 @@ fn pointer(pane: PaneId, x: f32, y: f32, action: Pointer) {
     ) {
         publish_selection(pane);
     }
-    // As after a paste key, what follows waits for the page to paste.
+    // As after a paste key, what follows waits for the page to paste, or for
+    // its script to say it didn't. A frame without the script pastes nothing.
     if matches!(
         action,
         Pointer::Release {
             button: MouseButton::Middle
         }
-    ) {
+    ) && unguarded_focus(pane).is_none()
+    {
         hold(pane, PASTE_START_WAIT_MS, false);
     }
 }
@@ -5327,6 +5347,11 @@ mod tests {
             bounds: None,
         });
         pane.selected(text("a password"));
+        assert_eq!(pane.finished_selection(), None);
+        // The page may say it is a password's field only after.
+        let field = pane.input.field.take();
+        pane.selected(text("a password"));
+        pane.input.field = field;
         assert_eq!(pane.finished_selection(), None);
         pane.input.field = None;
         pane.driven = true;
