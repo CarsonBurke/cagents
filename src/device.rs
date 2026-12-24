@@ -1799,7 +1799,7 @@ pub async fn answers(name: &str) -> bool {
     match tokio::time::timeout(LOOK, command.output()).await {
         Ok(Ok(output)) => {
             output.status.code().is_some_and(|code| code != 255)
-                || !network_failure(&String::from_utf8_lossy(&output.stderr))
+                || !ssh_diagnostics::never_answered(&String::from_utf8_lossy(&output.stderr))
         }
         _ => false,
     }
