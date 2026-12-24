@@ -4581,7 +4581,7 @@ pub(super) struct Runtime {
     /// Each child's own disclosures, stamped separately so pruning departed
     /// children never disturbs the selected child's.
     child_expanded: HashMap<String, Revised<HashSet<String>>>,
-    child_unfolded: HashMap<String, HashSet<String>>,
+    child_unfolded: HashMap<String, Revised<HashSet<String>>>,
     /// Coordination card parts shown in full, as `{item id}#{part}`.
     unfolded: Revised<HashSet<String>>,
     answers: view::Answers,

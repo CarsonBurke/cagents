@@ -1896,7 +1896,8 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   lines, and its **×** or Delete to take it off. Several can go in one message,
   and so can lines without a question. Nothing is sent until you send it, and
   the agent gets the lines in full. The sent message shows the same chips, which
-  open the same way.
+  open the same way. An opened quote's lines can be selected and copied, and
+  **Find in chat** opens the quote a match is in.
 - Comparisons load on demand and cancelled jobs stop. Switching files or modes
   keeps bounded in-memory viewport positions without duplicating buffers or
   writing every scroll to disk.

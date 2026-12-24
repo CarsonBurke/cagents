@@ -386,7 +386,7 @@ impl Runtime {
             .into();
         let lines = self.composer.open_quote().map(|(index, quote)| {
             let id = card_control_id(target.card, &format!("chat-quote-lines-{index}"));
-            quoted_lines(id, quote)
+            quoted_lines(id, target, quote, None)
         });
         Some(
             widget::column::with_children(std::iter::once(tiles).chain(lines).collect::<Vec<_>>())
