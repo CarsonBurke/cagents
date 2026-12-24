@@ -47,7 +47,8 @@ pub(super) mod codex_reconnect;
 mod console_relaunch;
 mod stopped_login;
 pub(super) use console_relaunch::{
-    checkpoint as console_checkpoint, matched_cli, require_ended as require_console_ended,
+    checkpoint as console_checkpoint, end_unpaired as end_unpaired_console, matched_cli,
+    require_ended as require_console_ended,
 };
 #[cfg(test)]
 pub(super) mod console_relaunch_tests;

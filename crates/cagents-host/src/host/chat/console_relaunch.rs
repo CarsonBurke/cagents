@@ -175,6 +175,30 @@ pub(super) fn close_attached(
     }
 }
 
+/// Ends the console that a daemon opened for `agent` in the conversation `id`,
+/// and that no helper has: it was gone before it could pair the two. The next
+/// console takes the same ID, so it opens only once this one is proved ended.
+pub(in crate::host) fn end_unpaired(
+    host: &SharedHost,
+    id: TerminalId,
+    agent: crate::model::AgentId,
+) -> Result<(), String> {
+    let (left, proof) = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let left = state.terminals.get(&id).is_some_and(|terminal| {
+            crate::agent_execution::console_agent(&terminal.session.launch) == Some(agent)
+        }) && state
+            .chats
+            .get(&id)
+            .is_some_and(|chat| chat.paired_terminal.is_none());
+        (left, state.proof().clone())
+    };
+    if left && let Some(closed) = close_attached(host, id, &proof)? {
+        closed.retire(host);
+    }
+    Ok(())
+}
+
 /// Ends the console of `source`, whose helper died with no resident here to
 /// name that console's worker, or refuses while nothing proves it ended.
 ///
