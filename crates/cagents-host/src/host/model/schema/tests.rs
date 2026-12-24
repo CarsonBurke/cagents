@@ -61,6 +61,22 @@ impl Drop for Clear {
     }
 }
 
+fn require_layout_of(db: &Connection, version: u32) {
+    let actual = inspect(db).unwrap();
+    assert_eq!(actual.version, version);
+    require_open_layout(&actual).unwrap();
+}
+
+/// The store's schema objects with their definitions' tokens, to take apart.
+fn token_layout(db: &Connection) -> Vec<(String, String, String, Vec<String>)> {
+    inspect(db)
+        .unwrap()
+        .objects
+        .into_iter()
+        .map(|(kind, name, table, sql)| (kind, name, table, tokens(&sql.0).unwrap()))
+        .collect()
+}
+
 fn refuse_damaged_twelve(damage: &str, object: &str) {
     let _clear = Clear;
     let dir = fixture_dir();
@@ -491,6 +507,18 @@ fn every_published_version_preserves_nonempty_model_identity_and_ordinals() {
     }
 }
 
+/// Identical text is admitted without being tokenized, so a published
+/// definition that has no tokens would no longer be refused.
+#[test]
+fn every_published_definition_has_tokens() {
+    for version in OLDEST_PUBLISHED..=SCHEMA_VERSION {
+        let (published, open) = published_layouts(version).unwrap();
+        for layout in [published, open] {
+            require_tokens(layout).unwrap_or_else(|e| panic!("version {version}: {e}"));
+        }
+    }
+}
+
 #[test]
 fn console_schema24_preserves_published23_and_round_trips_through22() {
     let directory = fixture_dir();
@@ -500,7 +528,7 @@ fn console_schema24_preserves_published23_and_round_trips_through22() {
     let operation = uuid::Uuid::new_v4();
     let db = Connection::open(&path).unwrap();
     db.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
-    require_open_layout(&db, 23).unwrap();
+    require_layout_of(&db, 23);
     assert!(
         !inspect(&db)
             .unwrap()
@@ -550,7 +578,7 @@ fn console_schema24_preserves_published23_and_round_trips_through22() {
 
     assert_eq!(downgrade(&path, 23).unwrap(), Some(SCHEMA_VERSION));
     let db = Connection::open(&path).unwrap();
-    require_open_layout(&db, 23).unwrap();
+    require_layout_of(&db, 23);
     assert_eq!(inspect(&db).unwrap().version, 23);
     assert_eq!(
         super::super::views::read(&db, &channel.into()).unwrap(),
@@ -567,7 +595,7 @@ fn console_schema24_preserves_published23_and_round_trips_through22() {
 
     assert_eq!(downgrade(&path, 22).unwrap(), Some(23));
     let db = Connection::open(&path).unwrap();
-    require_open_layout(&db, 22).unwrap();
+    require_layout_of(&db, 22);
     assert_eq!(
         db.query_row(
             "SELECT operation FROM shared_view_edits WHERE operation=?1",
@@ -705,7 +733,7 @@ fn published_eighteen_adds_only_empty_attention_outbox_and_preserves_audit() {
         "view_operations",
         "shared_view_terminal_sources",
     ];
-    let mut old_layout = inspect(&db).unwrap().objects;
+    let mut old_layout = token_layout(&db);
     old_layout.retain(|object| {
         !replaced_views.contains(&object.2.as_str()) && !object.2.starts_with("channel_work_")
     });
@@ -729,7 +757,7 @@ fn published_eighteen_adds_only_empty_attention_outbox_and_preserves_audit() {
         let registry = Registry::at(&path).unwrap();
         require_current(&registry.db).unwrap();
         assert_eq!(inspect(&registry.db).unwrap().version, SCHEMA_VERSION);
-        let mut inventory = inspect(&registry.db).unwrap().objects;
+        let mut inventory = token_layout(&registry.db);
         inventory.retain(|object| !normalized_views.contains(&object.2.as_str()));
         let outbox = inventory
             .iter()
@@ -2168,6 +2196,61 @@ fn schema_tokens_do_not_erase_identifiers_or_change_literal_meaning() {
         tokens("create table t (x text)").unwrap()
     );
     assert!(tokens("CREATE TABLE t(é TEXT)").is_ok());
+}
+
+/// Stores a definition of `channels_by_repository` in a store at `version`, then
+/// opens it.
+fn open_with_index(version: u32, definition: &str) -> Result<Registry, String> {
+    let directory = fixture_dir();
+    let path = directory.path().join("index.sqlite3");
+    legacy(&path, version);
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(&format!("DROP INDEX channels_by_repository; {definition};"))
+        .unwrap();
+    let stored: String = db
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE name='channels_by_repository'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, definition);
+    drop(db);
+    Registry::at(&path)
+}
+
+#[test]
+fn a_layout_is_held_to_its_tokens_not_its_text() {
+    for version in [OLDEST_PUBLISHED, SCHEMA_VERSION] {
+        open_with_index(
+            version,
+            "CREATE INDEX channels_by_repository ON  CHANNELS ( repository )",
+        )
+        .unwrap();
+        let error = open_with_index(
+            version,
+            "CREATE INDEX channels_by_repository ON channels(title)",
+        )
+        .err()
+        .expect("another column must refuse");
+        assert!(
+            error.contains(&format!("does not match published schema {version}")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_definition_without_tokens_is_refused_at_any_version() {
+    for version in [OLDEST_PUBLISHED - 1, OLDEST_PUBLISHED, SCHEMA_VERSION] {
+        let error = open_with_index(
+            version,
+            "CREATE INDEX channels_by_repository ON channels(repository /* isn't read */)",
+        )
+        .err()
+        .expect("an unterminated token must refuse");
+        assert_eq!(error, "unterminated registry schema token");
+    }
 }
 
 #[test]

@@ -351,7 +351,7 @@ impl Cagents {
             }
             DiskFill::Room if before.said => {
                 let saved = std::mem::take(before).seen;
-                self.resolve_notice(NoticeKey::DiskFull);
+                self.resolve_notice(NoticeKey::DiskNearlyFull);
                 if saved && self.session.is_some() && !self.settings_write_blocked {
                     self.save_settings_task(false)
                 } else {
@@ -371,7 +371,7 @@ impl Cagents {
             Raised::Background,
             format!("{disk} is almost full. Agents and builds fail when it runs out of space."),
         )
-        .with_key(NoticeKey::DiskFull);
+        .with_key(NoticeKey::DiskNearlyFull);
         if self.offers_finished_worktrees() {
             notice.with_details(
                 "With Delete finished worktrees on, in the Projects settings, cagents deletes each worktree a day after its pull request merged, if it holds no unsaved work.",
@@ -1201,7 +1201,7 @@ pub(super) mod tests {
         )];
         let read = |app: &mut Cagents, disk| {
             drop(app.update(Message::DeviceLoad(reading(35, 40, disk))));
-            app.notice_stands(NoticeKey::DiskFull)
+            app.notice_stands(NoticeKey::DiskNearlyFull)
         };
         assert!(!read(&mut app, 89));
         assert!(read(&mut app, 90));

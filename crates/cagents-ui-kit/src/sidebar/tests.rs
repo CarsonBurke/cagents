@@ -1552,6 +1552,61 @@ fn navigation_cache_compares_projects_only_after_they_may_have_changed() {
     assert_eq!(builds() - start_builds, 2);
 }
 
+/// Agents that edit files change what state their checkouts are in, and each
+/// new read of GitHub changes when its pull requests were read. The list is
+/// drawn again only for what it shows of them.
+#[test]
+fn the_list_ignores_checkout_and_pull_request_facts_it_does_not_show() {
+    use crate::settings::SidebarWorktrees;
+    let model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
+    // Whether `edit` redraws the list with checkouts hidden, with them shown,
+    // and as the rail.
+    let redraws = |edit: &dyn Fn(&mut SidebarWorktree)| {
+        let mut changed = model.clone();
+        edit(&mut changed.projects[0].worktrees[1]);
+        [
+            (SidebarWorktrees::Hidden, false),
+            (SidebarWorktrees::Expanded, false),
+            (SidebarWorktrees::Hidden, true),
+        ]
+        .map(|(mode, compact)| {
+            let mut state = SidebarState::default();
+            state.set_sidebar_worktrees(mode);
+            let props = |model| SidebarProjectsProps::capture(model, &state, compact, false);
+            props(&model) != props(&changed)
+        })
+    };
+
+    let edited = |worktree: &mut SidebarWorktree| {
+        worktree.dirty.as_mut().expect("a read checkout").unstaged += 1;
+    };
+    assert_eq!(redraws(&edited), [false, true, true]);
+
+    let pull_request = |edit: fn(&mut SidebarPullRequest)| {
+        move |worktree: &mut SidebarWorktree| {
+            let mut row = worktree.pull_request().expect("a pull request").clone();
+            edit(&mut row);
+            worktree.set_pull_request(row);
+        }
+    };
+    let read_again = pull_request(|row| {
+        row.read_at = Some(5);
+        row.confirmed_at = Some(5);
+    });
+    assert_eq!(redraws(&read_again), [false, false, false]);
+    let passes = pull_request(|row| row.checks = CheckStatus::Passing);
+    assert_eq!(redraws(&passes), [false, true, true]);
+    let lapses = pull_request(|row| {
+        let lapsed = crate::ui_controls::Holds::at(u64::MAX, Some(1));
+        row.set_holds(lapsed, lapsed, lapsed);
+    });
+    assert_eq!(redraws(&lapses), [false, true, true]);
+
+    // A pane's row names its checkout by its branch, wherever it is listed.
+    let renamed = |worktree: &mut SidebarWorktree| *worktree = self::worktree(3, "renamed", true);
+    assert_eq!(redraws(&renamed), [true, true, true]);
+}
+
 /// A channel's mark and count come from its members, so a change in who
 /// is at work redraws the list, and a refresh that finds the same members
 /// does not.
@@ -1574,7 +1629,7 @@ fn navigation_cache_redraws_when_a_channels_members_change() {
     let alone = sidebar_props(&model, &state);
 
     let mut members = ChannelMembers::default();
-    members.add_agent(Provider::Claude, ChannelMemberState::Working);
+    members.add_agent(Provider::Claude, Standing::Working);
     let channel = &mut model.projects[0].channels[0];
     *channel = channel.clone().with_members(members);
     let working = sidebar_props(&model, &state);
@@ -1584,7 +1639,7 @@ fn navigation_cache_redraws_when_a_channels_members_change() {
     *channel = channel.clone().with_members(members);
     assert_eq!(working, sidebar_props(&model, &state));
 
-    members.add_agent(Provider::Codex, ChannelMemberState::Idle);
+    members.add_agent(Provider::Codex, Standing::Idle);
     let channel = &mut model.projects[0].channels[0];
     *channel = channel.clone().with_members(members);
     assert_ne!(
@@ -3654,7 +3709,7 @@ fn channel_row_layout(channel: &SidebarChannel, width: f32, hovered: bool) -> Ch
 /// A channel titled `title` whose members are `agents` and `terminals`.
 fn channel_with(
     title: &str,
-    agents: &[(crate::agent::Provider, ChannelMemberState)],
+    agents: &[(crate::agent::Provider, Standing)],
     terminals: usize,
 ) -> SidebarChannel {
     let mut members = ChannelMembers::default();
@@ -3683,9 +3738,9 @@ fn crowded(title: &str) -> SidebarChannel {
     channel_with(
         title,
         &[
-            (Provider::Claude, ChannelMemberState::Working),
-            (Provider::Codex, ChannelMemberState::Idle),
-            (Provider::Omp, ChannelMemberState::Idle),
+            (Provider::Claude, Standing::Working),
+            (Provider::Codex, Standing::Idle),
+            (Provider::Omp, Standing::Idle),
         ],
         1,
     )
@@ -3701,9 +3756,9 @@ fn badged_channels() -> Vec<(SidebarChannel, &'static str)> {
             channel_with(
                 "Release prep",
                 &[
-                    claude(ChannelMemberState::Working),
-                    claude(ChannelMemberState::Idle),
-                    claude(ChannelMemberState::Idle),
+                    claude(Standing::Working),
+                    claude(Standing::Idle),
+                    claude(Standing::Idle),
                 ],
                 0,
             ),
@@ -3831,6 +3886,31 @@ fn a_row_says_until_when_its_agent_is_out_of_usage() {
         Unfinished::shown(left_words("cut off", None).as_ref(), attention),
         None
     );
+}
+
+/// A failure that both the members and the line on what stopped them tell is
+/// taken off the row's count once, so another chat's stays told.
+#[test]
+fn a_failure_told_twice_hides_no_other() {
+    use crate::agent::{Provider, standing::Failure};
+    let mut fact = left_fact("the agent stopped", None);
+    fact.kind = crate::chat::unfinished::FAILED.into();
+    let failing = |count| AttentionSummary {
+        failed: count,
+        ..AttentionSummary::default()
+    };
+    let row = |count| {
+        channel_with(
+            "Release prep",
+            &[(Provider::Claude, Standing::Failed(Failure::Failed))],
+            0,
+        )
+        .with_unfinished(Unfinished::of([&fact]))
+        .with_attention(failing(count))
+        .tooltip
+    };
+    assert!(!row(1).contains("1 chat failed"), "{}", row(1));
+    assert!(row(2).contains("1 chat failed"), "{}", row(2));
 }
 
 /// `channel` with a stopped chat that `words` say was left unfinished.
@@ -4083,11 +4163,7 @@ fn a_header_says_what_chats_without_a_row_of_their_own_left_unfinished() {
 fn a_channel_of_one_member_draws_no_badge() {
     use crate::agent::Provider;
     for channel in [
-        channel_with(
-            "Release prep",
-            &[(Provider::Claude, ChannelMemberState::Working)],
-            0,
-        ),
+        channel_with("Release prep", &[(Provider::Claude, Standing::Working)], 0),
         channel_with("Shell", &[], 1),
     ] {
         let row = channel_row_layout(&channel, 260.0, false);
@@ -4225,8 +4301,8 @@ fn a_channel_title_keeps_its_line_beside_a_badge() {
     let badged = channel_with(
         title,
         &[
-            (Provider::Claude, ChannelMemberState::Working),
-            (Provider::Codex, ChannelMemberState::Idle),
+            (Provider::Claude, Standing::Working),
+            (Provider::Codex, Standing::Idle),
         ],
         0,
     );
@@ -4258,11 +4334,7 @@ fn a_channel_mark_elsewhere_carries_the_rows_badge() {
     for (channel, count) in badged_channels() {
         assert_eq!(badge(&channel), vec![count], "{:?}", channel.title);
     }
-    let lone = channel_with(
-        "Release prep",
-        &[(Provider::Claude, ChannelMemberState::Working)],
-        0,
-    );
+    let lone = channel_with("Release prep", &[(Provider::Claude, Standing::Working)], 0);
     assert!(badge(&lone).is_empty());
 }
 
@@ -19821,6 +19893,32 @@ fn attention_rows_hold_still_under_the_pointer() {
     assert!(!state.list_held());
 }
 
+/// The whole list shows the same rows held or not, so the pointer crossing it
+/// draws none of them again. The Attention list and the rail still take their
+/// holds, also when the reader turns to them with the pointer already there.
+#[test]
+fn the_pointer_crossing_the_whole_list_draws_no_row_again() {
+    let (model, mut state, row) = progress_hold_fixture();
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::All));
+    let settled = sidebar_props(&model, &state);
+    state.hover_list(&model, false, true);
+    assert!(state.list_held(), "the list has heard of the pointer");
+    assert_eq!(settled, sidebar_props(&model, &state));
+    state.hover_list(&model, false, false);
+    assert!(!state.list_held());
+    assert_eq!(settled, sidebar_props(&model, &state));
+
+    state.hover_list(&model, false, true);
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    assert!(!state.list_held(), "its next move takes the hold");
+    state.hover_list(&model, false, true);
+    assert!(state.nav.held_in_progress(row));
+
+    state.set_filter(SidebarFilter::All);
+    state.hover_list(&model, true, true);
+    assert!(state.nav.list_hold.is_held(), "the rail holds its rows");
+}
+
 /// While the pointer holds the Attention list, a row whose news puts it there
 /// waits for it to leave, even one ordered above the row under
 /// the pointer, so that row keeps its place (#4770). A question still joins
@@ -20185,7 +20283,7 @@ fn a_channel_describes_the_members_its_badge_counts() {
     shells.add_terminal();
     shells.add_terminal();
     let mut agent = ChannelMembers::default();
-    agent.add_agent(Provider::Claude, ChannelMemberState::Idle);
+    agent.add_agent(Provider::Claude, Standing::Idle);
 
     let channel = row("main", 2, shells);
     assert_eq!(

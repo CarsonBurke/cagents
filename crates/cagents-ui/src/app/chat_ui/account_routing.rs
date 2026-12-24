@@ -2278,12 +2278,17 @@ impl Cagents {
         }
         // As a wake read now would have left it.
         let session = runtime.session.clone();
+        let target = runtime.target;
         if disconnected {
             self.decision_inbox
                 .note_disconnected(session.id, pending_before_disconnect);
         }
         self.commit_chat_session(card, session);
-        self.observe_agent_activity_for_card(card, None);
+        if disconnected {
+            self.observe_agent_activity_for_card(card, None);
+        } else {
+            self.reread_chat_activity(target);
+        }
         self.sync_decision_inbox_summary();
     }
 

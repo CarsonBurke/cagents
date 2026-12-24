@@ -654,6 +654,66 @@ fn attention_same_conversation_descriptor_enrichment_preserves_its_pending_dwell
     );
 }
 
+/// A chat left in front here, while its person works from another computer,
+/// must not read the notice that computer is about to show.
+#[test]
+fn a_window_nobody_uses_leaves_a_fresh_notice_unread() {
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    app.core.set_main_window_id(Some(window::Id::RESERVED));
+    app.settings.notifications.while_focused = false;
+    app.refresh_ui.focused = true;
+    drop(app.update(Message::RefreshUi(refresh_ui::Action::Tick)));
+    let session = card_session(&app.durable.cards[0]).unwrap();
+    let snapshot = attention_snapshot(session);
+    let id = snapshot.notices[0].id;
+    drop(app.update_notifications(Action::Attended(Some(Side::Away))));
+    drop(app.update_notifications(Action::Snapshot(snapshot)));
+    assert!(!app.notification_ui.acknowledged_for_test(id));
+    // Nor does the time it has been in front, as after its chat reconnects.
+    app.notification_ui.visible_pane = None;
+    drop(app.sync_visible_attention());
+    let (card, epoch) = (app.durable.cards[0].id, app.attention_focus_epoch);
+    drop(app.update(Message::AcknowledgeVisiblePane { card, epoch }));
+    assert!(!app.notification_ui.acknowledged_for_test(id));
+
+    // Losing touch with that computer brings nobody back, and typing does.
+    drop(app.update_notifications(Action::Attended(None)));
+    drop(app.sync_visible_attention());
+    drop(app.update(Message::AcknowledgeVisiblePane { card, epoch }));
+    assert!(!app.notification_ui.acknowledged_for_test(id));
+    drop(app.update_notifications(Action::Used));
+    assert!(app.notification_ui.pending.lock().unwrap().used.is_some());
+    assert!(!app.left_in_front());
+    drop(app.sync_visible_attention());
+    let epoch = app.attention_focus_epoch;
+    drop(app.update(Message::AcknowledgeVisiblePane { card, epoch }));
+    assert!(app.notification_ui.acknowledged_for_test(id));
+}
+
+/// So does returning to the window.
+#[test]
+fn a_window_someone_returns_to_reads_its_notice() {
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    app.core.set_main_window_id(Some(window::Id::RESERVED));
+    app.settings.notifications.while_focused = false;
+    app.refresh_ui.focused = true;
+    drop(app.update(Message::RefreshUi(refresh_ui::Action::Tick)));
+    let card = app.durable.cards[0].id;
+    let snapshot = attention_snapshot(card_session(&app.durable.cards[0]).unwrap());
+    let id = snapshot.notices[0].id;
+    drop(app.update_notifications(Action::Attended(Some(Side::Away))));
+    drop(app.update_notifications(Action::Snapshot(snapshot)));
+    assert!(!app.notification_ui.acknowledged_for_test(id));
+
+    app.refresh_ui.focused = false;
+    drop(app.update(Message::RefreshUi(refresh_ui::Action::Tick)));
+    app.refresh_ui.focused = true;
+    drop(app.update(Message::RefreshUi(refresh_ui::Action::Tick)));
+    let epoch = app.attention_focus_epoch;
+    drop(app.update(Message::AcknowledgeVisiblePane { card, epoch }));
+    assert!(app.notification_ui.acknowledged_for_test(id));
+}
+
 #[test]
 fn opted_in_focused_alert_survives_snapshot_and_is_read_on_return() {
     let mut app = super::super::tests::context_inspector_test_app(true);
@@ -2877,4 +2937,91 @@ fn lifecycle_activation_churn_keeps_one_actual_read_until_its_matching_completio
             .any(|card| card.kind == CardKind::Automations)
     );
     assert!(!app.notification_ui.acknowledged_for_test(notice));
+}
+
+/// A window that works with a device asks this computer's desktop for the
+/// device's notices, and only ever changes this computer's settings.
+#[test]
+fn a_device_window_opens_its_devices_notices_and_keeps_its_settings_here() {
+    const CHILD: &str = "CAGENTS_TEST_DEVICE_NOTICES";
+    const TEST: &str = "app::notification_ui::tests::a_device_window_opens_its_devices_notices_and_keeps_its_settings_here";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = root.path().join("runtime");
+        std::fs::create_dir(&runtime).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    crate::device::save(crate::device::Device {
+        name: "build-host".into(),
+        host: "fixture-device".into(),
+        executable: "cagents".into(),
+    })
+    .unwrap();
+    crate::device::select(Some("build-host")).unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.notification_ui.device_desktop = Some(device_desktop::DeviceDesktop::idle_for_test());
+
+    let quiet = Preferences {
+        success: false,
+        ..Default::default()
+    };
+    app.notification_ui.preferences(quiet);
+    assert_eq!(app.notification_ui.pending_preferences(), None);
+    let desktop = app.notification_ui.device_desktop.as_ref().unwrap();
+    assert_eq!(desktop.preferences_for_test(), quiet);
+
+    drop(app.update_notifications(Action::DeviceNoticesAppear(
+        device_desktop::Place::DeviceOutdated,
+    )));
+    let explained = app.notification_ui.device_explanation().unwrap();
+    assert!(
+        explained.contains("`cagents device update build-host`"),
+        "{explained}"
+    );
+
+    let session = TerminalId::new();
+    let notice = crate::notifications::Notice {
+        id: uuid::Uuid::new_v4(),
+        event: crate::notifications::Event::session(
+            session,
+            Provider::Codex,
+            "/srv/project".into(),
+            crate::notifications::Evidence {
+                key: "asks".into(),
+                kind: crate::notifications::Kind::Waiting,
+            },
+        ),
+        delivered: true,
+        acknowledged: false,
+        window: None,
+    };
+    let id = notice.id;
+    drop(app.update_notifications(Action::Snapshot(Snapshot {
+        notices: vec![notice],
+        diagnostic: None,
+    })));
+    app.status = None;
+    drop(app.open_device_notice(id, None));
+    assert_eq!(app.notification_ui.session_activation, Some(session));
+    assert!(app.status.is_none());
+
+    app.notification_ui.session_activation = None;
+    drop(app.open_device_notice(uuid::Uuid::new_v4(), None));
+    assert_eq!(app.notification_ui.session_activation, None);
+    assert!(app.status.is_some(), "a click that opens nothing says so");
 }

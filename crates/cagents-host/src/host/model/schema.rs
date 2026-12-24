@@ -18,12 +18,34 @@ use std::{
 // layout mismatch and read one extra row to detect oversized input.
 const MAX_SCHEMA_OBJECTS: usize = 156;
 
+/// The oldest schema whose layout is held to its published one before a writer
+/// opens the store.
+const OLDEST_PUBLISHED: u32 = 12;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Inspection {
     version: u32,
     cookie: i64,
-    objects: Vec<(String, String, String, Vec<String>)>,
+    objects: Layout,
 }
+
+/// Each schema object's type, name, table and definition.
+type Layout = Vec<(String, String, String, Sql)>;
+
+/// A definition, equal to another with the same [`tokens`]. Identical text has
+/// identical tokens, so only text that differs is tokenized. One that has no
+/// tokens equals only itself; [`require_tokens`] says why it is refused.
+#[derive(Clone, Debug)]
+struct Sql(String);
+
+impl PartialEq for Sql {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+            || matches!((tokens(&self.0), tokens(&other.0)), (Ok(ours), Ok(theirs)) if ours == theirs)
+    }
+}
+
+impl Eq for Sql {}
 
 pub(super) fn connect(path: &Path, readonly: bool) -> Result<Connection, String> {
     let access = if readonly {
@@ -58,7 +80,7 @@ pub(super) fn open_readonly(path: &Path) -> Result<Connection, String> {
 
 /// The caller pins this check and its reads in the same SQLite transaction.
 pub(super) fn require_published_snapshot(db: &Connection) -> Result<(), String> {
-    require_open_layout(db, inspect(db)?.version)
+    require_open_layout(&inspect(db)?)
 }
 
 pub(super) fn prepare_file(path: &Path) -> Result<(), String> {
@@ -113,9 +135,7 @@ fn open_existing(path: &Path) -> Result<Connection, String> {
     let inspected = inspect(&pin)?;
     // Every admitted published layout remains exact after later migrations.
     // Refuse damage before opening a writer can recreate missing objects.
-    if inspected.version >= 12 {
-        require_open_layout(&pin, inspected.version)?;
-    }
+    require_openable(&inspected)?;
     checkpoint("inspected")?;
     let mut db = connect(path, false)?;
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")
@@ -233,7 +253,9 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    let version = inspect(&tx)?.version;
+    let inspected = inspect(&tx)?;
+    require_tokens(&inspected.objects)?;
+    let version = inspected.version;
     if version <= target {
         return Ok(None);
     }
@@ -243,7 +265,7 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
              {OLDEST_DOWNGRADE}, not {target}"
         ));
     }
-    require_open_layout(&tx, version)?;
+    require_open_layout(&inspected)?;
     super::command_rollback::preserve(&tx, path, version, target)?;
     checkpoint("commands_preserved")?;
     for step in (target + 1..=version).rev() {
@@ -468,7 +490,7 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
         tx.pragma_update(None, "user_version", step - 1)
             .map_err(|e| e.to_string())?;
     }
-    require_open_layout(&tx, target)?;
+    require_open_layout(&inspect(&tx)?)?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(Some(version))
 }
@@ -510,9 +532,7 @@ fn reject_unjournaled_layout(path: &Path) -> Result<(), String> {
     db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
         .map_err(|error| error.to_string())?;
     let inspected = inspect(&db)?;
-    if inspected.version >= 12 {
-        require_open_layout(&db, inspected.version)?;
-    }
+    require_openable(&inspected)?;
     drop(db);
     checkpoint("prechecked")?;
     Ok(())
@@ -545,7 +565,7 @@ fn inspect(db: &Connection) -> Result<Inspection, String> {
     for row in rows {
         let (kind, name, table, sql) = row.map_err(|e| e.to_string())?;
         let sql = sql.ok_or("workspace registry contains an unsupported schema object")?;
-        objects.push((kind, name, table, tokens(&sql)?));
+        objects.push((kind, name, table, Sql(sql)));
         if objects.len() > MAX_SCHEMA_OBJECTS {
             return Err("workspace registry schema exceeds its bound".into());
         }
@@ -557,131 +577,14 @@ fn inspect(db: &Connection) -> Result<Inspection, String> {
     })
 }
 
-type Layout = Vec<(String, String, String, Vec<String>)>;
 fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> {
-    static TWELVE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static THIRTEEN: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static FOURTEEN: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static FIFTEEN: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static SIXTEEN: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static SEVENTEEN: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static EIGHTEEN: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static NINETEEN: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static TWENTY: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static TWENTY_ONE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static TWENTY_TWO: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static TWENTY_THREE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static TWENTY_FOUR: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static TWENTY_FIVE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static TWENTY_SIX: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static TWENTY_SEVEN: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static TWENTY_EIGHT: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static TWENTY_NINE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static THIRTY: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static THIRTY_ONE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static THIRTY_TWO: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static THIRTY_THREE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static THIRTY_FOUR: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static THIRTY_FIVE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static THIRTY_SIX: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static THIRTY_SEVEN: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static THIRTY_EIGHT: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static THIRTY_NINE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static FORTY: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static FORTY_ONE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static FORTY_TWO: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static FORTY_THREE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static FORTY_FOUR: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static FORTY_FIVE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static FORTY_SIX: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static FORTY_SEVEN: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static FORTY_EIGHT: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static FORTY_NINE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static FIFTY: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static FIFTY_ONE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static FIFTY_TWO: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static FIFTY_THREE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static FIFTY_FOUR: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static FIFTY_FIVE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static FIFTY_SIX: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static FIFTY_SEVEN: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static FIFTY_EIGHT: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static FIFTY_NINE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static SIXTY: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static SIXTY_ONE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static SIXTY_TWO: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static SIXTY_THREE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static SIXTY_FOUR: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static SIXTY_FIVE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static SIXTY_SIX: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static SIXTY_SEVEN: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static SIXTY_EIGHT: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static SIXTY_NINE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static SEVENTY: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    static SEVENTY_ONE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
-    let published = match version {
-        12 => &TWELVE,
-        13 => &THIRTEEN,
-        14 => &FOURTEEN,
-        15 => &FIFTEEN,
-        16 => &SIXTEEN,
-        17 => &SEVENTEEN,
-        18 => &EIGHTEEN,
-        19 => &NINETEEN,
-        20 => &TWENTY,
-        21 => &TWENTY_ONE,
-        22 => &TWENTY_TWO,
-        23 => &TWENTY_THREE,
-        24 => &TWENTY_FOUR,
-        25 => &TWENTY_FIVE,
-        26 => &TWENTY_SIX,
-        27 => &TWENTY_SEVEN,
-        28 => &TWENTY_EIGHT,
-        29 => &TWENTY_NINE,
-        30 => &THIRTY,
-        31 => &THIRTY_ONE,
-        32 => &THIRTY_TWO,
-        33 => &THIRTY_THREE,
-        34 => &THIRTY_FOUR,
-        35 => &THIRTY_FIVE,
-        36 => &THIRTY_SIX,
-        37 => &THIRTY_SEVEN,
-        38 => &THIRTY_EIGHT,
-        39 => &THIRTY_NINE,
-        40 => &FORTY,
-        41 => &FORTY_ONE,
-        42 => &FORTY_TWO,
-        43 => &FORTY_THREE,
-        44 => &FORTY_FOUR,
-        45 => &FORTY_FIVE,
-        46 => &FORTY_SIX,
-        47 => &FORTY_SEVEN,
-        48 => &FORTY_EIGHT,
-        49 => &FORTY_NINE,
-        50 => &FIFTY,
-        51 => &FIFTY_ONE,
-        52 => &FIFTY_TWO,
-        53 => &FIFTY_THREE,
-        54 => &FIFTY_FOUR,
-        55 => &FIFTY_FIVE,
-        56 => &FIFTY_SIX,
-        57 => &FIFTY_SEVEN,
-        58 => &FIFTY_EIGHT,
-        59 => &FIFTY_NINE,
-        60 => &SIXTY,
-        61 => &SIXTY_ONE,
-        62 => &SIXTY_TWO,
-        63 => &SIXTY_THREE,
-        64 => &SIXTY_FOUR,
-        65 => &SIXTY_FIVE,
-        66 => &SIXTY_SIX,
-        67 => &SIXTY_SEVEN,
-        68 => &SIXTY_EIGHT,
-        69 => &SIXTY_NINE,
-        70 => &SEVENTY,
-        71 => &SEVENTY_ONE,
-        _ => return Err(format!("unsupported published registry layout {version}")),
-    };
+    const COUNT: usize = (SCHEMA_VERSION - OLDEST_PUBLISHED + 1) as usize;
+    static PUBLISHED: [OnceLock<Result<(Layout, Layout), String>>; COUNT] =
+        [const { OnceLock::new() }; COUNT];
+    let published = version
+        .checked_sub(OLDEST_PUBLISHED)
+        .and_then(|index| PUBLISHED.get(index as usize))
+        .ok_or_else(|| format!("unsupported published registry layout {version}"))?;
     published
         .get_or_init(|| {
             let mut reference = Connection::open_in_memory().map_err(|e| e.to_string())?;
@@ -697,55 +600,75 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
         .as_ref()
         .map_err(Clone::clone)
 }
+
 fn require_layout(objects: &Layout) -> Result<(), String> {
-    if objects != &published_layouts(SCHEMA_VERSION)?.0 {
-        return Err(format!(
-            "workspace registry layout does not match published schema {SCHEMA_VERSION}"
-        ));
-    }
-    Ok(())
+    let (complete, _) = published_layouts(SCHEMA_VERSION)?;
+    require_one_of(&[complete], objects, SCHEMA_VERSION)
 }
-fn require_open_layout(db: &Connection, version: u32) -> Result<(), String> {
-    let actual = inspect(db)?.objects;
-    let (complete, legacy_kind) = published_layouts(version)?;
-    if &actual != complete && &actual != legacy_kind {
-        return Err(format!(
-            "workspace registry layout does not match published schema {version}"
-        ));
+
+fn require_open_layout(actual: &Inspection) -> Result<(), String> {
+    let (complete, legacy_kind) = published_layouts(actual.version)?;
+    require_one_of(&[complete, legacy_kind], &actual.objects, actual.version)
+}
+
+/// Refuses a store that must not reach a writer. One older than the published
+/// layouts has none to match; its migrations and the final layout decide.
+fn require_openable(actual: &Inspection) -> Result<(), String> {
+    if actual.version < OLDEST_PUBLISHED {
+        return require_tokens(&actual.objects);
     }
-    Ok(())
+    require_open_layout(actual)
+}
+
+fn require_one_of(published: &[&Layout], actual: &Layout, version: u32) -> Result<(), String> {
+    if published.contains(&actual) {
+        return Ok(());
+    }
+    require_tokens(actual)?;
+    Err(format!(
+        "workspace registry layout does not match published schema {version}"
+    ))
+}
+
+/// SQLite keeps definitions that [`tokens`] cannot read, such as one whose
+/// comment holds an apostrophe. Matching a published layout rules them out;
+/// wherever a store isn't matched to one, this must.
+fn require_tokens(objects: &Layout) -> Result<(), String> {
+    objects
+        .iter()
+        .try_for_each(|(_, _, _, sql)| tokens(&sql.0).map(drop))
 }
 
 /// The historical writer is unavailable in this tree. Admit the explicit
 /// compatibility shape consumed by the existing conversion, rather than drop
 /// unknown columns, indexes or triggers along with its three legacy tables.
 pub(super) fn require_legacy_views(db: &Connection) -> Result<(), String> {
+    // In the order `inspect` reads them.
     let definitions = [
         (
-            "workspace_views",
-            "CREATE TABLE workspace_views(channel TEXT PRIMARY KEY REFERENCES channels(id),revision INTEGER NOT NULL,panes TEXT NOT NULL,retired TEXT NOT NULL) STRICT",
+            "workspace_view_edits",
+            "CREATE TABLE workspace_view_edits(operation TEXT PRIMARY KEY,channel TEXT NOT NULL REFERENCES workspace_views(channel)) STRICT",
         ),
         (
             "workspace_view_panes",
             "CREATE TABLE workspace_view_panes(id TEXT PRIMARY KEY,channel TEXT NOT NULL REFERENCES workspace_views(channel)) STRICT",
         ),
         (
-            "workspace_view_edits",
-            "CREATE TABLE workspace_view_edits(operation TEXT PRIMARY KEY,channel TEXT NOT NULL REFERENCES workspace_views(channel)) STRICT",
+            "workspace_views",
+            "CREATE TABLE workspace_views(channel TEXT PRIMARY KEY REFERENCES channels(id),revision INTEGER NOT NULL,panes TEXT NOT NULL,retired TEXT NOT NULL) STRICT",
         ),
     ];
-    let mut expected = definitions
+    let expected = definitions
         .iter()
         .map(|(name, sql)| {
-            Ok((
+            (
                 "table".to_owned(),
                 name.to_string(),
                 name.to_string(),
-                tokens(sql)?,
-            ))
+                Sql(sql.to_string()),
+            )
         })
-        .collect::<Result<Layout, String>>()?;
-    expected.sort();
+        .collect::<Layout>();
     let actual = inspect(db)?
         .objects
         .into_iter()

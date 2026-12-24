@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -274,6 +275,78 @@ class LaneIsolationTests(unittest.TestCase):
         result = self.run_check()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("mise.toml has no lane dictate", result.stderr)
+
+    def write_test_commands(self, **replaced):
+        """Gives the fixture the library test commands the shared library check compares."""
+        commands = {
+            "shared-cli": ("cagents", ()), "shared-host": ("cagents", ("host",)), "shared-ui": ("cagents", ("ui",)),
+            "cli": ("cagents-cli", ()), "terminal-client": ("cagents-cli", ()),
+            "ui-accounts": ("cagents-ui-accounts", ()),
+            **dict.fromkeys(("host", "chat-host", "terminal-host", "source-control", "conversation-history",
+                             "storage-host"), ("cagents-host", ())),
+            "ui": ("cagents-ui", ()), "ui-composer": ("composer", ()), "ui-kit": ("settings", ()),
+            "ui-settings": ("settings", ()), "ui-transcript": ("cagents-ui-transcript", ()), **replaced,
+        }
+        lanes = {name: (package, None, ("--features", ",".join(features)) if features else ())
+                 for name, (package, features) in commands.items()}
+        (self.root / "scripts").mkdir()
+        (self.root / "scripts/test-lib").write_text(f"LANES = {lanes!r}\n")
+
+    def use_marker_feature_in_the_daemon(self):
+        """The daemon turns on a feature of a dependency the library also uses."""
+        self.package("markers/rusqlite", "rusqlite", features={"hooks": []})
+        manifest = self.root / "crates/cagents-host/Cargo.toml"
+        manifest.write_text(manifest.read_text()
+                            + 'rusqlite = { path = "../../markers/rusqlite", features = ["hooks"] }\n')
+        self.package("crates/daemon-part", "daemon-part", dependencies={
+            "cagents": '{ path = "../..", default-features = false, features = ["host"] }',
+        })
+        workspace = self.root / "Cargo.toml"
+        workspace.write_text(workspace.read_text().replace('members = [', 'members = ["crates/daemon-part", ', 1))
+        self.write_test_commands(**{"terminal-host": ("daemon-part", ())})
+
+    def test_commands_that_share_one_library_pass(self):
+        self.write_test_commands()
+        result = self.run_check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(sys.platform == "linux", "the libraries are compared where builds run")
+    def test_a_command_that_compiles_the_library_with_other_features_fails_and_names_them(self):
+        self.use_marker_feature_in_the_daemon()
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("test:host and test:lib terminal-host each compile the shared library", result.stderr)
+        self.assertIn("test:host has rusqlite#0.1.0 (lib) with features: hooks", result.stderr)
+        self.assertIn("test:lib terminal-host has rusqlite#0.1.0 (lib) with features: none", result.stderr)
+        self.assertNotIn("test:lib chat-host", result.stderr)
+
+    def test_naming_the_feature_in_the_library_makes_the_commands_share_it(self):
+        self.use_marker_feature_in_the_daemon()
+        manifest = self.root / "Cargo.toml"
+        manifest.write_text(manifest.read_text().replace(
+            'host = ["dep:ghostty-vt-sys", "dep:rusqlite"]',
+            'host = ["dep:ghostty-vt-sys", "dep:rusqlite", "rusqlite/hooks"]'))
+        result = self.run_check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(sys.platform == "linux", "the libraries are compared where builds run")
+    def test_a_command_cargo_cannot_resolve_is_reported_with_the_rest(self):
+        self.write_test_commands(**{"shared-cli": ("missing", ()), "host": ("missing", ())})
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1)
+        for command in ("shared-cli", "host"):
+            self.assertIn(f"test:lib {command}: cargo could not resolve it", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    @unittest.skipUnless(sys.platform == "linux", "the libraries are compared where builds run")
+    def test_a_dev_dependency_that_depends_on_the_library_fails(self):
+        self.write_test_commands()
+        manifest = self.root / "Cargo.toml"
+        manifest.write_text(manifest.read_text()
+                            + '\n[dev-dependencies]\ncagents-ui-accounts = { path = "crates/accounts" }\n')
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("test:lib shared-cli compiles the shared library beside its test harness", result.stderr)
 
 
 if __name__ == "__main__":

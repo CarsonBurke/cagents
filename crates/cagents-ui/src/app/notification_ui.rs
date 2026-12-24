@@ -1,4 +1,6 @@
 //! Windows mirror attention and report focus; only the daemon delivers alerts.
+mod device_desktop;
+
 use super::automation_ui::transport;
 use super::request_failure::{Activity, Failure};
 use super::update_resume::out_of_usage;
@@ -7,7 +9,7 @@ use crate::{
     automation_ui::RunRead,
     control::ControlClient,
     model::RunId,
-    notifications::{Kind, Preferences, Presence, Snapshot, Target, TestOutcome, Update},
+    notifications::{Kind, Preferences, Presence, Side, Snapshot, Target, TestOutcome, Update},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -18,6 +20,11 @@ use std::{
 #[derive(Debug, Clone)]
 pub enum Action {
     Snapshot(Snapshot),
+    /// Whose windows the daemon says are in use, ahead of the notices that
+    /// may have come since; see [`crate::terminal_ipc::named::AttendedSide`].
+    Attended(Option<Side>),
+    /// Someone pressed something in a window that was left in front.
+    Used,
     /// What stopped chats left unfinished changed.
     Unfinished(crate::chat::unfinished::Reply),
     /// What waits for usage changed.
@@ -61,6 +68,8 @@ pub enum Action {
         result: Result<Box<TerminalSession>, ()>,
     },
     ReviewsReported(Result<(), String>),
+    /// Where the notices of this window's device appear, when that changes.
+    DeviceNoticesAppear(device_desktop::Place),
     Test,
     Tested(Result<TestOutcome, String>),
     Failed(String),
@@ -226,6 +235,8 @@ impl ManagedActivation {
 #[derive(Default)]
 struct Pending {
     presence: Option<Presence>,
+    /// When someone came back to this window without its focus changing.
+    used: Option<Instant>,
     preferences: Option<Preferences>,
     acknowledged: BTreeSet<uuid::Uuid>,
     /// Chats the person says left nothing to do, each with what they saw.
@@ -248,6 +259,8 @@ struct VisiblePane {
 
 pub(super) struct State {
     pub snapshot: Snapshot,
+    /// Whose windows are in use, once another computer shows the notices.
+    attended: Option<Side>,
     /// Derived once per broker snapshot, never searched during row rendering.
     pub previews: HashMap<TerminalId, Preview>,
     pub(super) unfinished: Unfinished,
@@ -258,6 +271,8 @@ pub(super) struct State {
     pending: Arc<Mutex<Pending>>,
     wake: Option<crossbeam_channel::Sender<()>>,
     receiver: async_channel::Receiver<Action>,
+    /// The workspace the last published presence was derived from. Emptied to
+    /// publish again without anyone having moved.
     last_workspace: Weak<WorkspaceState>,
     /// What the last published presence was derived from, past the durable
     /// workspace: the focused card, window focus, whether the card's pane is
@@ -272,6 +287,8 @@ pub(super) struct State {
     shown_merged_worktrees: BTreeSet<uuid::Uuid>,
     /// Whether a test notification is waiting on the desktop's answer.
     pub testing: bool,
+    /// In a device window, how its notices reach this computer's desktop.
+    device_desktop: Option<device_desktop::DeviceDesktop>,
     lifecycle_activation: Option<LifecycleActivation>,
     lifecycle_read: Option<u64>,
     pending_run_read: Option<(CardId, ViewedRun)>,
@@ -304,6 +321,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             snapshot: Snapshot::default(),
+            attended: None,
             previews: HashMap::new(),
             unfinished: Unfinished::default(),
             refused_starts: BTreeMap::new(),
@@ -321,6 +339,7 @@ impl Default for State {
             background_failures: BTreeMap::new(),
             shown_merged_worktrees: BTreeSet::new(),
             testing: false,
+            device_desktop: None,
             lifecycle_activation: None,
             lifecycle_read: None,
             pending_run_read: None,
@@ -355,8 +374,23 @@ impl State {
         self.acknowledged.contains(&id)
     }
 
+    /// Tells the daemon whose desktop these settings are for: this computer's,
+    /// even in a window that works with a device.
     pub fn preferences(&self, preferences: Preferences) {
-        self.changed(|pending| pending.preferences = Some(preferences));
+        match &self.device_desktop {
+            Some(desktop) => desktop.preferences(preferences),
+            None => self.changed(|pending| pending.preferences = Some(preferences)),
+        }
+    }
+
+    /// Where a device's notices appear, for a window that works with one.
+    pub(super) fn device_explanation(&self) -> Option<String> {
+        let desktop = self.device_desktop.as_ref()?;
+        let device = crate::device::selected()?;
+        Some(device_desktop::explanation(
+            &device.name,
+            desktop.place.as_ref(),
+        ))
     }
 
     /// Preferences queued for the daemon and not yet sent.
@@ -439,6 +473,13 @@ fn connect() -> Result<ControlClient, String> {
     ControlClient::connect(&socket).map_err(|error| error.to_string())
 }
 
+/// This computer's own daemon, whichever computer the window works with.
+fn connect_here() -> Result<ControlClient, String> {
+    let socket =
+        crate::terminal_ipc::local_daemon_socket_path().map_err(|error| error.to_string())?;
+    ControlClient::connect(&socket).map_err(|error| error.to_string())
+}
+
 /// Resolve only the current, unambiguous live terminal owner. This is a
 /// directory/descriptor read on an existing daemon, never an inbox read.
 fn resolve_inbox(lineage: crate::agent_execution::Lineage) -> Result<TerminalSession, ()> {
@@ -480,6 +521,25 @@ fn same_live_terminal(current: &TerminalSession, fresh: &TerminalSession) -> boo
         && current.continuity.live_proof() == fresh.continuity.live_proof()
 }
 
+/// Tells the window whose windows are in use. Asked after a snapshot is read
+/// and told before it, so it is never older than the notices.
+fn observe_attended(
+    client: &mut ControlClient,
+    sender: &async_channel::Sender<Action>,
+) -> Result<(), String> {
+    let side = match client.attended_side(None) {
+        Ok(side) => side,
+        Err(error @ crate::control::ControlError::Remote { .. }) => {
+            tracing::debug!(%error, "the background service did not say whose windows are in use");
+            None
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    sender
+        .send_blocking(Action::Attended(side))
+        .map_err(|error| error.to_string())
+}
+
 fn observe(
     sender: &async_channel::Sender<Action>,
     presence: &Mutex<Presence>,
@@ -497,6 +557,7 @@ fn observe(
         .send_blocking(Action::HostBound(proof))
         .map_err(|error| error.to_string())?;
     *bound = true;
+    observe_attended(&mut client, sender)?;
     sender
         .send_blocking(Action::Snapshot(snapshot))
         .map_err(|error| error.to_string())?;
@@ -522,6 +583,7 @@ fn observe(
                 let snapshot = client
                     .read_notifications()
                     .map_err(|error| error.to_string())?;
+                observe_attended(&mut client, sender)?;
                 unfinished::observe(&mut client, sender, unfinished)?;
                 out_of_usage::observe(&mut client, sender, waits)?;
                 Action::Snapshot(snapshot)
@@ -600,6 +662,7 @@ fn deliver_control(
             // focus/settings update win.
             let mut newer = pending.lock().unwrap_or_else(|p| p.into_inner());
             newer.presence = newer.presence.take().or(requests.presence);
+            newer.used = newer.used.or(requests.used);
             newer.preferences = newer.preferences.or(requests.preferences);
             newer.acknowledged.extend(requests.acknowledged);
             for (chat, seen) in requests.settled {
@@ -683,6 +746,15 @@ fn deliver(client: &mut ControlClient, requests: &Pending) -> Result<(), Undeliv
             .notification_presence(presence)
             .map_err(|error| Undelivered::of(&error, presence_refusal_notice(&error)))?;
     }
+    if let Some(at) = requests.used {
+        match client.attended_side(Some((instance::window_slot(), at))) {
+            Ok(_) => {}
+            Err(error @ crate::control::ControlError::Remote { .. }) => {
+                tracing::debug!(%error, "the background service did not note that the window is in use");
+            }
+            Err(error) => return Err(Undelivered::of(&error, None)),
+        }
+    }
     if requests.preferences.is_some() {
         client
             .notification_preferences(requests.preferences)
@@ -735,6 +807,13 @@ impl Cagents {
                     thread::sleep(crate::daemon_health::retry_delay());
                 }
             });
+        if let Some(device) = crate::device::selected() {
+            self.notification_ui.device_desktop = Some(device_desktop::DeviceDesktop::start(
+                device.name.clone(),
+                sender.clone(),
+            ));
+            self.report_device_desktop_focus();
+        }
         let (wake, receiver) = crossbeam_channel::bounded(1);
         self.notification_ui.wake = Some(wake);
         let pending = self.notification_ui.pending.clone();
@@ -743,6 +822,38 @@ impl Cagents {
             .spawn(move || deliver_control(&receiver, &pending, &sender, connect));
         self.notification_ui
             .preferences(self.settings.notifications);
+    }
+
+    fn report_device_desktop_focus(&self) {
+        if let Some(desktop) = &self.notification_ui.device_desktop {
+            desktop.focused(self.refresh_ui.focused);
+        }
+    }
+
+    /// Opens what a clicked notice of this window's device is about. The
+    /// device's own list says what that is, so the click carries nothing
+    /// else.
+    pub(super) fn open_device_notice(
+        &mut self,
+        notice: uuid::Uuid,
+        token: Option<String>,
+    ) -> Task<Message> {
+        let target = self
+            .notification_ui
+            .snapshot
+            .notices
+            .iter()
+            .find(|current| current.id == notice)
+            .map(|notice| notice.event.target.clone());
+        let raise = self.activate_main_window(token);
+        let Some(target) = target else {
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                "That notification was already read or replaced.",
+            ));
+            return raise;
+        };
+        Task::batch([self.update_notifications(Action::Activated(target)), raise])
     }
 
     pub(super) fn acknowledge_card_notices(&mut self, card: CardId) {
@@ -1057,6 +1168,9 @@ impl Cagents {
         if visible.is_none() || self.notification_ui.visible_pane != visible {
             return self.sync_visible_attention();
         }
+        if self.left_in_front() {
+            return Task::none();
+        }
         // The timer owns the notices present at its visibility boundary. A
         // newer opted-in alert must survive an older parent's pending dwell.
         self.notification_ui.visible_acknowledged = true;
@@ -1083,6 +1197,14 @@ impl Cagents {
         self.acknowledge_active_pane_with_notices(false)
     }
 
+    /// Whether someone works from another computer, so isn't reading what is
+    /// left in front here. It waits until this window is used again.
+    pub(super) fn left_in_front(&self) -> bool {
+        self.notification_ui
+            .attended
+            .is_some_and(|side| side != Side::of_window(instance::window_slot()))
+    }
+
     pub(super) fn sync_notification_presence(&mut self) {
         let focused_card = self.workspace.focused();
         let qualified = focused_card.is_some_and(|card| self.pane_is_active(card));
@@ -1098,7 +1220,19 @@ impl Cagents {
         {
             return;
         }
+        let used = self
+            .notification_ui
+            .last_focus
+            .is_some_and(|(card, focused, _, review)| {
+                (card, focused, review) != (focus.0, focus.1, focus.3)
+            });
+        if used && focus.1 && self.notification_ui.attended.is_some() {
+            // Someone moved here just now. The daemon hears of it from the
+            // presence below, and says so in turn.
+            self.notification_ui.attended = Some(Side::of_window(instance::window_slot()));
+        }
         self.notification_ui.last_focus = Some(focus);
+        self.report_device_desktop_focus();
         self.notification_ui.last_workspace = Arc::downgrade(&self.durable);
         let mut sessions = self
             .durable
@@ -1143,19 +1277,23 @@ impl Cagents {
             *previous = presence.clone();
             changed
         };
+        let unattended = self.left_in_front();
+        let keep_fresh = self.settings.notifications.while_focused || unattended;
+        // What the window shows can change with nobody there to read it.
+        let returned = focus_changed && !unattended;
         let mut read = crate::notifications::focused_notice_ids(
             &self.notification_ui.snapshot,
             presence.focused_target.as_ref(),
             None,
-            focus_changed,
-            self.settings.notifications.while_focused,
+            returned,
+            keep_fresh,
         );
         let session_read = crate::notifications::focused_notice_ids(
             &self.notification_ui.snapshot,
             None,
             focused,
-            focus_changed,
-            self.settings.notifications.while_focused,
+            returned,
+            keep_fresh,
         );
         // Delivery presence changes immediately, but implicit Session reads on
         // a visibility return share the sidebar's qualified dwell. Preserve
@@ -1174,7 +1312,7 @@ impl Cagents {
     }
 
     pub(super) fn review_alert_focus_changed(&mut self) {
-        self.notification_ui.last_focus = None;
+        self.notification_ui.last_workspace = Weak::new();
         self.sync_notification_presence();
     }
 
@@ -1335,7 +1473,42 @@ impl Cagents {
                 self.limit_waits_told(waits);
                 Task::none()
             }
+            Action::DeviceNoticesAppear(place) => {
+                if let Some(desktop) = &mut self.notification_ui.device_desktop {
+                    desktop.place = Some(place);
+                }
+                Task::none()
+            }
+            Action::Attended(side) => {
+                let left = self.left_in_front();
+                // Losing touch with the other computer brings nobody here.
+                if !left || side.is_some() {
+                    self.notification_ui.attended = side;
+                }
+                if left && !self.left_in_front() {
+                    // The dwell that ended meanwhile read nothing.
+                    self.notification_ui.visible_pane = None;
+                }
+                Task::none()
+            }
+            Action::Used => {
+                if self.left_in_front() {
+                    self.notification_ui.attended = Some(Side::of_window(instance::window_slot()));
+                    self.notification_ui.visible_pane = None;
+                    match &self.notification_ui.device_desktop {
+                        Some(desktop) => desktop.used(),
+                        None => self
+                            .notification_ui
+                            .changed(|pending| pending.used = Some(Instant::now())),
+                    }
+                }
+                Task::none()
+            }
             Action::Snapshot(snapshot) => {
+                // Also sent when only what belongs on this desktop changed.
+                if let Some(desktop) = &self.notification_ui.device_desktop {
+                    desktop.look();
+                }
                 self.notification_ui.snapshot_host = self.notification_ui.host.clone();
                 self.notification_ui.snapshot_backend = lifecycle_backend();
                 if snapshot.diagnostic != self.notification_ui.snapshot.diagnostic
@@ -1402,7 +1575,7 @@ impl Cagents {
                     .previews
                     .retain(|_, cached| cached.seen == generation);
                 self.refresh_sidebar_channels();
-                self.notification_ui.last_focus = None;
+                self.notification_ui.last_workspace = Weak::new();
                 self.sync_notification_presence();
                 Task::none()
             }
@@ -1576,9 +1749,10 @@ impl Cagents {
                 }
                 // Its own connection, so the answer is not queued behind the
                 // presence and acknowledgement traffic of the control thread.
+                // The desktop tested is the one these settings are for.
                 cosmic::task::future(async {
                     let outcome = tokio::task::spawn_blocking(|| {
-                        connect()?
+                        connect_here()?
                             .send_test_notification()
                             .map_err(|error| error.to_string())
                     })
