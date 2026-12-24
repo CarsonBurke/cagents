@@ -266,15 +266,15 @@ impl Cagents {
             *offscreen_keyboard = None;
             self.handoff_pane_keyboard(card, widget::Id::new(TOOLBAR_FOCUS_ID))
         } else {
-            if self.pane_opens_on_its_controls(card) {
+            let entered = if self.pane_opens_on_its_controls(card) {
                 workspace_widget::focus_first_within(
                     self.card_container_id(card),
                     self.card_keyboard_focus(card),
                 )
             } else {
                 iced::widget::operation::focus(self.pane_control_for_keys(card))
-            }
-            .map(cosmic::Action::App)
+            };
+            entered.map(cosmic::Action::App)
         };
         let focus = self.hand_over_to_pane(card, focus);
         Task::batch([claim, focus])

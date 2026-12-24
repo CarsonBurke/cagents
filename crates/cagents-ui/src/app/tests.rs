@@ -17731,6 +17731,11 @@ fn folding_in_progress_moves_focus_from_its_rows_to_its_header() {
         attention_lists(&app, card_row),
         "the working pane is in progress"
     );
+    assert_eq!(
+        app.sidebar_row_heading(card_row),
+        Some(sidebar::in_progress_focus_id()),
+        "Left goes to the section's heading, not to a project above it"
+    );
 
     for (focus, refocus) in [(Some(card_row), true), (None, false)] {
         let mut tasks = Vec::new();

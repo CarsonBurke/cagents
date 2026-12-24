@@ -291,9 +291,10 @@ determine which models and permissions are available.
   where it was opened from when it closes.
 - **Space** or **Enter** presses the control that has the keyboard. On a pane's
   tab, **Down** or **Enter** goes into the pane. A page of controls, such as
-  **Pull requests**, **Worktrees** or **Accounts**, starts on its first one.
-- In the sidebar, **Left** on a channel or worktree goes to its project's
-  heading, where another **Left** folds it.
+  **Pull requests**, **Worktrees** or **Accounts**, then starts on its first
+  one.
+- In the sidebar, **Left** on a channel or worktree goes to its heading. On a
+  project's, another **Left** folds it.
 - **Ctrl+Tab** previews recently used panes. Release **Ctrl** to focus the
   highlighted pane, or press **Escape** to cancel.
 
