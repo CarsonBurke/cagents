@@ -4859,6 +4859,21 @@ fn a_row_without_focus_pointer_or_menu_leaves_keys_alone() {
     }
     assert_eq!(walks(), before, "an idle row walked its controls for a key");
 
+    // Nor does a shortcut, which moves focus to no control of a row's.
+    let mut shortcut = press(
+        keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+        keyboard::key::Code::ArrowDown,
+    );
+    if let Event::Keyboard(keyboard::Event::KeyPressed { modifiers, .. }) = &mut shortcut {
+        *modifiers = keyboard::Modifiers::ALT;
+    }
+    dispatch(&mut element, &mut tree, shortcut, away);
+    assert_eq!(
+        walks(),
+        before,
+        "an idle row walked its controls for Alt+Down"
+    );
+
     // A key that moves focus still reaches its controls: the tooltip of the
     // one it moves focus to watches for it, to open for a key's focus.
     let down = press(
@@ -21210,4 +21225,19 @@ fn attention_decisions_bar_shows_count_refresh_and_holds_height_under_hover() {
         "{:?}",
         names(&state)
     );
+}
+
+#[test]
+fn paths_told_apart_by_their_ends_compare_as_paths_do() {
+    let paths = [
+        "/", "/..", "a", "/a", "/a/", "/a/.", "/a//.//", "/a/..", "/a/b", "/a//b", "/a/./b",
+        "/a/b/", "/a/b/.", "/a/ab", "/a/b.", "/a/b/..", "/ab", "/a/.b", "b", "",
+    ]
+    .map(std::path::Path::new);
+    for path in paths {
+        let is_path = super::same_path_as(path);
+        for other in paths {
+            assert_eq!(is_path(other), other == path, "{other:?} and {path:?}");
+        }
+    }
 }

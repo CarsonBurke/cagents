@@ -32,6 +32,9 @@ data class Welcome(
     val service: String? = null,
     /** The computer's clock as it answered, which every moment it sends is on; null from one that doesn't say. */
     val now: Long? = null,
+    /** The person's other computers that let this phone in as well. */
+    @Serializable(with = IntroducedComputers::class)
+    val computers: List<IntroducedComputer> = emptyList(),
 ) {
     /** Whether the computer serves [feature]; a computer from before `features` names none but details. */
     fun supports(feature: Feature): Boolean =

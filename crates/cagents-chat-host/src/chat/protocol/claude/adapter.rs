@@ -288,6 +288,7 @@ impl Adapter for Claude {
                 history.damaged,
                 history.oversized,
                 history.marked,
+                !matches!(history.chain.first(), Some(Link::Gap(gap)) if gap.earlier),
                 !self.history_only,
             ) {
                 step.events.push(Event::Item(history_notice(

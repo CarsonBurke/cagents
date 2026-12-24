@@ -219,11 +219,7 @@ impl Inventory {
                         Ok(staged)
                     })
                 } else {
-                    verify_existing_transcript(
-                        source,
-                        destination,
-                        codex::read_compressed_transcript,
-                    )
+                    verify_existing_transcript(source, destination, codex::decoded)
                 }
                 .map_err(|error| {
                     uncopied(format_args!(

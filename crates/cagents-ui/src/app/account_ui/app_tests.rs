@@ -110,6 +110,15 @@ fn a_signed_in_antigravity_login_shows_its_model_pools_or_why_it_cannot() {
     );
     let quota = shown(&app);
     assert_eq!(quota.text, "Claude and GPT models · 5-hour: 14% left");
+    // A picker's row has the pool's long name apart, so that a narrow one
+    // cuts that and never the figure.
+    let (window, figure) = choice_figure(
+        app.account_ui.account(&id).unwrap(),
+        app.account_ui.now_ms,
+        AccountUsageDisplay::Left,
+    );
+    assert_eq!(window, Some("Claude and GPT models · 5-hour"));
+    assert_eq!(figure.text, "14% left");
     assert!(
         quota
             .when
