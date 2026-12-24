@@ -218,6 +218,19 @@ impl Cagents {
             .set_turned_off(self.account_ui.turned_off().collect());
     }
 
+    /// Names the accounts in an open pane as they are now, at the end of an
+    /// update that may have changed them: nothing else reads the pane again
+    /// when one is found or says who it is signed in as.
+    pub(super) fn sync_automation_accounts(&mut self) {
+        let revision = self.account_ui.revision();
+        if self.automation_accounts != revision
+            && self.utility_card(&CardKind::Automations).is_some()
+        {
+            self.automation_accounts = revision;
+            self.refresh_automation_labels();
+        }
+    }
+
     /// Everything a draft about to open copies its choices from.
     fn refresh_automation_choices(&mut self) {
         let mut targets = Vec::new();

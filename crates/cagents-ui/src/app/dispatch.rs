@@ -3668,6 +3668,7 @@ impl Cagents {
         // change the accounts, so the frame looks the sign-ins up.
         let sign_ins = projection_stage!("sign_ins", self.sync_sign_ins());
         let sign_in_return = self.settle_sign_in_return();
+        projection_stage!("automation_accounts", self.sync_automation_accounts());
         let start_page = projection_stage!("start_page", self.sync_start_page());
         // Last, after everything above that may change the accounts, so the
         // frame this update ends in reads its conversations' account choices.

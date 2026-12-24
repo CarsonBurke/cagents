@@ -1800,6 +1800,11 @@ impl State {
             == Some(false)
     }
 
+    /// What the runs shown call the account `id`.
+    pub fn account_name(&self, id: &AccountId) -> String {
+        crate::command_ui::account_label(self.accounts.iter().chain(&self.archived_accounts), id)
+    }
+
     /// Whether the run shown names an account this window doesn't list, such
     /// as one added from the command line, so that the accounts are worth
     /// reading again. Asked once for each account.
@@ -4530,11 +4535,7 @@ impl State {
                         "Session release pending. New runs cannot start until cleanup finishes.",
                     ));
                 }
-                let accounts = || self.accounts.iter().chain(&self.archived_accounts);
-                if let Some(on) = run
-                    .firing
-                    .describe_account(|id| crate::command_ui::account_label(accounts(), id))
-                {
+                if let Some(on) = run.firing.describe_account(|id| self.account_name(id)) {
                     content = content.push(crate::design::body(on));
                 }
                 if let Some(diagnostic) = &run.firing.diagnostic {

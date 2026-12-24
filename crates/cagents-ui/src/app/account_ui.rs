@@ -3612,6 +3612,11 @@ impl std::ops::DerefMut for Accounts {
 }
 
 impl Accounts {
+    /// Differs whenever the accounts may have changed.
+    pub(super) fn revision(&self) -> u64 {
+        self.revision
+    }
+
     fn choices(&self, display: AccountUsageDisplay) -> &Choices {
         let slot = match display {
             AccountUsageDisplay::Left => 0,

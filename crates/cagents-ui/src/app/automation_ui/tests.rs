@@ -425,6 +425,50 @@ fn listed(app: &mut Cagents, sequence: u64, result: Result<Response, String>) {
     }));
 }
 
+/// A run can go to an account added since the window read them. It is named as
+/// soon as it is read, and by its new name once that changes.
+#[test]
+fn a_run_on_an_account_added_elsewhere_is_named_once_it_is_read() {
+    use crate::{
+        account::Account,
+        automations::{AccountReason, RunAccount},
+    };
+    let mut app = open_automations();
+    let home = tempfile::tempdir().unwrap();
+    let key = Uuid::new_v4();
+    let work = Account::linked(Provider::Codex, key, home.path().to_path_buf());
+    let mut detail = receipt();
+    detail.firing.account = Some(RunAccount {
+        account: work.id(),
+        reason: AccountReason::Default,
+        instead_of: None,
+    });
+    drop(app.update_automation_ui(Action::Run(detail.firing.id)));
+    reply(&mut app, 1, detail, &host("accounts"));
+    let name = |app: &Cagents| app.automation_ui.account_name(&work.id());
+    assert_eq!(name(&app), "another Codex account");
+
+    app.choose_accounts_for_test(|registry| {
+        registry
+            .link(
+                Provider::Codex,
+                key,
+                home.path().to_path_buf(),
+                None,
+                None,
+                1,
+            )
+            .unwrap();
+        registry.set_label(&work, Some("Work".into()));
+    });
+    // Any update ends with the names as they are; this one is a late reply.
+    listed(&mut app, 0, Err("late".into()));
+    assert_eq!(name(&app), "Work");
+    app.choose_accounts_for_test(|registry| registry.set_label(&work, Some("Office".into())));
+    listed(&mut app, 0, Err("late".into()));
+    assert_eq!(name(&app), "Office");
+}
+
 /// The pane reads again when the daemon says automations changed, once the
 /// read in flight is done, and not otherwise: nothing polls it.
 #[test]
