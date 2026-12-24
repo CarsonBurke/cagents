@@ -25,7 +25,7 @@ use crate::{
 };
 
 mod template;
-pub use cagents_repository::commands::{Subject, SubjectKind, UntrustedContext};
+pub use cagents_repository::commands::{Subject, SubjectContext, SubjectKind, UntrustedContext};
 
 pub const MAX_INPUT_BYTES: usize = 4 * 1024;
 pub const MAX_PAGE: usize = 100;

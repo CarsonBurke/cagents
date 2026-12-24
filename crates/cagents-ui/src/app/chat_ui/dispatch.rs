@@ -1076,6 +1076,12 @@ impl Cagents {
             Action::LocalDraftStartPermissionChecked(checked, result) => {
                 return self.local_draft_start_permission_checked(*checked, result);
             }
+            Action::ProjectTrustChecked(checked) => {
+                return self.project_trust_checked(*checked);
+            }
+            Action::AnswerProjectTrust(target, trusted) => {
+                return self.answer_project_trust(target, trusted);
+            }
             Action::ReadyAfterExitedQueue(target, source, messages, ready) => {
                 if matches!(self.chat_ui.phases.get(&target.card),
                     Some(Phase::Starting(attempt)) if attempt.target == target)
@@ -1380,6 +1386,7 @@ impl Cagents {
                 {
                     return self.reattach_now(target.card, Instant::now());
                 }
+                self.keep_unanswered_over_restart(target.card);
                 // Attaching again to an actor whose provider exited would only
                 // bring back the same stopped snapshot. Its conversation is
                 // resumed instead; the card keeps its transcript and draft

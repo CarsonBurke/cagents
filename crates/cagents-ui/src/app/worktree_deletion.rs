@@ -234,7 +234,6 @@ pub(super) enum BranchOutcome {
 /// Where a finished deletion saved a worktree's unsaved work, and what it was.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Saved {
-    files: bool,
     /// Commits no branch holds, which the snapshot's first parent keeps.
     commits: bool,
     /// `None` when the answer that named it was lost.
@@ -249,7 +248,6 @@ impl Saved {
         };
         let files = inspection.staged + inspection.modified + inspection.untracked > 0;
         (files || unreachable).then_some(Self {
-            files,
             commits: unreachable,
             refname,
         })
@@ -850,23 +848,21 @@ pub(super) fn with_retrieval(
             .collect::<String>();
         (!lines.is_empty()).then(|| format!("{heading}{lines}"))
     };
+    // The snapshots are on the computer this window shows, which these commands
+    // have to reach from wherever they are run. A device's name may start with a
+    // dash.
+    let program = crate::device::selected().map_or_else(
+        || "cagents".to_owned(),
+        |device| format!("cagents --device={}", device.name),
+    );
     let details = [
+        lines("To bring a worktree back with its work, run:", &|saved| {
+            let refname = saved.refname.as_ref()?;
+            let name = refname.rsplit('/').next().unwrap_or(refname);
+            Some(format!("{program} work restore {name}"))
+        }),
         lines(
-            "To get commits back, run this in the repository with a new branch name:",
-            &|saved| {
-                let refname = saved.refname.as_ref().filter(|_| saved.commits)?;
-                Some(format!("git branch NAME {refname}^1"))
-            },
-        ),
-        lines(
-            "To get changes back, run this in a checkout of their branch:",
-            &|saved| {
-                let refname = saved.refname.as_ref().filter(|_| saved.files)?;
-                Some(format!("git stash apply --index {refname}"))
-            },
-        ),
-        lines(
-            "To find these snapshots, run cagents work snapshots:",
+            &format!("To find these snapshots, run {program} work snapshots:"),
             &|saved| {
                 saved
                     .refname

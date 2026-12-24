@@ -3730,7 +3730,10 @@ impl Cagents {
                     self.composer_send_refusal(runtime.target),
                     self.chat_provider_available(current),
                     self.prompt_answering_for(runtime.session.id),
-                    self.automation_request_cards(card),
+                    self.project_trust_card(runtime)
+                        .into_iter()
+                        .chain(self.automation_request_cards(card))
+                        .collect(),
                     limit_wait,
                     effective_surface_scale(
                         self.window_geometry.scale_factor,

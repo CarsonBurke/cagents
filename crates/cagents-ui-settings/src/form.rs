@@ -151,6 +151,7 @@ pub enum SettingsField {
     ResumeSessionsAfterReboot,
     CreditCagentsInCommits,
     SendProblemsBack,
+    TrustProjectsInChats,
     CheckForUpdates,
     EditorSyntaxTheme,
     Confirm(settings::Confirmation),
@@ -475,6 +476,7 @@ impl SettingsField {
             Self::ResumeSessionsAfterReboot => "Reopen chats and agents",
             Self::CreditCagentsInCommits => "Credit cagents in agents’ commits",
             Self::SendProblemsBack => "Send problems back to the agent",
+            Self::TrustProjectsInChats => "Trust your projects in chats",
             Self::CheckForUpdates => "Check for updates automatically",
             Self::EditorSyntaxTheme => "Code colors",
             Self::Confirm(settings::Confirmation::StopWorkingChat) => {
@@ -550,7 +552,8 @@ impl SettingsField {
             | Self::DefaultWorktreePane
             | Self::DefaultChannelPane
             | Self::CreditCagentsInCommits
-            | Self::SendProblemsBack => SettingsCategory::Projects,
+            | Self::SendProblemsBack
+            | Self::TrustProjectsInChats => SettingsCategory::Projects,
             Self::ChatEnterSends
             | Self::ChatExpandToolGroups
             | Self::ChatContentFraction
@@ -882,6 +885,7 @@ pub struct SettingsDraft {
     pub(crate) resume_sessions_after_reboot: bool,
     pub(crate) credit_cagents_in_commits: bool,
     pub(crate) send_problems_back: bool,
+    pub(crate) trust_projects_in_chats: bool,
     pub(crate) check_for_updates: bool,
     pub(crate) candidates_enabled: bool,
     pub(crate) terminal_keeps_shell_keys: bool,
@@ -1060,6 +1064,7 @@ impl SettingsDraft {
             resume_sessions_after_reboot: settings.resume_sessions_after_reboot,
             credit_cagents_in_commits: settings.credit_cagents_in_commits,
             send_problems_back: settings.send_problems_back,
+            trust_projects_in_chats: settings.trust_projects_in_chats,
             check_for_updates: settings.check_for_updates,
             candidates_enabled: settings.candidates_enabled,
             terminal_keeps_shell_keys: settings.terminal_keeps_shell_keys,
@@ -1185,6 +1190,7 @@ impl SettingsDraft {
                 self.resume_sessions_after_reboot = value == "true"
             }
             SettingsField::SendProblemsBack => self.send_problems_back = value == "true",
+            SettingsField::TrustProjectsInChats => self.trust_projects_in_chats = value == "true",
             SettingsField::CreditCagentsInCommits => {
                 self.credit_cagents_in_commits = value == "true"
             }
@@ -1708,6 +1714,10 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|enabled| next.resume_sessions_after_reboot = enabled)
             .map_err(|_| "Choose whether sessions resume when this computer starts.".to_owned()),
+        SettingsField::TrustProjectsInChats => value
+            .parse::<bool>()
+            .map(|enabled| next.trust_projects_in_chats = enabled)
+            .map_err(|_| "Choose whether chats trust your projects.".to_owned()),
         SettingsField::SendProblemsBack => value
             .parse::<bool>()
             .map(|enabled| next.send_problems_back = enabled)

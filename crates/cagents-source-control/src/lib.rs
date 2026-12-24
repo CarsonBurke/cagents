@@ -11,6 +11,7 @@ mod discard_recovery;
 mod files;
 mod history_mutations;
 mod index;
+mod stash;
 pub mod upstream;
 
 #[cfg(all(test, target_os = "linux"))]
@@ -188,6 +189,18 @@ fn run<E: ProcessExecutor>(
             how,
             cancellation,
         )?),
+        RepositoryRequest::Stashes { worktree } => {
+            RepositoryReply::Stashes(stash::Stashes::new(service, &worktree).list(cancellation)?)
+        }
+        RepositoryRequest::Stash { worktree, message } => RepositoryReply::Mutation(
+            stash::Stashes::new(service, &worktree).push(&message, cancellation)?,
+        ),
+        RepositoryRequest::RestoreStash { worktree, stash } => RepositoryReply::Mutation(
+            stash::Stashes::new(service, &worktree).restore(&stash, cancellation)?,
+        ),
+        RepositoryRequest::DropStash { worktree, stash } => RepositoryReply::Mutation(
+            stash::Stashes::new(service, &worktree).drop(&stash, cancellation)?,
+        ),
         RepositoryRequest::GitHub {
             worktree,
             revalidate,
