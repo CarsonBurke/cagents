@@ -883,7 +883,7 @@ class WarmStart(unittest.TestCase):
             for file in kept.iterdir():
                 packed.write(file, file.name)
 
-    def run_lane(self, builds=(), renews=True):
+    def run_lane(self, builds=(), renews=True, finished=True):
         """One run at the origin's head, which builds the outputs it is told to; returns
         its checkout and what `start` said."""
         root = self.scratch / f"run-{self.now}"
@@ -900,7 +900,7 @@ class WarmStart(unittest.TestCase):
         (root / "target/tmp").mkdir(parents=True, exist_ok=True)
         (root / "target/tmp/scratch").write_text("")
         self.runs.append(self.scratch / f"kept-{self.now}")
-        warm.keep(root / "target", self.scratch / "rust-ci/warm.json", self.runs[-1], SHA)
+        warm.keep(root, root / "target", self.scratch / "rust-ci/warm.json", self.runs[-1], SHA, finished=finished)
         self.now += self.HOUR
         return root, said
 
@@ -941,6 +941,23 @@ class WarmStart(unittest.TestCase):
         self.assertFalse((root / "target/debug").exists())
         # That run is the first of a new chain.
         self.assertIn("first built 1.0 hours ago", self.run_lane()[1])
+
+    def test_rustcs_state_is_kept_for_the_repositorys_crates_unless_a_build_was_stopped(self):
+        self.write({"vendor/lib-big/Cargo.toml": '[package]\nname = "lib-big"\n[lib]\nname = "big-one"\n',
+                    "vendor/small/Cargo.toml": '[package]\nname = "small-one"\n'})
+        states = ["app-1/s", "big_one-1/s", "big_one_more-1/s", "small_one-1/s"]
+        self.run_lane(["lib", *(f"incremental/{state}" for state in states)])
+        root, _ = self.run_lane(finished=False)
+        self.assertEqual([state for state in states if (root / "target/debug/incremental" / state).exists()],
+                         ["app-1/s", "big_one_more-1/s"])
+        root, _ = self.run_lane()
+        self.assertTrue((root / "target/debug/lib").exists())
+        self.assertFalse((root / "target/debug/incremental").exists())
+
+    def test_the_repositorys_vendored_crates_are_found(self):
+        found = set(warm.vendored(ROOT))
+        self.assertEqual(len(found), len(list((ROOT / "vendor").glob("*/Cargo.toml"))))
+        self.assertLessEqual({"cosmic", "iced_widget", "cosmic_text"}, found)
 
     def test_a_broken_download_costs_only_the_warm_start(self):
         self.run_lane(["lib"])

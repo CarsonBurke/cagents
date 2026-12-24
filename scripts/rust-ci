@@ -302,8 +302,9 @@ def lane_command(root, lane, *options):
 
 def lane_environment(lane):
     """What the build gate gives a lane's tests: Clippy as the workspace's
-    compiler, every core that memory allows, and nothing incremental, which a
-    fresh machine could never reuse. Nothing here reads debug information, which
+    compiler, every core that memory allows, and rustc's incremental state, which
+    a later run gets with the rest of the output: most changes touch a large crate,
+    which would otherwise compile whole. Nothing here reads debug information, which
     takes memory to compile and link, and room in what a later run starts from.
     Nothing built here ships, so its version doesn't name the commit: a build
     script that read the commit would make each one compile the executables, and
@@ -313,7 +314,7 @@ def lane_environment(lane):
     driver = Path(sysroot, "bin/clippy-driver")
     if not os.access(driver, os.X_OK):
         raise Refused(f"{driver} is missing, so nothing would be linted")
-    return {**os.environ, "RUSTC_WORKSPACE_WRAPPER": str(driver), "CARGO_INCREMENTAL": "0", "CARGO_NET_OFFLINE": "true",
+    return {**os.environ, "RUSTC_WORKSPACE_WRAPPER": str(driver), "CARGO_INCREMENTAL": "1", "CARGO_NET_OFFLINE": "true",
             "CARGO_BUILD_JOBS": str(min(len(os.sched_getaffinity(0)), JOBS.get(lane, os.cpu_count()))),
             "CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_PROFILE_TEST_DEBUG": "0",
             "CAGENTS_BUILD_METADATA": "", "CAGENTS_BUILD_METADATA_SUPPLIED": "1", "TMPDIR": str(TEMPORARY)}
@@ -584,7 +585,8 @@ def main(arguments=None):
                                     renews=os.environ["GITHUB_EVENT_NAME"] == "push"))
             return 0
         if options.command == "keep":
-            print(warm_target.keep(ROOT / "target", out / "warm.json", options.directory, git(ROOT, "rev-parse", "HEAD").strip()))
+            print(warm_target.keep(ROOT, ROOT / "target", out / "warm.json", options.directory, git(ROOT, "rev-parse", "HEAD").strip(),
+                                   finished=(out / "build.exit").exists()))
             return 0
         if options.command == "build":
             # Warnings show here and fail the test step, so the tests still run.

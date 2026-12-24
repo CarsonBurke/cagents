@@ -24,6 +24,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import time
+import tomllib
 import zipfile
 
 CLEAN_HOURS = 24
@@ -31,7 +32,8 @@ FORMAT = 1
 ARCHIVE, RECORD = "target.tar.zst", "warm.json"
 WORKFLOW = ".github/workflows/rust.yml"
 # What no later build reads: tests' scratch space.
-LEFT_OUT = ("tmp/*", "debug/incremental")
+LEFT_OUT = ("tmp/*",)
+INCREMENTAL = "debug/incremental"
 # Clippy's settings, which Cargo follows only once a build has read them.
 SETTINGS = ("clippy.toml", ".clippy.toml")
 
@@ -163,12 +165,28 @@ def start(root, target, state, lane, github, *, renews, branch="main"):
     return f"{said}; {changed} of {len(dated)} files and directories are new to it"
 
 
-def keep(target, state, out, sha):
-    """Packs TARGET, and what STATE says of the files it was built from, into OUT."""
+def vendored(root):
+    """The crates below ROOT's vendor/, as rustc names them."""
+    for manifest in sorted((root / "vendor").glob("*/Cargo.toml")):
+        said = tomllib.loads(manifest.read_text())
+        yield said.get("lib", {}).get("name", said["package"]["name"]).replace("-", "_")
+
+
+def without(root, finished):
+    """What of rustc's incremental state is not kept, for a build of ROOT that
+    FINISHED or was stopped. Rust 1.93 writes into the last session's files while it
+    works on the next, so one stopped halfway can leave a mix of the two, which a
+    later compile would trust. Vendored crates hardly change, and theirs is large."""
+    return [f"{INCREMENTAL}/{crate}-*" for crate in vendored(root)] if finished else [INCREMENTAL]
+
+
+def keep(root, target, state, out, sha, *, finished):
+    """Packs TARGET, built from ROOT, and what STATE says of the files it was built
+    from, into OUT. FINISHED says that the build ended by itself, passed or failed."""
     out.mkdir(parents=True)
     record = json.loads(state.read_text())
     (out / RECORD).write_text(json.dumps({**record, "sha": sha}))
     # Cargo compares times below a second, which only this format keeps.
     subprocess.run(["tar", "--create", "--format=posix", "--use-compress-program=zstd -T0 -3", "--file", str(out / ARCHIVE),
-                    "--directory", str(target), *(f"--exclude=./{path}" for path in LEFT_OUT), "."], check=True)
+                    "--directory", str(target), *(f"--exclude=./{path}" for path in (*LEFT_OUT, *without(root, finished))), "."], check=True)
     return f"kept {(out / ARCHIVE).stat().st_size / 1e6:.0f} MB"
