@@ -234,7 +234,9 @@ pub struct WorktreeDialog {
     refs_probe: CancellationToken,
     /// Stops asking Linear about the issue the Branch field named.
     issue_probe: CancellationToken,
-    /// Create was pressed while Linear was still being asked.
+    /// Whether reading the branches has ended, with them or without.
+    refs_settled: bool,
+    /// Create was pressed before it was known what the text names.
     create_when_answered: bool,
     /// The branches there were when the dialog opened, once they are read.
     refs: Option<Box<WorktreeRefs>>,
@@ -269,6 +271,7 @@ impl WorktreeDialog {
             setup: WorktreeSetupView::Absent,
             refs_probe: CancellationToken::new(),
             issue_probe: CancellationToken::new(),
+            refs_settled: false,
             create_when_answered: false,
             refs: None,
             compared: HashMap::new(),
@@ -295,6 +298,8 @@ impl WorktreeDialog {
         {
             return;
         }
+        // What was asked for is being changed.
+        self.create_when_answered = false;
         *match field {
             WorktreeField::Branch => &mut self.draft.branch,
             WorktreeField::Base => &mut self.draft.base,
@@ -437,6 +442,7 @@ impl Cagents {
         let refs =
             load_worktree_refs_task(project_id, probe_repo.clone(), dialog.refs_probe.clone());
         let probe = load_worktree_setup_task(project_id, probe_repo, probe_token);
+        dialog.draft.forget_unanswered();
         let issue = dialog.ask_linear();
         Task::batch([focus, probe, refs, issue])
     }
@@ -454,6 +460,7 @@ impl Cagents {
         else {
             return Task::none();
         };
+        dialog.refs_settled = true;
         match result {
             Ok(refs) => {
                 dialog.refs = Some(refs);
@@ -464,7 +471,7 @@ impl Cagents {
                 tracing::debug!(%error, "the branches for a new worktree could not be read");
             }
         }
-        self.compare_worktree_base()
+        self.continue_worktree_dialog()
     }
 
     /// Asks Git how far the local branch the request starts at is from its
@@ -718,7 +725,7 @@ impl Cagents {
         if let Err(error) = dialog.validate() {
             return dialog.show_error(error);
         }
-        if dialog.awaits_linear() {
+        if dialog.waits() {
             dialog.create_when_answered = true;
             return Task::none();
         }
@@ -907,6 +914,13 @@ impl Cagents {
 
         let branch_note = field_error(WorktreeField::Branch)
             .map(error_note)
+            .map(|error| match dialog.issue_note(editable) {
+                // The branch it is about came from the issue.
+                Some(issue) => widget::column::with_children(vec![error, issue])
+                    .spacing(space::XS)
+                    .into(),
+                None => error,
+            })
             .or_else(|| dialog.issue_note(editable))
             .or_else(|| {
                 dialog
@@ -1025,7 +1039,9 @@ impl Cagents {
         let working = if dialog.resolving.is_some() {
             Some("Checking the branch and destination…")
         } else {
-            dialog.create_when_answered.then_some("Waiting for Linear…")
+            dialog
+                .create_when_answered
+                .then_some("Looking up what this names…")
         };
         let status: Element<'_, Message> = if let Some(working) = working {
             widget::row::with_children(vec![

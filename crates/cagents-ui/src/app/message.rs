@@ -680,6 +680,8 @@ pub enum Message {
     },
     /// Name the new worktree's branch as typed, not as Linear names it.
     DeclineWorktreeIssue,
+    /// Ask Linear again about the issue it had no answer about.
+    RetryWorktreeIssue,
     WorktreeRefsLoaded {
         project_id: ProjectId,
         repository: PathBuf,

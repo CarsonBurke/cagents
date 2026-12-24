@@ -379,6 +379,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::ToggleWorktreeAdvanced
                 | Message::UseWorktreeBase(_)
                 | Message::DeclineWorktreeIssue
+                | Message::RetryWorktreeIssue
                 | Message::ToggleWorktreeSetupSkip
                 | Message::TrustWorktreeSetup
                 | Message::SubmitWorktree

@@ -19,8 +19,23 @@ fn found() -> IssueAnswer {
 fn typing(text: &str) -> WorktreeDialog {
     let mut dialog =
         WorktreeDialog::new(ProjectId::new(), "/repo".into(), WorktreeDraft::default());
+    dialog.refs_settled = true;
     drop(dialog.edit_branch(text.into()));
     dialog
+}
+
+fn repository_with(branch: &str) -> (tempfile::TempDir, crate::repository::WorktreeRefs) {
+    let directory = tempfile::tempdir().unwrap();
+    git(directory.path(), &["init", "-q", "-b", "main"]);
+    git(
+        directory.path(),
+        &["commit", "-q", "--allow-empty", "-m", "Start"],
+    );
+    git(directory.path(), &["branch", branch]);
+    let refs = RepositoryService::system("git")
+        .worktree_refs(directory.path(), &CancellationToken::new())
+        .unwrap();
+    (directory, refs)
 }
 
 #[test]
@@ -53,7 +68,7 @@ fn only_text_that_can_name_an_issue_is_asked_about() {
 fn a_found_issue_names_the_branch_until_the_text_changes() {
     let mut dialog = typing("ENG-123");
     assert_eq!(dialog.draft.requested_branch(), "ENG-123");
-    assert!(!dialog.take_answer("ENG-123", found()));
+    dialog.take_answer("ENG-123", found());
     assert_eq!(
         dialog.draft.requested_branch(),
         "sam/eng-123-fix-login-redirect"
@@ -63,7 +78,7 @@ fn a_found_issue_names_the_branch_until_the_text_changes() {
     drop(dialog.edit_branch("ENG-1234".into()));
     assert_eq!(dialog.draft.requested_branch(), "ENG-1234");
     // The old text's answer comes too late.
-    assert!(!dialog.take_answer("ENG-123", found()));
+    dialog.take_answer("ENG-123", found());
     assert_eq!(dialog.draft.found_issue(), None);
     assert!(dialog.awaits_linear());
 }
@@ -84,7 +99,12 @@ fn an_edit_stops_the_lookup_before_it() {
 fn a_declined_issue_leaves_the_name_as_typed() {
     let mut dialog = typing("eng-123");
     dialog.take_answer("eng-123", found());
-    dialog.decline_issue();
+    dialog.error = Some(WorktreeInputError::at(
+        WorktreeField::Branch,
+        "It is checked out elsewhere.",
+    ));
+    drop(dialog.decline_issue());
+    assert_eq!(dialog.error, None);
     assert_eq!(dialog.draft.requested_branch(), "eng-123");
     assert_eq!(dialog.draft.found_issue(), None);
 }
@@ -103,24 +123,68 @@ fn a_waiting_request_goes_ahead_only_with_what_was_expected() {
         let mut dialog = typing(text);
         dialog.create_when_answered = true;
         assert!(!dialog.can_submit());
-        assert_eq!(dialog.take_answer(text, answer), goes_ahead, "{text}");
+        dialog.take_answer(text, answer);
+        assert_eq!(dialog.goes_ahead(), goes_ahead, "{text}");
         assert!(dialog.can_submit());
     }
 }
 
 #[test]
-fn a_branch_with_the_typed_name_is_not_taken_for_an_issue() {
-    let directory = tempfile::tempdir().unwrap();
-    git(directory.path(), &["init", "-q", "-b", "main"]);
-    git(
-        directory.path(),
-        &["commit", "-q", "--allow-empty", "-m", "Start"],
-    );
-    git(directory.path(), &["branch", "ENG-123"]);
-    let refs = RepositoryService::system("git")
-        .worktree_refs(directory.path(), &CancellationToken::new())
-        .unwrap();
+fn an_issue_that_moved_is_shown_before_it_is_used() {
+    let mut dialog = typing("OLD-7");
+    dialog.create_when_answered = true;
+    dialog.take_answer("OLD-7", found());
+    assert!(!dialog.goes_ahead());
+    assert!(dialog.draft.found_issue().is_some());
+}
 
+#[test]
+fn changing_the_request_takes_back_a_waiting_create() {
+    let mut dialog = typing("ENG-123");
+    dialog.create_when_answered = true;
+    dialog.edit(WorktreeField::Base, "rel".into());
+    dialog.take_answer("ENG-123", found());
+    assert!(!dialog.goes_ahead());
+}
+
+/// Linear may answer before the branches are read, and one of them may have
+/// the typed name: the waiting request then checks that one out.
+#[test]
+fn a_waiting_create_learns_of_an_existing_branch_first() {
+    let (_directory, refs) = repository_with("ENG-123");
+    for answered in [false, true] {
+        let mut dialog = typing("ENG-123");
+        dialog.refs_settled = false;
+        dialog.create_when_answered = true;
+        if answered {
+            dialog.take_answer("ENG-123", found());
+        }
+        assert!(!dialog.goes_ahead());
+        dialog.refs = Some(Box::new(refs.clone()));
+        dialog.refs_settled = true;
+        dialog.keep_existing_branch();
+        assert!(dialog.goes_ahead());
+        assert_eq!(dialog.draft.requested_branch(), "ENG-123");
+        assert_eq!(dialog.draft.found_issue(), None);
+    }
+}
+
+#[test]
+fn an_issue_without_an_answer_is_asked_about_again() {
+    let mut dialog = typing("ENG-123");
+    dialog.take_answer("ENG-123", IssueAnswer::Unknown("Offline.".into()));
+    assert!(!dialog.awaits_linear());
+    drop(dialog.ask_linear_again());
+    assert!(dialog.awaits_linear());
+
+    dialog.take_answer("ENG-123", found());
+    drop(dialog.ask_linear_again());
+    assert!(dialog.draft.found_issue().is_some());
+}
+
+#[test]
+fn a_branch_with_the_typed_name_is_not_taken_for_an_issue() {
+    let (_directory, refs) = repository_with("ENG-123");
     let mut dialog = typing("ENG-123");
     dialog.refs = Some(Box::new(refs));
     dialog.keep_existing_branch();

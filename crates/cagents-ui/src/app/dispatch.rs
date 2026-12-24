@@ -2515,11 +2515,18 @@ impl Cagents {
                 None => Task::none(),
             },
             Message::DeclineWorktreeIssue => {
-                if let Some(dialog) = &mut self.dialogs.worktree {
-                    dialog.decline_issue();
-                }
-                self.compare_worktree_base()
+                let focus = self
+                    .dialogs
+                    .worktree
+                    .as_mut()
+                    .map_or_else(Task::none, WorktreeDialog::decline_issue);
+                Task::batch([focus, self.compare_worktree_base()])
             }
+            Message::RetryWorktreeIssue => self
+                .dialogs
+                .worktree
+                .as_mut()
+                .map_or_else(Task::none, WorktreeDialog::ask_linear_again),
             Message::WorktreeBaseChanged(value) => {
                 if let Some(dialog) = &mut self.dialogs.worktree {
                     dialog.edit(WorktreeField::Base, value);

@@ -93,6 +93,17 @@ impl WorktreeDraft {
             .map_or(self.branch.as_str(), |issue| issue.branch_name.as_str())
     }
 
+    /// Asks again about an issue there was no answer about: a key may be
+    /// saved or Linear reachable since.
+    pub(super) fn forget_unanswered(&mut self) {
+        if !matches!(
+            self.answer(),
+            Some(IssueAnswer::Found(_) | IssueAnswer::Declined)
+        ) {
+            self.issue = None;
+        }
+    }
+
     fn settle(&mut self, answer: IssueAnswer) {
         self.issue = Some(IssueLookup {
             typed: self.branch.trim().to_owned(),
@@ -111,8 +122,10 @@ impl WorktreeDialog {
 
     /// Whether a branch here or on a remote has exactly the typed name.
     fn typed_exists(&self) -> bool {
+        // A link names the issue, whatever branch its title would make.
         self.refs
             .as_ref()
+            .filter(|_| !self.draft.branch.contains("://"))
             .and_then(|refs| refs.outcome(&self.draft.branch, ""))
             .is_some_and(|outcome| !matches!(outcome.start, WorktreeStart::NewBranch { .. }))
     }
@@ -125,10 +138,17 @@ impl WorktreeDialog {
         self.ask_linear()
     }
 
+    pub(in crate::app) fn ask_linear_again(&mut self) -> Task<Message> {
+        if self.resolving.is_some() {
+            return Task::none();
+        }
+        self.draft.forget_unanswered();
+        self.ask_linear()
+    }
+
     /// Asks Linear about the issue the Branch field names, unless it was
     /// asked or a branch already has that name.
     pub(super) fn ask_linear(&mut self) -> Task<Message> {
-        self.create_when_answered = false;
         let named = self.named_issue().filter(|_| !self.typed_exists());
         if named.is_some() && self.draft.answer().is_some() {
             return Task::none();
@@ -160,39 +180,62 @@ impl WorktreeDialog {
     /// Once the branches are read, a name one of them has is that branch, not
     /// an issue.
     pub(super) fn keep_existing_branch(&mut self) {
-        if self.resolving.is_none()
-            && self.draft.issue.is_some()
-            && !self.draft.branch.contains("://")
-            && self.typed_exists()
-        {
+        if self.resolving.is_none() && self.draft.issue.is_some() && self.typed_exists() {
             self.issue_probe.cancel();
-            self.create_when_answered = false;
             self.draft.issue = None;
         }
     }
 
-    /// Whether Create waits for Linear before it can go on.
-    pub(super) fn awaits_linear(&self) -> bool {
+    fn awaits_linear(&self) -> bool {
         self.draft.answer() == Some(&IssueAnswer::Asking)
     }
 
-    /// Takes `answer` about `typed`. Says whether the request that waited for
-    /// it goes ahead: only if the answer is what the text led the person to
-    /// expect. Another one is shown before anything is created from it.
-    fn take_answer(&mut self, typed: &str, answer: IssueAnswer) -> bool {
-        if !self.awaits_linear() || self.draft.branch.trim() != typed {
-            return false;
+    /// Whether Create has to wait to know what the text names: Linear may
+    /// still answer, or a branch may turn out to have that name.
+    pub(super) fn waits(&self) -> bool {
+        match self.draft.answer() {
+            Some(IssueAnswer::Asking) => true,
+            Some(IssueAnswer::Found(_) | IssueAnswer::Unknown(_)) => !self.refs_settled,
+            Some(IssueAnswer::Declined) | None => false,
         }
-        let expected = self.named_issue().is_some_and(|named| named.certain)
-            == matches!(answer, IssueAnswer::Found(_));
-        self.draft.settle(answer);
-        std::mem::take(&mut self.create_when_answered) && expected
     }
 
-    pub(in crate::app) fn decline_issue(&mut self) {
-        if self.resolving.is_none() {
-            self.draft.settle(IssueAnswer::Declined);
+    /// Whether a Create that waited goes ahead now.
+    fn goes_ahead(&mut self) -> bool {
+        !self.waits() && std::mem::take(&mut self.create_when_answered)
+    }
+
+    /// Takes `answer` about `typed`. A waiting Create goes on only if the
+    /// answer is what the text led the person to expect; another one is shown
+    /// before anything is created from it.
+    fn take_answer(&mut self, typed: &str, answer: IssueAnswer) {
+        if !self.awaits_linear() || self.draft.branch.trim() != typed {
+            return;
         }
+        let expected = self.named_issue().is_some_and(|named| match &answer {
+            // An issue that moved to another team answers under a new key.
+            IssueAnswer::Found(issue) => named.certain && issue.identifier == named.key,
+            _ => !named.certain,
+        });
+        self.create_when_answered &= expected;
+        self.draft.settle(answer);
+    }
+
+    /// Keeps the name as typed, and returns to it.
+    pub(in crate::app) fn decline_issue(&mut self) -> Task<Message> {
+        if self.resolving.is_some() {
+            return Task::none();
+        }
+        self.draft.settle(IssueAnswer::Declined);
+        // An error about the branch was about the one Linear named.
+        if self
+            .error
+            .as_ref()
+            .is_some_and(|error| error.field == Some(WorktreeField::Branch))
+        {
+            self.error = None;
+        }
+        WorktreeField::Branch.focus()
     }
 
     /// What the line under the Branch field says about the issue.
@@ -235,7 +278,16 @@ impl WorktreeDialog {
             IssueAnswer::Unknown(reason) => named.certain.then(|| {
                 let branch = crate::repository::worktree_branch_input(&self.draft.branch)
                     .unwrap_or_else(|_| named.key.clone());
-                caption(format!("{reason} Branch: {branch}")).into()
+                widget::row::with_capacity(2)
+                    .push(caption(format!("{reason} Branch: {branch}")))
+                    .push(
+                        crate::ui_controls::button::quiet("Look up again")
+                            .id(widget::Id::new("dialog.worktree.retry-issue"))
+                            .on_press_maybe(editable.then_some(Message::RetryWorktreeIssue)),
+                    )
+                    .spacing(space::S)
+                    .align_y(Alignment::Center)
+                    .into()
             }),
             IssueAnswer::Declined => None,
         }
@@ -251,7 +303,18 @@ impl Cagents {
         let Some(dialog) = &mut self.dialogs.worktree else {
             return Task::none();
         };
-        let create = dialog.take_answer(typed, answer);
+        dialog.take_answer(typed, answer);
+        self.continue_worktree_dialog()
+    }
+
+    /// Goes on with what is known now: how far the base is behind, and a
+    /// Create that waited for it.
+    pub(super) fn continue_worktree_dialog(&mut self) -> Task<Message> {
+        let create = self
+            .dialogs
+            .worktree
+            .as_mut()
+            .is_some_and(WorktreeDialog::goes_ahead);
         let compare = self.compare_worktree_base();
         if create {
             Task::batch([compare, self.submit_worktree_dialog()])
@@ -296,7 +359,10 @@ fn answer(named: &Named, result: Result<IssuePreview, linear::Error>) -> IssueAn
                     "{key} wasn't looked up: save a Linear key with `cagents linear key set`."
                 ),
                 "linear_auth_rejected" | "linear_auth_invalid" => {
-                    format!("{key} wasn't looked up: Linear refused the saved key.")
+                    format!("{key} wasn't looked up: your Linear key doesn't work.")
+                }
+                "linear_rate_limited" => {
+                    format!("{key} wasn't looked up: Linear has had too many requests for now.")
                 }
                 "linear_keyring_unavailable" => {
                     format!(
