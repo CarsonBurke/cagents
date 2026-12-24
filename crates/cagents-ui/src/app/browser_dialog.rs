@@ -878,12 +878,12 @@ mod tests {
     #[test]
     fn a_dialog_names_who_asks() {
         let title = |kind, origin: Option<&str>, embedder: Option<&str>| {
-            wording(&Dialog {
+            let asks = Dialog {
                 origin: origin.map(str::to_owned),
                 embedder: embedder.map(str::to_owned),
                 ..dialog(1, kind)
-            })
-            .title
+            };
+            wording(&asks, None).title
         };
         let todo = Some("https://todo.example");
         let local = Some("http://localhost:3000");
@@ -905,6 +905,6 @@ mod tests {
             title(DialogKind::Leave { reload: true }, None, None),
             "Reload this page?"
         );
-        assert_eq!(wording(&dialog(1, DialogKind::Alert)).cancel, None);
+        assert_eq!(wording(&dialog(1, DialogKind::Alert), None).cancel, None);
     }
 }
