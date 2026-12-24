@@ -1453,12 +1453,14 @@ impl Cagents {
                 ..
             } = event
             {
+                let space = keyboard::Key::Character(" ".into());
+                // The Space that pressed the button which records isn't the
+                // shortcut, however long it is held.
+                if *key == space && crate::interaction::space_press_held() {
+                    return Some((Task::none(), Projection::Unchanged));
+                }
                 let name = match key {
-                    // The Space that pressed the button which records isn't
-                    // the shortcut, however long it is held.
-                    keyboard::Key::Character(value) if value.as_str() == " " => {
-                        (!crate::interaction::space_press_held()).then(|| "Space".into())
-                    }
+                    key if *key == space => Some("Space".into()),
                     keyboard::Key::Character(value) if value.chars().count() == 1 => {
                         workspace_widget::recordable_shortcut_character(key, *physical_key)
                             .map(|character| character.to_ascii_uppercase().to_string())
