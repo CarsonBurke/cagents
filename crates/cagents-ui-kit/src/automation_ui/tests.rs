@@ -1413,7 +1413,7 @@ fn selected_automation_leads_with_its_actions_and_folds_its_instructions() {
         ..Default::default()
     };
     let prompt = owner.definition.prompt.as_str();
-    for width in [480.0, 900.0] {
+    for width in [340.0, 900.0] {
         let outline = Outline::of(&state, width, 4000.0);
         assert!(
             !outline.texts.iter().any(|(text, _)| text == prompt),
@@ -4817,7 +4817,8 @@ fn loaded_automation_pages_refresh_outcomes_without_moving_native_search_or_pagi
         Some(crate::automations::FiringState::Failed)
     );
     let outline = Outline::of(&state, 900.0, 700.0);
-    outline.text("Failed");
+    // Paused stands at the row's end, so the failure is among its facts.
+    outline.part(" · Failed");
     outline.text("Fixture cleanup needs inspection");
     let ui = frame(&state, cache, &mut renderer);
     assert_eq!(bounds(&ui, "Filter automations"), search_bounds);
