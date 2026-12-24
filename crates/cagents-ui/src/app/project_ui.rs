@@ -445,6 +445,8 @@ struct Costs {
     reviewed: worktree_deletion::Consequences,
     lost: Vec<String>,
     closed: Option<String>,
+    /// Whether terminals are among what closes.
+    terminals: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -3033,17 +3035,25 @@ impl Cagents {
             reviewed,
             lost,
             closed: sessions.closed,
+            terminals: sessions.terminals,
         })
     }
 
     /// [`Self::worktree_deletion_costs`], as the question about one worktree
-    /// shows them.
+    /// shows them: what is lost, what stops and what stays. A chat that closes
+    /// loses nothing, and one at work is named among what stops.
     fn worktree_deletion_rows(
         &self,
         worktree: (WorktreeId, &Path),
         branch_offered: bool,
     ) -> Vec<Element<'_, Message>> {
-        Self::cost_rows(self.worktree_deletion_costs(&[worktree], branch_offered))
+        let mut costs = self.worktree_deletion_costs(&[worktree], branch_offered);
+        if let Some(costs) = &mut costs
+            && !costs.terminals
+        {
+            costs.closed = None;
+        }
+        Self::cost_rows(costs)
     }
 
     /// [`Self::worktree_deletion_costs`], beneath a list that says of each

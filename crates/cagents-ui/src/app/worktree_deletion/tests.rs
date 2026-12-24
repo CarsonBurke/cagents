@@ -52,7 +52,7 @@ fn the_ordinary_merged_worktree_takes_one_line() {
     assert_eq!(
         consequences(&merged, false),
         Consequences {
-            kept: vec!["Its work is merged in #12. The branch feature is kept.".into()],
+            kept: vec!["The branch feature is kept.".into()],
             lost: Vec::new(),
         }
     );
@@ -158,9 +158,7 @@ fn unsaved_work_is_named_with_where_it_goes() {
         consequences(&review, false),
         Consequences {
             kept: vec![
-                "The branch feature is kept, with 1 commit not pushed.".into(),
-                "Saved in a Git snapshot first: 1 staged change, 2 changed files and 1 new file."
-                    .into(),
+                "The branch feature is kept, and the changes are saved in a Git snapshot.".into(),
             ],
             lost: vec!["Ignored files will be lost: .env, a, b and 2 more.".into()],
         }
