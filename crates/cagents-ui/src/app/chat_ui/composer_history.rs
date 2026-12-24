@@ -48,8 +48,16 @@ impl Runtime {
         }
     }
 
-    /// Editing a sent prompt replaces the parked draft. A recovered
-    /// submission is separate, so edits keep the parked draft available.
+    /// Editing a sent prompt makes it the draft, and the draft it replaces
+    /// waits in the history until then. A recovered submission is separate,
+    /// so its edits leave the walk and the parked draft as they are.
+    pub(super) fn adopt_recalled_prompt(&mut self) {
+        if !self.history.recalling_recoverable() {
+            self.history.adopt_recalled(|editor| editor.composer.text());
+        }
+    }
+
+    /// Ends a walk whose parked draft is in the composer again, or is given up.
     pub(super) fn end_history_walk(&mut self) {
         if !self.history.recalling_recoverable() {
             drop(self.history.take_draft());
@@ -132,6 +140,11 @@ impl Runtime {
     pub(super) fn finish_history_walk_after_send(&mut self, sent: &[Attachment]) {
         if let Some(draft) = self.history.finish_send(sent) {
             self.restore_history_draft(draft);
+        } else if let Some(draft) = self.history.take_set_aside() {
+            let mut composer = text_editor::Content::with_text(&draft.text);
+            composer.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+            self.merge_attachments(draft.attachments);
+            self.replace_draft(composer);
         } else {
             self.replace_draft(text_editor::Content::new());
         }

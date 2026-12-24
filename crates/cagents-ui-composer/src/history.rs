@@ -15,6 +15,9 @@ pub struct History<Editor> {
     checkpointed: BTreeMap<RecoveredChatPromptScope, Vec<Prompt>>,
     recovery_source: RecoverySource,
     browse: Option<Browse<Editor>>,
+    /// The draft an edited prompt took the place of, until that prompt is
+    /// sent. It is held among the recoverable submissions.
+    set_aside: Option<Prompt>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -66,6 +69,7 @@ impl<Editor> Default for History<Editor> {
             checkpointed: BTreeMap::new(),
             recovery_source: RecoverySource::Unscoped(None),
             browse: None,
+            set_aside: None,
         }
     }
 }
@@ -100,6 +104,32 @@ impl<Editor> History<Editor> {
 
     pub fn take_draft_attachments(&mut self) -> Option<Vec<Attachment>> {
         self.take_draft().map(|draft| draft.attachments)
+    }
+
+    /// Makes the recalled prompt the draft, as editing it does. The draft it
+    /// replaces stays within reach beyond the newest prompt. Its plain files
+    /// were already added to the recalled prompt, so they go with that one.
+    pub fn adopt_recalled(&mut self, text: impl FnOnce(&Editor) -> String) {
+        let Some(draft) = self.take_draft() else {
+            return;
+        };
+        let text = text(&draft.editor);
+        let mut attachments = draft.attachments;
+        attachments.retain(|attachment| attachment.reference.is_some());
+        if text.trim().is_empty() && attachments.is_empty() {
+            return;
+        }
+        self.remember_recoverable(text.clone(), attachments.clone());
+        self.set_aside = Some(Prompt { text, attachments });
+    }
+
+    /// Takes the draft that waits for the prompt edited in its place to be
+    /// sent, unless the reader has recalled and changed or sent it since.
+    pub fn take_set_aside(&mut self) -> Option<Prompt> {
+        let set_aside = self.set_aside.take()?;
+        let held = self.recoverable.get_mut(&self.recovery_source)?;
+        let index = held.iter().rposition(|prompt| *prompt == set_aside)?;
+        Some(held.remove(index))
     }
 
     /// Consecutive sends of the same text and files form one history entry.
@@ -632,6 +662,38 @@ mod tests {
             assert_eq!(draft.attachments, [draft_image, kept_file]);
             assert!(!history.is_browsing());
         });
+    }
+
+    #[test]
+    fn a_replaced_draft_waits_until_the_edited_prompt_is_sent() {
+        let mut history = History::<String>::default();
+        history.remember("sent".into(), Vec::new());
+        let draft = |text: &str| Draft {
+            editor: text.to_owned(),
+            attachments: vec![Attachment::file("/fixture/notes.txt")],
+        };
+        // Nothing but files, which went with the recalled prompt.
+        assert!(matches!(
+            history.step(true, || draft(" ")),
+            Step::Recall { .. }
+        ));
+        history.adopt_recalled(String::clone);
+        assert!(history.take_set_aside().is_none());
+
+        assert!(matches!(
+            history.step(true, || draft("first draft")),
+            Step::Recall { .. }
+        ));
+        history.adopt_recalled(String::clone);
+        // Reading the conversation again leaves it be.
+        history.refresh(Provider::Claude, &[]);
+        let Step::Recall { text, attachments } = history.step(true, || draft("edited")) else {
+            panic!("the draft is the newest thing to recall")
+        };
+        assert_eq!((text, attachments.len()), ("first draft", 0));
+        // Sent from there, it is not given back as well.
+        assert_eq!(history.finish_send(&[]).unwrap().editor, "edited");
+        assert!(history.take_set_aside().is_none());
     }
 
     #[test]

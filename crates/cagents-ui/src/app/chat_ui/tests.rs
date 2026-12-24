@@ -461,11 +461,14 @@ fn permission_retry_promotes_recalled_text_for_navigation_and_persistence() {
         assert!(runtime.followups.is_empty());
         assert_eq!(app.persistent_workspace().chat_drafts[&card], prepared);
 
-        // Down cannot recover the pre-retry stash, including after a
-        // fresh Up/Down visit to the sent history.
+        // Up brings the original draft back, and Down the prepared retry.
         drop(app.handle_chat_ui(Action::HistoryNewer(target)));
         assert_eq!(chat_runtime(&app, card).composer.text(), prepared);
         drop(app.handle_chat_ui(Action::HistoryOlder(target)));
+        assert_eq!(
+            chat_runtime(&app, card).composer.text(),
+            "original unsent draft"
+        );
         drop(app.handle_chat_ui(Action::HistoryNewer(target)));
         assert_eq!(chat_runtime(&app, card).composer.text(), prepared);
 
@@ -15323,6 +15326,53 @@ fn editing_a_recalled_prompt_makes_it_the_draft_and_keeps_undo() {
     assert_eq!(runtime.unsent_text(), "sent prompt!");
     assert!(runtime.undo_composer(false));
     assert_eq!(runtime.unsent_text(), "sent prompt");
+}
+
+/// Changing a recalled message in any way keeps the draft it replaced: Up
+/// shows it, and it returns by itself once the changed message is sent.
+#[test]
+fn a_draft_survives_changing_a_recalled_prompt() {
+    chat::attachment_assets::with_test_image(|image| {
+        let draft = format!("long draft {}", image.reference.as_ref().unwrap().token());
+        let notes = Attachment::file("/fixture/notes.txt");
+        for (change, expected) in [("type", "!sent prompt"), ("remove file", "sent prompt")] {
+            for looks_first in [false, true] {
+                let (mut app, card, target) = live_app(Some("changed-recall"));
+                let runtime = app.chat_runtime_mut(target).unwrap();
+                runtime.remember("sent prompt".into());
+                runtime.replace_draft(text_editor::Content::with_text(&draft));
+                runtime.replace_attachments(vec![image.clone(), notes.clone()]);
+                drop(app.handle_chat_ui(Action::HistoryOlder(target)));
+                let runtime = app.chat_runtime_mut(target).unwrap();
+                assert_eq!(runtime.attachments, [notes.clone()]);
+                match change {
+                    "type" => runtime
+                        .composer_action(text_editor::Action::Edit(text_editor::Edit::Insert('!'))),
+                    _ => assert!(runtime.remove_attachment(0)),
+                }
+                assert!(!runtime.history.is_browsing());
+                assert_eq!(runtime.unsent_text(), expected, "{change}");
+
+                if looks_first {
+                    drop(app.handle_chat_ui(Action::HistoryOlder(target)));
+                    let runtime = chat_runtime(&app, card);
+                    assert_eq!(runtime.composer.text(), draft, "{change}");
+                    assert_eq!(runtime.attachments, [image.clone()], "{change}");
+                    assert_eq!(runtime.unsent_text(), expected, "{change}");
+                    drop(app.handle_chat_ui(Action::HistoryNewer(target)));
+                    assert_eq!(chat_runtime(&app, card).composer.text(), expected);
+                }
+
+                submit(&mut app, card);
+                let runtime = app.chat_runtime_mut(target).unwrap();
+                assert_eq!(runtime.composer.text(), draft, "{change}");
+                assert_eq!(runtime.attachments, [image.clone()], "{change}");
+                // It is the draft again, so the history holds no second copy.
+                runtime.recall(true);
+                assert_ne!(runtime.composer.text(), draft, "{change}");
+            }
+        }
+    });
 }
 
 /// Sends what the composer of `card` holds.
