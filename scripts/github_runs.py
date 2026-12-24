@@ -124,6 +124,10 @@ def rust_verdict(log):
 def verdict_lines(verdict):
     """What failed by VERDICT, or None if it can't be read."""
     try:
+        # Absent from what an older commit's run printed.
+        stopped = [f"{entry['part']} {entry['says']}" for entry in verdict.get("stopped", [])]
+        if verdict["result"] == "none" and stopped:
+            return ["not judged: its tests gave no answer", *stopped]
         if verdict["result"] == "none":
             return [f"not judged: it stopped in {verdict['step']}, for a reason outside the code"]
         found = [f"{entry['path']}:{entry['line']}: {entry['level']}: {entry['message']}"
@@ -133,6 +137,7 @@ def verdict_lines(verdict):
         named = {entry["target"] for entry in verdict["failed_tests"]}
         found += [f"harness {target}" for target in verdict["failed_targets"] if target not in named]
         found += [f"test {entry['test']} skipped what it is for: {entry['says']}" for entry in verdict["skipped_tests"]]
+        found += stopped
         return found or [f"failed in {verdict['step']}"]
     except (KeyError, TypeError):
         return None
@@ -235,7 +240,7 @@ def failed_jobs(repository, run, red):
         steps = [step["name"] for step in job.get("steps") or [] if step["conclusion"] in FAILED]
         said_of.append(f"{job['name']}: {'timed out' if job['conclusion'] == 'timed_out' else 'failed'}"
                        + (f" in {', '.join(steps)}" if steps else ""))
-        lane = None
+        verdict = lane = None
         try:
             status, _, log = ask(f"repos/{repository}/actions/jobs/{job['id']}/logs")
             lines = failure_lines(log) if status == 200 else [f"its log could not be read: HTTP {status}"]
@@ -244,15 +249,15 @@ def failed_jobs(repository, run, red):
                     and not verdict.get("skipped_tests")):
                 # The job fails in its test step, which reads as a failed test.
                 said_of[-1] = f"{job['name']}: failed only for warnings; its tests passed"
-            # Passed, where a test skipped what it is for or changed the source.
-            if verdict and verdict.get("result") in ("failed", "passed"):
-                lane = verdict.get("lane")
-            elif status != 200 and run["path"] == RUST and CODE_STEPS & set(steps):
-                lane = job["name"].removeprefix("Rust ")
         except Refused as error:
             if error.retry_at:
                 raise
             lines = [f"its log could not be read: {error}"]
+        # Passed, where a test skipped what it is for or changed the source.
+        if verdict and verdict.get("result") in ("failed", "passed"):
+            lane = verdict.get("lane")
+        elif not verdict and run["path"] == RUST and CODE_STEPS & set(steps):
+            lane = job["name"].removeprefix("Rust ")
         said_of += [f"  {line}" for line in lines]
         if lane and lane not in lanes:
             lanes.append(lane)
