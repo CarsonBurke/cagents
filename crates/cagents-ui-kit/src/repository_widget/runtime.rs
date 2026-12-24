@@ -708,6 +708,7 @@ impl RepositoryRuntime {
             } else {
                 u64::MAX
             },
+            basis: None,
             snapshot_source: text_editor::Content::<cosmic::Renderer>::with_text("B\n")
                 .text_snapshot(),
             snapshot: "B\n".into(),
@@ -1138,7 +1139,6 @@ impl RepositoryRuntime {
         {
             document.history.clear();
             document.saved_history_revision = document.history.revision();
-            document.reload_undo = None;
         }
     }
 
@@ -4868,21 +4868,41 @@ impl RepositoryRuntime {
         true
     }
 
-    /// Puts `text` over the file just opened at `path`, as unsaved edits:
+    /// Takes the unsaved text out of the buffer, for
+    /// [`RepositoryRuntime::carry_unsaved_text`] to put back once the file
+    /// is open again.
+    pub fn take_unsaved_text(&mut self) -> Option<UnsavedText> {
+        let DocumentState::Editable(document) = &self.document else {
+            return None;
+        };
+        if !document.dirty {
+            return None;
+        }
+        let unsaved = UnsavedText {
+            text: document.content.text(),
+            base: document.edited_version(),
+            recovered: document.older_than_file() == Some(DiskVersionOrigin::Recovered),
+        };
+        self.abandon_unsaved_changes().then_some(unsaved)
+    }
+
+    /// Puts `unsaved` over the file just opened at `path`, as unsaved edits:
     /// the buffer a file held before it was renamed, carried to the name it
     /// was renamed to. Undo takes it back to the file's saved text. The
-    /// caret and scroll stay on the same text where the lines allow.
+    /// caret and scroll stay on the same text where the lines allow. If the
+    /// file has changed since the text was made, the reader is asked which
+    /// to keep.
     ///
     /// Refused, answering `false`, unless `path` is open, editable and
     /// clean, so nothing typed since it opened is replaced.
-    pub fn carry_unsaved_text(&mut self, path: &Path, text: &str) -> bool {
+    pub fn carry_unsaved_text(&mut self, path: &Path, unsaved: &UnsavedText) -> bool {
         let DocumentState::Editable(document) = &mut self.document else {
             return false;
         };
         if document.path != path || document.dirty || document.active_save.is_some() {
             return false;
         }
-        let edits = document.carry_text(text);
+        let edits = document.carry_unsaved(unsaved);
         self.push_lsp_edits(edits);
         true
     }
