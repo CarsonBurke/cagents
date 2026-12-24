@@ -347,9 +347,13 @@ impl Limited {
         self.look_now();
     }
 
-    /// Has the wait looked at as things are now. A pass begun before they
-    /// changed ends first, or it would put the next look off again.
+    /// Has the wait looked at as things are now. An attempt and a pass begun
+    /// before they changed end first, or they would put the next look off
+    /// again.
     fn look_now(&self) {
+        eventually("the attempt under way ending", || {
+            !self.continuations().continuations().moving()
+        });
         self.scan();
         self.continuations().continuations().look_now();
     }
