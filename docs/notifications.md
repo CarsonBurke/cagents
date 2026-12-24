@@ -2,7 +2,7 @@
 
 cagents alerts you when an agent finishes, fails or needs an answer in the
 background, even with every window closed. On Linux, click an alert to open its
-conversation. Opening a request never approves it.
+chat. Opening a request never approves it.
 
 Choose what you are alerted to under **Settings → Notifications**, and use
 **Send test notification** there to check that your desktop shows them. For
@@ -10,18 +10,18 @@ alerts on your phone, use [ntfy](#phone-alerts-through-ntfy) or
 [the cagents app](#phone-alerts-through-the-cagents-app).
 
 On a Mac, alerts come from Script Editor, and clicking one opens Script Editor
-rather than the conversation. If none appear, allow Script Editor under
+rather than the chat. If none appear, allow Script Editor under
 **System Settings → Notifications**.
 
 ## What desktop notifications show
 
 The daemon owns desktop delivery and the attention journal. Windows share that
-attention and report which conversation is being viewed; opening a notice uses
+attention and report which chat is being viewed; opening a notice uses
 its exact session, review or automation identity.
 
 By default, desktop notifications show the provider and folder with a concise
 outcome. In Settings → Notifications, **Show what was said** opts in to the
-conversation name and a short response, question, approval request or error
+chat name and a short response, question, approval request or error
 excerpt. These details may be visible on a shared or locked screen. Disabling
 previews hides excerpts in the app, withdraws rich desktop notices and attempts to
 remove retained excerpts from the attention journal's current records. If storage
@@ -33,23 +33,23 @@ Disabling delivery or a category withdraws its current desktop notices without
 marking the journal attention read.
 
 This preference controls notification presentation and the attention journal. It
-does not delete ordinary conversation history, transcript files or saved run
+does not delete ordinary chat history, transcript files or saved run
 results.
 
-Native conversation previews use semantic provider events, independently of the
-transcript page a window is viewing. When the provider supplies no conversation
+Native chat previews use semantic provider events, independently of the
+transcript page a window is viewing. When the provider supplies no chat
 name, a bounded label from the current live message identifies the work; it is
 also hidden while previews are disabled. They prefer prose over fenced code, omit
 reasoning and raw tool output, remove control sequences and bound the excerpt to
 240 characters. A code-only response keeps a short code excerpt. Request previews
-never include secret field values. Observed CLI sessions can supply a conversation
+never include secret field values. Observed CLI sessions can supply a chat
 name; cagents does not scrape their terminal screens for notification text.
 
 ## How desktop notifications are delivered
 
-Updates from one conversation coalesce briefly before desktop delivery; continuous
-updates wait at most two seconds. Unrelated conversations have independent
-delivery schedules. Desktop replacement uses a stable conversation identity;
+Updates from one chat coalesce briefly before desktop delivery; continuous
+updates wait at most two seconds. Unrelated chats have independent
+delivery schedules. Desktop replacement uses a stable chat identity;
 acknowledgement still uses the exact current journal notice. A stale acknowledgement
 cannot clear a later request. Replaced or acknowledged notices are withdrawn, and existing
 unread attention remains available in the application if desktop delivery fails.
@@ -60,7 +60,7 @@ Linux delivery uses the XDG notification portal. It supplies a title, plain body
 Open action and an input-attention priority; the desktop notification server
 controls toast layout, truncation, sound and lock-screen presentation. Raising a
 Wayland window depends on the portal forwarding an activation token and the
-compositor accepting it. A backend that omits the token may route the conversation
+compositor accepting it. A backend that omits the token may route the chat
 without raising its window. These platform behaviors require native validation
 with the actual backend; a successful portal call alone does not prove that a
 toast was visible or a window was focused.
@@ -109,7 +109,7 @@ its public HTTPS origin to `cagents mobile notify set --server URL`. The daemon
 uses that origin directly, with redirects and proxies disabled.
 
 The relay receives your topic, the text “An agent needs you”, and a
-`cagents://conversation/<id>` link when the notice has a conversation. The relay
+`cagents://conversation/<id>` link when the notice has a chat. The relay
 can see your IP address and when you send an alert. Hosted ntfy describes
 logging topic names and IP addresses, caching alerts for 12 hours by default,
 and forwarding them through its mobile push infrastructure. A self-hosted
@@ -118,7 +118,7 @@ server uses its own logging, retention and forwarding configuration.
 [ntfy privacy policy](https://docs.ntfy.sh/privacy/)
 
 Use `cagents mobile notify set --detail titles` to send the available
-conversation title above the generic text. This uses titles from the
+chat title above the generic text. This uses titles from the
 attention ledger when **Show what was said** is enabled for desktop
 notifications. A title can come from a bounded label based on the first
 message. Alerts use generic text when a title is unavailable. The relay receives
@@ -149,7 +149,7 @@ Each wake is encrypted to the phone (RFC 8291) and says only what kind it is
 the computer after a wake that says an agent needs you, it shows a generic
 “An agent needs you” alert. The push service sees the endpoint, the size and
 time of each wake, its urgency, and one of the labels `needs`, `done` or
-`clear`, but not titles, messages or which conversation woke the phone. The
+`clear`, but not titles, messages or which chat woke the phone. The
 label lets a push service replace an undelivered wake with a newer one, though
 services don't always do so.
 

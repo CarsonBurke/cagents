@@ -646,7 +646,7 @@ fn command_settings(
                 .unwrap_or_else(|| "Nothing".to_owned()),
         ),
         (
-            "Session",
+            "How it runs",
             match definition.session {
                 crate::commands::Session::Foreground => "Opens as a pane in its project",
                 crate::commands::Session::Background => {
@@ -3388,7 +3388,7 @@ mod tests {
         assert!(summary.contains("Runs on: A pull request\n"), "{summary}");
         assert!(summary.contains("Asks for: Focus area\n"), "{summary}");
         assert!(
-            summary.contains("Session: Runs in the background and notifies when done\n"),
+            summary.contains("How it runs: Runs in the background and notifies when done\n"),
             "{summary}"
         );
         assert!(

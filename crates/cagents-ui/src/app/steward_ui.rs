@@ -198,12 +198,12 @@ impl Cagents {
             Place::Candidate(visit) => {
                 return self.update_candidates_ui(candidates_ui::Action::Answer(
                     visit,
-                    candidates_ui::page::Action::StewardFailed(error),
+                    candidates_ui::page::Action::StewardFailed { what, error },
                 ));
             }
             Place::PullRequest(card) => {
                 if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
-                    pane.review.report_steward_error(&error);
+                    pane.review.report_steward_error(what, &error);
                 }
             }
         }

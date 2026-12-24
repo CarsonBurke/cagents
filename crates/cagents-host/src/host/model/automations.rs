@@ -5,7 +5,9 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde::{Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
-use super::{Registry, automation_audit, automation_notifications, steward_queue};
+use super::{
+    Registry, automation_audit, automation_merges, automation_notifications, steward_queue,
+};
 
 mod going_back;
 mod history;
@@ -24,7 +26,7 @@ pub(super) fn migrate_history(tx: &Transaction<'_>) -> Result<(), String> {
 use crate::automations::LifecycleCause;
 use crate::automations::{
     AccountReason, Automation, Definition, Firing, FiringState, HistoryCursor, HistoryPage,
-    MAX_HISTORY_PAGE, Occurrence, RunAccount, SessionMode, Summary, Visibility,
+    MAX_HISTORY_PAGE, Occurrence, PromptScope, RunAccount, SessionMode, Summary, Visibility, When,
 };
 use crate::host::automations::target::Identity as TargetIdentity;
 
@@ -194,6 +196,7 @@ pub(super) fn close_project(
         automation.updated_ms = now_ms;
         write_revision(tx, &automation, &target_identity)?;
         write_automation(tx, &automation)?;
+        automation_merges::disarm(tx, automation.id)?;
         automation_audit::record(tx, &automation, LifecycleCause::ProjectClosed, None)?;
         if was_enabled {
             automation_notifications::queue(tx, &automation, LifecycleCause::ProjectClosed, None)?;
@@ -1029,9 +1032,11 @@ impl Registry {
         if pause && automation.execution_revision == firing.revision {
             automation.enabled = false;
             automation.next = None;
+            automation_merges::unstart(&tx, &firing)?;
         }
         write_firing(&tx, &firing)?;
         write_automation(&tx, &automation)?;
+        tell_of_failed_start(&tx, &automation, &firing, now_ms)?;
         if pause && automation.execution_revision == firing.revision {
             automation_audit::record(
                 &tx,
@@ -1802,6 +1807,8 @@ impl Registry {
         let key = occurrence_key(revision, &trigger);
         // It waited for a precheck slot until it was too late to start.
         let no_slot = automation.definition.precheck.is_some() && precheck_slots_full(&tx)?;
+        // It could not have started in time either.
+        let overlaps = automation.active_firing.is_some();
         let firing = Firing {
             id: Uuid::new_v4(),
             automation: id,
@@ -1816,14 +1823,18 @@ impl Registry {
             finished_ms: Some(now_ms),
             agent: None,
             run: None,
-            skip: Some(if no_slot {
+            skip: Some(if overlaps {
+                SkipReason::Overlap
+            } else if no_slot {
                 SkipReason::Capacity
             } else {
                 SkipReason::MissedDeadline
             }),
             diagnostic: Some(format!(
                 "{}Older scheduled occurrences were skipped. Next eligible occurrence: {} ({})",
-                if no_slot {
+                if overlaps {
+                    "An earlier run was still active. "
+                } else if no_slot {
                     "All precheck slots were occupied. "
                 } else {
                     ""
@@ -1847,7 +1858,7 @@ impl Registry {
         )?;
         // Where the latest can still run, the reader has that run instead.
         if next.due_ms > now_ms {
-            super::automation_sign_ins::skipped(&tx, &firing, now_ms)?;
+            super::automation_sign_ins::missed(&tx, &firing, now_ms)?;
         }
         automation.next = Some(next);
         automation.updated_ms = now_ms;
@@ -2202,6 +2213,16 @@ impl Registry {
             && !target_changed
             && !previous_target.has_fingerprint()
             && target_identity.has_fingerprint();
+        // One started by its own project's merges never listened to those of
+        // the project it moves to.
+        let another_trigger = automation.definition.when != definition.when
+            || matches!(
+                definition.when,
+                When::PullRequestMerged {
+                    scope: PromptScope::Project
+                }
+            ) && automation.definition.agent.target.repository
+                != definition.agent.target.repository;
         automation.definition = definition;
         automation.updated_ms = now_ms;
         if material {
@@ -2235,6 +2256,9 @@ impl Registry {
         };
         write_revision(&tx, &automation, saved_target)?;
         write_automation(&tx, &automation)?;
+        if another_trigger {
+            automation_merges::disarm(&tx, automation.id)?;
+        }
         automation_audit::record(&tx, &automation, LifecycleCause::Edited, None)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(automation)
@@ -2455,7 +2479,7 @@ impl Registry {
             .map_err(|error| error.to_string())?
             .flatten();
         Ok(text
-            .map(|text| crate::notifications::presentation::preview(&text))
+            .map(|text| crate::notifications::presentation::result_line(&text))
             .filter(|said| !said.is_empty()))
     }
 }
@@ -2524,6 +2548,9 @@ pub(super) fn set_enabled_in(
     automation.updated_ms = now_ms;
     write_revision(tx, &automation, &target_identity)?;
     write_automation(tx, &automation)?;
+    if !automation.enabled {
+        automation_merges::disarm(tx, automation.id)?;
+    }
     automation_audit::record(
         tx,
         &automation,
@@ -2626,23 +2653,52 @@ fn find_automation(db: &Connection, id: Uuid) -> Result<Option<Automation>, Stri
 }
 
 fn write_automation(tx: &Connection, automation: &Automation) -> Result<(), String> {
+    let armed = automation_merges::armed(tx, automation.id)?;
     write_automation_alone(tx, automation)?;
+    if let Some(armed) = armed {
+        automation_merges::keep_arm(tx, automation.id, armed)?;
+    }
     steward_queue::settle(tx, automation)
 }
 
 /// Without settling its items in the steward queue, which a store going back
 /// to before the queue no longer has.
 fn write_automation_alone(tx: &Connection, automation: &Automation) -> Result<(), String> {
-    let last: Option<String> = tx.query_row("SELECT record FROM automation_firings WHERE automation=?1 ORDER BY created_ms DESC,id DESC LIMIT 1", [automation.id.to_string()], |row| row.get(0))
-        .optional().map_err(|error| error.to_string())?;
-    let last_state = last
-        .map(|record| decode::<Firing>(&record).map(|firing| firing.state))
-        .transpose()?;
+    let last_state = last_state(tx, automation)?;
     require_one_builtin(tx, automation)?;
     tx.execute("UPDATE automations SET revision=?2,record=?3,summary=?4,enabled=?5,next_due_ms=?6,updated_ms=?7,active_firing=?8,repository=?9,builtin=?10 WHERE id=?1 AND deleted_ms IS NULL",
         params![automation.id.to_string(), automation.revision, encode(automation)?, encode(&automation.summary(last_state))?, automation.enabled, automation.next.as_ref().map(|next| next.due_ms), automation.updated_ms, automation.active_firing.map(|id| id.to_string()), super::repository_key(&automation.definition.agent.target.repository)?, builtin_key(automation)])
         .map_err(|error| error.to_string())?;
     Ok(())
+}
+
+/// How the run the list tells of stands: the newest under way, or else the
+/// newest there was. A time skipped because a run was under way says nothing
+/// that run doesn't, and would hide how it ends.
+fn last_state(tx: &Connection, automation: &Automation) -> Result<Option<FiringState>, String> {
+    let held = encode(&automation.held().collect::<Vec<_>>())?;
+    for which in [
+        "id IN (SELECT value FROM json_each(?2))",
+        "json_extract(record,'$.skip') IS NOT 'overlap'",
+        // Only the times skipped for a run are left once that is pruned.
+        "1",
+    ] {
+        let record: Option<String> = tx
+            .prepare_cached(&format!(
+                "SELECT record FROM automation_firings WHERE automation=?1 AND {which}
+                 AND ?2 IS NOT NULL ORDER BY created_ms DESC,id DESC LIMIT 1"
+            ))
+            .and_then(|mut query| {
+                query
+                    .query_row(params![automation.id.to_string(), held], |row| row.get(0))
+                    .optional()
+            })
+            .map_err(|error| error.to_string())?;
+        if let Some(record) = record {
+            return decode::<Firing>(&record).map(|firing| Some(firing.state));
+        }
+    }
+    Ok(None)
 }
 
 fn builtin_key(automation: &Automation) -> Option<&str> {
@@ -2902,17 +2958,31 @@ impl Registry {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
         let mut automation = read_automation(&tx, id)?;
-        let key = occurrence_key(expected_execution_revision, &trigger);
-        let merge = matches!(trigger, Trigger::PullRequestMerged { .. });
+        let occurrence = occurrence_key(expected_execution_revision, &trigger);
+        let merge = match &trigger {
+            Trigger::PullRequestMerged { request, .. } => Some(*request),
+            _ => None,
+        };
         let attempt = match &trigger {
             Trigger::StewardQueue { attempt, .. } => Some(*attempt),
             _ => None,
         };
         // A merge starts an automation once, whatever its edits since, and
         // even once its run has left the history.
-        if merge && super::automation_merges::started(&tx, id, &key)? {
+        if merge.is_some() && automation_merges::started(&tx, id, &occurrence)? {
             return Err("This merge already started the automation".into());
         }
+        // A run for it that stopped the automation with nothing sent leaves
+        // its key to the history, and this one takes another.
+        let key = match merge {
+            Some(request)
+                if read_firing_key(&tx, id, &occurrence, expected_execution_revision)?
+                    .is_some() =>
+            {
+                format!("{occurrence}:{request}")
+            }
+            _ => occurrence.clone(),
+        };
         if let Some(firing) = read_firing_key(&tx, id, &key, expected_execution_revision)? {
             if firing.revision != expected_execution_revision {
                 return Err(
@@ -3021,7 +3091,7 @@ impl Registry {
         };
         // As with prompts and merges, the caller waits for an earlier run to
         // finish rather than skipping a merge or an item of the steward queue.
-        if merge && automation.active_firing.is_some() || attempt.is_some() && !has_room {
+        if merge.is_some() && automation.active_firing.is_some() || attempt.is_some() && !has_room {
             return Err("An earlier run is still active".into());
         }
         if attempt.is_some() && !project_open {
@@ -3078,7 +3148,7 @@ impl Registry {
         if firing.state == FiringState::Skipped
             && matches!(firing.trigger, Trigger::Scheduled { .. })
         {
-            super::automation_sign_ins::skipped(&tx, &firing, now_ms)?;
+            super::automation_sign_ins::missed(&tx, &firing, now_ms)?;
         }
         if let Some(input) = input {
             tx.execute(
@@ -3112,8 +3182,9 @@ impl Registry {
         automation.updated_ms = now_ms;
         write_firing(&tx, &firing)?;
         write_automation(&tx, &automation)?;
-        if merge {
-            super::automation_merges::start(&tx, id, &key)?;
+        // One it stopped at, with nothing sent, still waits for it.
+        if merge.is_some() && automation.enabled {
+            automation_merges::start(&tx, id, &occurrence)?;
         }
         if !project_open {
             automation_audit::record(
@@ -3232,7 +3303,7 @@ impl Registry {
             None
         } else {
             let definition = read_definition(&tx, firing.automation, firing.revision)?;
-            let key = occurrence_key(firing.revision, &firing.trigger);
+            let key = read_occurrence_key(&tx, firing.id)?;
             accept_firing(
                 &tx,
                 &mut automation,
@@ -3255,6 +3326,7 @@ impl Registry {
         automation.updated_ms = now_ms;
         write_firing(&tx, &firing)?;
         write_automation(&tx, &automation)?;
+        tell_of_failed_start(&tx, &automation, &firing, now_ms)?;
         if firing.state == FiringState::Interrupted {
             automation_audit::record(
                 &tx,
@@ -3343,7 +3415,7 @@ impl Registry {
         let waiting = firing.diagnostic.clone();
         let accepted = if still_current(&automation, &firing) {
             let definition = read_definition(&tx, firing.automation, firing.revision)?;
-            let key = occurrence_key(firing.revision, &firing.trigger);
+            let key = read_occurrence_key(&tx, firing.id)?;
             accept_firing(
                 &tx,
                 &mut automation,
@@ -3856,6 +3928,28 @@ fn fail_unsent_run(
     Ok(())
 }
 
+/// Tells the reader of a scheduled run that failed with no agent to tell of
+/// it, as when its precheck timed out: its automation goes on, and may fail so
+/// each time. One that stopped at it is told of for that.
+fn tell_of_failed_start(
+    tx: &Transaction<'_>,
+    automation: &Automation,
+    firing: &Firing,
+    now_ms: u64,
+) -> Result<(), String> {
+    if automation.enabled
+        && firing.state == FiringState::Failed
+        && firing.run.is_none()
+        && matches!(
+            firing.trigger,
+            crate::automations::Trigger::Scheduled { .. }
+        )
+    {
+        super::automation_sign_ins::missed(tx, firing, now_ms)?;
+    }
+    Ok(())
+}
+
 /// Fails a firing before anything is created for it and, with `pause`, pauses
 /// its automation, as `fail_automation_start` does for one refused at launch.
 fn refuse_start(
@@ -3878,6 +3972,7 @@ fn refuse_start(
         automation.enabled = false;
         automation.next = None;
         automation.updated_ms = now_ms;
+        automation_merges::unstart(tx, firing)?;
         // Attention checks the saved rows; the caller writes them again with
         // the same state.
         write_firing(tx, firing)?;
@@ -3912,6 +4007,16 @@ fn occurrence_key(revision: u64, trigger: &crate::automations::Trigger) -> Strin
             format!("steward-queue:{attempt}")
         }
     }
+}
+
+/// The key the saved firing was claimed under.
+fn read_occurrence_key(db: &Connection, firing: Uuid) -> Result<String, String> {
+    db.query_row(
+        "SELECT occurrence_key FROM automation_firings WHERE id=?1",
+        [firing.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
 }
 
 fn read_target_identity(

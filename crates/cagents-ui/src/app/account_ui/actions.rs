@@ -84,7 +84,7 @@ impl Cagents {
         let omp = Account::system(Provider::Omp);
         if !choices.iter().any(|choice| choice.id == omp.id()) {
             choices.push(crate::automation_ui::AccountChoice {
-                label: "Omp (provider-managed login)".into(),
+                label: "Oh My Pi (its own sign-in)".into(),
                 provider: Provider::Omp,
                 id: omp.id(),
             });
@@ -2809,6 +2809,9 @@ impl Cagents {
 
     /// Finds the CLI to sign in with off the interface thread, as probes do.
     pub(super) fn sign_in(&mut self, id: AccountId, device: bool) -> Task<Message> {
+        // The computer this window shows signs Codex in with a code, so this
+        // computer's browser and its callback port have no part in it.
+        let device = device || crate::device::is_remote();
         self.sign_ins.asked_in = None;
         let Some(account) = self
             .account_ui

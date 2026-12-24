@@ -35,28 +35,44 @@ other_builders_cache() {
 # Nothing another builder cached is fit for this one, so remove it
 # here, where one directory serves every builder in turn. Timing reports and
 # unfamiliar entries stay. The marker changes last, so that a renewal that was
-# stopped starts again.
+# stopped starts again. Until then the cache still passes for the other builder's,
+# so an entry is there whole or not at all: it is renamed before it is removed.
 renew_release_cache() {
-    local marker=$1 lock=${1%/*}/.lock pending=$1.pending entry
+    local marker=$1 lock=${1%/*}/.lock pending=$1.pending entry name
+    local -a names=(rootfs cargo target ghostty-vt cef source source.git ubuntu-base.tar.gz)
     other_builders_cache "$marker" || return 0
     exec 9>>"$lock"
     flock -n 9 || fail 'another release build is using this cache'
     # Another build may have renewed it before this one took the lock.
     other_builders_cache "$marker" || return 0
     [[ ! -L $pending && ( ! -e $pending || -f $pending ) ]] || fail "unsafe cache entry: $pending"
+    # Refused before anything is removed, or not at all.
+    for name in "${names[@]}"; do
+        for entry in "$CACHE/$name" "$CACHE/.discarded-$name"; do
+            [[ -e $entry || -L $entry ]] || continue
+            [[ ! -L $entry && $(stat -c %u -- "$entry") == "$CALLER_UID" ]] || fail "unsafe cache entry: $entry"
+        done
+    done
     printf 'This cache is from another builder (%s); starting a fresh one in %s\n' "$(cat -- "$marker")" "$CACHE" >&2
     # The notes for this build may be in one of them.
     reclaim_release_runs "${NOTES:-}"
-    for entry in rootfs cargo target ghostty-vt cef source source.git ubuntu-base.tar.gz; do
-        entry=$CACHE/$entry
-        [[ -e $entry || -L $entry ]] || continue
-        [[ ! -L $entry && $(stat -c %u -- "$entry") == "$CALLER_UID" ]] || fail "unsafe cache entry: $entry"
-        # Packages and Git leave directories that not even their owner may empty.
-        [[ ! -d $entry ]] || find "$entry" -xdev -type d ! -perm -u=rwx -exec chmod u+rwx -- {} \; || :
-        rm -rf --one-file-system -- "$entry" || fail "could not remove the other builder's $entry"
+    for name in "${names[@]}"; do
+        # What a renewal that was stopped had yet to remove.
+        discard_release_entry "$name"
+        [[ -e $CACHE/$name ]] || continue
+        mv -T -- "$CACHE/$name" "$CACHE/.discarded-$name" || fail "could not remove the other builder's $CACHE/$name"
+        discard_release_entry "$name"
     done
     printf '%s\n' "$CACHE_ID" > "$pending"
     mv -T -- "$pending" "$marker"
+}
+
+discard_release_entry() {
+    local entry=$CACHE/.discarded-$1
+    [[ -e $entry ]] || return 0
+    # Packages and Git leave directories that not even their owner may empty.
+    [[ ! -d $entry ]] || find "$entry" -xdev -type d ! -perm -u=rwx -exec chmod u+rwx -- {} \; || :
+    rm -rf --one-file-system -- "$entry" || fail "could not remove the other builder's $1, now $entry"
 }
 
 reclaim_release_runs() (

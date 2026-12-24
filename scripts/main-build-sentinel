@@ -1730,13 +1730,16 @@ def report_github_runs(repository, directory, github_repository, *, locked=False
                                 retry_after if isinstance(retry_after, (int, float)) else 0)
     except Exception as error:
         print(f"main-build-sentinel: GitHub's runs on main could not be read: {error!r}", file=sys.stderr, flush=True)
-        return
+        said = {}
     for path, title in github_runs.TITLES.items():
         if entry := said.get(path):
             # scripts/gh-test-sentinel reads the lanes, which only an unrepaired failure lists.
             red = "".join(f"\n- {lane}: failed" for lane in entry.get("lanes", [])) if entry["detail"] else ""
             report_incident(directory, github_repository, f"github-run-{Path(path).stem}.json", title,
                             entry.get("opening", "") + (f"\n{red}" if red else ""), entry.get("recovery", ""), entry["detail"], locked=locked)
+    report_incident(directory, github_repository, "github-quiet.json", github_runs.QUIET_TITLE,
+                    "Nobody has said for hours whether main works.", "GitHub's runs on main have an answer again.",
+                    github_runs.quiet(repository, directory), locked=locked)
 
 
 def between_lanes(repository, directory):
