@@ -28,8 +28,18 @@ impl RepositoryRuntime {
             action,
             RepositoryAction::SaveFinished { .. } | RepositoryAction::RetainedSaveFinished { .. }
         );
+        let opens_comparison = matches!(
+            action,
+            RepositoryAction::OpenWorkingDiff { .. }
+                | RepositoryAction::OpenCommittedFile { .. }
+                | RepositoryAction::ApplyDiffBasis { .. }
+        );
         let over_diff = self.find_open && self.diff_text_visible();
         let task = self.update_inner(action);
+        if opens_comparison {
+            // One that was refused leaves nowhere to start for a later one.
+            self.opens_at = None;
+        }
         if over_diff
             && self.find_open
             && self.editable_surface_visible()
@@ -208,7 +218,11 @@ impl RepositoryRuntime {
                 // either: no rebuild, no assignment to `files`, no repaint.
                 // A comparison that could not be named again last time, for
                 // a save or a choice in progress, gets another chance.
-                self.refresh_head_basis(identity.card)
+                let rebase = self.refresh_head_basis(identity.card);
+                if self.search_failed() {
+                    return Task::batch([rebase, self.refresh_selected_status(identity.card)]);
+                }
+                rebase
             }
             RepositoryAction::FilesLoaded { identity, result } => {
                 if !self.accepts_file_list(&identity) || identity.path != Path::new(".") {
@@ -263,7 +277,8 @@ impl RepositoryRuntime {
                     self.drop_mutable_diffs();
                 }
                 let refresh_selected =
-                    (self.mutation_refresh_pending || background_changed) && result.is_ok();
+                    (self.mutation_refresh_pending || background_changed || self.search_failed())
+                        && result.is_ok();
                 self.files = result.map_or_else(FileListState::Failed, FileListState::Ready);
                 let rebase = self.refresh_head_basis(identity.card);
                 let relist = Task::batch([self.relist_expanded_directories(identity.card), rebase]);

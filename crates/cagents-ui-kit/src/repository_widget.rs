@@ -2739,8 +2739,17 @@ struct Departed {
     path: PathBuf,
     basis: DiffBasis,
     old_path: Option<PathBuf>,
-    /// It isn't in the last commit either, rather than being looked for there.
-    gone: bool,
+    search: Search,
+}
+
+/// Looking for a [`Departed`] change in the last commit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Search {
+    Running,
+    /// Git couldn't be asked, so it is tried again with the next status.
+    Failed,
+    /// It isn't in the last commit either.
+    Nothing,
 }
 
 /// A comparison the pane went over to because an agent staged, unstaged or

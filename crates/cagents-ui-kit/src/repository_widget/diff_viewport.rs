@@ -50,26 +50,29 @@ impl RepositoryRuntime {
                         && row < model.row_count(self.diff_mode))
                     .then_some(row);
                 }
-                // Against another old side, changes start and end elsewhere.
-                if previous.before != model.before
-                    && let Some(&start) = previous.change_starts(self.diff_mode).get(anchor.change)
+                let whitespace =
+                    previous.ignored_whitespace.is_some() != model.ignored_whitespace.is_some();
+                if whitespace
+                    && previous.is_empty()
+                    && (!self.reviews_pull_request() || self.diff_page_shown.get())
                 {
+                    // No row was on screen to keep.
+                    anchor = DiffViewportAnchor::FIRST_CHANGE;
+                    reveal = None;
+                } else if previous.before == model.before {
+                    if whitespace {
+                        anchor.change =
+                            corresponding_change(previous, anchor.change, model, self.diff_mode);
+                    }
+                } else if let Some(&start) =
+                    previous.change_starts(self.diff_mode).get(anchor.change)
+                {
+                    // Against another old side, changes start and end elsewhere.
                     let start = followed_row(previous, model, self.diff_mode, start);
                     anchor.change = model
                         .change_starts(self.diff_mode)
                         .partition_point(|row| *row <= start)
                         .saturating_sub(1);
-                }
-                if previous.ignored_whitespace.is_some() != model.ignored_whitespace.is_some() {
-                    if previous.is_empty()
-                        && (!self.reviews_pull_request() || self.diff_page_shown.get())
-                    {
-                        // No row was on screen to keep.
-                        anchor = DiffViewportAnchor::FIRST_CHANGE;
-                    } else {
-                        anchor.change =
-                            corresponding_change(previous, anchor.change, model, self.diff_mode);
-                    }
                 }
                 rebuilt = Some(anchor);
             }
@@ -97,7 +100,10 @@ impl RepositoryRuntime {
         if let Some(mut anchor) = rebuilt {
             anchor.change = anchor.change.min(self.change_count().saturating_sub(1));
             self.apply_diff_viewport(anchor);
-            self.opened_diff_offset = rests.then_some(self.diff_viewport.offset);
+            // One that starts at its first change has just noted where that is.
+            if !anchor.first_change {
+                self.opened_diff_offset = rests.then_some(self.diff_viewport.offset);
+            }
         } else if restores_current && let Some(mut anchor) = self.pending_diff_anchor {
             anchor.change = anchor.change.min(self.change_count().saturating_sub(1));
             self.apply_diff_viewport(anchor);
@@ -592,6 +598,10 @@ impl RepositoryRuntime {
         let reopening = self.selected.as_ref().is_some_and(|file| file.path == path);
         if !reopening || self.committed_selection.is_some() {
             self.leave_place();
+        }
+        if !reopening {
+            // Coming back to the file is a fresh choice of what to compare.
+            self.kept_comparison = None;
         }
         // The file actions are the file's: another file's may have no More to
         // hold them, which would keep it open unseen until one does.

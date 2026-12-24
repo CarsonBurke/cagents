@@ -1439,6 +1439,31 @@ fn another_file_of_a_comparison_opens_on_its_own_place() {
     );
 }
 
+/// Where a comparison that was refused would have started is forgotten.
+#[test]
+fn a_refused_comparison_leaves_the_next_one_at_its_first_change() {
+    let card = CardId::new();
+    let basis = DiffBasis::CommitToParent {
+        oid: fixture_oid(1),
+        parent: None,
+    };
+    let new = numbered(1..=200);
+    let old = new
+        .replace("line 90\n", "was 90\n")
+        .replace("line 160\n", "was 160\n");
+    let (mut runtime, _) = diff_runtime(card);
+    runtime.open_at("one.txt".into(), DiffStart::LastChange);
+    drop(runtime.update(RepositoryAction::OpenCommittedFile {
+        card,
+        path: RepoPath::parse("one.txt").unwrap(),
+        old_path: None,
+        basis: DiffBasis::IndexToWorktree,
+    }));
+    assert_ne!(runtime.selected_path(), Some(Path::new("one.txt")));
+    read_committed(&mut runtime, card, "one.txt", &basis, (&old, &new));
+    assert_eq!((runtime.change_count(), runtime.diff_change), (2, 0));
+}
+
 /// A comparison starts where it was asked to, whatever place the file was left
 /// at, and a step from there goes to the change after or before it.
 #[test]

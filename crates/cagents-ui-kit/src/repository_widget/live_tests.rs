@@ -2604,6 +2604,10 @@ async fn staging_and_committing_the_change_being_read_keeps_the_line() {
         runtime.selected_staging_selection(true).is_none(),
         "there is nothing left to stage"
     );
+    assert!(
+        !runtime.can_stage_hunks(),
+        "a press meant to stage a change must not unstage it"
+    );
 
     git(root, &["commit", "-qm", "two"]);
     refresh(&mut runtime, card).await;
@@ -2614,6 +2618,120 @@ async fn staging_and_committing_the_change_being_read_keeps_the_line() {
     git(root, &["commit", "-qm", "three", "--allow-empty"]);
     refresh(&mut runtime, card).await;
     assert_reading(&runtime, &committed);
+
+    let task = runtime.update(RepositoryAction::OpenFile {
+        card,
+        path: "other.md".into(),
+    });
+    settle(&mut runtime, task).await;
+    assert_eq!(runtime.selected_path(), Some(Path::new("other.md")));
+    let task = runtime.update(RepositoryAction::Travel {
+        card,
+        travel: Travel::Back,
+    });
+    settle(&mut runtime, task).await;
+    assert_eq!(runtime.selected_path(), Some(Path::new("notes.md")));
+    assert!(runtime.shows_diff(), "Back goes to the diff");
+    assert_eq!(runtime.diff_basis, committed);
+}
+
+/// Git failing to say where the change went doesn't make it a discarded one.
+/// The rows stay, and the next status asks again.
+#[tokio::test]
+async fn a_failed_search_for_the_change_being_read_is_tried_again() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let (card, mut runtime) = reading_change(root, false).await;
+    git(root, &["commit", "-qam", "two"]);
+    let mut tasks = vec![runtime.refresh_visible(card)];
+    let mut failed = 0;
+    while let Some(task) = tasks.pop() {
+        let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+            continue;
+        };
+        while let Some(action) = stream.next().await {
+            if let iced::runtime::Action::Output(mut action) = action {
+                if let RepositoryAction::DiffBasisRefreshed { result, .. } = &mut action {
+                    *result = Err("Git didn't answer".into());
+                    failed += 1;
+                }
+                tasks.push(runtime.update(action));
+            }
+        }
+    }
+    assert_eq!(failed, 1);
+    assert!(runtime.finds_change() && !runtime.lost_change());
+    assert_eq!(tests::top_text(&runtime), "line 120");
+
+    refresh(&mut runtime, card).await;
+    assert_reading(&runtime, &head_change(root, "HEAD"));
+}
+
+/// A staged change that was edited again before all of it was committed.
+#[tokio::test]
+async fn a_staged_change_being_read_is_found_in_a_commit_with_later_edits() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let (card, mut runtime) = reading_change(root, true).await;
+    assert!(runtime.can_stage_hunks(), "the person opened it as staged");
+    git(root, &["commit", "-qam", "two"]);
+    refresh(&mut runtime, card).await;
+    assert_reading(&runtime, &head_change(root, "HEAD"));
+    assert_eq!(runtime.reviewed_basis(), &DiffBasis::HeadToIndex);
+}
+
+/// A file being read that comes into conflict shows the conflict, and what it
+/// was resolved to once that is staged. One resolved to what `HEAD` has leaves
+/// no change, and no conflict on screen either.
+#[tokio::test]
+async fn a_conflict_in_the_file_being_read_is_shown_until_it_is_resolved() {
+    for keeps_head in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (card, mut runtime) = reading_change(root, false).await;
+        let ours = tests::numbered(1..=200);
+        git(root, &["commit", "-qam", "ours"]);
+        git(root, &["checkout", "-q", "-b", "topic", "HEAD~1"]);
+        commit(root, &ours.replace("line 120\n", "theirs\n"));
+        git(root, &["checkout", "-q", "main"]);
+        let merge = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["merge", "-q", "topic"])
+            .output()
+            .unwrap();
+        assert!(!merge.status.success(), "the merge conflicts");
+        refresh(&mut runtime, card).await;
+        assert!(runtime.shows_diff());
+        assert_eq!(runtime.diff_basis, DiffBasis::IndexToWorktree);
+        assert!(matches!(
+            runtime.displayed_diff_state(),
+            Some(DiffState::Ready(
+                RenderedDiff::NoText(DiffContent::Unmerged { .. }),
+                _
+            ))
+        ));
+
+        let resolved = if keeps_head {
+            ours
+        } else {
+            ours.replace("line 120\n", "both\n")
+        };
+        std::fs::write(root.join("notes.md"), resolved).unwrap();
+        git(root, &["add", "notes.md"]);
+        refresh(&mut runtime, card).await;
+        assert!(runtime.shows_diff());
+        assert_eq!(runtime.lost_change(), keeps_head);
+        if keeps_head {
+            assert!(runtime.displayed_diff_state().is_none());
+        } else {
+            assert_eq!(runtime.diff_basis, DiffBasis::HeadToIndex);
+            assert!(matches!(
+                runtime.displayed_diff_state(),
+                Some(DiffState::Ready(RenderedDiff::Text { .. }, _))
+            ));
+        }
+    }
 }
 
 #[tokio::test]

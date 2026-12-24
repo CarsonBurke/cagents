@@ -1302,7 +1302,11 @@ impl RepositoryRuntime {
         let Some(path) = self.selected.as_ref().map(|file| file.path.clone()) else {
             return Task::none();
         };
-        let old_path = self.comparison_old_path();
+        // Git names no rename for a change that has left its list.
+        let old_path = match self.departed_change() {
+            Some(departed) => departed.old_path.clone(),
+            None => self.comparison_old_path(),
+        };
         // A discarded untracked file or committed deletion can disappear from
         // the list entirely. Keep its buffer, but remove all obsolete Git facts.
         // The row stays the path that was opened. A link's comparisons follow
@@ -1325,11 +1329,16 @@ impl RepositoryRuntime {
             self.departed = None;
         } else if self
             .departed_change()
-            .is_some_and(|departed| !departed.gone || !subject.changed())
+            .is_some_and(|departed| match departed.search {
+                Search::Running => true,
+                Search::Failed => false,
+                Search::Nothing => !subject.changed(),
+            })
         {
             // Being looked for, or known to be gone.
         } else if self.shows_diff() && self.kept_comparison_is_shown() {
             // The person staged it, and it has been committed since.
+            self.kept_comparison = None;
             self.lose_change(None);
         } else if (self.diff_basis == DiffBasis::HeadToIndex || !subject.staged)
             && let Some(search) = self.find_committed_change(card, old_path)
@@ -1403,9 +1412,7 @@ impl RepositoryRuntime {
         self.retain_displayed_diff();
         let shown = Arc::clone(self.shared_diff_model()?);
         let current = match &self.document {
-            DocumentState::Editable(document)
-                if !document.dirty && self.diff_basis == DiffBasis::IndexToWorktree =>
-            {
+            DocumentState::Editable(document) if !document.dirty => {
                 Some(document.saved_text.clone())
             }
             _ => None,
@@ -1418,7 +1425,7 @@ impl RepositoryRuntime {
             path,
             basis: previous.clone(),
             old_path: old_path.clone(),
-            gone: false,
+            search: Search::Running,
         });
         let (host, git) = (self.host.clone(), Arc::clone(&self.git));
         Some(cosmic::task::future(async move {
@@ -1454,12 +1461,19 @@ impl RepositoryRuntime {
         // Whatever else was read of the file meanwhile, the answer holds.
         if identity.worktree != self.descriptor.worktree
             || self.selected_path() != Some(identity.path.as_path())
-            || self
-                .departed
-                .as_ref()
-                .is_none_or(|departed| departed.gone || departed.path != identity.path)
+            || self.departed.as_ref().is_none_or(|departed| {
+                departed.search != Search::Running || departed.path != identity.path
+            })
             || self.diff_basis != *previous
         {
+            return Task::none();
+        }
+        if result.is_err()
+            && self.shows_diff()
+            && let Some(departed) = &mut self.departed
+        {
+            // That says nothing about the change, so its rows stay.
+            departed.search = Search::Failed;
             return Task::none();
         }
         let old_path = self.departed.take().and_then(|departed| departed.old_path);
@@ -1488,7 +1502,7 @@ impl RepositoryRuntime {
             path,
             basis: self.diff_basis.clone(),
             old_path,
-            gone: true,
+            search: Search::Nothing,
         });
     }
 
@@ -1505,13 +1519,20 @@ impl RepositoryRuntime {
     /// for in the last commit.
     pub(super) fn finds_change(&self) -> bool {
         self.departed_change()
-            .is_some_and(|departed| !departed.gone)
+            .is_some_and(|departed| departed.search != Search::Nothing)
     }
 
     /// Whether the change that was on screen is neither in the worktree nor
     /// committed.
     pub(super) fn lost_change(&self) -> bool {
-        self.departed_change().is_some_and(|departed| departed.gone)
+        self.departed_change()
+            .is_some_and(|departed| departed.search == Search::Nothing)
+    }
+
+    /// Whether Git couldn't be asked where the change on screen went.
+    pub(super) fn search_failed(&self) -> bool {
+        self.departed_change()
+            .is_some_and(|departed| departed.search == Search::Failed)
     }
 
     /// The comparison this pane went over to by itself, while it shows it.
@@ -3979,6 +4000,9 @@ impl RepositoryRuntime {
 
     pub(super) fn can_stage_hunks(&self) -> bool {
         self.hunk_offers().stage.is_some()
+            // Where an agent's staging took the pane, the button under the
+            // pointer would do the opposite of what it did.
+            && self.reviewed_basis() == &self.diff_basis
             && self.hunks_current()
             && self.hunks_withheld().is_none()
             && !self.blocks_navigation()
