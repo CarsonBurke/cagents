@@ -3058,6 +3058,7 @@ pub(super) fn adapter() -> Codex {
         is_child: false,
         child_failure: None,
         outage: None,
+        reroute: None,
         child_buffer: BTreeMap::new(),
         reports: reports::Reports::default(),
         waiting_child_resumes: BTreeMap::new(),
@@ -3849,6 +3850,50 @@ fn provider_warnings_are_readable_advisory_timeline_items() {
             step.events
         );
     }
+}
+
+#[test]
+fn a_rerouted_request_says_which_model_answers_and_why() {
+    let mut adapter = adapter();
+    let started = json!({"method":"turn/started","params":{"threadId":"thread-exact","turn":{"id":"turn","items":[]}}});
+    adapter.receive(started).unwrap();
+    // As `maybe_warn_on_server_model_mismatch` in core/src/session/mod.rs
+    // sends them, one after the other.
+    let rerouted = |turn: &str, reason: &str| json!({"method":"model/rerouted","params":{"threadId":"thread-exact","turnId":turn,"fromModel":"model","toModel":"gpt-other","reason":reason}});
+    let step = adapter
+        .receive(rerouted("turn", "highRiskCyberActivity"))
+        .unwrap();
+    let [Event::Item(row), Event::ActiveModel(Some(active))] = step.events.as_slice() else {
+        panic!("{:?}", step.events)
+    };
+    let said = "OpenAI flagged this request as possible high-risk cyber activity, so gpt-other is answering instead of Model.";
+    assert_eq!(row.role, Role::System);
+    assert!(matches!(&row.content, ItemContent::Text { text, .. } if text == said));
+    assert_eq!(active.id, "gpt-other");
+
+    // The warning's own model names are fixed, so only its advice is kept.
+    let warning = json!({"method":"warning","params":{"threadId":"thread-exact","message":"Your account was flagged for potentially high-risk cyber activity and this request was routed to gpt-5.2 as a fallback. To regain access to gpt-5.3-codex, apply for trusted access: https://example.test/verify or learn more: https://example.test/safety"}});
+    let step = adapter.receive(warning.clone()).unwrap();
+    let [Event::Item(explained)] = step.events.as_slice() else {
+        panic!("{:?}", step.events)
+    };
+    assert_eq!(explained.id, row.id);
+    assert!(matches!(&explained.content, ItemContent::Text { text, .. }
+        if *text == format!("{said}\n\nTo regain access to gpt-5.3-codex, apply for trusted access: https://example.test/verify or learn more: https://example.test/safety")));
+
+    // On its own, the warning is all that is known.
+    let step = adapter.receive(warning).unwrap();
+    assert!(matches!(step.events.as_slice(), [Event::Item(item)]
+        if item.id != row.id
+            && matches!(&item.content, ItemContent::Text { text, .. } if text.contains("gpt-5.2"))));
+
+    // A reason this version doesn't know, for a turn that isn't running.
+    let step = adapter
+        .receive(rerouted("earlier-turn", "somethingNew"))
+        .unwrap();
+    assert!(matches!(step.events.as_slice(), [Event::Item(item)]
+        if matches!(&item.content, ItemContent::Text { text, .. }
+            if text == "OpenAI sent this request to gpt-other instead of Model.")));
 }
 
 #[test]

@@ -30,6 +30,7 @@ mod hooks;
 mod images;
 mod outage;
 mod reports;
+mod reroute;
 pub mod rollout;
 mod session;
 mod terminals;
@@ -824,6 +825,7 @@ fn create_inner(
             is_child: false,
             child_failure: None,
             outage: None,
+            reroute: None,
             child_buffer: BTreeMap::new(),
             reports: reports::Reports::default(),
             waiting_child_resumes: BTreeMap::new(),
@@ -1388,6 +1390,8 @@ struct Codex {
     child_failure: Option<(String, String)>,
     /// The latest outage told of, whose row its next attempt updates.
     outage: Option<outage::Outage>,
+    /// The latest reroute told of, until the warning that explains it comes.
+    reroute: Option<reroute::Reroute>,
     child_buffer: BTreeMap<String, ChildFrameBuffer>,
     /// What this conversation's subagents reported back, for its report rows.
     reports: reports::Reports,

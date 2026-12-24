@@ -2083,6 +2083,7 @@ impl Codex {
                     });
                 }
             }
+            "model/rerouted" => self.rerouted(params, &mut step),
             "hook/started" => self.hook_started(params),
             "hook/completed" => self.hook_completed(params, &mut step)?,
             // Each call its reviewer let through, which its row shows running.
@@ -2106,7 +2107,10 @@ impl Codex {
                         }
                     }
                 }
-                step.events.push(session_notice(message));
+                let notice = self
+                    .explain_reroute(&message)
+                    .unwrap_or_else(|| session_notice(message));
+                step.events.push(notice);
             }
             // The turn's cumulative diff restates the file changes its own
             // items show; only the files none of them edited are its own.

@@ -1472,16 +1472,19 @@ impl Codex {
         let cwd = self.cwd.clone();
         self.call(step, "skills/list", json!({"cwds":[cwd]}), Pending::Skills)
     }
+    /// What the model picker calls the model `id`.
+    pub(super) fn model_label<'a>(&'a self, id: &'a str) -> &'a str {
+        self.models
+            .iter()
+            .find(|model| model.id == id)
+            .map_or(id, |model| model.label.as_str())
+    }
     pub(super) fn active_model_event(&self, step: &mut Step) {
         step.events
             .push(Event::ActiveModel(self.running_model.as_ref().map(|id| {
                 chat::ActiveModel {
                     id: id.clone(),
-                    label: self
-                        .models
-                        .iter()
-                        .find(|model| &model.id == id)
-                        .map_or_else(|| id.clone(), |model| model.label.clone()),
+                    label: self.model_label(id).to_owned(),
                     reasoning: self.running_reasoning.clone(),
                     default_reasoning: self.default_reasoning.get(id).cloned(),
                     aliases: Vec::new(),
