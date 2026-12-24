@@ -2113,6 +2113,7 @@ impl Handle {
         let lost_helper_due = self.settle_lost_helpers(host);
         // From the first pass on, something starts what was cut off.
         crate::host::unfinished::runs_changed(host);
+        let starting = super::now();
         let (queued_failed, deferred) = self.start_queued(host);
         let compaction_due = self.deliver_compactions(host, &limits);
         let continuation_due = self.0.continuations.step(self, host, &limits, super::now());
@@ -2140,6 +2141,7 @@ impl Handle {
             retry,
             lost_helper_due,
             deferred,
+            host.execution().next_reopening(starting),
             compaction_due,
             continuation_due,
             self.deferred_deadline(super::now()),

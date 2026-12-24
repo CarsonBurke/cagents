@@ -259,3 +259,25 @@ fn an_agent_waits_while_something_of_its_dead_helper_still_runs() {
     }
     assert_eq!(provider_order(&work.root), [0, 2]);
 }
+
+/// Its provider can't start at first, as while it is being updated. The same
+/// run goes on once it can.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn an_agent_goes_on_once_its_conversation_can_be_opened() {
+    if isolated_retained() {
+        return;
+    }
+    let mut work = AtWork::new();
+    let refusal = work.root.join("refuse-start-once");
+    std::fs::write(&refusal, "").unwrap();
+    work.courier = Some(mailbox::Courier::start(&work.host).unwrap());
+    work.lose_helper();
+    let ended = settled(&work.host, work.run);
+    assert_eq!(ended.state, State::Succeeded, "{ended:?}");
+    assert!(!refusal.exists(), "its first start is refused");
+    assert_eq!(prompts(&work.root), 3, "it carries on once");
+}
