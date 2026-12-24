@@ -1,4 +1,5 @@
-//! Publishes titles from the current primary chat, even with no open window.
+//! Publishes titles from the current primary chat, or from an agent in a
+//! terminal where a channel holds no chat, even with no open window.
 use super::{apply_title, unavailable, writer};
 use crate::{
     host::{service, state::SharedHost},
@@ -19,6 +20,7 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::host) enum Target {
     Chat(TerminalId),
+    Terminal(TerminalId),
     Channel(ChannelId),
 }
 
@@ -172,6 +174,15 @@ pub(super) fn refresh(host: &SharedHost, target: Target) -> Result<Option<Dorman
             };
             id
         }
+        Target::Terminal(terminal) => {
+            let Some(id) = registry
+                .title_channel_for_terminal(terminal)
+                .map_err(unavailable)?
+            else {
+                return Ok(None);
+            };
+            id
+        }
     };
     let Some(channel) = registry.channel(id).map_err(unavailable)? else {
         return Ok(None);
@@ -186,6 +197,7 @@ pub(super) fn refresh(host: &SharedHost, target: Target) -> Result<Option<Dorman
         return Ok(None);
     };
     let Some(card) = view.primary_chat() else {
+        name_from_terminal(host, &mut registry, &channel, &view, target)?;
         return Ok(None);
     };
     let Some(pane) = view.panes.iter().find(|pane| pane.id == card) else {
@@ -286,6 +298,65 @@ pub(super) fn refresh(host: &SharedHost, target: Target) -> Result<Option<Dorman
         host.announce_model_edit(0, applied.receipt.sequence, &edit, &applied.receipt.effects);
     }
     Ok(None)
+}
+
+/// Names a channel that holds no chat after the first of its terminals whose
+/// agent has a name for its work. Only a name that very terminal's provider
+/// gives its conversation replaces an earlier one: moving panes renames
+/// nothing, nor does a program that rewrites its terminal's title.
+fn name_from_terminal(
+    host: &SharedHost,
+    registry: &mut super::Registry,
+    channel: &crate::workspace_model::ModelChannel,
+    view: &crate::workspace_model::views::View,
+    target: Target,
+) -> Result<(), ProtocolError> {
+    let named = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        view.terminals().find_map(|(card, session)| {
+            let (title, from_provider) = state.terminals.get(&session.id)?.channel_name()?;
+            Some((card, session.id, title, from_provider))
+        })
+    };
+    let Some((card, terminal, title, from_provider)) = named else {
+        return Ok(());
+    };
+    let accepted = if from_provider && target == Target::Terminal(terminal) {
+        channel
+            .title_source
+            .accepts_refresh(&channel.title, Provider)
+    } else {
+        channel.title_source.accepts(&channel.title, Provider)
+    };
+    if !accepted || (channel.title == title && channel.title_source == Provider) {
+        return Ok(());
+    }
+    let edit = ModelEdit::SuggestConversationTitle {
+        id: channel.id,
+        card,
+        expected_revision: view.revision,
+        title,
+        source: Provider,
+    };
+    // The commit checks the view's revision, and with it that the channel
+    // still holds no chat and this terminal.
+    let applied = registry
+        .apply_title_delta(&edit, |_| {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            if state.is_shutting_down() {
+                return Err(super::TitleAdmission(ProtocolError::new(
+                    ProtocolErrorCode::InvalidRequest,
+                    "The daemon is shutting down",
+                    false,
+                )));
+            }
+            Ok::<_, super::TitleAdmission>((state, false))
+        })
+        .map_err(|error| error.0)?;
+    if applied.changed {
+        host.announce_model_edit(0, applied.receipt.sequence, &edit, &applied.receipt.effects);
+    }
+    Ok(())
 }
 
 /// An unnamed channel whose primary conversation is not resident and whose

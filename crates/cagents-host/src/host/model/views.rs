@@ -1912,6 +1912,10 @@ impl<'a> PrimaryConversation<'a> {
     }
 }
 
+fn first_terminal(view: &View) -> Option<crate::model::CardId> {
+    view.terminals().next().map(|(pane, _)| pane)
+}
+
 fn write(db: &Connection, view: &View, recorder: &mut Recorder) -> Result<(), String> {
     let before = read(db, &view.scope)?;
     write_from(db, &before, view, recorder)
@@ -1932,7 +1936,10 @@ pub(super) fn write_from(
         let continued = match (&previous, &current) {
             (Some(previous), Some(current)) => previous.continues_as(current),
             (None, None) => true,
-            _ => false,
+            // A pane switched between chat and terminal goes on with its
+            // conversation, so the name stays.
+            (Some(chat), None) => first_terminal(view) == Some(chat.pane),
+            (None, Some(chat)) => first_terminal(before) == Some(chat.pane),
         };
         if !continued {
             // A new primary conversation starts a new automatic naming choice.

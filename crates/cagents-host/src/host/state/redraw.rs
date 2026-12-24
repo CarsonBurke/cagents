@@ -741,6 +741,14 @@ pub(super) fn record_event_from(
             }
             _ => false,
         };
+        // The title may have come before the agent was recognized.
+        let names_channel = (agent_renamed
+            || provider_changed
+            || matches!(
+                wire_event,
+                WireTerminalEvent::ConversationTitleChanged { .. }
+            ))
+            && record.channel_name().is_some();
         let exit = if let WireTerminalEvent::Exited {
             exit_code, signal, ..
         } = &wire_event
@@ -806,6 +814,11 @@ pub(super) fn record_event_from(
             if let Some(work) = state.services.work() {
                 work.activity_changed(terminal_id);
             }
+        }
+        if names_channel && let Some(titles) = state.services.channel_titles() {
+            titles.offer(crate::host::workspace::titles::Target::Terminal(
+                terminal_id,
+            ));
         }
         // The exact worker's provider can now receive inbox attention, or
         // its departure can leave a single live member of a lineage.
