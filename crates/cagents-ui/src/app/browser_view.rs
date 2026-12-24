@@ -1,6 +1,7 @@
 //! Finding text in a browser pane's page, and zooming it.
 
 use super::*;
+use crate::pdf_viewer::PdfAction;
 
 #[derive(Clone, Debug)]
 pub enum Action {
@@ -83,7 +84,18 @@ impl Cagents {
                 Task::batch([search, self.return_to_find_field(card)])
             }
             Action::Zoom(step) => {
-                // What the pane shows in its page's place isn't zoomed.
+                if let Some((generation, _)) = self.browser_pdf(card) {
+                    let zoom = match step {
+                        0 => PdfAction::FitWidth,
+                        ..0 => PdfAction::ZoomOut,
+                        1.. => PdfAction::ZoomIn,
+                    };
+                    return self.update_browser_document(
+                        card,
+                        browser_document::Action::Viewer(generation, zoom),
+                    );
+                }
+                // What else the pane shows in its page's place isn't zoomed.
                 if self.page_of(card).is_none() {
                     return Task::none();
                 }
