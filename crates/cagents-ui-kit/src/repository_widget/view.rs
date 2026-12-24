@@ -780,11 +780,11 @@ const DIFF_HEADER_ONE_LINE: f32 = 910.0;
 
 /// The comparison whose notes belong beside its controls. Without lines to
 /// show, the pane says it in their place, except in a pull request, where
-/// they can be there for their discussions.
+/// a file that has any keeps them on screen for its discussions.
 fn noted_diff(runtime: &RepositoryRuntime) -> Option<&DiffModel> {
-    runtime
-        .diff_model()
-        .filter(|model| !model.is_empty() || runtime.reviews_pull_request())
+    runtime.diff_model().filter(|model| {
+        !model.is_empty() || (runtime.reviews_pull_request() && model.line_counts != [0; 2])
+    })
 }
 
 /// How many changes in whitespace a comparison leaves out of its counts.
@@ -796,11 +796,9 @@ pub(super) fn hidden_whitespace_note(runtime: &RepositoryRuntime) -> Option<Stri
     }
 }
 
-/// The change of mode of a file without changed lines.
+/// The change of a file's mode, which none of its lines show.
 pub(super) fn mode_note(runtime: &RepositoryRuntime) -> Option<&'static str> {
-    noted_diff(runtime)
-        .filter(|model| model.is_empty())
-        .and_then(mode_change)
+    noted_diff(runtime).and_then(mode_change)
 }
 
 /// The room beside a [`whitespace_note`]'s words.
@@ -3154,36 +3152,60 @@ pub(super) fn diff_surface<'a>(
                     new_label,
                 },
                 _,
-            )) => diff_model_view(card, runtime, model, old_label, new_label, review),
-            Some(DiffState::Ready(RenderedDiff::NoText(content), _)) => {
-                let leading = review.and_then(|review| {
-                    let path = runtime.selected.as_ref()?.path.to_str()?;
-                    review
-                        .has_leading_annotation(path, [0; 2])
-                        .then_some((review, path))
-                });
-                if let Some((review, path)) = leading {
-                    widget::scrollable(
-                        widget::column::with_children([
-                            review
-                                .leading_annotation(path, [0; 2])
-                                .map(move |action| RepositoryAction::Review { card, action }),
-                            no_text_view_height(content, Length::Shrink),
-                        ])
-                        .width(Length::Fill),
-                    )
-                    .height(Length::Fill)
-                    .width(Length::Fill)
-                    .into()
+            )) => {
+                if model.line_counts == [0; 2] {
+                    // An empty file has no line a review could keep on screen.
+                    runtime.diff_page_shown.set(true);
+                    let (title, detail) = same_text_summary(runtime, model, old_label, new_label);
+                    under_discussion(card, runtime, review, |height| {
+                        information_state_height(title, detail, height)
+                    })
                 } else {
-                    no_text_view(content)
+                    diff_model_view(card, runtime, model, old_label, new_label, review)
                 }
+            }
+            Some(DiffState::Ready(RenderedDiff::NoText(content), _)) => {
+                under_discussion(card, runtime, review, |height| {
+                    no_text_view_height(content, height)
+                })
             }
             Some(DiffState::Ready(RenderedDiff::Error(error), _)) => {
                 information_state("Could not compute diff", error.clone())
             }
         },
     }
+}
+
+/// What stands in for the lines of a file that has none, under the discussion
+/// or the open draft about the whole file if there is one. `page` is given the
+/// height it takes.
+fn under_discussion<'a>(
+    card: CardId,
+    runtime: &'a RepositoryRuntime,
+    review: Option<&'a crate::pull_request_review::State>,
+    page: impl FnOnce(Length) -> Element<'a, RepositoryAction>,
+) -> Element<'a, RepositoryAction> {
+    let discussed = review.and_then(|review| {
+        let path = runtime.selected.as_ref()?.path.to_str()?;
+        review
+            .has_leading_annotation(path, [0; 2])
+            .then_some((review, path))
+    });
+    let Some((review, path)) = discussed else {
+        return page(Length::Fill);
+    };
+    widget::scrollable(
+        widget::column::with_children([
+            review
+                .leading_annotation(path, [0; 2])
+                .map(move |action| RepositoryAction::Review { card, action }),
+            page(Length::Shrink),
+        ])
+        .width(Length::Fill),
+    )
+    .height(Length::Fill)
+    .width(Length::Fill)
+    .into()
 }
 
 /// A comparison with no text rows, reported as the fact it is.
@@ -3203,8 +3225,8 @@ fn no_text_view_height(
     information_state_height(title, detail, height)
 }
 
-/// What a comparison with no text rows is, as a heading and the account of
-/// each side that has none, one per line.
+/// What a comparison with no text rows is, as a heading and what each side
+/// is, one per line: a side that is text or missing says what became of it.
 pub fn no_text_summary(content: &DiffContent) -> (String, String) {
     match content {
         DiffContent::Comparison {
@@ -3216,7 +3238,6 @@ pub fn no_text_summary(content: &DiffContent) -> (String, String) {
             format!("No text diff between {old_label} and {new_label}"),
             [(old_label, old), (new_label, new)]
                 .into_iter()
-                .filter(|(_, side)| !side.is_diffable())
                 .map(|(label, side)| format!("{label}: {}", side_detail(side)))
                 .collect::<Vec<_>>()
                 .join("\n"),
@@ -3299,19 +3320,64 @@ fn base_choice_view(
     .into()
 }
 
+/// What became of a file whose text is the same on both sides, as a heading
+/// and a sentence.
+fn same_text_summary(
+    runtime: &RepositoryRuntime,
+    model: &DiffModel,
+    old_label: &str,
+    new_label: &str,
+) -> (&'static str, String) {
+    match model.absent {
+        [true, false] => {
+            return (
+                "Empty file added",
+                format!("The file is empty in {new_label}."),
+            );
+        }
+        [false, true] => {
+            return (
+                "Empty file deleted",
+                format!("The file was empty in {old_label}."),
+            );
+        }
+        _ => {}
+    }
+    let mode = mode_change(model);
+    let Some(source) = runtime.comparison_old_path() else {
+        return (
+            mode.unwrap_or("No content changes"),
+            format!("{old_label} and {new_label} hold identical text."),
+        );
+    };
+    let same = format!("Same text as {}.", source.display());
+    // Committed changes are listed without looking for copies.
+    let renamed = runtime.diff_basis.is_immutable()
+        || runtime.subject_file().is_some_and(|file| {
+            matches!(
+                file.old_path(&runtime.diff_basis),
+                Some(OldPath::Renamed(_))
+            )
+        });
+    match (renamed, mode) {
+        (true, None) => ("Renamed", same),
+        (true, Some(mode)) => ("Renamed", format!("{same} {mode}.")),
+        (false, mode) => (mode.unwrap_or("No content changes"), same),
+    }
+}
+
 /// A comparison without a changed line, which still has something to say when
 /// the reader chose not to see what changed.
 fn no_changes_view<'a>(
     card: CardId,
+    runtime: &RepositoryRuntime,
     model: &DiffModel,
     old_label: &str,
     new_label: &str,
 ) -> Element<'a, RepositoryAction> {
     if model.hidden_whitespace() == 0 {
-        return information_state(
-            mode_change(model).unwrap_or("No content changes"),
-            format!("{old_label} and {new_label} hold identical text."),
-        );
+        let (title, detail) = same_text_summary(runtime, model, old_label, new_label);
+        return information_state(title, detail);
     }
     let (title, detail) = match mode_change(model) {
         Some(mode) => (
@@ -3370,7 +3436,7 @@ pub(super) fn diff_model_view<'a>(
         });
     runtime.diff_page_shown.set(unchanged);
     let rows: Element<'a, RepositoryAction> = if unchanged {
-        no_changes_view(card, model, old_label, new_label)
+        no_changes_view(card, runtime, model, old_label, new_label)
     } else {
         crate::ui_controls::responsive(move |size| {
             // One native two-axis scrollable owns both coordinates. The canvas

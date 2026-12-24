@@ -1353,6 +1353,7 @@ impl Cagents {
                 _ => Some(DiffBasisRefusal::NoComparisons),
             };
             let Some(refusal) = refusal else {
+                self.note_comparison_opener(card, path.as_path(), opener);
                 let show = Message::Repository(RepositoryAction::ApplyDiffBasis { card, basis });
                 return (
                     Task::batch([focus, cosmic::task::message(show)]),
@@ -1379,8 +1380,33 @@ impl Cagents {
                     opener,
                 ),
             };
+        self.note_comparison_opener(card, path.as_path(), opener);
         let open = cosmic::task::message(Message::Repository(open(card)));
         (Task::batch([prepare, open]), Some(card))
+    }
+
+    /// Records in `card` which chat the comparison of `path` it is about to
+    /// show was opened from, for questions about its lines. A file opened
+    /// from `card` itself, as stepping through a review does, is still that
+    /// review, so the chat stays.
+    fn note_comparison_opener(&mut self, card: CardId, path: &Path, opener: Option<CardId>) {
+        let from_chat =
+            opener.filter(|opener| matches!(self.cards.get(opener), Some(CardRuntime::Chat(_))));
+        let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) else {
+            return;
+        };
+        let chat = if opener == Some(card) {
+            // The pane may not show yet what the press before opened.
+            let shown = runtime.selected_path();
+            runtime
+                .opened_from
+                .as_ref()
+                .filter(|(file, _)| file == path || shown == Some(file.as_path()))
+                .map(|(_, chat)| *chat)
+        } else {
+            from_chat
+        };
+        runtime.opened_from = chat.map(|chat| (path.to_owned(), chat));
     }
 }
 

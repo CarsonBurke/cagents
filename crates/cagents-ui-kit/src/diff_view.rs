@@ -1,6 +1,7 @@
 //! Immutable native diff models computed away from the application update thread.
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     hash::{Hash, Hasher},
     ops::Range,
@@ -1954,13 +1955,14 @@ impl<'a> ShapeKey<'a> {
     }
 
     fn native_width(&self, shaper: &mut WorkerShaper, base_font: cosmic::iced::Font) -> f32 {
+        let text = one_line(self.text);
         if self.fonts.len() <= 1 {
             return shaper.shape_plain(
-                self.text,
+                &text,
                 self.fonts.first().map_or(base_font, |(_, font)| *font),
             );
         }
-        shaper.shape_spans(self.text, &self.fonts, base_font)
+        shaper.shape_spans(&text, &self.fonts, base_font)
     }
 }
 
@@ -2781,6 +2783,11 @@ fn build_diff_rows(
     let mut new_cursor = 0usize;
     let mut before_endings = HashMap::<&str, u8>::new();
     let mut after_endings = HashMap::<&str, u8>::new();
+    // Whether every line's ending changed. Ignoring whitespace ignores that.
+    let converted = !ignore_whitespace
+        && common_ending(&before_lines)
+            .zip(common_ending(&after_lines))
+            .is_some_and(|(before, after)| before != after);
     let mut intraline_budget = 4_000_000usize;
     let mut pairing_budget = 1_000_000usize;
     let mut hunks = Vec::new();
@@ -2825,7 +2832,9 @@ fn build_diff_rows(
         }
         for (offset, line) in before_lines[old_start..old_end].iter().enumerate() {
             check_cancelled(cancellation)?;
-            let ending_changed = line.ending_differs(&after_endings);
+            let ending_changed = line.ending_differs(&after_endings)
+                || (converted && line.ending != LineEnding::None)
+                || line.alone_unended(&after_lines);
             let (start, end) = before_ranges[old_start + offset];
             inline_rows.push(InlineDiffRow {
                 old_line: Some((old_start + offset + 1) as u32),
@@ -2841,7 +2850,9 @@ fn build_diff_rows(
         }
         for (offset, line) in after_lines[new_start..new_end].iter().enumerate() {
             check_cancelled(cancellation)?;
-            let ending_changed = line.ending_differs(&before_endings);
+            let ending_changed = line.ending_differs(&before_endings)
+                || (converted && line.ending != LineEnding::None)
+                || line.alone_unended(&before_lines);
             let (start, end) = after_ranges[new_start + offset];
             inline_rows.push(InlineDiffRow {
                 old_line: None,
@@ -3230,6 +3241,23 @@ impl DiffPalette {
     }
 }
 
+/// `text` as the shaper is given it, byte for byte as long. A separator inside
+/// a line, such as a progress bar's carriage return, would start a paragraph
+/// below the row's one line, so a space that doesn't takes its place.
+fn one_line(text: &str) -> Cow<'_, str> {
+    let drawn = |character: char| match character {
+        '\r' | '\u{1c}'..='\u{1e}' => ' ',
+        '\u{85}' => '\u{a0}',
+        '\u{2029}' => '\u{2007}',
+        _ => character,
+    };
+    if text.chars().all(|character| drawn(character) == character) {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.chars().map(drawn).collect())
+    }
+}
+
 /// One diff row's text as drawn: syntax colour corrected to stay readable on
 /// the row's tint, and the words that changed emphasised.
 ///
@@ -3254,6 +3282,9 @@ pub fn styled_line_spans<'a, Link>(
     let emphasis = palette.emphasis(kind);
     let mut spans = line_spans(text, changed, syntax, emphasis);
     for span in &mut spans {
+        if let Cow::Borrowed(text) = span.text {
+            span.text = one_line(text);
+        }
         if let (Some(font), Some(family)) = (&mut span.font, family) {
             font.family = family;
         }
@@ -3764,6 +3795,15 @@ impl DisplayLine<'_> {
             .is_some_and(|endings| endings & !self.ending.bit() != 0)
     }
 
+    /// Whether this line, the last of its file, has no newline although the
+    /// last of `other`, the other file's lines, has one.
+    fn alone_unended(&self, other: &[DisplayLine<'_>]) -> bool {
+        self.ending == LineEnding::None
+            && other
+                .last()
+                .is_some_and(|line| line.ending != LineEnding::None)
+    }
+
     fn changed_text(&self) -> String {
         let [lf, crlf, none] = LINE_ENDING_MARKS;
         let ending = match self.ending {
@@ -3773,6 +3813,16 @@ impl DisplayLine<'_> {
         };
         format!("{} {ending}", self.text)
     }
+}
+
+/// The ending all `lines` have that have one, unless they differ.
+fn common_ending(lines: &[DisplayLine<'_>]) -> Option<LineEnding> {
+    let mut endings = lines
+        .iter()
+        .map(|line| line.ending)
+        .filter(|ending| *ending != LineEnding::None);
+    let first = endings.next()?;
+    endings.all(|ending| ending == first).then_some(first)
 }
 
 pub fn display_line(line: &str) -> DisplayLine<'_> {

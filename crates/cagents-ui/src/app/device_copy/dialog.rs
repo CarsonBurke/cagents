@@ -388,15 +388,14 @@ impl Cagents {
                 .row_spacing(space::S as u16)
                 .into()
         };
-        let mut content = self.device_copies_also_waiting(comparison.id);
-        content.extend([
+        // The title first, which also names the dialog to a screen reader.
+        let mut content = vec![
             widget::column::with_children(header)
                 .spacing(space::XXS)
                 .into(),
-            key.into(),
-            explanation.into(),
-            body,
-        ]);
+        ];
+        content.extend(self.device_copies_also_waiting(comparison.id));
+        content.extend([key.into(), explanation.into(), body]);
         // However short the window, the choices stay in reach and the rest
         // scrolls.
         Some(dialog_ui::scrolling_surface_with_actions(

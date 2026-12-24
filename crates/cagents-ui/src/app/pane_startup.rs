@@ -511,15 +511,8 @@ impl Cagents {
                     // daemon's in-memory receipts.
                     self.terminal_recovery
                         .pending_handoffs
-                        .retain(|_, pending| {
-                            pending
-                                .continuity
-                                .live_proof()
-                                .is_none_or(|stored| stored == proof)
-                        });
-                    self.terminal_recovery
-                        .pending_handoffs
-                        .insert(started.session.id, started.session.clone());
+                        .retain(|_, host| host.as_ref().is_none_or(|stored| *stored == proof));
+                    self.terminal_recovery.owe_handoff(&started.session);
                 }
                 self.terminal_recovery.recovery_attempts.remove(&terminal);
                 self.terminal_recovery

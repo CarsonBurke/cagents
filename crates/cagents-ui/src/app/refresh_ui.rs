@@ -161,6 +161,10 @@ pub(super) struct State {
     pub(super) source_reload: SourceReload,
     pub(super) device_source_poll: source_control_ui::DeviceSourcePoll,
     pub(super) projects: HashMap<ProjectId, CancellationToken>,
+    /// This computer's unreadable projects whose folder is not there, each
+    /// with whether a look for it is out. Nothing else reads them until it is
+    /// back, or until someone presses Try again.
+    pub(super) gone: HashMap<ProjectId, bool>,
     /// The next retry for consumers which have no completion-driven wake.
     /// This is state, rather than a fresh `now + interval` in
     /// `subscription()`, so unrelated messages preserve the timer identity.
@@ -412,6 +416,7 @@ impl ProjectSchedule {
 impl State {
     pub(super) fn forget_project(&mut self, project: ProjectId) {
         self.schedule.forget(project);
+        self.gone.remove(&project);
     }
 
     /// Request a one-shot reconciliation wake. Hooks which run outside the
@@ -507,6 +512,23 @@ pub enum Action {
     /// A pull request link's state stopped holding. Every update relabels
     /// what its time says; this one only makes an idle window have one.
     LabelsLapsed,
+    /// Whether the folder of a project that could not be read is there.
+    RootChecked {
+        project: ProjectId,
+        present: bool,
+    },
+}
+
+/// Looks for the folder an unreadable project is registered by.
+fn root_check_task(project: ProjectId, repository: PathBuf) -> Task<Message> {
+    cosmic::task::future(async move {
+        let present = tokio::task::spawn_blocking(move || {
+            repository_load::missing_root(&repository).is_none()
+        })
+        .await
+        .unwrap_or(true);
+        Message::RefreshUi(Action::RootChecked { project, present })
+    })
 }
 
 /// The exact refresh deadline is the subscription identity, so replacing it
@@ -581,9 +603,11 @@ impl Cagents {
                 self.sidebar_model.project(*id).is_some_and(|project| {
                     // The selected row is also the recovery path for an
                     // unreadable checkout.  It must remain eligible after a
-                    // mount or device reconnects.
+                    // mount or device reconnects.  One whose folder is gone
+                    // is read once that is back.
                     project.kind == ProjectKind::Git && self.github_project_polling_ready(*id)
                 }) && !self.project_elsewhere(*id)
+                    && !self.refresh_ui.gone.contains_key(id)
             }),
             self.sidebar_model
                 .projects
@@ -810,6 +834,7 @@ impl Cagents {
     /// this set once their handoff has settled.
     fn reconciliation_refresh_needed(&self) -> bool {
         self.document_tone.is_stale()
+            || !self.refresh_ui.gone.is_empty()
             || !self.terminal_recovery.pending_handoffs.is_empty()
             || self.shared_views.blocked.iter().any(|scope| {
                 !self
@@ -831,7 +856,68 @@ impl Cagents {
                     .sidebar_model
                     .source_control
                     .as_ref()
-                    .is_some_and(|source| !source.busy()))
+                    .is_some_and(|source| self.source_control_reloads(source)))
+    }
+
+    /// Whether the Changes panel keeps itself current by reading again: not
+    /// while it is at work, nor while its project's folder is gone.
+    fn source_control_reloads(&self, source: &sidebar::SourceControlModel) -> bool {
+        !source.busy() && !self.refresh_ui.gone.contains_key(&source.key.project_id)
+    }
+
+    /// Looks whether a project whose read just failed is one whose folder is
+    /// gone, which then comes back by itself.
+    pub(super) fn look_for_unread_project(&self, project: ProjectId) -> Task<Message> {
+        if crate::device::is_remote() || self.project_elsewhere(project) {
+            return Task::none();
+        }
+        self.sidebar_model
+            .project(project)
+            .map_or_else(Task::none, |row| {
+                root_check_task(project, row.repository.clone())
+            })
+    }
+
+    /// Looks for the folder of every project known to have lost its own.
+    fn look_for_gone_projects(&mut self) -> Task<Message> {
+        let model = &self.sidebar_model;
+        let mut looks = Vec::new();
+        self.refresh_ui.gone.retain(|&id, looking| {
+            let Some(row) = model
+                .project(id)
+                .filter(|project| project.unreachable.is_some())
+            else {
+                return false;
+            };
+            if !std::mem::replace(looking, true) {
+                looks.push(root_check_task(id, row.repository.clone()));
+            }
+            true
+        });
+        Task::batch(looks)
+    }
+
+    fn project_root_checked(&mut self, project: ProjectId, present: bool) -> Task<Message> {
+        let was_gone = self.refresh_ui.gone.remove(&project).is_some();
+        // A read under way, or one that has succeeded since, settles it.
+        let Some(row) = self
+            .sidebar_model
+            .project(project)
+            .filter(|row| row.unreachable.is_some() && !row.reloading)
+        else {
+            return Task::none();
+        };
+        if !present {
+            self.refresh_ui.gone.insert(project, false);
+            return Task::none();
+        }
+        if !was_gone {
+            // The folder was there all along, so the read failed for a reason
+            // that reading it again at once would only meet again.
+            return Task::none();
+        }
+        let (repository, kind) = (row.repository.clone(), row.kind);
+        self.project_load_task(repository, Some(project), false, Some(kind))
     }
 
     pub(super) fn sync_refresh_reconciliation_deadline(&mut self) {
@@ -921,7 +1007,11 @@ impl Cagents {
             return None;
         }
         let selected = sidebar::selected_project(&self.sidebar_model, &self.sidebar_state)
-            .filter(|project| remote || project.kind == ProjectKind::Git)
+            .filter(|project| {
+                remote
+                    || (project.kind == ProjectKind::Git
+                        && !self.refresh_ui.gone.contains_key(&project.id))
+            })
             .map(|project| project.id);
         let project_deadline = |project: &SidebarProject, interval| {
             let due = self
@@ -985,6 +1075,7 @@ impl Cagents {
                 .probe_lost_projects(Instant::now())
                 .unwrap_or_else(Task::none),
             Action::LabelsLapsed => Task::none(),
+            Action::RootChecked { project, present } => self.project_root_checked(project, present),
         }
     }
 
@@ -1273,6 +1364,7 @@ impl Cagents {
         }
         let now = Instant::now();
         let mut tasks = vec![self.retry_shared_checkouts(now, regained_focus)];
+        tasks.push(self.look_for_gone_projects());
         tasks.push(self.git_fallback_tick());
         tasks.push(self.commit_terminal_handoffs());
         for (&card, runtime) in &mut self.cards {
@@ -1288,7 +1380,7 @@ impl Cagents {
                 .sidebar_model
                 .source_control
                 .as_ref()
-                .filter(|source| !source.busy())
+                .filter(|source| self.source_control_reloads(source))
                 .map(|source| source.key.clone())
         {
             tasks.push(self.reload_source_control(&key));
@@ -1378,6 +1470,7 @@ impl Cagents {
         }
         self.refresh_ui.schedule.started(project_id, Instant::now());
         self.refresh_ui.git.forget(project_id);
+        self.refresh_ui.gone.remove(&project_id);
         let cancellation = CancellationToken::default();
         if let Some(previous) = self
             .refresh_ui
@@ -1542,9 +1635,7 @@ mod tests {
             CardKind::Terminal(terminal) => terminal,
             _ => unreachable!("test terminal card has a terminal session"),
         };
-        app.terminal_recovery
-            .pending_handoffs
-            .insert(terminal.id, terminal);
+        app.terminal_recovery.owe_handoff(&terminal);
         app.sync_refresh_reconciliation_deadline();
         assert_ne!(app.refresh_subscription().units(), 0);
     }
@@ -2108,6 +2199,80 @@ mod tests {
             Some(project)
         );
         assert_eq!(app.project_refresh_deadline(now, false), Some(now));
+    }
+
+    /// A project whose folder is gone, whether it went or was missing at the
+    /// start, is only looked for, and is read once the folder is back (#1114).
+    #[test]
+    fn a_gone_project_is_read_again_once_its_folder_returns() {
+        let directory = tempfile::tempdir().unwrap();
+        let repository = directory.path().join("repo");
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.refresh_ui.focused = true;
+        let project = ProjectId::new();
+        let mut row = SidebarProject::new(
+            project,
+            RepositoryId::new(),
+            "Moved".into(),
+            repository.clone(),
+            Vec::new(),
+            Vec::new(),
+        );
+        row.unreachable = Some("No folder found".into());
+        app.sidebar_model.projects.push(row);
+        let deliver = |app: &mut Cagents, look: Task<Message>| {
+            let Message::RefreshUi(action) = super::super::tests::task_app_message(look) else {
+                panic!("expected a look for the folder");
+            };
+            drop(app.update_refresh(action));
+        };
+
+        let look = app.look_for_unread_project(project);
+        deliver(&mut app, look);
+        assert!(app.refresh_ui.gone.contains_key(&project));
+        assert!(app.reconciliation_refresh_needed(), "no tick looks for it");
+        let now = Instant::now();
+        assert_eq!(app.next_github_project(Some(project), true, now), None);
+
+        // One look at a time, and a folder still missing starts no read.
+        let look = app.look_for_gone_projects();
+        assert_eq!(app.look_for_gone_projects().units(), 0);
+        deliver(&mut app, look);
+        assert!(app.refresh_ui.gone.contains_key(&project));
+        assert!(!app.sidebar_model.project(project).unwrap().reloading);
+
+        std::fs::create_dir(&repository).unwrap();
+        let look = app.look_for_gone_projects();
+        deliver(&mut app, look);
+        assert!(app.refresh_ui.gone.is_empty());
+        assert!(app.sidebar_model.project(project).unwrap().reloading);
+        assert!(app.repository_load.generations.contains_key(&project));
+    }
+
+    /// A folder that is there and could not be read waits for Try again, as
+    /// it did, rather than being read over and over.
+    #[test]
+    fn an_unreadable_project_whose_folder_is_there_is_not_taken_for_gone() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let project = ProjectId::new();
+        let mut row = SidebarProject::new(
+            project,
+            RepositoryId::new(),
+            "Broken".into(),
+            directory.path().to_path_buf(),
+            Vec::new(),
+            Vec::new(),
+        );
+        row.unreachable = Some("Could not read Git metadata".into());
+        app.sidebar_model.projects.push(row);
+        let look = app.look_for_unread_project(project);
+        let Message::RefreshUi(action) = super::super::tests::task_app_message(look) else {
+            panic!("expected a look for the folder");
+        };
+        drop(app.update_refresh(action));
+        assert!(app.refresh_ui.gone.is_empty());
+        assert!(!app.sidebar_model.project(project).unwrap().reloading);
     }
 
     #[test]
