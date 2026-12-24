@@ -476,11 +476,8 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
                 return Err("The historical agent changed before its retirement".into());
             }
             drop(store);
+            super::super::chat::let_go_of_lost(host, source);
             drop(reservation);
-            // One held for its helper to answer owes nothing any more.
-            host.lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .settle_native_adoption(source.id);
             announce(host, &registry);
             return Ok(if keep_history {
                 Reconciliation::Idle

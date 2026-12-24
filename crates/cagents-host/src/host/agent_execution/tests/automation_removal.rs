@@ -266,14 +266,15 @@ fn removal_retires_only_completed_missing_providers_from_a_proven_previous_boot(
     }
 }
 
-/// A daemon killed together with the helpers of its agents leaves no word of
-/// how they ended. What the helpers left tells, and until it does the agent
-/// is kept.
-#[test]
-fn an_agent_lost_with_its_helper_is_released_once_nothing_of_it_runs() {
-    if isolated("host::agent_execution::tests::automation_removal::an_agent_lost_with_its_helper_is_released_once_nothing_of_it_runs").is_some() {
-        return;
-    }
+/// An automation's agent whose run ended in `state` when a daemon was killed
+/// together with its helper, which still runs until `helper` is ended.
+struct Lost {
+    host: SharedHost,
+    run: Run,
+    helper: std::process::Child,
+}
+
+fn lost_with_its_helper(state: State) -> Lost {
     use crate::daemon::holder_registry::{Kind, Process, Record};
     let (host, request, _path) = fixture();
     let automation = automation_fixture(&host, &request);
@@ -301,7 +302,7 @@ fn an_agent_lost_with_its_helper_is_released_once_nothing_of_it_runs() {
         terminal: None,
         owned_codex_listener: None,
     };
-    let mut helper = std::process::Command::new("sleep")
+    let helper = std::process::Command::new("sleep")
         .arg("600")
         .spawn()
         .unwrap();
@@ -334,30 +335,62 @@ fn an_agent_lost_with_its_helper_is_released_once_nothing_of_it_runs() {
                 accepted.run.id,
                 accepted.run.revision,
                 Update::Finished {
-                    state: State::Failed,
+                    state,
                     result: Default::default(),
                 },
                 200,
             )
             .unwrap()
     };
-    let release = || reconcile_agent_run_under_control(&host, &run, AutomationRelease::Fresh);
-    let refused = release();
-    helper.kill().unwrap();
-    helper.wait().unwrap();
-    assert!(refused.is_err(), "its helper still ran: {refused:?}");
-    assert!(host.lock().unwrap().chat_spawning.is_empty());
-    assert!(
-        !store
-            .lock()
-            .unwrap()
-            .agent_process_ended(accepted.agent.id)
-            .unwrap()
-    );
+    Lost { host, run, helper }
+}
 
-    assert_eq!(release().unwrap(), Reconciliation::Idle);
+impl Lost {
+    fn end_helper(&mut self) {
+        self.helper.kill().unwrap();
+        self.helper.wait().unwrap();
+    }
+}
+
+/// A daemon killed together with the helpers of its agents leaves no word of
+/// how they ended. What the helpers left tells, and until it does the agent
+/// is kept.
+#[test]
+fn an_agent_lost_with_its_helper_is_released_once_nothing_of_it_runs() {
+    if isolated("host::agent_execution::tests::automation_removal::an_agent_lost_with_its_helper_is_released_once_nothing_of_it_runs").is_some() {
+        return;
+    }
+    let mut lost = lost_with_its_helper(State::Failed);
+    let agent = lost.run.agent;
+    let store = registry(&lost.host).unwrap();
+    let release = |lost: &Lost| {
+        reconcile_agent_run_under_control(&lost.host, &lost.run, AutomationRelease::Fresh)
+    };
+    let refused = release(&lost);
+    lost.end_helper();
+    assert!(refused.is_err(), "its helper still ran: {refused:?}");
+    assert!(lost.host.lock().unwrap().chat_spawning.is_empty());
+    assert!(!store.lock().unwrap().agent_process_ended(agent).unwrap());
+
+    assert_eq!(release(&lost).unwrap(), Reconciliation::Idle);
     let store = store.lock().unwrap();
-    assert!(store.agent_process_ended(accepted.agent.id).unwrap());
-    assert!(!store.agent(accepted.agent.id).unwrap().closed);
-    assert!(host.lock().unwrap().chat_spawning.is_empty());
+    assert!(store.agent_process_ended(agent).unwrap());
+    assert!(!store.agent(agent).unwrap().closed);
+    assert!(lost.host.lock().unwrap().chat_spawning.is_empty());
+}
+
+/// One cut off mid-work is closed instead, by an automation that goes on
+/// after that.
+#[test]
+fn an_interrupted_agent_lost_with_its_helper_is_closed() {
+    if isolated("host::agent_execution::tests::automation_removal::an_interrupted_agent_lost_with_its_helper_is_closed").is_some() {
+        return;
+    }
+    let mut lost = lost_with_its_helper(State::Interrupted);
+    lost.end_helper();
+    let store = registry(&lost.host).unwrap();
+    let origin = store.lock().unwrap().agent(lost.run.agent).unwrap().origin;
+    let closed = close_owned(&lost.host, &origin, lost.run.agent, None).unwrap();
+    assert!(closed.closed);
+    assert!(lost.host.lock().unwrap().chat_spawning.is_empty());
 }

@@ -786,9 +786,8 @@ impl Registry {
         Ok(true)
     }
 
-    /// Ends the held `run` as the usage limit stopped it, or as cancelled where
-    /// the person put its agent away. False where it ended, or went on,
-    /// meanwhile.
+    /// Ends the held `run` as the usage limit stopped it, or saying that the
+    /// person put its agent away. False where it ended, or went on, meanwhile.
     pub(in crate::host) fn give_up_held_run(
         &mut self,
         run: RunId,
@@ -809,16 +808,16 @@ impl Registry {
             _ => put_away,
         };
         let revision = super::read_agent_run(&tx, run)?.revision;
-        let (state, settler) = match put_away {
-            Some(_) => (State::Cancelled, Settler::PutAway),
-            None => (State::Failed, Settler::Daemon),
+        let settler = match put_away {
+            Some(_) => Settler::PutAway,
+            None => Settler::Daemon,
         };
         advance_agent_run_in(
             &tx,
             run,
             revision,
             Update::Finished {
-                state,
+                state: State::Failed,
                 result: ResultSummary {
                     diagnostic: put_away.map(Into::into),
                     ..Default::default()
