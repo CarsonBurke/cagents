@@ -412,7 +412,7 @@ impl Draft {
             .push(crate::design::caption(permission_effect(
                 provider,
                 optional(&self.permission).as_deref(),
-                self.stewards() || self.runs_on_merges(),
+                while_asking(self.stewards(), self.runs_on_merges()),
             )))
             .into()
     }

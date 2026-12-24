@@ -1299,7 +1299,7 @@ entered runs next, in its timezone and, if that differs, in yours.
 
 **Permissions** lists what the chosen agent can be allowed, and says what
 becomes of a run that has to ask: nobody may be there, so it stops until you
-answer it, and later runs are skipped until then. Changing the agent sets it
+answer it, and later scheduled runs are skipped until then. Changing the agent sets it
 back to that agent's default.
 
 **Show more settings** has the agent, its account, model and effort, the name, how runs are started and shown, and a command to run
@@ -1687,10 +1687,14 @@ automation for one project takes that project's items before one for every
 project does, and each run uses an account as the automation's other runs would.
 An item's row shows whether it is queued, running, finished, failed or needs you:
 because its run asks something, or was cut off and may have left work half done.
-A run that waits for your answer keeps its place, so with one **At once** the
-next item waits too. Answer it in its chat, or with `cagents agent requests` and
-`cagents agent answer`. While an item waits you can move it or take it off the
-queue; while an agent works on it, stop its run first. The queue is kept when cagents restarts, and no item is
+A run that waits for your answer doesn't count towards **At once**, so one
+question doesn't hold up the items after it; an automation still has at most 8
+runs open. Answer the question in its chat, or with `cagents agent requests` and
+`cagents agent answer`. An item also waits while another agent is working in its
+worktree, or needs you there. A row that waits for more than its turn says
+**held up**, or **no automation on**, and hovering over it says why. While an
+item waits you can move it or take it off the queue; while an agent works on it,
+choose **Stop its run** first. The queue is kept when cagents restarts, and no item is
 given to two runs. An item whose pull request merged or closed before its turn is
 marked finished without a run. Finished items stay listed for 30 days.
 
@@ -2242,7 +2246,8 @@ removed but not taken back.
 
 **Stop** also takes back everything waiting, so nothing you wrote before it
 starts work by itself: the messages return to the composer in the order you
-wrote them, above anything typed since, with their attachments. What you write
+wrote them, above anything typed since, with their attachments. A message that
+reads **Sent** is already with the agent and can't be taken back. What you write
 after pressing it goes once the turn has stopped: the composer then says **Send
 once it has stopped**. When the turn is stopped from another window, your phone
 or the command line, the messages stay in the queue. They read **Waits for you

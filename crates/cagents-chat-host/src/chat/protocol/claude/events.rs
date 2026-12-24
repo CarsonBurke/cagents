@@ -1649,8 +1649,13 @@ impl Claude {
                     step.events.push(self.queue_listing());
                     self.settle_send_now(&mut step);
                 }
-                step.events
-                    .push(self.progress(format!("Claude command {}", required(&frame, "state")?)));
+                // A message's own progress says nothing of what the turn does.
+                let status = if self.activity.is_busy() {
+                    self.progress(WORKING)
+                } else {
+                    self.activity.status("Claude turn complete")
+                };
+                step.events.push(status);
             }
             "tool_progress" => {
                 if !child && self.matches_turn_command(&frame) {

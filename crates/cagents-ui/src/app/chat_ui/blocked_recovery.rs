@@ -1032,10 +1032,10 @@ impl Cagents {
                 },
             );
         } else {
-            self.status = Some(TransientNotice::warning(
-                Raised::Asked,
+            self.say_in_chat(
+                target.card,
                 "The shared chat couldn't be replaced. Try starting a new one again.",
-            ));
+            );
         }
         Task::none()
     }

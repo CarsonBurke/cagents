@@ -83,7 +83,10 @@ pub(super) fn launch_description<'a>(
                 permission_effect(
                     agent.provider,
                     agent.permission_mode.as_deref(),
-                    definition.when.schedule().is_none(),
+                    while_asking(
+                        definition.when.stewards(),
+                        matches!(definition.when, When::PullRequestMerged { .. }),
+                    ),
                 )
             }
         ),
@@ -118,10 +121,22 @@ pub fn permission_label(provider: Provider, mode: Option<&str>) -> &str {
     })
 }
 
+/// What becomes of the work after a run that waits for an answer: what the
+/// steward queue holds goes to other runs, a merge waits, and a scheduled run
+/// is skipped.
+pub(super) fn while_asking(stewards: bool, merges: bool) -> &'static str {
+    if stewards {
+        "while other items go on"
+    } else if merges {
+        "and later merges wait until then"
+    } else {
+        "and later runs are skipped until then"
+    }
+}
+
 /// What a run whose agent has `mode` may do with nobody there, and what
-/// becomes of it when it has to ask. `waits` when what would start the next
-/// run waits for this one, rather than being skipped.
-pub(super) fn permission_effect(provider: Provider, mode: Option<&str>, waits: bool) -> String {
+/// becomes of it when it has to ask, and `meanwhile` of the runs after it.
+pub(super) fn permission_effect(provider: Provider, mode: Option<&str>, meanwhile: &str) -> String {
     let allows = match mode {
         None => format!("What {}'s own settings allow", provider.label()),
         Some(mode) => permission_mode::description(provider, mode).to_owned(),
@@ -131,14 +146,8 @@ pub(super) fn permission_effect(provider: Provider, mode: Option<&str>, waits: b
     });
     if never_asks {
         format!("{allows}. A run never stops to ask you.")
-    } else if waits {
-        format!(
-            "{allows}. A run that has to ask stops until you answer it, and what comes next waits."
-        )
     } else {
-        format!(
-            "{allows}. A run that has to ask stops until you answer it, and later runs are skipped until then."
-        )
+        format!("{allows}. A run that has to ask stops until you answer it, {meanwhile}.")
     }
 }
 

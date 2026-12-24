@@ -418,6 +418,10 @@ impl Cagents {
         if let Some(automation) = self.automation_ui.take_opened() {
             self.acknowledge_automation_pauses(automation);
         }
+        let listed = self.automation_ui.take_listed_runs();
+        if !listed.is_empty() {
+            self.acknowledge_listed_failures(&listed);
+        }
         match effect {
             None if self.automation_ui.question().is_some()
                 && self.automation_ui.question() != was_asking =>

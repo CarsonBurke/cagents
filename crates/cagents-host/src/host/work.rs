@@ -2760,6 +2760,10 @@ impl Scanner {
         if working || sessions != self.sessions {
             handle.0.publisher.notify();
         }
+        if sessions != self.sessions {
+            // Work of the steward queue may wait for an agent to finish.
+            super::automations::merges::wake(host);
+        }
         self.sessions = sessions;
         self.stamped
             .retain(|_, stamped| stamped.elapsed() < SESSION_STAMP);
