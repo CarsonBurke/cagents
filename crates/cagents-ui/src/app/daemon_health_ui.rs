@@ -1855,12 +1855,12 @@ mod tests {
         review.background_subagents = Some(0);
         assert_eq!(
             device_stops("build-host", &review),
-            "1 terminal or conversation running on build-host will stop."
+            "1 chat or terminal running on build-host will close."
         );
         review.sessions = Some(0);
         assert_eq!(
             device_stops("build-host", &review),
-            "No terminal or conversation is running on build-host."
+            "No chat or terminal is running on build-host."
         );
     }
 
