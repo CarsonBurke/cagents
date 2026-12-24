@@ -708,4 +708,4 @@ thread that Codex had archived, run `codex unarchive THREAD-ID` on the owning
 device with `CODEX_HOME` set to the target account's home, then resume it.
 
 To put an archived home back on the account list, choose **Restore** under
-**Archived** or use `cagents account restore`, then sign in to it again.
+**Archived** in the Accounts pane, then sign in to it again.

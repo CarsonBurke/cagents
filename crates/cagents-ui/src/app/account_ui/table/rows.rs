@@ -1381,13 +1381,13 @@ fn saved_chats<'a>(state: &'a State, account: &'a AccountState) -> Element<'a, M
         format!("{count} saved chats")
     };
     let choices: Vec<_> = state.copy_targets(account).collect();
-    if choices.is_empty() {
+    let chosen = state.table.confirm_copy_to.as_ref();
+    if choices.is_empty() && chosen.is_none() {
         return caption(format!(
             "Its {chats} {} with it, and can't go on until you restore it.",
             if count == 1 { "stays" } else { "stay" }
         ));
     }
-    let chosen = state.table.confirm_copy_to.as_ref();
     let choice = |label: String, target: Option<AccountId>| -> Element<'a, Message> {
         let press = Message::AccountUi(Action::RemoveCopyTo(target.clone()));
         let mark = if chosen == target.as_ref() {
@@ -1421,9 +1421,13 @@ fn saved_chats<'a>(state: &'a State, account: &'a AccountState) -> Element<'a, M
     }));
     if let Some(target) = choices.iter().find(|target| Some(&target.id) == chosen) {
         rows.push(caption(format!(
-            "Close the chats and terminals that use {} first.",
+            "Close the chats and terminals that use {} first, plain shells too.",
             state.referred_name(target)
         )));
+    } else if chosen.is_some() {
+        rows.push(caption(
+            "The account you chose is gone. Choose again.".into(),
+        ));
     }
     widget::column::with_children(rows)
         .spacing(space::XXS)

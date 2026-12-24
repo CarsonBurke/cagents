@@ -171,6 +171,11 @@ impl Inventory {
     /// Prepares copies of every transcript for `target`. One that already has
     /// all of a conversation, and maybe went on with it, keeps its own.
     pub(crate) fn stage_to(&self, target: &Self) -> Result<Vec<Staged>, String> {
+        fn uncopied(error: impl std::fmt::Display) -> String {
+            format!(
+                "{error}. No chat was copied. Choose another account, or leave the chats with this one."
+            )
+        }
         if self.provider != target.provider
             || self.home.path().starts_with(target.home.path())
             || target.home.path().starts_with(self.home.path())
@@ -178,14 +183,14 @@ impl Inventory {
             return Err("Choose a distinct account home for the same provider".into());
         }
         if self.provider == Provider::Codex {
-            self.validate_codex_transfer(target)?;
+            self.validate_codex_transfer(target).map_err(uncopied)?;
         }
         let mut cleaned = BTreeSet::new();
         self.transcripts
             .iter()
             .map(|(key, transcript)| {
-                let relative = transcript.path(key.1)?;
-                let target_relative = target.destination(key, relative)?;
+                let relative = transcript.path(key.1).map_err(uncopied)?;
+                let target_relative = target.destination(key, relative).map_err(uncopied)?;
                 let source = self.home.path().join(relative);
                 let destination = target.home.path().join(target_relative);
                 let clean = destination
@@ -219,7 +224,9 @@ impl Inventory {
                     )
                 }
                 .map_err(|error| {
-                    format!("Could not prepare a transcript on the target account: {error}. No chat was copied. Choose another account, or leave the chats with this one.")
+                    uncopied(format_args!(
+                        "Could not prepare a transcript on the target account: {error}"
+                    ))
                 })
             })
             .collect()
