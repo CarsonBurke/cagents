@@ -673,7 +673,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 .collect::<Result<Vec<_>, _>>()
         };
         let (mut open, history) = (page("open")?, page("history")?);
-        self.list_failing_checks(repository, &mut open, cancellation);
+        self.list_failing_checks(repository, &mut open, REFRESH_CHECKS_WAIT, cancellation);
         Ok((open, history))
     }
 }

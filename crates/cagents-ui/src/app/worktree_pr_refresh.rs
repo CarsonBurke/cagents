@@ -343,6 +343,7 @@ pub(super) fn attached_worktree_pull_requests(
             crate::github::BranchPullRequest::Found(pr) => Some(pr.as_mut()),
             _ => None,
         }),
+        crate::github::REFRESH_CHECKS_WAIT,
         cancellation,
     );
     let read = reading.finish();

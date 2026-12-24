@@ -3163,8 +3163,11 @@ For GraphQL snapshots, the aggregate check state covers all contexts;
 `checks_complete=false` means the displayed context list stops at 100.
 A cancelled check that a later run of the same workflow, event and name
 replaced is left out. GitHub's own aggregate stays `FAILURE` over it, so when
-the list is complete `checks_state` says what the remaining checks come to;
-`mergeStateStatus` is GitHub's own and can still say `UNSTABLE`.
+the list is complete `checks_state` says what the remaining checks come to.
+If they all passed it is `SUCCESS` only while `mergeStateStatus` is `CLEAN`,
+`HAS_HOOKS` or `UNSTABLE`; otherwise a required check may never have reported,
+and it is `PENDING`. `mergeStateStatus` is GitHub's own and can still say
+`UNSTABLE`.
 Passing checks are counted in `checks_passed` rather than listed: `checks`
 holds only the contexts that are running or have not passed, each with its
 name, state and link (`detailsUrl`, or `targetUrl` and `description`), and

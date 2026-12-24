@@ -1000,7 +1000,7 @@ fn parse(data: &serde_json::Value, key: &PullRequestKey) -> Result<Snapshot, Sta
             .ok_or_else(|| {
                 StatusError::Message("GitHub returned no check pagination state".into())
             })?;
-        let (state, checks) = without_replaced(state, checks, !more, &pull_request.url);
+        let (state, checks) = without_replaced(state, checks, !more, &pull_request);
         (Some(state), checks, !more)
     };
     Ok(Snapshot {
@@ -1017,22 +1017,26 @@ fn parse(data: &serde_json::Value, key: &PullRequestKey) -> Result<Snapshot, Sta
 
 /// The aggregate and contexts of a check rollup, less each cancelled check a
 /// later run replaced. GitHub's aggregate stays FAILURE over those, so once
-/// they are gone a `complete` list says what the rest come to.
+/// they are gone a `complete` list says what the rest come to. It also hides
+/// a required check that has yet to report, which leaves them pending unless
+/// GitHub's merge state rules that out.
 fn without_replaced(
     state: &str,
     checks: &[serde_json::Value],
     complete: bool,
-    link: &Url,
+    pull_request: &PullRequestStatus,
 ) -> (String, Vec<serde_json::Value>) {
     let kept = checks
         .iter()
-        .zip(crate::github::replaced_contexts(checks, link))
+        .zip(crate::github::replaced_contexts(checks, &pull_request.url))
         .filter(|(_, replaced)| !replaced)
         .map(|(check, _)| reported_check(check.clone()))
         .collect::<Vec<_>>();
     let state = if state != "FAILURE" || !complete || kept.len() == checks.len() {
         state
-    } else if kept.iter().all(check_passed) {
+    } else if kept.iter().all(check_passed)
+        && crate::github::required_checks_reported(pull_request.merge_state_status.as_deref())
+    {
         "SUCCESS"
     } else if kept
         .iter()
@@ -2315,7 +2319,17 @@ mod tests {
     /// The report's aggregate and named checks for `contexts` GitHub sums up
     /// as FAILURE.
     fn failing_rollup(contexts: &[serde_json::Value], more: bool) -> (Option<String>, Vec<String>) {
+        failing_rollup_merging("UNSTABLE", contexts, more)
+    }
+
+    /// As [`failing_rollup`], for a pull request in `merge_state`.
+    fn failing_rollup_merging(
+        merge_state: &str,
+        contexts: &[serde_json::Value],
+        more: bool,
+    ) -> (Option<String>, Vec<String>) {
         let mut value = data();
+        value["repository"]["pullRequest"]["mergeStateStatus"] = merge_state.into();
         value["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]["statusCheckRollup"] = serde_json::json!({
             "state":"FAILURE","contexts":{"nodes":contexts,"pageInfo":{"hasNextPage":more,"endCursor":null}}});
         let snapshot = parse(&value, &key()).unwrap();
@@ -2360,6 +2374,17 @@ mod tests {
             assert_eq!(
                 failing_rollup(&[cancelled.clone(), later], false),
                 (Some(state.into()), vec![name.into()])
+            );
+        }
+        // A required check that never reported may be behind these.
+        for merge_state in ["BLOCKED", "UNKNOWN"] {
+            let checks = [
+                cancelled.clone(),
+                ci_run("test", Some("SUCCESS"), "pull_request", 5),
+            ];
+            assert_eq!(
+                failing_rollup_merging(merge_state, &checks, false),
+                (Some("PENDING".into()), vec!["test SUCCESS".into()])
             );
         }
         // One for another event stands for itself.

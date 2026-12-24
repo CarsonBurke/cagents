@@ -5,32 +5,26 @@
 //! Only the checks themselves tell that from a failure, so the open rows
 //! GitHub calls failing have theirs listed in a short read of their own.
 use super::*;
-use crate::work::CheckOutcome;
 
-/// How long a listing waits for these checks, however many requests they take
-/// and however long those wait for their turn.
-const WAIT: Duration = Duration::from_secs(5);
+/// How long a page or search someone is waiting to see waits for these
+/// checks, however many requests they take and however long those wait for
+/// their turn. Past it the page shows what GitHub calls them.
+pub const BROWSING_CHECKS_WAIT: Duration = Duration::from_secs(1);
+/// As [`BROWSING_CHECKS_WAIT`], for a refresh in the background.
+pub const REFRESH_CHECKS_WAIT: Duration = Duration::from_secs(3);
 /// Rows read for one listing, two requests' worth. The rest stay failing.
 const ROWS: usize = 2 * PULL_REQUEST_CHECKS_BATCH;
 
 impl<E: ProcessExecutor> GitHubService<E> {
     /// Lists the checks of each open pull request here that GitHub only calls
-    /// failing. One whose checks can't be read in time, or don't account for
-    /// what GitHub says, stays as it was, so this never fails what it is for.
+    /// failing. One whose checks can't be read within `wait`, or don't account
+    /// for what GitHub says, stays as it was, so this never fails what it is
+    /// for.
     pub fn list_failing_checks<'a>(
         &self,
         repository: &GitHubRepoKey,
         pull_requests: impl IntoIterator<Item = &'a mut PullRequest>,
-        cancellation: &CancellationToken,
-    ) {
-        self.list_failing_checks_within(WAIT, repository, pull_requests, cancellation);
-    }
-
-    fn list_failing_checks_within<'a>(
-        &self,
         wait: Duration,
-        repository: &GitHubRepoKey,
-        pull_requests: impl IntoIterator<Item = &'a mut PullRequest>,
         cancellation: &CancellationToken,
     ) {
         let rows = pull_requests
@@ -58,6 +52,8 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 row.status_check_rollup = listed.status_check_rollup;
                 row.status_check_state = listed.status_check_state;
                 row.status_check_count = listed.status_check_count;
+                // Whether a required check may be missing from them.
+                row.merge_state_status = listed.merge_state_status;
             }
         }
     }
@@ -81,11 +77,8 @@ fn accounts_for_its_state(listed: &PullRequest) -> bool {
         return false;
     };
     !matches!(state.0.as_str(), "FAILURE" | "ERROR")
-        || matches!(
-            listed.check_outcome(),
-            Some(CheckOutcome::Failing | CheckOutcome::Cancelled)
-        )
-        || listed.check_summaries().len() < listed.status_check_rollup.as_ref().map_or(0, Vec::len)
+        || listed.lists_its_verdict()
+        || listed.lists_replaced_checks()
 }
 
 /// What `read` answers, cancelled once `wait` is over or `cancellation` is.
@@ -117,6 +110,7 @@ fn within<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::work::CheckOutcome;
 
     /// Answers each number asked with its checks, by `answer`.
     struct Forge<F> {
@@ -206,6 +200,7 @@ mod tests {
         let mut node = serde_json::to_value(row(repository, number, "FAILURE")).unwrap();
         node["__typename"] = "PullRequest".into();
         node["headRefOid"] = head.into();
+        node["mergeStateStatus"] = "UNSTABLE".into();
         node["commits"] = serde_json::json!({"nodes": [{"commit": {"statusCheckRollup": {
             "state": "FAILURE",
             "contexts": {"totalCount": contexts.len(), "nodes": contexts,
@@ -230,6 +225,7 @@ mod tests {
         GitHubService::new("gh", forge.clone()).list_failing_checks(
             repository,
             &mut rows,
+            REFRESH_CHECKS_WAIT,
             &CancellationToken::new(),
         );
         let asked = std::mem::take(&mut *forge.asked.lock().unwrap());
@@ -256,6 +252,22 @@ mod tests {
             assert_eq!(rows[0].check_outcome(), Some(outcome), "{checks:?}");
             assert_eq!(rows[0].status_check_count, Some(checks.len() as u64));
         }
+    }
+
+    #[test]
+    fn a_replaced_check_waits_for_a_required_one_that_may_be_missing() {
+        let repository = repository("blocked-replaced");
+        let mut answer = listed(
+            &repository,
+            7,
+            &"a".repeat(40),
+            &[("CANCELLED", 1), ("SUCCESS", 5)],
+        );
+        answer["mergeStateStatus"] = "BLOCKED".into();
+        let (rows, _) = read(&repository, vec![row(&repository, 7, "FAILURE")], |_| {
+            Some(answer.clone())
+        });
+        assert_eq!(rows[0].check_outcome(), Some(CheckOutcome::Pending));
     }
 
     #[test]
@@ -358,10 +370,10 @@ mod tests {
         let (started, has_started) = mpsc::sync_channel(1);
         let service = GitHubService::new("gh", Arc::new(Stalled(started)));
         let mut rows = [failing.clone()];
-        service.list_failing_checks_within(
-            Duration::from_millis(20),
+        service.list_failing_checks(
             &repository,
             &mut rows,
+            Duration::from_millis(20),
             &CancellationToken::new(),
         );
         assert_eq!(rows, [failing.clone()]);
@@ -375,10 +387,10 @@ mod tests {
                 has_started.recv().unwrap();
                 cancellation.cancel();
             });
-            service.list_failing_checks_within(
-                Duration::from_secs(600),
+            service.list_failing_checks(
                 &repository,
                 &mut rows,
+                Duration::from_secs(600),
                 cancellation,
             );
         });

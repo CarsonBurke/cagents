@@ -47,6 +47,7 @@ pub use authored::AuthoredPullRequests;
 pub use base_checks::{BaseChecks, OnBase};
 pub use branch_heads::{BRANCH_HEAD_BATCH, BranchHead, BranchPullRequest};
 pub use conditional::{ProbeOutcome, ProbeState, Revalidation, checks_settling, issues_probe_path};
+pub use failing_checks::{BROWSING_CHECKS_WAIT, REFRESH_CHECKS_WAIT};
 pub use numbered::{Issue, Numbered, PULL_REQUEST_CHECKS_BATCH, PULL_REQUEST_NUMBER_BATCH};
 pub use objections::{Objection, asked_for_changes};
 pub use review_batches::VIEWED_BATCH_SIZE;
@@ -56,6 +57,7 @@ pub use sidebar::{
     append_recent_history,
 };
 pub use work::Reading;
+pub(crate) use work::required_checks_reported;
 
 /// Hosts that are never GitHub, so gh isn't needed to rule them out.
 const OTHER_FORGES: [&str; 3] = ["gitlab.com", "bitbucket.org", "codeberg.org"];
@@ -3232,7 +3234,12 @@ impl<E: ProcessExecutor + Send + Sync> GitHubReviewApi for GitHubService<E> {
             .into_iter()
             .map(|value| decode_browser_pull_request(value, repository))
             .collect::<Result<Vec<_>, GitHubError>>()?;
-        self.list_failing_checks(repository, &mut pull_requests, cancellation);
+        self.list_failing_checks(
+            repository,
+            &mut pull_requests,
+            BROWSING_CHECKS_WAIT,
+            cancellation,
+        );
         record_discovered_pull_requests(repository, &pull_requests, cancellation);
         Ok(PullRequestPage {
             pull_requests,

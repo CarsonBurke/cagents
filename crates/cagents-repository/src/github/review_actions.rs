@@ -43,7 +43,12 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 }
                 _ => Vec::new(),
             };
-            self.list_failing_checks(repository, &mut pull_requests, cancellation);
+            self.list_failing_checks(
+                repository,
+                &mut pull_requests,
+                BROWSING_CHECKS_WAIT,
+                cancellation,
+            );
             super::record_discovered_pull_requests(repository, &pull_requests, cancellation);
             return Ok(PullRequestPage {
                 pull_requests,
@@ -79,7 +84,12 @@ impl<E: ProcessExecutor> GitHubService<E> {
             .into_iter()
             .map(|value| decode_browser_pull_request(value, repository))
             .collect::<Result<Vec<_>, GitHubError>>()?;
-        self.list_failing_checks(repository, &mut pull_requests, cancellation);
+        self.list_failing_checks(
+            repository,
+            &mut pull_requests,
+            BROWSING_CHECKS_WAIT,
+            cancellation,
+        );
         super::record_discovered_pull_requests(repository, &pull_requests, cancellation);
         Ok(PullRequestPage {
             pull_requests,

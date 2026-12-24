@@ -2345,6 +2345,91 @@ printf '{"data":{"repository":{%s}}}\n' "${out%,}"
     assert!(resolve(&snapshot, &recent).is_empty());
 }
 
+/// A branch's answer only says its pull request's checks fail, which stays so
+/// over a cancelled check that a later run replaced.
+#[test]
+fn a_worktrees_pull_request_passes_once_its_cancelled_check_is_replaced() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut snapshot, _, archived) = archived_fixture(&directory.path().join("repo"));
+    // Answers are kept by repository for the whole process.
+    let name = format!("replaced-{}", archived.worktree);
+    let key = GitHubRepoKey::new("github.com", None, "acme", &name).unwrap();
+    snapshot.heads.insert(archived.worktree, key.clone());
+    let row = serde_json::json!({
+        "__typename":"PullRequest","number":7,"title":"Feature","state":"OPEN",
+        "headRepository":{"name":name,"owner":{"login":"acme"}},
+        "headRefName":"feature","headRefOid":archived.validated_head,"baseRefName":"main",
+        "updatedAt":"2026-12-01T10:00:00Z","mergeStateStatus":"UNSTABLE",
+        "url":format!("https://github.com/acme/{name}/pull/7")
+    });
+    let mut summed = row.clone();
+    summed["headRef"] = serde_json::json!({"target":{
+        "oid":archived.validated_head,"statusCheckRollup":{"state":"FAILURE"}
+    }});
+    let run = |conclusion: &str, at: &str| {
+        serde_json::json!({
+            "__typename":"CheckRun","name":"test","status":"COMPLETED","conclusion":conclusion,
+            "detailsUrl":null,"startedAt":at,"completedAt":at,
+            "checkSuite":{"workflowRun":{"event":"push","workflow":{"name":"CI"}}}
+        })
+    };
+    let mut listed = row;
+    listed["commits"] = serde_json::json!({"nodes":[{"commit":{"statusCheckRollup":{
+        "state":"FAILURE","contexts":{
+            "totalCount":2,"pageInfo":{"hasNextPage":false,"endCursor":null},
+            "nodes":[
+                run("CANCELLED", "2026-12-01T10:01:00Z"),
+                run("SUCCESS", "2026-12-01T10:05:00Z"),
+            ]
+        }
+    }}}]});
+    for (file, repository) in [
+        (
+            "branches.json",
+            serde_json::json!({"b0":{"nodes":[summed]}}),
+        ),
+        ("checks.json", serde_json::json!({"p0":listed})),
+    ] {
+        fs::write(
+            directory.path().join(file),
+            serde_json::json!({"data":{"repository":repository}}).to_string(),
+        )
+        .unwrap();
+    }
+    let executable = directory.path().join("gh");
+    let resolve = |script: &str| {
+        fs::write(&executable, script).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let refresh = attached_worktree_pull_requests(
+            &GitHubService::system(&executable),
+            &key,
+            &snapshot.worktrees,
+            &[],
+            &snapshot.heads,
+            &CancellationToken::default(),
+        );
+        refresh
+            .associations
+            .iter()
+            .map(|found| found.pull_request.check_outcome())
+            .collect::<Vec<_>>()
+    };
+    let passing = [Some(crate::work::CheckOutcome::Passing)];
+    assert_eq!(
+        resolve(
+            r#"#!/bin/sh
+case "$*" in
+    *CagentsNumbered*) cat "$(dirname "$0")/checks.json" ;;
+    *) cat "$(dirname "$0")/branches.json" ;;
+esac
+"#
+        ),
+        passing
+    );
+    // The answer kept for the branch has its checks, so it isn't asked again.
+    assert_eq!(resolve("#!/bin/sh\nexit 1\n"), passing);
+}
+
 #[test]
 fn periodic_archive_refresh_keeps_only_unanswered_proofs() {
     let directory = tempfile::tempdir().unwrap();

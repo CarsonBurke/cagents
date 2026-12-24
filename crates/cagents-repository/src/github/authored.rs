@@ -29,7 +29,8 @@ pub(super) const CHECKS: &str = checks!();
 /// Review and check state, which GitHub computes per pull request (a hundred
 /// rollups can time out a query), so it is asked for open ones alone, as is
 /// the description, of which only its first sentence is kept.
-pub(super) const REVIEW: &str = concat!("body mergeable reviewDecision ", checks!());
+pub(super) const REVIEW: &str =
+    concat!("body mergeable mergeStateStatus reviewDecision ", checks!());
 /// Further pages of one pull request's checks, at the commit they belong to.
 const MORE_CHECKS: &str = concat!(
     "query CagentsPullRequestChecks($owner:String!,$name:String!,$number:Int!,$cursor:String!){repository(owner:$owner,name:$name){pullRequest(number:$number){commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100,after:$cursor){pageInfo{hasNextPage endCursor} nodes{",
