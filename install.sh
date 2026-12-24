@@ -14,7 +14,7 @@ if [ -n "${CAGENTS_UPDATE_RECOVERY_FD:-}" ]; then
     fi
     if [ "${CAGENTS_DAEMON_LEASE_FD:-}" != 3 ] \
         || [ -z "${CAGENTS_UI_UPDATE_GUARD_FD:-}" ]; then
-        printf '%s\n' 'cagents-install: update recovery requires the worker daemon lease and launch fence; keep the checkpoint and use the staged update worker' >&2
+        printf '%s\n' 'cagents-install: update recovery requires the update worker'\''s background service lease and launch fence; keep the checkpoint and use the staged update worker' >&2
         exit 1
     fi
     # Compare the running interpreter itself; an exported BASH_VERSION can be
@@ -76,7 +76,7 @@ installer_start_candidate() (
                     export CAGENTS_INSTALL_CANDIDATE_DAEMON="$NEW_VERSION_DIR/bin/cagentsd" ;;
             esac
         else
-            printf '%s: managed daemon startup support check failed (exit %s). Starting without the optional workspace marker.\n' \
+            printf '%s: the check for how to start the background service failed (exit %s). Starting without the optional workspace marker.\n' \
                 "$PROGRAM" "$?" >&2
         fi
     fi
@@ -106,17 +106,19 @@ usage() {
 Usage: install.sh [OPTIONS]
 
 Install the cagents Linux x86_64 release for the current user.
-When the running daemon is incompatible, install the files and defer its
-replacement to the application unless --restart-daemon is explicit.
+When the running background service is incompatible, install the files and leave
+replacing it to the application unless --restart-daemon is given.
 
 Options:
   --version VERSION  Install a release version (default: latest v* release)
   --prefix PATH      Installation root (default: $XDG_DATA_HOME/cagents-install)
-  --stage-only       Publish a verified update without changing running windows or daemon
+  --stage-only       Publish a verified update without changing running windows or the
+                     background service
   --select VERSION   With --stage-only, serve an installed version instead of this release;
                      selecting the running version withdraws a staged update
-  --restart-daemon   Checkpoint supported sessions and replace the running daemon
-  --require-empty-daemon  With --restart-daemon, refuse to interrupt live sessions
+  --restart-daemon   Save the chats and terminals that support it and replace the running
+                     background service
+  --require-empty-daemon  With --restart-daemon, refuse to interrupt open chats and terminals
   --relaunch-agents  With --restart-daemon, relaunch non-resumable agents into their resume picker
   --no-relaunch-agents  With --restart-daemon, refuse while agents are non-resumable
                      (without either, the installed CLI follows its Settings)
@@ -245,7 +247,7 @@ if [ -n "$PREPARE_CANDIDATE$PREPARED_CANDIDATE" ]; then
 fi
 
 if [ "${CAGENTS_AGENT_AUTHORITY+x}" = x ]; then
-    fail 'installation and removal require your own terminal; hosted sessions cannot change the installation. Cagents terminals are hosted sessions. A person must run this command from a system terminal outside cagents.'
+    fail 'installing and removing cagents require your own terminal; chats and terminals in cagents cannot do it. A person must run this command from a system terminal outside cagents.'
 fi
 
 if [ "$STAGE_ONLY" -eq 1 ]; then
@@ -694,13 +696,13 @@ stop_daemon_and_wait() {
     case $DAEMON_STATUS in
         stopped) return 0 ;;
         running) ;;
-        transitioning) fail 'the daemon is starting or stopping; retry once it has settled; installation was not changed' ;;
-        *) fail 'cannot verify daemon status; installation was not changed' ;;
+        transitioning) fail 'the background service is starting or stopping; retry once it has settled; installation was not changed' ;;
+        *) fail 'cannot verify the background service'\''s status; installation was not changed' ;;
     esac
 
     DAEMON_SHUTDOWN_REQUESTED=1
     installer_tool "$daemon_cli" daemon stop --require-empty >/dev/null 9>&- \
-        || fail 'daemon was not stopped: finish terminals or explicitly confirm their termination with cagents daemon stop --confirm, then retry; installation was not changed'
+        || fail 'the background service was not stopped: finish your chats and terminals, or end them with cagents daemon stop --confirm, then retry; installation was not changed'
 
     wait_for_daemon_shutdown "$daemon_cli"
 }
@@ -714,7 +716,7 @@ wait_for_daemon_shutdown() {
         daemon_wait=$((daemon_wait - 1))
         [ "$daemon_wait" -eq 0 ] || sleep 1
     done
-    fail 'could not verify that the daemon stopped; installation was not changed'
+    fail 'could not verify that the background service stopped; installation was not changed'
 }
 
 prepare_daemon_upgrade() {
@@ -725,7 +727,7 @@ prepare_daemon_upgrade() {
             $1 == "prepare-upgrade" { supported = 1 }
             END { exit !supported }
         '; then
-        fail 'the installed CLI cannot checkpoint upgrades; for the one-time legacy bootstrap, finish sessions or explicitly terminate disposable sessions with the installed CLI, then retry after its daemon exits; installation was not changed'
+        fail 'the installed CLI cannot checkpoint upgrades; for the one-time legacy bootstrap, finish your chats and terminals, or end those you no longer need with the installed CLI, then retry once its background service has exited; installation was not changed'
     fi
     set -- --yes
     if [ -n "$RELAUNCH_AGENTS" ]; then
@@ -733,7 +735,7 @@ prepare_daemon_upgrade() {
             || fail 'cannot inspect installed upgrade support; installation was not changed'
         if [ "$RELAUNCH_AGENTS" -eq 1 ]; then
             printf '%s\n' "$relaunch_help" | awk '$1 == "--relaunch-agents" { supported = 1 } END { exit !supported }' \
-                || fail 'the installed CLI cannot record agent relaunch acceptance; finish blocking sessions before upgrading; installation was not changed'
+                || fail 'the installed CLI cannot record agent relaunch acceptance; finish the chats and terminals in the way before updating; installation was not changed'
             set -- "$@" --relaunch-agents
         # A CLI older than the setting never relaunches unless asked to.
         elif printf '%s\n' "$relaunch_help" | awk '$1 == "--no-relaunch-agents" { supported = 1 } END { exit !supported }'; then
@@ -742,7 +744,7 @@ prepare_daemon_upgrade() {
     fi
     DAEMON_SHUTDOWN_REQUESTED=1
     installer_tool "$daemon_cli" --json daemon prepare-upgrade "$@" >/dev/null \
-        || fail 'daemon checkpoint preparation failed; installation was not changed'
+        || fail 'saving the chats and terminals for the update failed; installation was not changed'
     wait_for_daemon_shutdown "$daemon_cli"
     DAEMON_STOPPED_FOR_SWITCH=1
     DAEMON_CHECKPOINTED=1
@@ -1088,12 +1090,12 @@ retain_recovery_evidence() {
     RETAIN_RECOVERY=1
     mark_retained_candidate
     recovery_executable=$(printf '%s' "$NEW_VERSION_DIR/bin/cagents" | sed "s/'/'\\\\''/g")
-    printf "%s: terminal service readiness is unverified; retained the candidate and recovery evidence at %s and %s. Inspect with '%s' --no-start daemon status and '%s' --no-start terminal list.\n" \
+    printf "%s: could not verify that the background service is ready; retained the candidate and recovery evidence at %s and %s. Inspect with '%s' --no-start daemon status and '%s' --no-start terminal list.\n" \
         "$PROGRAM" "$NEW_VERSION_DIR" "$INSTALL_OUTCOME_PATH" "$recovery_executable" "$recovery_executable" >&2
 }
 print_candidate_start_command() {
     recovery_executable=$(printf '%s' "$NEW_VERSION_DIR/bin/cagents" | sed "s/'/'\\\\''/g")
-    printf "%s: the selected daemon is not verified ready. Start it with '%s' daemon start, then inspect '%s' --no-start daemon status and '%s' --no-start terminal list.\n" \
+    printf "%s: could not verify that the selected background service is ready. Start it with '%s' daemon start, then inspect '%s' --no-start daemon status and '%s' --no-start terminal list.\n" \
         "$PROGRAM" "$recovery_executable" "$recovery_executable" "$recovery_executable" >&2
 }
 inspect_pending_update_recovery() {
@@ -1134,7 +1136,7 @@ cleanup() {
                     retain_recovery_evidence
                 fi
                 RECOVERY_OUTCOME_SETTLED=1
-                printf '%s: the original terminal service could not be verified; retained the candidate and recovery evidence instead of rewinding its binaries\n' \
+                printf '%s: the original background service could not be verified; retained the candidate and recovery evidence instead of rewinding its binaries\n' \
                     "$PROGRAM" >&2
             fi
         fi
@@ -1189,13 +1191,13 @@ cleanup() {
                         if inspect_pending_update_recovery; then pending_after_start=0; fi
                         retain_recovery_evidence
                         if [ "$candidate_start_completed" -eq 1 ]; then
-                            printf '%s: the daemon start command completed, but readiness and the original inventory remain unverified; keep any serving daemon running and use the inspection commands above\n' \
+                            printf '%s: the command that starts the background service completed, but readiness and the original inventory remain unverified; keep any running background service running and use the inspection commands above\n' \
                                 "$PROGRAM" >&2
                         elif [ "$candidate_after_start" = stopped ] && [ "$pending_after_start" -eq 0 ] \
                             && inspect_update_recovery; then
                             print_candidate_start_command
                         else
-                            printf '%s: the daemon start command failed, but a stopped service was not proven; keep any serving daemon running and use the inspection commands above\n' \
+                            printf '%s: the command that starts the background service failed, but a stopped service was not proven; keep any running background service running and use the inspection commands above\n' \
                                 "$PROGRAM" >&2
                         fi
                     fi
@@ -2156,7 +2158,7 @@ if [ -n "$SELECT_VERSION" ]; then
         remove_editor_launchers || :
     fi
     refresh_launcher_caches
-    printf 'Serving installed cagents %s; running windows and daemon were preserved. Windows offer an update only while it differs from the version they run.\n' "$SELECT_VERSION"
+    printf 'Serving installed cagents %s; running windows and the background service were preserved. Windows offer an update only while it differs from the version they run.\n' "$SELECT_VERSION"
     exit 0
 fi
 
@@ -2659,15 +2661,15 @@ mv "$DESKTOP_FILE.rewritten" "$DESKTOP_FILE" \
     printf '%s\n' \
         '[Desktop Entry]' \
         'Type=Application' \
-        'Name=cagents daemon' \
-        'Comment=Keep cagents sessions available in the system tray'
+        'Name=cagents background service' \
+        'Comment=Keep cagents chats and terminals available in the system tray'
     printf 'Exec=%s daemon start\n' "$DESKTOP_EXEC"
     printf '%s\n' \
         'Terminal=false' \
         'NoDisplay=true' \
         'X-GNOME-Autostart-enabled=true'
 } > "$INSTALL_STAGE/$TOP_LEVEL/share/autostart/dev.cagents.Cagents.Daemon.desktop" \
-    || fail 'could not prepare the daemon autostart entry'
+    || fail 'could not prepare the background service'\''s autostart entry'
 if [ -f "$INSTALL_STAGE/$TOP_LEVEL/$EDITOR_DESKTOP_MEMBER" ]; then
     rewrite_editor_desktop "$INSTALL_STAGE/$TOP_LEVEL/$EDITOR_DESKTOP_MEMBER"
 fi
@@ -2992,7 +2994,7 @@ elif [ "$HAD_CURRENT" -eq 1 ]; then
             # its lease. The candidate validates the exact inherited lock;
             # an environment marker alone cannot authorize skipping prepare.
             installer_lease_tool "$NEW_VERSION_DIR/bin/cagents" daemon verify-update-lease >/dev/null \
-                || fail 'cannot verify the terminal service is ready for the update; installation was not changed'
+                || fail 'cannot verify that the background service is ready for the update; installation was not changed'
         else
             read_daemon_status "$OWNER_CLI"
             case $DAEMON_STATUS in
@@ -3006,7 +3008,7 @@ elif [ "$HAD_CURRENT" -eq 1 ]; then
                     fi
                     ;;
                 stopped) ;;
-                *) fail 'cannot verify the installed daemon status; installation was not changed' ;;
+                *) fail 'cannot verify the installed background service'\''s status; installation was not changed' ;;
             esac
         fi
     else
@@ -3039,7 +3041,7 @@ elif [ "$HAD_CURRENT" -eq 1 ]; then
                         DAEMON_DEFERRED=1
                         ;;
                     stopped) ;;
-                    *) fail 'cannot verify the installed daemon status; installation was not changed' ;;
+                    *) fail 'cannot verify the installed background service'\''s status; installation was not changed' ;;
                 esac
                 ;;
         esac
@@ -3111,15 +3113,15 @@ else
             TRANSACTION_COMMITTED=1
             RECOVERY_OUTCOME_SETTLED=1
             retain_recovery_evidence
-            fail 'daemon startup failed and absence is no longer proven; retained the selected version and recovery state'
+            fail 'the background service did not start and absence is no longer proven; retained the selected version and recovery state'
         fi
         DAEMON_START_FAILED=1
         # Publish only file-install success, with authenticated NoSource rather
         # than Ready or recovered sessions.
-        printf '%s: the daemon start command failed; graphical-login autostart remains enabled\n' \
+        printf '%s: the command that starts the background service failed; graphical-login autostart remains enabled\n' \
             "$PROGRAM" >&2
     else
-        fail 'replacement daemon startup failed; checking rollback safety while preserving durable recovery state'
+        fail 'the new background service did not start; checking rollback safety while preserving durable recovery state'
     fi
 fi
 if [ "$DAEMON_START_FAILED" -eq 0 ]; then
@@ -3129,7 +3131,7 @@ if [ "$DAEMON_START_FAILED" -eq 0 ]; then
     fi
     if ! verify_update_census "$@"; then
         retain_recovery_evidence
-        fail 'the installation did not prove that the terminal service and its sessions are ready'
+        fail 'the installation did not prove that the background service and its chats and terminals are ready'
     fi
     if [ "$DAEMON_DEFERRED" -eq 0 ]; then DAEMON_STARTED=1; fi
 fi
@@ -3193,14 +3195,14 @@ refresh_launcher_caches
 if [ "$PRIVATE_LOCAL_STAGE" -eq 1 ]; then
     printf 'Staged cagents %s. Your current installation is still serving.\n' "$VERSION"
 elif [ "$STAGE_FOR_UPGRADE" -eq 1 ]; then
-    printf 'Installed cagents %s. The terminal service starts when you open cagents.\n' "$VERSION"
+    printf 'Installed cagents %s. The background service starts when you open cagents.\n' "$VERSION"
 elif [ "$STAGE_ONLY" -eq 1 ]; then
     printf 'Staged cagents %s; existing windows and the previous service state were preserved. Run cagents daemon upgrade to apply it when ready.\n' "$VERSION"
 elif [ "$DAEMON_DEFERRED" -eq 1 ]; then
-    printf 'Installed cagents %s; running sessions were preserved. Run cagents daemon upgrade to finish updating the daemon.\n' "$VERSION"
+    printf 'Installed cagents %s; your chats and terminals were preserved. Run cagents daemon upgrade to finish updating the background service.\n' "$VERSION"
 elif [ "$DAEMON_STARTED" -eq 1 ]; then
-    printf 'Installed cagents %s; the production daemon and your sessions are ready. The daemon will start at login.\n' "$VERSION"
+    printf 'Installed cagents %s; the background service and your chats and terminals are ready. The background service will start at login.\n' "$VERSION"
 else
-    printf 'Installed cagents %s; the production daemon will start at graphical login.\n' "$VERSION"
+    printf 'Installed cagents %s; the background service will start at graphical login.\n' "$VERSION"
 fi
 printf 'Ensure %s is on PATH, then run: cagents ui\n' "$HOME/.local/bin"

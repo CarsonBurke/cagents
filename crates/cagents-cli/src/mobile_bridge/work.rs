@@ -206,7 +206,7 @@ impl Request {
             api::Call::ReopenConversation { session } => session
                 .parse()
                 .map(Self::ReopenConversation)
-                .map_err(|_| bad_request("Name the session by a UUID.")),
+                .map_err(|_| bad_request("Name the chat by a UUID.")),
             api::Call::ResumeConversation {
                 conversation,
                 prompt,
@@ -387,9 +387,7 @@ fn started(
         .as_deref()
         .is_some_and(|effort| !valid_reasoning_effort(effort))
     {
-        return Err(bad_request(
-            "Name the reasoning effort as the provider does.",
-        ));
+        return Err(bad_request("Name the reasoning effort as the agent does."));
     }
     Ok(Request::StartSession {
         channel: channel_id(channel)?,
@@ -1358,7 +1356,7 @@ fn submission(
     let provider = offered(settings, accounts)
         .into_iter()
         .find(|offered| translate::provider_id(*offered) == provider)
-        .ok_or_else(|| bad_request("That provider can't start an agent on this computer."))?;
+        .ok_or_else(|| bad_request("That agent can't start on this computer."))?;
     let runs_as = match &choices.account {
         None => accounts.runs_as(&project.repository, provider),
         Some(id) => accounts

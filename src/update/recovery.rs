@@ -100,7 +100,7 @@ impl std::fmt::Display for TargetRecoveryRequired {
         if let Some(command) = &self.recovery_command {
             return write!(
                 f,
-                "The previous build cannot recover this Prepared checkpoint. Its saved panes and checkpoint are retained; daemon readiness is unverified. Run this exact command to recover through the retained target without starting providers: {command}"
+                "The previous build cannot recover this Prepared checkpoint. Its saved panes and checkpoint are retained; background service readiness is unverified. Run this exact command to recover through the retained target without starting providers: {command}"
             );
         }
         write!(
@@ -203,7 +203,7 @@ impl Census {
                 require_captured_owner(handled.as_ref(), Some(&source))?;
                 if readiness != StartupState::Ready {
                     return Err(invalid(
-                        "The source daemon is not ready. Run `cagents --no-start daemon status` and inspect retained recovery before updating.",
+                        "The background service is not ready. Run `cagents --no-start daemon status` and inspect retained recovery before updating.",
                     ));
                 }
                 let checkpoint = checkpoint_status()?;
@@ -243,7 +243,7 @@ impl Census {
                 {
                     inspect_capture_source(candidate_cli, busy)?;
                     return Err(invalid(
-                        "The recovered daemon changed or exited during census capture; its retained source inventory was kept, and no empty census was created",
+                        "The recovered background service changed or exited during census capture; its retained source inventory was kept, and no empty census was created",
                     ));
                 }
                 let paths =
@@ -317,7 +317,7 @@ impl Census {
         let bytes = serde_json::to_vec(self)?;
         if bytes.len() as u64 > JOB_STATE_LIMIT {
             return Err(invalid(
-                "The terminal census exceeds its private size limit; keep the service running and reduce open sessions before retrying",
+                "The terminal census exceeds its private size limit; keep the service running and close some terminals before retrying",
             ));
         }
         let mut file = private_create(path)?;
@@ -765,8 +765,11 @@ impl Receipt {
                 unexpected.len(),
                 changed.len()
             ),
-            Outcome::NoSource => "No source daemon was serving; saved panes are retained".into(),
-            _ => "Daemon readiness and terminal restoration have not been verified".into(),
+            Outcome::NoSource => {
+                "No background service was serving; saved panes are retained".into()
+            }
+            _ => "Background service readiness and terminal restoration have not been verified"
+                .into(),
         };
         invalid(format!(
             "Update recovery is unverified: {description}. Keep the checkpoint and saved panes. Run `cagents --no-start daemon status` and `cagents --no-start terminal list` before retrying the staged update; do not delete recovery state."
@@ -836,7 +839,9 @@ fn observe_with<E>(
     ) -> Result<E, UpdateError>,
 ) -> Result<(Observation, E), UpdateError> {
     if crate::device::is_remote() {
-        return Err(invalid("Update recovery requires the local daemon"));
+        return Err(invalid(
+            "Update recovery requires the local background service",
+        ));
     }
     let socket = crate::terminal_ipc::daemon_socket_path()?;
     let mut client = inventory_client(&socket, busy)?;
@@ -878,7 +883,7 @@ fn read_inventory_with<E, S: InventorySource>(
         || client.executable()? != executable
     {
         return Err(invalid(
-            "Daemon ownership, readiness or inventory changed during census verification",
+            "Background service ownership, readiness or inventory changed during census verification",
         ));
     }
     Ok(((proof, terminals, chats, readiness), evidence))
@@ -925,7 +930,7 @@ fn unverified_evidence(census: &Census, observation: Observation, error: UpdateE
         StartupState::Retained { .. } => "answering in recovery-only mode".into(),
     };
     let detail = format!(
-        "The daemon is {service}; {surviving_terminals} of {} original terminals have verified continuity. Recovery lineage could not be verified: {error}. Inspect `cagents --no-start daemon status` and `cagents --no-start terminal list`; keep the checkpoint and saved panes.",
+        "The background service is {service}; {surviving_terminals} of {} original terminals have verified continuity. Recovery lineage could not be verified: {error}. Inspect `cagents --no-start daemon status` and `cagents --no-start terminal list`; keep the checkpoint and saved panes.",
         census.terminals.len()
     );
     Outcome::Unverified {
@@ -1136,7 +1141,7 @@ fn compare_with_retained_exits(
             unexpected,
             changed,
             detail: format!(
-                "The ready daemon's identity or inventory differs from the pre-update census; {surviving_chats} of {} original native chats have exact issued lineage to the serving owner{chat_suffix}",
+                "The ready daemon's identity or inventory differs from the pre-update census; {surviving_chats} of {} original chats have exact issued lineage to the serving owner{chat_suffix}",
                 census.chats.len(),
             ),
         }
@@ -1163,7 +1168,9 @@ pub(crate) fn verify_ready_inventory(
     completed: &BTreeSet<TerminalId>,
 ) -> Result<(), String> {
     if source == serving || source.boot_id != serving.boot_id {
-        return Err("The replacement does not identify an exact new same-boot daemon".into());
+        return Err(
+            "The replacement does not identify an exact new same-boot background service".into(),
+        );
     }
     let census = Census {
         version: VERSION,
@@ -1308,7 +1315,7 @@ fn inspect_pending_source_inner(
         PreparedService::HandledVerified { serving } => return Ok(Some(serving)),
         PreparedService::RetainedUnverified(detail) => {
             return Err(invalid(format!(
-                "Current daemon readiness and the original inventory are unverified: {detail}. Keep all evidence and inspect the private update log before manual recovery. A partial claim without a settled record intentionally cannot be retried because custody may already have transferred; the claim never permits replay. Any serving daemon was left running. Run `cagents --no-start daemon status` and `cagents --no-start terminal list` to inspect what survives"
+                "Current daemon readiness and the original inventory are unverified: {detail}. Keep all evidence and inspect the private update log before manual recovery. A partial claim without a settled record intentionally cannot be retried because custody may already have transferred; the claim never permits replay. Any serving background service was left running. Run `cagents --no-start daemon status` and `cagents --no-start terminal list` to inspect what survives"
             )));
         }
         PreparedService::Unresolved => {}
@@ -1460,7 +1467,7 @@ fn require_captured_owner(
 ) -> Result<(), UpdateError> {
     if handled.is_some() && handled != observed {
         return Err(invalid(
-            "The recovered daemon changed or exited during census capture; its retained source inventory was kept, and no empty census was created",
+            "The recovered background service changed or exited during census capture; its retained source inventory was kept, and no empty census was created",
         ));
     }
     Ok(())
@@ -1624,7 +1631,7 @@ fn retire_service(
             RetirementWork::AlreadyCompleted => {
                 if readiness != StartupState::Ready {
                     return Err(invalid(
-                        "The serving daemon was not Ready while inspecting completed recovery evidence",
+                        "The serving background service was not Ready while inspecting completed recovery evidence",
                     ));
                 }
                 return Ok(RetirementStatus::AlreadyCompleted);
@@ -1675,16 +1682,16 @@ fn retire_service(
     if matches!(&result, Ok(RetirementStatus::Busy)) {
         if trigger == RetirementTrigger::CurrentJob {
             eprintln!(
-                "Recovery evidence is busy with another verifier; no archival completion was recorded. Any serving daemon was kept running. Readiness and terminal preservation still require this update's independent census verification."
+                "Recovery evidence is busy with another verifier; no archival completion was recorded. Any serving background service was kept running. Readiness and terminal preservation still require this update's independent census verification."
             );
         } else {
             tracing::debug!(
-                "recovery evidence is busy; optional cold-start completion was deferred without querying the daemon"
+                "recovery evidence is busy; optional cold-start completion was deferred without querying the background service"
             );
         }
     }
     result.map_err(|error: UpdateError| {
-        let message = format!("Recovery completion could not be durably verified: {error}. Any serving daemon was kept running and its checkpoint/outcome evidence was preserved. Run `cagents --no-start daemon status` and `cagents --no-start terminal list` before another update");
+        let message = format!("Recovery completion could not be durably verified: {error}. Any serving background service was kept running and its checkpoint/outcome evidence was preserved. Run `cagents --no-start daemon status` and `cagents --no-start terminal list` before another update");
         match error {
             // Still a busy daemon, so a receipt can say that it is serving.
             UpdateError::SourceBusy { serving, .. } => UpdateError::SourceBusy { serving, message },
@@ -1984,7 +1991,7 @@ fn verify_file_within(
             && !((allow_absent || require_absent) && matches!(receipt.outcome, Outcome::NoSource))
         {
             receipt = census.unverified(
-                "The original service identity is no longer serving; retain the current recovery daemon and candidate installation."
+                "The original service identity is no longer serving; retain the current recovery background service and candidate installation."
                     .into(),
             )?;
         }
@@ -2067,7 +2074,7 @@ impl Census {
             || checkpoint_status()?.is_some()
         {
             return Err(invalid(
-                "A daemon or pending recovery exists; a fresh installation without a source daemon was not proven",
+                "A background service or pending recovery exists; a fresh installation without a background service to update was not proven",
             ));
         }
         self.receipt(Outcome::NoSource)
@@ -2707,7 +2714,7 @@ mod tests {
         let failure = census.receipt(outcome).unwrap().failure().to_string();
         assert!(
             failure.contains(
-                "Couldn't reconnect the console of “Fix sign-in”, which is still running. Why: the console did not start. Press Retry in the pane to reconnect. The daemon is Ready"
+                "Couldn't reconnect the console of “Fix sign-in”, which is still running. Why: the console did not start. Press Retry in the pane to reconnect. The background service is Ready"
             ),
             "{failure}"
         );

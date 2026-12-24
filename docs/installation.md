@@ -19,8 +19,8 @@ the releases page; tagged builds stamp the repository into the released copy of
 `install.sh` automatically.
 
 Run the installation and removal commands below from a system terminal outside
-cagents. Terminals opened in cagents are hosted sessions; these protected commands
-refuse there even when you type them yourself.
+cagents. These protected commands refuse in terminals opened in cagents, even
+when you type them yourself.
 
 ## Requirements
 
@@ -173,8 +173,8 @@ opens the same installer after extracting the files to a temporary directory.
 
 ### Cold installation for older Linux installs
 
-Save your work, finish or close every hosted session, and quit all cagents
-windows. Use the installed build's CLI to stop the daemon and check its status.
+Save your work, finish or close every chat and terminal, and quit all cagents
+windows. Use the installed build's CLI to stop the background service and check its status.
 
 ```sh
 cagents daemon stop --require-empty
@@ -291,8 +291,8 @@ installed, **Update** opens Terminal and runs the installed release's
 `cagents daemon upgrade --version`, which downloads the release, shows which
 terminals and agents the update stops or restarts, and asks you to confirm.
 0.2.4 cannot update itself, so Terminal runs the disk image's installer
-instead: close every terminal and agent session and quit cagents first, then
-Terminal stops the daemon (which refuses while sessions remain) and installs
+instead: close every chat and terminal and quit cagents first, then Terminal
+stops the background service (which refuses while any remain) and installs
 the new release. Either way, Cagents then opens on the new release. If you
 open the installed release instead, 0.2.6 and later still offer the update in
 the app. An older disk image says the newer installed release opens, and opens
@@ -560,8 +560,8 @@ ownership checks as `--stage-only`, and it refuses when:
   never closes windows, so it cannot withdraw that build;
 - windows or a daemon are running, and the version is neither the one they run
   nor a build staged over it;
-- the staged build was recorded as sharing the running daemon, and that daemon
-  has since stopped. Start the original version's daemon before re-selecting
+- the staged build was recorded as sharing the running background service, which
+  has since stopped. Start the original version's background service before re-selecting
   the staged build;
 - an application update is in progress, or an interrupted update's recovery
   is still pending;

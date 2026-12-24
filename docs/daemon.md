@@ -181,13 +181,13 @@ cagents daemon stop --confirm
 | Command | Purpose |
 | --- | --- |
 | `ui [--new-window \| --window NAME]` | Launch the UI, open another window, or open a named window |
-| `daemon start` | Start the daemon if it is not already running |
-| `daemon status` | Report whether the daemon runs, with `cli_version` and `daemon_version` |
-| `daemon boot enable [--resume-sessions \| --no-resume-sessions]`, `disable`, `status` | Start the daemon at boot through a systemd user unit, and optionally resume stopped sessions when this computer starts (Linux; see [Starting at boot](#starting-at-boot)) |
+| `daemon start` | Start the background service if it is not already running |
+| `daemon status` | Report whether the background service runs, with `cli_version` and `daemon_version` |
+| `daemon boot enable [--resume-sessions \| --no-resume-sessions]`, `disable`, `status` | Start the background service at boot through a systemd user unit, and optionally resume stopped chats and agents when this computer starts (Linux; see [Starting at boot](#starting-at-boot)) |
 | `daemon upgrade [--yes] [--wait-for-idle]` | Review a staged installation, save windows, replace the service when needed, and wait for completion |
-| `daemon stop` | Stop the daemon and wait for exit (see below) |
+| `daemon stop` | Stop the background service and wait for exit (see below) |
 | `daemon preflight` | Print a short-lived shutdown capability for `daemon stop --confirm` |
-| `daemon prepare-upgrade --yes` | Checkpoint resumable sessions and stop for a full upgrade |
+| `daemon prepare-upgrade --yes` | Save resumable chats and terminals and stop for a full upgrade |
 | `daemon abandon-upgrade --yes` | Archive an interrupted upgrade checkpoint without resuming it |
 | `daemon protocol-version` | Print this executable's wire protocol version without contacting a daemon |
 | `daemon store-schema` | Print the shared workspace store's schema on disk, or nothing if there is none; refuses while a daemon runs |
@@ -196,11 +196,11 @@ cagents daemon stop --confirm
 | `project open`, `list`, `close` | Manage the projects every window shares, with or without a window running |
 | `channel spawn`, `list`, `close` | Manage the channels every window shares |
 | `channel move [PANE_OR_SESSION_OR_AGENT] (--to CHANNEL_ID \| --new TITLE [--project PATH])` | Move a live pane to a channel of any open project without restarting its session, into an existing channel or a new one titled `TITLE`, made in the project the pane is shown in or the one `--project` (also `--repository`) names. The pane keeps working in its own checkout, and the reply says so when that is another project; a file or pull request view stays among its project's channels; accepts full pane/session IDs or an agent's full ID, unique ID prefix or unique name, and says where the pane now is. From a cagents terminal, leaving out the pane moves that terminal's own; see [Hosted agent execution](agent-execution.md#finding-other-sessions) |
-| `sessions [--project PATH \| --all \| --channel [CHANNEL] [--all]]` (alias `ls`), `whoami` | List live agent sessions in this project or everyone in a channel, or identify the calling session and its peers; see [Hosted agent execution](agent-execution.md#finding-other-sessions) |
-| `transcript SESSION [-n N] [--before CURSOR] [--tools] [--full]` (alias `history`) | Read one page of a session's conversation from its provider's saved history; see [Reading your channel](agent-execution.md#reading-your-channel) |
-| `resume [SESSION... \| --channel [CHANNEL] \| --project PATH \| --all] [--list]` | Reopen the conversations of sessions whose provider stopped, as each pane's Resume does in the app, for example on a headless machine after a reboot; exits 4 when one could not resume, saying why. With nothing named, or `--list`, lists what can be resumed and why each stopped; see [Resume a saved conversation](user-guide.md#resume-a-saved-conversation) |
+| `sessions [--project PATH \| --all \| --channel [CHANNEL] [--all]]` (alias `ls`), `whoami` | List live chats and agents in terminals in this project or everyone in a channel, or identify the caller and its peers; see [Hosted agent execution](agent-execution.md#finding-other-sessions) |
+| `transcript SESSION [-n N] [--before CURSOR] [--tools] [--full]` (alias `history`) | Read one page of a chat from its provider's saved history; see [Reading your channel](agent-execution.md#reading-your-channel) |
+| `resume [SESSION... \| --channel [CHANNEL] \| --project PATH \| --all] [--list]` | Reopen chats whose agent stopped, as each pane's Resume does in the app, for example on a headless machine after a reboot; exits 4 when one could not resume, saying why. With nothing named, or `--list`, lists what can be resumed and why each stopped; see [Resume a saved conversation](user-guide.md#resume-a-saved-conversation) |
 | `work [--project PATH \| --all] [--column COLUMN] [--limit N] [--fresh]`, `work show PR_OR_CARD`, `work pin ITEM COLUMN`, `work unpin ITEM` | Show the worktrees and branches in progress in this project, or every open project with `--all`, newest activity first; one pull request or card and [who holds it](user-guide.md#who-holds-a-card); or override a card's column; see [Work board](user-guide.md#work-board). Hosted sessions may read the board but not pin |
-| `send SESSION`, `ask`, `reply MESSAGE_ID`, `inbox` | Message another live session, wait for its reply, answer a message, or read the messages left for you; see [Hosted agent execution](agent-execution.md#messages-between-sessions) |
+| `send SESSION`, `ask`, `reply MESSAGE_ID`, `inbox` | Message another live agent, wait for its reply, answer a message, or read the messages left for you; see [Hosted agent execution](agent-execution.md#messages-between-sessions) |
 
 - An agent handle moves its authenticated main pane and fails if that pane
   is missing or replaced. If the same session also
@@ -212,7 +212,7 @@ cagents daemon stop --confirm
 - `daemon stop --require-empty` atomically rejects both established terminals
   and in-flight spawn reservations. `--expected-generation N` additionally
   rejects an inventory that changed since a preflight check.
-- `daemon stop --confirm` terminates the counted hosted sessions. Bare, it
+- `daemon stop --confirm` ends the counted chats and terminals. Bare, it
   shows the exact count and asks you to type `yes`, so it needs an interactive
   terminal. A script or service passes the capability printed by
   `cagents daemon preflight` instead: `--confirm "$(cagents daemon preflight)"`.
@@ -383,7 +383,7 @@ release, so retiring a published release's protocol fails before it merges.
 Every other source protocol, including 160, 165, 174, 176, the candidate
 line's 128, and the intermediate protocols 180 to 186 (superseded without
 qualified installed update sources), is refused before preparation, shutdown or checkpoint changes. Use a cold installation instead: finish and close
-hosted sessions, quit every window, then use the installed build's matching CLI
+every chat and terminal, quit every window, then use the installed build's matching CLI
 to run `cagents --no-start daemon stop --require-empty`. Confirm that its
 `cagents --no-start daemon status` reports stopped, run the verified installer
 without `--restart-daemon`, and reopen the application. For a newer service,

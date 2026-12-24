@@ -623,7 +623,7 @@ fn live_chat(client: &mut ControlClient, target: &str) -> Result<Option<Terminal
     if found.next().is_some() {
         return Err(AppError::new(
             "ambiguous",
-            "More than one session starts with that; use more of its ID",
+            "More than one chat starts with that; use more of its ID",
         ));
     }
     Ok(session)
