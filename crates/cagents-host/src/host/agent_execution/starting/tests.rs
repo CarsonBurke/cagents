@@ -98,6 +98,36 @@ fn an_effort_the_model_does_not_take_gives_way_and_is_said() {
     );
 }
 
+/// An effort the request names is checked against the model it goes to, also
+/// where that is the person's default.
+#[test]
+fn a_named_effort_is_checked_with_a_default_model() {
+    let home = tempfile::tempdir().unwrap();
+    let account = claude(home.path(), "{}");
+    let starting = Starting {
+        effort: false,
+        mode: false,
+        ..everything(chosen(Provider::Claude, Some("opus"), None))
+    };
+    let catalog = catalog(&["sonnet", "opus"]);
+    let mut spec = Spec {
+        reasoning_effort: Some("max".into()),
+        ..spec(Provider::Claude, home.path())
+    };
+    starting.name_model(&mut spec);
+    let replaced = starting
+        .settle(&mut spec, &account, Some(&catalog))
+        .unwrap();
+    assert!(replaced.is_empty(), "{replaced:?}");
+    assert_eq!(spec.reasoning_effort.as_deref(), Some("max"));
+    assert_eq!(
+        unlisted(&spec, Some(&catalog)).as_deref(),
+        Some(
+            "Claude Code doesn't list max effort for opus, so the agent may run at another. It lists: low, high."
+        )
+    );
+}
+
 /// With no list of the account's own to go by, what the person chose is
 /// passed on rather than swapped.
 #[test]
@@ -220,6 +250,16 @@ fn a_named_model_or_effort_the_account_does_not_list_is_said() {
         );
     }
     assert!(said(Provider::Claude, "opuss", None, &claude).is_some());
+    // Its default's label alone can name the model that `sonnet` means.
+    let mut only_default = catalog(&["default"]);
+    only_default.catalog.models[0].label = "Default (Sonnet)".into();
+    for model in ["sonnet", "sonnet[1m]", "haiku", "fable", "best", "best[1m]"] {
+        let named = Spec {
+            model: Some(model.into()),
+            ..spec(Provider::Claude, directory)
+        };
+        assert_eq!(unlisted(&named, Some(&only_default)), None, "{model}");
+    }
     // An ACP chat refuses one itself, and no list says nothing.
     assert_eq!(said(Provider::Muse, "gone", None, &["spark"]), None);
     let named = Spec {

@@ -154,15 +154,20 @@ impl Starting {
     }
 }
 
-/// What to say of the model or effort that `named`, a request's own spec,
-/// asks for where the account's list, `catalog`, lacks it. It is passed on
-/// all the same: a provider can run what it doesn't list, such as a model
-/// named by its full identifier, but it can also refuse it or run another.
+/// Names Claude Code always takes, for whichever model each means now. Its
+/// list can have one of them only as its default's label.
+const CLAUDE_ALIASES: [&str; 6] = ["opus", "sonnet", "haiku", "fable", "best", "opusplan"];
+
+/// What to say of the model or effort that `asked`, a new agent's spec once
+/// its defaults are settled, names where the account's list, `catalog`,
+/// lacks it. It is passed on all the same: a provider can run what it doesn't
+/// list, such as a model named by its full identifier, but it can also refuse
+/// it or run another.
 /// Only Claude and Codex are spoken for: an ACP provider's chat refuses it
 /// itself, and Oh My Pi's names aren't compared.
-pub(super) fn unlisted(named: &Spec, catalog: Option<&CatalogObservation>) -> Option<String> {
-    let (catalog, model) = (catalog?, named.model.as_deref()?);
-    let provider = named.provider;
+pub(super) fn unlisted(asked: &Spec, catalog: Option<&CatalogObservation>) -> Option<String> {
+    let (catalog, model) = (catalog?, asked.model.as_deref()?);
+    let provider = asked.provider;
     let claude = provider == Provider::Claude;
     if !claude && provider != Provider::Codex {
         return None;
@@ -178,7 +183,8 @@ pub(super) fn unlisted(named: &Spec, catalog: Option<&CatalogObservation>) -> Op
                 .flatten()
         });
     let Some(listed) = listed else {
-        if claude && (model.contains("claude") || model == "opusplan") {
+        let bare = model.split_once('[').map_or(model, |(bare, _)| bare);
+        if claude && (model.contains("claude") || CLAUDE_ALIASES.contains(&bare)) {
             return None;
         }
         let ids: Vec<_> = catalog
@@ -192,7 +198,7 @@ pub(super) fn unlisted(named: &Spec, catalog: Option<&CatalogObservation>) -> Op
             ids.join(", ")
         ));
     };
-    let effort = named.reasoning_effort.as_deref()?;
+    let effort = asked.reasoning_effort.as_deref()?;
     (!catalog.takes_reasoning(provider, &listed.id, effort)).then(|| {
         format!(
             "{} doesn't list {effort} effort for {model}, so the agent may run at another. It lists: {}.",

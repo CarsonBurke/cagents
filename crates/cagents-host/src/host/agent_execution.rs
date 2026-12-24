@@ -681,7 +681,7 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
         None => Vec::new(),
     };
     if matches!(request.destination, Destination::New(_)) {
-        replaced.extend(starting::unlisted(spec, catalog.as_ref()));
+        replaced.extend(starting::unlisted(&selected, catalog.as_ref()));
     }
     selected.account = Some(account.id());
     let accepted = execution_registry
