@@ -3515,8 +3515,11 @@ fn a_failed_save_leaves_the_window_following_its_file_and_drops_its_reset() {
     // the mended file rather than replacing it.
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
+    app.settings.terminal_font_size = 20.0;
     let task = app.reset_settings_keeping(None);
     settle_settings_task(&mut app, task);
+    assert_eq!(app.settings.terminal_font_size, 20.0, "nothing was reset");
+    app.settings.terminal_font_size = AppSettings::default().terminal_font_size;
     std::fs::remove_dir(&path).unwrap();
     std::fs::write(&path, "schema_version = 3\nterminal_font_size = 18.0\n").unwrap();
     app.settings.ui_scale = 1.25;

@@ -2,6 +2,7 @@
 
 use super::*;
 use cosmic::app::Task;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Settings save-generation tracking, chat-preference dirty set, and
 /// serialized disk save lanes for both settings and window-view state.
@@ -21,6 +22,9 @@ pub(super) struct State {
     told_reset: u64,
     /// The copy of the settings file made for the reset under way.
     pub(super) kept_copy: Option<PathBuf>,
+    /// The settings the reset under way took out of force, and whether they
+    /// could be saved, for a reset that doesn't go through.
+    before_reset: Option<(Box<AppSettings>, bool)>,
     /// What the last read found wrong with the settings file, as reported
     /// under [`NoticeKey::SettingsFile`].
     pub(super) file_problem: Option<settings::FileProblem>,
@@ -48,6 +52,7 @@ impl State {
             reset_generation: None,
             told_reset: 0,
             kept_copy: None,
+            before_reset: None,
             file_problem: None,
             file_mended: false,
             save_lane: Arc::new(std::sync::Mutex::new(None)),
@@ -83,6 +88,7 @@ impl State {
         {
             self.reset_generation = None;
             self.kept_copy = None;
+            self.before_reset = None;
         }
     }
 
@@ -116,6 +122,7 @@ impl State {
         {
             self.reset_generation = None;
             self.kept_copy = None;
+            self.before_reset = None;
         }
         Some(saved.path)
     }
@@ -1304,9 +1311,28 @@ impl Cagents {
         self.status = Some(notice.with_key(NoticeKey::SettingsReset));
     }
 
+    /// Puts the settings in force before a reset back when the file could not
+    /// be replaced, so the window doesn't show, or later save, defaults that
+    /// nobody has. `None` when no reset failed.
+    pub(super) fn undo_failed_reset(&mut self) -> Option<Task<Message>> {
+        let state = &self.settings_persistence;
+        state
+            .reset_generation
+            .filter(|generation| *generation <= state.failed_generation())?;
+        let before = self.settings_persistence.before_reset.take();
+        self.settings_persistence.drop_failed_reset();
+        let (settings, write_blocked) = before?;
+        self.settings_write_blocked = write_blocked;
+        let previous = std::mem::replace(&mut self.settings, *settings);
+        self.refresh_settings_draft();
+        Some(self.synchronize_settings(&previous))
+    }
+
     pub(super) fn reset_settings_keeping(&mut self, kept: Option<PathBuf>) -> Task<Message> {
         self.settings_persistence.kept_copy = kept;
         let previous = std::mem::take(&mut self.settings);
+        self.settings_persistence.before_reset =
+            Some((Box::new(previous.clone()), self.settings_write_blocked));
         self.settings_ui.draft = SettingsDraft::from_settings(&self.settings);
         self.settings_ui.pending.clear();
         self.settings_ui.invalid.clear();

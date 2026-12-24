@@ -131,7 +131,7 @@ fn read_existing(path: &Path) -> Result<Option<Vec<u8>>, SettingsError> {
     }
 }
 
-fn missing(path: &Path) -> bool {
+pub(super) fn missing(path: &Path) -> bool {
     fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
 }
 
@@ -217,7 +217,8 @@ pub fn save_if_missing(path: &Path, settings: &AppSettings) -> Result<(), Settin
 }
 
 /// Gives the value at `path` in `adopted` back what it is in `base`. Values
-/// chosen together, and lists, go back whole.
+/// chosen together, and lists, go back whole. Where `base` has no table around
+/// the value, what the file has beside it stays: that is the file's to say.
 fn restore(adopted: &mut toml::Value, base: &toml::Value, path: &[Segment], policy: MergePolicy) {
     let [Segment::Key(key), rest @ ..] = path else {
         return;
@@ -232,6 +233,9 @@ fn restore(adopted: &mut toml::Value, base: &toml::Value, path: &[Segment], poli
         && current.is_table()
     {
         return restore(current, value, rest, policy);
+    }
+    if value.is_none() && !rest.is_empty() && policy.child(key).is_some() {
+        return;
     }
     match value {
         Some(value) => adopted.insert(key.clone(), value.clone()),
@@ -494,6 +498,47 @@ mod tests {
         assert_eq!(settings.panes_side_by_side, 5);
         assert_eq!(settings.keyboard_shortcuts.new_terminal, ["Ctrl+Alt+T"]);
         assert_eq!(settings.keyboard_shortcuts.new_channel, ["Ctrl+Alt+Y"]);
+    }
+
+    /// A permission mode that can't be used takes no other provider's default
+    /// with it, which would let that provider do more than the file says.
+    #[test]
+    fn an_unusable_permission_mode_leaves_the_other_providers_defaults() {
+        let (_directory, path) = settings_file();
+        fs::write(
+            &path,
+            "schema_version = 3\n\n[chat_permission_modes]\ncodex = \"bypassPermissions\"\n\n\
+             [new_agents]\nstart_with = \"fixed\"\n\n[new_agents.made]\n\
+             permission_modes = [\"claude\", \"codex\"]\n\n[new_agents.permission_modes]\n\
+             claude = 7\ncodex = \"readOnly\"\n",
+        )
+        .unwrap();
+        let read = read_file(&path);
+        let file = read.settings.unwrap();
+        let unused = read.problem.unwrap().unused.unwrap();
+        let base = AppSettings::default();
+        let (settings, _) = adopt_file(&file, &base, &base, &unused).unwrap();
+        assert_eq!(settings.new_agents, file.new_agents);
+        assert_eq!(
+            settings.chat_permission_mode(Provider::Codex),
+            Some("readOnly")
+        );
+    }
+
+    /// Whoever deletes the file under an open window loses nothing the window
+    /// still shows: its next save writes all of it, not one changed setting
+    /// among the defaults.
+    #[test]
+    fn a_save_after_the_file_was_deleted_writes_every_setting() {
+        let (_directory, path) = settings_file();
+        let base = AppSettings {
+            ui_scale: 1.25,
+            ..AppSettings::default()
+        };
+        let mut window = base.clone();
+        window.terminal_font_size = 20.0;
+        save_merged(&path, &base, &window).unwrap();
+        assert_eq!(load(&path).unwrap(), window);
     }
 
     /// Settings an older version left behind that can't be read stand in the

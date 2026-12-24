@@ -3240,7 +3240,13 @@ pub fn save_merged_with_chat_preferences(
     let path = path.as_ref();
     let _lock = settings_lock(path)?;
     let current = load_unlocked(path)?.settings;
-    let mut current = toml::Value::try_from(current)?;
+    // A file deleted since `base` says nothing about any setting, so nothing
+    // the caller still shows goes back to its default.
+    let mut current = if file::missing(path) {
+        toml::Value::try_from(base)?
+    } else {
+        toml::Value::try_from(current)?
+    };
     merge_changed_fields(
         &toml::Value::try_from(base)?,
         &toml::Value::try_from(desired)?,

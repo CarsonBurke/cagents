@@ -251,7 +251,7 @@ use std::{
 #[cfg(target_os = "linux")]
 use std::{
     any::Any,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use cosmic::{
