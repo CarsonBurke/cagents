@@ -135,15 +135,18 @@ impl Place {
     }
 }
 
-/// The primary checkout of the repository whose Git directory is `common`, or
-/// that directory itself where there is none.
+/// The directory Codex knows the repository whose Git directory is `common`
+/// by: the one whose `.git` is that directory, or names it, as where a bare
+/// repository is kept in a hidden folder beside its worktrees. The Git
+/// directory itself where there is none.
 fn primary_root(common: &Path) -> PathBuf {
-    match common.parent() {
-        Some(primary) if common.file_name().is_some_and(|name| name == ".git") => {
-            primary.to_path_buf()
-        }
-        _ => common.to_path_buf(),
-    }
+    common
+        .parent()
+        .filter(|parent| {
+            crate::project_location::git_directories(parent).is_some_and(|git| git.common == common)
+        })
+        .unwrap_or(common)
+        .to_path_buf()
 }
 
 /// What a chat does about the trust of its project.

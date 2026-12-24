@@ -377,6 +377,41 @@ fn codex_is_told_no_where_the_only_answer_is_one_it_does_not_look_for() {
     }
 }
 
+/// A bare repository in a hidden folder beside its worktrees is known to Codex
+/// by the folder that holds them all.
+#[test]
+fn an_answer_for_a_hidden_bare_repository_is_found() {
+    let mut fixture = Fixture::new();
+    let private = fixture.path("project/.bare/worktrees/worktree");
+    fs::rename(fixture.path("project/.git"), fixture.path("project/.bare")).unwrap();
+    fixture.write("project/.git", "gitdir: ./.bare\n");
+    fixture.write("project/.bare/config", "[core]\n\tbare = true\n");
+    fixture.write("worktree/.git", &format!("gitdir: {}\n", private.display()));
+    fixture.projects[0].repository = fixture.path("project/.bare");
+    assert_eq!(
+        fixture.place("worktree").unwrap().root,
+        fixture.path("project")
+    );
+    let undecided = || codex_undecided(&fixture.recipe("worktree", &[]), &fixture.path("worktree"));
+    assert!(undecided().is_some());
+    assert_eq!(
+        fixture.decides(Provider::Codex, "worktree", &AppSettings::default()),
+        Decision::Trust
+    );
+    fixture.write(
+        "home/.codex/config.toml",
+        &format!(
+            "[projects.{:?}]\ntrust_level = \"untrusted\"\n",
+            fixture.path("project")
+        ),
+    );
+    assert_eq!(undecided(), None);
+    assert_eq!(
+        fixture.decides(Provider::Codex, "worktree", &AppSettings::default()),
+        Decision::ProvidersOwn
+    );
+}
+
 /// Codex refuses to start in a project it trusts whose configuration is
 /// broken, the primary checkout's included.
 #[test]
