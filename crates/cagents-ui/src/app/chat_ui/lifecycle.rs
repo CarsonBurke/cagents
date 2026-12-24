@@ -2289,8 +2289,8 @@ impl Cagents {
             } else {
                 self.chat_ui.draft_attachments.insert(card, attachments);
             }
-            if let Some(unsent) = &runtime.attachment_inserts.unsent {
-                self.chat_ui.unsent_attachments.insert(card, unsent.clone());
+            if let Some(unsent) = runtime.attachment_inserts.left_unsent() {
+                self.chat_ui.unsent_attachments.insert(card, unsent);
             } else {
                 self.chat_ui.unsent_attachments.remove(&card);
             }

@@ -720,6 +720,7 @@ mod tests {
                     Err("cancelled while keeping".into())
                 }
             },
+            &Default::default(),
         )
         .unwrap_err();
         assert!(matches!(&error, StagingError::Refused(_)), "{error}");

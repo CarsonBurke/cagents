@@ -39,6 +39,7 @@ mod unsent {
     pub(super) const FAILED: &str = "nothing from this drop was sent.";
     /// The draft changed where what a device was being sent was to go.
     pub(super) const MOVED: &str = "You changed the text where this was going.";
+    pub(super) const REOPENED: &str = "This chat reopened before it was sent.";
 }
 
 /// Why a clipboard image was not attached.
@@ -299,6 +300,22 @@ impl Pending {
         let all = sources.len() == cancelled.len();
         self.keep_unsent(sources, unsent::MOVED.into(), None);
         all
+    }
+
+    /// What a device hasn't received of a draft whose pane is being replaced,
+    /// for the next one to offer. What is still on its way ends with the pane.
+    pub(super) fn left_unsent(&self) -> Option<Unsent> {
+        let mut unsent = self.unsent.clone();
+        if !self.sources.is_empty() {
+            let kept = unsent.get_or_insert_with(|| Unsent {
+                sources: Vec::new(),
+                reason: String::new(),
+                send: None,
+            });
+            kept.sources.extend(self.sources.values().cloned());
+            kept.reason = unsent::REOPENED.into();
+        }
+        unsent
     }
 
     /// Adds `sources` to what wasn't sent, for `reason`.
@@ -3177,6 +3194,26 @@ pub(super) mod tests {
         assert_eq!(
             pending.unsent.as_ref().unwrap().caption(),
             format!("{} The file wasn't attached.", unsent::MOVED)
+        );
+    }
+
+    /// A pane replaced while a device was being sent a file leaves the file for
+    /// the next one to offer, as it leaves the text.
+    #[test]
+    fn a_replaced_pane_leaves_what_was_being_sent() {
+        let _admission = attachment_draft::test_admission();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Claude, Some("replaced-pane"));
+        let target = chat_runtime(&app, card).target;
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        let id = runtime.begin_attachment_insert().id();
+        let files = vec![PathBuf::from("/fixture/first.txt")];
+        let pending = &mut runtime.attachment_inserts;
+        pending.sources.insert(id, Source::Files(files));
+        app.stash_unsent_chat(card);
+        assert_eq!(
+            app.chat_ui.unsent_attachments[&card].caption(),
+            format!("{} The file wasn't attached.", unsent::REOPENED)
         );
     }
 
