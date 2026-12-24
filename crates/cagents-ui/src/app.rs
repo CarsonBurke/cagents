@@ -183,6 +183,7 @@ mod shared_views;
 mod sidebar_selection_ui;
 mod sidebar_ui;
 mod source_control_ui;
+mod standing;
 mod start_ui;
 mod startup_gate;
 mod startup_restore;

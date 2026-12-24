@@ -10085,6 +10085,10 @@ fn a_busy_refusal_gives_way_to_an_exit_reported_after_it() {
         chat_runtime(&app, card).error.as_deref(),
         Some(chat::failure::delivery::ACCOUNT_SWITCH_BUSY)
     );
+    assert!(
+        app.sidebar_state.card_activity(card).is_some(),
+        "it is still connected, so what it does is known"
+    );
     republish(&handle, |snapshot| snapshot.exited = true);
     drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
     let runtime = chat_runtime(&app, card);
@@ -18412,6 +18416,12 @@ fn a_chat_awaiting_admission_still_reads_its_work() {
     let target = chat_runtime(&app, card).target;
     app.chat_runtime_mut(target).unwrap().connection = Connection::AwaitingAdmission;
     assert!(app.inspector_watches(conversation));
+    // Nothing was lost: this window has yet to open it.
+    app.observe_agent_activity_for_card(card, None);
+    assert_eq!(
+        app.card_agent(app.card_state(card).unwrap()),
+        Some((Provider::Codex, crate::agent::standing::Standing::Starting))
+    );
 }
 
 /// A chat labels the pull requests its conversation named from what was

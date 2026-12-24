@@ -316,7 +316,7 @@ impl Cagents {
             })
             .map(|(card, detail)| {
                 let fact = Fact {
-                    kind: sidebar::START_REFUSED.into(),
+                    kind: crate::chat::unfinished::START_REFUSED.into(),
                     words: "couldn’t start".into(),
                     unfinished: true,
                     at_ms: None,
