@@ -1233,6 +1233,7 @@ mod tests {
         use cosmic::iced::futures::StreamExt;
 
         let (mut app, card, terminal) = restored_ended_card();
+        app.workspace.resize_viewport(1_200.0);
         drop(app.attach_retained_outputs([card]));
         let retry = app.update(Message::RetainedTerminalAttached {
             card,
