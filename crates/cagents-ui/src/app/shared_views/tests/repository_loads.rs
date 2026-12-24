@@ -2,7 +2,7 @@
 //! [`Cagents::defer_repository_reconciliation`].
 
 use super::*;
-use crate::app::projection_oracle::{Snapshot, assert_projected};
+use crate::app::projection_oracle::assert_projected;
 use crate::app::terminal_output_tests::projections;
 use crate::model::WorktreeId;
 use crate::workspace_model::{ModelChannel, ModelProject};
@@ -438,13 +438,15 @@ fn a_load_that_opens_cards_reconciles_at_once() {
 }
 
 /// A run of background loads projects once before the pass that reconciles
-/// them, however many there are, and leaves everything the window derives as
-/// projecting after each load does.
+/// them, however many there are. It leaves the workspace that projecting after
+/// each load leaves, with everything the window derives from it current.
 #[test]
 fn background_loads_share_one_projection() {
     let workspace = RestoredWorkspace::new();
     let run = |shares: bool| {
         let (mut app, loads) = workspace.app();
+        let (sender, published) = test_model_channel();
+        app.workspace_model_tx = sender;
         drop(app.project_workspace(false));
         if shares {
             app.shared_projection.enable();
@@ -460,14 +462,16 @@ fn background_loads_share_one_projection() {
         drop(app.update(Message::SharedProjectionDue));
         assert_eq!(projections() - before, reconciled);
         assert_projected(&mut app);
-        (loading, reconciled, Snapshot::capture(&app))
+        ((loading, reconciled), self::reconciled(&app, &published))
     };
 
-    let (loading, reconciled, shared) = run(true);
-    assert_eq!((loading, reconciled), (0, 2));
-    let (loading, reconciled, each) = run(false);
-    assert_eq!((loading, reconciled), (4, 5));
-    assert_eq!(shared.differences(&each), Vec::<String>::new());
+    let (passes, shared) = run(true);
+    assert_eq!(passes, (0, 2));
+    let (passes, each) = run(false);
+    assert_eq!(passes, (4, 5));
+    assert_eq!(shared.durable, each.durable);
+    assert_eq!(shared.model, each.model);
+    assert_eq!(shared.baseline, each.baseline);
 }
 
 /// A message that is no part of the run finds what the loads left owed both
