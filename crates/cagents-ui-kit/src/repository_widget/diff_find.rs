@@ -134,6 +134,16 @@ impl DiffMatches {
         self.rows.get(index)
     }
 
+    /// The match that begins at `at`, a place in the unified rows.
+    fn at(&self, at: At) -> Option<usize> {
+        let row = self.on(UNIFIED, at.row)?;
+        let index = row
+            .ranges
+            .binary_search_by_key(&at.byte, |range| range.start)
+            .ok()?;
+        Some(row.first + index)
+    }
+
     /// The number of matches before unified row `row`.
     fn before_row(&self, row: usize) -> usize {
         let index = self.rows.partition_point(|matched| matched.row < row);
@@ -244,27 +254,31 @@ impl RepositoryRuntime {
         crate::text_selection::document::Document::selected_text(self)
     }
 
-    fn diff_find_origin(&self) -> Option<At> {
+    /// The unified row that shows what `row` of `side` does.
+    fn unified_row(&self, side: Side, row: usize) -> Option<usize> {
+        if side == UNIFIED {
+            return Some(row);
+        }
         let model = self.diff_model()?;
+        let row = model.split_rows.get(row)?;
+        let line = |old: Option<u32>, new: Option<u32>| if side == OLD { old } else { new };
+        let wanted = line(row.old_line, row.new_line)?;
+        model
+            .inline_rows
+            .iter()
+            .position(|row| line(row.old_line, row.new_line) == Some(wanted))
+    }
+
+    /// Where a search starts: at the selection when it is on screen, or else
+    /// at the top of the screen.
+    fn diff_find_origin(&self) -> Option<At> {
         let shown = self.live_diff_viewport();
-        let unified = |side: Side, row: usize| {
-            if side == UNIFIED {
-                return Some(row);
-            }
-            let row = model.split_rows.get(row)?;
-            let line = |old: Option<u32>, new: Option<u32>| if side == OLD { old } else { new };
-            let wanted = line(row.old_line, row.new_line)?;
-            model
-                .inline_rows
-                .iter()
-                .position(|row| line(row.old_line, row.new_line) == Some(wanted))
-        };
         if let Some(selection) = self.selection() {
             let (start, _) = selection.ends();
             let (top, height) = self.extent(start.row);
             if top + height > shown.offset && top < shown.offset + shown.height {
                 return Some(At {
-                    row: unified(selection.side, start.row)?,
+                    row: self.unified_row(selection.side, start.row)?,
                     byte: start.byte,
                 });
             }
@@ -274,9 +288,26 @@ impl RepositoryRuntime {
         };
         let row = match self.diff_mode {
             DiffMode::Inline => row,
-            DiffMode::Split => unified(NEW, row).or_else(|| unified(OLD, row))?,
+            DiffMode::Split => self
+                .unified_row(NEW, row)
+                .or_else(|| self.unified_row(OLD, row))?,
         };
         Some(At { row, byte: 0 })
+    }
+
+    /// The match to be on once a comparison that replaced another was searched
+    /// for the same text: the one that is still selected, or else the first
+    /// from what is on screen. The old number can be any line of the new one.
+    fn match_kept(&self) -> usize {
+        let matches = &self.diff_find.matches;
+        self.selection()
+            .and_then(|selection| {
+                let (start, _) = selection.ends();
+                let row = self.unified_row(selection.side, start.row)?;
+                matches.at(At { row, ..start })
+            })
+            .or_else(|| Some(matches.from(self.diff_find_origin()?)))
+            .unwrap_or(0)
     }
 
     pub(super) fn step_diff_find(&mut self, forward: bool) {
@@ -414,7 +445,7 @@ impl RepositoryRuntime {
             Err(error) => (Arc::default(), Some(error)),
         };
         if same_query {
-            find.current = find.current.min(find.total().saturating_sub(1));
+            self.diff_find.current = self.match_kept();
             return Task::none();
         }
         find.current = find.origin.map_or(0, |origin| find.matches.from(origin));
