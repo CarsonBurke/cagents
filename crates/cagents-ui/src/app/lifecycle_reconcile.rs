@@ -1175,6 +1175,15 @@ impl Cagents {
                     session.current_url = url;
                     durable_changed = true;
                 }
+                // The site is the page's saved name. An address reported
+                // again also replaces a page's title an earlier build saved.
+                if self.browser_stand_in(id).is_none()
+                    && let Some(CardKind::Browser(session)) =
+                        self.card_state(id).map(|card| &card.kind)
+                {
+                    let site = session.site().to_owned();
+                    durable_changed |= self.apply_reported_title(id, site);
+                }
             }
             BrowserEvent::HistoryChanged { entries, current } => {
                 #[cfg(target_os = "linux")]
@@ -1202,10 +1211,16 @@ impl Cagents {
                     tasks.push(self.save_reported_scroll_soon());
                 }
             }
-            // A pane standing in shows the person's page under a saved
-            // card that may be an agent's, so its title isn't saved.
-            BrowserEvent::TitleChanged(Some(title)) if self.browser_stand_in(id).is_none() => {
-                durable_changed |= self.apply_reported_title(id, title);
+            // The engine reports the title with each document it shows, or
+            // the address of one without a title.
+            BrowserEvent::TitleChanged(title) => {
+                let title = title.as_deref().and_then(browser_host::tab_title);
+                if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id)
+                    && browser.title != title
+                {
+                    browser.title = title;
+                    tasks.push(self.sync_scoped_chrome(&[id]));
+                }
             }
             BrowserEvent::InputMethod(ime) => {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
@@ -1381,9 +1396,7 @@ impl Cagents {
             }
             // Taken in above.
             BrowserEvent::OfferImport(_) => {}
-            BrowserEvent::FocusChanged(_)
-            | BrowserEvent::TitleChanged(_)
-            | BrowserEvent::ScrollChanged { .. } => {}
+            BrowserEvent::FocusChanged(_) | BrowserEvent::ScrollChanged { .. } => {}
         }
         if durable_changed {
             self.persist();

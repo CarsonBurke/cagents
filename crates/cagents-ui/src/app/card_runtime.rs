@@ -125,6 +125,9 @@ pub(super) struct BrowserRuntime {
     /// The pointer's shape over the page, from engines that report it.
     pub(super) cursor: Option<cosmic::iced::mouse::Interaction>,
     pub(super) load_state: Option<String>,
+    /// The title the page last reported, kept here and nowhere else. Read it
+    /// through [`Cagents::page_title`], which says where it may show.
+    pub(super) title: Option<String>,
     /// A page the browser loaded and couldn't show, such as a PDF, which the
     /// pane shows in its place.
     pub(super) document: Option<Box<browser_document::BrowserDocument>>,
@@ -523,7 +526,12 @@ pub(super) struct CardChrome {
     pub(super) browser_reload_id: widget::Id,
     pub(super) browser_address_id: widget::Id,
     pub(super) type_label: &'static str,
+    /// What the pane is called, in its tab and wherever else one is named.
     pub(super) title: String,
+    /// The page's own title, which the tab of a page the person opened shows
+    /// in place of `title`, its site.
+    pub(super) page_title: Option<String>,
+    /// How wide the tab's title is, whichever it shows.
     pub(super) title_width: f32,
     /// The number at the end of `title`, for one titled as another beside it.
     pub(super) number_suffix: Option<String>,
@@ -566,6 +574,7 @@ impl CardChrome {
             browser_address_id: card_control_id(id, "browser.address"),
             type_label,
             title: title.to_owned(),
+            page_title: None,
             title_width: chrome_ui::measure_tab_title(title),
             number_suffix: None,
             terminal_title_source: None,
@@ -577,6 +586,25 @@ impl CardChrome {
             close_name: card_close_name(type_label, title),
             works_in: None,
         }
+    }
+
+    /// Shows `page` in the tab, its tooltip and what a screen reader reads of
+    /// it, each beside the address, which a page can't write.
+    pub(super) fn with_page_title(mut self, page: Option<&str>) -> Self {
+        if let Some(page) = page {
+            self.tooltip = format!("{page}\n{}", self.caption);
+            self.title_width = chrome_ui::measure_tab_title(page);
+            self.focused_name = card_accessible_name(self.type_label, page, &self.caption, true);
+            self.unfocused_name = card_accessible_name(self.type_label, page, &self.caption, false);
+            self.close_name = card_close_name(self.type_label, page);
+            self.page_title = Some(page.to_owned());
+        }
+        self
+    }
+
+    /// The title the tab shows.
+    pub(super) fn tab_title(&self) -> &str {
+        self.page_title.as_deref().unwrap_or(&self.title)
     }
 
     pub(super) fn with_caption_source(mut self, source: CaptionSource<'static>) -> Self {
@@ -606,11 +634,13 @@ impl CardChrome {
         &self,
         type_label: &str,
         title: &str,
+        page: Option<&str>,
         caption: &CaptionSource<'_>,
         works_in: Option<&str>,
     ) -> bool {
         self.type_label == type_label
             && self.title == title
+            && self.page_title.as_deref() == page
             && self.caption_source.as_ref() == Some(caption)
             && self.works_in.as_deref() == works_in
     }

@@ -3124,7 +3124,7 @@ impl Cagents {
         let chrome = self.card_chrome.get(&id);
         let title = chrome.map_or_else(
             || card.map_or("Column", |card| self.card_display_title(card)),
-            |chrome| chrome.title.as_str(),
+            CardChrome::tab_title,
         );
         let focus_id = self.card_header_widget_id(id);
         let caption = chrome

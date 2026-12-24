@@ -63,6 +63,7 @@ mod tests {
             address_error: false,
             cursor: None,
             load_state: None,
+            title: None,
             document: None,
             find: None,
             zoom: cagents_browser::zoom::FULL,

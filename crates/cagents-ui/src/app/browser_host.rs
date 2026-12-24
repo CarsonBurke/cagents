@@ -11,28 +11,67 @@ use iced_accessibility::{
     accesskit::{Node, Rect, Role},
 };
 
-/// Page-controlled titles can contain a credential URL or arbitrary secret
-/// text. Bounding or attempting to recognize URL-shaped substrings does not
-/// establish a safe presentation boundary. Preserve them in navigation state,
-/// but name a page by its site and use SanitizedLocation in application chrome.
-pub(super) const TITLE: &str = "Browser";
+/// `title`, as its page reported it, as a tab shows it: one line of bounded
+/// length, without control or direction characters. `None` when nothing is
+/// left to read.
+#[cfg(target_os = "linux")]
+pub(super) fn tab_title(title: &str) -> Option<String> {
+    normalize_card_name(title).filter(|title| title.chars().any(char::is_alphanumeric))
+}
 
-/// The site a pane is on, as its address names it without what may be private
-/// there, or [`TITLE`] on a page that has none.
-pub(super) fn site(session: &crate::model::BrowserSession) -> &str {
+/// Whether `title` is only `session`'s address, which the engine reports for
+/// a page that has no title, or none yet. An address can carry a password or
+/// a token, so the site names the page instead.
+#[cfg(target_os = "linux")]
+fn is_address(title: &str, session: &crate::model::BrowserSession) -> bool {
     let url = &session.current_url;
-    if !matches!(url.scheme(), "http" | "https") {
-        return TITLE;
+    let after = |prefix: &str| {
+        title
+            .get(..prefix.len())
+            .filter(|start| start.eq_ignore_ascii_case(prefix))
+            .map(|_| &title[prefix.len()..])
+    };
+    if after(url.scheme()).is_some_and(|rest| rest.starts_with(':')) {
+        return true;
     }
-    let site = &url[url::Position::BeforeHost..url::Position::AfterPort];
-    site.strip_prefix("www.")
-        .filter(|rest| rest.contains('.'))
-        .unwrap_or(site)
+    // The engine leaves `http://` out.
+    [
+        &url[url::Position::BeforeHost..url::Position::AfterPort],
+        session.site(),
+    ]
+    .into_iter()
+    .filter(|site| !site.is_empty())
+    .filter_map(after)
+    .any(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
+}
+
+impl Cagents {
+    /// The title of the page in `card`, for its tab and nothing else: a page
+    /// writes its own, which can hold anything from it, such as a message's
+    /// subject or a token, so it is kept in the window's memory and every
+    /// other place names the page by its site ([`presentation_title`]).
+    /// `None` until the page reports one, and for a page that isn't known to
+    /// be the person's own.
+    #[cfg(target_os = "linux")]
+    pub(super) fn page_title<'a>(&'a self, card: &'a CardState) -> Option<&'a str> {
+        let CardKind::Browser(session) = &card.kind else {
+            return None;
+        };
+        let Some(CardRuntime::Browser(browser)) = self.cards.get(&card.id) else {
+            return None;
+        };
+        browser.title.as_deref().filter(|title| {
+            self.given_pane_name(card.id).is_none()
+                && self.browser_stand_in(card.id).is_none()
+                && self.browser_pane_owner(card.id, session.id) == browser_agents::Owner::Person
+                && !is_address(title, session)
+        })
+    }
 }
 
 pub(super) fn presentation_title<'a>(kind: &'a CardKind, title: &'a str) -> &'a str {
     match kind {
-        CardKind::Browser(session) => site(session),
+        CardKind::Browser(session) => session.site(),
         _ => title,
     }
 }
@@ -838,7 +877,7 @@ mod tests {
     }
 
     #[test]
-    fn browser_page_titles_are_private_to_state_in_every_chrome_presenter() {
+    fn a_page_title_an_earlier_build_saved_shows_nowhere() {
         let raw = "https://alice:password@example.test/page?secret=oauth#token";
         let (mut app, card, _) = app(raw);
         assert_eq!(
@@ -898,9 +937,15 @@ mod tests {
             ("https://example.test:443/", "example.test"),
             ("https://www./", "www."),
             ("http://[::1]:8080/", "[::1]:8080"),
-            ("about:blank", TITLE),
-            ("data:text/plain,secret", TITLE),
-            ("file:///home/alice/secret.html", TITLE),
+            ("about:blank", crate::model::BrowserSession::UNSITED),
+            (
+                "data:text/plain,secret",
+                crate::model::BrowserSession::UNSITED,
+            ),
+            (
+                "file:///home/alice/secret.html",
+                crate::model::BrowserSession::UNSITED,
+            ),
         ] {
             let (app, card, _) = app(address);
             let card = app.card_state(card).unwrap();

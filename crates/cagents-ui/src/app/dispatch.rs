@@ -2443,9 +2443,12 @@ impl Cagents {
                 if self.browser_event_is_stale(card, profile.as_ref(), &event) {
                     return Task::none();
                 }
-                // Only the deferred save reads a page's scroll offset.
-                if matches!(event, BrowserEvent::ScrollChanged { .. })
-                    && !self.update_tail_may_close_or_commit()
+                // Only the deferred save reads a page's scroll offset, and only
+                // the pane's own tab its title, which a page can animate.
+                if matches!(
+                    event,
+                    BrowserEvent::ScrollChanged { .. } | BrowserEvent::TitleChanged(_)
+                ) && !self.update_tail_may_close_or_commit()
                 {
                     projection = Projection::Unchanged;
                 }

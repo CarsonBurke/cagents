@@ -68,7 +68,9 @@ pub struct Pane {
 
 impl Pane {
     /// The name the pane shows: the person's, else an agent's, else its own
-    /// title. A chat saved before it had one is a new chat.
+    /// title. A chat saved before it had one is a new chat. A browser pane is
+    /// named by its site: earlier builds saved the page's own title, which is
+    /// for the person's tab alone.
     pub fn shown_title(&self) -> &str {
         self.user_title
             .as_deref()
@@ -79,6 +81,7 @@ impl Pane {
                 {
                     super::NEW_CHAT
                 }
+                CardKind::Browser(session) => session.site(),
                 _ => &self.title,
             })
     }
