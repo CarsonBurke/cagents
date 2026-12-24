@@ -2035,8 +2035,8 @@ fn a_move_never_admitted_reopens_nothing() {
         picked: false,
         done: Arc::default(),
     });
-    // A pass that began before that can still save a wait of its own, which
-    // would take the place of the one below. None saves any after this.
+    // A pass that began before that can still change the wait saved below, and
+    // the attempt would no longer hold the current one.
     chat.scan();
     let wait = LimitWait::new(
         Lineage(id),
