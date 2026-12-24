@@ -336,14 +336,15 @@ install_status=0
 installed && choose
 
 # The installer names the cause first, with any lines on what to do about it
-# below. A full disk shows only in the words of the tool that met it.
+# below. The coordinator that runs it adds that it failed. A full disk shows
+# only in the words of the tool that met it.
 case $errors in
     *'No space left on device'*)
         failed "The disk is full. Free some space, then open Cagents again."
         ;;
 esac
 reason=$(printf '%s\n' "$errors" \
-    | awk 'sub(/^cagents-install: /, "") { if (said++) exit } said')
+    | awk 'sub(/^cagents-install: /, "") { if (said++) exit } /^cagents: / { if (said) exit } said')
 case $reason in
     '') ;;
     *"

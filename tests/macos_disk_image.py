@@ -705,7 +705,8 @@ touch "$4/.previous" "$HOME/installed"
              "echo 'cagents-install: could not stage the release' >&2\nexit 1",
              "The disk is full. Free some space, then open Cagents again."),
             ("echo 'cagents-install: the background service is running.' >&2\n"
-             "echo 'Quit cagents, then run:' >&2\necho '  cagents daemon stop' >&2\nexit 1",
+             "echo 'Quit cagents, then run:' >&2\necho '  cagents daemon stop' >&2\n"
+             "echo 'cagents: installer failed (exit status: 1)' >&2\nexit 1",
              "The installer said: the background service is running.\n"
              "Quit cagents, then run:\n  cagents daemon stop\n\nThen open Cagents again."),
         )
