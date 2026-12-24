@@ -778,6 +778,16 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
         if !first_frame_probe {
             *gpu_wake.borrow_mut() = cagents_ui::gpu_wake::start();
         }
+        // Reading the installed fonts takes as long as reading the workspace.
+        // The application waits for this before it shapes any text, and reads
+        // them itself if the thread can't start.
+        if !first_frame_probe
+            && let Err(error) = std::thread::Builder::new()
+                .name("font-scan".into())
+                .spawn(cagents_ui_terminal::drop_faces_without_advances)
+        {
+            tracing::debug!(%error, "Could not read the fonts ahead");
+        }
         let device_source = if device_window_scoped && source.is_some() {
             source.map(str::to_owned)
         } else {
