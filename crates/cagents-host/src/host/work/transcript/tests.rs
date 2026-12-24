@@ -193,6 +193,47 @@ fn claude_edits_point_at_their_directory_s_branch() {
     );
 }
 
+/// Only an edit's files say whether anyone would commit them.
+#[test]
+fn an_edit_keeps_the_files_it_changed() {
+    let mut reader = Reader::work_only(Format::Claude, false);
+    let mut found = Vec::new();
+    for line in [
+        claude_call("t1", "Write", json!({"file_path": "/w/app/src/main.rs"})),
+        claude_result("t1", json!("Written."), false),
+        claude_call("t2", "Bash", json!({"command": "git commit -qam 'Fix it'"})),
+        claude_result("t2", json!(""), false),
+    ] {
+        reader.line(line.to_string().as_bytes(), &mut found);
+    }
+    let files = found
+        .iter()
+        .map(|found| (found.signal.relation, found.origin.files.clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        files,
+        [
+            (Relation::Edited, vec!["main.rs".to_owned()]),
+            (Relation::Edited, Vec::new()),
+        ]
+    );
+
+    let files = edits(["src/b.rs", "a.rs", "src/c.rs"])
+        .into_iter()
+        .map(|edit| (edit.signal.reference, edit.files))
+        .collect::<Vec<_>>();
+    let of = |directory: Option<&str>| Reference::CurrentBranch {
+        directory: directory.map(str::to_owned),
+    };
+    assert_eq!(
+        files,
+        [
+            (of(None), vec!["a.rs".to_owned()]),
+            (of(Some("src")), vec!["b.rs".to_owned(), "c.rs".to_owned()]),
+        ]
+    );
+}
+
 #[test]
 fn a_message_steered_into_a_claude_turn_mentions_what_it_names() {
     let queued = |origin: &str, text: &str| {

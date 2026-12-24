@@ -344,6 +344,30 @@ fn managed_gallery_cannot_open_a_different_local_hint_externally() {
     });
 }
 
+/// An image file in a worktree being deleted isn't handed to another app,
+/// as no file there is; a web image has no worktree.
+#[test]
+fn an_image_in_a_worktree_being_deleted_opens_in_no_other_app() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let worktree = PathBuf::from("/repo/feature");
+    app.project_ui.begin_deleting(worktree.clone());
+
+    let file = Url::from_file_path(worktree.join("chart.png")).unwrap();
+    assert_eq!(app.open_image_externally(External::Url(file)).units(), 0);
+    assert_eq!(
+        app.status.take().map(|notice| notice.message).as_deref(),
+        Some("That worktree is being deleted.")
+    );
+
+    // Neither task is run, so nothing opens here.
+    let beside = Url::from_file_path("/repo/other/chart.png").unwrap();
+    let web = Url::parse("https://example.com/chart.png").unwrap();
+    for url in [beside, web] {
+        assert_ne!(app.open_image_externally(External::Url(url)).units(), 0);
+        assert!(app.status.is_none());
+    }
+}
+
 /// A stored image's kept copy goes to the system's opener under the
 /// image's own label; a copy that couldn't be kept says why.
 #[test]

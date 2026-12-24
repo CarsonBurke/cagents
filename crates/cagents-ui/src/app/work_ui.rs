@@ -115,27 +115,13 @@ impl Cagents {
                 move |result| Action::Pinned(ticket, result),
             ),
             Effect::OpenWorktree { project, path } => {
-                let opened = self
+                let project = self
                     .sidebar_model
                     .projects
                     .iter()
                     .find(|candidate| candidate.repository == project)
-                    .and_then(|project| {
-                        let worktree = project
-                            .worktrees
-                            .iter()
-                            .find(|worktree| worktree.path == path)?;
-                        Some(SidebarAction::OpenWorktree {
-                            project_id: project.id,
-                            worktree_id: worktree.id,
-                            path: worktree.path.clone(),
-                        })
-                    });
-                match opened {
-                    Some(action) => self.dispatch(Message::Sidebar(action)),
-                    // A worktree the sidebar has not listed yet still opens.
-                    None => self.navigate_to_worktree(path, false),
-                }
+                    .map(|project| project.id);
+                self.open_project_worktree(project, path)
             }
             Effect::OpenPullRequest {
                 project,

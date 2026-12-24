@@ -734,6 +734,13 @@ fn saved_device_reload_failure_keeps_selection_and_allows_retry() {
     );
 }
 
+/// What the window last reported. An update files its report among the
+/// notices as it ends.
+fn last_notice(app: &Cagents) -> Option<&str> {
+    let entry = app.notices.recent().next()?;
+    Some(entry.notice.message.as_str())
+}
+
 /// A device window's Files lists the device's checkout with its Git
 /// status, keeps it current on the device timer, and opens its rows on
 /// the device rather than on this computer.
@@ -919,7 +926,6 @@ fn a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes() {
     settle(&mut app);
 
     // No editor here reaches the device.
-    app.status = None;
     drop(
         app.update(Message::Sidebar(SidebarAction::OpenFileInEditor {
             key: key.clone(),
@@ -928,7 +934,10 @@ fn a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes() {
         })),
     );
     assert!(!app.device_ui.open);
-    assert!(app.status.is_some());
+    assert_eq!(
+        last_notice(&app),
+        Some("The selected editor is no longer available.")
+    );
 
     // A folder project on the device is listed through the device too,
     // and a poll that finds it as it was leaves the rows alone.
@@ -1161,8 +1170,9 @@ fn remote_row_navigation_and_metadata_keep_daemon_paths() {
     );
     assert_eq!(*app.sidebar_model.external_editors, [editor]);
     drop(app.update(Message::ProjectUi(project_ui::Action::Finished(Ok(())))));
-    assert!(
-        app.status.is_none(),
+    assert_eq!(
+        last_notice(&app),
+        None,
         "Background local completions must not warn in a device window"
     );
     drop(
@@ -1170,10 +1180,7 @@ fn remote_row_navigation_and_metadata_keep_daemon_paths() {
             "code exited".into(),
         )))),
     );
-    assert_eq!(
-        app.status.take().unwrap().message,
-        "Couldn't open that app."
-    );
+    assert_eq!(last_notice(&app), Some("Couldn't open that app."));
     let root = tempfile::tempdir().unwrap();
     let local_target = root.path().join("unrelated-local");
     std::fs::create_dir(&local_target).unwrap();
@@ -4229,10 +4236,10 @@ fn files_opens_the_saved_file_in_this_computers_app() {
     let id = only(&app);
     drop(app.update(Message::DeviceFileFetched(
         id,
-        Ok(super::file_ui::Fetched {
+        Ok(Box::new(super::file_ui::Fetched {
             copy: "/cache/first".into(),
             save_back: Some(Err(super::file_ui::ReadOnly::Outdated)),
-        }),
+        })),
     )));
     assert_eq!(
         app.device_ui.notice.as_deref(),
@@ -4280,10 +4287,10 @@ fn files_opens_the_saved_file_in_this_computers_app() {
     let copy = test.copy.clone();
     drop(app.update(Message::DeviceFileFetched(
         id,
-        Ok(super::file_ui::Fetched {
+        Ok(Box::new(super::file_ui::Fetched {
             copy: copy.clone(),
             save_back: Some(Ok(test.writable.clone())),
-        }),
+        })),
     )));
     assert_eq!(
         app.device_ui.notice.as_deref(),
@@ -4421,17 +4428,17 @@ fn a_file_files_cannot_show_offers_this_computers_app() {
         let id = *app.external_opens.device_file_opens.keys().next().unwrap();
         drop(app.update(Message::DeviceFileFetched(
             id,
-            Ok(super::file_ui::Fetched {
+            Ok(Box::new(super::file_ui::Fetched {
                 copy: "/cache/report.pdf".into(),
                 save_back: Some(Err(super::file_ui::ReadOnly::NotText)),
-            }),
+            })),
         )));
         // Files can't save it either, so the notice offers no way back.
         assert_eq!(
             app.device_ui.notice.as_deref(),
             Some(
-                "Opened a read-only copy of report.pdf: only text files up to 512 KiB \
-                     save back to the device."
+                "Opened a read-only copy of report.pdf: the device runs an older cagents that \
+                     takes back only text files up to 512 KiB; update it from the device banner."
             )
         );
 
@@ -4485,10 +4492,10 @@ fn a_listed_files_menu_opens_it_in_this_computers_app() {
     let test = super::device_copy::tests::writable("/remote/project", "notes.txt", "notes");
     drop(app.update(Message::DeviceFileFetched(
         id,
-        Ok(super::file_ui::Fetched {
+        Ok(Box::new(super::file_ui::Fetched {
             copy: test.copy.clone(),
             save_back: Some(Ok(test.writable.clone())),
-        }),
+        })),
     )));
     assert_eq!(
         app.device_ui.notice.as_deref(),

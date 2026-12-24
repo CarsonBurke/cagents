@@ -1316,7 +1316,7 @@ impl Session {
             ),
             Err(error) => {
                 tracing::debug!(
-                    message = error.message,
+                    error = error.message,
                     "cannot read what each agent is doing"
                 );
                 // Its reply may still come, and is no answer to what is asked next.
@@ -2784,7 +2784,9 @@ fn provider_line(member: &Member) -> Option<&'static str> {
         Shown::Starting => Some("The provider is starting."),
         Shown::Stopping => Some("It was told to stop, and its turn hasn't ended yet."),
         // One that was cut off or crashed is told of with what it lost.
-        Shown::Failed(Failure::Failed) if !run_failed => Some("Its last turn failed."),
+        Shown::Failed(Failure::Failed) if !run_failed => {
+            Some("The agent failed and hasn't been tried again.")
+        }
         _ => None,
     }
 }

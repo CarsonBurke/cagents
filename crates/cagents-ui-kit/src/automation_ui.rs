@@ -12,7 +12,6 @@ use crate::{
         prompts::{Decision, Outcome},
     },
     candidates::steward::MAX_AT_ONCE,
-    chat::permission_mode,
     design::space,
     ui_controls::Calendar,
 };
@@ -39,7 +38,8 @@ use formatting::*;
 pub use formatting::{
     confirmation_cancel_id, confirmation_confirm_id, draft_dialog_discard_id,
     draft_dialog_focus_id, draft_dialog_keep_id, draft_editor_focus_id, open_run_agent_id,
-    permission_label, question_opener_id, schedule_description, when_description,
+    permission_allows, permission_label, question_opener_id, schedule_description,
+    when_description,
 };
 use rows::{Derived, Tracked};
 pub use run_work::{RunWork, WorkItem};
@@ -958,31 +958,17 @@ impl Draft {
             .collect()
     }
 
-    /// The permissions its agent can start with, as a definition names them:
-    /// the agent's own default first, as an empty one. One saved that isn't
-    /// among them stays offered while it is the saved or the chosen one.
+    /// The permissions its agent can start with, as a definition names them.
     fn permission_choices(&self) -> Vec<String> {
-        let provider = provider(self.provider);
-        let mut choices = vec![String::new()];
-        choices.extend(permission_mode::unattended_modes(provider));
         let saved = self
             .baseline
             .as_ref()
             .filter(|values| values.provider == self.provider)
             .map(|values| &values.permission);
-        for mode in saved.into_iter().chain([&self.permission]) {
-            if choices.contains(mode) {
-                continue;
-            }
-            // Another spelling of one offered takes its place, so that what
-            // was saved stays as it was.
-            let meaning = permission_mode::meaning(provider, mode);
-            match choices.iter_mut().find(|choice| choice.as_str() == meaning) {
-                Some(choice) => choice.clone_from(mode),
-                None => choices.push(mode.clone()),
-            }
-        }
-        choices
+        crate::launch_form::permission_choices(
+            provider(self.provider),
+            saved.into_iter().chain([&self.permission]),
+        )
     }
 
     /// Whether a permission prompt starts its runs, rather than a schedule.

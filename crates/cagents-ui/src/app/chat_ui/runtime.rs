@@ -835,15 +835,7 @@ impl Runtime {
         };
         let mut composer = text_editor::Content::with_text(&combined);
         // The caret lands where revising the message continues from.
-        let last = text.lines().next_back().unwrap_or_default();
-        composer.move_to(text_editor::Cursor {
-            position: text_editor::Position {
-                line: text.lines().count().saturating_sub(1),
-                // A column counts bytes of its line.
-                column: last.len(),
-            },
-            selection: None,
-        });
+        pending_admission::move_caret_to(&mut composer, text.len());
         if keep_selection && !draft_empty {
             let unsent = self.unsent_composer();
             let flat = unsent.flat();
@@ -1034,15 +1026,8 @@ impl Runtime {
                     draft.insert(end, '\n');
                 }
             }
-            let before_caret = &draft[..end];
             let mut composer = text_editor::Content::with_text(&draft);
-            composer.move_to(text_editor::Cursor {
-                position: text_editor::Position {
-                    line: before_caret.bytes().filter(|byte| *byte == b'\n').count(),
-                    column: before_caret.rsplit('\n').next().unwrap_or_default().len(),
-                },
-                selection: None,
-            });
+            pending_admission::move_caret_to(&mut composer, end);
             let unsent = self.unsent_composer();
             let flat = unsent.flat();
             pending_admission::keep_selection_after_insert(
@@ -1581,15 +1566,8 @@ impl Runtime {
             .unwrap_or_default();
         batch.prefix = draft[..caret].to_owned();
         batch.prefix_files = files[..last_file].to_vec();
-        let before_caret = &draft[..caret];
         let mut composer = text_editor::Content::with_text(&draft);
-        composer.move_to(text_editor::Cursor {
-            position: text_editor::Position {
-                line: before_caret.bytes().filter(|byte| *byte == b'\n').count(),
-                column: before_caret.rsplit('\n').next().unwrap_or_default().len(),
-            },
-            selection: None,
-        });
+        pending_admission::move_caret_to(&mut composer, caret);
         self.insert_in_draft(composer, bytes, attachment_draft::Side::After);
         self.end_history_walk();
         self.replace_attachments(files);
@@ -2330,7 +2308,7 @@ impl Runtime {
                 subagents: &snapshot.subagents,
                 addresses: &self.agent_addresses,
                 settled_folds: &self.settled_folds,
-                plan_pinned: view::pinned_plan(snapshot, self.plan_turn).is_some(),
+                plan_pinned: snapshot.pinned_plan(self.plan_turn).is_some(),
                 directory: &self.session.launch.recipe.working_directory,
             },
         )
@@ -3503,7 +3481,11 @@ impl Runtime {
     pub(in crate::app) fn defer_history_hold(&mut self) {
         // When the live window already holds Latest, a wheel away from its
         // end replaces the deferred snap to the bottom.
-        if self.deferred_page == Some(HistoryNavigation::Latest) && !self.needs_latest_history() {
+        if matches!(
+            self.deferred_page,
+            Some(HistoryNavigation::Latest | HistoryNavigation::CatchUp)
+        ) && !self.needs_latest_history()
+        {
             self.deferred_page = None;
         }
         self.deferred_hold = true;
@@ -4008,12 +3990,16 @@ impl Runtime {
             self.dirty_transcript_items.borrow_mut().mark_all();
         }
         // Paging toward a reader waiting in the main transcript's
-        // history waits while they read a subagent, and resumes
-        // once they are back there; paging at an edge they
-        // scrolled to does not.
+        // history, or left behind there, waits while they read a
+        // subagent, and resumes once they are back there; paging at an
+        // edge they scrolled to does not.
         if !matches!(
             self.deferred_page,
-            Some(HistoryNavigation::Seek | HistoryNavigation::ContinueSeek)
+            Some(
+                HistoryNavigation::Seek
+                    | HistoryNavigation::ContinueSeek
+                    | HistoryNavigation::CatchUp
+            )
         ) {
             self.deferred_page = None;
         }
