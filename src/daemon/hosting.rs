@@ -39,7 +39,7 @@ pub(super) const MAX_ANCESTORS: usize = 1024;
 /// that started a development instance; see the module documentation.
 pub(crate) const HOSTED_BY_ENV: &str = "CAGENTS_DEVELOPMENT_HOSTED_BY";
 
-pub const LIFECYCLE_REFUSAL: &str = "Daemon lifecycle commands require your own terminal; hosted sessions cannot start, stop or upgrade the daemon";
+pub const LIFECYCLE_REFUSAL: &str = "Starting, stopping or updating the background service requires your own terminal; chats and terminals in cagents cannot do it";
 
 /// Why a hosted session may not stop the selected daemon.
 #[derive(Debug, PartialEq, Eq)]

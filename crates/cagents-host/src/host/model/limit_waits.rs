@@ -5,7 +5,7 @@
 //! names the revision it was made from, so that of the daemon, about to ask a
 //! conversation to go on, and the person, who ends its work, only one wins.
 
-use super::Registry;
+use super::{Cause, Registry};
 use crate::{
     account::AccountId,
     agent_execution::Lineage,
@@ -107,6 +107,17 @@ pub(in crate::host) struct LimitWait {
     /// None until a look found no account with room. Until then the
     /// conversation is about to go on, and nobody is told that it waits.
     pub waits_for: Option<WaitsFor>,
+    /// Set for an automation's run, which waits as long as it takes.
+    #[serde(default)]
+    pub automation: Option<AutomationWait>,
+}
+
+/// What an automation's run waits for, which can be more than usage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::host) struct AutomationWait {
+    pub cause: Cause,
+    /// When a provider without capacity is asked again.
+    pub again_ms: Option<u64>,
 }
 
 impl LimitWait {
@@ -131,7 +142,14 @@ impl LimitWait {
             mode_chosen: false,
             run,
             waits_for: None,
+            automation: None,
         }
+    }
+
+    /// Whether usage is what it waits for.
+    pub(in crate::host) fn waits_for_usage(&self) -> bool {
+        self.automation
+            .is_none_or(|automation| automation.cause == Cause::Usage)
     }
 
     /// When the conversation can go on, as far as that is known.
@@ -143,7 +161,8 @@ impl LimitWait {
     /// first of its accounts that is back can be another than the one that
     /// stopped it. None while nothing starts it.
     pub(in crate::host) fn goes_on_ms(&self) -> Option<u64> {
-        self.until_ms().filter(|_| self.phase == WaitPhase::Waiting)
+        self.until_ms()
+            .filter(|_| self.phase == WaitPhase::Waiting && self.waits_for_usage())
     }
 }
 

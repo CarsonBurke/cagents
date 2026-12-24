@@ -9,15 +9,28 @@
 
 use std::{fmt, io, path::Path, str::FromStr};
 
+#[cfg(feature = "host")]
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
 
 use super::State;
 use crate::model::{AgentId, RunId};
 
-/// The defaults: the runs of each session or automation, and everyone's
-/// together.
+/// The least a computer allows unless it is configured: the runs of each
+/// session or automation, and everyone's together. One with more memory
+/// allows more; see [`Limits::automatic`].
 pub const DEFAULT_PER_CALLER: usize = 8;
 pub const DEFAULT_TOTAL: usize = 32;
+/// The memory allowed for each run: its provider with the tools it starts.
+/// Not a measurement; most runs need less, and some build software.
+const MEMORY_PER_RUN: u64 = 1 << 30;
+/// The most runs allowed for memory alone, as many as the chats the daemon
+/// keeps open unless its chat capacity is raised.
+const MAX_AUTOMATIC_TOTAL: usize = 128;
+/// One caller's share of the total is one in this many, so that one that
+/// starts agents without end leaves room for the others.
+const CALLER_SHARE: usize = 4;
 pub const MIN_LIMIT: usize = 1;
 /// A safety bound on the setting, not a promise that this many providers fit
 /// in memory.
@@ -25,7 +38,7 @@ pub const MAX_LIMIT: usize = 256;
 /// The most holders a refusal names; it counts the rest.
 pub const MAX_NAMED_HOLDERS: usize = 64;
 
-/// The configured concurrency limits.
+/// The concurrency limits in effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limits {
     /// Runs one caller may hold: a session lineage and its successors, or one
@@ -45,8 +58,28 @@ impl Default for Limits {
 }
 
 impl Limits {
+    /// What this computer allows where nothing is configured: a run for each
+    /// GiB of its memory, and never less than the defaults.
+    pub fn automatic() -> Self {
+        physical_memory().map_or_else(Self::default, Self::for_memory)
+    }
+
+    fn for_memory(bytes: u64) -> Self {
+        let runs = usize::try_from(bytes / MEMORY_PER_RUN).unwrap_or(usize::MAX);
+        Self::with_total(runs.clamp(DEFAULT_TOTAL, MAX_AUTOMATIC_TOTAL))
+    }
+
+    /// `total`, with the share of it that one caller gets.
+    fn with_total(total: usize) -> Self {
+        Self {
+            per_caller: (total / CALLER_SHARE).max(DEFAULT_PER_CALLER).min(total),
+            total,
+        }
+    }
+
     pub fn validate(self) -> Result<Self, String> {
-        for (name, value) in [("per_caller", self.per_caller), ("total", self.total)] {
+        // The total first: a caller's share follows from it.
+        for (name, value) in [("total", self.total), ("per_caller", self.per_caller)] {
             if !(MIN_LIMIT..=MAX_LIMIT).contains(&value) {
                 return Err(format!(
                     "The agent concurrency limit {name} must be {MIN_LIMIT} to {MAX_LIMIT}, not {value}"
@@ -61,6 +94,13 @@ impl Limits {
         }
         Ok(self)
     }
+}
+
+/// This computer's memory in bytes, if it says.
+fn physical_memory() -> Option<u64> {
+    // SAFETY: sysconf takes a scalar and reads no memory of ours.
+    let read = |name| u64::try_from(unsafe { libc::sysconf(name) }).ok();
+    read(libc::_SC_PHYS_PAGES)?.checked_mul(read(libc::_SC_PAGESIZE)?)
 }
 
 /// Which limit a refused submission reached.
@@ -238,19 +278,34 @@ impl LimitReached {
     }
 }
 
-/// The limits' file, in the configuration directory. Absent keys keep their
-/// defaults.
+/// The limits' file, in the configuration directory. A total it leaves out is
+/// this computer's own, and a per-caller limit it leaves out is the share of
+/// the total in effect.
 pub const FILE_NAME: &str = "agent-concurrency.toml";
 const LOCK_NAME: &str = "agent-concurrency.toml.lock";
 const MAX_FILE_BYTES: u64 = 1024;
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Configuration {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     per_caller: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     total: Option<usize>,
+}
+
+impl Configuration {
+    /// The limits it sets, with what it leaves out chosen for this computer.
+    fn limits(self) -> Result<Limits, String> {
+        let chosen = self
+            .total
+            .map_or_else(Limits::automatic, Limits::with_total);
+        Limits {
+            per_caller: self.per_caller.unwrap_or(chosen.per_caller),
+            ..chosen
+        }
+        .validate()
+    }
 }
 
 fn directory() -> std::io::Result<std::path::PathBuf> {
@@ -269,23 +324,30 @@ pub fn path() -> std::io::Result<std::path::PathBuf> {
     Ok(directory()?.join(FILE_NAME))
 }
 
-/// The limits configured in `directory`, or the defaults when it has no file.
+/// The limits configured in `directory`, or this computer's own when it has no
+/// file.
 pub fn load_from(directory: &Path) -> io::Result<Limits> {
+    Ok(configured_in(directory)?.unwrap_or_else(Limits::automatic))
+}
+
+/// The limits configured in `directory`, if it has a file.
+fn configured_in(directory: &Path) -> io::Result<Option<Limits>> {
     use crate::fs_safety::Root;
     crate::secure_file::reject_symlink_components(directory)?;
     let root = match Root::open(directory) {
         Ok(root) => root,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Limits::default()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    load_in(&root)
+    Ok(read_in(&root)?.map(|(_, limits)| limits))
 }
 
-fn load_in(root: &crate::fs_safety::Root) -> io::Result<Limits> {
+/// What the file under `root` sets, and the limits that makes, if it is there.
+fn read_in(root: &crate::fs_safety::Root) -> io::Result<Option<(Configuration, Limits)>> {
     use crate::fs_safety;
     let mut file = match fs_safety::open_beneath(root, Path::new(FILE_NAME)) {
         Ok(file) => file,
-        Err(error) if error.is_not_found() => return Ok(Limits::default()),
+        Err(error) if error.is_not_found() => return Ok(None),
         Err(error) => return Err(io::Error::other(error)),
     };
     let bytes = fs_safety::read_bounded(&mut file, MAX_FILE_BYTES)?;
@@ -295,32 +357,33 @@ fn load_in(root: &crate::fs_safety::Root) -> io::Result<Limits> {
             format!("{FILE_NAME} exceeds {MAX_FILE_BYTES} bytes"),
         ));
     }
+    // What an editor leaves for a moment before it writes, which must not
+    // raise a lowered limit.
+    if bytes.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "it is empty; delete it to have the limits chosen for this computer",
+        ));
+    }
     let text =
         std::str::from_utf8(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let configuration: Configuration =
         toml::from_str(text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let defaults = Limits::default();
-    Limits {
-        per_caller: configuration.per_caller.unwrap_or(defaults.per_caller),
-        total: configuration.total.unwrap_or(defaults.total),
-    }
-    .validate()
-    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    let limits = configuration
+        .limits()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(Some((configuration, limits)))
 }
 
-/// This installation's configured limits.
+/// This installation's limits.
 pub fn load() -> std::io::Result<Limits> {
     load_from(&directory()?)
 }
 
-fn save_in(root: &crate::fs_safety::Root, limits: Limits) -> io::Result<()> {
+fn save_in(root: &crate::fs_safety::Root, configuration: Configuration) -> io::Result<()> {
     use crate::fs_safety;
     use io::Write as _;
-    let document = toml::to_string(&Configuration {
-        per_caller: Some(limits.per_caller),
-        total: Some(limits.total),
-    })
-    .map_err(io::Error::other)?;
+    let document = toml::to_string(&configuration).map_err(io::Error::other)?;
     let (mut file, name) = fs_safety::create_temporary_in(root, 0o600).map_err(io::Error::other)?;
     let result = (|| {
         file.write_all(document.as_bytes())?;
@@ -367,12 +430,12 @@ fn update_with_lock(
     if per_caller.is_none() && total.is_none() {
         return load_from(directory).map_err(UpdateError::Read);
     }
+    let named = Configuration { per_caller, total };
     // A complete replacement can repair a file whose contents are invalid.
-    let replacement = per_caller
-        .zip(total)
-        .map(|(per_caller, total)| Limits { per_caller, total }.validate())
-        .transpose()
-        .map_err(UpdateError::Invalid)?;
+    let replaces = per_caller.is_some() && total.is_some();
+    if replaces {
+        named.limits().map_err(UpdateError::Invalid)?;
+    }
     secure_file::prepare_private_directory(directory).map_err(UpdateError::Write)?;
     let root = fs_safety::Root::open(directory).map_err(UpdateError::Write)?;
     let lock = fs_safety::open_or_create_within(&root, LOCK_NAME.as_ref(), 0o600)
@@ -381,19 +444,20 @@ fn update_with_lock(
         .map_err(UpdateError::Write)?;
     // The lock lives next to the file so it survives the atomic replacement.
     let _lock = acquire(lock).map_err(UpdateError::Write)?;
-    let limits = match replacement {
-        Some(limits) => limits,
-        None => {
-            let current = load_in(&root).map_err(UpdateError::Read)?;
-            Limits {
-                per_caller: per_caller.unwrap_or(current.per_caller),
-                total: total.unwrap_or(current.total),
-            }
-            .validate()
-            .map_err(UpdateError::Invalid)?
+    // Only what a person named is kept, so the rest still follows the computer.
+    let configuration = if replaces {
+        named
+    } else {
+        let current = read_in(&root)
+            .map_err(UpdateError::Read)?
+            .map_or_else(Configuration::default, |(current, _)| current);
+        Configuration {
+            per_caller: per_caller.or(current.per_caller),
+            total: total.or(current.total),
         }
     };
-    save_in(&root, limits).map_err(UpdateError::Write)?;
+    let limits = configuration.limits().map_err(UpdateError::Invalid)?;
+    save_in(&root, configuration).map_err(UpdateError::Write)?;
     Ok(limits)
 }
 
@@ -425,8 +489,34 @@ pub fn save(limits: Limits) -> std::io::Result<()> {
 pub struct Setting {
     /// The configuration directory, or none for fixed limits.
     directory: Option<std::path::PathBuf>,
-    cached: std::sync::Mutex<(Option<Stamp>, Limits)>,
+    cached: std::sync::Mutex<Cached>,
 }
+
+#[cfg(feature = "host")]
+#[derive(Debug)]
+struct Cached {
+    /// The version of the file last read, if any was.
+    stamp: Option<Stamp>,
+    limits: Limits,
+    /// When that version was first found gone, until its absence counts.
+    gone: Option<Instant>,
+}
+
+#[cfg(feature = "host")]
+impl Cached {
+    const fn new(limits: Limits) -> Self {
+        Self {
+            stamp: None,
+            limits,
+            gone: None,
+        }
+    }
+}
+
+/// How long after it was first missed a file must still be gone to count as
+/// deleted. An editor that replaces it leaves it missing for a moment.
+#[cfg(feature = "host")]
+const GONE_AFTER: Duration = Duration::from_secs(2);
 
 /// What identifies one version of the file without reading it.
 #[cfg(feature = "host")]
@@ -448,11 +538,11 @@ impl Setting {
     pub fn fixed(limits: Limits) -> Self {
         Self {
             directory: None,
-            cached: std::sync::Mutex::new((None, limits)),
+            cached: std::sync::Mutex::new(Cached::new(limits)),
         }
     }
 
-    /// This installation's configured limits.
+    /// This installation's limits.
     pub fn configured() -> std::io::Result<Self> {
         Ok(Self::in_directory(directory()?))
     }
@@ -460,34 +550,67 @@ impl Setting {
     pub fn in_directory(directory: std::path::PathBuf) -> Self {
         Self {
             directory: Some(directory),
-            cached: std::sync::Mutex::new((None, Limits::default())),
+            cached: std::sync::Mutex::new(Cached::new(Limits::default())),
         }
     }
 
     /// The limits in effect now. A file that cannot be read or holds invalid
-    /// limits leaves the defaults in effect, and is reported once per change.
+    /// limits, as while an editor rewrites it, leaves the last valid ones in
+    /// effect, or the defaults if none was read, so it never raises a lowered
+    /// limit. It is reported once per change. Without a file they are this
+    /// computer's own, once it is not only missing while an editor replaces it.
     pub fn current(&self) -> Limits {
+        self.current_at(Instant::now())
+    }
+
+    fn current_at(&self, now: Instant) -> Limits {
         let mut cached = self.cached.lock().unwrap_or_else(|p| p.into_inner());
         let Some(directory) = &self.directory else {
-            return cached.1;
+            return cached.limits;
         };
         let stamp = stamp(&directory.join(FILE_NAME));
-        if cached.0 != Some(stamp) {
-            let limits = match stamp {
-                Stamp::Absent => Limits::default(),
-                Stamp::Unreadable(_) | Stamp::Present { .. } => load_from(directory)
-                    .unwrap_or_else(|error| {
-                        tracing::warn!(
-                            %error,
-                            file = FILE_NAME,
-                            "the agent concurrency limits cannot be used; the defaults apply"
-                        );
-                        Limits::default()
-                    }),
-            };
-            *cached = (Some(stamp), limits);
+        if cached.stamp == Some(stamp) {
+            cached.gone = None;
+            return cached.limits;
         }
-        cached.1
+        let configured = match stamp {
+            Stamp::Absent => Ok(None),
+            Stamp::Unreadable(_) | Stamp::Present { .. } => configured_in(directory),
+        };
+        match configured {
+            Ok(Some(limits)) => {
+                *cached = Cached {
+                    stamp: Some(stamp),
+                    limits,
+                    gone: None,
+                };
+            }
+            Ok(None) => {
+                // Where there was none from the start, none went missing.
+                let never =
+                    stamp == Stamp::Absent && cached.stamp.is_none() && cached.gone.is_none();
+                let since = *cached.gone.get_or_insert(now);
+                if never || now.duration_since(since) >= GONE_AFTER {
+                    *cached = Cached {
+                        stamp: Some(Stamp::Absent),
+                        limits: Limits::automatic(),
+                        gone: None,
+                    };
+                }
+            }
+            Err(error) => {
+                cached.stamp = Some(stamp);
+                cached.gone = None;
+                tracing::warn!(
+                    %error,
+                    file = FILE_NAME,
+                    per_caller = cached.limits.per_caller,
+                    total = cached.limits.total,
+                    "the agent concurrency limits cannot be used; those before them stay in effect"
+                );
+            }
+        }
+        cached.limits
     }
 }
 
@@ -594,10 +717,63 @@ mod tests {
     }
 
     #[test]
+    fn a_computer_allows_more_runs_with_more_memory_and_never_fewer_than_the_defaults() {
+        const GIB: u64 = 1 << 30;
+        for (memory, per_caller, total) in [
+            (0, 8, 32),
+            (16 * GIB, 8, 32),
+            (32 * GIB, 8, 32),
+            (62 * GIB, 15, 62),
+            (128 * GIB, 32, 128),
+            (u64::MAX, 32, 128),
+        ] {
+            let limits = Limits::for_memory(memory);
+            assert_eq!(limits, Limits { per_caller, total }, "{memory}");
+            assert_eq!(limits.validate(), Ok(limits));
+        }
+        assert!(physical_memory().is_some_and(|bytes| bytes > 0));
+    }
+
+    #[test]
+    fn a_limit_that_is_not_named_follows_the_computer_and_the_total() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path();
+        let automatic = Limits::automatic();
+        let changed = update_in(directory, Some(4), None).unwrap();
+        assert_eq!(
+            changed,
+            Limits {
+                per_caller: 4,
+                ..automatic
+            }
+        );
+        assert_eq!(load_from(directory).unwrap(), changed);
+        assert_eq!(
+            std::fs::read_to_string(directory.join(FILE_NAME)).unwrap(),
+            "per_caller = 4\n"
+        );
+        let changed = update_in(directory, None, Some(40)).unwrap();
+        assert_eq!(
+            changed,
+            Limits {
+                per_caller: 4,
+                total: 40
+            }
+        );
+        std::fs::remove_file(directory.join(FILE_NAME)).unwrap();
+        // A total below what one caller gets lowers that too.
+        for (total, per_caller) in [(2, 2), (40, 10)] {
+            let limits = Limits { per_caller, total };
+            assert_eq!(update_in(directory, None, Some(total)).unwrap(), limits);
+            assert_eq!(load_from(directory).unwrap(), limits);
+        }
+    }
+
+    #[test]
     fn limits_save_load_and_reject_invalid_values_without_overwrite() {
         let temp = tempfile::tempdir().unwrap();
         let directory = temp.path().join("configuration");
-        assert_eq!(load_from(&directory).unwrap(), Limits::default());
+        assert_eq!(load_from(&directory).unwrap(), Limits::automatic());
         let chosen = Limits {
             per_caller: 20,
             total: 60,
@@ -621,15 +797,12 @@ mod tests {
             assert!(save_to(&directory, invalid).is_err());
             assert_eq!(load_from(&directory).unwrap(), chosen);
         }
-        std::fs::write(directory.join(FILE_NAME), "total = 40\n").unwrap();
-        assert_eq!(
-            load_from(&directory).unwrap(),
-            Limits {
-                per_caller: DEFAULT_PER_CALLER,
-                total: 40
-            }
-        );
-        for text in ["total = 0", "per_caller = '8'", "total = 40\nunknown = 1"] {
+        for text in [
+            "",
+            "total = 0",
+            "per_caller = '8'",
+            "total = 40\nunknown = 1",
+        ] {
             std::fs::write(directory.join(FILE_NAME), text).unwrap();
             assert!(load_from(&directory).is_err(), "{text}");
             assert!(matches!(
@@ -671,7 +844,14 @@ mod tests {
                 lock.try_lock(),
                 Err(std::fs::TryLockError::WouldBlock)
             ));
-            save_in(&root, first_edit).unwrap();
+            save_in(
+                &root,
+                Configuration {
+                    per_caller: Some(first_edit.per_caller),
+                    total: Some(first_edit.total),
+                },
+            )
+            .unwrap();
             drop(first_writer);
             instance::owned_file_lock(lock, libc::LOCK_EX)
         })
@@ -712,24 +892,66 @@ mod tests {
 
     #[cfg(feature = "host")]
     #[test]
-    fn a_setting_follows_its_file_and_falls_back_to_the_defaults() {
+    fn a_setting_follows_its_file_and_keeps_the_last_valid_limits() {
         let temp = tempfile::tempdir().unwrap();
         let setting = Setting::in_directory(temp.path().to_path_buf());
-        assert_eq!(setting.current(), Limits::default());
+        assert_eq!(setting.current(), Limits::automatic());
         let raised = Limits {
             per_caller: 16,
             total: 64,
         };
         save_to(temp.path(), raised).unwrap();
         assert_eq!(setting.current(), raised);
-        std::fs::write(temp.path().join(FILE_NAME), "per_caller = 0\n").unwrap();
-        assert_eq!(setting.current(), Limits::default());
-        std::fs::remove_file(temp.path().join(FILE_NAME)).unwrap();
-        assert_eq!(setting.current(), Limits::default());
+        let lowered = Limits {
+            per_caller: 1,
+            total: 2,
+        };
+        save_to(temp.path(), lowered).unwrap();
+        assert_eq!(setting.current(), lowered);
+        // Invalid, cut short, and empty as an editor leaves it before it writes.
+        for text in ["per_caller = 0\n", "per_caller = 1\ntotal =", ""] {
+            std::fs::write(temp.path().join(FILE_NAME), text).unwrap();
+            assert_eq!(setting.current(), lowered, "{text:?}");
+        }
+        // A daemon that starts with such a file has no limits before it, and
+        // takes the least a computer allows.
+        let unread = Setting::in_directory(temp.path().to_path_buf());
+        assert_eq!(unread.current(), Limits::default());
         let fixed = Limits {
             per_caller: 2,
             total: 3,
         };
         assert_eq!(Setting::fixed(fixed).current(), fixed);
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_file_an_editor_replaces_keeps_its_limits_and_a_deleted_one_does_not() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join(FILE_NAME);
+        let lowered = Limits {
+            per_caller: 1,
+            total: 2,
+        };
+        save_to(temp.path(), lowered).unwrap();
+        let setting = Setting::in_directory(temp.path().to_path_buf());
+        let start = Instant::now();
+        assert_eq!(setting.current_at(start), lowered);
+
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(setting.current_at(start), lowered);
+        let replaced = Limits {
+            per_caller: 2,
+            total: 3,
+        };
+        save_to(temp.path(), replaced).unwrap();
+        assert_eq!(setting.current_at(start + GONE_AFTER), replaced);
+
+        // The time it was missing before does not count.
+        std::fs::remove_file(&file).unwrap();
+        let missed = start + GONE_AFTER * 2;
+        assert_eq!(setting.current_at(missed), replaced);
+        assert_eq!(setting.current_at(missed + GONE_AFTER / 2), replaced);
+        assert_eq!(setting.current_at(missed + GONE_AFTER), Limits::automatic());
     }
 }

@@ -16969,6 +16969,23 @@
               ]
             ]
           }
+        ],
+        [
+          "clipboard_write",
+          {
+            "Struct": [
+              [
+                "clipboard",
+                {
+                  "Container": "cagents::terminal::types::ProgramClipboard"
+                }
+              ],
+              [
+                "text",
+                "Str"
+              ]
+            ]
+          }
         ]
       ]
     },
@@ -17922,6 +17939,10 @@
         [
           "bracketed_paste",
           "Bool"
+        ],
+        [
+          "pruned",
+          "U64"
         ]
       ]
     },
@@ -18178,6 +18199,140 @@
         ]
       ]
     },
+    "cagents::terminal::types::KeypadKey": {
+      "Enum": [
+        [
+          "Digit",
+          {
+            "Newtype": "U8"
+          }
+        ],
+        [
+          "Decimal",
+          "Unit"
+        ],
+        [
+          "Separator",
+          "Unit"
+        ],
+        [
+          "Divide",
+          "Unit"
+        ],
+        [
+          "Multiply",
+          "Unit"
+        ],
+        [
+          "Subtract",
+          "Unit"
+        ],
+        [
+          "Add",
+          "Unit"
+        ],
+        [
+          "Equal",
+          "Unit"
+        ],
+        [
+          "Enter",
+          "Unit"
+        ],
+        [
+          "Insert",
+          "Unit"
+        ],
+        [
+          "Delete",
+          "Unit"
+        ],
+        [
+          "Home",
+          "Unit"
+        ],
+        [
+          "End",
+          "Unit"
+        ],
+        [
+          "PageUp",
+          "Unit"
+        ],
+        [
+          "PageDown",
+          "Unit"
+        ],
+        [
+          "ArrowUp",
+          "Unit"
+        ],
+        [
+          "ArrowDown",
+          "Unit"
+        ],
+        [
+          "ArrowLeft",
+          "Unit"
+        ],
+        [
+          "ArrowRight",
+          "Unit"
+        ],
+        [
+          "Begin",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::terminal::types::ModifierKey": {
+      "Enum": [
+        [
+          "ShiftLeft",
+          "Unit"
+        ],
+        [
+          "ShiftRight",
+          "Unit"
+        ],
+        [
+          "ControlLeft",
+          "Unit"
+        ],
+        [
+          "ControlRight",
+          "Unit"
+        ],
+        [
+          "AltLeft",
+          "Unit"
+        ],
+        [
+          "AltRight",
+          "Unit"
+        ],
+        [
+          "SuperLeft",
+          "Unit"
+        ],
+        [
+          "SuperRight",
+          "Unit"
+        ],
+        [
+          "CapsLock",
+          "Unit"
+        ],
+        [
+          "NumLock",
+          "Unit"
+        ],
+        [
+          "ScrollLock",
+          "Unit"
+        ]
+      ]
+    },
     "cagents::terminal::types::MouseAction": {
       "Enum": [
         [
@@ -18296,6 +18451,18 @@
         ]
       ]
     },
+    "cagents::terminal::types::ProgramClipboard": {
+      "Enum": [
+        [
+          "Standard",
+          "Unit"
+        ],
+        [
+          "Primary",
+          "Unit"
+        ]
+      ]
+    },
     "cagents::terminal::types::TerminalKey": {
       "Enum": [
         [
@@ -18368,6 +18535,22 @@
           "Function",
           {
             "Newtype": "U8"
+          }
+        ],
+        [
+          "Keypad",
+          {
+            "Newtype": {
+              "Container": "cagents::terminal::types::KeypadKey"
+            }
+          }
+        ],
+        [
+          "Modifier",
+          {
+            "Newtype": {
+              "Container": "cagents::terminal::types::ModifierKey"
+            }
           }
         ]
       ]

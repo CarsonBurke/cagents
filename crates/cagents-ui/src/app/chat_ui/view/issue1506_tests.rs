@@ -821,6 +821,51 @@ fn historical_auth_diagnostics_survive_without_reactivating_recovery_after_new_w
     assert_eq!(runtime.failure_details(&old_key).as_deref(), Some(raw));
 }
 
+/// Codex can word one refused sign-in one way in its reply and another in its
+/// report. The card above the composer speaks for both, and the transcript
+/// shows neither, so its Details hold each wording.
+#[test]
+fn a_sign_in_refused_in_two_wordings_is_one_failure_with_both_in_its_details() {
+    let replied =
+        "Your access token could not be refreshed. Please sign in again.\nrequest-id: replied";
+    let reported = "Your access token could not be refreshed. Please log out and sign in again.\nrequest-id: reported";
+    let (mut runtime, handle) = frame_cost::live_runtime(&[]);
+    runtime.session.launch.provider = Provider::Codex;
+    let mut snapshot = runtime.snapshot.as_ref().clone();
+    snapshot.generation += 1;
+    snapshot.items = vec![
+        Arc::new(said("p1", Role::User, "A request")),
+        Arc::new(provider_error("replied", Provider::Codex, replied)),
+    ];
+    snapshot.error = Some(reported.into());
+    handle.publish_snapshot_for_test(snapshot.clone());
+    runtime.refresh();
+    let active: Vec<_> = runtime
+        .failure_ui
+        .incidents
+        .iter()
+        .filter(|incident| incident.active_recovery)
+        .collect();
+    assert_eq!(active.len(), 1);
+    let details = runtime.failure_details(&active[0].key).unwrap();
+    assert!(details.contains(replied), "{details}");
+    assert!(details.contains(reported), "{details}");
+    // Finding the refused reply in the transcript leads to the same card.
+    assert_eq!(
+        runtime.failure_ui.item("replied").unwrap().key,
+        active[0].key
+    );
+
+    // Signed in again, the transcript keeps what it recorded.
+    snapshot.generation += 1;
+    snapshot.error = None;
+    handle.publish_snapshot_for_test(snapshot);
+    runtime.refresh();
+    let kept = runtime.failure_ui.item("replied").unwrap();
+    assert!(!kept.active_recovery);
+    assert_eq!(runtime.failure_details(&kept.key).as_deref(), Some(replied));
+}
+
 #[test]
 fn waiting_child_quota_detail_without_items_is_projected_and_does_not_hide_other_work() {
     let (mut runtime, handle) = frame_cost::live_runtime(&[]);

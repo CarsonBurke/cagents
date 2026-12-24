@@ -3013,8 +3013,7 @@ class Rehearsal:
             # The in-app update downloads and installs NEW itself.
             if not args.fail_new_daemon and not args.feed:
                 self.call('stage',args.new_dir,args.new_version,args.new_installer,timeout=180)
-            # Going back installs and opens the windows twice more.
-            self.call('desktop','start','--limit','1500' if args.go_back else '900', timeout=None)
+            self.call('desktop','start','--limit',str(desktop_seconds(args)), timeout=None)
             self.open_windows(['main','second'])
             code, _ = self.call('seed', *seed_flags(args), timeout=180+6*args.scale_chats, check=False)
             if code:
@@ -3389,6 +3388,17 @@ def seed_options(parser):
                         help='also open a Claude and a Codex chat whose turns wait for the person to allow a command; after the update each must still take the answer, or say that it stopped')
     parser.add_argument('--turn-seconds',type=int,default=0,metavar='SECONDS',
                         help=f'each turn {queued.AGENT} starts, the first included, ends by itself after SECONDS unless interrupted')
+
+
+def desktop_seconds(args):
+    """How long the run needs its desktop, within what a native slot allows."""
+    # Going back installs and opens the windows twice more.
+    seconds = 1500 if args.go_back else 900
+    if args.queue_behind:
+        # The windows are compared after the running turn, each queued prompt
+        # and the one message have had their turn.
+        seconds += (args.queue_behind + 2) * args.turn_seconds
+    return min(seconds, 1800)
 
 
 def seed_flags(args):

@@ -45,7 +45,9 @@ fn manual_precheck_fixture() -> (
         cleanup: Mutex::new(None),
         attention: Mutex::default(),
         notifications: Mutex::default(),
+        sign_in_notices: Mutex::default(),
         slots: Mutex::default(),
+        unsent: Mutex::default(),
         unretired: Mutex::default(),
     }));
     (directory, host, handle, automation)
@@ -121,13 +123,29 @@ fn manual_precheck_claim_defers_only_its_own_recovery_until_worker_publication()
     let (_directory, host, handle, automation) = manual_precheck_fixture();
     let request = Uuid::new_v4();
     let (claim, launching) = handle
-        .claim_manual(automation.id, 1, request, None, true, 200)
+        .claim_manual(
+            automation.id,
+            1,
+            request,
+            None,
+            true,
+            &AccountRoute::Saved,
+            200,
+        )
         .unwrap();
     assert!(launching.is_some());
     // A concurrent retry reads the same durable receipt but must not take
     // away the original launch's custody when its own scope ends.
     let (retried, retry_launching) = handle
-        .claim_manual(automation.id, 1, request, None, true, 201)
+        .claim_manual(
+            automation.id,
+            1,
+            request,
+            None,
+            true,
+            &AccountRoute::Saved,
+            201,
+        )
         .unwrap();
     assert!(!retried.created);
     assert_eq!(retried.firing.id, claim.firing.id);
@@ -285,6 +303,7 @@ fn a_definition_that_can_no_longer_start_pauses_before_its_precheck() {
             Uuid::new_v4(),
             None,
             true,
+            &AccountRoute::Saved,
             200,
         )
         .unwrap();
@@ -594,7 +613,15 @@ fn failed_or_panicked_manual_launch_does_not_hide_missing_cleanup_forever() {
         let (_directory, host, handle, automation) = manual_precheck_fixture();
         let attempted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let (_claim, _launching) = handle
-                .claim_manual(automation.id, 1, Uuid::new_v4(), None, true, 200)
+                .claim_manual(
+                    automation.id,
+                    1,
+                    Uuid::new_v4(),
+                    None,
+                    true,
+                    &AccountRoute::Saved,
+                    200,
+                )
                 .unwrap();
             if panic {
                 panic!("launch interrupted before owner publication");
@@ -674,7 +701,9 @@ fn proposal_inspection_does_not_wake_scheduler_but_a_new_decline_does() {
         cleanup: Mutex::new(None),
         attention: Mutex::default(),
         notifications: Mutex::default(),
+        sign_in_notices: Mutex::default(),
         slots: Mutex::default(),
+        unsent: Mutex::default(),
         unretired: Mutex::default(),
     }));
     host.services().set_automations(Some(handle.clone()));
@@ -910,7 +939,9 @@ fn idle_handle(
         cleanup: Mutex::new(None),
         attention: Mutex::default(),
         notifications: Mutex::default(),
+        sign_in_notices: Mutex::default(),
         slots: Mutex::default(),
+        unsent: Mutex::default(),
         unretired: Mutex::default(),
     }))
 }
@@ -1171,7 +1202,9 @@ fn busy_cleanup_preserves_schedule_and_never_reenables_explicit_pause() {
         cleanup: Mutex::new(None),
         attention: Mutex::default(),
         notifications: Mutex::default(),
+        sign_in_notices: Mutex::default(),
         slots: Mutex::default(),
+        unsent: Mutex::default(),
         unretired: Mutex::default(),
     }));
     // Exercise both retire-on-idle and retain-for-reuse policies. Each uses
@@ -1442,7 +1475,9 @@ fn scheduler_retries_a_panicked_tick_and_stops() {
         cleanup: Mutex::new(None),
         attention: Mutex::default(),
         notifications: Mutex::default(),
+        sign_in_notices: Mutex::default(),
         slots: Mutex::default(),
+        unsent: Mutex::default(),
         unretired: Mutex::default(),
     }));
     let (reported, received) = std::sync::mpsc::channel();
@@ -1482,7 +1517,9 @@ fn empty_scheduler_waits_for_an_event_instead_of_a_fixed_tick() {
         cleanup: Mutex::new(None),
         attention: Mutex::default(),
         notifications: Mutex::default(),
+        sign_in_notices: Mutex::default(),
         slots: Mutex::default(),
+        unsent: Mutex::default(),
         unretired: Mutex::default(),
     }));
     let wake = handle.clone();
@@ -1533,7 +1570,9 @@ fn a_tick_with_nothing_scheduled_or_owned_sets_no_deadline() {
         cleanup: Mutex::new(None),
         attention: Mutex::default(),
         notifications: Mutex::default(),
+        sign_in_notices: Mutex::default(),
         slots: Mutex::default(),
+        unsent: Mutex::default(),
         unretired: Mutex::default(),
     }));
     assert_eq!(handle.tick(&host).unwrap(), None);
@@ -1603,7 +1642,9 @@ fn update_write_gate_defers_precheck_observation_without_blocking_scheduler_shut
         cleanup: Mutex::new(None),
         attention: Mutex::default(),
         notifications: Mutex::default(),
+        sign_in_notices: Mutex::default(),
         slots: Mutex::default(),
+        unsent: Mutex::default(),
         unretired: Mutex::default(),
     }));
     let gate = host.lock().unwrap().control_gate.clone();
@@ -1830,7 +1871,9 @@ fn stopped_notification_journal_keeps_no_run_receipt_and_scheduler_control_progr
         cleanup: Mutex::new(None),
         attention: Mutex::default(),
         notifications: Mutex::default(),
+        sign_in_notices: Mutex::default(),
         slots: Mutex::default(),
+        unsent: Mutex::default(),
         unretired: Mutex::default(),
     }));
     let control = host.lock().unwrap().control_gate.clone();

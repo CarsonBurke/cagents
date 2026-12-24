@@ -175,8 +175,6 @@ pub(super) enum NoticeKey {
     /// The pane that last left the channel this window shows, and the way to
     /// it or back.
     PaneMoved,
-    /// The chats whose tabs were last closed while they carry on.
-    PutAway,
 }
 
 impl NoticeKey {
@@ -777,7 +775,7 @@ impl TransientNotice {
     /// work still under way.
     fn lifetime(&self) -> Option<Duration> {
         (self.severity == NoticeSeverity::Success && !self.kept).then_some(match self.key {
-            Some(NoticeKey::PaneMoved | NoticeKey::PutAway) => NOTICE_OFFER_LIFETIME,
+            Some(NoticeKey::PaneMoved) => NOTICE_OFFER_LIFETIME,
             _ => NOTICE_SUCCESS_LIFETIME,
         })
     }

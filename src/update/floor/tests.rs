@@ -1438,7 +1438,7 @@ fn changed_owner_after_interrupt_never_prepares_or_stops_service() {
     let error = quiesce_source(path, &mut job(path), &preview, true, &mut source)
         .unwrap_err()
         .to_string();
-    assert!(error.contains("Conversations changed"), "{error}");
+    assert!(error.contains("Chats changed"), "{error}");
     assert!(
         !source
             .events
@@ -1492,12 +1492,7 @@ fn stopping_a_turn_can_publish_the_title_of_its_saved_conversation() {
             assert_eq!(renamed.title, title);
             assert_eq!(renamed.disposition, impact::Disposition::Resumes);
         } else {
-            assert!(
-                settled
-                    .unwrap_err()
-                    .to_string()
-                    .contains("Conversations changed")
-            );
+            assert!(settled.unwrap_err().to_string().contains("Chats changed"));
         }
     }
 }
@@ -3748,7 +3743,7 @@ fn a_turn_started_before_closing_windows_is_not_interrupted_without_consent() {
     assert!(
         error
             .to_string()
-            .contains("Session ownership or work changed before closing windows"),
+            .contains("Chats, terminals or their work changed before closing windows"),
         "{error}"
     );
     assert!(
@@ -3807,7 +3802,7 @@ fn a_late_turn_is_not_interrupted_when_the_update_would_still_refuse() {
     assert!(
         error
             .to_string()
-            .contains("Session ownership or work changed before closing windows"),
+            .contains("Chats, terminals or their work changed before closing windows"),
         "{error}"
     );
     let events = source.events.lock().unwrap().clone();
@@ -3861,7 +3856,7 @@ fn a_change_while_waiting_for_terminal_input_ends_the_update_without_asking() {
     assert!(
         error
             .to_string()
-            .contains("Session ownership or work changed before closing windows"),
+            .contains("Chats, terminals or their work changed before closing windows"),
         "{error}"
     );
     assert_ne!(job.phase, UpdatePhase::AwaitingConfirmation);
@@ -4303,7 +4298,7 @@ fn terminal_update_prompts_once_through_idle_wait_and_typed_stop() {
         }
         if ordinary_answer == "\n" {
             for message in [
-                "The update installs once these conversations finish their current turn:",
+                "The update installs once these chats finish their current turn:",
                 "Ctrl-C cancels the update; nothing has been interrupted.",
             ] {
                 assert_eq!(output.matches(message).count(), 1, "{output}");

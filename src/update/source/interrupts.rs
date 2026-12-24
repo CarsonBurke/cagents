@@ -124,9 +124,9 @@ impl Observation {
         let session = matches
             .next()
             .filter(|session| session.proof.as_ref() == Some(client.proof()))
-            .ok_or_else(|| invalid("The source no longer owns the interrupted conversation"))?;
+            .ok_or_else(|| invalid("The source no longer owns the interrupted chat"))?;
         if matches.next().is_some() {
-            return Err(invalid("The interrupted conversation has ambiguous owners"));
+            return Err(invalid("The interrupted chat has ambiguous owners"));
         }
         let snapshot = client
             .observe_update_chat_until(session.clone(), deadline)
@@ -150,14 +150,14 @@ impl Observation {
     fn project(&mut self, snapshot: Snapshot, initial: bool) -> Result<(), UpdateError> {
         if !initial && snapshot.generation <= self.publication {
             return Err(invalid(
-                "The interrupted conversation's publication did not advance",
+                "The interrupted chat's publication did not advance",
             ));
         }
         if snapshot.turn_generation < self.turn_generation
             || snapshot.session_id != self.session.launch.session_id
         {
             return Err(invalid(
-                "The interrupted conversation changed its provider identity",
+                "The interrupted chat changed its provider identity",
             ));
         }
         if snapshot.turn_generation > self.turn_generation {
@@ -202,9 +202,7 @@ impl Observation {
             (None, None) => false,
             _ => true,
         } {
-            return Err(invalid(
-                "The interrupted conversation's registry owner changed",
-            ));
+            return Err(invalid("The interrupted chat's registry owner changed"));
         }
         self.latest_accepted = state == Some(agent_execution::State::Accepted);
         if identity != self.run {
@@ -255,17 +253,15 @@ fn run_at(
     session: &Session,
 ) -> Result<(Option<RunIdentity>, Option<agent_execution::State>), UpdateError> {
     let mut matches = entries.iter().filter(|entry| entry.id == session.id);
-    let entry = matches.next().ok_or_else(|| {
-        invalid("The interrupted conversation disappeared from the source run registry")
-    })?;
+    let entry = matches
+        .next()
+        .ok_or_else(|| invalid("The interrupted chat disappeared from the source run registry"))?;
     if matches.next().is_some()
         || entry.provider != Some(session.launch.provider)
         || entry.surface != directory::Surface::Chat
         || entry.directory.as_ref() != Some(&session.launch.recipe.working_directory)
     {
-        return Err(invalid(
-            "The interrupted conversation's registry owner changed",
-        ));
+        return Err(invalid("The interrupted chat's registry owner changed"));
     }
     let Some(delegation) = &entry.delegation else {
         return Ok((None, None));
@@ -281,12 +277,12 @@ fn run_at(
         || owner_is_nil
     {
         return Err(invalid(
-            "The source did not confirm the conversation's accepted run state",
+            "The source did not confirm the chat's accepted run state",
         ));
     }
     if delegation.run_state == Some(agent_execution::State::Interrupted) {
         return Err(invalid(
-            "The source lost the accepted run's outcome; inspect its conversation before updating",
+            "The source lost the accepted run's outcome; inspect its chat before updating",
         ));
     }
     Ok((
@@ -326,9 +322,7 @@ fn directory(
             entries.extend(directory.caller);
             Ok(entries)
         }
-        _ => Err(invalid(
-            "The source did not return its conversation run registry",
-        )),
+        _ => Err(invalid("The source did not return its chat run registry")),
     }
 }
 
@@ -379,9 +373,7 @@ fn command_impact(
     {
         let mut session = reply.session;
         if !target(&session) {
-            return Err(scope_changed(
-                "the source answered for a different conversation",
-            ));
+            return Err(scope_changed("the source answered for a different chat"));
         }
         session.paired_input_pending = reply.paired_input_pending;
         if let Some(gap) = consent.uncovered_interruption(&session) {
@@ -398,7 +390,7 @@ fn command_impact(
         .sessions
         .into_iter()
         .find(target)
-        .ok_or_else(|| scope_changed("the interrupted conversation is no longer present"))
+        .ok_or_else(|| scope_changed("the interrupted chat is no longer present"))
 }
 
 fn fence(
@@ -497,7 +489,7 @@ impl Interrupts {
         }
         if crate::device::is_remote() {
             return Err(invalid(
-                "Cross-version application upgrades require the local source daemon",
+                "Cross-version application upgrades require the background service on this computer",
             ));
         }
         let socket = crate::terminal_ipc::daemon_socket_path()?;
@@ -505,7 +497,9 @@ impl Interrupts {
             Client::connect_until(&socket, deadline).map_err(|error| invalid(error.to_string()))?;
         let Client { client, peer, .. } = &mut source;
         if client.proof() != &consent.capability.proof {
-            return Err(invalid("The source daemon changed before interruption"));
+            return Err(invalid(
+                "The background service changed before interruption",
+            ));
         }
         peer.verify(client.proof())?;
         result.observations = begin_with(client, consent, deadline)?;
@@ -606,7 +600,7 @@ fn begin_with(
         .any(|observed| observed.activity.accepted && !observed.activity.busy)
     {
         return Err(invalid(
-            "The conversation is awaiting user input without an interruptible turn; resolve it before updating. Nothing was interrupted.",
+            "The chat is awaiting user input without an interruptible turn; resolve it before updating. Nothing was interrupted.",
         ));
     }
     issue(
@@ -877,7 +871,7 @@ fn poll_with(
         // check_scope above rejects any new blocker or unrelated work.
         if !idle.ready() && !idle.settling_terminal_input() && !consent.blocked() {
             return Err(invalid(
-                "The source cannot confirm an idle preparation boundary; inspect its conversations before updating",
+                "The source cannot confirm an idle preparation boundary; inspect its chats before updating",
             ));
         }
         Some(idle)

@@ -1,3 +1,5 @@
+mod tall_rows;
+
 fn sidebar_props(model: &SidebarModel, state: &SidebarState) -> SidebarProjectsProps {
     SidebarProjectsProps::capture(model, state, false, false)
 }
@@ -3295,6 +3297,7 @@ fn rail_cells_keep_one_size_and_their_badges_inside_it() {
             Some(1),
             "",
             false,
+            None,
         );
         let mut tree = Tree::new(&element);
         let node = element.as_widget_mut().layout(
@@ -3341,6 +3344,7 @@ fn channel_hover_delete_targets_its_row_and_the_rail_cell_opens_it() {
             Some(1),
             "",
             false,
+            None,
         );
         let mut tree = Tree::new(&element);
         let width = if compact { rail::CELL_WIDTH } else { 240.0 };
@@ -3575,6 +3579,7 @@ fn channel_row_layout(channel: &SidebarChannel, width: f32, hovered: bool) -> Ch
         Some(1),
         "",
         false,
+        None,
     );
     let renderer = headless_renderer();
     let mut tree = Tree::new(&element);
@@ -3946,6 +3951,7 @@ fn a_row_offers_to_settle_and_read_what_it_shows() {
             Some(1),
             "",
             false,
+            None,
         );
         (channel.id, chosen_in_menu(element, MARK_DONE_LABEL))
     };
@@ -4099,6 +4105,7 @@ fn a_channels_tooltip_and_name_list_every_member() {
             Some(1),
             "",
             false,
+            None,
         ),
     );
     assert!(names.iter().any(|name| name.contains(members)), "{names:?}");
@@ -4291,6 +4298,7 @@ fn row_quick_delete_centers_its_glyph_in_the_whole_hit_area() {
             Some(1),
             "",
             false,
+            None,
         ),
         Size::new(width, WORKTREE_ROW_HEIGHT),
         hover,
@@ -4625,26 +4633,28 @@ fn a_row_and_its_actions_show_one_tooltip_at_a_time() {
         mouse, window,
     };
     use std::time::{Duration, Instant};
-    let control = |name: &'static str, width: f32| {
-        crate::interaction::tooltip(
-            button::custom(design::body(name))
-                .name(name)
-                .width(width)
-                .height(32)
-                .on_press(SidebarAction::OpenRepositoryPicker),
-            name,
-        )
+    let button = |name: &'static str, width: f32, enabled: bool| {
+        button::custom(design::body(name))
+            .name(name)
+            .width(width)
+            .height(32)
+            .on_press_maybe(enabled.then_some(SidebarAction::OpenRepositoryPicker))
     };
     let renderer = headless_renderer();
+    // An unavailable action says nothing, or why it is unavailable.
     let mut element = RowInteraction::actions(
-        control("Collapse", 200.0),
-        widget::container(control("Discard", 32.0))
-            .align_right(Length::Fill)
-            .into(),
+        crate::interaction::tooltip(button("Collapse", 300.0, true), "Collapse"),
+        widget::container(widget::row::with_children(vec![
+            crate::interaction::disabled_tooltip(button("Push", 32.0, false), "Pushing…"),
+            crate::interaction::tooltip(button("Stage", 32.0, false), "Stage"),
+            crate::interaction::tooltip(button("Discard", 32.0, true), "Discard"),
+        ]))
+        .align_right(Length::Fill)
+        .into(),
         0.0,
     );
     let mut tree = Tree::new(&element);
-    let viewport = Rectangle::with_size(Size::new(200.0, 32.0));
+    let viewport = Rectangle::with_size(Size::new(300.0, 32.0));
     let node = element.as_widget_mut().layout(
         &mut tree,
         &renderer,
@@ -4672,8 +4682,90 @@ fn a_row_and_its_actions_show_one_tooltip_at_a_time() {
         (open(0), open(1))
     };
     assert_eq!(rest(Point::new(20.0, 16.0)), (1, 0), "on the row");
-    assert_eq!(rest(Point::new(184.0, 16.0)), (0, 1), "on its action");
+    assert_eq!(rest(Point::new(284.0, 16.0)), (0, 1), "on its action");
     assert_eq!(rest(Point::new(20.0, 16.0)), (1, 0), "back on the row");
+    assert_eq!(rest(Point::new(252.0, 16.0)), (0, 0), "on a disabled one");
+    assert_eq!(rest(Point::new(190.0, 16.0)), (1, 0), "beside the actions");
+    assert_eq!(rest(Point::new(220.0, 16.0)), (0, 1), "on one saying why");
+}
+
+/// Tab onto a row, and on to its action, opens the tooltip of the one that
+/// has the keyboard and of nothing else (#6572).
+#[test]
+fn tab_opens_the_tooltip_of_the_focused_row_or_action() {
+    use cosmic::iced::{
+        Event, Rectangle,
+        advanced::{Shell, clipboard, widget::operation},
+        keyboard, mouse, window,
+    };
+    use std::time::{Duration, Instant};
+    let control = |name: &'static str, width: f32| {
+        crate::interaction::tooltip(
+            button::custom(design::body(name))
+                .id(cosmic::widget::Id::new(name))
+                .name(name)
+                .width(width)
+                .height(32)
+                .on_press(SidebarAction::OpenRepositoryPicker),
+            name,
+        )
+    };
+    let renderer = headless_renderer();
+    let mut element = RowInteraction::actions(
+        control("Collapse", 200.0),
+        widget::container(control("Discard", 32.0))
+            .align_right(Length::Fill)
+            .into(),
+        0.0,
+    );
+    let mut tree = Tree::new(&element);
+    let viewport = Rectangle::with_size(Size::new(200.0, 32.0));
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, viewport.size()),
+    );
+    let tab = keyboard::Key::Named(keyboard::key::Named::Tab);
+    let mut tab_to = |name: &'static str| {
+        let update = |tree: &mut Tree, element: &mut Element<'_, SidebarAction>, event| {
+            element.as_widget_mut().update(
+                tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut Vec::new()),
+                &viewport,
+            );
+        };
+        let pressed = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: tab.clone(),
+            modified_key: tab.clone(),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Tab),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        update(&mut tree, &mut element, pressed);
+        element.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut operation::focusable::focus::<()>(cosmic::widget::Id::new(name)),
+        );
+        let now = Instant::now();
+        for after in [Duration::ZERO, Duration::from_secs(2)] {
+            let frame = Event::Window(window::Event::RedrawRequested(now + after));
+            update(&mut tree, &mut element, frame);
+        }
+        let open = |child: usize| crate::interaction::open_tooltips(&tree.children[child]);
+        (open(0), open(1))
+    };
+    assert_eq!(tab_to("Collapse"), (1, 0));
+    assert_eq!(tab_to("Discard"), (0, 1));
+    assert_eq!(tab_to("Collapse"), (1, 0));
 }
 
 #[test]
@@ -5010,6 +5102,7 @@ fn project_filters_restore_native_scroll_without_viewport_messages() {
                 .into(),
             filter,
             row_interaction::StickyViewport::default(),
+            Default::default(),
         )
     };
     let mut element = make(SidebarFilter::All, 1_000.0);
@@ -5347,6 +5440,7 @@ fn navigation_rows_share_one_content_grid() {
                 None,
                 false,
                 row_interaction::StickyViewport::default(),
+                &Default::default(),
             ),
             width,
         )
@@ -5699,6 +5793,7 @@ fn idle_rows_keep_full_strength_names() {
             None,
             "",
             false,
+            None,
         )
     };
     // How much ink the name lays down: its pixels' departure from the
@@ -5886,6 +5981,7 @@ fn row_indicators_end_the_label_without_moving_it() {
             Some(1),
             "",
             false,
+            None,
         );
         let mut tree = Tree::new(&element);
         let node = element.as_widget_mut().layout(
@@ -7962,8 +8058,17 @@ fn a_discard_leaves_out_what_is_being_staged_or_unstaged() {
     click(&mut source, false, "a.rs");
     assert!(!source.busy(), "the staging has ended");
     assert_eq!(discarded(&source), [repo_path("b.rs")]);
+    let offered = |source: &SourceControlModel| {
+        let group = source.group(ChangeArea::Unstaged).unwrap();
+        worktree_panel::group_commands(source, group, false)
+            .iter()
+            .map(|command| command.action.is_some())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(offered(&source), [true, true], "one file is left for both");
     click(&mut source, false, "b.rs");
     assert_eq!(discarded(&source), []);
+    assert_eq!(offered(&source), [false, false], "nothing is left to do");
 
     // Partly staged: what was unstaged is back in the file, but this row
     // doesn't show it yet.
@@ -11117,6 +11222,7 @@ fn project_section(
         state.drawn_selection(),
         false,
         row_interaction::StickyViewport::default(),
+        &Default::default(),
     )
 }
 
@@ -13474,6 +13580,7 @@ fn rows_out_of_view_of_the_project_scroll_let_frame_broadcasts_pass() {
         logs.rows(100),
         SidebarFilter::All,
         row_interaction::StickyViewport::default(),
+        Default::default(),
     );
     let renderer = headless_renderer();
     let mut tree = Tree::new(&list);
