@@ -2254,8 +2254,9 @@ rest until it loads again. Closing the pane doesn't ask.
 A page out of view for a while is unloaded to save memory, and loads again,
 scrolled where you left it, when you come back. One you have typed or pasted
 into stays loaded until it goes to another page or reloads, so a half-written
-form is still there. At most four pages out of view are kept this way: with a
-fifth, the one you typed in longest ago is unloaded and its text is lost.
+form is still there. Ticked boxes, choices from a list and attached files alone
+don't keep a page loaded. At most four pages out of view are kept this way: with
+a fifth, the one you typed in longest ago is unloaded and its text is lost.
 Closing the pane or restarting cagents loses it too.
 
 ## Native agent chat

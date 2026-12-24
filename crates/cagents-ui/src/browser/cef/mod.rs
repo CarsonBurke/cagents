@@ -1662,11 +1662,10 @@ impl Client {
             }
             let visible = card.residency && card.presentation;
             if visible != card.visible {
+                // A hibernation that waits still does: only the window's
+                // `Restore` ends that, and it sends none for a pane the
+                // camera merely crosses.
                 card.visible = visible;
-                if visible {
-                    // Hidden again, it waits its whole time out again.
-                    card.hibernation_deferred = false;
-                }
                 if card.pane.is_some() {
                     let released = card
                         .surface
@@ -3799,6 +3798,25 @@ mod tests {
             .filter(|&index| client.cards[index].pane.is_none())
             .collect();
         assert_eq!(closed, [1]);
+    }
+
+    #[test]
+    fn a_kept_page_the_camera_crosses_still_counts() {
+        let (mut client, _peer, _teardown) = page_with_field();
+        client.command(0, key("a"));
+        hide_and_hibernate(&mut client, 0);
+        for presented in [true, false] {
+            client.apply_coalesced(
+                0,
+                CoalescedCommands {
+                    residency: Some(true),
+                    presented: Some(presented),
+                    ..CoalescedCommands::default()
+                },
+            );
+        }
+        assert!(client.cards[0].hibernation_deferred);
+        assert_eq!(client.cards[0].pane, Some(PaneId(1)));
     }
 
     #[test]
