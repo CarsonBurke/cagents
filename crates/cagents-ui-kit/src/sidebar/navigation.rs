@@ -84,6 +84,20 @@ impl ProjectPrimary {
             // What it last listed folds as any project's does.
             None => {}
         }
+        // Its panes keep a project that could not be read listed, but have
+        // rows of their own only in place of a Git project's checkouts. With
+        // no row to fold, its header reads it again.
+        if project.read_failure().is_some() {
+            let rows = !project.channels.is_empty()
+                || if checkouts_shown {
+                    !project.worktrees.is_empty()
+                } else {
+                    project.kind == ProjectKind::Git && !project.panes.is_empty()
+                };
+            if !rows {
+                return (!project.reloading).then_some(Self::Retry);
+            }
+        }
         // The heading stands for the project's own checkout, so with no other
         // row under it there is nothing to fold.
         let empty = project.channels.is_empty()

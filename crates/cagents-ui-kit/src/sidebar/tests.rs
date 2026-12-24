@@ -15240,6 +15240,50 @@ fn an_unreadable_project_keeps_its_row_and_offers_try_again_and_remove() {
     }
 }
 
+/// Pressing the header of a project that could not be read folds the rows
+/// under it, or reads it again when no row is drawn there.
+#[test]
+fn an_unreadable_projects_header_retries_where_there_is_nothing_to_fold() {
+    let mut entry = project();
+    entry.unreachable = Some("No folder found at /repo/cagents".into());
+    entry.channels.clear();
+    entry.worktrees.clear();
+    entry.panes = vec![SidebarCard::new(
+        CardId::from_uuid(Uuid::from_u128(93)),
+        "Fix login".into(),
+        false,
+        None,
+        AttentionSummary::default(),
+    )];
+    assert_eq!(entry.stand_in(), None);
+    let presses = |entry: &SidebarProject, checkouts_shown| {
+        navigation::Activation::project_heading(entry, checkouts_shown).map(|heading| {
+            heading
+                .heading_action(&navigation::Current::Project(entry))
+                .expect("a heading acts")
+        })
+    };
+    let retry = SidebarAction::RefreshProject {
+        project_id: entry.id,
+        repository: entry.repository.clone(),
+    };
+    let fold = SidebarAction::ToggleProject(entry.id);
+    assert_eq!(presses(&entry, true), Some(retry.clone()));
+    // Hidden checkouts give the panes rows, but a folder has none to hide.
+    assert_eq!(presses(&entry, false), Some(fold.clone()));
+    let folder = entry.clone().with_kind(ProjectKind::Folder);
+    for checkouts_shown in [true, false] {
+        assert_eq!(presses(&folder, checkouts_shown), Some(retry.clone()));
+    }
+
+    let mut listed = entry.clone();
+    listed.worktrees = project().worktrees;
+    assert_eq!(presses(&listed, true), Some(fold));
+
+    entry.reloading = true;
+    assert_eq!(presses(&entry, true), None, "it is being read already");
+}
+
 /// The folder going away takes none of the person's work with it: the
 /// project's channels and open panes stay listed, and reachable by keyboard,
 /// under the reason and its two ways out (#1114).
