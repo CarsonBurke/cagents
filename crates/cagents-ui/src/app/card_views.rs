@@ -1047,7 +1047,7 @@ impl Cagents {
                     widget::column::with_children(vec![
                         crate::ui_controls::activity_spinner(24.0, design::accent_color),
                         design::title(labels.starting).into(),
-                        design::caption("Preparing this workspace pane…")
+                        design::caption("Preparing this pane…")
                             .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                             .into(),
                     ])

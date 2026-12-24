@@ -40,7 +40,7 @@ impl Cagents {
             let result = if expected == registry {
                 Ok(loaded)
             } else {
-                Err("The workspace changed. Open the project again.".into())
+                Err("Your projects changed meanwhile. Open the project again.".into())
             };
             tasks.push(self.dispatch(Message::RepositoryLoaded {
                 open_cards: true,

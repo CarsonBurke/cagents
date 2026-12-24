@@ -1976,7 +1976,7 @@ impl Cagents {
         {
             self.say_in_chat(
                 target.card,
-                "A new chat can start once the shared workspace is ready. Try again then.",
+                "A new chat can start once your projects have loaded. Try again then.",
             );
             return Task::none();
         }

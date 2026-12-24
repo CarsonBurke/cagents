@@ -1167,7 +1167,7 @@ impl Cagents {
                 if !self.can_open_lifecycle_notice() {
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
-                        "Return to the workspace and finish any open edit or request, then find this automation in Automations.",
+                        "Finish any open edit or request, then find this automation in Automations.",
                     ));
                     return self.activate_main_window(None);
                 }
@@ -1190,7 +1190,7 @@ impl Cagents {
                 {
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
-                        "This automation notice can't be opened in the current workspace. The automation's current state is in Automations.",
+                        "This automation notice can't be opened here. The automation's current state is in Automations.",
                     ));
                     return self.activate_main_window(None);
                 }

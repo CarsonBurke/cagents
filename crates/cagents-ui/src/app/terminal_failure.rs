@@ -239,7 +239,7 @@ pub(super) fn creation_failure(reason: &str, login_busy: bool) -> Failure {
     let mut sentence = chars
         .next()
         .map(|first| first.to_uppercase().chain(chars).collect::<String>())
-        .unwrap_or_else(|| "The workspace didn't accept it".into());
+        .unwrap_or_else(|| "The background service didn't accept it".into());
     if !sentence.ends_with(['.', '!', '?']) {
         sentence.push('.');
     }

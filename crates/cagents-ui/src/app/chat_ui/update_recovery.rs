@@ -123,7 +123,7 @@ impl UpdateWait {
             ),
             (Self::Unconfirmed, None) => (
                 None,
-                format!("This pane reopens when cagents reconnects to its workspace. {DRAFT_KEPT}"),
+                format!("This pane reopens when cagents reconnects. {DRAFT_KEPT}"),
             ),
         }
     }

@@ -189,6 +189,7 @@ pub(super) fn other_names(message: &Message) -> &'static [&'static str] {
         ],
         Message::Sidebar(SidebarAction::MarkAllRead) => &["mark read", "clear unread"],
         Message::Sidebar(SidebarAction::OpenWork) => &["board", "work", "branches"],
+        Message::Sidebar(SidebarAction::ActivateRow(_)) => &["workspace"],
         _ => &[],
     }
 }
@@ -210,7 +211,7 @@ fn command_names(command: Command) -> &'static [&'static str] {
             "waiting for me",
         ],
         Command::PreviousDecision => &["previous decision", "previous unread"],
-        Command::OpenProject => &["add project", "open project", "open folder"],
+        Command::OpenProject => &["add project", "new project", "open folder"],
         Command::RenamePane => &["rename", "change title"],
         Command::NewThread => &[
             "chat",

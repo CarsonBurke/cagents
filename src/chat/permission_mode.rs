@@ -150,12 +150,12 @@ fn generic_description(mode: &str) -> &str {
     match mode {
         "manual" | "default" => "Review tool requests before allowing them",
         "acceptEdits" => "Allow file edits; review other tool requests",
-        "auto" => "Claude reviews actions; explicit intent can clear soft blocks",
+        "auto" => "Claude checks each action and blocks risky ones",
         "plan" => "Explore and plan before making changes",
         "dontAsk" => "Block actions that are not already allowed",
         "bypassPermissions" | "yolo" => "Skip approval checks",
-        "readOnly" => "Read files without changing the workspace",
-        "workspaceWrite" => "Allow changes inside the workspace",
+        "readOnly" => "Read files without changing them",
+        "workspaceWrite" => "Allow changes inside the project folder",
         _ => "Provider permission policy",
     }
 }
@@ -179,7 +179,7 @@ fn codex_pair(mode: &str) -> Option<(&'static str, &'static str)> {
             "Read only, ask before unknown commands",
             "Read files; ask before any command not known to be safe",
         ),
-        "on-request/read-only" => ("Read only", "Read files without changing the workspace"),
+        "on-request/read-only" => ("Read only", "Read files without changing them"),
         "on-failure/read-only" => (
             "Read only, ask on failure",
             "Read files; ask to retry a failed command outside the sandbox",
@@ -190,16 +190,18 @@ fn codex_pair(mode: &str) -> Option<(&'static str, &'static str)> {
         ),
         "untrusted/workspace-write" => (
             "Workspace write, ask before unknown commands",
-            "Allow changes inside the workspace; ask before any command not known to be safe",
+            "Allow changes inside the project folder; ask before any command not known to be safe",
         ),
-        "on-request/workspace-write" => ("Workspace write", "Allow changes inside the workspace"),
+        "on-request/workspace-write" => {
+            ("Workspace write", "Allow changes inside the project folder")
+        }
         "on-failure/workspace-write" => (
             "Workspace write, ask on failure",
-            "Allow changes inside the workspace; ask to retry a failed command outside it",
+            "Allow changes inside the project folder; ask to retry a failed command outside it",
         ),
         "never/workspace-write" => (
             "Workspace write, never ask",
-            "Allow changes inside the workspace; refuse anything outside it without asking",
+            "Allow changes inside the project folder; refuse anything outside it without asking",
         ),
         "untrusted/danger-full-access" => (
             "Full access, ask before unknown commands",

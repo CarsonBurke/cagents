@@ -984,7 +984,7 @@ impl Cagents {
         let answer = iced::Task::future(async move {
             let answered = tokio::task::spawn_blocking(move || {
                 saved
-                    .ok_or("workspace storage is unavailable")?
+                    .ok_or("this window has nowhere to save")?
                     .map_err(|refusal| refusal.to_string())?
                     .recv_timeout(SAVE_WAIT)
                     .map_err(|error| error.to_string())?

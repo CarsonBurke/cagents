@@ -851,12 +851,12 @@ impl Cagents {
             if *workspace == empty {
                 return self.close_application(None);
             }
-            self.report_window_close_save_error("Workspace storage is unavailable.".into());
+            self.report_window_close_save_error("cagents can't reach its saved data.".into());
             return Task::none();
         }
         let snapshot = self.persist_workspace();
         let (Some(snapshot), Some(writer)) = (snapshot, self.session.as_ref()) else {
-            self.report_window_close_save_error("Workspace storage is unavailable.".into());
+            self.report_window_close_save_error("cagents can't reach its saved data.".into());
             return Task::none();
         };
         let flush = match writer.request_flush() {
@@ -878,10 +878,10 @@ impl Cagents {
             let result = tokio::task::spawn_blocking(move || {
                 flush
                     .recv_timeout(Duration::from_secs(20))
-                    .map_err(|error| format!("Workspace save did not complete: {error}"))?
+                    .map_err(|error| format!("Saving didn't finish: {error}"))?
             })
             .await
-            .unwrap_or_else(|error| Err(format!("Workspace save did not complete: {error}")));
+            .unwrap_or_else(|error| Err(format!("Saving didn't finish: {error}")));
             Message::WindowCloseSaved { attempt, result }
         })
     }
@@ -895,7 +895,7 @@ impl Cagents {
         self.report_notice(
             TransientNotice::error(
                 Raised::Asked,
-                "Window could not close because the workspace could not be saved.",
+                "The window stayed open because its panes and drafts couldn't be saved.",
             )
             .with_details(format!("{error} {next}"))
             .with_key(NoticeKey::WindowCloseSave),

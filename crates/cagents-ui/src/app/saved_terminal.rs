@@ -877,7 +877,7 @@ impl Cagents {
         };
         let relaunch_plan = super::terminal_relaunch_plan(&entry.source);
         let description = if entry.authority.token().is_some() {
-            "Use the original workspace window to reconnect or manage this saved terminal. You can copy its details here."
+            "Reconnect or manage this saved terminal in the window it was opened in. You can copy its details here."
         } else {
             match if pending {
                 entry.previous_disposition.unwrap_or(entry.disposition)
@@ -945,9 +945,9 @@ impl Cagents {
         }
         let can_create_terminal = allows_command(&entry.authority, Command::NewTerminal);
         let new_terminal =
-            crate::ui_controls::button::secondary("New terminal in selected workspace")
+            crate::ui_controls::button::secondary("New terminal in the selected folder")
                 .id(control_id("new"))
-                .name("Create a separate terminal in the currently selected workspace")
+                .name("Create a separate terminal in the selected folder")
                 .on_press_maybe(
                     (can_create_terminal && wait_reason.is_none())
                         .then(|| action(Command::NewTerminal)),
@@ -959,7 +959,7 @@ impl Cagents {
         controls.extend([
             crate::ui_controls::button::secondary("Open another folder…")
                 .id(control_id("folder"))
-                .name("Choose another workspace folder")
+                .name("Choose another folder for this terminal")
                 .on_press_maybe(
                     allows_command(&entry.authority, Command::Folder)
                         .then(|| action(Command::Folder)),
