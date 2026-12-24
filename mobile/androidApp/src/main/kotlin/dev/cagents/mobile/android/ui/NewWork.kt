@@ -754,7 +754,12 @@ internal fun NewWorkSheet(
     val agentFixed = busy || progress.memory.agentFixed
     val attached = run.attached
     val request = {
-        project?.let { resolved?.request(it, target.channel, fixedPlace?.title.orEmpty(), shownBranch.ifEmpty { worktreeBranch(run.prompt, branchId) }, run.prompt, attached.images, attached.outgoing) }
+        project?.let {
+            resolved?.request(
+                it, target.channel, fixedPlace?.title.orEmpty(), shownBranch.ifEmpty { worktreeBranch(run.prompt, branchId) },
+                run.prompt, attached.images, attached.outgoing,
+            )
+        }
     }
     val startsWithFiles = !remote.lacks(Feature.StartAttachments)
     // They live with the sheet rather than its list, so their answer outlasts it.

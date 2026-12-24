@@ -11,6 +11,7 @@ import dev.cagents.mobile.android.data.StartStore
 import dev.cagents.mobile.android.data.StartsUnderWay
 import dev.cagents.mobile.client.AgentChoice
 import dev.cagents.mobile.client.Checkout
+import dev.cagents.mobile.client.ConnectionLost
 import dev.cagents.mobile.client.OutgoingFile
 import dev.cagents.mobile.client.RequestFailed
 import dev.cagents.mobile.client.StartMemory
@@ -30,6 +31,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.plus
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
