@@ -1098,6 +1098,7 @@ dependencies = [
  "libc",
  "memchr",
  "postcard",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",
