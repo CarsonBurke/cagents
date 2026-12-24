@@ -46,7 +46,8 @@ GIB = 1024 ** 3
 PRESSED_FREE_BYTES = 80 * GIB
 TRIM_SECONDS = 600
 ENTRIES_TRIED = 64
-# Changing what a key covers or an entry holds starts a new store.
+# Raise this when a key covers something else, or when entries kept before can
+# no longer be read. That starts a new store.
 FORMAT = "v1"
 JOURNAL = "unit-store.jsonl"
 # An empty file in the entry of a crate from outside the repository.
