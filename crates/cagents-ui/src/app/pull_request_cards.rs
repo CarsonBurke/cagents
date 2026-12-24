@@ -227,31 +227,62 @@ impl Cagents {
         )
     }
 
-    /// Routes one review action to a pull request card and carries out what
-    /// the review asks of the shell: which file its runtime shows, which link
-    /// to open, and which pull request the card remembers.
     /// Opens the pull request after the one `card` shows in its list, or the
-    /// one before, and brings its row into view.
+    /// one before. The list is covered meanwhile, so what keeps it from going
+    /// anywhere is said here.
     pub(super) fn step_pull_request(&mut self, card: CardId, forward: bool) -> Task<Message> {
-        let step = match self.cards.get(&card) {
-            Some(CardRuntime::PullRequests(pane)) => pane.review.neighbor(forward),
-            _ => None,
-        };
-        let Some(step) = step else {
+        use pull_request_review::Step;
+        let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
             return Task::none();
         };
-        let opened = self.handle_pull_request_review(card, step);
+        let step = pane.review.step(forward);
+        let opened = match &step {
+            Step::Open(_, action) => self.handle_pull_request_review(card, action.clone()),
+            Step::More | Step::End => Task::none(),
+        };
+        let width = self.pull_request_card_width(card);
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) else {
             return opened;
         };
-        let revealed = pane
+        match step {
+            Step::Open(number, _) if pane.review.is_on(number) => {}
+            // The pane says why above its files, unless they are hidden.
+            Step::Open(..) => {
+                if review_files_collapsed(pane, width)
+                    && let Some(notice) = pane.review.notice_text()
+                {
+                    self.status = Some(TransientNotice::warning(Raised::Asked, notice));
+                }
+                return opened;
+            }
+            Step::More => {
+                self.status = Some(TransientNotice::success(
+                    Raised::Asked,
+                    "Loading more pull requests. Try again in a moment.",
+                ));
+            }
+            Step::End => {
+                self.status = Some(TransientNotice::success(
+                    Raised::Asked,
+                    if forward {
+                        "That’s the last pull request in the list."
+                    } else {
+                        "That’s the first pull request in the list."
+                    },
+                ));
+            }
+        }
+        let ahead = pane
             .review
-            .reveal_open()
+            .read_ahead()
             .map(move |action| Message::PullRequestReview { card, action })
             .map(cosmic::Action::App);
-        Task::batch([opened, revealed])
+        Task::batch([opened, ahead])
     }
 
+    /// Routes one review action to a pull request card and carries out what
+    /// the review asks of the shell: which file its runtime shows, which link
+    /// to open, and which pull request the card remembers.
     pub(super) fn handle_pull_request_review(
         &mut self,
         card: CardId,
@@ -933,7 +964,10 @@ mod tests {
         assert_eq!(step(&mut app, ReviewNextPullRequest), Some(5));
         assert_eq!(step(&mut app, ReviewPreviousPullRequest), Some(7));
         assert_eq!(step(&mut app, ReviewPreviousPullRequest), Some(9));
+        assert!(app.status.is_none());
         assert_eq!(step(&mut app, ReviewPreviousPullRequest), Some(9));
+        let said = app.status.as_ref().expect("the list's start says so");
+        assert_eq!(said.message, "That’s the first pull request in the list.");
     }
 
     /// What is chosen on one description holds for them all, the ones opened

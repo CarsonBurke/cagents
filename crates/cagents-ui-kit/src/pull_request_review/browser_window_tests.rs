@@ -16,50 +16,68 @@ fn loaded_pr_window_is_bounded_and_reaches_the_end() {
     assert!(BROWSER_ROWS.built(10.0, BROWSER_VIEW, 0).is_empty());
 }
 
-/// Which pull request a step from the open one goes to.
+/// Which pull request a step from the one opened last goes to.
 #[test]
 fn a_step_opens_the_neighbor_in_the_list_as_it_is_filtered() {
     let (mut state, _) = test_support::state();
-    state.browser_filter = BrowserFilter::All;
     test_support::list(&mut state, &[90, 70, 50, 30]);
-    let steps = |state: &State, forward| match state.neighbor(forward) {
-        Some(Action::Select(number)) => Some(number),
-        Some(Action::LoadMore) | None => None,
-        Some(other) => panic!("{other:?}"),
+    let to = |state: &State, forward| match state.step(forward) {
+        Step::Open(number, Action::Select(_)) => Some(number),
+        Step::End => None,
+        other => panic!("{other:?}"),
     };
-    assert_eq!(steps(&state, true), Some(90), "nothing is open yet");
+    assert_eq!(to(&state, true), Some(90), "nothing was opened yet");
 
-    state.target = Some(test_support::target(70));
-    assert_eq!(steps(&state, true), Some(50));
-    assert_eq!(steps(&state, false), Some(90));
+    state.last_opened = Some(70);
+    assert_eq!(to(&state, true), Some(50));
+    assert_eq!(to(&state, false), Some(90));
 
     // Merged, it left the list, but not its place in it.
-    state.target = Some(test_support::target(60));
-    assert_eq!(steps(&state, true), Some(50));
-    assert_eq!(steps(&state, false), Some(70));
+    state.last_opened = Some(60);
+    assert_eq!(to(&state, true), Some(50));
+    assert_eq!(to(&state, false), Some(70));
 
-    // The ends of the list: more may follow the last one.
-    state.target = Some(test_support::target(30));
-    assert!(matches!(state.neighbor(true), Some(Action::LoadMore)));
-    state.target = Some(test_support::target(90));
-    assert!(state.neighbor(false).is_none());
+    state.last_opened = Some(90);
+    assert_eq!(to(&state, false), None);
+    state.last_opened = Some(30);
+    assert_eq!(to(&state, true), None);
+    state.list_cursor = Some("next".into());
+    assert!(matches!(state.step(true), Step::More));
+    assert_eq!(to(&state, false), Some(50));
 
     // A search narrows what it steps through.
+    state.last_opened = Some(90);
     state.browser_query = "#30".into();
-    assert_eq!(steps(&state, true), Some(30));
+    assert_eq!(to(&state, true), Some(30));
 }
 
-/// A step past the rows in view scrolls the list to the one it opens.
+/// Closing a pull request, or failing to open one, goes back to its row.
 #[test]
-fn the_open_pull_request_comes_into_view() {
+fn the_list_comes_back_at_the_pull_request_that_was_open() {
     let (mut state, _) = test_support::state();
     test_support::list(&mut state, &(1..=100).rev().collect::<Vec<_>>());
-    state.target = Some(test_support::target(100));
-    drop(state.reveal_open());
-    assert_eq!(state.browser_viewport.current(), 0.0);
-    state.target = Some(test_support::target(20));
-    drop(state.reveal_open());
-    let top = 80.0 * design::PULL_REQUEST_BROWSER_ROW_HEIGHT;
-    let shown = state.browser_viewport.current();
-    assert!(shown <= top && top < shown + BROWSER_VIEW, "{shown}");
+    let shows = |state: &State, number: u64| {
+        let top = (100 - number) as f32 * design::PULL_REQUEST_BROWSER_ROW_HEIGHT;
+        let offset = state.browser_viewport.current();
+        offset <= top && top < offset + BROWSER_VIEW
+    };
+    drop(state.open(test_support::target(20)));
+    assert!(shows(&state, 100), "nothing moves a list that is covered");
+    drop(state.update(Action::Close));
+    assert!(shows(&state, 20));
+    assert_eq!(state.last_opened, Some(20));
+
+    // A row in view is left where it is.
+    let offset = state.browser_viewport.current();
+    drop(state.open(test_support::target(21)));
+    drop(state.update(Action::Close));
+    assert_eq!(state.browser_viewport.current(), offset);
+
+    drop(state.open_number(60));
+    drop(state.update(Action::TargetLoaded {
+        generation: state.generation,
+        number: 60,
+        result: Err("gone".into()),
+    }));
+    assert!(shows(&state, 60));
 }

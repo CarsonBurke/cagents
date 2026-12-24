@@ -417,6 +417,17 @@ impl Action {
     }
 }
 
+/// Where a step through the list goes.
+#[derive(Debug, Clone)]
+pub enum Step {
+    /// To this pull request, which the action opens.
+    Open(u64, Action),
+    /// Past the last one loaded, with more to come.
+    More,
+    /// Past the first or the last.
+    End,
+}
+
 /// Work the shell carries out on the state's behalf.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
@@ -684,6 +695,11 @@ impl BrowserRequest {
         self.loading && self.generation == generation
     }
 
+    /// Whether the next page is on its way.
+    fn is_appending(&self) -> bool {
+        self.loading && self.appending
+    }
+
     fn due(&self, now: Instant) -> bool {
         !self.loading
             && (self.catch_up_owed
@@ -869,6 +885,10 @@ pub struct State {
     browser_keys: BTreeMap<u64, (String, String)>,
     /// Where the list of pull requests is scrolled, and how tall its view.
     browser_viewport: crate::interaction::ListScroll,
+    browser_scroll_id: widget::Id,
+    /// The pull request opened last, whose place in the list the reader keeps
+    /// after it is closed, couldn't be read, or left the list.
+    last_opened: Option<u64>,
     browser_filter: BrowserFilter,
     browser_held_at: u64,
     browser_lapse: Option<(u64, iced::task::Handle)>,
@@ -1169,6 +1189,8 @@ impl State {
             browser_query: String::new(),
             browser_keys: BTreeMap::new(),
             browser_viewport: crate::interaction::ListScroll::default(),
+            browser_scroll_id: widget::Id::unique(),
+            last_opened: None,
             browser_filter: BrowserFilter::default(),
             browser_held_at: 0,
             browser_lapse: None,
@@ -1249,6 +1271,7 @@ impl State {
         self.open_error = None;
         self.host_ready_cache = None;
         let closed = self.close();
+        self.last_opened = None;
         match self.source {
             Some(_) => ActionTask::batch([closed, self.load_list()]),
             None => closed,
@@ -1774,7 +1797,7 @@ impl State {
                 self.search_request.error = None;
                 ActionTask::batch([
                     iced::widget::operation::scroll_to(
-                        widget::Id::new("pr.browser"),
+                        self.browser_scroll_id.clone(),
                         iced::widget::operation::AbsoluteOffset { x: 0.0, y: 0.0 },
                     ),
                     ActionTask::perform(
@@ -1808,7 +1831,7 @@ impl State {
                     self.browser_viewport.reset();
                 }
                 iced::widget::operation::scroll_to(
-                    widget::Id::new("pr.browser"),
+                    self.browser_scroll_id.clone(),
                     iced::widget::operation::AbsoluteOffset { x: 0.0, y: 0.0 },
                 )
             }
@@ -1887,7 +1910,7 @@ impl State {
                     Err(message) => {
                         self.opening = None;
                         self.open_error = Some((number, message));
-                        ActionTask::none()
+                        self.return_to_list()
                     }
                 }
             }
@@ -1962,7 +1985,15 @@ impl State {
                 self.mark_catch_up();
                 self.refresh_if_due(now)
             }
-            Action::Close => self.close(),
+            Action::Close => {
+                let was_open = self.is_open();
+                let closed = self.close();
+                if was_open && !self.is_open() {
+                    ActionTask::batch([closed, self.return_to_list()])
+                } else {
+                    closed
+                }
+            }
             Action::ShowDescription(number) => {
                 self.show_description(number);
                 ActionTask::none()
@@ -2157,6 +2188,7 @@ impl State {
         }
         let closed = self.close();
         self.opening = Some(number);
+        self.last_opened = Some(number);
         self.open_error = None;
         let generation = self.generation;
         let cancellation = self.cancellation.clone();
@@ -2541,6 +2573,7 @@ impl State {
             self.discussion.restyle(self.syntax_theme);
         }
         self.target = Some(target);
+        self.last_opened = Some(number);
         self.return_to_viewed();
         self.load = LoadState::Loading;
         self.effects.push(Effect::SelectionChanged(Some(number)));
@@ -4062,57 +4095,97 @@ impl State {
             .collect()
     }
 
-    /// Opens the pull request after the open one in the list, as it is
+    /// The pull request after the one opened last in the list, as it is
     /// filtered now, or the one before it. One that has left the list, as by
-    /// merging, still has its place in it, by its number. Past the last row
-    /// loaded, it loads more.
-    pub fn neighbor(&self, forward: bool) -> Option<Action> {
+    /// merging, still has its place in it, by its number.
+    pub fn step(&self, forward: bool) -> Step {
         let numbers = self.browser_numbers();
-        let index = match self.open_number_shown() {
-            None => 0,
-            Some(open) => match numbers.iter().position(|number| *number == open) {
-                Some(index) if forward => index + 1,
-                Some(index) => index.checked_sub(1)?,
+        let index = match self.last_opened {
+            None => Some(0),
+            Some(last) => match numbers.iter().position(|number| *number == last) {
+                Some(index) if forward => Some(index + 1),
+                Some(index) => index.checked_sub(1),
                 // The list is newest first.
-                None if forward => numbers
-                    .iter()
-                    .position(|number| *number < open)
-                    .unwrap_or(numbers.len()),
-                None => numbers.iter().rposition(|number| *number > open)?,
+                None if forward => numbers.iter().position(|number| *number < last),
+                None => numbers.iter().rposition(|number| *number > last),
             },
         };
-        let Some(&number) = numbers.get(index) else {
-            return Some(Action::LoadMore);
-        };
-        Some(if self.listed_pull_request(number).is_some() {
-            Action::Select(number)
+        match index.and_then(|index| numbers.get(index)) {
+            Some(&number) => Step::Open(
+                number,
+                if self.listed_pull_request(number).is_some() {
+                    Action::Select(number)
+                } else {
+                    Action::OpenNumber(number)
+                },
+            ),
+            None if forward && self.lists_more() => Step::More,
+            None => Step::End,
+        }
+    }
+
+    /// Whether GitHub has more of what the list shows, or is being asked.
+    fn lists_more(&self) -> bool {
+        if self.browser_query.trim().is_empty() {
+            self.list_request.is_appending() || self.list_cursor.is_some()
         } else {
-            Action::OpenNumber(number)
-        })
+            self.search_request.is_appending()
+                || (self.current_search()).is_some_and(|search| search.cursor.is_some())
+        }
     }
 
-    /// The pull request that is open, or on its way.
-    fn open_number_shown(&self) -> Option<u64> {
-        let open = self.target.as_ref();
-        self.opening
-            .or_else(|| open.map(|target| target.pull_request.number))
-    }
-
-    /// Scrolls the list just far enough to show the open pull request's row.
-    pub fn reveal_open(&mut self) -> ActionTask {
-        let numbers = self.browser_numbers();
-        let open = self.open_number_shown();
-        let Some(index) = numbers.iter().position(|number| Some(*number) == open) else {
+    /// Keeps the list good to step through while a pull request covers it,
+    /// which stops its own reads: loads the next page before its last rows
+    /// are reached, and reads it again before what its rows say lapses.
+    pub fn read_ahead(&mut self) -> ActionTask {
+        const ROWS_LEFT: usize = 5;
+        const READ_AGAIN_AFTER: Duration = Duration::from_secs(5 * 60);
+        let Some(source) = &self.source else {
             return ActionTask::none();
         };
-        let current = self.browser_viewport.current();
-        let offset = BROWSER_ROWS.reveal(index, self.browser_view(), numbers.len(), current);
-        if offset == current {
+        let authority = source.repository.authority();
+        if self.list_request.loading
+            || self.search_request.loading
+            || !self.api.polling_ready(&authority, false)
+        {
             return ActionTask::none();
         }
+        let old = |request: &BrowserRequest| {
+            (request.last_refresh).is_none_or(|last| last.elapsed() >= READ_AGAIN_AFTER)
+        };
+        if old(&self.list_request) {
+            let search = if self.search_refresh_eligible() {
+                self.load_search(false)
+            } else {
+                ActionTask::none()
+            };
+            return ActionTask::batch([self.load_open_list(false), search]);
+        }
+        let numbers = self.browser_numbers();
+        let left = (numbers.iter())
+            .position(|number| Some(*number) == self.last_opened)
+            .map_or(0, |index| numbers.len() - index - 1);
+        if left < ROWS_LEFT && self.lists_more() {
+            self.update(Action::LoadMore)
+        } else {
+            ActionTask::none()
+        }
+    }
+
+    /// Puts the list, which is drawn afresh once nothing covers it, back
+    /// where it was, or as far on as shows the row of what was open last.
+    fn return_to_list(&mut self) -> ActionTask {
+        let numbers = self.browser_numbers();
+        let current = self.browser_viewport.current();
+        let offset = numbers
+            .iter()
+            .position(|number| Some(*number) == self.last_opened)
+            .map_or(current, |index| {
+                BROWSER_ROWS.reveal(index, self.browser_view(), numbers.len(), current)
+            });
         self.browser_viewport.scroll_to(offset);
         iced::widget::operation::scroll_to(
-            widget::Id::new("pr.browser"),
+            self.browser_scroll_id.clone(),
             iced::widget::operation::AbsoluteOffset { x: 0.0, y: offset },
         )
     }
@@ -4197,9 +4270,7 @@ impl State {
                         Holds::at(self.browser_held_at, Some(row.read_at)),
                         request_holds,
                         self.requests.label(pull_request.number),
-                        self.target.as_ref().is_some_and(|target| {
-                            target.pull_request.number == pull_request.number
-                        }),
+                        self.last_opened == Some(pull_request.number),
                         modal_open,
                     ))
                     .height(design::PULL_REQUEST_BROWSER_ROW_HEIGHT)
@@ -4231,9 +4302,7 @@ impl State {
             let row: Element<'a, Action> = widget::container(request_row(
                 entry,
                 self.requests.label(entry.number),
-                self.target
-                    .as_ref()
-                    .is_some_and(|target| target.pull_request.number == entry.number),
+                self.last_opened == Some(entry.number),
                 modal_open,
             ))
             .height(design::PULL_REQUEST_BROWSER_ROW_HEIGHT)
@@ -4278,7 +4347,7 @@ impl State {
                     ])))
                     .width(Length::Fill),
             )
-            .id(widget::Id::new("pr.browser"))
+            .id(self.browser_scroll_id.clone())
             .class(cosmic::style::iced::Scrollable::Minimal)
             .width(Length::Fill)
             .height(Length::Fill),
