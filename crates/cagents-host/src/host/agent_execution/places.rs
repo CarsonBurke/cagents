@@ -40,7 +40,7 @@ fn set(host: &SharedHost, per_caller: Option<usize>, total: Option<usize>) -> Re
 
 fn read(host: &SharedHost) -> Result<Places, String> {
     let live: Vec<_> = directory::hosted_sessions(host, true);
-    let (limits, problem, held) = {
+    let (limits, problem, held, out_of_usage) = {
         let registry = registry(host)?;
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         let (limits, problem) = registry.concurrency_setting().read();
@@ -87,7 +87,12 @@ fn read(host: &SharedHost) -> Result<Places, String> {
                 Ok((holder, agent, name, caller))
             })
             .collect::<Result<Vec<_>, String>>()?;
-        (limits, problem, held)
+        let out_of_usage: std::collections::BTreeSet<_> = registry
+            .held_agent_runs()?
+            .into_iter()
+            .map(|held| held.run)
+            .collect();
+        (limits, problem, held, out_of_usage)
     };
     let holders = held
         .into_iter()
@@ -104,6 +109,7 @@ fn read(host: &SharedHost) -> Result<Places, String> {
             session: agent.session.as_ref().map(HostedSession::id),
             title,
             caller,
+            out_of_usage: out_of_usage.contains(&holder.run),
         })
         .collect();
     Ok(Places {

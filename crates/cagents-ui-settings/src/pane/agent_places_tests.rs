@@ -25,6 +25,7 @@ fn place(title: &str, state: State, caller: Caller) -> Place {
         session: Some(TerminalId::new()),
         title: Some(title.into()),
         caller,
+        out_of_usage: false,
     }
 }
 
@@ -87,6 +88,35 @@ fn a_full_house_says_no_other_can_start_and_the_rest_wait_behind_a_button() {
     assert!(!says(&few, "Agent 9."));
     shown.all = true;
     assert!(says(&read(&shown, 900.0), "Agent 9."));
+}
+
+#[test]
+fn a_single_agent_is_not_hidden_behind_a_button() {
+    let mut last = place("Agent 8.", State::Accepted, Caller::Person);
+    last.out_of_usage = true;
+    let places = Places {
+        limits: Limits {
+            per_caller: 8,
+            total: 32,
+        },
+        problem: None,
+        holders: (0..8)
+            .map(|index| place(&format!("Agent {index}."), State::Accepted, Caller::Person))
+            .chain([last])
+            .collect(),
+    };
+    let read = read(
+        &AgentPlaces {
+            places: Some(&places),
+            ..Default::default()
+        },
+        900.0,
+    );
+    assert!(says(&read, "Starting"));
+    assert!(says(&read, "Agent 8."));
+    assert!(says(&read, "Out of usage"));
+    assert!(!says(&read, "Show all"));
+    assert!(!says(&read, "Show fewer"));
 }
 
 #[test]

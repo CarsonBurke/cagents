@@ -276,6 +276,9 @@ pub struct Place {
     pub session: Option<crate::model::TerminalId>,
     pub title: Option<String>,
     pub caller: Caller,
+    /// Its account ran out of usage, so it waits to go on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub out_of_usage: bool,
 }
 
 /// Who started an agent, and so whose own limit its run counts against.

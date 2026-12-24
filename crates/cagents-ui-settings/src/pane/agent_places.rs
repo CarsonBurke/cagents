@@ -200,7 +200,14 @@ fn held<'a>(shown: &AgentPlaces<'a>, places: &'a Places) -> Setting<'a, Action> 
         }
     }
     let per_caller = shown.chosen.unwrap_or(places.limits).per_caller;
-    let mut room = if shown.all { usize::MAX } else { FIRST };
+    let count = places.holders.len();
+    // A button that hides a single row saves nothing.
+    let folds = count > FIRST + 1;
+    let mut room = if shown.all || !folds {
+        usize::MAX
+    } else {
+        FIRST
+    };
     let mut rows: Vec<Element<'a, Action>> = Vec::new();
     for (caller, held) in groups {
         if room == 0 {
@@ -225,8 +232,7 @@ fn held<'a>(shown: &AgentPlaces<'a>, places: &'a Places) -> Setting<'a, Action> 
             }
         }
     }
-    let count = places.holders.len();
-    if count > FIRST {
+    if folds {
         let (label, all) = if shown.all {
             ("Show fewer".to_owned(), false)
         } else {
@@ -318,6 +324,7 @@ fn row<'a>(place: &'a Place, closing: Option<AgentId>) -> Element<'a, Action> {
     let agent = place.holder.agent;
     let title = place.title.as_deref().unwrap_or("Untitled agent");
     let state = match place.holder.state {
+        State::Accepted if place.out_of_usage => "Out of usage",
         State::Accepted => "Starting",
         State::Waiting => "Waiting for you",
         State::Interrupted => "Interrupted",

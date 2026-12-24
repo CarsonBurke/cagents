@@ -3347,6 +3347,11 @@ fn an_agents_run_waits_while_every_account_is_out() {
         Some(until as i64 / 1000),
         "a listing says when the run goes on"
     );
+    let places = super::super::places::answer(&agent.chat.host, None).unwrap();
+    let [place] = &places.holders[..] else {
+        panic!("one agent holds a place: {places:?}");
+    };
+    assert!(place.out_of_usage, "it isn't starting: {place:?}");
     let next = agent.submit("and then this");
     agent.chat.look_now();
     agent.chat.assert_stays(2);
