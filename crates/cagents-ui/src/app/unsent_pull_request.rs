@@ -29,8 +29,13 @@ impl PullRequestDialog {
     }
 
     fn put_back(&mut self, unsent: UnsentPullRequest) {
-        self.base = unsent.base;
-        self.head = unsent.head;
+        // A branch that wasn't known yet when it was written may be now.
+        if !unsent.base.trim().is_empty() {
+            self.base = unsent.base;
+        }
+        if !unsent.head.trim().is_empty() {
+            self.head = unsent.head;
+        }
         self.title = unsent.title;
         self.body = unsent.body.into();
         self.draft = unsent.draft;
@@ -63,8 +68,7 @@ impl Cagents {
         };
         dialog.edited = true;
         let sent = dialog.retry_confirmation.is_some();
-        let written =
-            sent || !dialog.title.trim().is_empty() || !dialog.body.0.text().trim().is_empty();
+        let written = !dialog.title.trim().is_empty() || !dialog.body.0.text().trim().is_empty();
         let dialog = dialog.clone();
         self.forget_pull_request(&dialog);
         if written {
@@ -78,29 +82,52 @@ impl Cagents {
     pub(super) fn pull_request_sending(&mut self, dialog: &PullRequestDialog) {
         self.forget_pull_request(dialog);
         self.keep_pull_request(dialog, true);
-        self.save_snapshot();
+        self.persist();
     }
 
     /// Settles what is kept of `dialog` once its creation answers. Its text
-    /// stays unless the pull request was created: the person may have closed
-    /// the dialog meanwhile, or opened and changed it again.
+    /// goes once the pull request exists, also from a dialog that was opened
+    /// again meanwhile. What the person has written since stays, and asks to
+    /// check GitHub first only while the outcome is unknown.
     pub(super) fn pull_request_answered(
         &mut self,
         dialog: &PullRequestDialog,
         result: &Result<PullRequestCreationOutcome, PullRequestNotSent>,
     ) -> Task<Message> {
-        match result {
-            Ok(PullRequestCreationOutcome::Created { .. }) => self.forget_pull_request(dialog),
-            Ok(PullRequestCreationOutcome::OutcomeUnknown { .. }) => {}
-            Ok(PullRequestCreationOutcome::NotCreated { .. }) | Err(_) => {
-                for unsent in &mut self.dialogs.unsent_pull_requests {
-                    if dialog.takes_back(unsent) {
-                        unsent.sent = false;
-                    }
+        let mut closed = Task::none();
+        if let Ok(PullRequestCreationOutcome::Created { .. }) = result {
+            let created = dialog.unsent(true);
+            self.dialogs
+                .unsent_pull_requests
+                .retain(|unsent| *unsent != created);
+            if self
+                .dialogs
+                .pull_request
+                .as_ref()
+                .is_some_and(|open| open.unsent(true) == created)
+            {
+                self.dialogs.pull_request = None;
+                self.pull_request_dictation_forget();
+                if !self.pull_request_restore_covered() {
+                    closed = self.focus_after_dialog();
                 }
             }
         }
-        self.save_unsent_text_soon()
+        let unknown = matches!(
+            result,
+            Ok(PullRequestCreationOutcome::OutcomeUnknown { .. })
+        );
+        for unsent in &mut self.dialogs.unsent_pull_requests {
+            if dialog.takes_back(unsent) {
+                unsent.sent = unknown;
+            }
+        }
+        if let Some(open) = &mut self.dialogs.pull_request
+            && dialog.takes_back(&open.unsent(unknown))
+        {
+            open.retry_confirmation = unknown.then(|| open.retry_confirmation.unwrap_or(false));
+        }
+        Task::batch([closed, self.save_unsent_text_soon()])
     }
 
     fn forget_pull_request(&mut self, dialog: &PullRequestDialog) {

@@ -5984,14 +5984,28 @@ fn a_pull_request_that_is_not_created_is_saved_with_the_window() {
     let refused = Err(PullRequestNotSent::Refused("rate limited".into()));
     drop(app.update(pull_request_completion(&app, &dialog, refused)));
     assert!(!app.unsent_text().pull_requests[0].sent);
+    let created = || {
+        Ok(PullRequestCreationOutcome::Created {
+            key: crate::github::PullRequestKey::new(blank.repository.clone(), 1).unwrap(),
+            url: Url::parse("https://github.com/owner/repo/pull/1").unwrap(),
+            pull_request: None,
+            normalization_warning: None,
+        })
+    };
+    // Changed in a dialog opened again meanwhile, it stays, and no longer asks.
     drop(app.update(Message::SubmitPullRequest));
-    let created = Ok(PullRequestCreationOutcome::Created {
-        key: crate::github::PullRequestKey::new(blank.repository.clone(), 1).unwrap(),
-        url: Url::parse("https://github.com/owner/repo/pull/1").unwrap(),
-        pull_request: None,
-        normalization_warning: None,
-    });
-    drop(app.update(pull_request_completion(&app, &dialog, created)));
+    assert_eq!(open(&mut app, &blank).retry_confirmation, Some(false));
+    drop(app.update(Message::PullRequestTitleChanged("Follow up".into())));
+    drop(app.update(pull_request_completion(&app, &dialog, created())));
+    let changed = app.dialogs.pull_request.clone().unwrap();
+    assert_eq!(changed.title, "Follow up");
+    assert_eq!(changed.retry_confirmation, None);
+    assert!(!app.unsent_text().pull_requests[0].sent);
+    // Opened again and left as it was sent, it goes with its dialog.
+    drop(app.update(Message::SubmitPullRequest));
+    open(&mut app, &blank);
+    drop(app.update(pull_request_completion(&app, &changed, created())));
+    assert!(app.dialogs.pull_request.is_none());
     assert!(app.persistent_workspace().unsent_text.is_empty());
 
     // Cleared by hand, nothing is kept either.
@@ -6675,6 +6689,7 @@ fn pull_request_unknown_outcome_keeps_edits_but_requires_reconciliation() {
     ));
     let _ = app.update(Message::SubmitPullRequest);
     expected.body = revised_body.into();
+    expected.edited = true;
     assert_eq!(app.dialogs.pull_request.as_ref(), Some(&expected));
 
     let _ = app.update(Message::PullRequestRetryConfirmed(true));
