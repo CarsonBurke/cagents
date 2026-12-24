@@ -1454,8 +1454,10 @@ impl Cagents {
             } = event
             {
                 let name = match key {
+                    // The Space that pressed the button which records isn't
+                    // the shortcut, however long it is held.
                     keyboard::Key::Character(value) if value.as_str() == " " => {
-                        Some("Space".into())
+                        (!crate::interaction::space_press_held()).then(|| "Space".into())
                     }
                     keyboard::Key::Character(value) if value.chars().count() == 1 => {
                         workspace_widget::recordable_shortcut_character(key, *physical_key)

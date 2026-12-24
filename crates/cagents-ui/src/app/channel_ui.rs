@@ -3118,12 +3118,7 @@ impl Cagents {
             && !crate::interaction::pointer_pressed_last())
         .then(|| self.sidebar_row_beside(started.iter().map(|(id, ..)| *id)))
         .flatten()
-        .map(|next| {
-            let leaving = started.iter().map(|(id, ..)| {
-                sidebar::selection_row_focus_id(sidebar::SelectionRow::Channel(*id))
-            });
-            sidebar::hand_on_from_rows(leaving.collect(), sidebar::selection_row_focus_id(next))
-        });
+        .map(|next| sidebar::hand_on_from_channels(started.iter().map(|(id, ..)| *id), next));
         self.refresh_sidebar_channels();
         let leave = match successor {
             Some((project_id, successor)) => self.land_after_channel(project_id, successor),

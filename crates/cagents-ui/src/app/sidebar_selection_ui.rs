@@ -130,6 +130,37 @@ pub(in crate::app) mod tests {
         assert_eq!(beside(&[ChannelId::new()]), None, "one not listed");
     }
 
+    /// It goes on from the row that leaves, or from nowhere, and never from
+    /// where it was moved meanwhile.
+    #[test]
+    fn a_leaving_row_hands_on_only_the_keyboard_it_has() {
+        let (leaving, next) = (ChannelId::new(), SelectionRow::Channel(ChannelId::new()));
+        let row = sidebar::selection_row_focus_id(SelectionRow::Channel(leaving));
+        let beside = sidebar::selection_row_focus_id(next);
+        let composer = widget::Id::new("composer");
+        for (holder, expected) in [
+            (Some(&row), &beside),
+            (None, &beside),
+            (Some(&composer), &composer),
+        ] {
+            let controls = [&row, &beside, &composer]
+                .map(|id| widget::text_input("", "").id(id.clone()).into());
+            let holds = holder.map_or_else(Task::none, |id| {
+                iced::widget::operation::focus(id.clone()).map(cosmic::Action::App)
+            });
+            let task = holds
+                .chain(sidebar::hand_on_from_channels([leaving], next).map(cosmic::Action::App));
+            assert_eq!(
+                super::super::tests::focused_element(
+                    widget::column::with_children(Vec::from(controls)).into(),
+                    task,
+                ),
+                Some(expected.clone()),
+                "from {holder:?}"
+            );
+        }
+    }
+
     #[test]
     fn compact_keyboard_navigation_skips_idle_children_and_stale_focus() {
         use keyboard::key::Named;
