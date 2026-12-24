@@ -34634,6 +34634,16 @@ fn an_agent_that_stopped_for_its_sign_in_resumes_in_its_pane() {
     );
 }
 
+/// Shows `card`'s chat, which no window here lays out, once its next process
+/// answered.
+fn show_again(app: &mut Cagents, card: CardId) {
+    let target = chat_runtime(app, card).target;
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.show(true);
+    runtime.refresh();
+    drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+}
+
 /// An agent refuses a message for its sign-in before it saves it, so the
 /// conversation it resumes may not have it. The message is then back in the
 /// composer, once the conversation shows that it is missing.
@@ -34654,7 +34664,7 @@ fn a_message_refused_for_its_sign_in_outlasts_the_resume() {
         refused.push(said(chat::Role::User, "refused", "Then add the forecast"));
         publish(&mut app, target, &handle, |snapshot| {
             snapshot.has_earlier = false;
-            snapshot.items = refused.clone().into();
+            snapshot.items = refused.clone();
             snapshot.error = Some(format!(
                 "{}: sign in to Antigravity from cagents, then try again.",
                 chat::ACP_SIGN_IN_PREFIX
@@ -34668,12 +34678,13 @@ fn a_message_refused_for_its_sign_in_outlasts_the_resume() {
         let (resuming, session) = (attempt.target, attempt.session.clone());
         let mut snapshot = (*handle.snapshot()).clone();
         snapshot.generation += 1;
-        snapshot.items = if saved { refused } else { answered }.into();
+        snapshot.items = if saved { refused } else { answered };
         snapshot.error = None;
         snapshot.exited = false;
         snapshot.ready = true;
         let resumed = Arc::new(ClientHandle::fixture(session, snapshot));
         answer_start(&mut app, resuming, Ok(resumed));
+        show_again(&mut app, card);
         let runtime = chat_runtime(&app, card);
         assert_eq!(
             runtime.composer.text().trim(),
@@ -34700,7 +34711,7 @@ fn a_resume_keeps_only_what_the_chat_was_asked_last() {
         publish(&mut app, target, &handle, |snapshot| {
             snapshot.has_earlier = false;
             snapshot.has_later = scrolled_up;
-            snapshot.items = vec![asked.clone()].into();
+            snapshot.items = vec![asked.clone()];
             snapshot.error = signed_out.clone();
             snapshot.exited = true;
         });
@@ -34713,12 +34724,13 @@ fn a_resume_keeps_only_what_the_chat_was_asked_last() {
             let mut snapshot = (*handle.snapshot()).clone();
             snapshot.generation += 1;
             snapshot.has_later = false;
-            snapshot.items = Vec::new().into();
+            snapshot.items.clear();
             snapshot.ready = false;
             snapshot.error = signed_out.clone();
             snapshot.exited = true;
             let refused = Arc::new(ClientHandle::fixture(session, snapshot));
             answer_start(&mut app, resuming, Ok(refused));
+            show_again(&mut app, card);
         }
         assert_eq!(app.chat_ui.kept_messages.is_empty(), scrolled_up);
         assert_eq!(chat_runtime(&app, card).composer.text().trim(), "");
