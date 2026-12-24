@@ -15685,6 +15685,44 @@ fn cancelling_a_stuck_device_transfer_keeps_the_draft_and_its_image() {
     assert_eq!(runtime.attachment_loading_caption(), None);
 }
 
+/// One image can fail while another is still on its way. Both are said, and
+/// Send takes the failed one along rather than go without it.
+#[test]
+fn sending_again_takes_along_what_the_device_did_not_receive() {
+    if !on_fixture_device("sending_again_takes_along_what_the_device_did_not_receive") {
+        return;
+    }
+    let _admission = attachment_draft::test_admission();
+    let (mut app, card, target) = draft_app();
+    write(&mut app, card, "Look at these ");
+    let failed = waiting_device_paste(&mut app, target);
+    drop(app.update(Message::ChatUi(Action::ImageSaved(
+        failed,
+        Err(clipboard_image::StagingError::Failed(
+            "fixture stopped responding while the image was sent.".into(),
+        )),
+    ))));
+
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.attachment_inserts.owes_device());
+    assert!(!app.chat_draft_is_empty(card));
+
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.is_idle(), "nothing goes without the image");
+    assert!(runtime.attachment_inserts.unsent.is_none());
+    assert_eq!(runtime.attachment_inserts.count(), 1);
+    assert!(runtime.attachment_inserts.admission.has_pending_send());
+    assert_eq!(runtime.composer.text(), "Look at these ");
+
+    // A sent prompt can't take the place of a draft that still owes one.
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.recall(true);
+    assert_eq!(runtime.composer.text(), "Look at these ");
+    assert_eq!(runtime.attachment_inserts.count(), 1);
+    drop(app.update(Message::ChatUi(Action::CancelAttachmentTransfers(target))));
+}
+
 /// A device window gives a transfer that never returns no longer than its
 /// own bounds allow before the composer says so: about a minute, not the
 /// two and a half it waited before (#7765).

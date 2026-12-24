@@ -625,10 +625,15 @@ impl Cagents {
             runtime.note_attempt("Take the quoted lines off to use this command.");
             return Task::none();
         }
-        // Sent without what a device didn't receive, so sending that again
-        // later doesn't send whatever is written by then.
-        if let Some(unsent) = &mut runtime.attachment_inserts.unsent {
-            unsent.send = None;
+        // What a device didn't receive belongs to the draft until it is
+        // discarded: the message goes with it, not silently without.
+        if runtime.attachment_inserts.unsent.is_some()
+            && !matches!(
+                slash_invocation(&runtime.composer.text(), &runtime.snapshot),
+                Some(SlashInvocation::Permissions | SlashInvocation::PermissionsArguments)
+            )
+        {
+            return self.retry_unsent_attachments(target, Some(mode));
         }
         if runtime.attachment_inserts.count() != 0 {
             match slash_invocation(&runtime.composer.text(), &runtime.snapshot) {

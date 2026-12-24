@@ -600,6 +600,7 @@ impl Cagents {
                 && runtime.choosing()
                 && runtime.composer.is_empty()
                 && runtime.attachments.is_empty()
+                && runtime.attachment_inserts.unsent.is_none()
                 && runtime.commands.is_idle())
             && !self.chat_start_pending(card)
     }

@@ -283,6 +283,12 @@ impl Pending {
         }
     }
 
+    /// Whether a device is being sent, or didn't receive, something that only
+    /// this draft holds.
+    pub(super) fn owes_device(&self) -> bool {
+        !self.sources.is_empty() || self.unsent.is_some()
+    }
+
     /// Keeps what a device was being sent for inputs `cancelled` by an edit
     /// at the place they were going. Answers whether that was all of them.
     pub(super) fn keep_moved(&mut self, cancelled: &[InputId]) -> bool {
@@ -1795,7 +1801,13 @@ impl Cagents {
 
     /// Sends again what a device didn't receive, at the caret, and the
     /// message that was waiting for it, as it was to be sent.
-    fn retry_unsent_attachments(&mut self, target: Target) -> Task<Message> {
+    ///
+    /// `send` is how a message now being sent goes once they are all in.
+    pub(super) fn retry_unsent_attachments(
+        &mut self,
+        target: Target,
+        send: Option<PromptMode>,
+    ) -> Task<Message> {
         let refusal = self
             .card_elsewhere_device(target.card)
             .map(elsewhere_notice);
@@ -1817,8 +1829,8 @@ impl Cagents {
         let provider = runtime.session.launch.provider;
         // Attaching more stops a Send waiting for what is loading already;
         // it goes on waiting, for these too.
-        let send = unsent
-            .send
+        let send = send
+            .or(unsent.send)
             .or_else(|| runtime.attachment_inserts.admission.pending_send_mode());
         let mut tasks = Vec::new();
         let mut waiting = Vec::new();
@@ -2010,7 +2022,6 @@ impl Cagents {
                         return Task::none();
                     }
                 };
-                let provider = runtime.session.launch.provider;
                 let (refusal, permit) = if image.is_none() {
                     (None, None)
                 } else if let Some(device) = elsewhere {
@@ -2153,7 +2164,7 @@ impl Cagents {
                 }
             }
             Action::RetryUnsentAttachments(target) => {
-                return self.retry_unsent_attachments(target);
+                return self.retry_unsent_attachments(target, None);
             }
             Action::DiscardUnsentAttachments(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {

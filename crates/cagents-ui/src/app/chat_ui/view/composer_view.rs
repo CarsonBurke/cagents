@@ -1,5 +1,12 @@
 use super::*;
 
+fn transfer_row(children: Vec<Element<'_, Message>>) -> Element<'_, Message> {
+    widget::row::with_children(children)
+        .spacing(step::GAP_S)
+        .align_y(Alignment::Center)
+        .into()
+}
+
 impl Runtime {
     /// The page of history this conversation is waiting on, if any.
     pub(super) fn paging(&self) -> Option<Page> {
@@ -435,35 +442,45 @@ impl Runtime {
     }
 
     /// Where the composer says how its loading attachments are getting on,
-    /// with a way to stop sending them to a device; or, once a device didn't
-    /// receive some, why, with a way to send them again or let them go.
+    /// with a way to stop sending them to a device; and, once a device didn't
+    /// receive some, why, with a way to send them again or let them go. One
+    /// can fail while others are still on their way.
     pub(super) fn attachment_transfer_row(&self, target: Target) -> Option<Element<'_, Message>> {
-        fn row<'a>(children: Vec<Element<'a, Message>>) -> Element<'a, Message> {
-            widget::row::with_children(children)
-                .spacing(step::GAP_S)
-                .align_y(Alignment::Center)
+        let rows: Vec<_> = self
+            .attachment_loading_row(target)
+            .into_iter()
+            .chain(self.unsent_attachments_row(target))
+            .collect();
+        (!rows.is_empty()).then(|| {
+            widget::column::with_children(rows)
+                .spacing(step::GAP_XS)
                 .into()
+        })
+    }
+
+    fn attachment_loading_row(&self, target: Target) -> Option<Element<'_, Message>> {
+        let caption = self.attachment_loading_caption()?;
+        if self.loads_pictures_only() {
+            return None;
         }
-        if let Some(caption) = self.attachment_loading_caption() {
-            if self.loads_pictures_only() {
-                return None;
-            }
-            // Its percentage changes too often to be read out each time.
-            let caption = design::caption(caption)
-                .class(cosmic::theme::Text::Custom(design::muted_text))
-                .wrapping(iced::widget::text::Wrapping::Word);
-            // What is saved here is done before a button could be pressed.
-            if self.attachment_inserts.transfers.percent().is_none() {
-                return Some(caption.into());
-            }
-            return Some(row(vec![
-                caption.width(Length::Fill).into(),
-                crate::ui_controls::button::quiet("Cancel")
-                    .compact()
-                    .on_press(action(Action::CancelAttachmentTransfers(target)))
-                    .into(),
-            ]));
+        // Its percentage changes too often to be read out each time.
+        let caption = design::caption(caption)
+            .class(cosmic::theme::Text::Custom(design::muted_text))
+            .wrapping(iced::widget::text::Wrapping::Word);
+        // What is saved here is done before a button could be pressed.
+        if self.attachment_inserts.transfers.percent().is_none() {
+            return Some(caption.into());
         }
+        Some(transfer_row(vec![
+            caption.width(Length::Fill).into(),
+            crate::ui_controls::button::quiet("Cancel")
+                .compact()
+                .on_press(action(Action::CancelAttachmentTransfers(target)))
+                .into(),
+        ]))
+    }
+
+    fn unsent_attachments_row(&self, target: Target) -> Option<Element<'_, Message>> {
         let unsent = self.attachment_inserts.unsent.as_ref()?;
         // Sending them again sends the message that waited for them too.
         let again = if unsent.send.is_some() {
@@ -471,7 +488,7 @@ impl Runtime {
         } else {
             "Retry"
         };
-        Some(row(vec![
+        Some(transfer_row(vec![
             crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE),
             design::caption(unsent.caption())
                 .live(Live::Polite)
