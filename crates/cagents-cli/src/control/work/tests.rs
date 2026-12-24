@@ -921,11 +921,7 @@ fn a_removal_says_where_its_snapshot_can_be_restored() {
          Unsaved work is in {SNAPSHOT}; bring the worktree back with `{} work restore 1`",
         super::super::format::program()
     );
-    assert_eq!(removed_human(&removed("/repo/.git"), None), restore);
-    assert_eq!(
-        removed_human(&removed("/repo/.git"), Some("fw16")),
-        format!("{restore} on fw16")
-    );
+    assert_eq!(removed_human(&removed("/repo/.git")), restore);
 }
 
 #[test]

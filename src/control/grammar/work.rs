@@ -65,8 +65,7 @@ pub enum WorkCommand {
         /// the last slash is enough.
         snapshot: String,
         /// Only the open project with this name, or containing this path.
-        /// The default is the project containing the current directory, or
-        /// every project outside one.
+        /// The default is every project.
         #[arg(long)]
         project: Option<PathBuf>,
     },
