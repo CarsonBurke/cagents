@@ -169,8 +169,9 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
   after 300 milliseconds.
 - Deleting a worktree warns about uncommitted files and unsaved editor changes.
   Confirming discards those changes and removes the worktree, while retaining
-  its branch. Primary and locked worktrees cannot be deleted; pending editor
-  saves must finish first.
+  its branch. The primary worktree cannot be deleted, nor one locked with
+  `git worktree lock`; a lock that an interrupted creation left behind is
+  cleared for you. Pending editor saves must finish first.
 - Contextual external-editor icons open the current project, worktree, or file
   in your external editor.
 
@@ -216,7 +217,7 @@ last column.
 | Show or hide the inspector | `Alt+I` | `Cmd+Option+I` |
 | Show or hide every pane's inspector (also the inspectors button at the top right) | `Alt+Shift+I` | `Cmd+Option+Shift+I` |
 | Show projects needing attention / all projects | `Alt+A` | `Cmd+Option+A` |
-| Move from a chat's message box to the request waiting for you | `Shift+Tab` | `Shift+Tab` |
+| Move from a chat's message box to the request or question waiting for you; `Escape` leaves a question unanswered | `Shift+Tab` | `Shift+Tab` |
 | Next / previous agent to look at: waiting for you, failed, then unread | `Alt+Shift+A` / `Alt+Shift+Z` | `Cmd+Option+Shift+A` / `Cmd+Option+Shift+Z` |
 | Open worktrees | `Ctrl+Shift+E` | `Cmd+Shift+E` |
 | Open candidates (while **Show candidates** is on) | `Ctrl+Shift+K` | `Cmd+Shift+K` |
@@ -600,7 +601,14 @@ reconciled on refresh. The cache retains up to 32 recent reviews within a
   touching the working tree, so staging and the diff-basis switch are absent.
 - Marks apply to files or whole directories and are sent to GitHub as you make
   them; a refused mark reverts and says so.
-- **Alt+V** marks the open file viewed and moves on; **Alt+Down** and
+- A file that changed after you marked it viewed is unmarked by GitHub and says
+  **Updated**, with how many there are above the list. Hide viewed files to go
+  through those and the ones you haven't seen. Opening one shows only what
+  changed since you viewed it, with **Show all changes** above it; if the base
+  branch changed the file as well, or Git no longer has the version you viewed,
+  it says so and shows all of its changes, as it does for a file renamed since.
+  Comments go on the new lines there.
+- **Alt+V** marks the open file viewed and goes to the next one that isn't; **Alt+Down** and
   **Alt+Up** step through files.
 - The file toolbar switches between tree and flat lists, hides viewed files,
   and jumps to the next unviewed file. Navigation reveals collapsed ancestors

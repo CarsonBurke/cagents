@@ -578,6 +578,54 @@ async fn a_device_checkout_with_a_pull_request_opens_it() {
     assert!(device.app.dialogs.pull_request.is_none());
 }
 
+/// Every checkout shows what it holds, and keeps showing it while the
+/// project is read again.
+#[test]
+fn device_checkouts_show_their_changes_through_reloads() {
+    use crate::repository::{DirtyState, TrackingState};
+
+    let mut device = Device::new();
+    let linked = device.linked.clone();
+    let shown = |device: &Device, path: &Path| {
+        let row = device
+            .project()
+            .worktrees
+            .iter()
+            .find(|row| row.path == path)
+            .unwrap();
+        (row.dirty.as_ref().map(|dirty| dirty.unstaged), row.ahead)
+    };
+    assert_eq!(shown(&device, &linked), (None, None));
+    let status = StatusSnapshot {
+        untracked_omitted: true,
+        tracking: TrackingState::Compared {
+            upstream: "origin/feat/reporting".into(),
+            ahead: 2,
+            behind: 0,
+        },
+        dirty: DirtyState {
+            unstaged: 3,
+            ..DirtyState::default()
+        },
+        ..StatusSnapshot::default()
+    };
+    drop(device.app.update(Message::DeviceStatusesRead {
+        project_id: device.project_id,
+        result: Ok(vec![
+            (linked.clone(), status),
+            ("/srv/device-only/removed".into(), StatusSnapshot::default()),
+        ]),
+    }));
+    assert_eq!(shown(&device, &linked), (Some(3), Some(2)));
+    device.load(2);
+    assert_eq!(shown(&device, &linked), (Some(3), Some(2)));
+    drop(device.app.update(Message::DeviceStatusesRead {
+        project_id: device.project_id,
+        result: Err("the connection closed".into()),
+    }));
+    assert_eq!(shown(&device, &linked), (Some(3), Some(2)));
+}
+
 /// A device project's repository opens on GitHub at the repository the
 /// device's gh read; before it has been read, the window says so rather
 /// than guessing. Its pull requests are reviewed in the window instead.

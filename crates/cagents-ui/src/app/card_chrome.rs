@@ -527,7 +527,7 @@ impl Cagents {
             None
         };
         let caption_source = self.card_caption_source(card);
-        let works_in = home.and_then(|home| self.pane_works_elsewhere(card, home));
+        let works_in = self.pane_works_elsewhere(card, home);
         #[cfg(target_os = "linux")]
         let page = self.page_title(card);
         #[cfg(not(target_os = "linux"))]

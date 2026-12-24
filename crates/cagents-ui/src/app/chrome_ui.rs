@@ -3274,7 +3274,7 @@ impl Cagents {
         if let Some(mark) = self.slots_tab_mark(id) {
             children.insert(0, mark);
         }
-        // A pane shown in another project's channel than the one it works in
+        // A pane shown in another project than the one it works in
         // says so at every width, so no one mistakes whose files it edits.
         if let Some(works_in) = chrome.and_then(|chrome| chrome.works_in.as_deref()) {
             children.push(tooltip(

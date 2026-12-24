@@ -727,6 +727,7 @@ impl Cagents {
         } else {
             None
         };
+        self.pull_request_sending(&dialog);
         let creation = cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || match device_request {
                 Some(device_request) => device_github::create_on_device(device_request),
@@ -788,7 +789,8 @@ fn attends(action: &pull_request_review::Action) -> bool {
             | Action::PreviousChange
             | Action::ToggleViewed(_)
             | Action::SetDirectoryViewed { .. }
-            | Action::ToggleViewedAndAdvance
+            | Action::MarkViewedAndAdvance
+            | Action::ShowWhole { .. }
     )
 }
 

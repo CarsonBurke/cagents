@@ -2273,6 +2273,7 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
         context: None,
         request: None,
         background: None,
+        standing: None,
     };
     let members = [member];
     assert!(member_of(&members, AgentId::new()).is_none());

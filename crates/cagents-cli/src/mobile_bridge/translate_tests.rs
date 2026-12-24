@@ -571,6 +571,7 @@ fn delegated_sessions_show_their_owners() {
         context: None,
         request: None,
         background: None,
+        standing: None,
     };
     let translated = session(&member, &mut unnamed);
     assert_eq!(translated.id, id.to_string());
@@ -671,6 +672,7 @@ fn a_session_names_its_place_and_what_it_waits_for() {
         context: None,
         request: None,
         background: None,
+        standing: None,
     };
     let translated = session(&member, &mut by_directory);
     assert_eq!(
