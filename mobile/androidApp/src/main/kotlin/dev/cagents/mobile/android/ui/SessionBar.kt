@@ -46,6 +46,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.cagents.mobile.protocol.Activity
+import dev.cagents.mobile.protocol.Catalog
 import dev.cagents.mobile.protocol.ConversationState
 import dev.cagents.mobile.protocol.PlanStatus
 import dev.cagents.mobile.protocol.PlanStep
@@ -82,7 +83,7 @@ internal data class SessionHeading(
          * than the list. [limit] is what stopped it when a usage limit did, as
          * [limitHeadline][dev.cagents.mobile.client.limitHeadline] says it.
          */
-        fun of(view: ConversationView, state: ConversationState, worktree: String?, failed: Boolean = false, limit: String? = null): SessionHeading {
+        fun of(view: ConversationView, state: ConversationState, worktree: String?, failed: Boolean = false, limit: String? = null, catalog: Catalog = Catalog()): SessionHeading {
             val provider = view.provider
             val stopped = state.activity == Activity.Idle && !state.exited
             val said = stoppedStatus(failed, limit).takeIf { stopped }
@@ -97,7 +98,7 @@ internal data class SessionHeading(
                     said ?: conversationStatus(state.activity, state.exited, state.requests),
                     state.subagents,
                     // The message box says it wherever a message can go.
-                    state.model.takeIf { state.exited || state.readOnly != null },
+                    chatModelLabel(catalog, state).takeIf { state.model != null && (state.exited || state.readOnly != null) },
                     view.providerBeside(state.title).takeUnless { hasProviderMark(provider) },
                 ),
                 worktree = worktree,

@@ -88,11 +88,13 @@ What it does:
   return, the app checks the connection or reconnects, then resumes watching
   what you had open. Repeated failures while you are using the app back off.
   Once the computer has sent nothing for 10 seconds, and whenever the
-  phone's network changes, the app checks that it still answers. A slow
-  link still sending isn't taken for a lost one, but an answer 30 seconds
-  late gets a fresh connection. While it doesn't answer, or the connection is
-  being made again, each screen says when it was last updated, and answers,
-  messages and Stop wait until the app has caught up.
+  phone's network changes, the app checks that it still answers; a connection
+  still being made then starts over on the new network. A slow link still
+  sending, either way, isn't taken for a lost one, so a photo gets the time it
+  needs, but an answer 30 seconds late gets a fresh connection. While it
+  doesn't answer, or the connection is being made again, each screen says when
+  it was last updated, and answers, messages and Stop wait until the app has
+  caught up.
 
 ## Install on Android
 
@@ -280,11 +282,14 @@ later), then:
    the app is open and connected it doesn't check, since it shows the
    computer live; open but still connecting, it checks as it would in the
    background.
-5. If the check fails after a wake that said someone is needed, and the
-   app's own connection still holds the computer's list, as for a while
-   after it goes to the background, that list is shown instead. Otherwise
-   one notification says an agent needs you, without naming which. It goes
-   once the app has the computer's list again.
+5. If the check fails and the app's own connection holds the computer's list,
+   that list is shown instead. Otherwise, after a wake that said someone is
+   needed, one notification says an agent needs you, without naming which; it
+   goes once the app has the computer's list again. The check is then tried
+   again once there is a network, with growing pauses for about an hour,
+   unless only the person can mend what failed. Until one works, the
+   notifications already showing stay. A new wake is checked without
+   waiting for the next try.
 
 Turning it off, or blocking the app's notifications or the "Agents need you"
 channel, unsubscribes and tells the computer with `notifications.unregister`
