@@ -147,6 +147,8 @@ pub struct PullRequestDialog {
     pub(super) project_id: ProjectId,
     /// The worktree this draft was opened against, when it was opened from one.
     pub(super) worktree: Option<PathBuf>,
+    /// The branch checked out there when it was opened, or empty.
+    pub(super) branch: String,
     pub(super) base: String,
     pub(super) head: String,
     pub(super) title: String,
@@ -156,6 +158,8 @@ pub struct PullRequestDialog {
     pub(super) retry_confirmation: Option<bool>,
     /// The candidate this pull request is opened from, which becomes it.
     pub(super) candidate: Option<crate::candidates::CandidateId>,
+    /// Whether the person changed it, now or before it was put back.
+    pub(super) edited: bool,
 }
 
 impl PullRequestDialog {

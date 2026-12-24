@@ -117,6 +117,171 @@ async fn check_broker_recovery(has_preview: bool) {
     assert!(futures_util::poll!(broker.as_mut()).is_ready());
 }
 
+/// Runs a broker whose desktop never answers, beside `scenario`.
+async fn with_deaf_desktop(scenario: impl AsyncFnOnce(Handle, &std::cell::Cell<usize>)) {
+    let root = tempfile::tempdir().unwrap();
+    let (shared, receiver) = shared();
+    let handle = Handle(shared.clone());
+    let attempts = std::cell::Cell::new(0);
+    let broker = run(
+        Arc::downgrade(&shared),
+        Weak::new(),
+        receiver,
+        Default::default(),
+        Some(root.path().join("attention.sqlite3")),
+        || Ok(Preferences::default()),
+        async |_, _, _| {
+            attempts.set(attempts.get() + 1);
+            Err("Fixture desktop does not answer".into())
+        },
+    );
+    let scenario = async {
+        tokio::time::timeout(Duration::from_secs(20), scenario(handle.clone(), &attempts))
+            .await
+            .expect("the broker settles each step");
+        handle.change(|pending| pending.stopped = true);
+    };
+    tokio::join!(broker, scenario);
+}
+
+/// What a window in use on another computer offers.
+fn offered(preferences: Preferences, posted: &[Uuid], declined: &[Uuid]) -> presenters::Offered {
+    presenters::Offered {
+        window: Uuid::from_u128(7),
+        idle: Duration::ZERO,
+        preferences: Some(preferences),
+        posted: posted.to_vec(),
+        declined: declined.to_vec(),
+    }
+}
+
+async fn until<T>(mut reached: impl FnMut() -> Option<T>) -> T {
+    loop {
+        if let Some(value) = reached() {
+            return value;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_notice_shows_on_the_computer_in_use_and_not_also_here() {
+    with_deaf_desktop(async |handle, attempts| {
+        let offer = |posted: &[Uuid]| {
+            handle
+                .present(7, offered(Preferences::default(), posted, &[]))
+                .unwrap()
+        };
+        assert!(offer(&[]).is_empty());
+        let asked = attention_event(TerminalId::new(), "asked");
+        handle.record(asked.clone());
+        let shown = until(|| offer(&[]).pop()).await;
+        assert_eq!(shown.event, asked);
+        assert_eq!(offer(&[shown.id]).len(), 1);
+        assert_eq!(attempts.get(), 0, "this desktop is left alone");
+        assert_eq!(handle.snapshot().diagnostic, None);
+
+        // Reading it anywhere takes it off that desktop.
+        handle.acknowledge(shown.id);
+        until(|| offer(&[shown.id]).is_empty().then_some(())).await;
+
+        // What its own settings leave out comes here, by this one's.
+        let quiet = Preferences {
+            waiting: false,
+            success: false,
+            failure: false,
+            ..Default::default()
+        };
+        let offer = || handle.present(7, offered(quiet, &[], &[])).unwrap();
+        offer();
+        handle.record(attention_event(TerminalId::new(), "unwanted"));
+        until(|| (attempts.get() > 0).then_some(())).await;
+        assert!(offer().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_notice_the_other_computer_never_showed_comes_to_this_desktop() {
+    with_deaf_desktop(async |handle, attempts| {
+        let offer = || {
+            handle
+                .present(7, offered(Preferences::default(), &[], &[]))
+                .unwrap()
+        };
+        offer();
+        handle.record(attention_event(TerminalId::new(), "lost"));
+        until(|| offer().pop()).await;
+        assert_eq!(attempts.get(), 0);
+        handle.forget(7);
+        until(|| (attempts.get() > 0).then_some(())).await;
+        until(|| handle.snapshot().diagnostic).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_notice_the_other_computer_declines_comes_here_while_it_shows_the_rest() {
+    with_deaf_desktop(async |handle, attempts| {
+        let offer = |posted: &[Uuid], declined: &[Uuid]| {
+            handle
+                .present(7, offered(Preferences::default(), posted, declined))
+                .unwrap()
+        };
+        offer(&[], &[]);
+        handle.record(attention_event(TerminalId::new(), "unreadable there"));
+        let declined = until(|| offer(&[], &[]).pop()).await;
+        assert!(offer(&[], &[declined.id]).is_empty());
+        until(|| (attempts.get() > 0).then_some(())).await;
+        until(|| handle.snapshot().diagnostic).await;
+
+        // This desktop's trouble holds up nothing on the other.
+        handle.record(attention_event(TerminalId::new(), "readable"));
+        let shown = until(|| offer(&[], &[]).pop()).await;
+        assert_eq!(shown.event.evidence.key, "readable");
+        assert_eq!(offer(&[shown.id], &[]), [shown]);
+    })
+    .await;
+}
+
+#[test]
+fn a_window_waits_for_the_journal_before_it_learns_what_belongs_on_its_desktop() {
+    let (shared, _receiver) = shared();
+    shared
+        .restored
+        .store(false, std::sync::atomic::Ordering::Release);
+    let offered = offered(Preferences::default(), &[Uuid::new_v4()], &[]);
+    assert!(Handle(shared).present(7, offered).is_none());
+}
+
+#[tokio::test]
+async fn a_devices_window_hears_that_this_desktop_cannot_show_its_notices() {
+    with_deaf_desktop(async |handle, attempts| {
+        let answer = handle.show_device_notices(
+            7,
+            device_notices::Claim {
+                device: "build-host".into(),
+                window: "device-0123456789abcdef".into(),
+                notices: vec![(
+                    Uuid::new_v4(),
+                    attention_event(TerminalId::new(), "elsewhere"),
+                )],
+            },
+            &[],
+        );
+        let refusal = until(|| answer.try_recv().ok()).await;
+        assert_eq!(refusal, Err("Fixture desktop does not answer".into()));
+        assert_eq!(attempts.get(), 1);
+        let snapshot = handle.snapshot();
+        assert!(
+            snapshot.notices.is_empty(),
+            "a device's notice is not this computer's"
+        );
+        assert_eq!(snapshot.diagnostic, None, "nothing of its own was missed");
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn broker_rejects_work_requiring_a_permanently_unavailable_journal() {
     let root = tempfile::tempdir().unwrap();
@@ -467,6 +632,7 @@ fn exercise_accepted_review_retry(shutdown: bool) {
             schedule: &mut batching::Schedule::default(),
             presence: &BTreeMap::new(),
             policy: &Preferences::default(),
+            handover: &presenters::Handover::default(),
         },
     );
     assert!(
@@ -524,6 +690,7 @@ fn exercise_accepted_review_retry(shutdown: bool) {
                 schedule: &mut batching::Schedule::default(),
                 presence: &BTreeMap::new(),
                 policy: &Preferences::default(),
+                handover: &presenters::Handover::default(),
             },
         )
         .unwrap();
@@ -594,7 +761,9 @@ fn a_pending_review_census_blocks_only_its_missing_requests_from_portal_delivery
     schedule.update(missing.event.target(), Kind::ReviewRequested, now);
     let mut delivery = BTreeMap::from([(missing.event.target(), missing)]);
     assert_eq!(
-        delivery_deadline(&delivery, &schedule, &detached.review_updates),
+        delivery_deadline(&delivery, &schedule, &detached.review_updates, |_| Some(
+            now
+        )),
         None
     );
 
@@ -607,7 +776,9 @@ fn a_pending_review_census_blocks_only_its_missing_requests_from_portal_delivery
         delivery.insert(notice.event.target(), notice.clone());
     }
     assert_eq!(
-        delivery_deadline(&delivery, &schedule, &detached.review_updates),
+        delivery_deadline(&delivery, &schedule, &detached.review_updates, |_| Some(
+            now
+        )),
         Some(now + Duration::from_millis(1600)),
     );
     let eligible = delivery_batch(
@@ -616,6 +787,7 @@ fn a_pending_review_census_blocks_only_its_missing_requests_from_portal_delivery
         &Withdrawals::default(),
         &detached.review_updates,
         now + Duration::from_secs(2),
+        |_| true,
     )
     .into_iter()
     .map(|notice| notice.id)
@@ -668,6 +840,7 @@ fn an_old_client_positive_after_an_accepted_census_survives_its_replay() {
             schedule: &mut batching::Schedule::default(),
             presence: &BTreeMap::new(),
             policy: &Preferences::default(),
+            handover: &presenters::Handover::default(),
         },
     )
     .unwrap();
@@ -790,6 +963,7 @@ fn queued_review_observation_is_cleared_by_the_same_batch_and_delayed_earlier_ev
             schedule: &mut batching::Schedule::default(),
             presence: &BTreeMap::new(),
             policy: &Preferences::default(),
+            handover: &presenters::Handover::default(),
         },
     )
     .unwrap();
@@ -1577,6 +1751,8 @@ fn notification_panic_publishes_failure_preserves_attention_and_releases_request
         retained_turn_slots: Arc::new(Semaphore::new(MAX_PENDING)),
         presence: Mutex::default(),
         snapshot: Mutex::default(),
+        presenters: Mutex::default(),
+        device_notices: Mutex::default(),
         restored: std::sync::atomic::AtomicBool::new(true),
         wake,
     }));
@@ -1898,6 +2074,8 @@ fn shutdown_commits_waiting_clears_even_after_taking_the_broker_batch() {
         retained_turn_slots: Arc::new(Semaphore::new(MAX_PENDING)),
         presence: Mutex::default(),
         snapshot: Mutex::default(),
+        presenters: Mutex::default(),
+        device_notices: Mutex::default(),
         restored: std::sync::atomic::AtomicBool::new(true),
         wake,
     });
@@ -2240,6 +2418,8 @@ fn retirement_coalescing_preserves_only_later_worker_evidence() {
         retained_turn_slots: Arc::new(Semaphore::new(MAX_PENDING)),
         presence: Mutex::default(),
         snapshot: Mutex::default(),
+        presenters: Mutex::default(),
+        device_notices: Mutex::default(),
         restored: std::sync::atomic::AtomicBool::new(true),
         wake,
     }));
@@ -2277,6 +2457,8 @@ fn every_test_requester_is_answered_or_released() {
         retained_turn_slots: Arc::new(Semaphore::new(MAX_PENDING)),
         presence: Mutex::default(),
         snapshot: Mutex::default(),
+        presenters: Mutex::default(),
+        device_notices: Mutex::default(),
         restored: std::sync::atomic::AtomicBool::new(true),
         wake,
     }));
@@ -2361,6 +2543,8 @@ fn shared() -> (Arc<Shared>, mpsc::Receiver<()>) {
         retained_turn_slots: Arc::new(Semaphore::new(MAX_PENDING)),
         presence: Mutex::default(),
         snapshot: Mutex::default(),
+        presenters: Mutex::default(),
+        device_notices: Mutex::default(),
         restored: std::sync::atomic::AtomicBool::new(true),
         wake,
     });
@@ -3074,7 +3258,14 @@ fn grouped_delivery_routes_latest_notice_and_waits_for_older_withdrawal() {
     let mut withdrawals = Withdrawals::default();
     withdraw_notice(&mut withdrawals, &old);
     let due = now + Duration::from_secs(1);
-    let batch = delivery_batch(&delivery, &schedule, &withdrawals, &VecDeque::new(), due);
+    let batch = delivery_batch(
+        &delivery,
+        &schedule,
+        &withdrawals,
+        &VecDeque::new(),
+        due,
+        |_| true,
+    );
     assert_eq!(batch.len(), 1);
     assert_eq!(
         batch[0].id, other.id,
@@ -3082,7 +3273,15 @@ fn grouped_delivery_routes_latest_notice_and_waits_for_older_withdrawal() {
     );
     withdrawals.remove_group(&group);
     assert_eq!(
-        delivery_batch(&delivery, &schedule, &withdrawals, &VecDeque::new(), due).len(),
+        delivery_batch(
+            &delivery,
+            &schedule,
+            &withdrawals,
+            &VecDeque::new(),
+            due,
+            |_| true
+        )
+        .len(),
         2,
         "new delivery must follow withdrawal, otherwise cleanup would delete its replacement"
     );

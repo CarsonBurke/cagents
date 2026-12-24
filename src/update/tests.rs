@@ -1633,6 +1633,21 @@ fn local_install_updates_only_to_a_newer_stable_release() {
 }
 
 #[test]
+fn the_debian_package_says_how_to_get_the_next_release() {
+    assert_eq!(
+        DebianRelease::Newer("9.8.7".into()).about(),
+        "cagents 9.8.7 is available. The Debian package doesn't update by itself. To update, \
+         download the new .deb from cagents.carsonburke.com/download and install it with apt."
+    );
+    let current = DebianRelease::Installed.about();
+    assert!(current.starts_with("cagents is up to date. "), "{current}");
+    // Without the published releases, it doesn't claim to know which is newest.
+    let unknown = DebianRelease::Unknown.about();
+    assert!(!unknown.contains("up to date"), "{unknown}");
+    assert!(!unknown.contains("is available"), "{unknown}");
+}
+
+#[test]
 fn checksum_requires_exact_filename_and_unique_entry() {
     let hash = "a".repeat(64);
     assert_eq!(

@@ -233,6 +233,7 @@ impl Runtime {
                     "Press {again} again to cancel the turn and stop {at_stake} background {subagents}"
                 ))
                 .size(design::TEXT_CAPTION)
+                .live(Live::Polite)
                 .class(cosmic::theme::Text::Custom(design::destructive_text)),
             )
             .padding(iced::Padding::from([space::XS, COMPOSER_PADDING]))
@@ -1038,10 +1039,10 @@ impl Runtime {
                 .find(|offer| offer.provider == self.session.launch.provider);
             let default_effort = own
                 .and_then(|offer| offer.catalog)
-                .and_then(|catalog| catalog.default_effort(self.chosen_model().id));
+                .and_then(|catalog| catalog.default_effort(self.shown_model().id));
             let label = footer_model_label(
                 snapshot,
-                self.chosen_model(),
+                self.shown_model(),
                 draft,
                 self.session.launch.provider,
                 fit,
@@ -1081,11 +1082,17 @@ impl Runtime {
                     })
                 })
                 .map(|mode| chat::permission_mode::label(provider, mode));
-            let label = mode.unwrap_or(if must_choose {
-                "Choose permissions"
+            let label: Cow<'a, str> = match mode {
+                Some(mode) => mode.to_owned().into(),
+                None if must_choose => "Choose permissions".into(),
+                None if chosen.is_none() => chat::permission_mode::own(provider).into(),
+                None => "Permissions".into(),
+            };
+            let name = if must_choose {
+                "Choose permissions".to_owned()
             } else {
-                "Permissions"
-            });
+                format!("Choose permissions, now {label}")
+            };
             if transitioning {
                 controls.push(footer_cell(design::caption(label)));
             } else {
@@ -1105,10 +1112,7 @@ impl Runtime {
                         step::GAP_XS,
                     ),
                 )
-                .name(mode.map_or_else(
-                    || "Choose permissions".to_owned(),
-                    |mode| format!("Choose permissions, now {mode}"),
-                ))
+                .name(name)
                 .id(card_control_id(
                     target.card,
                     super::super::PERMISSION_PICKER_CONTROL,
@@ -1591,10 +1595,10 @@ impl Runtime {
             draft,
             (
                 provider,
-                self.chosen_model()
+                self.shown_model()
                     .model(&self.snapshot)
                     .map(|model| model.id.as_str())
-                    .or(self.chosen_model().id),
+                    .or(self.shown_model().id),
             ),
             query,
             browsing,
@@ -1616,7 +1620,7 @@ impl Runtime {
         let own = searching || browsing == provider;
         if own
             && self.snapshot.capabilities.reasoning_selection
-            && let Some(model) = self.chosen_model().model(&self.snapshot)
+            && let Some(model) = self.effort_model()
             && !model.reasoning.is_empty()
         {
             let default_effort = reasoning_default(&self.snapshot, model, catalog);
@@ -1629,7 +1633,7 @@ impl Runtime {
                 self.target,
                 model,
                 default_effort,
-                self.chosen_model().reasoning,
+                self.shown_model().reasoning,
             ));
         }
         if own && let Some(mode) = &self.snapshot.fast_mode {

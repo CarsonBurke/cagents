@@ -328,6 +328,22 @@ pub fn recreate_outdated(device: Option<&str>) -> String {
             .to_owned(),
     }
 }
+
+/// What a window says when the daemon it works with predates what was asked
+/// of it. `cannot` follows "runs an older cagents that". Without a device,
+/// the daemon is this computer's, older than this window.
+pub fn device_outdated(device: Option<&str>, cannot: &str) -> String {
+    match device {
+        Some(device) => format!(
+            "{device} runs an older cagents that {cannot}. Run `cagents device update {device}`."
+        ),
+        None => format!(
+            "This computer's cagents service is older than this window and {cannot}. Restart \
+             cagents."
+        ),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     pub name: String,
@@ -2024,6 +2040,54 @@ pub fn refresh_routing_usage(
     serde_json::from_str(&outcome).map_err(|error| error.to_string())
 }
 
+/// Checks `account` on the selected device. A daemon that predates saying
+/// whether a sign-in finished is told only that the login may have changed,
+/// and leaves a disagreement about whose login it is standing.
+#[cfg(feature = "ui")]
+pub fn check_account(
+    account: crate::account::Account,
+    force: bool,
+    sign_in: crate::terminal_ipc::named::SignIn,
+) -> Result<crate::account::probe::Outcome, String> {
+    use crate::{
+        account::AccountHome,
+        terminal_ipc::named::{AccountCheck, SignIn},
+    };
+
+    let mut client = connect_described(
+        crate::agent_execution::Authority::from_environment(),
+        crate::control::daemon_autostart_disabled(),
+        || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
+        ready_client,
+        reader_message,
+    )?;
+    let checked = client
+        .account_check(AccountCheck {
+            id: account.id(),
+            home: match &account.home {
+                AccountHome::System => None,
+                _ => account.resolved_home(),
+            },
+            force,
+            sign_in,
+        })
+        .map_err(reader_message)?;
+    if let Some(checked) = checked {
+        return Ok(checked.into_outcome());
+    }
+    let operation = if sign_in == SignIn::Unknown {
+        Operation::AccountProbe { account, force }
+    } else {
+        Operation::AccountProbeAfterLogin { account }
+    };
+    match client.device_operation(operation).map_err(reader_message)? {
+        Reply::AccountProbe(value) => {
+            serde_json::from_value(value).map_err(|error| error.to_string())
+        }
+        _ => Err("The device did not return account usage".into()),
+    }
+}
+
 /// Reads recorded account usage history from the selected device's daemon.
 /// Returns `Ok(None)` when the remote daemon does not advertise
 /// `AccountsHistory`.
@@ -2213,15 +2277,15 @@ fn editor_client() -> Result<crate::control::ControlClient, String> {
     )
 }
 
-/// Why a worktree review or deletion gave no answer.
+/// Why a worktree review, deletion or restore gave no answer.
 #[cfg(feature = "ui")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorktreeDeletionError {
-    /// The daemon's own refusal, worded for the person deleting.
+    /// The daemon's own refusal, worded for the person who asked.
     Refused(String),
     /// The daemon could not be reached, so nothing was asked.
     Unreachable(String),
-    /// The answer was lost, so a deletion may have gone ahead.
+    /// The answer was lost, so what was asked may have gone ahead.
     Unanswered(String),
 }
 
@@ -2234,12 +2298,30 @@ pub fn request_worktree_deletion(
     editor_client()
         .map_err(WorktreeDeletionError::Unreachable)?
         .worktree_deletion(request)
-        .map_err(|error| match error {
-            crate::control::ControlError::Remote { message, .. } => {
-                WorktreeDeletionError::Refused(message)
-            }
-            error => WorktreeDeletionError::Unanswered(error.to_string()),
-        })
+        .map_err(WorktreeDeletionError::after_asking)
+}
+
+#[cfg(feature = "ui")]
+impl WorktreeDeletionError {
+    /// For a daemon that was reached and asked.
+    fn after_asking(error: crate::control::ControlError) -> Self {
+        match error {
+            crate::control::ControlError::Remote { message, .. } => Self::Refused(message),
+            error => Self::Unanswered(error.to_string()),
+        }
+    }
+}
+
+/// Makes a removed worktree of the computer this window shows again. `None`
+/// from a daemon that can't.
+#[cfg(feature = "ui")]
+pub fn request_worktree_restore(
+    request: crate::work::Restore,
+) -> Result<Option<crate::work::Restored>, WorktreeDeletionError> {
+    editor_client()
+        .map_err(WorktreeDeletionError::Unreachable)?
+        .restore_worktree(request)
+        .map_err(WorktreeDeletionError::after_asking)
 }
 
 /// Asks the selected device whether its worktree `name` under `root` can be
@@ -2681,6 +2763,57 @@ pub enum Unanswered {
     Unreached(String),
 }
 
+#[cfg(feature = "ui")]
+impl From<Unanswered> for String {
+    fn from(error: Unanswered) -> Self {
+        let (Unanswered::Outdated(message)
+        | Unanswered::Refused(message)
+        | Unanswered::Unreached(message)) = error;
+        message
+    }
+}
+
+#[cfg(feature = "ui")]
+impl std::fmt::Display for Unanswered {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Outdated(message) | Self::Refused(message) | Self::Unreached(message)) = self;
+        formatter.write_str(message)
+    }
+}
+
+/// Asks the selected daemon for a named operation on a connection of its own,
+/// which `cancel` closes. `cannot` is what a daemon without the operation
+/// can't do, as [`device_outdated`] says it.
+#[cfg(feature = "ui")]
+pub(crate) fn request_named<R: crate::terminal_ipc::named::Operation>(
+    request: R,
+    within: std::time::Duration,
+    cancel: &crate::process::CancellationToken,
+    cannot: &str,
+) -> Result<R::Reply, Unanswered> {
+    let mut client = connect_described(
+        crate::agent_execution::Authority::from_environment(),
+        crate::control::daemon_autostart_disabled(),
+        || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
+        ready_client,
+        read_failure,
+    )
+    .map_err(|error| Unanswered::Unreached(error.to_string()))?;
+    match client.request_named_unless(request, std::time::Instant::now() + within, cancel) {
+        Ok(Some(reply)) => Ok(reply),
+        Ok(None) => Err(Unanswered::Outdated(device_outdated(
+            crate::device::selected().map(|device| device.name.as_str()),
+            cannot,
+        ))),
+        Err(crate::control::ControlError::Remote {
+            code: crate::terminal_ipc::ProtocolErrorCode::InvalidRequest,
+            message,
+            ..
+        }) => Err(Unanswered::Refused(message)),
+        Err(error) => Err(Unanswered::Unreached(read_failure(error).to_string())),
+    }
+}
+
 /// [`request_for_reader`] for an operation appended at protocol `since`. An
 /// older daemon could not decode it, so it is not sent, and the error is
 /// what `outdated` says for the device's name, or for none when the daemon
@@ -2997,7 +3130,7 @@ fn antigravity_draft_bypass(account: &crate::account::Account) -> bool {
 
 /// Whether `account`'s last reading shows it can work: signed in, whether or
 /// not it has usage left, or set up and answering without saying who is
-/// signed in, as Codex does on an API key.
+/// signed in, as Codex does with a model provider of its own.
 #[cfg(feature = "host")]
 fn proven(account: &crate::account::Account, entry: &crate::account::cache::Entry) -> bool {
     use crate::account::UsageStatus;
@@ -3243,23 +3376,63 @@ fn registry_reply(registry: crate::account::registry::Registry) -> Result<Reply,
         .map(Reply::AccountRegistry)
         .map_err(|error| error.to_string())
 }
-/// Probe a home's usage. After a sign-in, a Claude home's cached profile
-/// metadata belongs to the previous login and is discarded first.
+/// `account` as this device's own windows name it. A window of another
+/// computer names the system login by the home it was told, which would hide
+/// that a second record of the login disagrees about who it is.
+#[cfg(feature = "host")]
+fn own_account(account: crate::account::Account) -> crate::account::Account {
+    let own = crate::account::Account::system(account.provider);
+    if account.is_system() && account.resolved_home() == own.resolved_home() {
+        own
+    } else {
+        account
+    }
+}
+
+/// Prepares the check of `account` after what is known of a sign-in to it. A
+/// Claude home's cached profile metadata belongs to the previous login and is
+/// discarded; only a finished sign-in settles whose login it is.
+#[cfg(feature = "host")]
+pub fn prepare_check(
+    account: &crate::account::Account,
+    cache: Option<&crate::account::cache::Cache>,
+    sign_in: crate::terminal_ipc::named::SignIn,
+) -> Result<(), String> {
+    use crate::terminal_ipc::named::SignIn;
+    if sign_in == SignIn::Unknown || account.provider != crate::agent::Provider::Claude {
+        return Ok(());
+    }
+    let Some((cache, key)) = cache.zip(account.cache_key()) else {
+        return Ok(());
+    };
+    cache
+        .invalidate_plan(&key)
+        .map_err(|error| error.to_string())?;
+    if sign_in == SignIn::Finished
+        && let Err(error) = crate::account::probe::record_sign_in(account, cache)
+    {
+        tracing::debug!(%error, "cannot record the finished sign-in");
+    }
+    Ok(())
+}
+
+/// Probe a home's usage for a window that can't say whether a sign-in
+/// finished.
 #[cfg(feature = "host")]
 fn probe_account(
     account: crate::account::Account,
     force: bool,
     login_changed: bool,
 ) -> Result<Reply, String> {
+    use crate::terminal_ipc::named::SignIn;
+    let account = own_account(account);
     let cache = crate::account::cache::Cache::installation();
-    if login_changed
-        && account.provider == crate::agent::Provider::Claude
-        && let (Some(cache), Some(key)) = (&cache, account.cache_key())
-    {
-        cache
-            .invalidate_plan(&key)
-            .map_err(|error| error.to_string())?;
-    }
+    let sign_in = if login_changed {
+        SignIn::Possible
+    } else {
+        SignIn::Unknown
+    };
+    prepare_check(&account, cache.as_ref(), sign_in)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

@@ -1287,14 +1287,21 @@ fn start_with_interrupt(
                 }
                 return give_up(Some(&source), error);
             }
-            let agent = registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .agent(agent.id)?;
+            let (agent, reopened) = {
+                let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+                (store.agent(agent.id)?, store.agent_run(id)?)
+            };
             if (cut_off || (unseen && !resumes))
                 && let Err(error) = continuation::owe_chosen_mode(host, &agent)
             {
                 return give_up(hosted_chat(&agent), error);
+            }
+            // An interrupt can withdraw it while its conversation is opened.
+            if reopened.state.is_terminal() {
+                return Err(reopened
+                    .result
+                    .diagnostic
+                    .unwrap_or_else(|| format!("{RUN_ENDED}{:?}", reopened.state)));
             }
             dispatch_accepted(host, current(agent))?;
             host.execution().remember_reopened_run(id, REOPENED_KEPT);
@@ -1368,6 +1375,8 @@ fn resume(
     // about the conversation is prepared, and says why.
     working_directory::open_for_start(registry, agent)
         .map_err(|error| format!("Cannot reopen the agent's conversation: {error}"))?;
+    #[cfg(test)]
+    tests::before_reopening();
     let reopened = resume::reopen(host, source, resume::Basis::Prompt)
         .map_err(|error| format!("Cannot reopen the agent's conversation: {error}"))?;
     let session = reopened.session;
@@ -2970,6 +2979,20 @@ fn answerable_status(
     Ok((agent, run))
 }
 
+/// Tells whoever reads an interrupted `run` that a person took its agent over
+/// since, ahead of why it ended.
+fn note_takeover(registry: &Registry, run: &mut Run) -> Result<(), String> {
+    use crate::agent_execution::TAKEN_OVER_AFTER_INTERRUPTION;
+    if run.state == State::Interrupted && registry.agent_is_interactive(run.agent)? {
+        let ended = run.result.diagnostic.take();
+        run.result.diagnostic = Some(ended.map_or_else(
+            || TAKEN_OVER_AFTER_INTERRUPTION.into(),
+            |ended| format!("{TAKEN_OVER_AFTER_INTERRUPTION}\n{ended}"),
+        ));
+    }
+    Ok(())
+}
+
 /// A live parent turn can be working ahead of the standing run. Preserve
 /// a blocking interruption so an owner can still resolve it.
 pub(super) fn agent_state(host: &SharedHost, agent: &Agent, recorded: State) -> State {
@@ -4139,6 +4162,18 @@ pub(super) fn process_request(
     }
 }
 
+/// The usage of the accounts `query` asks for, archived ones included when
+/// `archived`; see
+/// [`crate::terminal_ipc::named::AccountReport`].
+pub(in crate::host) fn account_report(
+    host: &SharedHost,
+    authority: &Authority,
+    query: crate::account::info::Query,
+    archived: bool,
+) -> Result<crate::account::info::Report, String> {
+    account_info::read(host, authority, query, archived)
+}
+
 /// A session listing that says how many sessions of automations that answer
 /// permission prompts it left out; see
 /// [`crate::terminal_ipc::named::SessionListing`].
@@ -4149,6 +4184,14 @@ pub(in crate::host) fn session_listing(
     answerers: bool,
 ) -> Result<crate::agent_execution::directory::ListingWithAnswerers, String> {
     directory::listing_with_answerers(host, authority, listed, answerers)
+}
+
+/// What every hosted agent is doing; see
+/// [`crate::terminal_ipc::named::AgentStandings`].
+pub(in crate::host) fn standings(
+    host: &SharedHost,
+) -> Vec<(TerminalId, crate::agent::standing::Standing)> {
+    directory::standings(host)
 }
 
 pub(super) fn process(
@@ -4167,17 +4210,24 @@ pub(super) fn process(
             process_request(host, authority, operation).map_err(String::from)
         }
         Operation::Status(id) => {
-            answerable_status(host, &authority, id).map(|(agent, run)| Reply::Status { agent, run })
+            let (agent, mut run) = answerable_status(host, &authority, id)?;
+            let registry = registry(host)?;
+            note_takeover(
+                &registry.lock().unwrap_or_else(|p| p.into_inner()),
+                &mut run,
+            )?;
+            Ok(Reply::Status { agent, run })
         }
         Operation::Run(id) => {
             let answerer = Answerer::of(host, &authority)?;
             let registry = registry(host)?;
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            let run = registry.agent_run(id)?;
+            let mut run = registry.agent_run(id)?;
             let agent = registry.agent(run.agent)?;
             if !answerer.may_answer(&agent) {
                 return Err(unowned_status(agent.id));
             }
+            note_takeover(&registry, &mut run)?;
             Ok(Reply::Status { agent, run })
         }
         Operation::Submitted(key) => {
@@ -4222,7 +4272,7 @@ pub(super) fn process(
             directory::context(host, &authority, scope, standing).map(Reply::Context)
         }
         Operation::AccountInfo(query) => {
-            account_info::read(host, &authority, query).map(Reply::AccountInfo)
+            account_info::read(host, &authority, query, false).map(Reply::AccountInfo)
         }
         Operation::Requests(id) => {
             let (_, _, handle) = answerable_provider(host, &authority, id)?;
@@ -4595,29 +4645,25 @@ fn control(
     let forgone = matches!(command, Control::Interrupt { .. }) && {
         forgo_continuations(host, &registry(host)?, id)?.any()
     };
-    // Prompts that wait for an agent slot wait before their agent's
-    // conversation is opened again, so there may be no provider yet.
-    let waits_for_slot = matches!(command, Control::Interrupt { .. }) && {
-        let registry = registry(host)?;
-        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
-        match store.unfinished_agent_runs(id)?.first() {
-            Some(head) => store.agent_run_waits_for_slot(head.id)?,
-            None => false,
-        }
-    };
     // Why the turn of a provider that still runs can't be stopped.
     let mut unreachable = None;
-    // With no provider live to interrupt, the interrupt still withdraws
-    // what the owner queued.
+    // With no provider live to interrupt, as while its conversation is opened
+    // again, the interrupt still stands and withdraws what the owner queued.
     let (agent, run, handle) = match answerable_provider(host, authority, id) {
         Ok((agent, run, handle)) => (agent, run, Some(handle)),
         Err(_) if forgone => {
             let (agent, run) = status(host, authority, id)?;
             (agent, run, None)
         }
-        Err(error) if waits_for_slot => {
+        Err(error) if matches!(command, Control::Interrupt { .. }) => {
             let (agent, run) = status(host, authority, id)?;
-            unreachable = (!has_no_process(host, &agent)?).then_some(error);
+            if agent.closed {
+                return Err(error);
+            }
+            // `has_no_process` knows only of chats.
+            let runs = matches!(agent.session, Some(HostedSession::Terminal(_)))
+                || !has_no_process(host, &agent)?;
+            unreachable = runs.then_some(error);
             (agent, run, None)
         }
         Err(error) => return Err(error),
@@ -4671,9 +4717,23 @@ fn control(
                 .map(subagents_left_running)
                 .unwrap_or_default();
             let stops_subagents = including_subagents && !left_running.is_empty();
+            // The provider also starts turns by itself, as when its background
+            // work ends, and those belong to no run.
+            let own_turn = active.is_none()
+                && handle
+                    .as_ref()
+                    .is_some_and(|handle| handle.parent_turn_active() == Some(true));
             // An earlier Stop may have withdrawn a newer prompt while the
             // provider still owns the preceding run.
-            if run.state.is_terminal() && !forgone && active.is_none() && !stops_subagents {
+            if run.state.is_terminal()
+                && !forgone
+                && active.is_none()
+                && !own_turn
+                && !stops_subagents
+            {
+                if let Some(error) = unreachable {
+                    return Err(error);
+                }
                 let mut error =
                     format!("The agent has no active run; its latest is {:?}", run.state);
                 if let Some(handle) = handle.as_ref().filter(|_| !left_running.is_empty()) {
@@ -4722,9 +4782,9 @@ fn control(
                                 .map_err(stopped)?;
                         }
                     } else {
-                        let handle = handle
-                            .as_ref()
-                            .ok_or_else(|| stopped(NO_LIVE_PROVIDER.into()))?;
+                        let handle = handle.as_ref().ok_or_else(|| {
+                            stopped(unreachable.unwrap_or_else(|| NO_LIVE_PROVIDER.into()))
+                        })?;
                         let stop = super::unfinished::stopping(host, chat, handle, || {
                             handle.interrupt_owned(Some(active), including_subagents)
                         })
@@ -4765,7 +4825,8 @@ fn control(
                 (None, Some(handle)) if stops_subagents => {
                     stop_subagents(handle, left_running).map_err(stopped)?;
                 }
-                // The withdrawn prompts waited on a turn no run started.
+                // A turn no run started, which withdrawn prompts may have
+                // waited on.
                 (None, Some(handle)) if !handle.is_idle() => {
                     super::unfinished::stopping(host, chat, handle, || {
                         handle.interrupt_owned(None, including_subagents)

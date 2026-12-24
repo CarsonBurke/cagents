@@ -6,6 +6,9 @@ use crate::github::{
 };
 use crate::pull_request_review::test_support;
 
+/// What the person reads once #1 has merged.
+const MERGED: &str = "Merged #1 into main on GitHub. Fetch and pull to update your copy.";
+
 fn key() -> PullRequestKey {
     PullRequestKey::from_url(test_support::pull_request(1).url.as_str()).unwrap()
 }
@@ -371,7 +374,7 @@ fn an_unclear_merge_whose_question_closed_is_looked_at_again() {
         );
         app.status.as_ref().unwrap().message.clone()
     };
-    assert_eq!(looked(Some(Held::Merged)), "Merged #1 into main");
+    assert_eq!(looked(Some(Held::Merged)), MERGED);
     assert_eq!(looked(None), "#1 isn't merged, as far as GitHub says now");
 }
 
@@ -396,7 +399,7 @@ fn a_look_after_a_lost_answer_outlives_its_question() {
         app.status.as_ref().unwrap().message.clone()
     };
     let found = |held| Ok(Reply::Question(Box::new(question(Vec::new(), held))));
-    assert_eq!(looked(found(Some(Held::Merged))), "Merged #1 into main");
+    assert_eq!(looked(found(Some(Held::Merged))), MERGED);
     assert_eq!(
         looked(found(None)),
         "#1 isn't merged, as far as GitHub says now"
@@ -605,7 +608,7 @@ fn once_merged_it_closes_and_says_so_though_it_was_closed_before() {
             },
         );
         assert!(!app.merge_pull_request.is_open());
-        assert_eq!(app.status.as_ref().unwrap().message, "Merged #1 into main");
+        assert_eq!(app.status.as_ref().unwrap().message, MERGED);
     }
 }
 

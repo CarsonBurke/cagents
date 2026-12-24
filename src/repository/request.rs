@@ -185,6 +185,12 @@ pub enum RepositoryRequest {
         worktree: PathBuf,
         stash: Oid,
     },
+    /// The changes and commits each of `checkouts` holds, for its row in the
+    /// sidebar. `worktree` is their project's main one. Appended.
+    Statuses {
+        worktree: PathBuf,
+        checkouts: Vec<PathBuf>,
+    },
 }
 
 /// Work put aside in the stash, which all worktrees of a repository share.
@@ -246,6 +252,9 @@ pub enum RepositoryReply {
     PushRemote(Option<String>),
     PushPreview(PushPreview),
     Stashes(Vec<Stash>),
+    /// The checkouts that could be read, without the changed files' names
+    /// and without looking for untracked files.
+    Statuses(Vec<(PathBuf, StatusSnapshot)>),
 }
 
 /// One discard whose files can be put back.
@@ -315,7 +324,8 @@ impl RepositoryRequest {
             | Self::Stashes { worktree }
             | Self::Stash { worktree, .. }
             | Self::RestoreStash { worktree, .. }
-            | Self::DropStash { worktree, .. } => worktree,
+            | Self::DropStash { worktree, .. }
+            | Self::Statuses { worktree, .. } => worktree,
             Self::ReadFile(request) => &request.worktree,
             Self::WriteFile(request) => &request.worktree,
             Self::History(request) => &request.worktree,
@@ -358,6 +368,7 @@ impl RepositoryRequest {
                 | Self::PushRemote { .. }
                 | Self::PushPreview { .. }
                 | Self::Stashes { .. }
+                | Self::Statuses { .. }
         )
     }
 
@@ -405,7 +416,8 @@ impl RepositoryRequest {
             | Self::CommitMessage { .. }
             | Self::PushRemote { .. }
             | Self::PushPreview { .. }
-            | Self::Stashes { .. } => return,
+            | Self::Stashes { .. }
+            | Self::Statuses { .. } => return,
         };
         *worktree = selected.to_path_buf();
     }
@@ -476,6 +488,13 @@ impl RepositoryReply {
         match self {
             Self::Stashes(stashes) => Ok(stashes),
             _ => Err(unexpected("the stash")),
+        }
+    }
+
+    pub fn into_statuses(self) -> Result<Vec<(PathBuf, StatusSnapshot)>, String> {
+        match self {
+            Self::Statuses(statuses) => Ok(statuses),
+            _ => Err(unexpected("the checkouts' changes")),
         }
     }
 
@@ -714,14 +733,21 @@ mod tests {
                 worktree: DiffSide::Oversize { bytes: 1 << 30 },
             }),
         ];
-        let replies = replies
-            .into_iter()
-            .chain([RepositoryReply::Stashes(vec![Stash {
+        let replies = replies.into_iter().chain([
+            RepositoryReply::Stashes(vec![Stash {
                 oid: oid.clone(),
                 branch: Some("main".into()),
                 message: "half done".into(),
                 unix_seconds: 1_790_000_000,
-            }])]);
+            }]),
+            RepositoryReply::Statuses(vec![(
+                "/srv/demo".into(),
+                StatusSnapshot {
+                    untracked_omitted: true,
+                    ..StatusSnapshot::default()
+                },
+            )]),
+        ]);
         for reply in replies {
             let json = serde_json::to_string(&reply).unwrap();
             assert_eq!(
@@ -790,6 +816,10 @@ mod tests {
             RepositoryRequest::DropStash {
                 worktree: "/srv/demo".into(),
                 stash,
+            },
+            RepositoryRequest::Statuses {
+                worktree: "/srv/demo".into(),
+                checkouts: vec!["/srv/demo".into(), "/srv/demo-fix".into()],
             },
         ]);
         for request in requests {

@@ -5,9 +5,10 @@ use super::*;
 use crate::{
     device_service::{WorktreeDeletionError, worktree_removal::CheckoutIdentity},
     model::WorktreeId,
-    repository::RemovedWorktree,
+    persistence::StateStore,
+    repository::{RemovedWorktree, WorktreeLockStatus},
     worktree_cleanup::{WORKTREE_CHANGED, is_worktree_changed},
-    worktree_content::Verdict,
+    worktree_content::{Blocker, Verdict},
     worktree_deletion::{Confirmed, Content, Reply, Request, Review, SessionKind},
 };
 
@@ -27,11 +28,16 @@ async fn in_turn<T: Send + 'static>(
     tokio::task::spawn_blocking(work).await
 }
 
-/// [`review`], in its turn.
-pub(super) async fn reviewed(subject: Subject) -> Answer {
-    in_turn(&REVIEWS, move || review(&subject))
-        .await
-        .unwrap_or_else(|error| Answer::unknown(&error.to_string()))
+/// [`review`], in its turn. `creations` holds this window's worktree
+/// creations, one of which may have stopped before unlocking its worktree.
+pub(super) async fn reviewed(subject: Subject, creations: Option<Arc<StateStore>>) -> Answer {
+    in_turn(&REVIEWS, move || {
+        review_unlocked(&subject, review, |subject| {
+            creations.is_some_and(|store| clear_abandoned_lock(subject, &store))
+        })
+    })
+    .await
+    .unwrap_or_else(|error| Answer::unknown(&error.to_string()))
 }
 
 /// [`delete`], in its turn, with `after` on what it deleted.
@@ -234,7 +240,6 @@ pub(super) enum BranchOutcome {
 /// Where a finished deletion saved a worktree's unsaved work, and what it was.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Saved {
-    files: bool,
     /// Commits no branch holds, which the snapshot's first parent keeps.
     commits: bool,
     /// `None` when the answer that named it was lost.
@@ -249,11 +254,57 @@ impl Saved {
         };
         let files = inspection.staged + inspection.modified + inspection.untracked > 0;
         (files || unreachable).then_some(Self {
-            files,
             commits: unreachable,
             refname,
         })
     }
+}
+
+/// `review`s the worktree, and again if a lock stopped that and `clear_lock`
+/// removed it.
+fn review_unlocked(
+    subject: &Subject,
+    review: impl Fn(&Subject) -> Answer,
+    clear_lock: impl FnOnce(&Subject) -> bool,
+) -> Answer {
+    let answer = review(subject);
+    let locked = answer
+        .review()
+        .and_then(Review::inspection)
+        .is_some_and(|inspection| matches!(inspection.verdict, Verdict::Blocked(Blocker::Locked)));
+    if locked && clear_lock(subject) {
+        review(subject)
+    } else {
+        answer
+    }
+}
+
+/// Unlocks the worktree if a creation in `store` locked it and stopped
+/// before unlocking it. Any other lock stays. Blocks.
+fn clear_abandoned_lock(subject: &Subject, store: &StateStore) -> bool {
+    // A device's worktree is not in a repository Git can open here.
+    if subject.device_main.is_some() {
+        return false;
+    }
+    let git = RepositoryService::system("git");
+    let cancellation = CancellationToken::new();
+    let (repository, path) = (&subject.repository, &subject.path);
+    let cleared = match git.classify_worktree_lock(store, repository, path, &cancellation) {
+        Ok(WorktreeLockStatus::Stale(creation)) => {
+            git.unlock_stale_worktree(store, repository, path, creation, &cancellation)
+        }
+        Ok(_) => return false,
+        Err(error) => Err(error),
+    };
+    cleared
+        .inspect_err(|error| {
+            tracing::warn!(
+                worktree = %path.display(),
+                %error,
+                "could not clear the lock an interrupted creation left"
+            );
+        })
+        .is_ok()
 }
 
 /// Asks the daemon what deleting the worktree would lose. Blocks.
@@ -850,23 +901,21 @@ pub(super) fn with_retrieval(
             .collect::<String>();
         (!lines.is_empty()).then(|| format!("{heading}{lines}"))
     };
+    // The snapshots are on the computer this window shows, which these commands
+    // have to reach from wherever they are run. A device's name may start with a
+    // dash.
+    let program = crate::device::selected().map_or_else(
+        || "cagents".to_owned(),
+        |device| format!("cagents --device={}", device.name),
+    );
     let details = [
+        lines("To bring a worktree back with its work, run:", &|saved| {
+            let refname = saved.refname.as_ref()?;
+            let name = refname.rsplit('/').next().unwrap_or(refname);
+            Some(format!("{program} work restore {name}"))
+        }),
         lines(
-            "To get commits back, run this in the repository with a new branch name:",
-            &|saved| {
-                let refname = saved.refname.as_ref().filter(|_| saved.commits)?;
-                Some(format!("git branch NAME {refname}^1"))
-            },
-        ),
-        lines(
-            "To get changes back, run this in a checkout of their branch:",
-            &|saved| {
-                let refname = saved.refname.as_ref().filter(|_| saved.files)?;
-                Some(format!("git stash apply --index {refname}"))
-            },
-        ),
-        lines(
-            "To find these snapshots, run cagents work snapshots:",
+            &format!("To find these snapshots, run {program} work snapshots:"),
             &|saved| {
                 saved
                     .refname

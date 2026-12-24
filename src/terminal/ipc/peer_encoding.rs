@@ -703,6 +703,7 @@ mod tests {
             plan_display_name: Some("Ultra".into()),
             rate_limit_tier: Some("default_claude_max_20x".into()),
             detail: Some("Fable limit".into()),
+            resets_explained: false,
         };
         // Two in a row: a misaligned first reading would corrupt the second.
         let readings = vec![reading(1), reading(2)];

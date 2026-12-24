@@ -773,21 +773,34 @@ fn cold_runtime_of(provider: Provider, items: &[chat::Item]) -> (Runtime, Arc<Cl
         false,
     )
     .expect("a session");
-    let base = Snapshot {
-        ready: true,
-        items: items.iter().cloned().map(Arc::new).collect(),
-        ..Snapshot::default()
-    };
-    let handle = Arc::new(ClientHandle::fixture(session.clone(), base));
     let target = Target {
         card: CardId::new(),
         generation: 1,
     };
+    runtime_on(target, session, items, false, true)
+}
+
+/// A live runtime for `session` that has just opened `items`, nothing prepared
+/// yet.
+pub(super) fn runtime_on(
+    target: Target,
+    session: chat::Session,
+    items: &[chat::Item],
+    busy: bool,
+    visible: bool,
+) -> (Runtime, Arc<ClientHandle>) {
+    let base = Snapshot {
+        ready: true,
+        busy,
+        items: items.iter().cloned().map(Arc::new).collect(),
+        ..Snapshot::default()
+    };
+    let handle = Arc::new(ClientHandle::fixture(session.clone(), base));
     let runtime = Runtime::new(
         target,
         session,
         Connection::Live(handle.clone()),
-        true,
+        visible,
         crate::settings::SyntaxTheme::default(),
     );
     (runtime, handle)

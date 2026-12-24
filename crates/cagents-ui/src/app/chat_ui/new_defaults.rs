@@ -164,13 +164,21 @@ impl Cagents {
                     .is_some_and(|account| runtime.replaced_model(account).is_some());
                 if !moved {
                     let catalog = self.account_ui.catalog_for(provider, account.as_ref());
+                    let shown = runtime.shown_model();
+                    let configured = shown.id.map(|id| {
+                        shown
+                            .model(&runtime.snapshot)
+                            .map_or_else(|| id.to_owned(), |model| model.label.clone())
+                    });
                     replaced.push(Replaced::Model {
                         provider,
                         chosen: model.clone(),
-                        used: make_default::default_model_name(
-                            catalog.map_or(&[], |catalog| &catalog.models),
-                            catalog,
-                        ),
+                        used: configured.or_else(|| {
+                            make_default::default_model_name(
+                                catalog.map_or(&[], |catalog| &catalog.models),
+                                catalog,
+                            )
+                        }),
                     });
                 }
             }

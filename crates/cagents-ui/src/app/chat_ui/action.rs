@@ -100,6 +100,8 @@ pub enum Action {
     /// none when they couldn't be found, which keeps those already listed.
     DraftSkills(Target, chat::Launch, Option<Vec<chat::Skill>>),
     DraftPermissionResolved(Target, u64, DraftPermissionReading),
+    /// The model a draft's provider settings name for this launch.
+    DraftModelConfigured(Target, chat::Launch, Result<Option<String>, String>),
     RefreshDraftPermissions,
     /// Opens or closes the account choice.
     AccountPicker(Target, bool),
@@ -731,6 +733,9 @@ pub enum Action {
     RequestKeyboard(Target, u64, Option<super::request_keys::CardFocus>),
     /// Scrolls the answer with the keyboard into view.
     RevealRequestAnswer(Target),
+    /// Escape closed the card of a link in the conversation, so a second
+    /// press of it neither refuses a request nor stops the turn.
+    LinkCardClosed(Target),
     /// A key that must not answer a request or act in its place: one held
     /// down, pressed with others, or pressed again right after it did.
     RequestKeyIgnored,
@@ -879,6 +884,7 @@ impl Action {
             | Self::DetailColoured(target, ..)
             | Self::LocalPromptPrepared(target, ..)
             | Self::DraftPermissionResolved(target, ..)
+            | Self::DraftModelConfigured(target, ..)
             | Self::ThumbnailLoaded(target, ..)
             | Self::FindGroups(target, ..)
             | Self::FindWhole(target, ..)
@@ -963,6 +969,7 @@ impl Action {
             Self::AccountRestored(..) => "AccountRestored",
             Self::DraftSkills(..) => "DraftSkills",
             Self::DraftPermissionResolved(..) => "DraftPermissionResolved",
+            Self::DraftModelConfigured(..) => "DraftModelConfigured",
             Self::RefreshDraftPermissions => "RefreshDraftPermissions",
             Self::AccountPicker(..) => "AccountPicker",
             Self::ScopePicker(..) => "ScopePicker",
@@ -1239,6 +1246,7 @@ impl Action {
             Self::RefuseRequest(..) => "RefuseRequest",
             Self::RequestKeyboard(..) => "RequestKeyboard",
             Self::RevealRequestAnswer(..) => "RevealRequestAnswer",
+            Self::LinkCardClosed(..) => "LinkCardClosed",
             Self::RequestKeyIgnored => "RequestKeyIgnored",
             Self::Choice(..) => "Choice",
             Self::Answer(..) => "Answer",
@@ -1294,6 +1302,7 @@ impl Action {
                 | Self::LocalDraftStartPermissionChecked(..)
                 | Self::ProjectTrustChecked(..)
                 | Self::DraftPermissionResolved(..)
+                | Self::DraftModelConfigured(..)
                 | Self::RefreshDraftPermissions
                 | Self::FindAvailable
                 | Self::FindGroups(..)

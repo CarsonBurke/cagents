@@ -6,6 +6,8 @@ use std::env;
 fn main() {
     println!("cargo:rerun-if-env-changed=CAGENTS_CHECKOUT_ROOT");
     println!("cargo::rerun-if-changed=build.rs");
+    // Rustc names the translations embedded, but not one added since.
+    println!("cargo::rerun-if-changed=i18n");
 
     if env::var_os("CARGO_CFG_UNIX").is_none()
         || env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")

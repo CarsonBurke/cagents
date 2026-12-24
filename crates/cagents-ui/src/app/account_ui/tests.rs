@@ -891,6 +891,21 @@ fn usage_preview_selection_does_not_hide_sign_in_or_unavailable_states() {
     );
 }
 
+/// Codex on an API key works, and has no usage to report.
+#[test]
+fn an_account_that_works_without_usage_is_not_called_unavailable() {
+    let mut state = state_with(Some(UsageSnapshot::state(
+        UsageStatus::Unavailable,
+        "",
+        NOW,
+    )));
+    state.usage_for_test().identity = Some(Identity::default());
+    assert_eq!(
+        preview_chips(&state, "Codex", NOW, None, AccountUsageDisplay::Left)[0].text,
+        "No usage reported"
+    );
+}
+
 #[test]
 fn usage_figures_round_toward_caution_and_match_their_gauges() {
     for (used, left_percent, used_percent) in [
@@ -1777,10 +1792,13 @@ fn a_signed_out_account_asks_for_a_sign_in_and_an_unanswered_one_says_so() {
     );
     let mut failed = state_with(None);
     failed.usage_for_test().failure = Some("Claude Code did not answer".into());
-    assert_eq!(
-        chip(&failed, "Claude", NOW, AccountUsageDisplay::Left).text,
-        "Unavailable"
-    );
+    let failed = chip(&failed, "Claude", NOW, AccountUsageDisplay::Left);
+    assert_eq!(failed.text, "Check failed");
+    assert_eq!(failed.tone, ChipTone::Stale);
+    assert!(!failed.known);
+    let tooltip = failed.tooltip.plain();
+    assert!(tooltip.contains("Claude Code did not answer"), "{tooltip}");
+    assert!(tooltip.contains("try again"), "{tooltip}");
 }
 
 #[test]

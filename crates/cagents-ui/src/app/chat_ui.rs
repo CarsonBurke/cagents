@@ -165,6 +165,7 @@ use commands::ChosenModel;
 mod completion;
 mod composer_history;
 mod composer_note;
+mod configured_model;
 mod coordination;
 #[cfg(test)]
 mod diagnostic_chronology_tests;
@@ -173,6 +174,7 @@ mod draft_permissions;
 mod pull_request_labels;
 #[cfg(test)]
 mod test_helpers;
+use configured_model::ConfiguredModel;
 pub use draft_permissions::DraftPermissionReading;
 use draft_permissions::*;
 use pull_request_labels::LabelSources;
@@ -598,6 +600,8 @@ pub(super) struct ProjectionInputs {
     channel_title: Option<String>,
     scope: Option<std::path::PathBuf>,
     activity: Option<crate::agent::Activity>,
+    /// What the pane's agent is doing, which also follows its connection.
+    standing: Option<(Provider, crate::agent::standing::Standing)>,
     attention: sidebar::AttentionSummary,
     decisions: sidebar::DecisionSummary,
     /// The revision of what panes' agents will run by themselves and left
@@ -640,6 +644,7 @@ impl ProjectionInputs {
                     .cloned()
             }),
             activity: card.and_then(|card| app.sidebar_state.card_activity(card)),
+            standing: scope.card(app).and_then(|state| app.card_agent(state)),
             attention: card.map_or_else(Default::default, |card| {
                 app.sidebar_state.card_attention(card)
             }),
@@ -4266,6 +4271,8 @@ pub(super) struct Runtime {
     draft_plan: Option<u64>,
     /// The permission mode this draft's launch recipe previews.
     draft_permission: DraftPermissionPreview,
+    /// The model the provider's settings start this draft on.
+    configured_model: ConfiguredModel,
     /// The project this draft asks to trust before its first message is sent.
     project_trust: Option<project_trust::Question>,
     /// A chosen or restored model/effort makes even an empty draft worth keeping.
@@ -4464,6 +4471,11 @@ pub(super) struct Runtime {
     /// Small tail identity survives body eviction so rehydrating an unchanged
     /// publication does not invent an unread message while scrolled back.
     last_presented_tail: Option<(String, ChangeToken)>,
+    /// The first row of the window last presented, and how many items stood
+    /// after that window ([`view::later_history`]). More of them mean new
+    /// activity only while the window starts at the same row: one that moved
+    /// back has more after it in a chat where nothing happened.
+    last_presented_start: Option<(String, u64)>,
     /// Only the latest explicitly requested preview is retained outside recency.
     preview_request: Option<RowTarget>,
     /// The rest of the requested preview's gallery, read with it so a tile

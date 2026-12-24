@@ -63,6 +63,7 @@ dependencies and compiles. Run tasks from anywhere in the checkout.
 | `test:cli`, `test:host`, `test:ui` | Test one lane, all targets by default, linting them as its check does ([feature boundaries](#feature-boundaries)) |
 | `test:contracts` | Test only the focused vendored-crate contract packages, which `test:ui` also tests |
 | `test` | The three lane test suites, one after another |
+| `budget:ui` | Fail when opening, switching, typing or streaming takes the window's thread more work than its [budget](performance.md#the-windows-budget) |
 | `test:lib` | Build one lane's library tests once and run the named ones; `--clippy` also lints the lane ([`scripts/test-lib`](#testing)) |
 | `test:scripts` | Verify and run every script contract suite CI runs, one `GROUP`, or a CI job's `--units` |
 | `fmt`, `fmt:check` | Format, or check the formatting of, Cargo roots and the Rust sources behind `include!` |
@@ -305,6 +306,19 @@ it before its lanes, so a leak fails before anything compiles, and the
 [main build sentinel](#watching-main-after-merges) after its lanes on every
 commit it checks. Run it on its own after adding a dependency or moving code
 between crates.
+
+It also checks that the test commands of one graph share one compile of the
+shared library. Cargo unifies features over the packages a command selects, so
+when `cagents-host` alone turns on a feature of `libc`, `test:host` and
+`test:lib -- terminal-host` compile the library, and everything between it and
+`libc`, once each, and an edit to it again for each. The root package's `host`
+and `ui` features therefore name what the packages above them turn on in crates
+the library uses, its `test-support` feature what its own dev-dependencies do,
+and `[workspace.dependencies]` every SQLite feature. `cagents-ui-kit` does the
+same for the UI's commands, which share one compile of the kit too. Nothing
+the root package depends on for its tests may depend on it either: a contract
+that needs such a package belongs to that package. The check compares the
+commands on Linux, where builds run, and its failure names the features to add.
 
 Cargo lints and tests only the packages a command selects, so every workspace
 member belongs to a `check:*` task, a `test:*` task, and a check and a test
@@ -922,14 +936,12 @@ forecast that falls short shows. The extra shares overcommit the
 slice's `MemoryHigh`, below: where builds run in scopes, it throttles builds
 whose peaks coincide after all.
 
-The main sentinel tries background checks, bisection and tests at idle CPU
-priority with private Cargo jobs and opportunistic memory admission. On a
-busy host, these attempts can exit 124 and resume later. After half an hour of
-that for a check, or two deferrals for bisection and tests, the
-work joins the ordinary queue and uses the build slice's CPU weight and
-shared jobserver while holding shares.
-A check moves on to the newest commit until its first lane has run, and then
-resumes the same revision. Tests resume a pass with completed lanes on
+The main sentinel's check of a commit takes its place in the ordinary queue at
+once, since nothing else compiles what it does. It tries bisection and tests at
+idle CPU priority first, with private Cargo jobs and opportunistic memory
+admission. On a busy host, these attempts can exit 124 and resume later. After
+two such deferrals, the work joins the ordinary queue and uses the build slice's
+CPU weight and shared jobserver while holding shares. Tests resume a pass with completed lanes on
 its exact revision, including lanes that reported a code failure.
 I/O priority hints apply only on schedulers that honor them. Tests that
 have released their shares keep reduced CPU priority. Native Before builds
@@ -1084,8 +1096,7 @@ On fw16, `scripts/main-build-sentinel --repository /absolute/path/to/cagents`
 fetches main at most once every two minutes. It checks the newest commit
 GitHub's Rust workflow has started testing, so that both can vouch for the same
 one, or main's newest commit once the oldest unchecked one is an hour old.
-While builds leave it no slot, it gives way for up to half an hour, moving on to
-the newest such commit. A passing tip vouches for the commits merged before it: for one of them
+It gives way to no other build. A passing tip vouches for the commits merged before it: for one of them
 to hide a break, a later one would have to undo it. When the tip fails after a
 passing check, the sentinel bisects the first-parent commits in between for
 each lane the tip fails, checking only that lane, and comments on the issue
@@ -1209,7 +1220,8 @@ WORKFLOW failed**, with a link to the run, the commits since the last run that
 passed, the jobs and steps that failed, and their failed tests or errors. A later
 run that passes closes it; a cancelled or replaced run changes nothing, and
 neither does a push that a workflow doesn't run for, such as one that leaves the
-website alone. It reads at the start of a tick and after each lane, at most once
+website alone. It reads at the start of a tick and while a lane or a
+release's tests run, at most once
 in five minutes, with one conditional request that covers every workflow and one
 more for a failed run's jobs and each failed job's log. When GitHub limits
 requests, it waits as long as the answer says. What it last read is in
@@ -1365,8 +1377,8 @@ A release signs and publishes a bundle fw16 has already built and checked
 `cagents-prebuild` user service, makes those bundles. The sentinel starts the
 service, without waiting for it, before it runs a commit's tests and again at
 every tick. The service bundles the newest main commit that compiled. If that
-commit's tests fail, it looks for a passing first-parent commit of the same
-version. It skips versions already tagged on origin, as happens between a
+commit's tests or GitHub's Rust run of it fail, it looks for a passing
+first-parent commit of the same version. It skips versions already tagged on origin, as happens between a
 release and main's version bump. A request can still build an already released
 version with a passing or pending verdict. Each bundle is exactly what
 `scripts/build-release-linux` makes of the commit with the commit's own scripts,
@@ -2701,7 +2713,11 @@ runs, so it also fails on a warning from the workspace's crates. The `host` lane
 runs the daemon's own unit tests beside its other test programs, which take about
 as long together. Those tests must not share a port, a fixed path or other machine
 state with another program's. The artifact described below has a log for each part,
-`test.log` and `test-others.log`.
+`test.log` and `test-others.log`. The workspace's crates compile through the build
+gate's compiler wrapper, `scripts/cargo-incremental-retry.py`, with its parallel
+frontend and its retry on one thread after a crash. The log then has a
+`cargo-gate:` note naming the crate. The tests' temporary files are on an ext4
+image in memory, where a sync costs nothing.
 
 Nothing runs on a pull request. A push to `main` runs all four lanes, unless it
 changes only guides, the website or the mobile clients, which no lane builds or
@@ -2773,12 +2789,12 @@ GitHub's script contracts run the Python suites listed in
 `scripts/script-contracts` on every push to `main`, and on no pull request. As
 with the Rust lanes, a started run finishes and one queued run covers every push
 made meanwhile. Every job checks out the pushed commit, so the suite list and
-the files it tests always come from the same tree. There are at most four jobs,
+the files it tests always come from the same tree. There are at most six jobs,
 since everything the account runs shares its 20 hosted runners. Each job works
 out the same plan and runs its own part, five suites at once. The first, in
 `script-contracts.yml`, also makes the source checks: it refuses missing,
 symlinked or unlisted suites and shell syntax errors, then checks formatting and
-the protocol contract, before its suites start. The other three are in
+the protocol contract, before its suites start. The others are in
 `script-contracts-more.yml`; one that the plan doesn't need ends as soon as it
 has planned.
 
@@ -2970,7 +2986,8 @@ Every integration test target is a binary of its own that links the workspace
 libraries, so each package keeps its contracts in one target, a directory
 whose `main.rs` declares one module per contract: `tests/shared_contracts` for
 the shared library, `crates/cagents-cli/tests/cli_contracts`,
-`crates/cagents-host/tests/host_contracts` and
+`crates/cagents-host/tests/host_contracts`,
+`crates/cagents-source-control/tests/source_control_contracts` and
 `crates/cagents-ui/tests/ui_contracts`. A shared library contract that belongs
 to some lanes says so with its own `#![cfg(...)]`, such as
 `#![cfg(feature = "host")]`, rather than with `required-features`, so each lane
@@ -3002,7 +3019,7 @@ Git implementation shared with the host lane. When changing repository
 mutations or pathspec handling, run the contract directly.
 
 ```sh
-mise run test:ui -- --test shared_contracts repository_scale_contract::
+mise run test:ui -- --test source_control_contracts repository_scale_contract::
 ```
 
 Run `mise run fmt:check` (`scripts/check-format`) after Rust edits, or
