@@ -180,6 +180,8 @@ pub(super) enum NoticeKey {
     MergedWorktree(crate::model::WorktreeId),
     /// Preparing to check out the pull request reviewed in this card.
     PrCheckout(CardId),
+    /// Queuing the work of the worktree at this path for stewarding.
+    StewardWorktree(PathBuf),
     /// The pane that last left the channel this window shows, and the way to
     /// it or back.
     PaneMoved,

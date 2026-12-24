@@ -346,6 +346,7 @@ pub const LIST_FIELDS: &[&str] = &[
     "account",
     "state",
     "run",
+    "stopped",
     "project",
     "directory",
     "channel",

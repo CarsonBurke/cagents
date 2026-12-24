@@ -243,6 +243,40 @@ fn directory_reload_keeps_the_mounted_scroll_position_and_focus() {
     assert_eq!(after.focus, Some(focus));
 }
 
+/// A terminal's transcript folder opens with the keyboard on its transcript,
+/// one of many files named by ID.
+#[test]
+fn a_file_shown_in_its_folder_has_the_keyboard() {
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let folder = PathBuf::from("/remote/transcripts");
+    let listed = |app: &mut Cagents| {
+        let entry = |name: &str| crate::device_service::Entry {
+            name: name.into(),
+            directory: false,
+            symlink: false,
+        };
+        drop(app.update_device(Action::Loaded {
+            generation: app.device_ui.generation,
+            result: Ok(Reply::Directory {
+                // Its own name for the folder can differ.
+                path: "/mnt/remote/transcripts".into(),
+                entries: vec![entry("a.log"), entry("b.log")],
+            }),
+        }));
+    };
+    drop(app.browse_device_file(folder.clone(), "b.log".into()));
+    listed(&mut app);
+    assert_eq!(app.device_ui.file_list.focused.get(), Some(1));
+    assert!(app.device_ui.shown_file.is_none());
+
+    // One that is gone by then leaves the folder open.
+    app.device_ui.file_list.focused.set(None);
+    drop(app.browse_device_file(folder, "gone.log".into()));
+    listed(&mut app);
+    assert_eq!(app.device_ui.file_list.focused.get(), None);
+    assert!(app.device_ui.open);
+}
+
 fn publish_device_project_result(app: &mut Cagents, request: ModelRequest, effects: EditEffects) {
     let receipt = EditReceipt {
         identity: app.workspace_model.identity,
@@ -2282,6 +2316,9 @@ fn remote_sidebar_actions_run_use_their_device_equivalent_or_say_why() {
         command(sidebar::ProjectCommand::CopyPath),
         command(sidebar::ProjectCommand::CopyBranch),
         command(sidebar::ProjectCommand::ResetSidebarOrder),
+        command(sidebar::ProjectCommand::Steward(
+            crate::candidates::steward::Mode::Soft,
+        )),
     ] {
         assert_eq!(sidebar_route(&action), None, "{action:?}");
     }

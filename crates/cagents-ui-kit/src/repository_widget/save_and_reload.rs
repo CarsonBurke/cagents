@@ -3,6 +3,11 @@
 use super::*;
 
 impl RepositoryRuntime {
+    /// Whether typing an opening bracket or quote also puts in its closer.
+    pub fn set_auto_close(&mut self, enabled: bool) {
+        self.auto_close = enabled;
+    }
+
     pub fn set_auto_save(&mut self, enabled: bool) {
         if self.auto_save != enabled {
             self.auto_save = enabled;

@@ -9,11 +9,12 @@ and no lanes once every lane passes again. This prints what it says as JSON:
 
   {"issue": 3839, "snapshot": {"state": "open", "sha": "...", "lanes": {"host": 101, ...},
    "red_lanes": ["host"], "failed_at": {}, "unbuilt": [], "passed": "..."}, "fetched_at": ..., "error": null, "retry_at": ...,
-   "github": {"issue": 9098, "snapshot": {...}, ...}}
+   "github": {"issue": 9098, "snapshot": {...}, ...}, "github_compile": {...}}
 
 `github` says the same of the issue the sentinel keeps on GitHub's own Rust run
-of main, whose lanes fw16 doesn't test again. `red_lanes` comes from the body, whatever the issue's state, which anyone can
-change. A lane that only warns is not among them. `failed_at` has the commit of
+of main, whose lanes fw16 doesn't test again, and `github_compile` of the one on
+its run that only compiles them. `red_lanes` comes from the body, whatever the
+issue's state, which anyone can change. A lane that only warns is not among them. `failed_at` has the commit of
 each one that failed before `sha`, where no finished run has judged it since.
 `unbuilt` has those of GitHub's whose tests did not compile, and `passed` the last
 commit that passed, or null. `issue` is null when the repository has no sentinel issue. Like

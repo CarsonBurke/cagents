@@ -3423,7 +3423,7 @@ directories, which is `build/`; the script's tests check both against every
 `include!`, every `CARGO_MANIFEST_DIR` path with literal parts and the scripts
 build scripts run. A PR that touches no lane reads nothing.
 
-Otherwise `scripts/gh-test-sentinel` reads those issues through the same shared
+Otherwise `scripts/gh-test-sentinel` reads them all through the same shared
 cache and REST cooldown as `scripts/gh-pr-status`. Every local caller shares
 one read of each per two minutes, after a search that finds its number
 once. If a touched lane is failing, the landing is refused (exit 5), naming the

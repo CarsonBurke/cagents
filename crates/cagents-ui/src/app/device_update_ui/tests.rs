@@ -67,6 +67,17 @@ fn an_update_check_names_what_the_device_lacks() {
     );
     assert_eq!(check("newer", "212"), Some(Some(Need::Newer(212))));
     assert_eq!(check("compatible", "null"), Some(None));
+    // An older release that works is offered its update only where this
+    // computer can send it.
+    let older = |blocked: &str| {
+        checked(&format!(
+            r#"{{"ok":true,"data":{{"state":"older","protocol":null,"version":"0.0.1","blocked":{blocked},"note":null}}}}"#
+        ))
+        .unwrap()
+        .need
+    };
+    assert_eq!(older("null"), Some(Need::Behind("0.0.1".into())));
+    assert_eq!(older(r#""It wasn't installed with install.sh.""#), None);
     // A check that refused, as a development build or a device not installed
     // with install.sh does, inspected nothing.
     assert!(checked(r#"{"ok":false,"error":{"kind":"device","message":"…"}}"#).is_none());
@@ -76,6 +87,58 @@ fn an_update_check_names_what_the_device_lacks() {
     .unwrap()
     .note;
     assert_eq!(note.as_deref(), Some("Set it to ~/.local/bin/cagents."));
+}
+
+/// A usable device on an older release is offered its update without being
+/// called unusable, and is left alone once that is dismissed.
+#[test]
+fn a_usable_device_on_an_older_release_is_offered_its_update_once() {
+    const CHILD: &str = "CAGENTS_TEST_DEVICE_OLDER_RELEASE";
+    const TEST: &str = "app::device_update_ui::tests::a_usable_device_on_an_older_release_is_offered_its_update_once";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = root.path().join("runtime");
+        std::fs::create_dir(&runtime).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    crate::device::save(crate::device::Device {
+        name: "build-host".into(),
+        host: "fixture-device".into(),
+        executable: "cagents".into(),
+    })
+    .unwrap();
+    crate::device::select(Some("build-host")).unwrap();
+    let mut app = app();
+    let need = |app: &Cagents| app.device_update_subject().map(|subject| subject.need);
+    assert_eq!(need(&app), None);
+    let _ = app.update_device_update(Action::Behind("0.0.1".into()));
+    assert_eq!(need(&app), Some(Need::Behind("0.0.1".into())));
+
+    // An outage says so, rather than offering an update that can't be sent.
+    app.daemon_health_ui.health = crate::daemon_health::State::Unreachable {
+        since: std::time::SystemTime::UNIX_EPOCH,
+    };
+    assert_eq!(need(&app), None);
+    app.daemon_health_ui.health = crate::daemon_health::State::Responsive;
+
+    let _ = app.update_device_update(Action::Dismiss);
+    let _ = app.update_device_update(Action::Behind("0.0.1".into()));
+    assert_eq!(need(&app), None);
 }
 
 #[test]

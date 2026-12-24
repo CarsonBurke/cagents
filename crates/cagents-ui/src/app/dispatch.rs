@@ -2553,6 +2553,14 @@ impl Cagents {
                 }
                 self.compare_worktree_base()
             }
+            Message::PickWorktreeBranch(field, name) => {
+                let picked = self
+                    .dialogs
+                    .worktree
+                    .as_mut()
+                    .map_or_else(Task::none, |dialog| dialog.pick_branch(field, name));
+                Task::batch([picked, self.compare_worktree_base()])
+            }
             Message::WorktreeRefsLoaded {
                 project_id,
                 repository,
@@ -3188,7 +3196,11 @@ impl Cagents {
                 close.chain(self.reset_settings())
             }
             Message::Lsp(event) => {
-                if let Some((card, locations)) = self.apply_lsp_event(event) {
+                let effect = self.apply_lsp_event(event);
+                if let Some(lsp_ui::LspEffect::Edited(card)) = effect {
+                    return self.drain_lsp_intents(card);
+                }
+                if let Some(lsp_ui::LspEffect::Definition(card, locations)) = effect {
                     if locations.len() == 1
                         && let crate::lsp::LspTarget::Workspace { path } = &locations[0].target
                     {
@@ -3318,6 +3330,7 @@ impl Cagents {
                 // rather than at the probe's next turn.
                 if answered_again {
                     self.device_ui.probe.returned(Instant::now());
+                    self.device_transcripts_returned();
                 }
                 // A project that lost its connection waits on the outage the
                 // banner now names, rather than offering Try again.
@@ -3356,7 +3369,8 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                Task::batch([inspection, confirmation, reattach, rejoin, panes])
+                let release = self.check_device_release();
+                Task::batch([inspection, confirmation, reattach, rejoin, panes, release])
             }
             Message::AcknowledgeSessionRecovery => {
                 if let Some(health) = &mut self.save_health {

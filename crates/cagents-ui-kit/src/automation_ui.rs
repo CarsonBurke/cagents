@@ -31,6 +31,7 @@ use uuid::Uuid;
 mod draft_view;
 mod formatting;
 mod rows;
+mod run_page;
 mod run_result;
 use draft_view::*;
 use formatting::*;
@@ -5094,7 +5095,7 @@ impl State {
                                             "While it's enabled, it runs when a worktree's pull request merges."
                                         }
                                         Some(When::StewardQueue { .. }) => {
-                                            "While it's enabled, it takes the work you mark with Steward in Candidates."
+                                            "While it's enabled, it takes the work you mark with Steward, in Candidates or a worktree's menu."
                                         }
                                         Some(When::Schedule(_)) | None => {
                                             "It runs on its schedule while it's enabled, or when you choose Run now."
@@ -5183,117 +5184,8 @@ impl State {
                 }
             }
             if let Some(run) = &self.run {
-                content = content.push(breadcrumb(self.run_trail(run), "Run", Some(1), busy));
-                content = content
-                    .push(crate::design::title(format!(
-                        "{} · {}",
-                        run.definition.name,
-                        firing_state_label(&run.firing, calendar)
-                    )))
-                    .push(crate::design::body(
-                        if run.firing.skipped_occurrences.is_some() {
-                            format!(
-                                "Target: {}",
-                                crate::ui_controls::display_path(
-                                    &run.definition.agent.target.directory
-                                )
-                            )
-                        } else {
-                            format!(
-                                "{}: {}\nTarget: {}",
-                                if run.firing.awaits_start() {
-                                    "Waiting since"
-                                } else {
-                                    "Started"
-                                },
-                                moment(calendar, run.firing.created_ms),
-                                crate::ui_controls::display_path(
-                                    &run.definition.agent.target.directory
-                                )
-                            )
-                        },
-                    ));
-                if let Some(finished) = run.firing.finished_ms {
-                    content = content.push(crate::design::body(format!(
-                        "Finished: {}",
-                        moment(calendar, finished)
-                    )));
-                }
-                if run.firing.release_pending {
-                    // Where that got stuck, what to do about it.
-                    let stuck = self
-                        .selected
-                        .as_ref()
-                        .filter(|selected| blocking_run(selected) == Some(run.firing.id))
-                        .and_then(|selected| selected.blocked.as_deref());
-                    content = content.push(crate::design::body(stuck.unwrap_or(
-                        "Its session is still closing, and the automation counts it as running until it has. If that takes long, the automation's page says why.",
-                    )));
-                }
-                if let Some(on) = run.firing.describe_account(|id| self.account_name(id)) {
-                    content = content.push(crate::design::body(on));
-                }
-                if let Some(diagnostic) = &run.firing.diagnostic {
-                    content = content.push(crate::design::body(diagnostic));
-                }
-                if run.firing.waits_for().is_some()
-                    && !run.firing.trigger.follows_enabled()
-                    && self.is_paused(run.firing.automation)
-                {
-                    content = content.push(crate::design::body(
-                        "The automation is paused, but this run was started by hand, so it still goes on.",
-                    ));
-                }
-                if let Some(result) = run.run.as_ref().map(|run| &run.result) {
-                    // A run that never started has no result text; an empty
-                    // body would leave a blank row above the controls.
-                    if !result.text.is_empty() {
-                        content = content.push(self.run_result.view());
-                    }
-                    if let Some(diagnostic) = &result.diagnostic
-                        && run.firing.diagnostic.as_ref() != Some(diagnostic)
-                    {
-                        content = content.push(crate::design::body(diagnostic));
-                    }
-                    if result.truncated {
-                        content = content.push(crate::design::body(
-                            "This result was shortened to keep history bounded.",
-                        ));
-                    }
-                }
-                let open_agent = run_agent_for_open(run);
-                let mut actions = vec![
-                    crate::ui_controls::button::secondary("Open agent")
-                        .id(open_run_agent_id(run.firing.id))
-                        .on_press_maybe(
-                            (!busy && open_agent.is_ok()).then_some(Action::OpenSession),
-                        )
-                        .into(),
-                ];
-                // It goes with the run, so it is last: nothing moves under
-                // the pointer when the run finishes.
-                if run.firing.state.is_active() {
-                    actions.push(
-                        crate::ui_controls::button::secondary("Cancel run")
-                            .id(cancel_run_id(run.firing.id))
-                            .on_press_maybe((!busy && can_cancel_run(run)).then_some(
-                                Action::CancelRun {
-                                    automation: run.firing.automation,
-                                    firing: run.firing.id,
-                                },
-                            ))
-                            .into(),
-                    );
-                }
-                content =
-                    content.push(widget::row::with_children(actions).spacing(space::S).wrap());
-                if run.firing.state.is_active() && run.chat_detached {
-                    content = content.push(crate::design::caption(
-                        "This chat is now managed from its own pane.",
-                    ));
-                }
-                if let Err(Some(reason)) = open_agent {
-                    content = content.push(crate::design::caption(reason));
+                for part in self.run_page(run, calendar, busy) {
+                    content = content.push(part);
                 }
             }
         }

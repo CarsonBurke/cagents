@@ -1185,6 +1185,25 @@ impl RepositoryRuntime {
                 }
                 Task::none()
             }
+            RepositoryAction::EditLines { card, edit } => {
+                if !self.editable_surface_visible() {
+                    return Task::none();
+                }
+                let DocumentState::Editable(document) = &mut self.document else {
+                    return Task::none();
+                };
+                let applied = document.edit_lines(edit);
+                self.last_editor_input = EditorInput::Source;
+                self.language.context_menu_at = None;
+                self.dismiss_editor_results();
+                match applied {
+                    Applied::Changed(edit) => {
+                        self.push_lsp_change(edit);
+                        self.markdown_task(card)
+                    }
+                    Applied::Unchanged => Task::none(),
+                }
+            }
             RepositoryAction::EditorAction { card, action } => {
                 // While a Reload reads the file, the buffer it keeps on screen
                 // still scrolls and takes the caret and selection, which the
@@ -1243,7 +1262,10 @@ impl RepositoryRuntime {
                     text_editor::Action::Edit(_) | text_editor::Action::Scroll { .. }
                 );
                 let applied = match &mut self.document {
-                    DocumentState::Editable(document) => document.apply(action),
+                    DocumentState::Editable(document) => {
+                        document.auto_close = self.auto_close;
+                        document.apply(action)
+                    }
                     _ => Applied::Unchanged,
                 };
                 // A caret movement is not a document change, and neither is

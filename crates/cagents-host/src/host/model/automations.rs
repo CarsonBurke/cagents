@@ -1831,15 +1831,9 @@ impl Registry {
                 SkipReason::MissedDeadline
             }),
             diagnostic: Some(format!(
-                "{}Older scheduled occurrences were skipped. Next eligible occurrence: {} ({})",
-                if overlaps {
-                    "An earlier run was still active. "
-                } else if no_slot {
-                    "All precheck slots were occupied. "
-                } else {
-                    ""
-                },
-                next.local,
+                "Skipped every time it was due from {} until {} ({}), its next.",
+                expected.local.replacen('T', " ", 1),
+                next.local.replacen('T', " ", 1),
                 automation
                     .definition
                     .when
@@ -1949,7 +1943,7 @@ impl Registry {
                 .when
                 .outlives_interruption();
         if interrupted_owned {
-            automation.blocked = Some("The run's outcome or ownership is uncertain. Inspect and close it before scheduling more work.".into());
+            automation.blocked = Some("Its last run was cut off, and its agent may still be at work. End its agent, then enable the automation again.".into());
             automation.enabled = false;
             automation.next = None;
             // Keep the exact firing as the unresolved owner even though its
@@ -3128,14 +3122,10 @@ impl Registry {
             firing.state = FiringState::Skipped;
             firing.skip = Some(SkipReason::Capacity);
             firing.finished_ms = Some(now_ms);
-            firing.diagnostic = Some(
-                "All precheck slots are occupied by running or cleanup-unconfirmed checks".into(),
-            );
         } else if !has_room {
             firing.state = FiringState::Skipped;
             firing.skip = Some(SkipReason::Overlap);
             firing.finished_ms = Some(now_ms);
-            firing.diagnostic = Some("An earlier run is still active".into());
         } else {
             automation.hold(firing.id);
         }
@@ -3298,8 +3288,7 @@ impl Registry {
         } else if !current {
             firing.state = FiringState::Skipped;
             firing.skip = Some(SkipReason::DefinitionChanged);
-            firing.diagnostic =
-                Some("Automation changed or was disabled before the precheck completed".into());
+            firing.diagnostic = None;
             None
         } else {
             let definition = read_definition(&tx, firing.automation, firing.revision)?;
@@ -3429,9 +3418,7 @@ impl Registry {
         } else {
             firing.state = FiringState::Skipped;
             firing.skip = Some(crate::automations::SkipReason::DefinitionChanged);
-            firing.diagnostic = Some(
-                "The automation was paused or resumed, or its project was closed, while this run waited to start".into(),
-            );
+            firing.diagnostic = None;
             None
         };
         if firing.awaits_start() && firing.diagnostic == waiting {

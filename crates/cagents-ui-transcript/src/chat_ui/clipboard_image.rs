@@ -93,9 +93,13 @@ pub type Progress<'a> = &'a mut dyn FnMut(u64, u64);
 
 #[cfg(test)]
 fn save(image: Image) -> Result<crate::chat::Attachment, String> {
-    save_checked(image, crate::agent::Provider::Codex, &mut |_, _| {}, || {
-        Ok(())
-    })
+    save_checked(
+        image,
+        crate::agent::Provider::Codex,
+        &mut |_, _| {},
+        || Ok(()),
+        &Default::default(),
+    )
     .map_err(|error| error.to_string())
 }
 pub fn save_active(
@@ -104,17 +108,24 @@ pub fn save_active(
     progress: Progress<'_>,
     ticket: &super::attachment_draft::Ticket,
 ) -> Result<crate::chat::Attachment, StagingError> {
-    save_checked(image, provider, progress, || ticket.check())
+    save_checked(
+        image,
+        provider,
+        progress,
+        || ticket.check(),
+        ticket.transfer(),
+    )
 }
 fn save_checked(
     image: Image,
     provider: crate::agent::Provider,
     progress: Progress<'_>,
     active: impl Fn() -> Result<(), String>,
+    transfer: &crate::device_service::file_upload::Cancellation,
 ) -> Result<crate::chat::Attachment, StagingError> {
     active().map_err(StagingError::Refused)?;
     if image.oversized() {
-        return attach_kept(&image, provider, progress, &active);
+        return attach_kept(&image, provider, progress, &active, transfer);
     }
     let extension = checked_extension(&image).map_err(StagingError::Refused)?;
     active().map_err(StagingError::Refused)?;
@@ -125,6 +136,7 @@ fn save_checked(
         provider,
         progress,
         &active,
+        transfer,
     )
 }
 
@@ -136,6 +148,7 @@ fn attach_kept(
     provider: crate::agent::Provider,
     progress: Progress<'_>,
     active: &dyn Fn() -> Result<(), String>,
+    transfer: &crate::device_service::file_upload::Cancellation,
 ) -> Result<crate::chat::Attachment, StagingError> {
     let path = keep(image, sniffed_extension(image)).map_err(StagingError::Failed)?;
     if let Err(cancelled) = active() {
@@ -145,7 +158,7 @@ fn attach_kept(
     if !crate::device::is_remote() {
         return Ok(crate::chat::Attachment::file(path));
     }
-    let sent = send_file(&path, provider, progress, active);
+    let sent = send_file(&path, provider, progress, active, transfer);
     let _ = fs::remove_file(&path);
     sent
 }
@@ -264,6 +277,7 @@ fn publish(
     provider: crate::agent::Provider,
     progress: Progress<'_>,
     active: &dyn Fn() -> Result<(), String>,
+    transfer: &crate::device_service::file_upload::Cancellation,
 ) -> Result<crate::chat::Attachment, StagingError> {
     if !crate::device::is_remote() {
         return crate::chat::attachment_assets::stage_validated_while(
@@ -277,10 +291,16 @@ fn publish(
     }
     let total = bytes.len() as u64;
     progress(0, total);
-    crate::device_service::image_upload::send(bytes, name, provider, |received| {
-        progress(received, total);
-        active()
-    })
+    crate::device_service::image_upload::send(
+        bytes,
+        name,
+        provider,
+        |received| {
+            progress(received, total);
+            active()
+        },
+        transfer,
+    )
     .map_err(|error| match error {
         // The device words its refusals for the composer, storage it can't
         // write included: the window has nothing more to show of it.
@@ -317,7 +337,13 @@ pub fn stage_file_active(
     ticket.check().map_err(StagingError::Refused)?;
     let by_path = |path: &Path, progress: Progress<'_>| {
         if crate::device::is_remote() {
-            send_file(path, provider, progress, &|| ticket.check())
+            send_file(
+                path,
+                provider,
+                progress,
+                &|| ticket.check(),
+                ticket.transfer(),
+            )
         } else {
             Ok(crate::chat::Attachment::file(path.to_owned()))
         }
@@ -370,6 +396,7 @@ pub fn stage_file_active(
         provider,
         progress,
         &|| ticket.check(),
+        ticket.transfer(),
     )
 }
 
@@ -381,6 +408,7 @@ fn send_file(
     provider: crate::agent::Provider,
     progress: Progress<'_>,
     active: &dyn Fn() -> Result<(), String>,
+    transfer: &crate::device_service::file_upload::Cancellation,
 ) -> Result<crate::chat::Attachment, StagingError> {
     active().map_err(StagingError::Refused)?;
     let total = fs::metadata(path).map_or(0, |metadata| metadata.len());
@@ -393,6 +421,7 @@ fn send_file(
             active()
         },
         active,
+        transfer,
     )
     .map_err(|error| match error {
         crate::device_service::image_upload::SendError::Refused(message) => {
@@ -501,14 +530,20 @@ mod tests {
             let bytes = std::fs::read(&existing.path).unwrap();
             let image = Image::try_from((bytes, "image/png".into())).unwrap();
             let checks = std::cell::Cell::new(0);
-            let error = save_checked(image, crate::agent::Provider::Codex, &mut |_, _| {}, || {
-                checks.set(checks.get() + 1);
-                if checks.get() == 1 {
-                    Ok(())
-                } else {
-                    Err("cancelled before publication".into())
-                }
-            })
+            let error = save_checked(
+                image,
+                crate::agent::Provider::Codex,
+                &mut |_, _| {},
+                || {
+                    checks.set(checks.get() + 1);
+                    if checks.get() == 1 {
+                        Ok(())
+                    } else {
+                        Err("cancelled before publication".into())
+                    }
+                },
+                &Default::default(),
+            )
             .unwrap_err();
             assert!(error.to_string().contains("cancelled before publication"));
             assert_eq!(checks.get(), 2);
@@ -685,6 +720,7 @@ mod tests {
                     Err("cancelled while keeping".into())
                 }
             },
+            &Default::default(),
         )
         .unwrap_err();
         assert!(matches!(&error, StagingError::Refused(_)), "{error}");
