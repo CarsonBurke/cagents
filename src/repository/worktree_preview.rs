@@ -3,23 +3,28 @@
 //! and follows the same order, but never asks a remote.
 
 use super::*;
+use std::collections::BTreeSet;
 
 /// The branches a repository had when it was asked about a new worktree.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeRefs {
     /// Where to ask Git about them.
     pub directory: PathBuf,
     refs: RefListing,
+    /// Only their names: a URL can hold a password, and these leave the
+    /// computer for a window on another.
     remotes: Vec<RemoteRecord>,
     default_base: Option<BaseRevision>,
+    /// The local branches some worktree has checked out.
+    in_use: BTreeSet<String>,
 }
 
 /// What a request would create.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeOutcome {
     pub start: WorktreeStart,
-    /// Set when it starts at a local branch whose copy on a remote, as last
-    /// fetched, is at another commit.
+    /// Set when it starts at a local branch or at its copy on a remote, as
+    /// last fetched, and the two are at different commits.
     pub local_copy: Option<LocalCopy>,
 }
 
@@ -36,6 +41,8 @@ pub enum WorktreeStart {
 /// A local branch and the remote one it is a copy of, at different commits.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LocalCopy {
+    /// The local one, such as `main`.
+    pub local: String,
     pub oid: Oid,
     /// The remote one, such as `origin/main`.
     pub remote: String,
@@ -56,16 +63,90 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let default_base = self
             .default_worktree_base(&directory, &refs, &remotes, cancellation)
             .ok();
+        let in_use = match self.list_worktrees(&directory, cancellation) {
+            Ok(worktrees) => worktrees
+                .into_iter()
+                .filter_map(|worktree| {
+                    Some(worktree.branch?.strip_prefix("refs/heads/")?.to_owned())
+                })
+                .collect(),
+            Err(error) if cancellation.is_cancelled() => return Err(error),
+            Err(error) => {
+                tracing::debug!(%error, "the branches in use could not be read");
+                BTreeSet::new()
+            }
+        };
         Ok(WorktreeRefs {
             directory,
             refs,
-            remotes,
+            remotes: remotes
+                .into_iter()
+                .map(|remote| RemoteRecord {
+                    name: remote.name,
+                    fetch_url: None,
+                    push_url: None,
+                    gh_resolved: None,
+                })
+                .collect(),
             default_base,
+            in_use,
         })
     }
 }
 
 impl WorktreeRefs {
+    /// Up to `limit` branches to check out that `typed` could mean, the best
+    /// match first. One a worktree has checked out isn't among them, as no
+    /// second worktree can have it.
+    pub fn checkouts_like(&self, typed: &str, limit: usize) -> Vec<String> {
+        let here: HashSet<&str> = self.local_names().collect();
+        // The plain name of a remote branch makes a local one that tracks it.
+        let mut elsewhere: HashMap<&str, usize> = HashMap::new();
+        for reference in &self.refs.remote {
+            if let Some((_, name)) = configured_remote_branch(reference, &self.remotes)
+                && !here.contains(name)
+            {
+                *elsewhere.entry(name).or_default() += 1;
+            }
+        }
+        let names_remote = self.of_remote(typed.trim()).is_some();
+        let remote = self.refs.remote.iter().filter_map(|reference| {
+            let (_, name) = configured_remote_branch(reference, &self.remotes)?;
+            match elsewhere.get(name)? {
+                1 if !names_remote => Some(name),
+                // It takes the remote's name to say which is meant.
+                _ => Some(reference.name.short_name()),
+            }
+        });
+        let local = self
+            .local_names()
+            .filter(|name| !self.in_use.contains(*name));
+        // A typed name that exists needs no completing, in use or not.
+        if here.contains(typed.trim()) {
+            return Vec::new();
+        }
+        like(typed, local.chain(remote), limit)
+    }
+
+    /// Up to `limit` branches to start from that `typed` could mean, the best
+    /// match first.
+    pub fn bases_like(&self, typed: &str, limit: usize) -> Vec<String> {
+        let remote = self
+            .refs
+            .remote
+            .iter()
+            .filter(|reference| configured_remote_branch(reference, &self.remotes).is_some())
+            .map(|reference| reference.name.short_name());
+        like(typed, self.local_names().chain(remote), limit)
+    }
+
+    fn local_names(&self) -> impl Iterator<Item = &str> {
+        self.refs
+            .local
+            .iter()
+            .filter_map(|local| local.name.as_str().strip_prefix("refs/heads/"))
+    }
+
     /// What `input` and `base`, as typed, would create, or `None` where only
     /// the request itself can say or refuses.
     pub fn outcome(&self, input: &str, base: &str) -> Option<WorktreeOutcome> {
@@ -110,7 +191,10 @@ impl WorktreeRefs {
                 branch.as_str().to_owned(),
                 self.local_copy(self.local(branch.as_str())?),
             ),
-            BaseRevision::RemoteRef(name) => (name.strip_prefix("refs/remotes/")?.to_owned(), None),
+            BaseRevision::RemoteRef(name) => {
+                let name = name.strip_prefix("refs/remotes/")?;
+                (name.to_owned(), self.copied_here(name))
+            }
         };
         Some(WorktreeOutcome {
             start: WorktreeStart::NewBranch { base },
@@ -166,6 +250,13 @@ impl WorktreeRefs {
         })
     }
 
+    /// The local branch that is a copy of `remote`, such as `origin/main`.
+    fn copied_here(&self, remote: &str) -> Option<LocalCopy> {
+        let (_, branch) = self.of_remote(remote)?;
+        self.local_copy(self.local(branch)?)
+            .filter(|copy| copy.remote == remote)
+    }
+
     /// The remote branch `local` is a copy of: of those with its name, the
     /// one it tracks, else `origin`'s, else the only one. A branch started
     /// from `origin/main` may track that under its own name, which it is no
@@ -179,11 +270,43 @@ impl WorktreeRefs {
             .or_else(|| copies.iter().find(|(remote, _)| *remote == "origin"))
             .or_else(|| copies.first().filter(|_| copies.len() == 1))?;
         (remote.oid != local.oid).then(|| LocalCopy {
+            local: name.to_owned(),
             oid: local.oid.clone(),
             remote: remote.name.short_name().to_owned(),
             remote_oid: remote.oid.clone(),
         })
     }
+}
+
+/// The names that hold `typed`, as [`crate::search_match`] ranks them, and the
+/// shorter one first among equals.
+fn like<'a>(typed: &str, names: impl Iterator<Item = &'a str>, limit: usize) -> Vec<String> {
+    let typed = typed.trim();
+    if typed.is_empty() {
+        return Vec::new();
+    }
+    let query = typed.to_lowercase();
+    let query = crate::search_match::PreparedQuery::new(&query);
+    let mut found = Vec::new();
+    for name in names {
+        if name == typed {
+            continue;
+        }
+        let folded = name.to_lowercase();
+        // Letters scattered over a long name are no match worth offering
+        // someone who is most likely typing a new one.
+        if query.contiguous_range(&folded).is_some()
+            && let Some(score) = query.score(&folded)
+        {
+            found.push((score, name.len(), name));
+        }
+    }
+    found.sort_unstable();
+    found.truncate(limit);
+    found
+        .into_iter()
+        .map(|(.., name)| name.to_owned())
+        .collect()
 }
 
 #[cfg(test)]
@@ -258,6 +381,12 @@ mod tests {
         });
         assert_eq!(start("theirs", ""), theirs);
         assert_eq!(start("origin/theirs", ""), theirs);
+        assert!(
+            !serde_json::to_string(&refs)
+                .unwrap()
+                .contains(root.path().join("origin").to_str().unwrap()),
+            "a remote's URL stays here"
+        );
         // Refused, or known only once it is asked for.
         for (branch, base) in [
             ("", ""),
@@ -269,17 +398,74 @@ mod tests {
             assert_eq!(start(branch, base), None, "{branch:?} from {base:?}");
         }
 
-        // Only a local base that differs from its remote copy says so.
-        assert_eq!(refs.outcome("new", "").unwrap().local_copy, None);
-        assert_eq!(refs.outcome("new", "origin/main").unwrap().local_copy, None);
+        // A base says so when it and its copy differ, whichever it is.
         assert_eq!(refs.outcome("new", "mine").unwrap().local_copy, None);
+        assert_eq!(
+            refs.outcome("new", "origin/theirs").unwrap().local_copy,
+            None
+        );
         let copy = refs.outcome("new", "main").unwrap().local_copy.unwrap();
+        for remote in ["", "origin/main"] {
+            assert_eq!(
+                refs.outcome("new", remote).unwrap().local_copy.as_ref(),
+                Some(&copy)
+            );
+        }
+        assert_eq!(copy.local, "main");
         assert_eq!(copy.remote, "origin/main");
         assert_eq!(
             git.ahead_behind(&refs.directory, &copy.oid, &copy.remote_oid, &token)
                 .unwrap(),
             (1, 2)
         );
+    }
+
+    #[test]
+    fn typing_finds_the_branches_it_could_mean() {
+        let root = tempfile::tempdir().unwrap();
+        let clone = clone(root.path());
+        let git = service();
+        let token = CancellationToken::new();
+        for branch in ["fix/login", "fix/login-form", "topic/login", "Login"] {
+            test_fixture::git::git(&clone, &["branch", branch]);
+        }
+        test_fixture::git::git(
+            &clone,
+            &["worktree", "add", "-q", "../taken", "fix/login-form"],
+        );
+        let refs = git.worktree_refs(&clone, &token).unwrap();
+
+        // `main` and `fix/login-form` are checked out already.
+        assert_eq!(refs.checkouts_like("ma", 9), [""; 0]);
+        assert_eq!(
+            refs.checkouts_like("logi", 9),
+            ["Login", "fix/login", "topic/login"]
+        );
+        assert_eq!(refs.checkouts_like("logi", 1), ["Login"]);
+        // Only on the remote, by the name it gets here.
+        assert_eq!(refs.checkouts_like("the", 9), ["theirs"]);
+        assert_eq!(refs.checkouts_like("origin/th", 9), ["origin/theirs"]);
+        // Git tells names apart by case.
+        assert_eq!(refs.checkouts_like("login", 1), ["Login"]);
+        for whole in [
+            "fix/login",
+            "fix/login-form",
+            "theirs",
+            "origin/theirs",
+            " ",
+            "fxlg",
+        ] {
+            assert_eq!(refs.checkouts_like(whole, 9), [""; 0], "{whole:?}");
+        }
+
+        // Anything can be started from.
+        assert_eq!(refs.bases_like("mai", 9), ["main", "origin/main"]);
+        assert_eq!(
+            refs.bases_like("origin/", 9),
+            ["origin/main", "origin/theirs"]
+        );
+        // The remote's copy may be the better one.
+        assert_eq!(refs.bases_like("main", 9), ["origin/main"]);
     }
 
     #[test]

@@ -147,6 +147,8 @@ pub struct PullRequestDialog {
     pub(super) project_id: ProjectId,
     /// The worktree this draft was opened against, when it was opened from one.
     pub(super) worktree: Option<PathBuf>,
+    /// The branch checked out there when it was opened, or empty.
+    pub(super) branch: String,
     pub(super) base: String,
     pub(super) head: String,
     pub(super) title: String,
@@ -156,6 +158,8 @@ pub struct PullRequestDialog {
     pub(super) retry_confirmation: Option<bool>,
     /// The candidate this pull request is opened from, which becomes it.
     pub(super) candidate: Option<crate::candidates::CandidateId>,
+    /// Whether the person changed it, now or before it was put back.
+    pub(super) edited: bool,
 }
 
 impl PullRequestDialog {
@@ -226,6 +230,10 @@ pub(super) struct WindowView {
     pub(super) settings_search: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) acknowledged_merged_worktree_notices: BTreeMap<crate::model::WorktreeId, String>,
+    /// Whether the person saw here that the disk is almost full, since it
+    /// last had room.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) saw_disk_is_full: bool,
     /// Absent from a window saved before it had a workspace.
     #[serde(default, skip_serializing_if = "slots::Slots::is_empty")]
     pub(super) slots: slots::Slots,

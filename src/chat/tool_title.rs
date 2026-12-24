@@ -145,6 +145,12 @@ struct Fields<'a> {
     command: Option<Cow<'a, str>>,
     #[serde(borrow, deserialize_with = "text")]
     to: Option<Cow<'a, str>>,
+    #[serde(borrow, deserialize_with = "text")]
+    title: Option<Cow<'a, str>>,
+    #[serde(borrow, deserialize_with = "text")]
+    op: Option<Cow<'a, str>>,
+    #[serde(borrow, deserialize_with = "text")]
+    name: Option<Cow<'a, str>>,
     #[serde(deserialize_with = "lenient")]
     todos: Option<Vec<Todo>>,
     #[serde(borrow, deserialize_with = "lenient")]
@@ -655,10 +661,22 @@ impl Title {
                     .or_else(|| fields.command.as_deref().map(headline)),
             ),
             // Claude's, and Antigravity's of the same shape.
-            "AskUserQuestion" | "ask_question" => named(
-                verb("Asking", "Asked", "Tried to ask"),
-                fields.questions.as_deref().and_then(asked),
-            ),
+            "AskUserQuestion" | "ask_question" => {
+                match fields.questions.as_deref().and_then(asked) {
+                    Some(question) => {
+                        named(verb("Asking", "Asked", "Tried to ask"), Some(question))
+                    }
+                    // The call can be shown before what it asks has come.
+                    None => named(
+                        verb(
+                            "Asking a question",
+                            "Asked a question",
+                            "Tried to ask a question",
+                        ),
+                        None,
+                    ),
+                }
+            }
             // A plan the person kept in planning was still proposed; its
             // result says what they want changed.
             "ExitPlanMode" => named(
@@ -693,6 +711,76 @@ impl Title {
                 verb("Running a subagent", "Ran a subagent", "Ran a subagent"),
                 (!input.trim().is_empty()).then(|| quoted(headline(input))),
             ),
+            // Oh My Pi's. A list it only looked at is one it kept too.
+            "todo" => named(
+                verb(
+                    "Updating the plan",
+                    "Updated the plan",
+                    "Tried to update the plan",
+                ),
+                None,
+            ),
+            "eval" => named(
+                verb("Running code", "Ran code", "Tried to run code"),
+                owned(&fields.title).map(quoted),
+            ),
+            "write" if fields.path.is_some() => {
+                file(verb("Writing", "Wrote", "Tried to write"), &fields.path)
+            }
+            "hub" => {
+                let process = owned(&fields.name);
+                match (fields.op.as_deref().unwrap_or_default(), &process) {
+                    ("wait", None) => named(
+                        verb(
+                            "Waiting for background work",
+                            "Waited for background work",
+                            "Tried to wait for background work",
+                        ),
+                        None,
+                    ),
+                    ("wait", _) => named(
+                        verb("Waiting for", "Waited for", "Tried to wait for"),
+                        process,
+                    ),
+                    ("logs", Some(_)) => named(
+                        verb(
+                            "Reading the output of",
+                            "Read the output of",
+                            "Tried to read the output of",
+                        ),
+                        process,
+                    ),
+                    ("start", Some(_)) => {
+                        named(verb("Starting", "Started", "Tried to start"), process)
+                    }
+                    ("restart", Some(_)) => {
+                        named(verb("Restarting", "Restarted", "Tried to restart"), process)
+                    }
+                    ("stop", Some(_)) => {
+                        named(verb("Stopping", "Stopped", "Tried to stop"), process)
+                    }
+                    ("send", Some(_)) => named(
+                        verb("Typing into", "Typed into", "Tried to type into"),
+                        process,
+                    ),
+                    ("cancel", _) => named(
+                        verb(
+                            "Stopping background work",
+                            "Stopped background work",
+                            "Tried to stop background work",
+                        ),
+                        None,
+                    ),
+                    _ => named(
+                        verb(
+                            "Checking background work",
+                            "Checked background work",
+                            "Tried to check background work",
+                        ),
+                        None,
+                    ),
+                }
+            }
             // Any other tool is named, made readable, and its preview offers
             // the one short target its input names.
             _ => Title {
@@ -762,6 +850,41 @@ mod tests {
 
     fn row(name: &str, input: serde_json::Value, status: ToolStatus) -> String {
         Title::of(name, &input.to_string(), status).line()
+    }
+
+    #[test]
+    fn oh_my_pi_tools_say_what_they_did() {
+        let done = ToolStatus::Succeeded;
+        for (name, input, expected) in [
+            (
+                "todo",
+                json!({"op":"done","task":"Parse"}),
+                "Updated the plan",
+            ),
+            (
+                "eval",
+                json!({"code":"1+1","title":"Sum"}),
+                "Ran code “Sum”",
+            ),
+            (
+                "write",
+                json!({"path":"src/a.rs","content":""}),
+                "Wrote src/a.rs",
+            ),
+            (
+                "hub",
+                json!({"op":"wait","ids":["bg_1"]}),
+                "Waited for background work",
+            ),
+            (
+                "hub",
+                json!({"op":"logs","name":"server"}),
+                "Read the output of server",
+            ),
+            ("hub", json!({"op":"jobs"}), "Checked background work"),
+        ] {
+            assert_eq!(row(name, input, done), expected);
+        }
     }
 
     /// Each documented tool's row says what was done, never "Called" and
@@ -885,6 +1008,7 @@ mod tests {
                     {"question":"How far back?","options":[]}]}),
                 "Asked “Where should I get them from?” (+2 more)",
             ),
+            ("ask_question", json!({}), "Asked a question"),
             (
                 "ExitPlanMode",
                 json!({"plan":"# Plan\n…"}),
@@ -1157,7 +1281,7 @@ mod tests {
         );
         assert_eq!(
             row("AskUserQuestion", json!({"questions":"Which one?"}), done),
-            "Asked"
+            "Asked a question"
         );
         assert_eq!(
             row("Skill", json!({"skill":"tab\tescaped","args":null}), done),

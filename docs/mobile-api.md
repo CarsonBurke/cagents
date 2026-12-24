@@ -641,7 +641,17 @@ its `kind` (`approval`, `question` or `consent`, as for a pending request)
 and `summary`: plain text without line breaks, at most 160 characters, cut
 with an ellipsis. It is the question asked, with `(+N more)` when there are
 others, the tool and what it acts on (`Bash: cargo test`,
-`Edit src/invoice.rs`), or a plan's first line. Show it where the person
+`Edit src/invoice.rs`), or a plan's first line. An approval's starts with
+what the call does, read from its input and never from the agent's account
+of it; a script shows its first line that does something, then an ellipsis.
+What it asks beyond that follows in brackets
+(`Run: rm -rf build (in /srv/other)`,
+`Write anywhere in / (changes 1 file now)`): `folder may differ` where only
+the folder a command runs in is unknown, `asks for more` where it takes
+more words. Where the call doesn't tell what it does, the agent's own words
+may follow, quoted (`Run a command, described as “npm test” (asks for
+more)`). Give an approval's `summary` the lines it needs, since its end says
+what else is asked. Show it where the person
 decides what to open first; the conversation's `requests` carry the whole
 request. A terminal agent has none.
 
@@ -678,10 +688,12 @@ down:
   one that also stops the agent's turn. An approval without both offers
   neither. Only an approval the daemon reads from the call itself can show
   whole: a command Codex asks to run as written in the session's own
-  directory, a command Claude Code asks to run as written in its shell,
-  whose directory a previous `cd` may have changed, or a Claude Code tool
-  call whose single argument is text. What the agent wrote around it,
-  such as its reason, never makes a summary whole.
+  directory, a command Claude Code asks to run as written in its shell, or
+  a Claude Code tool call whose single argument is text. A subagent's
+  command, or one asked after a call that may have changed the shell's
+  directory, shows whole only when it starts by going to a directory it
+  names in full. What the agent wrote around it, such as its reason, never
+  makes a summary whole.
 - a question with one field and at most two short choices, none described
   further, offers each choice. Claude Code describes every choice of its
   questions, so they offer nothing.
@@ -1396,7 +1408,7 @@ choose for the agent, as the desktop's new conversation offers it:
 | Field | Meaning |
 | --- | --- |
 | `models` | The models it lists, as a conversation's catalog has them: `id`, `label`, and `reasoning`, the efforts the model takes. `default_reasoning` is the effort it uses when none is chosen. Absent while the computer doesn't know the list, which it learns as the provider runs; `model` is then the only one to offer beside the provider's default. |
-| `default_model` | The `id` in `models` of the one the provider uses when none is chosen. |
+| `default_model` | The `id` in `models` of the one the provider uses when none is chosen. Claude lists its own default as a model called `default`, and its settings can start it on another: this is then that one, or absent when `models` doesn't have it. |
 | `accounts` | The person's accounts with the provider, when it has more than one to choose from. Each has an `id`, a `label` (the name the person gave it, else the address it is signed in as), and, when known, its `plan` and an `allowance`: the `label` of the limit nearest to stopping it, `left_percent`, and `resets_at` in milliseconds. `limited` says it can't take work until a limit resets and `signed_out` that it needs signing in on the computer; the person may still choose either. |
 | `default_account` | The `id` in `accounts` of the one the agent runs and stays on when `session.start` names none: the one the person chose for the project. Absent when the computer picks one as the agent starts; it may then move a Claude or Codex agent to another between turns. |
 | `preferred_account` | When `default_account` is absent, the `id` in `accounts` of the one the computer picks while that account is signed in and has usage left: the person's default for the provider. Absent when they have none and the computer compares the accounts. |
@@ -1472,10 +1484,10 @@ its list, the `model` `work.options` offered, and `reasoning` an effort that
 model (or, without `model`, the provider's default model) is known to take
 or, with no list or model to check it against, the `reasoning`
 `work.options` offered; otherwise each is `bad_request`. These are checked
-against what the computer offers now, so a retry after a lost answer can be
-refused even though the earlier request started its agent: after such a
-refusal, look for the agent in `sessions` before starting again with a new
-key.
+against what the computer offers now. A retry after a lost answer is not
+checked again if the earlier request started its agent, but an older cagents
+can still refuse it: after such a refusal, look for the agent in `sessions`
+before starting again with a new key.
 `idempotency_key` is a random UUID the phone chooses for this start:
 repeating the request with the same key and parameters answers with the
 agent it started rather than starting another. The same key with other

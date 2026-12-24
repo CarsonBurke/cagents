@@ -135,7 +135,7 @@ impl Runtime {
     pub(in crate::app) fn named_in_draft(&mut self) {
         self.completion = completion::State::default();
         self.revision = self.revision.wrapping_add(1);
-        self.end_history_walk();
+        self.adopt_recalled_prompt();
         // The caret moved with the name, onto or off an image's reference.
         self.follow_caret_reference();
     }
@@ -186,7 +186,7 @@ impl Runtime {
                 self.revision = self.revision.wrapping_add(1);
                 let previous_typing = self.completion_typing.take();
                 let typed = matches!(edit, text_editor::Edit::Insert(_));
-                self.end_history_walk();
+                self.adopt_recalled_prompt();
                 // An edit takes an image's reference whole or not at all.
                 // Undo returns to the cursor as the edit found it once whole,
                 // not to the reference a Backspace beside it selects.
@@ -535,6 +535,7 @@ impl Runtime {
         if !edited {
             self.mutate_attachment_draft(draft_input::Mutation::Attachments);
         }
+        self.attachment_inserts.keep_moved(&cleanup.cancelled);
         self.cleanup_attachment_input(cleanup);
         if changed {
             self.sync_thumbnails();
@@ -549,7 +550,7 @@ impl Runtime {
         self.reconcile_references(inline, place);
         self.completion.restart(true);
         self.revision = self.revision.wrapping_add(1);
-        self.end_history_walk();
+        self.adopt_recalled_prompt();
         self.settle_restored_notice();
         self.aim_empty_draft();
         self.follow_caret_reference();
@@ -624,7 +625,7 @@ impl Runtime {
             std::time::Instant::now(),
         );
         self.reconcile_references(inline, TrayPlace::BesideReferences);
-        self.end_history_walk();
+        self.adopt_recalled_prompt();
         true
     }
 
@@ -662,7 +663,7 @@ impl Runtime {
             std::time::Instant::now(),
         );
         // Like any edit, it makes the message shown the draft.
-        self.end_history_walk();
+        self.adopt_recalled_prompt();
         self.dismiss_suggestion();
         self.mutate_attachment_draft(draft_input::Mutation::Attachments);
         self.completion.restart(true);
@@ -695,7 +696,7 @@ impl Runtime {
                 std::time::Instant::now(),
             );
             // Like any edit, it makes the message shown the draft.
-            self.end_history_walk();
+            self.adopt_recalled_prompt();
             self.forget_unused_reference_counts();
         }
         self.mutate_attachment_draft(draft_input::Mutation::Attachments);
@@ -1790,8 +1791,8 @@ impl Runtime {
     }
 
     /// The composer's text and attachments, after `queued`, the messages on
-    /// their way the provider has not taken yet, and the held follow-ups,
-    /// each part on its own line, every attachment once.
+    /// their way the provider has not taken yet, the held follow-ups and the
+    /// drafts set aside, each part on its own line, every attachment once.
     pub(super) fn unsent_with_held(&self, queued: Option<&Queued>) -> (String, Vec<Attachment>) {
         self.unsent_with(queued, commands::Leaving::Chat, |_| true)
     }
@@ -1827,6 +1828,12 @@ impl Runtime {
                 followups
                     .iter()
                     .map(|(text, attachments)| (text.as_str(), attachments.as_slice())),
+            )
+            .chain(
+                self.history
+                    .set_aside()
+                    .iter()
+                    .map(|draft| (draft.text.as_str(), draft.attachments.as_slice())),
             );
         let draft = self.unsent_text();
         let mut text = String::new();
@@ -1905,12 +1912,15 @@ impl Runtime {
             self.end_colour_waits();
             self.selection_document.get_mut().retarget();
             self.file_suggestions.clear();
+            self.attachment_inserts.keep_reopened();
             self.mutate_attachment_draft(draft_input::Mutation::Replace(target.into()));
             if self.draft_permission.pending.is_some() {
                 // A failed first send can restore this recipe under the new
                 // target. The old target's worker cannot answer it.
                 self.draft_permission = DraftPermissionPreview::default();
             }
+            // The same goes for the model its settings name.
+            self.configured_model.retarget();
             self.target = target;
         }
     }
@@ -1981,6 +1991,8 @@ impl Runtime {
         let mut runtime = Self {
             preparation: preparation::State::default(),
             draft_permission: DraftPermissionPreview::default(),
+            configured_model: ConfiguredModel::default(),
+            project_trust: None,
             draft_plan: None,
             draft_model_chosen: false,
             draft_mode_chosen: false,
@@ -2007,6 +2019,7 @@ impl Runtime {
             limit_wait: Default::default(),
             limit_ways: Default::default(),
             continuing: Default::default(),
+            cut_off: Default::default(),
             limit_refresh_pending: false,
             visible_limit_episode: None,
             sign_in_check: None,
@@ -2074,6 +2087,7 @@ impl Runtime {
             presentation_revision: 0,
             presentation_evicted: false,
             last_presented_tail: None,
+            last_presented_start: None,
             preview_request: None,
             preview_gallery: Vec::new(),
             syntax_theme,
@@ -2225,6 +2239,7 @@ impl Runtime {
         self.kept_children.clear();
         self.presentation_evicted = false;
         self.last_presented_tail = None;
+        self.last_presented_start = None;
         self.turns = Revised::default();
         self.settled_folds.clear();
         self.reports.clear();
@@ -2510,6 +2525,13 @@ impl Runtime {
         if let Some(recipe) = queued.device_draft_recipe.take() {
             queued.draft.launch.recipe = recipe;
         }
+        // The effort the start put in the launch is the draft's to change.
+        if queued.draft.launch.provider == Provider::Claude
+            && self.draft_model_chosen
+            && queued.chosen.0.is_none()
+        {
+            super::draft_start::set_launch_effort(&mut queued.draft.launch.recipe, None);
+        }
         Some(queued.draft)
     }
     /// A conversation that has not started, showing `snapshot` until it does.
@@ -2573,8 +2595,9 @@ impl Runtime {
                 .is_some()
     }
 
+    /// The requests on screen that an answer can still reach.
     pub(in crate::app) fn snapshot_requests(&self) -> &[crate::chat::Request] {
-        &self.snapshot.requests
+        self.snapshot.open_requests()
     }
 
     pub(in crate::app) fn is_read_only_or_stopped(&self) -> bool {

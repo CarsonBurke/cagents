@@ -165,6 +165,7 @@ use commands::ChosenModel;
 mod completion;
 mod composer_history;
 mod composer_note;
+mod configured_model;
 mod coordination;
 #[cfg(test)]
 mod diagnostic_chronology_tests;
@@ -173,12 +174,14 @@ mod draft_permissions;
 mod pull_request_labels;
 #[cfg(test)]
 mod test_helpers;
+use configured_model::ConfiguredModel;
 pub use draft_permissions::DraftPermissionReading;
 use draft_permissions::*;
 use pull_request_labels::LabelSources;
 #[cfg(test)]
 pub(super) use test_helpers::*;
 mod continue_on;
+mod cut_off;
 mod disclosure;
 mod edits;
 mod failed_reply;
@@ -213,6 +216,7 @@ pub(in crate::app) use pending_admission::same_conversation;
 mod permissions;
 mod plan_changes;
 mod preparation;
+mod project_trust;
 mod prompt;
 mod prose;
 #[cfg(test)]
@@ -596,6 +600,8 @@ pub(super) struct ProjectionInputs {
     channel_title: Option<String>,
     scope: Option<std::path::PathBuf>,
     activity: Option<crate::agent::Activity>,
+    /// What the pane's agent is doing, which also follows its connection.
+    standing: Option<(Provider, crate::agent::standing::Standing)>,
     attention: sidebar::AttentionSummary,
     decisions: sidebar::DecisionSummary,
     /// The revision of what panes' agents will run by themselves and left
@@ -638,6 +644,7 @@ impl ProjectionInputs {
                     .cloned()
             }),
             activity: card.and_then(|card| app.sidebar_state.card_activity(card)),
+            standing: scope.card(app).and_then(|state| app.card_agent(state)),
             attention: card.map_or_else(Default::default, |card| {
                 app.sidebar_state.card_attention(card)
             }),
@@ -1202,6 +1209,10 @@ pub(super) struct State {
     /// workspace snapshot saves this stash across a restart.
     drafts: HashMap<CardId, String>,
     draft_attachments: HashMap<CardId, Vec<Attachment>>,
+    /// Attachments a device didn't receive, of cards whose chat runtime has
+    /// been dropped, until the next one opens. They last as long as the
+    /// window: what they were made from is on this computer.
+    unsent_attachments: HashMap<CardId, attachment_inserts::Unsent>,
     recovered_draft_selections: HashMap<CardId, pending_admission::RecoveredDraftSelection>,
     restored_draft_queues: HashMap<CardId, RestoredWaiting>,
     /// The model and effort of drafts whose runtime has been dropped, and what
@@ -1338,6 +1349,7 @@ impl Default for State {
             hidden_returns: HashSet::new(),
             drafts: HashMap::new(),
             draft_attachments: HashMap::new(),
+            unsent_attachments: HashMap::new(),
             recovered_draft_selections: HashMap::new(),
             restored_draft_queues: HashMap::new(),
             draft_models: HashMap::new(),
@@ -1439,6 +1451,7 @@ impl State {
             waiting,
             restored_queues,
             restored_draft_queues,
+            unsent_attachments,
             confirmed_losses,
             parked,
             fresh_offers,
@@ -1519,6 +1532,7 @@ impl State {
         waiting.remove(&card);
         restored_queues.remove(&card);
         restored_draft_queues.remove(&card);
+        unsent_attachments.remove(&card);
         confirmed_losses.remove(&card);
         parked.remove(&card);
         fresh_offers.remove(&card);
@@ -2378,12 +2392,17 @@ impl<'c> turn::Presented<'c> for Grouping<'c> {
         // while the plan card shows the list, so the turns keep a record of
         // a plan put away. A call that failed or was refused changed
         // nothing, so it keeps its row to say so.
+        let writes = |name: &str| match self.provider {
+            Provider::Claude => matches!(name, "TodoWrite" | "TaskCreate" | "TaskUpdate"),
+            // Oh My Pi's is kept the same way.
+            Provider::Omp => name == "todo",
+            _ => false,
+        };
         self.plan_pinned
-            && self.provider == Provider::Claude
             && matches!(
                 &item.content,
                 ItemContent::Tool { name, status, .. }
-                    if matches!(name.as_str(), "TodoWrite" | "TaskCreate" | "TaskUpdate")
+                    if writes(name)
                         && !matches!(status, chat::ToolStatus::Failed | chat::ToolStatus::Denied)
             )
     }
@@ -4252,6 +4271,10 @@ pub(super) struct Runtime {
     draft_plan: Option<u64>,
     /// The permission mode this draft's launch recipe previews.
     draft_permission: DraftPermissionPreview,
+    /// The model the provider's settings start this draft on.
+    configured_model: ConfiguredModel,
+    /// The project this draft asks to trust before its first message is sent.
+    project_trust: Option<project_trust::Question>,
     /// A chosen or restored model/effort makes even an empty draft worth keeping.
     draft_model_chosen: bool,
     /// Whether the person picked this draft's permission mode, rather than
@@ -4306,6 +4329,9 @@ pub(super) struct Runtime {
     /// Whether the person was having the conversation continue on another
     /// account when the pane was last drawn, which sends nothing again.
     continuing: std::cell::Cell<bool>,
+    /// How the chat was cut off, by the daemon's word when the pane was last
+    /// drawn, until it goes on or the person says it is done.
+    cut_off: std::cell::RefCell<Option<cut_off::CutOff>>,
     pub(super) limit_refresh_pending: bool,
     visible_limit_episode: Option<failure::LimitEpisode>,
     sign_in_check: Option<auth_recovery::Check>,
@@ -4445,6 +4471,11 @@ pub(super) struct Runtime {
     /// Small tail identity survives body eviction so rehydrating an unchanged
     /// publication does not invent an unread message while scrolled back.
     last_presented_tail: Option<(String, ChangeToken)>,
+    /// The first row of the window last presented, and how many items stood
+    /// after that window ([`view::later_history`]). More of them mean new
+    /// activity only while the window starts at the same row: one that moved
+    /// back has more after it in a chat where nothing happened.
+    last_presented_start: Option<(String, u64)>,
     /// Only the latest explicitly requested preview is retained outside recency.
     preview_request: Option<RowTarget>,
     /// The rest of the requested preview's gallery, read with it so a tile

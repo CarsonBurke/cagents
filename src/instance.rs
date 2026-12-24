@@ -428,6 +428,32 @@ pub fn is_daemon_still_starting(error: &(dyn std::error::Error + 'static)) -> bo
     caused_by::<DaemonStillStarting>(error)
 }
 
+/// Whether `error` is a daemon that ended while it started, on a disk with no
+/// room for what it writes then. Nobody hears its own reason: it has no window
+/// or terminal to say it in.
+#[cfg(feature = "ui")]
+pub fn daemon_had_no_disk_space(error: &(dyn std::error::Error + 'static)) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    /// What a new daemon writes takes more than this.
+    const NEEDED_BYTES: u64 = 1024 * 1024;
+    let mut current = Some(error);
+    let ended = loop {
+        let Some(error) = current else { break false };
+        if matches!(
+            error.downcast_ref(),
+            Some(crate::terminal::HostedTerminalStartError::HostExited { .. })
+        ) {
+            break true;
+        }
+        current = error.source();
+    };
+    ended
+        && project_dirs()
+            .and_then(|dirs| std::ffi::CString::new(dirs.data_dir().as_os_str().as_bytes()).ok())
+            .and_then(|path| crate::device_stats::block_counts(&path))
+            .is_some_and(|(unit, _, _, available)| available.saturating_mul(unit) < NEEDED_BYTES)
+}
+
 fn caused_by<T: std::error::Error + 'static>(error: &(dyn std::error::Error + 'static)) -> bool {
     let mut current = Some(error);
     while let Some(error) = current {
@@ -2124,6 +2150,8 @@ impl ApplicationLease {
 pub struct UiActivation {
     pub token: Option<String>,
     pub session: Option<crate::model::TerminalId>,
+    /// A clicked notice of the device this window works with.
+    pub notice: Option<uuid::Uuid>,
     pub update: Option<UiUpdateRequest>,
 }
 
@@ -2285,26 +2313,38 @@ fn activate_window_session_in(
     token: Option<&str>,
 ) -> io::Result<bool> {
     validate_window_slot(slot)?;
-    require_owned_runtime_directory(runtime)?;
-    let mut stream = match connect_activation_socket(&runtime.join(slot_socket_name(slot))) {
-        Ok(stream) => stream,
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-            ) =>
-        {
-            return Ok(false);
-        }
-        Err(error) => return Err(error),
-    };
-    stream.set_write_timeout(Some(ACTIVATION_IO_TIMEOUT))?;
-    stream.set_read_timeout(Some(ACTIVATION_IO_TIMEOUT))?;
-    match token.filter(|token| valid_activation_token(token)) {
-        Some(token) => writeln!(stream, "session {session} {token}")?,
-        None => writeln!(stream, "session {session}")?,
-    }
-    Ok(read_capped_line(&stream)? == "ok")
+    request_activation(
+        runtime,
+        slot_socket_name(slot),
+        &format!("session {session}"),
+        token,
+    )
+}
+
+/// Asks a device's window to open what one of the device's notices is about.
+/// Only that window can: the notice names nothing on this computer. `false`
+/// when it has closed.
+pub fn activate_window_notice(
+    slot: &str,
+    notice: uuid::Uuid,
+    token: Option<&str>,
+) -> io::Result<bool> {
+    activate_window_notice_in(&runtime_directory()?, slot, notice, token)
+}
+
+fn activate_window_notice_in(
+    runtime: &Path,
+    slot: &str,
+    notice: uuid::Uuid,
+    token: Option<&str>,
+) -> io::Result<bool> {
+    validate_window_slot(slot)?;
+    request_activation(
+        runtime,
+        slot_socket_name(slot),
+        &format!("notice {notice}"),
+        token,
+    )
 }
 
 pub fn activate_destination(
@@ -2497,6 +2537,17 @@ fn activate_socket_with_token(
     socket: String,
     token: Option<&str>,
 ) -> io::Result<bool> {
+    request_activation(runtime_directory, socket, "activate", token)
+}
+
+/// Sends one activation line and waits for the window to take it. `false`
+/// when no window is listening.
+fn request_activation(
+    runtime_directory: &Path,
+    socket: String,
+    request: &str,
+    token: Option<&str>,
+) -> io::Result<bool> {
     require_owned_runtime_directory(runtime_directory)?;
     let socket_path = runtime_directory.join(socket);
     let mut stream = match connect_activation_socket(&socket_path) {
@@ -2513,15 +2564,10 @@ fn activate_socket_with_token(
     };
     stream.set_write_timeout(Some(ACTIVATION_IO_TIMEOUT))?;
     stream.set_read_timeout(Some(ACTIVATION_IO_TIMEOUT))?;
-    let token = token.filter(|token| valid_activation_token(token));
-    writeln!(
-        stream,
-        "{}",
-        match token {
-            Some(token) => format!("activate {token}"),
-            None => "activate".to_owned(),
-        }
-    )?;
+    match token.filter(|token| valid_activation_token(token)) {
+        Some(token) => writeln!(stream, "{request} {token}")?,
+        None => writeln!(stream, "{request}")?,
+    }
     Ok(read_capped_line(&stream)? == "ok")
 }
 
@@ -2653,6 +2699,7 @@ fn serve_activation_socket(listener: UnixListener, events: async_channel::Sender
                     .send_blocking(UiActivation {
                         token,
                         session: None,
+                        notice: None,
                         update: None,
                     })
                     .is_err()
@@ -2667,6 +2714,22 @@ fn serve_activation_socket(listener: UnixListener, events: async_channel::Sender
                     .send_blocking(UiActivation {
                         token,
                         session: Some(session),
+                        notice: None,
+                        update: None,
+                    })
+                    .is_err()
+                {
+                    let _ = writeln!(&stream, "error: window is no longer accepting activations");
+                    break;
+                }
+                let _ = writeln!(&stream, "ok");
+            }
+            Ok(ActivationRequest::Notice(notice, token)) => {
+                if events
+                    .send_blocking(UiActivation {
+                        token,
+                        session: None,
+                        notice: Some(notice),
                         update: None,
                     })
                     .is_err()
@@ -2682,6 +2745,7 @@ fn serve_activation_socket(listener: UnixListener, events: async_channel::Sender
                     .send_blocking(UiActivation {
                         token: None,
                         session: None,
+                        notice: None,
                         update: Some(UiUpdateRequest { action, response }),
                     })
                     .is_err()
@@ -2720,6 +2784,7 @@ fn recheck_cutover_ready(
                 .try_send(UiActivation {
                     token: None,
                     session: None,
+                    notice: None,
                     update: Some(UiUpdateRequest {
                         action: UiUpdateAction::Recheck(job),
                         response,
@@ -2851,6 +2916,7 @@ fn wait_for_cutover_window(
 enum ActivationRequest {
     Activate(Option<String>),
     Session(crate::model::TerminalId, Option<String>),
+    Notice(uuid::Uuid, Option<String>),
     Shutdown,
     UpdateReady,
     Update(UiUpdateAction),
@@ -2880,6 +2946,26 @@ fn read_capped_line(stream: &UnixStream) -> io::Result<String> {
     Ok(line)
 }
 
+/// What an activation names, and the token that lets its window come forward.
+#[cfg(feature = "ui")]
+fn activation_identity<T>(identity: &str) -> io::Result<(T, Option<String>)>
+where
+    T: std::str::FromStr<Err: Into<Box<dyn std::error::Error + Send + Sync>>>,
+{
+    let (id, token) = identity
+        .split_once(' ')
+        .map_or((identity, None), |(id, token)| (id, Some(token)));
+    if token.is_some_and(|token| !valid_activation_token(token)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid activation token",
+        ));
+    }
+    id.parse()
+        .map(|id| (id, token.map(str::to_owned)))
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
 #[cfg(feature = "ui")]
 fn parse_activation_request(line: &str) -> io::Result<ActivationRequest> {
     match line.split_once(' ') {
@@ -2893,20 +2979,10 @@ fn parse_activation_request(line: &str) -> io::Result<ActivationRequest> {
         None if line == "update-prepare" => Ok(ActivationRequest::Update(UiUpdateAction::Prepare)),
         None if line == "update-cancel" => Ok(ActivationRequest::Update(UiUpdateAction::Cancel)),
         None if line == "update-commit" => Ok(ActivationRequest::Update(UiUpdateAction::Commit)),
-        Some(("session", identity)) => {
-            let (id, token) = identity
-                .split_once(' ')
-                .map_or((identity, None), |(id, token)| (id, Some(token)));
-            if token.is_some_and(|token| !valid_activation_token(token)) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid activation token",
-                ));
-            }
-            id.parse::<crate::model::TerminalId>()
-                .map(|id| ActivationRequest::Session(id, token.map(str::to_owned)))
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-        }
+        Some(("session", identity)) => activation_identity(identity)
+            .map(|(session, token)| ActivationRequest::Session(session, token)),
+        Some(("notice", identity)) => activation_identity(identity)
+            .map(|(notice, token)| ActivationRequest::Notice(notice, token)),
         Some(("activate", token)) if !token.is_empty() => {
             Ok(ActivationRequest::Activate(Some(token.to_owned())))
         }

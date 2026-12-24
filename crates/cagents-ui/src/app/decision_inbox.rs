@@ -673,7 +673,7 @@ impl Cagents {
                     let replace = latest_hydrated_snapshot.as_ref().is_none_or(|existing| {
                         resident.generation > existing.generation
                             || (resident.generation == existing.generation
-                                && resident.requests.len() > existing.requests.len())
+                                && resident.open_requests().len() > existing.open_requests().len())
                     });
                     if replace {
                         latest_hydrated_snapshot = Some(resident);
@@ -729,12 +729,9 @@ impl Cagents {
         let (status, _activity, _request_count) = if any_connected {
             if any_hydrated_visible {
                 let snapshot = latest_hydrated_snapshot?;
-                let leading = crate::chat::leading_request(&snapshot.requests)?;
-                (
-                    DecisionStatus::Pending,
-                    leading.wait(),
-                    snapshot.requests.len(),
-                )
+                let requests = snapshot.open_requests();
+                let leading = crate::chat::leading_request(requests)?;
+                (DecisionStatus::Pending, leading.wait(), requests.len())
             } else if let Some(activity) = hidden_activity {
                 (DecisionStatus::Pending, activity, 0)
             } else {
@@ -904,7 +901,7 @@ impl Cagents {
                         || runtime
                             .handle()
                             .and_then(|handle| handle.resident_snapshot_with_clock())
-                            .is_some_and(|(resident, _)| !resident.requests.is_empty())
+                            .is_some_and(|(resident, _)| !resident.open_requests().is_empty())
             )
     }
 
@@ -1529,6 +1526,33 @@ mod tests {
         assert!(app.decision_inbox_outdated_by(working, working_session));
     }
 
+    /// A question stays on the pane when its provider exits, and leads nobody
+    /// to it any more: no answer can reach it.
+    #[test]
+    fn a_question_whose_provider_exited_is_no_decision() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let (chat, target, session) = add_live_chat(&mut app, "asking");
+        show_chat(&mut app, chat, true);
+        let ask = sample_request(RequestKind::Approval, "first", "Run", "cargo test");
+        publish_requests(&mut app, chat, vec![ask]);
+        assert_eq!(app.sidebar_state.decisions().pending, 1);
+
+        let runtime = app.chat_runtime(target).unwrap();
+        let handle = runtime.handle().cloned().expect("live handle");
+        let mut next = (**runtime.snapshot_for_test()).clone();
+        next.generation = next.generation.saturating_add(1);
+        next.exited = true;
+        handle.publish_delta_snapshot_for_test(next);
+        handle.observe_activity_for_test(ActivityState::Unknown);
+        app.chat_runtime_mut(target).unwrap().refresh();
+        let (state, background) = handle.take_activity();
+        let activity = app.chat_runtime(target).unwrap().observed_activity(state);
+        app.observe_agent_status_for_card(chat, Some(activity), background);
+        app.sync_decision_inbox_for(chat, session);
+        assert_eq!(app.sidebar_state.decisions().pending, 0);
+        assert!(app.decision_queue().entries.is_empty());
+    }
+
     /// What is unread is left to the shortcuts and the palette: an answer, and
     /// news in another pane of a chat at work, leave the queue as it is.
     #[test]
@@ -1872,6 +1896,7 @@ mod tests {
                     unfinished: true,
                     at_ms: Some(1),
                     detail: None,
+                    restarted_at_ms: None,
                     pull_request: None,
                 },
             }],

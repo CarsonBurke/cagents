@@ -121,7 +121,10 @@ pub use cagents_os::process;
 pub mod project_catalog;
 pub mod project_location;
 pub mod project_sessions;
+pub mod project_trust;
 pub mod proposals;
+#[cfg(any(feature = "ui", feature = "host"))]
+pub mod pull_request_checkout;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod pull_request_signals;
 pub use cagents_os::recovery_authority;
@@ -162,6 +165,8 @@ pub mod work;
 pub mod worktree_cleanup;
 use cagents_os::worktree_protection;
 pub use cagents_repository::worktree_content;
+#[cfg(any(feature = "ui", feature = "host"))]
+pub mod worktree_creation;
 pub mod worktree_deletion;
 pub mod worktree_setup;
 pub use terminal::ipc as terminal_ipc;

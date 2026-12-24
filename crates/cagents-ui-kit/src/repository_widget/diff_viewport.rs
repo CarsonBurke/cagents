@@ -50,10 +50,24 @@ impl RepositoryRuntime {
                         && row < model.row_count(self.diff_mode))
                     .then_some(row);
                 }
-                // Against another old side, changes start and end elsewhere.
-                if previous.before != model.before
-                    && let Some(&start) = previous.change_starts(self.diff_mode).get(anchor.change)
+                let whitespace =
+                    previous.ignored_whitespace.is_some() != model.ignored_whitespace.is_some();
+                if whitespace
+                    && previous.is_empty()
+                    && (!self.reviews_pull_request() || self.diff_page_shown.get())
                 {
+                    // No row was on screen to keep.
+                    anchor = DiffViewportAnchor::FIRST_CHANGE;
+                    reveal = None;
+                } else if previous.before == model.before {
+                    if whitespace {
+                        anchor.change =
+                            corresponding_change(previous, anchor.change, model, self.diff_mode);
+                    }
+                } else if let Some(&start) =
+                    previous.change_starts(self.diff_mode).get(anchor.change)
+                {
+                    // Against another old side, changes start and end elsewhere.
                     let start = followed_row(previous, model, self.diff_mode, start);
                     anchor.change = model
                         .change_starts(self.diff_mode)
@@ -86,7 +100,10 @@ impl RepositoryRuntime {
         if let Some(mut anchor) = rebuilt {
             anchor.change = anchor.change.min(self.change_count().saturating_sub(1));
             self.apply_diff_viewport(anchor);
-            self.opened_diff_offset = rests.then_some(self.diff_viewport.offset);
+            // One that starts at its first change has just noted where that is.
+            if !anchor.first_change {
+                self.opened_diff_offset = rests.then_some(self.diff_viewport.offset);
+            }
         } else if restores_current && let Some(mut anchor) = self.pending_diff_anchor {
             anchor.change = anchor.change.min(self.change_count().saturating_sub(1));
             if !anchor.first_change {
@@ -388,6 +405,7 @@ impl RepositoryRuntime {
             pathspec,
             self.syntax_theme,
             self.editor_font,
+            self.diff_ignore_whitespace,
             plain_first,
             cancellation,
         )
@@ -564,8 +582,7 @@ impl RepositoryRuntime {
             document.disk_revision(),
             FileHistory {
                 history: std::mem::take(&mut document.history),
-                reload_undo: document.reload_undo,
-                recovered_edits: document.recovered_edits,
+                file_basis: document.file_basis.clone(),
                 line_layout: document.history_line_layout(),
             },
         );
@@ -584,6 +601,10 @@ impl RepositoryRuntime {
         let reopening = self.selected.as_ref().is_some_and(|file| file.path == path);
         if !reopening || self.committed_selection.is_some() {
             self.leave_place();
+        }
+        if !reopening {
+            // Coming back to the file is a fresh choice of what to compare.
+            self.kept_comparison = None;
         }
         // The file actions are the file's: another file's may have no More to
         // hold them, which would keep it open unseen until one does.
@@ -1416,6 +1437,15 @@ impl RepositoryRuntime {
         })
     }
 
+    /// Whether the rows on screen are still those of the comparison before
+    /// this one, whose line numbers may name other lines here.
+    pub(super) fn shows_earlier_rows(&self) -> bool {
+        !matches!(
+            self.diff_state(&self.diff_basis),
+            Some(DiffState::Ready(..))
+        ) && self.retained_diff().is_some_and(|kept| !kept.restyle)
+    }
+
     pub(super) fn displayed_diff_state(&self) -> Option<&DiffState> {
         let current = self.diff_state(&self.diff_basis);
         if matches!(current, Some(DiffState::Ready(..))) {
@@ -1696,7 +1726,11 @@ impl LeftLine {
     }
 
     fn texts(model: &DiffModel) -> u64 {
-        digest(&(&model.before, &model.after))
+        digest(&(
+            &model.before,
+            &model.after,
+            model.ignored_whitespace.is_some(),
+        ))
     }
 
     /// The number the line has in `text`, going by where most of the lines from

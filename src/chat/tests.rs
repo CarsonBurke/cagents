@@ -582,6 +582,36 @@ fn a_waiting_conversation_is_classified_by_its_requests() {
     assert_eq!(snapshot.activity(), ActivityState::Waiting);
 }
 
+/// Nothing waits on a question whose provider exited: it neither holds the
+/// conversation nor hides the usage limit that stopped it. It stays for its
+/// reader, who may have typed an answer.
+#[test]
+fn a_question_whose_provider_exited_holds_nothing() {
+    let mut snapshot = super::Snapshot {
+        requests: vec![super::Request {
+            kind: RequestKind::Question,
+            id: "question".into(),
+            title: String::new(),
+            description: String::new(),
+            fields: Vec::new(),
+            actions: Vec::new(),
+            subject: None,
+        }],
+        ..Default::default()
+    };
+    assert_eq!(snapshot.open_requests().len(), 1);
+    assert!(snapshot.turn_accepted());
+    assert!(snapshot.holds_work());
+    assert!(snapshot.work_hold().turn);
+
+    snapshot.exited = true;
+    assert!(snapshot.open_requests().is_empty());
+    assert!(!snapshot.turn_accepted());
+    assert!(!snapshot.holds_work());
+    assert!(!snapshot.work_hold().turn);
+    assert_eq!(snapshot.requests.len(), 1);
+}
+
 /// The request a session's line and notification describe is the one
 /// its activity names: the first of the highest rank, not merely the
 /// first, so a question asked before an approval doesn't read as one.

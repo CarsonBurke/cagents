@@ -933,9 +933,8 @@ scripts/native-evidence cli --device fixture-device project open '{fixture}/devi
 ```
 
 Choose the device from the window's device menu, then open the pull request
-from the project as above. A device window can't check one out yet, so
-**Check out pull request** is disabled and the pane says to run
-`gh pr checkout` on the device instead.
+from the project as above. **Check out pull request** makes its worktree in
+the device's home.
 
 ## A delayed automation pane open
 
@@ -1369,7 +1368,7 @@ If `fixture-rate-limits-audit` exists, the peer appends one line at the start
 of each stdio usage read.
 `fixture-signed-out` in an account home revokes its login: reads of the account
 say that it is signed out, and a turn fails with Codex's own words for it.
-Remove the file to sign it in again.
+`codex logout` writes it. Remove the file to sign the account in again.
 
 To make that switch meet a busy daemon, create `.cagents-fixture-hold-switch`
 in the fixture `HOME`. In a debug daemon whose `HOME` is inside a
@@ -1605,6 +1604,7 @@ does not sandbox the real executable's network access.
 | A pane Close the registry refuses and keeps the pane through | [`.cagents-fixture-refuse-close`](#a-refused-pane-close) |
 | A terminal that keeps its selection and Find results after a refused Clear scrollback | [`refuse-clear-scrollback`](#a-refused-scrollback-clear) |
 | Saved Claude terminals after a reboot, one of them cleared with `/clear` | [`tests/fixtures/cleared-terminal-recovery.py`](#saved-claude-terminals-after-a-reboot) |
+| Five agents and a terminal cut off by a power cut or a crash of the background service: at work, with a message queued, with a background command, finished, and waiting for an answer | [`tests/fixtures/reboot-scene.sh`](#a-computer-that-lost-power) |
 | A saved terminal whose conversation another terminal holds, after the daemon restarted | [A saved terminal another pane resumed](#a-saved-terminal-another-pane-resumed) |
 
 ### A refused pane close
@@ -1762,6 +1762,24 @@ scripts/native-evidence --task "$TASK" cli terminal write THIRD_TERMINAL_ID $'/c
 version 3, which confirms the conversation the command names, and **Retry**
 runs the command again from the beginning, as it does for the same option
 without `--resume`.
+
+### A computer that lost power
+
+[`tests/fixtures/reboot-scene.sh`](../tests/fixtures/reboot-scene.sh) starts
+five offline Claude agents and a terminal, types a draft, kills everything the
+fixture's daemon runs at once, makes each record name an earlier boot as
+[above](#saved-claude-terminals-after-a-reboot), and opens the window again. It
+shoots the workspace before and after and each chat after, and writes what
+`cagents agent list`, `agent status` and `resume --list` say to
+`logs/power-SIDE.txt` in the task. Its header lists the agents. Run it from a
+steps file:
+
+```sh
+CAGENTS_EVIDENCE_TASK=$task "$tool/tests/fixtures/reboot-scene.sh"
+```
+
+`reboot-scene.sh crash` leaves the boot as it is, so only the background
+service and what it ran died.
 
 ### A saved terminal another pane resumed
 
@@ -2343,7 +2361,8 @@ wrapper might. Each keeps its sessions in the fixture's `acp/agy` or
 can read which settings and prompts cagents sent. Muse starts signed in, with
 the fixture's `config/muse/auth.json`. While `acp/agy/signed-out` exists,
 `agy` answers every new or loaded session that sign-in is required, and the
-app's sign-in, `agy acp --login`, removes it:
+app's sign-in, `agy acp --login`, removes it and writes the sign-in file that
+**Resume chat** checks:
 
 ```sh
 evidence env touch '{fixture}/acp/agy/signed-out'
@@ -2655,6 +2674,22 @@ Use `rewritten-shots` to check how the offer handles Claude rewriting saved
 prompts. The CI conversation continues before Claude rewrites its stopped
 prompt. The Settings conversation only rewrites an older prompt. The offer
 should include Settings and omit CI.
+
+## A disk that is full or doesn't answer
+
+`tests/fixtures/storage-scene.sh [full|stalled|opening]` replaces a native-evidence
+session's daemon with one whose disk is full, or whose writes wait, for the
+fixture's own directory only. It sends, spawns and renames from the CLI and the
+window, makes a channel, then gives the disk back and looks again. Without a
+word it does both of these. `opening` instead ends the window and its daemon,
+opens cagents while the disk is full, and presses Retry once there is room.
+What each command answered, and how long it took, is in the
+task's `logs/storage-*.txt`.
+
+The disk is `tests/fixtures/storage-fault.c`, preloaded into the daemon, and
+with `opening` into the window too:
+write `full` or `stalled` to `$HOME/.cagents-fixture-storage` to change it while
+the session runs, and remove the file to give it back.
 
 ## A refused shared-view seed
 

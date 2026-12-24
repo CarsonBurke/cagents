@@ -2058,7 +2058,11 @@ impl State {
         let first = urgent.first()?;
         let mut members = crate::sidebar::ChannelMembers::default();
         for (index, session) in urgent.iter().enumerate() {
-            let state = crate::sidebar::ChannelMemberState::of(session.state, false);
+            let state = crate::sidebar::Evidence {
+                activity: Some(session.state),
+                ..Default::default()
+            }
+            .standing();
             let member = match session.provider {
                 Some(provider) => crate::sidebar::ChannelMember::Agent(provider, state),
                 None => crate::sidebar::ChannelMember::Terminal,

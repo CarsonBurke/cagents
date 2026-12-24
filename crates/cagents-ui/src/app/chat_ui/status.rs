@@ -209,7 +209,7 @@ impl Runtime {
 
     /// Whether the turn under way was told to stop. Not every provider says
     /// so itself, and none does before the Stop reaches it.
-    pub(super) fn stopping_turn(&self) -> bool {
+    pub(in crate::app) fn stopping_turn(&self) -> bool {
         self.snapshot.busy
             && (self.snapshot.stopping()
                 || self.commands.stopping()
@@ -422,6 +422,9 @@ impl State {
             (state.glyph(), state.look().label)
         } else if self.busy && self.stopping {
             (Some(Icon::AgentWorking), chat::TURN_STOPPING)
+        } else if self.busy && chat::is_trying_again(text.detail) {
+            // Whatever it was doing waits for this.
+            (Some(Icon::AgentWorking), text.detail)
         } else if self.busy && text.detail == chat::WAITING_ON_BACKGROUND_WORK {
             (
                 Some(Icon::AgentBackground),

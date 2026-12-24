@@ -173,6 +173,8 @@ pub struct ChangesDigest {
     pub unmeasured: usize,
     pub untracked: usize,
     pub untracked_omitted: bool,
+    /// Files the branch has changed in its commits, once they were read.
+    pub committed: usize,
     /// `None` when no conversation's edits were given to compare with.
     pub chat: Option<ChatShare>,
     /// The change a review opens on: the first this conversation made, else
@@ -204,6 +206,19 @@ impl ChangesDigest {
     /// "+1,912 −40", or empty where nothing was measured.
     pub fn lines(&self) -> String {
         lines_label(self.added, self.removed)
+    }
+
+    /// "3 files changed on this branch" where all of it is committed, as an
+    /// agent that commits its own work leaves it.
+    pub fn committed_note(&self) -> Option<String> {
+        match (self.files, self.committed) {
+            (0, 1) => Some("1 file changed on this branch".to_owned()),
+            (0, files @ 2..) => Some(format!(
+                "{} files changed on this branch",
+                grouped_count(files as u64)
+            )),
+            _ => None,
+        }
     }
 
     /// "2 files without line counts" for changed files Git measured no
@@ -244,7 +259,10 @@ impl ChangesDigest {
             spoken.push_str(", ");
             spoken.push_str(&lines);
         }
-        if let Some(note) = self.unmeasured_note() {
+        for note in [self.committed_note(), self.unmeasured_note()]
+            .into_iter()
+            .flatten()
+        {
             spoken.push_str(", ");
             spoken.push_str(&note);
         }
@@ -422,6 +440,10 @@ fn digest_of(
         unmeasured: totals.unmeasured,
         untracked: totals.untracked,
         untracked_omitted: totals.untracked_omitted,
+        committed: match &source.branch_changes {
+            BranchChanges::Ready(branch) if source.branch.is_some() => branch.rows.len(),
+            _ => 0,
+        },
         chat,
         first,
         next: next_step(source, totals),
@@ -543,6 +565,7 @@ pub fn changes_summary<'a, M: Clone + 'a>(
             details.push(note);
         }
     }
+    details.extend(digest.committed_note());
     if !details.is_empty() {
         lines.push(
             crate::ui_controls::FadeText::caption(details.join(" · "))
@@ -717,6 +740,45 @@ mod tests {
             Some("2 commits not pushed to origin/main"),
             "where the branch stands is said whatever is uncommitted"
         );
+    }
+
+    /// An agent that commits its own work leaves nothing uncommitted, and the
+    /// summary still says there is work to look at.
+    #[test]
+    fn a_clean_branch_says_what_it_has_committed() {
+        let mut snapshot = snapshot();
+        snapshot.status.entries.clear();
+        let mut source = SourceControlModel::ready(main_key(), &snapshot);
+        let digest = digest_of(&source, None).unwrap();
+        assert_eq!(digest.committed_note(), None);
+        assert_eq!(digest.spoken(), "No uncommitted changes");
+
+        let entries = ["a.rs", "b.rs"].map(|path| crate::repository::DiffEntry {
+            path: repo_path(path),
+            old_path: None,
+            kind: ChangeKind::Modified,
+            added_lines: Some(1),
+            removed_lines: Some(0),
+        });
+        source.branch_changes = BranchChanges::Ready(Arc::new(BranchChangesModel::new(
+            crate::repository::BranchComparison {
+                base_ref: ref_name("refs/heads/trunk"),
+                base_oid: oid_of(0x22),
+                head: oid_of(0x11),
+                merge_base: oid_of(0x22),
+                entries: entries.into(),
+            },
+        )));
+        let digest = digest_of(&source, None).unwrap();
+        assert_eq!(digest.headline(), "No uncommitted changes");
+        assert_eq!(
+            digest.spoken(),
+            "No uncommitted changes, 2 files changed on this branch"
+        );
+
+        source.branch = None;
+        let detached = digest_of(&source, None).unwrap();
+        assert_eq!(detached.committed_note(), None, "there is no branch");
     }
 
     /// An edit written through a link changed its target, so a change

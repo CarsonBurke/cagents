@@ -11,6 +11,7 @@ mod discard_recovery;
 mod files;
 mod history_mutations;
 mod index;
+mod stash;
 pub mod upstream;
 
 #[cfg(all(test, target_os = "linux"))]
@@ -32,7 +33,8 @@ pub use index::Index;
 use cagents::github::{GitHubAvailability, GitHubService};
 use cagents::repository::{
     CancellationToken, GitHubRead, ProcessExecutor, RepositoryError, RepositoryReply,
-    RepositoryRequest, RepositoryService, SnapshotRead, ValidationError, WorkingFiles,
+    RepositoryRequest, RepositoryService, SnapshotRead, StatusSnapshot, ValidationError,
+    WorkingFiles,
 };
 
 /// How many saved discards one answer lists, each with all its paths.
@@ -137,10 +139,12 @@ fn run<E: ProcessExecutor>(
             request,
             amend,
             amends,
-        } => RepositoryReply::Commit(history.commit_with_amend(
+            shown,
+        } => RepositoryReply::Commit(history.commit_shown(
             &request,
             amend,
             amends.as_ref(),
+            shown.as_ref(),
             cancellation,
         )?),
         RepositoryRequest::CommitMessage { worktree, oid } => {
@@ -159,9 +163,11 @@ fn run<E: ProcessExecutor>(
             worktree,
             kind,
             message,
+            shown,
         } => RepositoryReply::Mutation(history.continue_operation(
             &worktree,
             kind,
+            shown.as_ref(),
             message.as_deref(),
             cancellation,
         )?),
@@ -184,6 +190,18 @@ fn run<E: ProcessExecutor>(
             how,
             cancellation,
         )?),
+        RepositoryRequest::Stashes { worktree } => {
+            RepositoryReply::Stashes(stash::Stashes::new(service, &worktree).list(cancellation)?)
+        }
+        RepositoryRequest::Stash { worktree, message } => RepositoryReply::Mutation(
+            stash::Stashes::new(service, &worktree).push(&message, cancellation)?,
+        ),
+        RepositoryRequest::RestoreStash { worktree, stash } => RepositoryReply::Mutation(
+            stash::Stashes::new(service, &worktree).restore(&stash, cancellation)?,
+        ),
+        RepositoryRequest::DropStash { worktree, stash } => RepositoryReply::Mutation(
+            stash::Stashes::new(service, &worktree).drop(&stash, cancellation)?,
+        ),
         RepositoryRequest::GitHub {
             worktree,
             revalidate,
@@ -196,6 +214,9 @@ fn run<E: ProcessExecutor>(
             &branches,
             cancellation,
         )),
+        RepositoryRequest::Statuses { checkouts, .. } => {
+            RepositoryReply::Statuses(read_statuses(service, &checkouts, cancellation))
+        }
         RepositoryRequest::FileInventory { worktree, previous } => RepositoryReply::FileInventory(
             service.file_inventory(&worktree, previous, cancellation)?,
         ),
@@ -231,6 +252,40 @@ fn run<E: ProcessExecutor>(
         RepositoryRequest::PushPreview { request, commit } => {
             RepositoryReply::PushPreview(service.push_preview(&request, &commit, cancellation)?)
         }
+    })
+}
+
+/// How many checkouts [`read_statuses`] reads at once.
+const STATUS_READERS: usize = 4;
+
+/// [`RepositoryRequest::Statuses`]. A checkout that can't be read is left
+/// out, so it doesn't keep the others from being shown.
+fn read_statuses<E: ProcessExecutor>(
+    service: &RepositoryService<E>,
+    checkouts: &[std::path::PathBuf],
+    cancellation: &CancellationToken,
+) -> Vec<(std::path::PathBuf, StatusSnapshot)> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let read = || {
+        let mut statuses = Vec::new();
+        while let Some(checkout) =
+            checkouts.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        {
+            if let Ok(mut status) = service.status_with_untracked(checkout, false, cancellation) {
+                status.entries = Vec::new();
+                statuses.push((checkout.clone(), status));
+            }
+        }
+        statuses
+    };
+    std::thread::scope(|scope| {
+        let readers = (0..STATUS_READERS.min(checkouts.len()))
+            .map(|_| scope.spawn(read))
+            .collect::<Vec<_>>();
+        readers
+            .into_iter()
+            .flat_map(|reader| reader.join().unwrap_or_default())
+            .collect()
     })
 }
 

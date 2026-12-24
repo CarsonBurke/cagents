@@ -23,6 +23,19 @@ pub(super) fn is_enter_press(event: &keyboard::Event) -> bool {
     )
 }
 
+/// A Space with nothing held beside it, which presses the focused control
+/// where no field takes it as typing.
+pub(super) fn is_space_press(event: &keyboard::Event) -> bool {
+    matches!(
+        event,
+        keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character(key),
+            modifiers,
+            ..
+        } if key.as_str() == " " && modifiers.is_empty()
+    )
+}
+
 pub(super) fn is_save_press(event: &keyboard::Event) -> bool {
     matches!(
         event,
@@ -212,6 +225,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::SettingsSearchChanged(_)
         | Message::SelectConflictLayout(_)
         | Message::SettingsChanged { .. }
+        | Message::TrustProject { .. }
         | Message::SettingsDraftChanged { .. }
         | Message::ResetSettings
         | Message::DismissStatus => true,
@@ -333,6 +347,8 @@ pub(super) fn background_poll(message: &Message) -> bool {
             // Starts a background read of the Changes panel and nothing
             // else; the read's answer is projected when it lands.
             | Message::RefreshUi(refresh_ui::Action::SourceReload(_))
+            // What a conversation set going, which only its inspector shows.
+            | Message::ChatActivity(_)
             // Relabels chats' links, which every update ends by doing.
             | Message::RefreshUi(refresh_ui::Action::LabelsLapsed)
             // Other devices' registries, which nothing the window shows
@@ -378,6 +394,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::WorktreeDestinationChanged(_)
                 | Message::ToggleWorktreeAdvanced
                 | Message::UseWorktreeBase(_)
+                | Message::PickWorktreeBranch(..)
                 | Message::DeclineWorktreeIssue
                 | Message::RetryWorktreeIssue
                 | Message::ToggleWorktreeSetupSkip
@@ -401,6 +418,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::SettingsSearchChanged(_)
                 | Message::SelectConflictLayout(_)
                 | Message::SettingsChanged { .. }
+                | Message::TrustProject { .. }
                 | Message::SettingsDraftChanged { .. }
                 | Message::ResetSettings
                 | Message::ConfirmResetSettings
@@ -576,6 +594,7 @@ pub(super) fn completion_navigates(message: &Message) -> bool {
         message,
         Message::PullRequestCheckoutReady { .. }
             | Message::AgentAsked { .. }
+            | Message::LinesAsked { .. }
             | Message::RepositoryLoaded {
                 open_cards: true,
                 result: Ok(_),

@@ -97,7 +97,7 @@ pub(super) fn execute_with_context(
             (json!({"automations": entries}), human)
         }
         Response::Automation(automation) => {
-            let human = format!(
+            let mut human = format!(
                 "{}\t{}\trevision {}\n{}",
                 automation.id,
                 if automation.enabled {
@@ -108,6 +108,14 @@ pub(super) fn execute_with_context(
                 automation.revision,
                 automation.definition.name
             );
+            if let Some(why) = automation
+                .paused_because
+                .as_ref()
+                .or(automation.blocked.as_ref())
+            {
+                human.push('\n');
+                human.push_str(why);
+            }
             (json!({"automation": automation}), human)
         }
         Response::Firing(firing) => {
@@ -268,6 +276,23 @@ fn audit_human(page: &cagents::automations::LifecyclePage, again: &str, now_ms: 
     human
 }
 
+/// Whether an automation runs, and what keeps it or its run from going on.
+fn status_human(entry: &cagents::automations::Summary) -> String {
+    if let Some(why) = &entry.paused_because {
+        format!("Paused: {why}")
+    } else if let Some(why) = &entry.blocked {
+        format!("Blocked: {why}")
+    } else if !entry.enabled {
+        "Paused".into()
+    } else if let Some(why) = &entry.waiting {
+        format!("Enabled · {why}")
+    } else if entry.last_state == Some(cagents::automations::FiringState::Waiting) {
+        "Enabled · Waiting for input".into()
+    } else {
+        "Enabled".into()
+    }
+}
+
 /// `entries`, then, where they fill the `page` that `again` asked for, how
 /// to list those after them.
 fn list_human(entries: &[cagents::automations::Summary], again: &str, page: usize) -> String {
@@ -280,13 +305,7 @@ fn list_human(entries: &[cagents::automations::Summary], again: &str, page: usiz
                     entry.id.to_string(),
                     entry.name.clone(),
                     entry.provider.executable().into(),
-                    if let Some(reason) = &entry.blocked {
-                        format!("Blocked: {reason}")
-                    } else if entry.enabled {
-                        "Enabled".into()
-                    } else {
-                        "Paused".into()
-                    },
+                    status_human(entry),
                     entry.directory.display().to_string(),
                 ]
             })
@@ -308,7 +327,6 @@ fn list_human(entries: &[cagents::automations::Summary], again: &str, page: usiz
 /// `history`, then how to read the runs before it. `again` is the command that listed it,
 /// as [`again`] gives it.
 fn history_human(history: &cagents::automations::HistoryPage, again: &str, now_ms: u64) -> String {
-    use cagents::automations::SkipReason;
     // Details are what a reader looks for, so none is cut to fit a line.
     let mut human = super::format::table(
         ["FIRING", "AUTOMATION", "NAME", "STATE", "CREATED", "DETAIL"],
@@ -316,16 +334,13 @@ fn history_human(history: &cagents::automations::HistoryPage, again: &str, now_m
             .firings
             .iter()
             .map(|run| {
-                let reason = match run.skip {
-                    Some(SkipReason::PrecheckExit) => "Precheck refused",
-                    Some(SkipReason::MissedDeadline) => "Missed deadline",
-                    Some(SkipReason::Overlap) => "Previous run still owns the automation",
-                    Some(SkipReason::Capacity) => "At capacity",
-                    Some(SkipReason::DefinitionChanged) => "Definition changed",
-                    Some(SkipReason::Disabled) => "Automation disabled",
-                    None => "",
-                };
-                let mut detail = reason.to_owned();
+                // The diagnostic says it better than the reason it narrows.
+                let mut detail = run
+                    .skip
+                    .as_ref()
+                    .filter(|_| !run.awaited_answer())
+                    .map_or("", |skip| skip.why().trim_end_matches('.'))
+                    .to_owned();
                 if let Some(diagnostic) = &run.diagnostic {
                     if !detail.is_empty() {
                         detail.push_str(": ");
@@ -384,6 +399,9 @@ fn detail_human(
 ) -> String {
     let mut lines = vec![format!("{}\t{}", firing.id, firing.state_label())];
     lines.extend(firing.describe_account(ToString::to_string));
+    // One skipped for a run that asked something says so in its diagnostic.
+    let skip = firing.skip.as_ref().filter(|_| !firing.awaited_answer());
+    lines.extend(skip.map(|skip| skip.why().to_owned()));
     lines.extend(firing.diagnostic.clone());
     if let Some(result) = result {
         if !result.text.is_empty() {
@@ -637,6 +655,7 @@ mod tests {
             last_state: None,
             waiting: None,
             blocked: Some("Missing account\nrepair required".into()),
+            paused_because: None,
             visibility: Visibility::Headless,
             event: None,
             builtin: None,
@@ -655,6 +674,31 @@ mod tests {
         assert!(human.contains("Morning check"));
         assert!(human.contains("Blocked: Missing account repair required"));
         assert!(human.ends_with("/repo"));
+        let status = |change: fn(&mut cagents::automations::Summary)| {
+            let mut entry = entry.clone();
+            entry.blocked = None;
+            change(&mut entry);
+            status_human(&entry)
+        };
+        assert_eq!(status(|_| ()), "Enabled");
+        assert_eq!(status(|entry| entry.enabled = false), "Paused");
+        assert_eq!(
+            status(|entry| {
+                entry.enabled = false;
+                entry.paused_because = Some("Its folder is gone.".into());
+            }),
+            "Paused: Its folder is gone."
+        );
+        assert_eq!(
+            status(|entry| {
+                entry.last_state = Some(cagents::automations::FiringState::Waiting);
+            }),
+            "Enabled · Waiting for input"
+        );
+        assert_eq!(
+            status(|entry| entry.waiting = Some("Waiting for a sign-in".into())),
+            "Enabled · Waiting for a sign-in"
+        );
         // A full page may have more after it, and says how to list them.
         let full = list_human(
             std::slice::from_ref(&entry),
@@ -697,6 +741,7 @@ mod tests {
             skipped_occurrences: None,
             account: None,
             said: None,
+            stopped_by: None,
         };
         let id = "00000000-0000-0000-0000-000000000001";
         assert_eq!(
@@ -736,6 +781,7 @@ mod tests {
             skipped_occurrences: None,
             account: None,
             said: None,
+            stopped_by: None,
         };
         let id = "00000000-0000-0000-0000-000000000001\tFailed";
         let failed = ResultSummary {
@@ -749,6 +795,20 @@ mod tests {
         assert_eq!(
             detail_human(&firing, None, 120_000),
             format!("{id}\n{diagnostic}")
+        );
+        // Skipped for a run that asked something, it gives only that reason.
+        let waited = Firing {
+            state: FiringState::Skipped,
+            skip: Some(cagents::automations::SkipReason::Overlap),
+            diagnostic: Some(cagents::automations::WAITED_FOR_ANSWER.into()),
+            ..firing.clone()
+        };
+        assert_eq!(
+            detail_human(&waited, None, 120_000)
+                .lines()
+                .skip(1)
+                .collect::<Vec<_>>(),
+            [cagents::automations::WAITED_FOR_ANSWER]
         );
         let distinct = ResultSummary {
             text: "Partial result".into(),
@@ -835,6 +895,7 @@ mod tests {
             skipped_occurrences: None,
             account: None,
             said: None,
+            stopped_by: None,
         };
         let page = HistoryPage {
             firings: vec![firing],
@@ -848,7 +909,9 @@ mod tests {
         assert!(human.contains("Morning check"));
         assert!(human.contains("Skipped"));
         assert!(human.contains("1 min ago"));
-        assert!(human.contains("At capacity: Try later; its chat is still being released"));
+        assert!(
+            human.contains("first command at once: Try later; its chat is still being released")
+        );
         assert!(
             human.ends_with(
                 "\nhint: `cagents automation history --before-ms 60000 \
@@ -926,7 +989,8 @@ mod tests {
             let grouped_human = history_human(&grouped_page, "cagents automation history", now);
             assert!(grouped_human.contains(expected), "{grouped_human}");
             assert!(
-                grouped_human.contains("At capacity: Try later; its chat is still being released")
+                grouped_human
+                    .contains("first command at once: Try later; its chat is still being released")
             );
             assert!(grouped_human.contains(&page.firings[0].id.to_string()));
             assert!(grouped_human.contains("Morning check"));

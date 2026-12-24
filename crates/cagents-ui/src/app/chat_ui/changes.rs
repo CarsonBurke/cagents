@@ -1424,9 +1424,10 @@ impl Cagents {
                 .group(area)
                 .is_some_and(|group| group.rows().iter().any(|row| row.entry.path == repo_path))
             {
-                let open = self.open_working_change(wt_key, repo_path.clone(), area, Some(opener));
+                let (open, card) =
+                    self.open_working_comparison(wt_key, repo_path.clone(), area, Some(opener));
                 if let Some(line) = line {
-                    self.start_comparison_at(&repo_path, DiffStart::Line(line));
+                    self.start_comparison_at(card, &repo_path, DiffStart::Line(line));
                 }
                 return Some(open);
             }
@@ -1436,10 +1437,15 @@ impl Cagents {
         {
             let basis = branch.basis();
             let old_path = row.entry.old_path.clone();
-            let open =
-                self.open_committed_file(wt_key, repo_path.clone(), old_path, basis, Some(opener));
+            let (open, card) = self.open_committed_comparison(
+                wt_key,
+                repo_path.clone(),
+                old_path,
+                basis,
+                Some(opener),
+            );
             if let Some(line) = line {
-                self.start_comparison_at(&repo_path, DiffStart::Line(line));
+                self.start_comparison_at(card, &repo_path, DiffStart::Line(line));
             }
             return Some(open);
         }
@@ -1505,6 +1511,9 @@ impl Cagents {
             // and reading this file; never resolve a device path on the UI host.
             if let Some(runtime) = self.chat_runtime_mut(target) {
                 runtime.request_cards.note_opened(&path);
+            }
+            if let Some(task) = self.open_or_hold_worktree_diff(target, &path, line) {
+                return task;
             }
             return self.open_file_path_at(
                 target.card,

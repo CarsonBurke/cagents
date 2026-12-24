@@ -786,6 +786,15 @@ impl Claude {
         let (description, subject) = if question {
             (crate::chat::CLAUDE_QUESTION_WAITING.to_owned(), None)
         } else {
+            if string(request, "agent_id").is_empty() {
+                self.shell_place.saw(
+                    string(request, "tool_use_id"),
+                    name,
+                    &request["input"],
+                    &self.cwd,
+                );
+            }
+            let runs_in = self.shell_place.unsaid(request);
             let place = unnamed_path(request)
                 .map(|path| format!("Needs access to: {path}"))
                 .unwrap_or_default();
@@ -798,8 +807,11 @@ impl Claude {
                     name,
                     &request["input"],
                     &[&sentences[..], &[place.as_str(), unknown.as_str()]].concat(),
+                    runs_in,
                 ),
-                Some(Box::new(permission_subject(name, request, &sentences))),
+                Some(Box::new(permission_subject(
+                    name, request, &sentences, runs_in,
+                ))),
             )
         };
         // Claude answers questions through can_use_tool too, but the reader

@@ -153,6 +153,13 @@ impl Registry {
             ..Default::default()
         };
         let mut execution = execution.clone();
+        // Nobody chose this name, so one already in use is numbered rather
+        // than refused.
+        if let Some(name) = &mut execution.name {
+            *name = encode(origin)
+                .and_then(|origin| unused_name(&tx, &origin, name))
+                .map_err(command_runs::unavailable)?;
+        }
         // The caller's command key lives in command_run_receipts. An older
         // agent client's key can never consume the command's acceptance.
         execution.idempotency_key =
@@ -328,14 +335,10 @@ impl Registry {
                         );
                     }
                 }
-                if let Some(name) = &request.name {
-                    let used: bool = tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM live_agents WHERE origin=?1 AND json_extract(record, '$.name')=?2)",
-                        params![origin_json, name], |row| row.get(0),
-                    ).map_err(|error| error.to_string())?;
-                    if used {
-                        return Err(format!("You already have an open agent named {name}").into());
-                    }
+                if let Some(name) = &request.name
+                    && name_in_use(tx, &origin_json, name)?
+                {
+                    return Err(format!("You already have an open agent named {name}").into());
                 }
                 let repository = repository_key(&spec.target.repository)?;
                 let exists: bool = tx
@@ -1088,6 +1091,28 @@ pub(in crate::host::model) fn rehome_automation_agent(
     )
     .map_err(|error| error.to_string())?;
     Ok(true)
+}
+
+/// Whether an open agent of `origin`'s goes by `name`.
+fn name_in_use(tx: &Transaction<'_>, origin: &str, name: &str) -> Result<bool, String> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM live_agents WHERE origin=?1 AND json_extract(record, '$.name')=?2)",
+        params![origin, name],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// `name`, or the first of `name-2`, `name-3` and so on that no open agent of
+/// `origin`'s goes by.
+fn unused_name(tx: &Transaction<'_>, origin: &str, name: &str) -> Result<String, String> {
+    let mut candidate = name.to_owned();
+    let mut next = 2_u32;
+    while name_in_use(tx, origin, &candidate)? {
+        candidate = format!("{name}-{next}");
+        next += 1;
+    }
+    Ok(candidate)
 }
 
 fn place_new_agent(

@@ -1,6 +1,6 @@
 use super::*;
-use cagents::repository::RepoPath;
 use cagents::repository::test_fixture::git::{git, git_output, service};
+use cagents::repository::{HeadState, RepoPath};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -19,6 +19,14 @@ fn changed() -> tempfile::TempDir {
 }
 
 fn commit(root: &Path, cancellation: &CancellationToken) -> CommitAll {
+    commit_shown(root, None, cancellation)
+}
+
+fn commit_shown(
+    root: &Path,
+    shown: Option<ShownCheckout>,
+    cancellation: &CancellationToken,
+) -> CommitAll {
     let path = |path| RepoPath::parse(path).unwrap();
     commit_all(
         root.to_owned(),
@@ -33,6 +41,7 @@ fn commit(root: &Path, cancellation: &CancellationToken) -> CommitAll {
                 old_path: None,
             },
         ],
+        shown,
         cancellation,
         |request, cancellation| {
             crate::run(request, &service(), None, cancellation).map_err(|error| error.to_string())
@@ -99,4 +108,30 @@ fn a_refused_commit_leaves_nothing_staged() {
         "changed\n"
     );
     assert!(root.join("new.txt").exists());
+}
+
+/// An agent can switch the branch between the click and the commit, whose
+/// files are the same on both.
+#[test]
+fn a_branch_switched_meanwhile_gets_no_commit() {
+    let directory = changed();
+    let root = directory.path();
+    let shown = ShownCheckout {
+        head: HeadState::Branch {
+            name: "main".into(),
+            oid: String::from_utf8(git_output(root, &["rev-parse", "HEAD"]))
+                .unwrap()
+                .trim()
+                .into(),
+        },
+        operation: None,
+    };
+    git(root, &["switch", "-c", "agent"]);
+    let outcome = commit_shown(root, Some(shown), &CancellationToken::default());
+    assert!(matches!(
+        outcome,
+        CommitAll::Ran(Ok(CommitOutcome::NotCreated { .. }))
+    ));
+    assert_eq!(commits(root), 1);
+    assert_eq!(staged(root), "");
 }

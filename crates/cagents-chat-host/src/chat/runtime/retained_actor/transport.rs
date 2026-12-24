@@ -438,6 +438,10 @@ pub struct Resident {
     /// The proxy found the helper's process gone. A helper never sets it.
     #[serde(skip)]
     pub helper_lost: bool,
+    /// The proxy lost its attachment, whether or not the helper lives on, so
+    /// nothing here says what the provider does. A helper never sets it.
+    #[serde(skip)]
+    pub attachment_lost: bool,
     changed: u64,
 }
 impl Resident {
@@ -547,6 +551,9 @@ struct Startup {
     mailbox_batches: usize,
     provider_directory_observed: bool,
     recovery_environment: BTreeMap<String, String>,
+    /// A row the conversation opens with, which only the daemon could word.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    opening: Option<chat::Item>,
 }
 
 /// The startup payload can change independently of the resident protocol.
@@ -1001,6 +1008,7 @@ impl RemoteActor {
             waiting_attention: Some(super::journal::WaitingAttention::Unknown),
             legacy_waiting_settled: false,
             helper_lost: false,
+            attachment_lost: false,
             changed: 1,
         };
         Self(Arc::new(Remote {
@@ -1634,6 +1642,7 @@ impl RemoteActor {
         source: chat::Session,
         prepared_identity: Option<chat::protocol::claude::PreparedIdentity>,
         recovery_environment: BTreeMap<String, String>,
+        opening: Option<chat::Item>,
         notify: impl Fn(Update) + Send + Sync + 'static,
     ) -> Result<Self, String> {
         if !supports_retained_json_lines(source.launch.provider)
@@ -1683,6 +1692,7 @@ impl RemoteActor {
             mailbox_batches: 0,
             provider_directory_observed: observed,
             recovery_environment,
+            opening,
         };
         let (control, remote) = UnixStream::pair().map_err(|error| error.to_string())?;
         let fd = remote.as_raw_fd();
@@ -1814,8 +1824,10 @@ impl RemoteActor {
         }
         drop(remote);
         // Keep this channel through installation. EOF before commit asks the
-        // helper to clean its still-private actor and every descendant.
-        let timeout = Duration::from_secs(30);
+        // helper to clean its still-private actor and every descendant. One
+        // that dies ends the wait by closing it; the time is for reading the
+        // longest transcript from a slow disk, within what a window waits.
+        let timeout = Duration::from_secs(60);
         #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
         let timeout = owner
             .observed
@@ -2493,6 +2505,7 @@ impl RemoteActor {
             state.activity = crate::agent::ActivityState::Unknown;
             state.owns_work = true;
             state.helper_lost = dead;
+            state.attachment_lost = true;
             generation = state.generation;
         }
         for pending in &mut *self.0.pending.lock().unwrap_or_else(|p| p.into_inner()) {

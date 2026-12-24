@@ -23,6 +23,9 @@ pub const MAX_LIFECYCLE_EVENTS: usize = 256;
 pub const MAX_CONCURRENT_PRECHECKS: usize = 4;
 pub const DEFAULT_PRECHECK_SECONDS: u32 = 30;
 pub const MAX_PRECHECK_SECONDS: u32 = 300;
+/// What a run's diagnostic starts with that lists what ended with its chat.
+pub const STOPPED_WITH_IT: &str =
+    "What its agent had left running in the background stopped with it: ";
 pub const MISFIRE_GRACE_MS: u64 = 15 * 60 * 1000;
 /// The longest [`Definition::reuse_minutes`]: thirty days.
 pub const MAX_REUSE_MINUTES: u32 = 30 * 24 * 60;
@@ -202,6 +205,86 @@ pub enum LifecycleCause {
     Moved,
 }
 
+/// What kept a run from starting, when that paused its automation. Saved with
+/// the run, whose [`Firing::diagnostic`] has the particulars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartProblem {
+    Folder,
+    Account,
+    Permission,
+    Schedule,
+    Request,
+    /// One a newer version records.
+    #[serde(other)]
+    Other,
+}
+
+impl StartProblem {
+    fn why_paused(self) -> &'static str {
+        match self {
+            Self::Folder => {
+                "cagents couldn't use its folder: it may have been moved, deleted or replaced. Check it under Edit and save it again, then enable the automation."
+            }
+            Self::Account => {
+                "cagents couldn't use its account. Check the account under Edit, then enable the automation again."
+            }
+            Self::Permission => {
+                "Its agent doesn't have the chosen permission mode. Choose another under Edit, then enable the automation again."
+            }
+            Self::Schedule => {
+                "cagents couldn't work out when it runs next. Check its schedule under Edit, then enable the automation again."
+            }
+            Self::Request => {
+                "cagents couldn't send its instructions. Its last run says why. Change them under Edit, then enable the automation again."
+            }
+            Self::Other => {
+                "Its last run couldn't start. Open that run to see why, then enable the automation again."
+            }
+        }
+    }
+}
+
+/// Said in place of [`LifecycleCause::why_paused`] once what blocked the
+/// automation is over.
+pub const NOTHING_HOLDS_IT: &str =
+    "Nothing holds this automation up any more. Enable it to carry on.";
+
+/// Said of a run skipped because the one before it was asking the person
+/// something.
+pub const WAITED_FOR_ANSWER: &str = "The run before it was waiting for your answer.";
+
+/// The receipt with which the system paused the automation last, of `events`
+/// newest first; `None` when its owner paused it, or enabled it again since.
+/// One its owner had already turned off, or never enabled, is the system's only
+/// while it is blocked, which keeps it from being enabled.
+pub fn system_pause(events: impl IntoIterator<Item = LifecycleEvent>) -> Option<LifecycleEvent> {
+    let mut off = events
+        .into_iter()
+        .take_while(|event| !event.enabled)
+        .peekable();
+    let blocked = off.peek().is_some_and(|newest| newest.blocked);
+    let pause = off
+        .find(|event| {
+            event.cause.why_paused(None).is_some()
+                || matches!(
+                    event.cause,
+                    LifecycleCause::Created | LifecycleCause::Disabled
+                )
+        })
+        .filter(|event| event.cause.why_paused(None).is_some())?;
+    if blocked {
+        return Some(pause);
+    }
+    // The oldest receipt since it last ran is what turned it off.
+    let turned_off = off.last().map_or(pause.cause, |event| event.cause);
+    let by_owner = matches!(
+        turned_off,
+        LifecycleCause::Created | LifecycleCause::Disabled | LifecycleCause::Edited
+    );
+    (!by_owner).then_some(pause)
+}
+
 impl LifecycleCause {
     pub fn actor(self) -> LifecycleActor {
         match self {
@@ -221,20 +304,28 @@ impl LifecycleCause {
         }
     }
 
-    /// Why an automation is paused when the system paused it with this
-    /// receipt, worded to follow "Paused · " as the receipt's [`label`]
-    /// reads; `None` for a receipt that doesn't pause it.
-    ///
-    /// [`label`]: Self::label
-    pub fn pause_reason(self) -> Option<&'static str> {
-        match self {
-            Self::ProjectClosed => Some("project closed"),
-            Self::ProjectUnavailable => Some("project unavailable"),
-            Self::StartPaused => Some("before launch"),
-            Self::PrecheckPaused => Some("after precheck"),
-            Self::PrecheckInterrupted => Some("precheck interrupted"),
-            Self::RunInterrupted => Some("run interrupted"),
-            Self::ReleaseBlocked => Some("session cleanup blocked"),
+    /// Why this receipt paused the automation without its owner, and what to do
+    /// about it; `None` for a receipt that doesn't pause it. `stopped_by` is
+    /// what kept the run of a [`Self::StartPaused`] from starting. Fixed text,
+    /// so the page, the list, a notification and the CLI can all show it.
+    pub fn why_paused(self, stopped_by: Option<StartProblem>) -> Option<&'static str> {
+        Some(match self {
+            Self::ProjectClosed | Self::ProjectUnavailable => {
+                "It was paused because its project was closed. Enable it again once the project is open."
+            }
+            Self::StartPaused => stopped_by.unwrap_or(StartProblem::Other).why_paused(),
+            Self::PrecheckInterrupted => {
+                "cagents can't tell whether its first command has ended. Restart this computer, then enable the automation again."
+            }
+            Self::PrecheckPaused => {
+                "This computer restarted before the result of its first command was saved. Check what the command did, then enable the automation again."
+            }
+            Self::RunInterrupted => {
+                "Its last run was cut off, and its agent may still be at work. End its agent, then enable the automation again."
+            }
+            Self::ReleaseBlocked => {
+                "Its last run is over, but its chat is still open. End that chat, then enable the automation again."
+            }
             Self::Created
             | Self::Edited
             | Self::Enabled
@@ -242,8 +333,17 @@ impl LifecycleCause {
             | Self::Removed
             | Self::PrecheckRecovered
             | Self::ReleaseRecovered
-            | Self::Moved => None,
-        }
+            | Self::Moved => return None,
+        })
+    }
+
+    /// Whether what it pauses over also blocks the automation, until the run
+    /// it names is let go of.
+    pub fn blocks(self) -> bool {
+        matches!(
+            self,
+            Self::PrecheckInterrupted | Self::RunInterrupted | Self::ReleaseBlocked
+        )
     }
 
     pub fn label(self) -> &'static str {
@@ -386,6 +486,11 @@ pub struct RunDetail {
     /// The chat belongs to the workspace after interactive takeover.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub chat_detached: bool,
+    /// The prompt its agent was sent, once it was: the automation's
+    /// instructions with whatever the run was about filled in. Absent from
+    /// a daemon that doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -862,6 +967,11 @@ pub struct Automation {
     /// Carried as [`Self::requested_by`] is.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub also_active: Vec<Uuid>,
+    /// Why the system paused it, and what to do about it. Read from its
+    /// receipts for each reply rather than saved, and carried as
+    /// [`Self::requested_by`] is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_because: Option<String>,
     /// The conversation whose proposal the person approved to create this
     /// automation; `None` for one the person made, or saved before it was
     /// recorded. Saved records carry it; the positional IPC layout does not,
@@ -1134,6 +1244,24 @@ pub enum SkipReason {
     Disabled,
 }
 
+impl SkipReason {
+    /// Why the run never started, as a person reads it wherever one is told of.
+    pub fn why(&self) -> &'static str {
+        match self {
+            Self::PrecheckExit => "Its first command said not to run.",
+            Self::MissedDeadline => {
+                "cagents couldn't start it in time, as when this computer is asleep or off."
+            }
+            Self::Overlap => "The run before it hadn't finished.",
+            Self::Capacity => "Too many automations were running their first command at once.",
+            Self::DefinitionChanged => {
+                "The automation was changed or paused, or its project was closed, before it could start."
+            }
+            Self::Disabled => "The automation was off.",
+        }
+    }
+}
+
 /// Actual consecutive scheduled skips, not an estimate of missed downtime slots.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkippedOccurrences {
@@ -1188,6 +1316,10 @@ pub struct Firing {
     /// [`Self::account`] is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub said: Option<String>,
+    /// What kept it from starting, when that paused the automation. Carried as
+    /// [`Self::account`] is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_by: Option<StartProblem>,
 }
 
 /// The account a run went to, and why it was that one.
@@ -1287,6 +1419,16 @@ pub const AWAITING_CAPACITY: &str = "Waiting for the model";
 pub const AWAITING_RETRY: &str = "Trying again";
 
 impl Firing {
+    /// Whether it was skipped because the run before it was asking the person
+    /// something.
+    pub fn awaited_answer(&self) -> bool {
+        self.skip == Some(SkipReason::Overlap)
+            && self
+                .diagnostic
+                .as_deref()
+                .is_some_and(|why| why.starts_with(WAITED_FOR_ANSWER))
+    }
+
     /// Whether this firing waits to start: refused a run for the agent
     /// concurrency limit, or for want of a usable account, it keeps its
     /// automation, accepted with no run, until it can have one.
@@ -1608,6 +1750,7 @@ mod tests {
             blocked: None,
             requested_by: None,
             also_active: Vec::new(),
+            paused_because: None,
         };
         let requested = Automation {
             requested_by: Some(agent_execution::Lineage(crate::model::TerminalId::new())),
@@ -1698,6 +1841,9 @@ pub struct Summary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<String>,
     pub blocked: Option<String>,
+    /// As [`Automation::paused_because`] has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_because: Option<String>,
     #[serde(default)]
     pub visibility: Visibility,
     /// What starts it, when an event does rather than a schedule.
@@ -1722,6 +1868,7 @@ impl Automation {
             last_state,
             waiting: None,
             blocked: self.blocked.clone(),
+            paused_because: self.paused_because.clone(),
             visibility: self.definition.visibility.unwrap_or_default(),
             event: self
                 .definition

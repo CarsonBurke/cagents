@@ -1034,6 +1034,17 @@ class LandTests(unittest.TestCase):
         self.sentinel(red=(), **self.github_run(red=("editor",)))
         self.assertEqual(self.run_land(), 0, self.output)
 
+    def test_a_pr_into_a_lane_that_does_not_compile_on_main_is_refused(self):
+        self.cargo_feature("crates/os/src/lib.rs")
+        broken = {"github_compile": self.github_run()["github"]}
+        # The tests' own run may still be on an earlier commit, and pass.
+        self.sentinel(red=(), **self.github_run(red=()), **broken)
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("main does not compile on GitHub in the host lane at dddddddddddd (#9098)", self.output)
+        self.assertIsNone(self.merged())
+        self.pr(body="Repairs #9098")
+        self.assertEqual(self.run_land(), 0, self.output)
+
     def test_an_unread_run_of_github_stops_no_landing(self):
         self.cargo_feature("crates/host/src/lib.rs")
         self.sentinel(red=(), **self.github_run(snapshot=None, error="HTTP 502"))

@@ -78,7 +78,7 @@ impl Runtime {
     }
     /// Whether signing in again can bring this conversation back in this
     /// pane: it is still running, reconnecting starts it again because its
-    /// daemon connection is gone, or its ended Claude actor resumes in place.
+    /// daemon connection is gone, or its ended actor resumes in place.
     /// A stopped conversation the daemon still holds would only attach to the
     /// same stopped view again (#4482).
     fn resumes_after_sign_in(&self) -> bool {
@@ -333,7 +333,12 @@ pub(super) fn view(
     let claude = (provider == Provider::Claude)
         .then(|| runtime.auth_error().and_then(ClaudeLogin::parse))
         .flatten();
-    let verification = runtime.auth_verification_detail();
+    // A check asked the agent that was running. Once that one has stopped or
+    // is out of reach, what it found, such as that a message can still be
+    // sent, is over.
+    let stopped =
+        runtime.disconnected || runtime.snapshot.exited && !runtime.snapshot.provider_parked;
+    let verification = runtime.auth_verification_detail().filter(|_| !stopped);
     let open_accounts = || {
         crate::ui_controls::button::secondary("Open Accounts")
             .on_press(Message::AccountUi(account_ui::Action::OpenPane))
@@ -437,9 +442,9 @@ pub(super) fn view(
             controls.push(open_accounts());
         }
         captions.extend(verification.map(|detail| format!("{}.", detail.trim_end_matches('.'))));
-        // Claude's own detail says what to do next.
+        // What a check found says what to do next.
         // A chat on its way to another account needs no sign-in now.
-        if !going && (claude.is_none() || verification.is_none()) {
+        if !going && verification.is_none() {
             let caption = if unread {
                 if draft {
                     "The account couldn't be checked. Send your message to try it."

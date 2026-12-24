@@ -377,6 +377,29 @@ impl Cagents {
         )
     }
 
+    /// Whether nobody can say for now what `card`'s conversation is doing:
+    /// its connection was lost and the window is still trying to get it back,
+    /// or it was started before and the daemon that would know can't be
+    /// reached. Its agent may be at work all the same.
+    pub(in crate::app) fn chat_out_of_reach(&self, card: CardId) -> bool {
+        match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) => {
+                let reattach = &self.chat_ui.reattach;
+                runtime.disconnected
+                    && !runtime.latest_snapshot().exited
+                    && (reattach.pending(card)
+                        || (reattach.tracks(card) && self.daemon_out_of_reach()))
+            }
+            Some(CardRuntime::Failed(_)) => {
+                self.daemon_out_of_reach()
+                    && self.card_state(card).is_some_and(|state| {
+                        matches!(&state.kind, CardKind::Chat(session) if !session.is_unstarted())
+                    })
+            }
+            _ => false,
+        }
+    }
+
     /// The daemon answers again after it could not be reached. Whatever a
     /// conversation gave up on while it was away is worth asking of the one
     /// that is back, with a new set of attempts, and nothing still has a
@@ -1008,6 +1031,25 @@ mod tests {
         drop(app.pump_reattach(due));
         assert!(attempt(app, card).is_some(), "the attempt started when due");
         due
+    }
+
+    /// Between attempts and during one, nobody can say what the agent does, so
+    /// it keeps one name and place rather than flicker to "starting".
+    #[test]
+    fn a_chat_being_reconnected_is_not_called_starting() {
+        use crate::agent::standing::Standing;
+        let mut app = test_app();
+        let card = live_chat(&mut app, Some("thread"));
+        lose(&mut app, card, Instant::now());
+        app.observe_agent_activity_for_card(card, None);
+        let standing = |app: &Cagents| {
+            let state = app.card_state(card).expect("the chat's card");
+            app.card_agent(state).map(|(_, standing)| standing)
+        };
+        assert_eq!(standing(&app), Some(Standing::NotConnected));
+        make_attempt(&mut app, card);
+        assert!(app.chat_start_pending(card));
+        assert_eq!(standing(&app), Some(Standing::NotConnected));
     }
 
     #[test]

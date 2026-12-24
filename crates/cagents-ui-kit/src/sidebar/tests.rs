@@ -1552,6 +1552,61 @@ fn navigation_cache_compares_projects_only_after_they_may_have_changed() {
     assert_eq!(builds() - start_builds, 2);
 }
 
+/// Agents that edit files change what state their checkouts are in, and each
+/// new read of GitHub changes when its pull requests were read. The list is
+/// drawn again only for what it shows of them.
+#[test]
+fn the_list_ignores_checkout_and_pull_request_facts_it_does_not_show() {
+    use crate::settings::SidebarWorktrees;
+    let model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
+    // Whether `edit` redraws the list with checkouts hidden, with them shown,
+    // and as the rail.
+    let redraws = |edit: &dyn Fn(&mut SidebarWorktree)| {
+        let mut changed = model.clone();
+        edit(&mut changed.projects[0].worktrees[1]);
+        [
+            (SidebarWorktrees::Hidden, false),
+            (SidebarWorktrees::Expanded, false),
+            (SidebarWorktrees::Hidden, true),
+        ]
+        .map(|(mode, compact)| {
+            let mut state = SidebarState::default();
+            state.set_sidebar_worktrees(mode);
+            let props = |model| SidebarProjectsProps::capture(model, &state, compact, false);
+            props(&model) != props(&changed)
+        })
+    };
+
+    let edited = |worktree: &mut SidebarWorktree| {
+        worktree.dirty.as_mut().expect("a read checkout").unstaged += 1;
+    };
+    assert_eq!(redraws(&edited), [false, true, true]);
+
+    let pull_request = |edit: fn(&mut SidebarPullRequest)| {
+        move |worktree: &mut SidebarWorktree| {
+            let mut row = worktree.pull_request().expect("a pull request").clone();
+            edit(&mut row);
+            worktree.set_pull_request(row);
+        }
+    };
+    let read_again = pull_request(|row| {
+        row.read_at = Some(5);
+        row.confirmed_at = Some(5);
+    });
+    assert_eq!(redraws(&read_again), [false, false, false]);
+    let passes = pull_request(|row| row.checks = CheckStatus::Passing);
+    assert_eq!(redraws(&passes), [false, true, true]);
+    let lapses = pull_request(|row| {
+        let lapsed = crate::ui_controls::Holds::at(u64::MAX, Some(1));
+        row.set_holds(lapsed, lapsed, lapsed);
+    });
+    assert_eq!(redraws(&lapses), [false, true, true]);
+
+    // A pane's row names its checkout by its branch, wherever it is listed.
+    let renamed = |worktree: &mut SidebarWorktree| *worktree = self::worktree(3, "renamed", true);
+    assert_eq!(redraws(&renamed), [true, true, true]);
+}
+
 /// A channel's mark and count come from its members, so a change in who
 /// is at work redraws the list, and a refresh that finds the same members
 /// does not.
@@ -1574,7 +1629,7 @@ fn navigation_cache_redraws_when_a_channels_members_change() {
     let alone = sidebar_props(&model, &state);
 
     let mut members = ChannelMembers::default();
-    members.add_agent(Provider::Claude, ChannelMemberState::Working);
+    members.add_agent(Provider::Claude, Standing::Working);
     let channel = &mut model.projects[0].channels[0];
     *channel = channel.clone().with_members(members);
     let working = sidebar_props(&model, &state);
@@ -1584,7 +1639,7 @@ fn navigation_cache_redraws_when_a_channels_members_change() {
     *channel = channel.clone().with_members(members);
     assert_eq!(working, sidebar_props(&model, &state));
 
-    members.add_agent(Provider::Codex, ChannelMemberState::Idle);
+    members.add_agent(Provider::Codex, Standing::Idle);
     let channel = &mut model.projects[0].channels[0];
     *channel = channel.clone().with_members(members);
     assert_ne!(
@@ -3655,7 +3710,7 @@ fn channel_row_layout(channel: &SidebarChannel, width: f32, hovered: bool) -> Ch
 /// A channel titled `title` whose members are `agents` and `terminals`.
 fn channel_with(
     title: &str,
-    agents: &[(crate::agent::Provider, ChannelMemberState)],
+    agents: &[(crate::agent::Provider, Standing)],
     terminals: usize,
 ) -> SidebarChannel {
     let mut members = ChannelMembers::default();
@@ -3684,9 +3739,9 @@ fn crowded(title: &str) -> SidebarChannel {
     channel_with(
         title,
         &[
-            (Provider::Claude, ChannelMemberState::Working),
-            (Provider::Codex, ChannelMemberState::Idle),
-            (Provider::Omp, ChannelMemberState::Idle),
+            (Provider::Claude, Standing::Working),
+            (Provider::Codex, Standing::Idle),
+            (Provider::Omp, Standing::Idle),
         ],
         1,
     )
@@ -3702,9 +3757,9 @@ fn badged_channels() -> Vec<(SidebarChannel, &'static str)> {
             channel_with(
                 "Release prep",
                 &[
-                    claude(ChannelMemberState::Working),
-                    claude(ChannelMemberState::Idle),
-                    claude(ChannelMemberState::Idle),
+                    claude(Standing::Working),
+                    claude(Standing::Idle),
+                    claude(Standing::Idle),
                 ],
                 0,
             ),
@@ -3786,6 +3841,7 @@ fn left_fact(words: &str, detail: Option<&str>) -> crate::chat::unfinished::Fact
         unfinished: true,
         at_ms: None,
         detail: detail.map(str::to_owned),
+        restarted_at_ms: None,
         pull_request: None,
     }
 }
@@ -3832,6 +3888,31 @@ fn a_row_says_until_when_its_agent_is_out_of_usage() {
         Unfinished::shown(left_words("cut off", None).as_ref(), attention),
         None
     );
+}
+
+/// A failure that both the members and the line on what stopped them tell is
+/// taken off the row's count once, so another chat's stays told.
+#[test]
+fn a_failure_told_twice_hides_no_other() {
+    use crate::agent::{Provider, standing::Failure};
+    let mut fact = left_fact("the agent stopped", None);
+    fact.kind = crate::chat::unfinished::FAILED.into();
+    let failing = |count| AttentionSummary {
+        failed: count,
+        ..AttentionSummary::default()
+    };
+    let row = |count| {
+        channel_with(
+            "Release prep",
+            &[(Provider::Claude, Standing::Failed(Failure::Failed))],
+            0,
+        )
+        .with_unfinished(Unfinished::of([&fact]))
+        .with_attention(failing(count))
+        .tooltip
+    };
+    assert!(!row(1).contains("1 chat failed"), "{}", row(1));
+    assert!(row(2).contains("1 chat failed"), "{}", row(2));
 }
 
 /// `channel` with a stopped chat that `words` say was left unfinished.
@@ -4084,11 +4165,7 @@ fn a_header_says_what_chats_without_a_row_of_their_own_left_unfinished() {
 fn a_channel_of_one_member_draws_no_badge() {
     use crate::agent::Provider;
     for channel in [
-        channel_with(
-            "Release prep",
-            &[(Provider::Claude, ChannelMemberState::Working)],
-            0,
-        ),
+        channel_with("Release prep", &[(Provider::Claude, Standing::Working)], 0),
         channel_with("Shell", &[], 1),
     ] {
         let row = channel_row_layout(&channel, 260.0, false);
@@ -4226,8 +4303,8 @@ fn a_channel_title_keeps_its_line_beside_a_badge() {
     let badged = channel_with(
         title,
         &[
-            (Provider::Claude, ChannelMemberState::Working),
-            (Provider::Codex, ChannelMemberState::Idle),
+            (Provider::Claude, Standing::Working),
+            (Provider::Codex, Standing::Idle),
         ],
         0,
     );
@@ -4259,11 +4336,7 @@ fn a_channel_mark_elsewhere_carries_the_rows_badge() {
     for (channel, count) in badged_channels() {
         assert_eq!(badge(&channel), vec![count], "{:?}", channel.title);
     }
-    let lone = channel_with(
-        "Release prep",
-        &[(Provider::Claude, ChannelMemberState::Working)],
-        0,
-    );
+    let lone = channel_with("Release prep", &[(Provider::Claude, Standing::Working)], 0);
     assert!(badge(&lone).is_empty());
 }
 
@@ -4921,14 +4994,26 @@ fn a_row_without_focus_pointer_or_menu_leaves_keys_alone() {
         away,
     );
 
+    // An operation that moves no focus, such as one that scrolls a chat,
+    // leaves the row's controls alone once it is known they have none.
+    let mut operate = |tree: &mut Tree, target| {
+        element.as_widget_mut().operate(
+            tree,
+            Layout::new(&node),
+            &renderer,
+            &mut operation::focusable::focus::<()>(target),
+        );
+    };
+    let elsewhere = || cosmic::widget::Id::new("composer");
+    operate(&mut tree, elsewhere());
+    let before = walks();
+    operate(&mut tree, elsewhere());
+    assert_eq!(walks(), before, "an operation elsewhere walked an idle row");
+
     // Focus moved in by an operation, as keyboard navigation moves it, keeps
     // the row's keys with the pointer away and after a rebuild.
-    element.as_widget_mut().operate(
-        &mut tree,
-        Layout::new(&node),
-        &renderer,
-        &mut operation::focusable::focus::<()>(selection_row_focus_id(row)),
-    );
+    operate(&mut tree, selection_row_focus_id(row));
+    assert!(walks() > before, "the row found the focus moved into it");
     element.as_widget_mut().diff(&mut tree);
     assert_eq!(
         dispatch(&mut element, &mut tree, delete(), away),
@@ -8415,7 +8500,7 @@ fn f2_and_delete_on_a_managed_row_rename_and_delete_it() {
 }
 
 #[test]
-fn a_device_file_menu_offers_neither_this_computers_editors_nor_its_file_manager() {
+fn a_device_file_menu_offers_its_own_browser_rather_than_this_computers_file_manager() {
     let mut model = SidebarModel {
         device: Some("amd".into()),
         file_management: true,
@@ -8427,10 +8512,7 @@ fn a_device_file_menu_offers_neither_this_computers_editors_nor_its_file_manager
         icon: "code".into(),
     });
     let menus = FileMenus::of(&model);
-    assert!(
-        menus.editors.is_empty(),
-        "editors open this computer's files"
-    );
+    assert_eq!(menus.editors.len(), 1, "one that reaches the device");
     let commands = file_commands(false, menus).collect::<Vec<_>>();
     assert_eq!(
         commands
@@ -8477,6 +8559,56 @@ fn the_main_checkout_offers_no_deletion() {
 }
 
 #[test]
+fn a_worktrees_menu_offers_to_steward_its_work_where_there_is_a_queue() {
+    use crate::candidates::steward::Mode;
+    let worktree = Some(WorktreeId::from_uuid(Uuid::from_u128(2)));
+    let offered = |worktree, git, steward, primary, selected| {
+        project_menu_commands(
+            project_id(1),
+            worktree,
+            git,
+            true,
+            ProjectMenus {
+                primary,
+                steward,
+                ..ProjectMenus::default()
+            },
+            Some(selected),
+        )
+        .into_iter()
+        .filter_map(|(label, _, command)| match command {
+            ProjectCommand::Steward(mode) => Some((label, mode)),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        offered(worktree, true, true, false, 1),
+        [
+            ("Steward".to_owned(), Mode::Soft),
+            ("Steward and merge".to_owned(), Mode::Merge),
+        ]
+    );
+    assert!(
+        offered(worktree, true, false, false, 1).is_empty(),
+        "no queue"
+    );
+    assert!(
+        offered(worktree, true, true, true, 1).is_empty(),
+        "main checkout"
+    );
+    assert!(
+        offered(worktree, false, true, false, 1).is_empty(),
+        "no Git"
+    );
+    assert!(offered(None, true, true, false, 1).is_empty(), "a project");
+    assert!(
+        offered(worktree, true, true, false, 2).is_empty(),
+        "several"
+    );
+}
+
+#[test]
 fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
     let editors = [SidebarEditor {
         id: "code".into(),
@@ -8494,6 +8626,7 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
                 editors: &editors,
                 device,
                 primary: false,
+                steward: false,
             },
             Some(1),
         )
@@ -8538,9 +8671,7 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
                 "{device:?}"
             );
             assert!(
-                device
-                    .iter()
-                    .all(|(_, command)| !matches!(command, ProjectCommand::OpenEditor(_))),
+                offers(ProjectCommand::OpenEditor("code".into())),
                 "{device:?}"
             );
         }
@@ -10338,29 +10469,10 @@ fn upward_reveal_keeps_the_channel_below_its_own_sticky_header_and_preserves_foc
             }),
             "the header's layer holds a focused row's whole ring: {clips:?} {header:?}"
         );
-        let dragged = row_interaction::capture_headers(row_interaction::HeaderPass::Drag, || {
-            drop(ui.dnd_rectangles(0, &renderer));
-        });
-        assert!(
-            dragged
-                .iter()
-                .any(|drag| (f64::from(drag.y) - header.y0).abs() < 0.01
-                    && (f64::from(drag.height) - (header.y1 - header.y0)).abs() < 0.01),
-            "actual drag-destination header must retain the viewport before AX refresh: {dragged:?} {header:?}"
-        );
-        let after_drag = ui.a11y_nodes(cosmic::iced::mouse::Cursor::Unavailable);
-        let drag_header = after_drag
-            .root()
-            .iter()
-            .chain(after_drag.children())
-            .find(|node| node.node().label() == Some(header_label.as_ref()))
-            .unwrap()
-            .node()
-            .bounds()
-            .unwrap();
         assert_eq!(
-            drag_header, header,
-            "drag-destination traversal preserves the viewport origin"
+            ui.dnd_rectangles(0, &renderer).as_ref().len(),
+            1,
+            "only the composer takes drops; the list has no target"
         );
         if !focus {
             ui = ui.relayout(Size::new(240.0, 280.0), &mut renderer);
@@ -11012,6 +11124,7 @@ fn no_two_controls_in_one_frame_share_an_identity() {
                     file_management: false,
                     device: None,
                     beside_start_page: false,
+                    steward_queue: false,
                 };
                 for selection in &selections {
                     for controls_expanded in [false, true] {
@@ -17829,6 +17942,102 @@ fn a_discard_offers_undo_until_its_files_are_back() {
 }
 
 #[test]
+fn stashes_are_listed_this_branch_s_first_and_deleted_only_once_confirmed() {
+    let key = main_key();
+    let model = panel_model();
+    let mut state = panel_state(&model);
+    let mut without_conflict = snapshot();
+    without_conflict.status.entries.pop();
+    let mut source = SourceControlModel::ready(key.clone(), &without_conflict);
+    let stash = |seed: u8, branch: &str, message: &str| Stash {
+        oid: oid_of(seed),
+        branch: Some(branch.into()),
+        message: message.into(),
+        unix_seconds: 0,
+    };
+    let (elsewhere, here) = (stash(1, "elsewhere", "theirs"), stash(2, "main", "ours"));
+    fn body<'a>(
+        model: &'a SidebarModel,
+        state: &'a SidebarState,
+        source: &'a SourceControlModel,
+    ) -> Element<'a, SidebarAction> {
+        git_inspector_panel_for(model, state, Some(source), PanelScope::Standalone, false).body
+    }
+    let texts = |state: &SidebarState, source: &SourceControlModel| {
+        laid_out_texts(body(&model, state, source), Size::new(400.0, 4_000.0))
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect::<Vec<_>>()
+    };
+    let presses = |state: &SidebarState, source: &SourceControlModel| {
+        frame_enter_presses(&headless_renderer(), body(&model, state, source))
+    };
+    assert!(!texts(&state, &source).contains(&"Stashes".to_owned()));
+
+    for stashes in [Some(vec![elsewhere.clone(), here.clone()]), None] {
+        // The second read failed, which says nothing about what is there.
+        state.apply(&SidebarAction::StashesRead {
+            key: key.clone(),
+            stashes,
+        });
+        let texts = texts(&state, &source);
+        let at = |wanted: &str| texts.iter().position(|text| text == wanted).unwrap();
+        assert!(at("Stashes") < at("ours") && at("ours") < at("theirs"));
+        assert!(texts.iter().any(|text| text.starts_with("elsewhere · ")));
+    }
+
+    let restore = SidebarAction::RestoreStash {
+        key: key.clone(),
+        stash: here.oid.clone(),
+    };
+    let request = SidebarAction::RequestDropStash {
+        key: key.clone(),
+        stash: here.clone(),
+    };
+    let offered = presses(&state, &source);
+    assert!(offered.contains(&restore) && offered.contains(&request));
+    source.set_mutation(Some(MutationKind::Stage));
+    let offered = presses(&state, &source);
+    assert!(!offered.contains(&restore) && !offered.contains(&request));
+
+    let confirm = SidebarAction::ConfirmDropStash {
+        key,
+        stash: here.oid,
+    };
+    assert!(!state.accepts_confirmation(&confirm));
+    state.apply(&request);
+    assert!(state.accepts_confirmation(&confirm));
+    state.apply(&confirm);
+    assert!(!state.accepts_confirmation(&confirm));
+}
+
+#[test]
+fn a_stash_is_named_after_its_files_and_never_made_over_conflicts() {
+    let key = main_key();
+    assert!(!source_control().can_stash(), "it has a conflict");
+    let mut snapshot = snapshot();
+    snapshot.status.entries.pop();
+    let source = SourceControlModel::ready(key.clone(), &snapshot);
+    assert!(source.can_stash());
+    assert_eq!(source.stash_message().as_deref(), Some("app.rs and 2 more"));
+
+    // One staged and changed again is one file.
+    snapshot.status.entries.truncate(1);
+    snapshot.status.entries.push(changed(
+        repo_path("src/app.rs"),
+        ChangeArea::Unstaged,
+        ChangeKind::Modified,
+        None,
+    ));
+    let source = SourceControlModel::ready(key.clone(), &snapshot);
+    assert_eq!(source.stash_message().as_deref(), Some("app.rs"));
+
+    snapshot.status.entries.clear();
+    let source = SourceControlModel::ready(key, &snapshot);
+    assert_eq!(source.stash_message(), None);
+}
+
+#[test]
 fn sidebar_worktree_and_tab_headers_share_the_same_separator_baseline() {
     use cosmic::iced::Point;
     let renderer = headless_renderer();
@@ -19457,7 +19666,7 @@ fn too_many_untracked_files_are_said_and_never_called_clean() {
         );
         assert!(says("No tracked changes"), "{texts:?}");
         assert!(
-            !says("Working tree clean") && !says("No changes"),
+            !says("Nothing to commit") && !says("No changes"),
             "{texts:?}"
         );
     }
@@ -19760,6 +19969,32 @@ fn attention_rows_hold_still_under_the_pointer() {
     state.hover_list(&model, false, true);
     state.apply(&SidebarAction::SearchChanged("agent".into()));
     assert!(!state.list_held());
+}
+
+/// The whole list shows the same rows held or not, so the pointer crossing it
+/// draws none of them again. The Attention list and the rail still take their
+/// holds, also when the reader turns to them with the pointer already there.
+#[test]
+fn the_pointer_crossing_the_whole_list_draws_no_row_again() {
+    let (model, mut state, row) = progress_hold_fixture();
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::All));
+    let settled = sidebar_props(&model, &state);
+    state.hover_list(&model, false, true);
+    assert!(state.list_held(), "the list has heard of the pointer");
+    assert_eq!(settled, sidebar_props(&model, &state));
+    state.hover_list(&model, false, false);
+    assert!(!state.list_held());
+    assert_eq!(settled, sidebar_props(&model, &state));
+
+    state.hover_list(&model, false, true);
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    assert!(!state.list_held(), "its next move takes the hold");
+    state.hover_list(&model, false, true);
+    assert!(state.nav.held_in_progress(row));
+
+    state.set_filter(SidebarFilter::All);
+    state.hover_list(&model, true, true);
+    assert!(state.nav.list_hold.is_held(), "the rail holds its rows");
 }
 
 /// While the pointer holds the Attention list, a row whose news puts it there
@@ -20126,7 +20361,7 @@ fn a_channel_describes_the_members_its_badge_counts() {
     shells.add_terminal();
     shells.add_terminal();
     let mut agent = ChannelMembers::default();
-    agent.add_agent(Provider::Claude, ChannelMemberState::Idle);
+    agent.add_agent(Provider::Claude, Standing::Idle);
 
     let channel = row("main", 2, shells);
     assert_eq!(

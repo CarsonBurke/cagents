@@ -892,6 +892,342 @@ async fn recovered_edits_of_an_older_file_stay_a_choice_when_it_comes_back() {
     }
 }
 
+/// What happens to an open file in [`text_older_than_the_file_is_always_asked_about`].
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    /// The whole text is typed over.
+    Type(&'static str),
+    /// An agent writes the file.
+    Agent(&'static str),
+    Undo,
+    Redo,
+    Reload,
+    Discard,
+    Keep,
+    /// A plain save, which writes the text.
+    Save,
+    /// A plain save, which is refused.
+    Refused,
+    /// A plain save, with this many steps undone before it lands.
+    SaveThenUndo(usize),
+    /// The file goes, and is saved again.
+    Recreate,
+}
+
+/// Text older than the file is never written over it before the reader
+/// chooses it, whichever way the buffer comes to it, and is not asked about
+/// where they have chosen it or wrote it themselves.
+///
+/// Each step names the text the buffer then holds, and whether the reader is
+/// asked.
+#[tokio::test]
+async fn text_older_than_the_file_is_always_asked_about() {
+    if test_support::isolated_test(
+        "repository_widget::live_tests::text_older_than_the_file_is_always_asked_about",
+    ) {
+        return;
+    }
+    use Step::*;
+    const ASKS: bool = true;
+    const QUIET: bool = false;
+    type Steps = &'static [(Step, &'static str, bool)];
+    // The file starts as "v1".
+    const OPENED: &[Steps] = &[
+        // Two versions an agent wrote are each older than the next.
+        &[
+            (Agent("v2"), "v2", QUIET),
+            (Agent("v3"), "v3", QUIET),
+            (Undo, "v2", ASKS),
+            (Keep, "v2", QUIET),
+            (Undo, "v1", ASKS),
+            (Redo, "v2", QUIET),
+            (Redo, "v3", QUIET),
+        ],
+        &[
+            (Agent("v2"), "v2", QUIET),
+            (Agent("v3"), "v3", QUIET),
+            (Undo, "v2", ASKS),
+            (Save, "v2", QUIET),
+            (Undo, "v1", ASKS),
+            (Redo, "v2", QUIET),
+            (Undo, "v1", ASKS),
+            (Save, "v1", QUIET),
+        ],
+        // Saving one's own edits of a version makes it no older.
+        &[
+            (Agent("v2"), "v2", QUIET),
+            (Type("own"), "own", QUIET),
+            (Save, "own", QUIET),
+            (Undo, "v2", QUIET),
+            (Undo, "v1", ASKS),
+            (Redo, "v2", QUIET),
+            (Save, "v2", QUIET),
+            (Undo, "v1", ASKS),
+            (Keep, "v1", QUIET),
+        ],
+        &[
+            (Agent("v2"), "v2", QUIET),
+            (Type("own"), "own", QUIET),
+            (SaveThenUndo(1), "v2", QUIET),
+            (Undo, "v1", ASKS),
+        ],
+        &[
+            (Agent("v2"), "v2", QUIET),
+            (Type("own"), "own", QUIET),
+            (SaveThenUndo(2), "v1", ASKS),
+            (Redo, "v2", QUIET),
+        ],
+        &[
+            (Type("own"), "own", QUIET),
+            (Save, "own", QUIET),
+            (Type("more"), "more", QUIET),
+            (Undo, "own", QUIET),
+            (Undo, "v1", QUIET),
+            (Redo, "own", QUIET),
+        ],
+        // An undone reload, and the file changing and changing back.
+        &[
+            (Type("own"), "own", QUIET),
+            (Agent("v2"), "own", ASKS),
+            (Reload, "v2", QUIET),
+            (Undo, "own", ASKS),
+            (Agent("v3"), "own", ASKS),
+            (Agent("v2"), "own", ASKS),
+            (Undo, "v1", ASKS),
+            (Redo, "own", ASKS),
+            (Redo, "v2", QUIET),
+            (Undo, "own", ASKS),
+            (Keep, "own", QUIET),
+            (Save, "own", QUIET),
+        ],
+        &[
+            (Type("own"), "own", QUIET),
+            (Agent("v2"), "own", ASKS),
+            (Discard, "v2", QUIET),
+            (Undo, "own", ASKS),
+        ],
+        // An agent puts back the text on screen, which makes the redone one
+        // older.
+        &[
+            (Agent("v2"), "v2", QUIET),
+            (Agent("v3"), "v3", QUIET),
+            (Undo, "v2", ASKS),
+            (Agent("v2"), "v2", QUIET),
+            (Redo, "v3", ASKS),
+            (Undo, "v2", QUIET),
+            (Undo, "v1", ASKS),
+        ],
+        // Choosing one version chooses none in between.
+        &[
+            (Agent("v2"), "v2", QUIET),
+            (Agent("v3"), "v3", QUIET),
+            (Undo, "v2", ASKS),
+            (Undo, "v1", ASKS),
+            (Keep, "v1", QUIET),
+            (Redo, "v2", ASKS),
+            (Redo, "v3", QUIET),
+            (Undo, "v2", ASKS),
+            (Undo, "v1", QUIET),
+        ],
+        // A choice lasts until the file changes again.
+        &[
+            (Agent("v2"), "v2", QUIET),
+            (Undo, "v1", ASKS),
+            (Save, "v1", QUIET),
+            (Redo, "v2", QUIET),
+            (Save, "v2", QUIET),
+            (Undo, "v1", QUIET),
+            (Save, "v1", QUIET),
+            (Agent("v3"), "v3", QUIET),
+            (Undo, "v1", ASKS),
+        ],
+        // Edits dropped while the file stayed the same are no older than it.
+        &[
+            (Type("own"), "own", QUIET),
+            (Discard, "v1", QUIET),
+            (Undo, "own", QUIET),
+            (Reload, "v1", QUIET),
+            (Undo, "own", QUIET),
+        ],
+        // Nothing is asked about edits the reader kept from the start.
+        &[
+            (Type("own"), "own", QUIET),
+            (Agent("v2"), "own", ASKS),
+            (Keep, "own", QUIET),
+            (Undo, "v1", QUIET),
+            (Redo, "own", QUIET),
+            (Save, "own", QUIET),
+        ],
+    ];
+    // A window left "mine" behind, made from "v0".
+    const RECOVERED: &[Steps] = &[
+        &[
+            (Refused, "mine", ASKS),
+            (Undo, "v1", QUIET),
+            (Redo, "mine", ASKS),
+            (Refused, "mine", ASKS),
+            (Keep, "mine", QUIET),
+            (Undo, "v1", QUIET),
+            (Redo, "mine", QUIET),
+            (Save, "mine", QUIET),
+            // Chosen, it is the reader's like any other text.
+            (Agent("v2"), "v2", QUIET),
+            (Undo, "mine", ASKS),
+            (Save, "mine", QUIET),
+        ],
+        &[
+            (Reload, "v1", QUIET),
+            (Undo, "mine", ASKS),
+            (Refused, "mine", ASKS),
+            (Agent("v2"), "mine", ASKS),
+            (Agent("v1"), "mine", ASKS),
+            (Refused, "mine", ASKS),
+        ],
+        &[
+            (Type("more"), "more", ASKS),
+            (Reload, "v1", QUIET),
+            (Undo, "more", ASKS),
+            (Undo, "mine", ASKS),
+            (Undo, "v1", QUIET),
+            (Redo, "mine", ASKS),
+            (Agent("v2"), "mine", ASKS),
+            (Reload, "v2", QUIET),
+            (Undo, "mine", ASKS),
+        ],
+        &[
+            (Agent("v2"), "mine", ASKS),
+            (Undo, "v1", ASKS),
+            (Redo, "mine", ASKS),
+            (Agent("v1"), "mine", ASKS),
+        ],
+        &[(Discard, "v1", QUIET), (Undo, "mine", ASKS)],
+        &[
+            (Undo, "v1", QUIET),
+            (Recreate, "v1", QUIET),
+            (Redo, "mine", ASKS),
+            (Refused, "mine", ASKS),
+        ],
+        &[
+            (Reload, "v1", QUIET),
+            (Type("own"), "own", QUIET),
+            (Save, "own", QUIET),
+            (Undo, "v1", QUIET),
+            (Undo, "mine", ASKS),
+        ],
+        &[
+            (Reload, "v1", QUIET),
+            (Undo, "mine", ASKS),
+            (Undo, "v1", QUIET),
+            (Type("own"), "own", QUIET),
+            (Type("more"), "more", QUIET),
+            (Undo, "own", QUIET),
+            (Undo, "v1", QUIET),
+        ],
+        // Typed back to the file's text by hand.
+        &[
+            (Undo, "v1", QUIET),
+            (Redo, "mine", ASKS),
+            (Type("v1"), "v1", QUIET),
+            (Undo, "mine", ASKS),
+            (Refused, "mine", ASKS),
+        ],
+    ];
+    let copies = tempfile::tempdir().unwrap();
+    crate::editor::unsaved::keep_in(copies.path().join("unsaved"));
+    let opened_or_recovered = OPENED
+        .iter()
+        .map(|steps| (false, *steps))
+        .chain(RECOVERED.iter().map(|steps| (true, *steps)));
+    for (recovered, steps) in opened_or_recovered {
+        let root = retained_save_tests::Checkout::new();
+        let path = root.path().join("live.txt");
+        std::fs::write(&path, "v1").unwrap();
+        if recovered {
+            let directory = copies.path().join("unsaved");
+            crate::editor::unsaved::leave_for_test(&directory, &path, "v0", "mine");
+        }
+        let (card, mut runtime) = opened(root.path(), "live.txt").await;
+        assert!(runtime.configure_save_recovery(Default::default(), vec![root.path().to_owned()]));
+        runtime.set_auto_save(true);
+        assert_eq!(runtime.has_save_conflict(), recovered);
+        let mut on_disk = "v1";
+        for (at, &(step, text, asks)) in steps.iter().enumerate() {
+            let place = format!("step {at}, {step:?}, of {steps:?}");
+            let save = RepositoryAction::Save {
+                card,
+                overwrite: false,
+            };
+            let action = match step {
+                Type(text) => {
+                    type_text(card, &mut runtime, text).await;
+                    None
+                }
+                Agent(text) => {
+                    write_atomically(&path, text);
+                    on_disk = text;
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        while !matches!(&runtime.document, DocumentState::Editable(document)
+                        if match &document.disk_version {
+                            Some(version) => version.text == text,
+                            None => document.saved_text == text,
+                        }) {
+                            change(card, &mut runtime).await;
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| panic!("the file was not read: {place}"));
+                    None
+                }
+                Undo => Some(RepositoryAction::Undo { card }),
+                Redo => Some(RepositoryAction::Redo { card }),
+                Reload => Some(RepositoryAction::Reload { card }),
+                Discard => Some(RepositoryAction::DiscardEdits { card }),
+                Keep => Some(RepositoryAction::KeepBufferVersion { card }),
+                Save => {
+                    on_disk = text;
+                    Some(save)
+                }
+                Refused => Some(save),
+                SaveThenUndo(steps) => {
+                    on_disk = "own";
+                    let saving = runtime.update(save);
+                    for _ in 0..steps {
+                        let task = runtime.update(RepositoryAction::Undo { card });
+                        settle(&mut runtime, task).await;
+                    }
+                    settle(&mut runtime, saving).await;
+                    None
+                }
+                Recreate => {
+                    std::fs::remove_file(&path).unwrap();
+                    until_missing(card, &mut runtime).await;
+                    Some(RepositoryAction::Save {
+                        card,
+                        overwrite: true,
+                    })
+                }
+            };
+            if let Some(action) = action {
+                let task = runtime.update(action);
+                settle(&mut runtime, task).await;
+            }
+            assert_eq!(runtime.editor_text().as_deref(), Some(text), "{place}");
+            assert_eq!(runtime.has_save_conflict(), asks, "{place}");
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                on_disk,
+                "written by {place}"
+            );
+            // Unsaved text is saved by itself exactly while nothing is asked.
+            assert_eq!(
+                runtime.auto_save_revision().is_some(),
+                !asks && text != on_disk,
+                "{place}"
+            );
+        }
+    }
+}
+
 /// A file that stopped being text can be written over with the text, or
 /// opened in its place, and trying to read it again takes neither away.
 #[tokio::test]
@@ -2268,6 +2604,10 @@ async fn staging_and_committing_the_change_being_read_keeps_the_line() {
         runtime.selected_staging_selection(true).is_none(),
         "there is nothing left to stage"
     );
+    assert!(
+        !runtime.can_stage_hunks(),
+        "a press meant to stage a change must not unstage it"
+    );
 
     git(root, &["commit", "-qm", "two"]);
     refresh(&mut runtime, card).await;
@@ -2278,6 +2618,120 @@ async fn staging_and_committing_the_change_being_read_keeps_the_line() {
     git(root, &["commit", "-qm", "three", "--allow-empty"]);
     refresh(&mut runtime, card).await;
     assert_reading(&runtime, &committed);
+
+    let task = runtime.update(RepositoryAction::OpenFile {
+        card,
+        path: "other.md".into(),
+    });
+    settle(&mut runtime, task).await;
+    assert_eq!(runtime.selected_path(), Some(Path::new("other.md")));
+    let task = runtime.update(RepositoryAction::Travel {
+        card,
+        travel: Travel::Back,
+    });
+    settle(&mut runtime, task).await;
+    assert_eq!(runtime.selected_path(), Some(Path::new("notes.md")));
+    assert!(runtime.shows_diff(), "Back goes to the diff");
+    assert_eq!(runtime.diff_basis, committed);
+}
+
+/// Git failing to say where the change went doesn't make it a discarded one.
+/// The rows stay, and the next status asks again.
+#[tokio::test]
+async fn a_failed_search_for_the_change_being_read_is_tried_again() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let (card, mut runtime) = reading_change(root, false).await;
+    git(root, &["commit", "-qam", "two"]);
+    let mut tasks = vec![runtime.refresh_visible(card)];
+    let mut failed = 0;
+    while let Some(task) = tasks.pop() {
+        let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+            continue;
+        };
+        while let Some(action) = stream.next().await {
+            if let iced::runtime::Action::Output(mut action) = action {
+                if let RepositoryAction::DiffBasisRefreshed { result, .. } = &mut action {
+                    *result = Err("Git didn't answer".into());
+                    failed += 1;
+                }
+                tasks.push(runtime.update(action));
+            }
+        }
+    }
+    assert_eq!(failed, 1);
+    assert!(runtime.finds_change() && !runtime.lost_change());
+    assert_eq!(tests::top_text(&runtime), "line 120");
+
+    refresh(&mut runtime, card).await;
+    assert_reading(&runtime, &head_change(root, "HEAD"));
+}
+
+/// A staged change that was edited again before all of it was committed.
+#[tokio::test]
+async fn a_staged_change_being_read_is_found_in_a_commit_with_later_edits() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let (card, mut runtime) = reading_change(root, true).await;
+    assert!(runtime.can_stage_hunks(), "the person opened it as staged");
+    git(root, &["commit", "-qam", "two"]);
+    refresh(&mut runtime, card).await;
+    assert_reading(&runtime, &head_change(root, "HEAD"));
+    assert_eq!(runtime.reviewed_basis(), &DiffBasis::HeadToIndex);
+}
+
+/// A file being read that comes into conflict shows the conflict, and what it
+/// was resolved to once that is staged. One resolved to what `HEAD` has leaves
+/// no change, and no conflict on screen either.
+#[tokio::test]
+async fn a_conflict_in_the_file_being_read_is_shown_until_it_is_resolved() {
+    for keeps_head in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (card, mut runtime) = reading_change(root, false).await;
+        let ours = tests::numbered(1..=200);
+        git(root, &["commit", "-qam", "ours"]);
+        git(root, &["checkout", "-q", "-b", "topic", "HEAD~1"]);
+        commit(root, &ours.replace("line 120\n", "theirs\n"));
+        git(root, &["checkout", "-q", "main"]);
+        let merge = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["merge", "-q", "topic"])
+            .output()
+            .unwrap();
+        assert!(!merge.status.success(), "the merge conflicts");
+        refresh(&mut runtime, card).await;
+        assert!(runtime.shows_diff());
+        assert_eq!(runtime.diff_basis, DiffBasis::IndexToWorktree);
+        assert!(matches!(
+            runtime.displayed_diff_state(),
+            Some(DiffState::Ready(
+                RenderedDiff::NoText(DiffContent::Unmerged { .. }),
+                _
+            ))
+        ));
+
+        let resolved = if keeps_head {
+            ours
+        } else {
+            ours.replace("line 120\n", "both\n")
+        };
+        std::fs::write(root.join("notes.md"), resolved).unwrap();
+        git(root, &["add", "notes.md"]);
+        refresh(&mut runtime, card).await;
+        assert!(runtime.shows_diff());
+        assert_eq!(runtime.lost_change(), keeps_head);
+        if keeps_head {
+            assert!(runtime.displayed_diff_state().is_none());
+        } else {
+            assert_eq!(runtime.diff_basis, DiffBasis::HeadToIndex);
+            assert!(matches!(
+                runtime.displayed_diff_state(),
+                Some(DiffState::Ready(RenderedDiff::Text { .. }, _))
+            ));
+        }
+    }
 }
 
 #[tokio::test]

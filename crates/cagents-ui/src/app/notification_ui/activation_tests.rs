@@ -84,10 +84,10 @@ fn page(id: uuid::Uuid, sequence: u64) -> crate::automations::LifecyclePage {
 }
 
 /// A desktop click on a lifecycle notice reads its exact receipt before
-/// mounting Automations, opens no conversation, and leaves the notice unread,
-/// whether or not the automation still exists.
+/// mounting Automations, opens no conversation, and leaves the notice unread
+/// until the automation it opens is read, whether or not that receipt is kept.
 #[test]
-fn automation_activation_reads_exact_receipt_without_acknowledging() {
+fn automation_activation_opens_it_without_acknowledging_yet() {
     for available in [true, false] {
         let mut app = super::super::tests::context_inspector_test_app(false);
         app.workspace_model.identity = uuid::Uuid::new_v4();

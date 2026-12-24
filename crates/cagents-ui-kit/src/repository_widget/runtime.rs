@@ -30,8 +30,8 @@ impl RepositoryRuntime {
     }
 
     /// Whether this pane's files are on another computer, a device window's
-    /// device, so that what only this computer has (a language server, an
-    /// external editor, crash-recovery custody) does not apply to them.
+    /// device, so that what only this computer has (a language server,
+    /// crash-recovery custody) does not apply to them.
     pub fn files_on_device(&self) -> bool {
         !self.host.is_local()
     }
@@ -75,6 +75,7 @@ impl RepositoryRuntime {
             disk_comparison: None,
             diff_presentation: 0,
             diff_hide_unchanged: true,
+            diff_ignore_whitespace: false,
             files: FileListState::Loading,
             selected: None,
             search_mode: false,
@@ -125,6 +126,7 @@ impl RepositoryRuntime {
             diff_basis: DiffBasis::IndexToWorktree,
             basis_resolution: None,
             auto_save: true,
+            auto_close: true,
             wrap: crate::settings::EditorWrap::default(),
             wrap_diff: None,
             opened_diff_offset: None,
@@ -149,6 +151,7 @@ impl RepositoryRuntime {
             diff_horizontal: 0.0,
             diff_scroll_seen: Cell::new(None),
             diff_viewport_height: Cell::new(0.0),
+            diff_page_shown: Cell::new(false),
             diff_text: Default::default(),
             preview_scroll_id: widget::Id::new(format!("repository.preview.{identity}")),
             preview_scroll_seen: Cell::new(None),
@@ -394,6 +397,35 @@ impl RepositoryRuntime {
         self.apply_diff_viewport(anchor);
         self.capture_diff_viewport();
         self.restore_visible_scroll()
+    }
+
+    pub fn diff_ignore_whitespace(&self) -> bool {
+        self.diff_ignore_whitespace
+    }
+
+    /// Sets the choice without asking for the comparisons it drops, which a
+    /// pane that is still opening does itself.
+    pub fn set_diff_ignore_whitespace(&mut self, ignore: bool) {
+        if self.diff_ignore_whitespace == ignore {
+            return;
+        }
+        self.diff_ignore_whitespace = ignore;
+        // The other layout's place names a row that is about to be another.
+        let other = 1 - self.diff_mode_index();
+        self.viewports.diff[other] = None;
+        self.discard_rendered_diffs();
+    }
+
+    pub fn update_diff_ignore_whitespace(
+        &mut self,
+        card: CardId,
+        ignore: bool,
+    ) -> Task<RepositoryAction> {
+        if self.diff_ignore_whitespace == ignore {
+            return Task::none();
+        }
+        self.set_diff_ignore_whitespace(ignore);
+        self.refresh_diff_presentation(card)
     }
 
     /// Re-renders the open document page for `theme`.
@@ -711,6 +743,7 @@ impl RepositoryRuntime {
             } else {
                 u64::MAX
             },
+            basis: None,
             snapshot_source: text_editor::Content::<cosmic::Renderer>::with_text("B\n")
                 .text_snapshot(),
             snapshot: "B\n".into(),
@@ -873,6 +906,13 @@ impl RepositoryRuntime {
             }),
         );
         runtime
+    }
+
+    /// The change at `index` of the comparison on screen, as its controls
+    /// name it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn shown_hunk(&self, index: usize) -> Option<HunkRef> {
+        self.current_diff_model()?.hunk_ref(index)
     }
 
     /// Whether the comparison on screen has been requested again: from Git,
@@ -1141,7 +1181,6 @@ impl RepositoryRuntime {
         {
             document.history.clear();
             document.saved_history_revision = document.history.revision();
-            document.reload_undo = None;
         }
     }
 
@@ -1282,7 +1321,11 @@ impl RepositoryRuntime {
         let Some(path) = self.selected.as_ref().map(|file| file.path.clone()) else {
             return Task::none();
         };
-        let old_path = self.comparison_old_path();
+        // Git names no rename for a change that has left its list.
+        let old_path = match self.departed_change() {
+            Some(departed) => departed.old_path.clone(),
+            None => self.comparison_old_path(),
+        };
         // A discarded untracked file or committed deletion can disappear from
         // the list entirely. Keep its buffer, but remove all obsolete Git facts.
         // The row stays the path that was opened. A link's comparisons follow
@@ -1305,11 +1348,16 @@ impl RepositoryRuntime {
             self.departed = None;
         } else if self
             .departed_change()
-            .is_some_and(|departed| !departed.gone || !subject.changed())
+            .is_some_and(|departed| match departed.search {
+                Search::Running => true,
+                Search::Failed => false,
+                Search::Nothing => !subject.changed(),
+            })
         {
             // Being looked for, or known to be gone.
         } else if self.shows_diff() && self.kept_comparison_is_shown() {
             // The person staged it, and it has been committed since.
+            self.kept_comparison = None;
             self.lose_change(None);
         } else if (self.diff_basis == DiffBasis::HeadToIndex || !subject.staged)
             && let Some(search) = self.find_committed_change(card, old_path)
@@ -1383,9 +1431,7 @@ impl RepositoryRuntime {
         self.retain_displayed_diff();
         let shown = Arc::clone(self.shared_diff_model()?);
         let current = match &self.document {
-            DocumentState::Editable(document)
-                if !document.dirty && self.diff_basis == DiffBasis::IndexToWorktree =>
-            {
+            DocumentState::Editable(document) if !document.dirty => {
                 Some(document.saved_text.clone())
             }
             _ => None,
@@ -1398,7 +1444,7 @@ impl RepositoryRuntime {
             path,
             basis: previous.clone(),
             old_path: old_path.clone(),
-            gone: false,
+            search: Search::Running,
         });
         let (host, git) = (self.host.clone(), Arc::clone(&self.git));
         Some(cosmic::task::future(async move {
@@ -1434,12 +1480,19 @@ impl RepositoryRuntime {
         // Whatever else was read of the file meanwhile, the answer holds.
         if identity.worktree != self.descriptor.worktree
             || self.selected_path() != Some(identity.path.as_path())
-            || self
-                .departed
-                .as_ref()
-                .is_none_or(|departed| departed.gone || departed.path != identity.path)
+            || self.departed.as_ref().is_none_or(|departed| {
+                departed.search != Search::Running || departed.path != identity.path
+            })
             || self.diff_basis != *previous
         {
+            return Task::none();
+        }
+        if result.is_err()
+            && self.shows_diff()
+            && let Some(departed) = &mut self.departed
+        {
+            // That says nothing about the change, so its rows stay.
+            departed.search = Search::Failed;
             return Task::none();
         }
         let old_path = self.departed.take().and_then(|departed| departed.old_path);
@@ -1468,7 +1521,7 @@ impl RepositoryRuntime {
             path,
             basis: self.diff_basis.clone(),
             old_path,
-            gone: true,
+            search: Search::Nothing,
         });
     }
 
@@ -1485,13 +1538,20 @@ impl RepositoryRuntime {
     /// for in the last commit.
     pub(super) fn finds_change(&self) -> bool {
         self.departed_change()
-            .is_some_and(|departed| !departed.gone)
+            .is_some_and(|departed| departed.search != Search::Nothing)
     }
 
     /// Whether the change that was on screen is neither in the worktree nor
     /// committed.
     pub(super) fn lost_change(&self) -> bool {
-        self.departed_change().is_some_and(|departed| departed.gone)
+        self.departed_change()
+            .is_some_and(|departed| departed.search == Search::Nothing)
+    }
+
+    /// Whether Git couldn't be asked where the change on screen went.
+    pub(super) fn search_failed(&self) -> bool {
+        self.departed_change()
+            .is_some_and(|departed| departed.search == Search::Failed)
     }
 
     /// The comparison this pane went over to by itself, while it shows it.
@@ -3220,7 +3280,7 @@ impl RepositoryRuntime {
     ///
     /// A snippet is inserted as its literal
     /// [`crate::lsp::LspSnippet::text`] — equal to
-    /// [`LspCompletionEdit::new_text`], so the text is right — and its tab
+    /// [`crate::lsp::LspCompletionEdit::new_text`], so the text is right — and its tab
     /// stops are not entered. `text_editor` has no multi-caret or placeholder
     /// concept to enter them with; a following pass that adds one can consume
     /// [`crate::lsp::LspSnippet::stops`], which is why they are carried this
@@ -3344,6 +3404,47 @@ impl RepositoryRuntime {
         true
     }
 
+    /// One level of the open buffer's indentation, while it can be edited.
+    pub fn editor_indentation(&mut self) -> Option<crate::editor_indent::Indentation> {
+        if !self.editable_surface_visible() {
+            return None;
+        }
+        match &mut self.document {
+            DocumentState::Editable(document) => Some(document.indentation()),
+            _ => None,
+        }
+    }
+
+    /// Lays the buffer out as its language server answered, as one undo step
+    /// that leaves the caret on the text it was on. Reports whether anything
+    /// changed.
+    pub fn apply_formatting(&mut self, edits: &[LspTextEdit]) -> bool {
+        if !self.editable_surface_visible() {
+            return false;
+        }
+        // A keystroke recorded but not yet materialised describes the buffer
+        // as it was before this; it has to be said first.
+        self.flush_lsp_change();
+        let DocumentState::Editable(document) = &mut self.document else {
+            return false;
+        };
+        let text = document.content.text();
+        let Some(updated) = with_edits(&text, edits, |line, new_text| {
+            // Servers write LF whatever the file does.
+            document.with_buffer_endings(line, new_text)
+        }) else {
+            return false;
+        };
+        if updated == text {
+            return false;
+        }
+        // Only the lines that differ are edited, however the server put it:
+        // some answer with the whole file, others with a change per space.
+        let edits = document.carry_text(&updated);
+        self.push_lsp_edits(edits);
+        true
+    }
+
     /// Records that the open buffer became the card's LSP document, and does
     /// nothing at all when what loaded was read-only or unreadable.
     ///
@@ -3399,7 +3500,10 @@ impl RepositoryRuntime {
     /// working tree plays no part in that comparison, so staging and the
     /// basis switch are left out of the toolbar.
     pub fn reviews_pull_request(&self) -> bool {
-        matches!(self.diff_basis, DiffBasis::PullRequest { .. })
+        matches!(
+            self.diff_basis,
+            DiffBasis::PullRequest { .. } | DiffBasis::PullRequestSince { .. }
+        )
     }
 
     pub fn shows_diff(&self) -> bool {
@@ -3901,12 +4005,29 @@ impl RepositoryRuntime {
             && (!self.editable_working_diff() || self.working_model_current())
     }
 
+    /// Why no single change can be taken from the comparison on screen: it
+    /// ignores whitespace, and an exact one has other hunks.
+    pub(super) fn hunks_withheld(&self) -> Option<&'static str> {
+        self.diff_model()
+            .is_some_and(|model| !model.has_exact_hunks())
+            .then_some("Show whitespace to stage, revert or copy one change")
+    }
+
     pub(super) fn can_revert_hunks(&self) -> bool {
-        self.hunk_offers().revert && self.hunks_current() && !self.is_saving()
+        self.hunk_offers().revert
+            && self.hunks_current()
+            && self.hunks_withheld().is_none()
+            && !self.is_saving()
     }
 
     pub(super) fn can_stage_hunks(&self) -> bool {
-        self.hunk_offers().stage.is_some() && self.hunks_current() && !self.blocks_navigation()
+        self.hunk_offers().stage.is_some()
+            // Where an agent's staging took the pane, the button under the
+            // pointer would do the opposite of what it did.
+            && self.reviewed_basis() == &self.diff_basis
+            && self.hunks_current()
+            && self.hunks_withheld().is_none()
+            && !self.blocks_navigation()
     }
 
     /// What staging (`stage`) or unstaging `hunk` of the comparison on
@@ -4148,10 +4269,28 @@ impl RepositoryRuntime {
         }
     }
 
+    /// Whether the comparison on screen is of the open buffer, whose history
+    /// has a step for Undo, or for Redo (`redo`), to take there. Any other
+    /// comparison would not show what the step changed.
+    pub fn steps_history_in_diff(&self, redo: bool) -> bool {
+        let DocumentState::Editable(document) = &self.document else {
+            return false;
+        };
+        let has_step = if redo {
+            document.history.can_redo()
+        } else {
+            document.history.can_undo()
+        };
+        has_step
+            && self.shows_diff()
+            && self.editable_working_diff()
+            && self.current_disk_comparison().is_none()
+    }
+
     /// Undoes or redoes one step in the open buffer.
     pub(super) fn step_history(&mut self, card: CardId, redo: bool) -> Task<RepositoryAction> {
         // A history step edits the mounted source buffer, including while Find is open.
-        if self.source_surface != SourceSurface::Editor {
+        if self.source_surface != SourceSurface::Editor && !self.steps_history_in_diff(redo) {
             return Task::none();
         }
         let DocumentState::Editable(document) = &mut self.document else {
@@ -4162,9 +4301,13 @@ impl RepositoryRuntime {
         };
         self.language.context_menu_at = None;
         self.push_lsp_edits(edits);
+        let markdown = self.markdown_task(card);
+        if self.shows_diff() {
+            return Task::batch([markdown, self.working_diff_task(card)]);
+        }
         // Undo from the context menu leaves the keyboard on the menu; the
         // restored caret is only visible in a focused buffer.
-        Task::batch([self.markdown_task(card), self.focus_editor(card)])
+        Task::batch([markdown, self.focus_editor(card)])
     }
 
     /// Reports a run of replacements, in the order they were applied, and
@@ -4548,6 +4691,7 @@ impl RepositoryRuntime {
         let cancellation = CancellationToken::new();
         let syntax_theme = self.syntax_theme;
         let font = self.editor_font;
+        let ignore_whitespace = self.diff_ignore_whitespace;
         let mode = self.wanted_working_diff_mode();
         self.working_diff.active = Some(WorkingDiffJob {
             identity: identity.clone(),
@@ -4569,8 +4713,16 @@ impl RepositoryRuntime {
                 }
                 WorkingDiffMode::Full => {
                     let after = snapshot.without_cached_text().text();
-                    build_document_diff(baseline, after, &source, syntax_theme, font, &cancellation)
-                        .map(|model| WorkingDiffOutcome::Full(Box::new(model)))
+                    build_working_diff(
+                        baseline,
+                        after,
+                        &source,
+                        syntax_theme,
+                        font,
+                        ignore_whitespace,
+                        &cancellation,
+                    )
+                    .map(|model| WorkingDiffOutcome::Full(Box::new(model)))
                 }
             })
             .await
@@ -4842,7 +4994,7 @@ impl RepositoryRuntime {
     }
 
     pub fn can_open_external(&self) -> bool {
-        !self.standalone && self.selected.is_some() && !self.is_saving() && self.host.is_local()
+        !self.standalone && self.selected.is_some() && !self.is_saving()
     }
 
     /// Whether the open buffer reads as Markdown, by its name, its content or
@@ -5057,21 +5209,41 @@ impl RepositoryRuntime {
         true
     }
 
-    /// Puts `text` over the file just opened at `path`, as unsaved edits:
+    /// Takes the unsaved text out of the buffer, for
+    /// [`RepositoryRuntime::carry_unsaved_text`] to put back once the file
+    /// is open again.
+    pub fn take_unsaved_text(&mut self) -> Option<UnsavedText> {
+        let DocumentState::Editable(document) = &self.document else {
+            return None;
+        };
+        if !document.dirty {
+            return None;
+        }
+        let unsaved = UnsavedText {
+            text: document.content.text(),
+            base: document.edited_version(),
+            recovered: document.older_than_file() == Some(DiskVersionOrigin::Recovered),
+        };
+        self.abandon_unsaved_changes().then_some(unsaved)
+    }
+
+    /// Puts `unsaved` over the file just opened at `path`, as unsaved edits:
     /// the buffer a file held before it was renamed, carried to the name it
     /// was renamed to. Undo takes it back to the file's saved text. The
-    /// caret and scroll stay on the same text where the lines allow.
+    /// caret and scroll stay on the same text where the lines allow. If the
+    /// file has changed since the text was made, the reader is asked which
+    /// to keep.
     ///
     /// Refused, answering `false`, unless `path` is open, editable and
     /// clean, so nothing typed since it opened is replaced.
-    pub fn carry_unsaved_text(&mut self, path: &Path, text: &str) -> bool {
+    pub fn carry_unsaved_text(&mut self, path: &Path, unsaved: &UnsavedText) -> bool {
         let DocumentState::Editable(document) = &mut self.document else {
             return false;
         };
         if document.path != path || document.dirty || document.active_save.is_some() {
             return false;
         }
-        let edits = document.carry_text(text);
+        let edits = document.carry_unsaved(unsaved);
         self.push_lsp_edits(edits);
         true
     }

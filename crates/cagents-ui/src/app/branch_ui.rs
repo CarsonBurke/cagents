@@ -90,10 +90,10 @@ pub(super) struct State {
     pending: Option<Pending>,
     /// The comparison last read of each worktree whose changes are loaded.
     cached: HashMap<ActiveWorktreeKey, (Identity, Arc<BranchChangesModel>)>,
-    /// The comparison last read of a branch by name, which the panes showing
-    /// it go on from once the branch has moved. A rebase detaches `HEAD`
-    /// meanwhile.
-    named: Option<(ActiveWorktreeKey, String, DiffBasis)>,
+    /// The branch last read in each worktree and its comparison, which the
+    /// panes showing it go on from once the branch has moved. A rebase
+    /// detaches `HEAD` meanwhile.
+    named: HashMap<ActiveWorktreeKey, (String, DiffBasis)>,
 }
 
 impl State {
@@ -428,17 +428,15 @@ impl Cagents {
             return Task::none();
         };
         let basis = model.basis();
-        let read = (identity.key.clone(), name, basis.clone());
-        let Some((key, name, shown)) = self.branch_ui.named.replace(read) else {
+        let key = &identity.key;
+        let Some((before, shown)) =
+            (self.branch_ui.named).insert(key.clone(), (name.clone(), basis.clone()))
+        else {
             return Task::none();
         };
         let same_base = matches!(&shown, DiffBasis::MergeBaseToHead { base_ref, .. }
             if *base_ref == model.base_ref);
-        if key != identity.key
-            || identity.branch.as_deref() != Some(name.as_str())
-            || !same_base
-            || shown == basis
-        {
+        if before != name || !same_base || shown == basis {
             return Task::none();
         }
         let follow = self.cards.iter_mut().filter_map(|(card, runtime)| {
@@ -501,6 +499,20 @@ impl Cagents {
         basis: DiffBasis,
         opener: Option<CardId>,
     ) -> Task<Message> {
+        self.open_committed_comparison(key, path, old_path, basis, opener)
+            .0
+    }
+
+    /// [`Self::open_committed_file`], and the pane it opens in unless it is
+    /// refused.
+    pub(super) fn open_committed_comparison(
+        &mut self,
+        key: ActiveWorktreeKey,
+        path: RepoPath,
+        old_path: Option<RepoPath>,
+        basis: DiffBasis,
+        opener: Option<CardId>,
+    ) -> (Task<Message>, Option<CardId>) {
         // A pane derives a committed comparison's rename source only from a
         // committed selection, so a rename cannot be shown beside an open
         // buffer.
@@ -518,7 +530,6 @@ impl Cagents {
                 basis,
             },
         )
-        .0
     }
 
     pub(super) fn open_working_change(
@@ -528,14 +539,26 @@ impl Cagents {
         area: crate::repository::ChangeArea,
         opener: Option<CardId>,
     ) -> Task<Message> {
+        self.open_working_comparison(key, path, area, opener).0
+    }
+
+    /// [`Self::open_working_change`], and the pane it opens in unless it is
+    /// refused.
+    pub(super) fn open_working_comparison(
+        &mut self,
+        key: ActiveWorktreeKey,
+        path: RepoPath,
+        area: crate::repository::ChangeArea,
+        opener: Option<CardId>,
+    ) -> (Task<Message>, Option<CardId>) {
         if self.modal_is_open() || !self.source_control_is_active(&key) {
-            return Task::none();
+            return (Task::none(), None);
         }
         let Some((file, basis)) = self
             .source_control_model(&key)
             .and_then(|source| source.working_diff_target(&path, area))
         else {
-            return Task::none();
+            return (Task::none(), None);
         };
         let origin = path.as_path().to_owned();
         let (task, card) =
@@ -547,7 +570,7 @@ impl Cagents {
         {
             runtime.review_origin = Some((origin, area));
         }
-        task
+        (task, card)
     }
 
     /// The list `card`'s comparison steps through, and where its file is in
@@ -613,7 +636,7 @@ impl Cagents {
                 let position = branch.review_position(&path);
                 return Some((source.key.clone(), ReviewScope::Branch, position));
             }
-            DiffBasis::PullRequest { .. } => return None,
+            DiffBasis::PullRequest { .. } | DiffBasis::PullRequestSince { .. } => return None,
         };
         let position = source.review_position(&scope, &path)?;
         Some((source.key.clone(), scope, position))
@@ -738,13 +761,16 @@ impl Cagents {
             .filter(|(_, scope, _)| drawn(scope))
     }
 
-    /// Has the comparison of `path` just opened, in the focused pane, start at
-    /// `start`.
-    pub(super) fn start_comparison_at(&mut self, path: &RepoPath, start: DiffStart) {
-        if let Some(CardRuntime::Repository(runtime)) = self
-            .workspace
-            .focused()
-            .and_then(|card| self.cards.get_mut(&card))
+    /// Has the comparison of `path` being opened in `card`, if one is, start
+    /// at `start`.
+    pub(super) fn start_comparison_at(
+        &mut self,
+        card: Option<CardId>,
+        path: &RepoPath,
+        start: DiffStart,
+    ) {
+        if let Some(CardRuntime::Repository(runtime)) =
+            card.and_then(|card| self.cards.get_mut(&card))
         {
             runtime.open_at(path.as_path().to_owned(), start);
         }
@@ -779,8 +805,9 @@ impl Cagents {
         let (key, scope, file) = self.file_past_changes(card, forward)?;
         self.review_advanced = None;
         let path = file.path.clone();
-        let open = self.go_to_review_file(key, scope, file, card);
+        let (open, opened) = self.go_to_review_file(key, scope, file, card);
         self.start_comparison_at(
+            opened,
             &path,
             if forward {
                 DiffStart::FirstChange
@@ -819,7 +846,7 @@ impl Cagents {
             return Task::none();
         };
         let (key, file) = (source.key.clone(), file.into());
-        self.go_to_review_file(key, scope, file, card)
+        self.go_to_review_file(key, scope, file, card).0
     }
 
     /// Opens the file before or after `card`'s in its review list, in the
@@ -833,7 +860,7 @@ impl Cagents {
             return Task::none();
         };
         self.review_advanced = None;
-        self.go_to_review_file(key, scope, file, card)
+        self.go_to_review_file(key, scope, file, card).0
     }
 
     /// The file before or after a pane's in what it reviews. New files come
@@ -873,7 +900,7 @@ impl Cagents {
         scope: ReviewScope,
         file: ReviewFile,
         card: CardId,
-    ) -> Task<Message> {
+    ) -> (Task<Message>, Option<CardId>) {
         let path = file.path.clone();
         // A step repeated before the pane has shown the last one goes to the
         // same file, which is noted already.
@@ -884,9 +911,9 @@ impl Cagents {
                 .filter(|reviewed| reviewed.card == card && reviewed.path == path)
                 .map(|reviewed| reviewed.opener)
         });
-        let open = self.open_review_file(key, scope, file, card);
+        let opened = self.open_review_file(key, scope, file, card);
         self.set_review_opener(opener, &path);
-        open
+        opened
     }
 
     /// Whether `card`'s diff offers to stage or unstage its file.
@@ -1163,7 +1190,7 @@ impl Cagents {
             SidebarAction::Unstage { key, selection }
         }));
         let advance = match next {
-            Some((key, scope, file)) => self.go_to_review_file(key, scope, file, card),
+            Some((key, scope, file)) => self.go_to_review_file(key, scope, file, card).0,
             None => Task::none(),
         };
         Task::batch([staging, advance])
@@ -1208,7 +1235,7 @@ impl Cagents {
         scope: ReviewScope,
         file: ReviewFile,
         card: CardId,
-    ) -> Task<Message> {
+    ) -> (Task<Message>, Option<CardId>) {
         let ReviewFile { path, old_path } = file;
         match scope {
             ReviewScope::Changes(area) => {
@@ -1217,7 +1244,7 @@ impl Cagents {
                     path: path.clone(),
                     area,
                 });
-                self.open_working_change(key, path, area, Some(card))
+                self.open_working_comparison(key, path, area, Some(card))
             }
             ReviewScope::Commit(oid) => {
                 let Some(parent) = self
@@ -1225,14 +1252,14 @@ impl Cagents {
                     .and_then(|source| source.commit_files(&oid))
                     .map(|changes| changes.commit.parent.clone())
                 else {
-                    return Task::none();
+                    return (Task::none(), None);
                 };
                 self.sidebar_state.apply(&SidebarAction::OpenCommitFile {
                     key: key.clone(),
                     oid: oid.clone(),
                     path: path.clone(),
                 });
-                self.open_committed_file(
+                self.open_committed_comparison(
                     key,
                     path,
                     old_path,
@@ -1245,7 +1272,7 @@ impl Cagents {
                     .source_control_model(&key)
                     .and_then(|source| self.listed_branch(source))
                 else {
-                    return Task::none();
+                    return (Task::none(), None);
                 };
                 let (base_ref, head, merge_base) = (
                     branch.base_ref.clone(),
@@ -1260,7 +1287,7 @@ impl Cagents {
                     head: head.clone(),
                     merge_base: merge_base.clone(),
                 });
-                self.open_committed_file(
+                self.open_committed_comparison(
                     key,
                     path,
                     old_path,
