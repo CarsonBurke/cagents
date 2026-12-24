@@ -1958,6 +1958,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                 |error| tracing::warn!(%error, "deleting finished worktrees is unavailable"),
             )
             .ok()
+            .flatten()
     };
     let mut schedule_service = if recovery_only || workspace_reopening(&host) {
         None
@@ -2165,7 +2166,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                     .inspect_err(
                         |error| tracing::warn!(%error, "deleting finished worktrees is unavailable"),
                     )
-                    .ok();
+                    .ok()
+.flatten();
                 schedule_service = schedules::start(&host)
                     .inspect_err(|error| tracing::warn!(%error, "scheduled runs are unavailable"))
                     .ok();

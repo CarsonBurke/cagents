@@ -3,7 +3,7 @@
 //! left for a decision about that worktree alone.
 use super::{Handle, SharedHost, Subject, analysis};
 use crate::{
-    repository::{RepositoryService, ignored_beyond},
+    repository::{CancellationToken, RepositoryService, ignored_beyond},
     work::{
         ACTIVE_WINDOW_MS, ActivitySource, ClearingPlan, Item, PlanClearing, PullRequestState,
         RemovalPlan,
@@ -21,7 +21,7 @@ impl Handle {
         request: &PlanClearing,
     ) -> Result<ClearingPlan, String> {
         let subject = self.subject(host, &request.scope, &request.item)?;
-        self.clearing_plan_of(host, &subject)
+        self.clearing_plan_of(host, &subject, &self.0.cancellation)
     }
 
     /// [`Self::clearing_plan`] for a card already found.
@@ -29,9 +29,9 @@ impl Handle {
         &self,
         host: &SharedHost,
         subject: &Subject,
+        cancellation: &CancellationToken,
     ) -> Result<ClearingPlan, String> {
         let path = &subject.request.path;
-        let cancellation = &self.0.cancellation;
         let inspection =
             analysis::inspect(&subject.request, cancellation).map_err(|error| error.to_string())?;
         let plan = subject.plan(inspection);

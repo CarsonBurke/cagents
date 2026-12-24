@@ -154,3 +154,30 @@ fn a_file_changed_lately_shows_on_disk() {
     assert!(untouched_on_disk(path, now - 2 * UNTOUCHED).is_err());
     assert!(untouched_on_disk(&path.join("gone"), now).is_err());
 }
+
+#[test]
+fn a_worktree_that_holds_work_is_read_ever_less_often() {
+    let facts = |oid: &str| (Some(oid.to_owned()), Some(1));
+    let now = Instant::now();
+    let holds = Stays::Holds("it holds ignored files".into());
+    let after = |stays: &Stays, oid: &str, before: Option<&Rest>| {
+        Rest::after(stays, facts(oid), before, now)
+    };
+
+    let first = after(&holds, "a", None);
+    assert!(first.lasts(&facts("a"), now + STAYS - Duration::from_secs(1)));
+    assert!(!first.lasts(&facts("a"), now + STAYS));
+    // A new commit is looked at right away.
+    assert!(!first.lasts(&facts("b"), now));
+
+    let second = after(&holds, "a", Some(&first));
+    assert_eq!(second.length, 2 * STAYS);
+    let third = after(&holds, "a", Some(&second));
+    let fourth = after(&holds, "a", Some(&third));
+    assert_eq!(after(&holds, "a", Some(&fourth)).length, STAYS_LONGEST);
+    assert_eq!(after(&holds, "b", Some(&fourth)).length, STAYS);
+
+    let busy = after(&"a pane opens in it".into(), "a", Some(&fourth));
+    assert_eq!(busy.length, BUSY);
+    assert_eq!(after(&holds, "a", Some(&busy)).length, STAYS);
+}

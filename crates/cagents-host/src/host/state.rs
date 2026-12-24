@@ -1001,6 +1001,7 @@ pub(crate) struct HostLock {
     agent_probes: Arc<super::activity::Probes>,
     account_lifecycle: super::account_lifecycle::Reservations,
     worktree_removals: super::worktree_removal::Reservations,
+    stop_awaits_removals: std::sync::atomic::AtomicBool,
     native_execution_observations: super::agent_execution::observations::Pending,
     native_actor_outcomes: super::chat::retained_actor::OutcomesBroker,
     exited_queue_archive: super::chat::queue_transfer::SharedArchive,
@@ -1083,6 +1084,7 @@ impl HostLock {
             agent_probes,
             account_lifecycle,
             worktree_removals,
+            stop_awaits_removals: std::sync::atomic::AtomicBool::new(false),
             native_execution_observations,
             native_actor_outcomes,
             exited_queue_archive,
@@ -1243,6 +1245,12 @@ impl HostLock {
 
     pub(in crate::host) fn account_lifecycle(&self) -> &super::account_lifecycle::Reservations {
         &self.account_lifecycle
+    }
+
+    /// Whether an upgrade or shutdown was refused for a worktree removal, and
+    /// is likely to be asked for again.
+    pub(in crate::host) fn stop_awaits_removals(&self) -> &std::sync::atomic::AtomicBool {
+        &self.stop_awaits_removals
     }
 
     pub(in crate::host) fn worktree_removals(&self) -> &super::worktree_removal::Reservations {

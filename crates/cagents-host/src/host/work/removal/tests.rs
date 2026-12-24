@@ -1,14 +1,15 @@
 use super::*;
+#[cfg(target_os = "linux")]
+use crate::{
+    host::work::finished::Stays,
+    terminal_ipc::ServerMessage,
+    workspace_model::{delta::ViewRevision, views},
+    worktree_content::Verdict,
+};
 use crate::{
     model::ProjectKind,
     work::{Removal, Request, Response},
     workspace_model::ModelEdit,
-};
-#[cfg(target_os = "linux")]
-use crate::{
-    terminal_ipc::ServerMessage,
-    workspace_model::{delta::ViewRevision, views},
-    worktree_content::Verdict,
 };
 use std::{process::Command, sync::Arc};
 
@@ -282,16 +283,23 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
     let board = handle.board(&fixture.host, &Scope::All, false).unwrap();
     let card = Handle::card(&board, "landed").unwrap();
     let judged = std::cell::Cell::new(0);
+    // The daemon stops at this judgement, if it comes to that.
+    let stops_at = std::cell::Cell::new(None);
     let remove = |allowed: usize| {
         judged.set(0);
-        handle.remove_finished(&fixture.host, &card, &landed, |_, item| {
+        let cancellation = CancellationToken::new();
+        let still = |_: &crate::work::Board, item: &crate::work::Item| {
             assert_eq!(item.key, card.key);
             judged.set(judged.get() + 1);
+            if stops_at.get() == Some(judged.get()) {
+                cancellation.cancel();
+            }
             if judged.get() > allowed {
                 return Err("no longer allowed".into());
             }
             Ok(())
-        })
+        };
+        handle.remove_finished(&fixture.host, &card, &landed, still, &cancellation)
     };
     // As if nobody had been there for two days.
     let age = || {
@@ -307,16 +315,25 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
     };
     let stays = |allowed, why: &str| {
         let error = remove(allowed).unwrap_err();
-        assert!(error.contains(why), "{error}");
+        assert!(error.to_string().contains(why), "{error}");
         assert!(landed.join("readme").exists());
+        error
     };
 
     stays(2, "changed within the last day");
     age();
     stays(0, "no longer allowed");
     // Turned off while the worktree was being read.
-    stays(1, "no longer allowed");
+    let error = stays(1, "no longer allowed");
+    assert!(matches!(error, Stays::Busy(_)));
     assert_eq!(judged.get(), 2);
+    // The daemon stops before the worktree is read, and after.
+    for judgement in [1, 2] {
+        stops_at.set(Some(judgement));
+        stays(2, "");
+        assert_eq!(judged.get(), judgement);
+    }
+    stops_at.set(None);
 
     // An agent that isn't running would come back to it.
     let db = rusqlite::Connection::open(root.join("data/registry.sqlite3")).unwrap();
@@ -333,7 +350,8 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
     let note = landed.join("note");
     std::fs::write(&note, "a person's\n").unwrap();
     age();
-    stays(2, "would lose");
+    let error = stays(2, "would lose");
+    assert!(matches!(error, Stays::Holds(_)));
     std::fs::remove_file(&note).unwrap();
     age();
 

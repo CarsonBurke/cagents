@@ -1290,24 +1290,29 @@ A worktree goes only if all of this holds:
 
 - its branch counts as **Landed** on the Work board, everything in it is in the
   default branch, and you haven't pinned its card
-- neither it nor its pull request was touched for a day
+- for a day, nothing was committed, its pull request didn't change, and no file
+  or folder at its top level did
 - it lies in the project's worktree directory, and isn't locked
 - no pane, agent or automation opens in it, even one that is stopped or turned
-  off, and no process is in it
+  off, and none of your programs on that computer is in it
 - `cagents work rm --landed` would remove it: there are no uncommitted changes,
   untracked files or ignored files outside folders that tools recreate
 
 Its branch always stays, so `git worktree add` brings the worktree back. Files
-in folders that tools recreate, such as `node_modules`, are not kept.
+in folders that tools recreate, such as `node_modules`, `build` or `dist`, are
+not kept.
 
 The daemon looks every 10 minutes and deletes one worktree at a time, with a
-rest after each. Its log names each one it deleted, and why others stay.
+rest after each. Its log names each one it deleted, and why a finished one
+stays.
 Turning the setting off stops it before the next one.
 
 Everything is checked again right before the deletion. A program outside cagents
 that starts writing into the worktree in the moment Git deletes it can still
-lose what it writes. Lock a worktree that such a program uses, with
-`git worktree lock`, or leave the setting off.
+lose what it writes. The daemon also can't see a container that has the folder
+mounted, another user's programs, or another computer that shares the disk.
+Lock a worktree that any of these uses, with `git worktree lock`, or leave the
+setting off.
 
 ### Restore what a removal kept
 

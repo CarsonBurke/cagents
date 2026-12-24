@@ -615,6 +615,9 @@ pub(super) fn admit(
             | ClientRequest::ShutdownV1 { .. }
     ) && !scopes(host).is_empty()
     {
+        // Those nobody asked for hold off, so that asking again works.
+        host.stop_awaits_removals()
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         return Err(refusal(
             "A worktree removal is still finishing. Wait for it before shutting down or upgrading this daemon.",
         ));

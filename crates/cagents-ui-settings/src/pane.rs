@@ -937,7 +937,7 @@ vec![settings_group("", "", fields),            settings_group(
                     .chain(cfg!(target_os = "linux").then(|| {
                         toggle(
                             SettingsField::DeleteFinishedWorktrees,
-                            "A day after its pull request merged, if nothing in it would be lost and nobody uses it. Its branch stays.",
+                            "A day after its pull request merged, if it holds no unsaved work and nothing in cagents uses it. Its branch stays.",
                             draft.delete_finished_worktrees,
                         )
                         .keywords("clean up cleanup merged landed remove disk space automatic delete_finished_worktrees")

@@ -41,7 +41,11 @@ pub(super) enum Care<'a> {
     /// Nobody: this must still allow it once nothing new can start in the
     /// worktree, and Git isn't told to force it, so Git's own check for
     /// changed and untracked files comes last.
-    Unattended(&'a dyn Fn() -> Result<(), String>),
+    Unattended {
+        allows: &'a dyn Fn() -> Result<(), String>,
+        /// Stops it until Git starts to delete.
+        cancellation: &'a CancellationToken,
+    },
 }
 
 impl Handle {
@@ -77,7 +81,10 @@ impl Handle {
     ) -> Result<Removed, String> {
         use crate::worktree_cleanup::{FencedTarget, WindowPolicy, remove_fenced};
         let request = &subject.request;
-        let cancellation = &self.0.cancellation;
+        let cancellation = match care {
+            Care::Accepted => &self.0.cancellation,
+            Care::Unattended { cancellation, .. } => cancellation,
+        };
         // From here no session starts inside the worktree.
         let reservation = super::super::worktree_removal::Reservation::install(host, &request.path)
             .map_err(|error| error.message)?;
@@ -86,7 +93,7 @@ impl Handle {
         }
         reservation.ensure_unoccupied(host)?;
         reservation.ensure_no_processes()?;
-        if let Care::Unattended(allows) = care {
+        if let Care::Unattended { allows, .. } = care {
             allows()?;
         }
         let inspection =
@@ -123,7 +130,13 @@ impl Handle {
                             ContentError::Changed => CHANGED.into(),
                             error => error.to_string(),
                         })
-                })
+                })?;
+                // Git's deletion is not to be cut short, so this is the last
+                // moment to stop it.
+                if matches!(care, Care::Unattended { .. }) && cancellation.is_cancelled() {
+                    return Err("the daemon is stopping".into());
+                }
+                Ok(())
             },
             matches!(care, Care::Accepted),
             GIT_REMOVE_TIMEOUT,

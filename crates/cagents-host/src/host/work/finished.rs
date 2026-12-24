@@ -13,7 +13,7 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Weak},
+    sync::{Arc, Weak, atomic::Ordering::Relaxed},
     thread::JoinHandle,
     time::{Duration, Instant, SystemTime},
 };
@@ -36,14 +36,23 @@ const SETTLE: Duration = Duration::from_secs(10 * 60);
 const LOOK: Duration = Duration::from_secs(10 * 60);
 /// How long nothing may have touched a worktree or its pull request.
 const UNTOUCHED: Duration = Duration::from_secs(24 * 60 * 60);
-/// How long a worktree that stayed is left alone, unless it changes: finding
-/// out why reads all of it.
+/// How long a worktree that stayed is left alone, unless it changes, when only
+/// what uses it was in the way.
+const BUSY: Duration = Duration::from_secs(60 * 60);
+/// The same when it holds something that would be lost, which takes reading all
+/// of it to find out. Each further time doubles it, up to [`STAYS_LONGEST`].
 const STAYS: Duration = Duration::from_secs(6 * 60 * 60);
+const STAYS_LONGEST: Duration = Duration::from_secs(48 * 60 * 60);
 /// The shortest rest after each worktree read or deleted. It rests at least
 /// as long as that took, so a long backlog leaves the disk to others.
 const REST: Duration = Duration::from_secs(5);
 
-pub(in crate::host) fn start(host: &SharedHost) -> Result<Cleaning, String> {
+/// `None` where nothing can say that no other program uses a folder: there,
+/// nothing is deleted.
+pub(in crate::host) fn start(host: &SharedHost) -> Result<Option<Cleaning>, String> {
+    if !cfg!(target_os = "linux") {
+        return Ok(None);
+    }
     let inner = Arc::new(Inner {
         host: Arc::downgrade(host),
         wake: Wake::default(),
@@ -54,14 +63,14 @@ pub(in crate::host) fn start(host: &SharedHost) -> Result<Cleaning, String> {
         .name("finished-worktrees".into())
         .spawn(move || owner.run())
         .map_err(|error| error.to_string())?;
-    Ok(Cleaning {
+    Ok(Some(Cleaning {
         inner,
         thread: Some(thread),
-    })
+    }))
 }
 
-/// Owns the thread. Dropping it lets a deletion under way finish, starts no
-/// other and joins the thread.
+/// Owns the thread. Dropping it lets a deletion Git has begun finish, stops
+/// anything before that and joins the thread.
 pub(in crate::host) struct Cleaning {
     inner: Arc<Inner>,
     thread: Option<JoinHandle<()>>,
@@ -83,8 +92,67 @@ struct Inner {
     cancellation: CancellationToken,
 }
 
-/// A worktree that stayed: the commit and the last activity it had then.
-type Stayed = HashMap<PathBuf, (Option<String>, Option<u64>, Instant)>;
+/// The worktrees that stayed, by their path.
+type Stayed = HashMap<PathBuf, Rest>;
+
+/// How long a worktree that stayed is left alone.
+struct Rest {
+    /// The commit and the last activity it had. Others end the rest.
+    facts: Facts,
+    since: Instant,
+    length: Duration,
+}
+
+type Facts = (Option<String>, Option<u64>);
+
+impl Rest {
+    /// The rest after `stays`, following `before` if it rested already.
+    fn after(stays: &Stays, facts: Facts, before: Option<&Self>, now: Instant) -> Self {
+        let length = match stays {
+            Stays::Busy(_) => BUSY,
+            Stays::Holds(_) => before
+                .filter(|before| before.facts == facts && before.length >= STAYS)
+                .map_or(STAYS, |before| (before.length * 2).min(STAYS_LONGEST)),
+        };
+        Self {
+            facts,
+            since: now,
+            length,
+        }
+    }
+
+    fn lasts(&self, facts: &Facts, now: Instant) -> bool {
+        self.facts == *facts && now.duration_since(self.since) < self.length
+    }
+}
+
+/// Why a finished worktree stays.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Stays {
+    /// Something uses it, or may, or it couldn't be told.
+    Busy(String),
+    /// It holds what its removal would lose.
+    Holds(String),
+}
+
+impl From<String> for Stays {
+    fn from(reason: String) -> Self {
+        Self::Busy(reason)
+    }
+}
+
+impl From<&str> for Stays {
+    fn from(reason: &str) -> Self {
+        Self::Busy(reason.to_owned())
+    }
+}
+
+impl std::fmt::Display for Stays {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Busy(reason) | Self::Holds(reason)) = self;
+        formatter.write_str(reason)
+    }
+}
 
 impl Inner {
     fn run(&self) {
@@ -109,53 +177,60 @@ impl Inner {
     }
 
     fn look(&self, host: &SharedHost, stayed: &mut Stayed) -> Result<(), String> {
-        if allowed_in(host)?.is_none() {
+        let Some(managed) = allowed_in(host)? else {
             stayed.clear();
+            return Ok(());
+        };
+        // One was refused since the last look: leave the way clear until the
+        // next, for whoever asks again.
+        if host.stop_awaits_removals().swap(false, Relaxed) {
             return Ok(());
         }
         let Some(work) = host.services().work() else {
             return Ok(());
         };
         let board = work.glance(host, &Scope::All)?;
-        stayed.retain(|path, (_, _, at)| at.elapsed() < STAYS && path.exists());
+        stayed.retain(|path, _| path.exists());
         // The longest untouched first.
         for item in board.items.iter().rev() {
-            // Read for each, since a backlog takes a while.
-            let Some(managed) = allowed_in(host)? else {
-                return Ok(());
-            };
-            let now = SystemTime::now();
-            let Some(path) = finished(&board, item, &managed, now) else {
+            let Some(path) = finished(&board, item, &managed, SystemTime::now()) else {
                 continue;
             };
             let facts = (
                 item.head.as_ref().map(|head| head.oid.clone()),
                 item.touched_at_unix_ms(),
             );
+            let started = Instant::now();
             if stayed
                 .get(&path)
-                .is_some_and(|(head, touched, _)| (head, touched) == (&facts.0, &facts.1))
+                .is_some_and(|rest| rest.lasts(&facts, started))
             {
                 continue;
             }
-            let started = Instant::now();
-            let removed =
-                work.remove_finished(host, item, &path, |board, item| match allowed_in(host)? {
-                    Some(managed) => finished(board, item, &managed, SystemTime::now())
-                        .filter(|now| *now == path)
-                        .map(drop)
-                        .ok_or_else(|| "it is no longer finished".to_owned()),
-                    None => Err("the setting was turned off".to_owned()),
-                });
+            // Asked again for each, since a backlog takes a while. An upgrade
+            // or shutdown that a removal held up goes first.
+            if allowed_in(host)?.is_none() || host.stop_awaits_removals().load(Relaxed) {
+                return Ok(());
+            }
+            let still = |board: &Board, item: &Item| match allowed_in(host)? {
+                Some(managed) => finished(board, item, &managed, SystemTime::now())
+                    .filter(|now| *now == path)
+                    .map(drop)
+                    .ok_or_else(|| "it is no longer finished".to_owned()),
+                None => Err("the setting was turned off".to_owned()),
+            };
+            let removed = work.remove_finished(host, item, &path, still, &self.cancellation);
             match removed {
                 Ok(removed) => tracing::info!(
                     path = %removed.path.display(),
                     branch = item.branch.as_deref().unwrap_or_default(),
                     "deleted a finished worktree and kept its branch"
                 ),
+                Err(_) if self.cancellation.is_cancelled() => return Ok(()),
                 Err(reason) => {
                     tracing::info!(path = %path.display(), %reason, "a finished worktree stays");
-                    stayed.insert(path, (facts.0, facts.1, Instant::now()));
+                    let rest = Rest::after(&reason, facts, stayed.get(&path), Instant::now());
+                    stayed.insert(path, rest);
                 }
             }
             if !self.rest(started.elapsed().max(REST)) {
@@ -251,7 +326,8 @@ impl Handle {
         card: &Item,
         path: &Path,
         still: impl Fn(&Board, &Item) -> Result<(), String>,
-    ) -> Result<crate::work::Removed, String> {
+        cancellation: &CancellationToken,
+    ) -> Result<crate::work::Removed, Stays> {
         let scope = Scope::Project(card.project.clone());
         let current = || {
             let board = self.glance(host, &scope)?;
@@ -282,9 +358,9 @@ impl Handle {
         let item = current()?;
         ensure_unused()?;
         let subject = self.subject_of(item)?;
-        let plan = self.clearing_plan_of(host, &subject)?;
+        let plan = self.clearing_plan_of(host, &subject, cancellation)?;
         if let Some(reason) = plan.stays {
-            return Err(reason);
+            return Err(Stays::Holds(reason));
         }
         let inspection = plan.plan.inspection;
         if inspection.branch.is_none() || inspection.branch != subject.item.branch {
@@ -301,11 +377,15 @@ impl Handle {
                 keep: crate::work::Keep::Nothing,
                 delete_branch: false,
             },
-            removal::Care::Unattended(&|| {
-                current()?;
-                ensure_unused()
-            }),
+            removal::Care::Unattended {
+                allows: &|| {
+                    current()?;
+                    ensure_unused()
+                },
+                cancellation,
+            },
         )
+        .map_err(Stays::from)
     }
 }
 
