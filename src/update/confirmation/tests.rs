@@ -269,6 +269,64 @@ fn a_confirmed_idle_wait_goes_on_when_a_reviewed_idle_chat_works_again() {
     }
 }
 
+/// Closing a chat or terminal while a confirmed update waits leaves the answer
+/// standing, under either way of updating. An unanswered review of the same
+/// change is asked again, and so is anything that took the closed one's place.
+#[test]
+fn a_confirmed_wait_goes_on_when_a_reviewed_chat_or_terminal_closes() {
+    for policy in [impact::Policy::WhenIdle, impact::Policy::Interrupt] {
+        for kind in [
+            impact::SessionKind::Terminal,
+            impact::SessionKind::NativeChat,
+        ] {
+            let mut reviewed = working_preview();
+            let daemon = reviewed.daemon.as_mut().unwrap();
+            daemon.policy = policy;
+            let closed = impact::SessionImpact {
+                id: crate::model::TerminalId::new(),
+                kind,
+                title: "Build".into(),
+                identity: "exact build".into(),
+                disposition: impact::Disposition::Continues,
+                reason: "Carried".into(),
+                ..daemon.sessions[0].clone()
+            };
+            daemon.sessions.push(closed.clone());
+            // The saved pane was inspected before the review opened.
+            reviewed.labels.names.insert(closed.id, "Build".into());
+            let after = |change: &dyn Fn(&mut Vec<impact::SessionImpact>)| {
+                let mut current = reviewed.clone();
+                change(&mut current.daemon.as_mut().unwrap().sessions);
+                current
+            };
+            let gone = after(&|sessions| sessions.truncate(1));
+            for approval in [Approval::Granted, Approval::Required] {
+                let mut review = Review::new(policy, reviewed.clone(), approval);
+                let nonce = review.nonce.clone();
+                review.observe(gone.clone());
+                assert_eq!(review.approval, approval);
+                assert_eq!(review.nonce == nonce, approval == Approval::Granted);
+                assert_eq!(review.preview, gone);
+            }
+            for other in [
+                // Another one opened in its place.
+                after(&|sessions| sessions[1].id = crate::model::TerminalId::new()),
+                // The same pane runs something else.
+                after(&|sessions| sessions[1].identity = "another build".into()),
+                // What is left needs attention.
+                after(&|sessions| {
+                    sessions.truncate(1);
+                    sessions[0].disposition = impact::Disposition::Blocked;
+                }),
+            ] {
+                let mut review = Review::new(policy, reviewed.clone(), Approval::Granted);
+                review.observe(other);
+                assert_eq!(review.approval, Approval::Required);
+            }
+        }
+    }
+}
+
 /// A turn a confirmed wait lets finish may start background tasks, which the
 /// review lists as what interrupting would stop. Waiting stops none of them,
 /// so the answer stands, whether or not the chat was working when reviewed.

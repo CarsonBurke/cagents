@@ -906,8 +906,18 @@ impl DaemonImpact {
     /// finish, and waiting stops nothing. Only the wait itself may widen so:
     /// a step past it takes a working conversation as a change, and choosing
     /// to interrupt instead needs a review that lists the new tasks.
+    ///
+    /// Under either policy a chat or terminal that has closed since is left
+    /// out: nothing is done to it any more. One that replaced it has its own
+    /// ID or identity, and still needs an answer.
     pub fn waiting_again(&self, observed: &Self) -> Self {
         let mut waits = self.clone();
+        waits.sessions.retain(|session| {
+            observed
+                .sessions
+                .iter()
+                .any(|current| current.id == session.id && current.kind == session.kind)
+        });
         if self.policy != Policy::WhenIdle {
             return waits;
         }
