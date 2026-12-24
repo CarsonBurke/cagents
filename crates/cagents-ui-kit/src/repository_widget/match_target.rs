@@ -186,6 +186,8 @@ mod tests {
         runtime.document = DocumentState::Editable(EditorDocument::unlinked(
             "notes.txt".into(),
             "one\ntwo needle\nthree\n".into(),
+            blake3::hash(b"one\ntwo needle\nthree\n"),
+            false,
         ));
         let open = |runtime: &mut RepositoryRuntime, target| {
             runtime.update(RepositoryAction::OpenMatch {

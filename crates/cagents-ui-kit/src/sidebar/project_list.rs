@@ -1299,7 +1299,7 @@ fn search_files_row(words: &str, modal_open: bool) -> Element<'static, SidebarAc
     widget::button::custom(
         widget::row::with_children(vec![
             crate::ui_controls::passive_icon(Icon::Search.handle(), design::ROW_ICON_SIZE),
-            crate::ui_controls::FadeText::body(label.clone()).into(),
+            crate::ui_controls::FadeText::new(label.clone()).into(),
         ])
         .spacing(space::S)
         .align_y(Alignment::Center)
