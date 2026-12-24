@@ -369,14 +369,38 @@ pub(super) fn create_history_for_start(
     launch: &Launch,
     reason: &str,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
-    struct SavedHistory(Step);
+    struct SavedHistory {
+        pages: rollout::Pages,
+        initial: Step,
+    }
+    impl SavedHistory {
+        fn page(&mut self) -> Result<Event, String> {
+            let items = self.pages.earlier().map_err(|error| error.to_string())?;
+            Ok(Event::History {
+                items,
+                has_earlier: self.pages.has_earlier(),
+                unfetched: None,
+            })
+        }
+    }
     impl Adapter for SavedHistory {
         fn initialize(&mut self) -> Result<Step, String> {
-            Ok(std::mem::take(&mut self.0))
+            let page = self.page()?;
+            let mut step = std::mem::take(&mut self.initial);
+            step.events.insert(0, page);
+            Ok(step)
         }
 
-        fn command(&mut self, _: Command) -> Result<Step, String> {
-            Err("The saved Codex conversation is read-only".into())
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            match command {
+                Command::LoadEarlier if self.pages.has_earlier() => Ok(Step {
+                    events: vec![self.page()?],
+                    ..Step::default()
+                }),
+                Command::LoadEarlier => Err("Codex has no earlier saved history".into()),
+                Command::Refresh => Ok(Step::default()),
+                _ => Err("The saved Codex conversation is read-only".into()),
+            }
         }
 
         fn receive(&mut self, _: Value) -> Result<Step, String> {
@@ -395,12 +419,14 @@ pub(super) fn create_history_for_start(
     let path = crate::agent::codex_rollout(&home, id)
         .or_else(|error| crate::agent::codex_archived_rollout(&home, id).map_err(|_| error))
         .map_err(super::SetupError::Unavailable)?;
-    let items = rollout::read(&path).map_err(super::SetupError::Unavailable)?;
-    let mut events = vec![Event::History {
-        items,
-        has_earlier: false,
-        unfetched: None,
-    }];
+    let pages = rollout::Pages::open(&path).map_err(super::SetupError::Unavailable)?;
+    let mut events = Vec::new();
+    // The first page need not reach the prompt that names the conversation.
+    if pages.are_several()
+        && let Some(title) = rollout::opening_title_at(&path, id)
+    {
+        events.push(Event::OpeningTitle(title));
+    }
     if let Some(steps) = rollout::last_turn_plan_at(&path, Some(id)) {
         events.push(Event::Plan { steps });
     }
@@ -414,7 +440,7 @@ pub(super) fn create_history_for_start(
     };
     let mut spec = ProcessSpec::from(&launch.recipe);
     spec.transport = TransportSpec::History;
-    Ok((spec, Box::new(SavedHistory(initial))))
+    Ok((spec, Box::new(SavedHistory { pages, initial })))
 }
 
 pub fn create(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {

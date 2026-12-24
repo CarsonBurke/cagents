@@ -113,9 +113,7 @@ fn records(
         {
             Ok(0) => return true,
             Ok(_) if line.len() as u64 > RECORD_LIMIT => {
-                if !without_prompt(&line)
-                    || !line.ends_with(b"\n") && !ends_whole(&mut history)
-                {
+                if !without_prompt(&line) || !line.ends_with(b"\n") && !ends_whole(&mut history) {
                     return false;
                 }
             }
@@ -226,80 +224,82 @@ fn claude(history: impl BufRead, id: &str, mut required: HashSet<&str>, prompt: 
         history,
         |_| false,
         |row| {
-        if ambiguous {
-            return;
-        }
-        if row["sessionId"]
-            .as_str()
-            .is_some_and(|session| session != id)
-        {
-            ambiguous = true;
-            return;
-        }
-        for field in ["supersedes", "retracted_message_uuids"] {
-            if let Some(ids) = row[field].as_array() {
-                retracted.extend(ids.iter().filter_map(Value::as_str).map(str::to_owned));
+            if ambiguous {
+                return;
             }
-        }
-        let Some(carrier) = row["uuid"].as_str() else {
-            return;
-        };
-        let kind = row["type"].as_str();
-        if !matches!(
-            kind,
-            Some("user" | "assistant" | "progress" | "system" | "attachment")
-        ) {
-            return;
-        }
-        let main = row["isSidechain"] != true && row["teamName"].as_str().is_none_or(str::is_empty);
-        let conversation = matches!(kind, Some("user" | "assistant"));
-        let parent = match row.get("parentUuid") {
-            Some(parent) => parent.as_str().map(str::to_owned),
-            None if conversation && main => chain.get(carrier).map_or_else(
-                || head.clone(),
-                |record: &ClaudeRecord| record.parent.clone(),
-            ),
-            None => None,
-        };
-        let message = &row["message"];
-        let input = (row["type"] == "user"
-            && row["sessionId"].as_str() == Some(id)
-            && crate::agent::claude::root_input(&row))
-        .then(|| message["id"].as_str().unwrap_or(carrier).to_owned());
-        let matches = input.is_some() && text_matches(&message["content"], prompt);
-        let visible = conversation
-            && main
-            && (row["isMeta"] != true || row["origin"]["kind"] == "peer")
-            && row["repeatsCompactSummary"] != true;
-        if let Some(previous) = chain.get(carrier) {
-            ambiguous = previous.parent != parent
-                || previous.input != input
-                || previous.matches != matches
-                || previous.visible != visible
-                || previous.conversation != conversation
-                || conversation && main && head.as_deref() != Some(carrier);
-            return;
-        }
-        if chain.len() == CLAUDE_INDEX_LIMIT {
-            ambiguous = true;
-            return;
-        }
-        chain.insert(
-            carrier.to_owned(),
-            ClaudeRecord {
-                parent,
-                input: input.filter(|id| inputs.insert(id.clone())),
-                matches,
-                conversation,
-                visible,
-                compacted: row["subtype"] == "compact_boundary"
-                    || row["logicalParentUuid"].is_string(),
-            },
-        );
-        if conversation && main {
-            head = Some(carrier.to_owned());
-        }
-    });
+            if row["sessionId"]
+                .as_str()
+                .is_some_and(|session| session != id)
+            {
+                ambiguous = true;
+                return;
+            }
+            for field in ["supersedes", "retracted_message_uuids"] {
+                if let Some(ids) = row[field].as_array() {
+                    retracted.extend(ids.iter().filter_map(Value::as_str).map(str::to_owned));
+                }
+            }
+            let Some(carrier) = row["uuid"].as_str() else {
+                return;
+            };
+            let kind = row["type"].as_str();
+            if !matches!(
+                kind,
+                Some("user" | "assistant" | "progress" | "system" | "attachment")
+            ) {
+                return;
+            }
+            let main =
+                row["isSidechain"] != true && row["teamName"].as_str().is_none_or(str::is_empty);
+            let conversation = matches!(kind, Some("user" | "assistant"));
+            let parent = match row.get("parentUuid") {
+                Some(parent) => parent.as_str().map(str::to_owned),
+                None if conversation && main => chain.get(carrier).map_or_else(
+                    || head.clone(),
+                    |record: &ClaudeRecord| record.parent.clone(),
+                ),
+                None => None,
+            };
+            let message = &row["message"];
+            let input = (row["type"] == "user"
+                && row["sessionId"].as_str() == Some(id)
+                && crate::agent::claude::root_input(&row))
+            .then(|| message["id"].as_str().unwrap_or(carrier).to_owned());
+            let matches = input.is_some() && text_matches(&message["content"], prompt);
+            let visible = conversation
+                && main
+                && (row["isMeta"] != true || row["origin"]["kind"] == "peer")
+                && row["repeatsCompactSummary"] != true;
+            if let Some(previous) = chain.get(carrier) {
+                ambiguous = previous.parent != parent
+                    || previous.input != input
+                    || previous.matches != matches
+                    || previous.visible != visible
+                    || previous.conversation != conversation
+                    || conversation && main && head.as_deref() != Some(carrier);
+                return;
+            }
+            if chain.len() == CLAUDE_INDEX_LIMIT {
+                ambiguous = true;
+                return;
+            }
+            chain.insert(
+                carrier.to_owned(),
+                ClaudeRecord {
+                    parent,
+                    input: input.filter(|id| inputs.insert(id.clone())),
+                    matches,
+                    conversation,
+                    visible,
+                    compacted: row["subtype"] == "compact_boundary"
+                        || row["logicalParentUuid"].is_string(),
+                },
+            );
+            if conversation && main {
+                head = Some(carrier.to_owned());
+            }
+        },
+    );
     if !read || ambiguous {
         return Look::Unknown;
     }

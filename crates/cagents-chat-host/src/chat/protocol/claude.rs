@@ -2986,7 +2986,14 @@ fn gap_item(gap: Gap) -> Item {
         at,
         damaged,
         oversized,
+        earlier,
     } = gap;
+    if earlier {
+        return history_notice(
+            "Earlier messages are not shown",
+            "This conversation is too long to show from its start. Its transcript still holds everything before this point.".into(),
+        );
+    }
     let total = damaged + oversized;
     let summary = match (damaged, oversized) {
         (1, 0) => "A message here could not be read".to_owned(),

@@ -1001,6 +1001,7 @@ fn the_skipped_records_notice_reads_in_plain_words() {
         at: 9,
         damaged,
         oversized,
+        earlier: false,
     })
     .content
     {
