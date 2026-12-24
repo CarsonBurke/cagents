@@ -147,7 +147,8 @@ fn chose_built_in_monitor(git: &CommandSpec) -> bool {
 mod tests {
     use super::*;
     use std::{
-        os::unix::net::UnixListener,
+        net::Shutdown,
+        os::{fd::OwnedFd, unix::net::UnixListener},
         path::PathBuf,
         process::{Command, Output, Stdio},
     };
@@ -365,8 +366,12 @@ mod tests {
         let plain = setups.root.join("plain");
         assert_eq!(monitor_if(&plain, || unreachable!()), NO_MONITOR);
 
-        // A monitor that stopped without removing its socket.
-        drop(listener);
+        // A monitor that stopped without removing its socket. Closing ours
+        // isn't enough: a program another test is starting holds a copy
+        // until it runs, and the socket would go on answering.
+        let stopped = UnixStream::from(OwnedFd::from(listener)).shutdown(Shutdown::Both);
+        // macOS has no shutdown for a listener, and answers ENOTCONN.
+        assert!(stopped.is_ok() || cfg!(target_os = "macos"));
         assert!(private.join("fsmonitor--daemon.ipc").exists());
         assert_eq!(monitor_if(&linked, || true), NO_MONITOR);
     }
