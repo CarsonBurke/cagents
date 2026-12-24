@@ -328,7 +328,7 @@ impl Record {
                 .or_else(|| Some(before?.commands.clone()))
                 .unwrap_or_default(),
             changed_at: before
-                .filter(|_| failed || settled)
+                .filter(|_| failed || settled && !starts)
                 .map_or(now, |entry| entry.changed_at),
         };
         if !working && entry.commands.is_empty() {
@@ -406,15 +406,15 @@ impl Record {
     /// The chat started `turn`, which takes up one that failed or was
     /// settled. A daemon on its way out hears of it too, or the next would
     /// show the failure.
-    fn turn_started(&mut self, id: TerminalId, turn: u64) -> bool {
+    fn turn_started(&mut self, id: TerminalId, turn: u64, now: u64) -> bool {
         // It can be told after the person has stopped that same turn.
         if self.stopped.get(&id).is_none_or(|stopped| *stopped < turn) {
             self.not_stopping(id);
         }
-        self.take_up_failure(id)
+        self.take_up_failure(id, now)
     }
 
-    fn take_up_failure(&mut self, id: TerminalId) -> bool {
+    fn take_up_failure(&mut self, id: TerminalId, now: u64) -> bool {
         let Some(entry) = self
             .entries
             .get_mut(&id)
@@ -423,6 +423,8 @@ impl Record {
             return false;
         };
         (entry.failed, entry.settled) = (false, false);
+        // From here on it is this turn that could be lost.
+        entry.changed_at = now;
         let at_rest = !entry.has_work();
         self.unwritten.insert(id);
         if at_rest {
@@ -823,7 +825,7 @@ impl Handle {
     /// The chat started a new turn.
     #[must_use = "a change is announced to the windows"]
     pub(super) fn turn_started(&self, id: TerminalId, turn: u64) -> bool {
-        self.change_chat(id, |record| record.turn_started(id, turn))
+        self.change_chat(id, |record| record.turn_started(id, turn, now()))
     }
 
     /// The stop asked of the chat failed.
