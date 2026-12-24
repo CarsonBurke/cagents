@@ -2765,6 +2765,8 @@ and `/goal pause`, `/goal resume` and `/goal clear` pause it, carry on and drop
 it; each also works while Codex is busy. A new goal replaces the old one.
 Stopping Codex pauses its goal too, as does an update that interrupts it or a
 message that does, until you send `/goal resume`. Closing the chat doesn't.
+A goal belongs to the account it was set on: after moving the chat to another
+account, send the whole goal again.
 Goals need a Codex version that has them, and the chat says so when it doesn't.
 
 ### Files and images in an agent's answers
