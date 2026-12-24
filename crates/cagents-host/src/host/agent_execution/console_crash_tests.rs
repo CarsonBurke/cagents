@@ -4,8 +4,8 @@ use super::{EXECUTION_CLIENT, SharedRegistry, consoles, mailbox::Courier, proces
 use crate::{
     agent::Provider,
     agent_execution::{
-        Agent, Authority, Destination, HostedSession, Operation, Run, Spec, State, Submit, Surface,
-        Target, same_terminal_process,
+        Agent, Authority, Destination, Operation, Run, Spec, State, Submit, Surface, Target,
+        same_terminal_process,
     },
     chat::{Session, runtime::Handle},
     daemon::HostLease,
@@ -427,11 +427,12 @@ fn a_replacement_that_was_cut_short_leaves_the_next_console_replaceable() {
     let holders = daemon.holders(fixture.agent);
     daemon.kill();
 
+    let agent = fixture.agent;
     fail_after_for_test("unpair");
     let daemon = Daemon::start(&fixture.root, "two");
     let relaunch = |daemon: &Daemon| {
         let registry = daemon.registry.lock().unwrap();
-        registry.agent_console_relaunch(fixture.agent).unwrap()
+        registry.agent_console_relaunch(agent).unwrap()
     };
     assert!(relaunch(&daemon).is_some());
     for holder in &holders {
