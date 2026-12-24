@@ -1319,6 +1319,10 @@ you asked for one. When the branch stays, its own reflog holds what it moved awa
 from, and Git drops that in time, as always. Changes you staged but never
 committed, and then unstaged or replaced, are not kept.
 
+If those commits can't be read, the worktree stays. `--discard` removes it
+without them and without anything unsaved in it, so commit what you want to keep
+on a branch first.
+
 ```sh
 cagents work rm fix/login --dry-run          # the plan; removes nothing
 cagents work rm fix/login --yes              # remove when nothing would be lost

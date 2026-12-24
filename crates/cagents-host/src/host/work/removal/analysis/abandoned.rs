@@ -1,7 +1,7 @@
 //! The commits a worktree moved away from, by a reset, a rebase or leaving a
 //! detached HEAD. Its own log of HEAD, which goes with it, may be all that
 //! still knows them.
-use super::{ContentError, Git, SNAPSHOT_REFS};
+use super::{ContentError, Git, SNAPSHOT_REFS, Snapshot};
 use crate::process::CancellationToken;
 use std::{
     collections::HashSet,
@@ -28,7 +28,42 @@ pub(in super::super) fn abandoned(
     stays: bool,
     cancellation: &CancellationToken,
 ) -> Result<Vec<String>, ContentError> {
-    find(repository, common, admin, stays, cancellation).map_err(ContentError::Abandoned)
+    find(repository, common, admin, stays, cancellation).map_err(|reason| {
+        if cancellation.is_cancelled() {
+            ContentError::Cancelled
+        } else {
+            ContentError::Abandoned(reason)
+        }
+    })
+}
+
+/// Deletes the snapshot of a removal that failed, which was taken only for
+/// abandoned commits, if the log of the worktree at `admin` still names each
+/// of them. Otherwise it stays.
+pub(in super::super) fn forget(
+    repository: &Path,
+    admin: &Path,
+    snapshot: &Snapshot,
+    cancellation: &CancellationToken,
+) -> bool {
+    let git = Git {
+        worktree: repository,
+        index: None,
+        quarantine: None,
+        cancellation,
+    };
+    let Ok(log) = logged(&admin.join("logs/HEAD")) else {
+        return false;
+    };
+    git.read(["rev-parse", &format!("{}^2^@", snapshot.oid)])
+        .is_ok_and(|kept| {
+            kept.trim_ascii_end()
+                .split(|byte| *byte == b'\n')
+                .all(|commit| log.contains(commit))
+        })
+        && git
+            .read(["update-ref", "-d", &snapshot.refname, &snapshot.oid])
+            .is_ok()
 }
 
 fn find(
@@ -67,41 +102,58 @@ fn find(
     };
     let mut directory = OsString::from("--git-dir=");
     directory.push(admin);
-    let command = git
-        .command([directory])
-        .args([
-            "rev-list",
-            "--parents",
-            // One that Git already dropped can't be kept any more. Nor need
-            // there be an ORIG_HEAD, or a commit on HEAD.
-            "--ignore-missing",
-            "--stdin",
-            "ORIG_HEAD",
-            "--not",
-            "HEAD",
-            "--branches",
-            "--tags",
-        ])
-        .arg(format!("--glob={SNAPSHOT_REFS}"))
-        .args(default)
-        .stdin(revisions);
-    let output = git.checked(&command).map_err(|error| error.to_string())?;
-    let output = String::from_utf8_lossy(&output);
-    let mut commits = Vec::new();
-    let mut parents = HashSet::new();
-    for line in output.lines() {
-        let mut ids = line.split(' ');
-        commits.extend(ids.next());
-        parents.extend(ids);
-    }
-    commits.retain(|commit| !parents.contains(commit));
+    let last = |commit_graph: bool| {
+        let command = git
+            .command([
+                OsString::from("-c"),
+                format!("core.commitGraph={commit_graph}").into(),
+                directory.clone(),
+            ])
+            .args([
+                "rev-list",
+                "--parents",
+                // One that Git already dropped can't be kept any more. Nor
+                // need there be an ORIG_HEAD, or a commit on HEAD.
+                "--ignore-missing",
+                "--stdin",
+                "ORIG_HEAD",
+                "--not",
+                "HEAD",
+                "--branches",
+                "--tags",
+            ])
+            .arg(format!("--glob={SNAPSHOT_REFS}"))
+            .args(default.clone())
+            .stdin(revisions.clone());
+        git.checked(&command)
+            .map(|listed| last_of(&String::from_utf8_lossy(&listed)))
+            .map_err(|error| error.to_string())
+    };
+    let commits = match last(true) {
+        Ok(none) if none.is_empty() => none,
+        // The commit graph also lists commits that Git no longer has.
+        _ => last(false)?,
+    };
     if commits.len() > LIMIT {
         return Err(format!(
             "there are {}, more than the {LIMIT} a snapshot keeps",
             commits.len()
         ));
     }
-    Ok(commits.into_iter().map(str::to_owned).collect())
+    Ok(commits)
+}
+
+/// Those of the commits `listed` with their parents that are nobody's parent.
+fn last_of(listed: &str) -> Vec<String> {
+    let mut commits = Vec::new();
+    let mut parents = HashSet::new();
+    for line in listed.lines() {
+        let mut ids = line.split(' ');
+        commits.extend(ids.next());
+        parents.extend(ids);
+    }
+    commits.retain(|commit| !parents.contains(commit));
+    commits.into_iter().map(str::to_owned).collect()
 }
 
 /// Every commit a ref's `log` names, or none without one.
@@ -113,22 +165,31 @@ fn logged(log: &Path) -> Result<HashSet<Vec<u8>>, String> {
         Err(error) => return Err(failed(&error)),
     };
     let mut commits = HashSet::new();
-    // "<old> <new> <who> <when>\t<why>"
-    for line in lines.split(|byte| *byte == b'\n') {
-        if line.is_empty() {
+    for line in lines.split_inclusive(|byte| *byte == b'\n') {
+        // A crash can leave zeros at the end, where a later line follows them,
+        // or cut the last line short.
+        let zeros = line.iter().take_while(|byte| **byte == 0).count();
+        let line = &line[zeros..];
+        let Some(whole) = line.strip_suffix(b"\n") else {
+            commits.extend(ids(line).into_iter().flatten().map(<[u8]>::to_vec));
             continue;
-        }
-        let mut ids = line.split(|byte| *byte == b' ');
-        for _ in 0..2 {
-            let id = ids
-                .next()
-                .filter(|id| matches!(id.len(), 40 | 64) && id.iter().all(u8::is_ascii_hexdigit))
-                .ok_or_else(|| failed(&"a line of it is damaged"))?;
-            // The commit before the first one.
-            if id.iter().any(|digit| *digit != b'0') {
-                commits.insert(id.to_vec());
-            }
+        };
+        if !whole.is_empty() {
+            let ids = ids(whole).ok_or_else(|| failed(&"a line of it is damaged"))?;
+            commits.extend(ids.map(<[u8]>::to_vec));
         }
     }
+    // Stands for the commit before the first one.
+    commits.retain(|commit| commit.iter().any(|digit| *digit != b'0'));
     Ok(commits)
+}
+
+/// The commits that a log's line, "<old> <new> <who> <when>\t<why>", names.
+fn ids(line: &[u8]) -> Option<[&[u8]; 2]> {
+    let mut ids = line.split(|byte| *byte == b' ');
+    let mut id = || {
+        ids.next()
+            .filter(|id| matches!(id.len(), 40 | 64) && id.iter().all(u8::is_ascii_hexdigit))
+    };
+    Some([id()?, id()?])
 }

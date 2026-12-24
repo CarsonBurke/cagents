@@ -73,6 +73,14 @@ pub struct Inspection {
     pub token: Option<String>,
 }
 
+impl Inspection {
+    /// Whether a snapshot keeps any of the unsaved work.
+    pub fn snapshot_keeps_work(&self) -> bool {
+        matches!(self.verdict, Verdict::Unsaved { unreachable, .. }
+            if unreachable || self.staged + self.modified + self.untracked > 0)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IgnoredEntry {
     pub path: String,

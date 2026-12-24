@@ -24,7 +24,7 @@ mod abandoned;
 #[cfg(test)]
 mod tests;
 
-pub(super) use abandoned::abandoned;
+pub(super) use abandoned::{abandoned, forget};
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum ContentError {
@@ -1152,6 +1152,18 @@ pub(super) fn record_loss(
     };
     let mut directory = OsString::from("--git-dir=");
     directory.push(admin);
+    // As for a worktree that is still there, whose inspection blocks it.
+    if git
+        .answer([
+            directory.as_os_str(),
+            OsStr::new("config"),
+            OsStr::new("--get"),
+            OsStr::new("extensions.refStorage"),
+        ])?
+        .is_some_and(|storage| storage.as_slice() != b"files\n")
+    {
+        return Ok(Some("reflogs that cagents can't read".into()));
+    }
     let own_ref = git.read([
         directory.as_os_str(),
         OsStr::new("for-each-ref"),

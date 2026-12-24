@@ -125,6 +125,20 @@ impl Fixture {
         PathBuf::from(git(&self.worktree, &["rev-parse", "--absolute-git-dir"]))
     }
 
+    /// Makes a commit without changes and names it.
+    fn empty_commit(&self, message: &str) -> String {
+        let arguments = ["commit", "-q", "--allow-empty", "-m", message];
+        git(&self.worktree, &arguments);
+        self.head()
+    }
+
+    fn abandoned(&self, stays: bool) -> Result<Vec<String>, String> {
+        let common = self.repository.join(".git");
+        let cancellation = CancellationToken::new();
+        abandoned(&self.worktree, &common, &self.admin(), stays, &cancellation)
+            .map_err(|error| error.to_string())
+    }
+
     fn head(&self) -> String {
         git(&self.worktree, &["rev-parse", "HEAD"])
     }
@@ -1019,28 +1033,17 @@ fn a_snapshot_restores_index_worktree_and_untracked_files() {
 #[test]
 fn only_the_last_commits_that_nothing_else_reaches_are_abandoned() {
     let fixture = Fixture::new();
-    let abandoned = |stays| {
-        let common = fixture.repository.join(".git");
-        let cancellation = CancellationToken::new();
-        let admin = fixture.admin();
-        let found = abandoned(&fixture.worktree, &common, &admin, stays, &cancellation);
-        found.map_err(|error| error.to_string())
-    };
-    let empty = |message: &str| {
-        let arguments = ["commit", "-q", "--allow-empty", "-m", message];
-        git(&fixture.worktree, &arguments);
-        fixture.head()
-    };
+    let abandoned = |stays| fixture.abandoned(stays);
     assert_eq!(abandoned(false), Ok(Vec::new()));
 
-    empty("one");
-    let two = empty("two");
+    fixture.empty_commit("one");
+    let two = fixture.empty_commit("two");
     git(&fixture.worktree, &["reset", "-q", "--hard", "main"]);
     assert_eq!(abandoned(true), Ok(Vec::new()));
     assert_eq!(abandoned(false), Ok(vec![two]));
 
     git(&fixture.worktree, &["checkout", "-q", "--detach"]);
-    let detached = empty("detached");
+    let detached = fixture.empty_commit("detached");
     // HEAD's own commits are for the inspection to judge.
     assert!(!abandoned(true).unwrap().contains(&detached));
     git(&fixture.worktree, &["checkout", "-q", "feature"]);
@@ -1048,13 +1051,77 @@ fn only_the_last_commits_that_nothing_else_reaches_are_abandoned() {
     let kept = format!("{SNAPSHOT_REFS}1-abc");
     git(&fixture.worktree, &["update-ref", &kept, &detached]);
     assert_eq!(abandoned(true), Ok(Vec::new()));
+}
 
+/// Git reads past what a crash leaves at a log's end, too.
+#[test]
+fn a_log_is_read_up_to_where_a_crash_cut_it() {
+    let fixture = Fixture::new();
+    git(&fixture.worktree, &["checkout", "-q", "--detach"]);
+    let left = fixture.empty_commit("left behind");
+    git(&fixture.worktree, &["checkout", "-q", "feature"]);
     let log = fixture.admin().join("logs/HEAD");
-    std::fs::write(&log, "damaged\n").unwrap();
-    let error = abandoned(true).unwrap_err();
+    let whole = std::fs::read(&log).unwrap();
+    for tail in [&b"\0\0\0\0"[..], &whole[..60]] {
+        std::fs::write(&log, [&whole[..], tail].concat()).unwrap();
+        assert_eq!(fixture.abandoned(true), Ok(vec![left.clone()]));
+    }
+    std::fs::write(&log, [&b"\0\0\0\0"[..], &whole[..]].concat()).unwrap();
+    assert_eq!(fixture.abandoned(true), Ok(vec![left]));
+    std::fs::write(&log, [&b"damaged\n"[..], &whole[..]].concat()).unwrap();
+    let error = fixture.abandoned(true).unwrap_err();
     assert!(error.contains("can't be kept"), "{error}");
-    std::fs::remove_file(&log).unwrap();
-    assert_eq!(abandoned(true), Ok(Vec::new()));
+}
+
+#[test]
+fn what_git_no_longer_has_is_not_kept() {
+    let fixture = Fixture::new();
+    let one = fixture.empty_commit("one");
+    let two = fixture.empty_commit("two");
+    // It goes on listing them.
+    git(&fixture.worktree, &["commit-graph", "write", "--reachable"]);
+    git(&fixture.worktree, &["reset", "-q", "--hard", "main"]);
+    let object = |commit: &str| {
+        let objects = fixture.repository.join(".git/objects");
+        objects.join(&commit[..2]).join(&commit[2..])
+    };
+    let aside = fixture.repository.join("aside");
+    std::fs::rename(object(&two), &aside).unwrap();
+    assert_eq!(fixture.abandoned(false), Ok(vec![one.clone()]));
+    // A commit without its parent can't be read as a whole.
+    std::fs::rename(&aside, object(&two)).unwrap();
+    std::fs::rename(object(&one), &aside).unwrap();
+    let error = fixture.abandoned(false).unwrap_err();
+    assert!(error.contains("can't be kept"), "{error}");
+}
+
+#[test]
+fn a_cancelled_search_is_no_unreadable_log() {
+    let fixture = Fixture::new();
+    let common = fixture.repository.join(".git");
+    let cancellation = CancellationToken::new();
+    cancellation.cancel();
+    assert!(matches!(
+        abandoned(
+            &fixture.worktree,
+            &common,
+            &fixture.admin(),
+            true,
+            &cancellation
+        ),
+        Err(ContentError::Cancelled)
+    ));
+}
+
+/// Its log may be all that knows some commits.
+#[test]
+fn the_record_of_a_missing_worktree_stays_where_its_log_cannot_be_read() {
+    let fixture = Fixture::with_init(&["--ref-format=reftable"]);
+    let loss = record_loss(&fixture.admin(), &CancellationToken::new());
+    assert_eq!(
+        loss.unwrap().as_deref(),
+        Some("reflogs that cagents can't read")
+    );
 }
 
 #[test]

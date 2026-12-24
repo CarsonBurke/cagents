@@ -631,6 +631,23 @@ fn commits_a_landed_worktree_moved_away_from_are_kept_unless_discarded() {
         let plan = fixture.plan("landed");
         assert_eq!(plan.inspection.verdict, Verdict::Landed);
         let token = plan.inspection.token.unwrap();
+        if keep == Keep::Nothing {
+            // One that fails leaves no snapshot of what is still there.
+            let lock = fixture.repository.join(".git/config.lock");
+            std::fs::write(&lock, "").unwrap();
+            let error = fixture.remove("landed", &token, keep, false).unwrap_err();
+            std::fs::remove_file(&lock).unwrap();
+            assert!(error.contains("Another Git operation"), "{error}");
+            assert!(!error.contains(SNAPSHOT_REFS), "{error}");
+            assert_eq!(git(&landed, &["for-each-ref", SNAPSHOT_REFS]), "");
+
+            let log = fixture.repository.join(".git/worktrees/landed/logs/HEAD");
+            let whole = std::fs::read(&log).unwrap();
+            std::fs::write(&log, "damaged\n").unwrap();
+            let error = fixture.remove("landed", &token, keep, false).unwrap_err();
+            std::fs::write(&log, whole).unwrap();
+            assert!(error.contains("without anything unsaved in it"), "{error}");
+        }
         let removed = fixture.remove("landed", &token, keep, false).unwrap();
         assert!(!landed.exists());
         if keep == Keep::Discard {

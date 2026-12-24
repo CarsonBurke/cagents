@@ -26,6 +26,11 @@ const CHANGED: &str = "The worktree changed since its removal plan; review the n
 /// whose name has other bytes rather than act on a lossy look-alike.
 const INVALID_BRANCH_NAME: &str = "This branch's name is not valid UTF-8; remove it with Git";
 
+/// What the way out costs when the commits a worktree moved away from can't be
+/// kept.
+const DISCARDING: &str = "removes it without them and without anything unsaved in it. To keep \
+     that, commit it on a branch first.";
+
 /// A card's worktree, with what its content is judged against.
 pub(super) struct Subject {
     pub(super) item: Item,
@@ -137,7 +142,7 @@ impl Handle {
                     .map_err(|error| match error {
                         ContentError::Changed => CHANGED.into(),
                         ContentError::Abandoned(_) if matches!(care, Care::Accepted) => {
-                            format!("{error}. --discard removes the worktree without them")
+                            format!("{error}. `--discard` {DISCARDING}")
                         }
                         error => error.to_string(),
                     })
@@ -153,9 +158,14 @@ impl Handle {
             matches!(care, Care::Accepted),
         );
         if let Err(error) = removed {
+            // What stopped it may be that the daemon is about to stop.
+            let cancellation = &CancellationToken::new();
+            let snapshot = snapshot.filter(|snapshot| {
+                keep == Keep::Snapshot || !forget_in(&request.path, snapshot, cancellation)
+            });
             return Err(match snapshot {
                 Some(snapshot) => format!(
-                    "{}. Its unsaved work is also saved in {}",
+                    "{}. What it held is also saved in {}",
                     error.trim_end_matches('.'),
                     snapshot.refname
                 ),
@@ -355,6 +365,20 @@ fn abandoned_in(
     let git = crate::project_location::git_directories(path)
         .ok_or_else(|| ContentError::Abandoned("its Git directory can't be read".into()))?;
     analysis::abandoned(path, &git.common, &git.private, branch_stays, cancellation)
+}
+
+/// [`analysis::forget`] for the worktree at `path`, if it is still there with
+/// Git's record of it.
+fn forget_in(
+    path: &Path,
+    snapshot: &worktree_content::Snapshot,
+    cancellation: &CancellationToken,
+) -> bool {
+    crate::project_location::git_directories(path).is_some_and(|git| {
+        crate::workspace_model::registered_linked_worktree(&git.common, path)
+            .is_some_and(|admin| admin == git.private)
+            && analysis::forget(path, &git.private, snapshot, cancellation)
+    })
 }
 
 fn compact_removed_view(host: &SharedHost, repository: &Path, path: &Path) -> Result<(), String> {

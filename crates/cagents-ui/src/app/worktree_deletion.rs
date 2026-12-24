@@ -214,7 +214,8 @@ pub struct Done {
     /// By which its creation is released; `None` for a device's worktree or
     /// one whose folder was already gone.
     pub(super) worktree: Option<RemovedWorktree>,
-    /// The unsaved work the person was told would be saved.
+    /// The unsaved work the person was told would be saved, or commits the
+    /// worktree had moved away from.
     pub(super) saved: Option<Saved>,
     pub(super) branch: BranchOutcome,
 }
@@ -231,32 +232,45 @@ pub(super) enum BranchOutcome {
     Unknown,
 }
 
-/// Where a finished deletion saved a worktree's unsaved work, and what it was.
+/// What a finished deletion saved of a worktree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// Uncommitted changes.
+    Changes,
+    /// Commits no branch holds, with any uncommitted changes.
+    Work,
+    /// Only commits it had moved away from; nothing in it was unsaved.
+    MovedAwayFrom,
+}
+
+/// Where a finished deletion saved what a worktree held, and what it was.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Saved {
-    /// Commits no branch holds, which the snapshot's parents keep.
-    commits: bool,
+    held: Held,
     /// `None` when the answer that named it was lost.
     pub(super) refname: Option<String>,
 }
 
 impl Saved {
     pub(super) fn from_review(review: &Review, refname: Option<String>) -> Option<Self> {
-        if let Some(inspection) = review.inspection()
-            && let Verdict::Unsaved { unreachable, .. } = inspection.verdict
-        {
-            let files = inspection.staged + inspection.modified + inspection.untracked > 0;
-            return (files || unreachable).then_some(Self {
-                commits: unreachable,
-                refname,
-            });
-        }
-        // No review names the commits the worktree had moved away from, which
-        // are all that is saved here.
-        refname.map(|refname| Self {
-            commits: true,
-            refname: Some(refname),
-        })
+        let unsaved = review
+            .inspection()
+            .filter(|inspection| inspection.snapshot_keeps_work());
+        let held = match unsaved.map(|inspection| &inspection.verdict) {
+            Some(Verdict::Unsaved {
+                unreachable: true, ..
+            }) => Held::Work,
+            Some(_) => Held::Changes,
+            // No review names these, so only a snapshot tells of them.
+            None if refname.is_some() => Held::MovedAwayFrom,
+            None => return None,
+        };
+        Some(Self { held, refname })
+    }
+
+    /// Whether any of it was unsaved work.
+    pub(super) fn unsaved(&self) -> bool {
+        self.held != Held::MovedAwayFrom
     }
 }
 
@@ -797,8 +811,8 @@ pub(super) fn older_device_note(several: bool) -> String {
 }
 
 /// How the window reports a finished deletion and what became of its
-/// `branch`, with the unsaved work every recent one `saved`. Several can
-/// finish together, so it names whose work that is.
+/// `branch`, with what every recent one `saved`. Several can finish together,
+/// so it names whose that is.
 pub(super) fn report(saved: &[(String, Saved)], branch: &BranchOutcome) -> TransientNotice {
     let deleted = match branch {
         BranchOutcome::DeletionFailed(error) => {
@@ -828,15 +842,28 @@ pub(super) fn report(saved: &[(String, Saved)], branch: &BranchOutcome) -> Trans
     let message = match saved {
         [] if *branch == BranchOutcome::Kept => format!("{deleted}; branch kept."),
         [] => format!("{deleted}."),
-        [(label, one)] => format!(
-            "{deleted}. Unsaved {} from {label} {} in a Git snapshot.",
-            if one.commits { "work" } else { "changes" },
-            if one.commits { "is" } else { "are" },
-        ),
-        several => format!(
-            "{deleted}. Unsaved work from {} worktrees is in Git snapshots.",
-            several.len()
-        ),
+        [(label, one)] => match one.held {
+            Held::Changes => {
+                format!("{deleted}. Unsaved changes from {label} are in a Git snapshot.")
+            }
+            Held::Work => format!("{deleted}. Unsaved work from {label} is in a Git snapshot."),
+            Held::MovedAwayFrom => {
+                format!("{deleted}. Commits {label} had moved away from are in a Git snapshot.")
+            }
+        },
+        several => {
+            let worktrees = several.len();
+            let unsaved = several.iter().filter(|(_, saved)| saved.unsaved()).count();
+            if unsaved == worktrees {
+                format!("{deleted}. Unsaved work from {worktrees} worktrees is in Git snapshots.")
+            } else if unsaved == 0 {
+                format!(
+                    "{deleted}. Commits {worktrees} worktrees had moved away from are in Git snapshots."
+                )
+            } else {
+                format!("{deleted}. Work from {worktrees} worktrees is in Git snapshots.")
+            }
+        }
     };
     with_retrieval(TransientNotice::success(Raised::Asked, message), saved)
 }

@@ -222,13 +222,41 @@ fn commits_a_missing_worktree_moved_away_from_are_saved() {
 #[test]
 fn a_log_that_cannot_be_read_keeps_the_worktree() {
     isolated(|fixture| {
+        let confirmed = fixture.confirm(&fixture.review());
         let admin = git(&fixture.worktree, &["rev-parse", "--absolute-git-dir"]);
         std::fs::write(Path::new(&admin).join("logs/HEAD"), "damaged\n").unwrap();
-        let error = fixture
-            .delete(&fixture.confirm(&fixture.review()))
-            .unwrap_err();
-        assert!(error.contains("Nothing was deleted"), "{error}");
+        // Said before any session is closed, and still true after.
+        let refused = review(&fixture.host, USER, &fixture.root, &fixture.worktree).unwrap_err();
+        for error in [refused, fixture.delete(&confirmed).unwrap_err()] {
+            assert!(error.contains("without anything unsaved in it"), "{error}");
+        }
         assert!(fixture.worktree.exists() && fixture.registered());
+    });
+}
+
+/// It holds what is still there, unless that was unsaved.
+#[test]
+fn a_deletion_that_fails_leaves_no_needless_snapshot() {
+    isolated(|fixture| {
+        git(&fixture.worktree, &["checkout", "-q", "--detach"]);
+        commit(&fixture, "left behind");
+        git(&fixture.worktree, &["checkout", "-q", "feature"]);
+        let lock = fixture.root.join(".git/config.lock");
+        let fail = || {
+            let confirmed = fixture.confirm(&fixture.review());
+            std::fs::write(&lock, "").unwrap();
+            let error = fixture.delete(&confirmed).unwrap_err();
+            std::fs::remove_file(&lock).unwrap();
+            assert!(error.contains("Another Git operation"), "{error}");
+            error
+        };
+        let snapshots = || git(&fixture.root, &["for-each-ref", "refs/cagents/snapshots/"]);
+        fail();
+        assert_eq!(snapshots(), "");
+        std::fs::write(fixture.worktree.join("draft"), "unsaved\n").unwrap();
+        assert!(fail().contains("What it held is also saved in"));
+        assert_eq!(snapshots().lines().count(), 1);
+        assert!(fixture.worktree.join("draft").exists() && fixture.registered());
     });
 }
 
@@ -599,7 +627,9 @@ fn what_no_snapshot_keeps_is_confirmed_as_it_is_now() {
         std::fs::write(fixture.worktree.join(".env"), "secret\n").unwrap();
         fixture.changed(&confirmed);
         assert!(nested.join("draft").exists());
-        fixture.deleted(&fixture.confirm(&fixture.review()));
+        // Without anything a snapshot could keep, none is taken.
+        let deleted = fixture.deleted(&fixture.confirm(&fixture.review()));
+        assert_eq!(deleted.snapshot, None);
     });
 }
 

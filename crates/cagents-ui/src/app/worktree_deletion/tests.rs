@@ -307,6 +307,53 @@ fn an_older_device_deletes_only_the_checkout_it_checked() {
     );
 }
 
+/// Commits it had moved away from are no unsaved work, whatever else the
+/// deletion lost.
+#[test]
+fn commits_a_worktree_had_moved_away_from_are_not_called_unsaved() {
+    let saved = |label: &str, review: Review| {
+        let saved = Saved::from_review(&review, Some("refs/snapshot".into()));
+        (label.to_owned(), saved.unwrap())
+    };
+    let said = |saved: &[(String, Saved)]| {
+        let notice = report(saved, &BranchOutcome::Kept);
+        assert!(notice.details.unwrap().contains("work restore snapshot"));
+        notice.message.to_string()
+    };
+    let landed = || inspected(|_, inspection| inspection.verdict = Verdict::Landed);
+    let nested = unsaved(|inspection| {
+        inspection.verdict = Verdict::Unsaved {
+            uncommitted: true,
+            unreachable: false,
+            beyond_snapshot: true,
+        };
+        inspection.nested = vec!["vendor/".into()];
+    });
+    let missing = Review {
+        content: Content::Missing {
+            branch: Some("feature".into()),
+            token: "token".into(),
+        },
+        ..landed()
+    };
+    for review in [landed(), nested, missing] {
+        assert_eq!(Saved::from_review(&review, None), None);
+        assert_eq!(
+            said(&[saved("feature", review)]),
+            "Worktree deleted. Commits feature had moved away from are in a Git snapshot."
+        );
+    }
+    assert_eq!(
+        said(&[saved("a", landed()), saved("b", landed())]),
+        "Worktree deleted. Commits 2 worktrees had moved away from are in Git snapshots."
+    );
+    let changed = unsaved(|inspection| inspection.modified = 1);
+    assert_eq!(
+        said(&[saved("a", landed()), saved("b", changed)]),
+        "Worktree deleted. Work from 2 worktrees is in Git snapshots."
+    );
+}
+
 /// Deletions finish together, so the notice says whose work was saved.
 #[test]
 fn the_notice_names_the_worktree_whose_work_was_saved() {
@@ -488,21 +535,6 @@ fn the_notice_says_how_to_get_back_what_was_saved() {
             "To bring a worktree back with its work, run:\nfeature: cagents work restore snapshot"
         );
     }
-
-    let discarded = unsaved(|inspection| {
-        inspection.verdict = Verdict::Unsaved {
-            uncommitted: false,
-            unreachable: false,
-            beyond_snapshot: true,
-        };
-        inspection.nested = vec!["vendor/".into()];
-    });
-    assert_eq!(saved(discarded), None);
-
-    // Nothing in it was unsaved, but commits it had moved away from are kept.
-    let landed = inspected(|_, inspection| inspection.verdict = Verdict::Landed);
-    assert_eq!(Saved::from_review(&landed, None), None);
-    assert!(details(saved(landed).unwrap()).contains("work restore snapshot"));
     assert!(!stays(report(&[], &BranchOutcome::Kept)));
 }
 
