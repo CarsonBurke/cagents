@@ -679,6 +679,45 @@ fn cut_and_read(registry: &mut Registry, run: RunId, now_ms: u64, turn: Option<R
     }
 }
 
+/// The turn went on without its daemon, or ended as that went: its answer is
+/// the run's, and nothing is asked again.
+#[test]
+fn a_run_whose_cut_turn_was_completed_ends_with_its_answer() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, queued) = at_work(&mut registry, &spawn);
+    registry.interrupt_unproven_agent_runs(5).unwrap();
+    let key = registry.uncounted_cut_turn(run).unwrap().unwrap();
+    let answer = said("Done.", 0, 0);
+    let other = registry.finish_cut_turn(run, "another turn", answer.clone(), 6);
+    assert!(!other.unwrap());
+    assert!(
+        registry
+            .finish_cut_turn(run, &key, answer.clone(), 6)
+            .unwrap()
+    );
+    let ended = registry.agent_run(run).unwrap();
+    assert_eq!(ended.state, State::Succeeded);
+    assert_eq!(ended.result.text, "Done.");
+    assert_eq!(ended.result.diagnostic, None);
+    assert!(stopped(&registry.db, run).unwrap().is_none());
+    assert!(!registry.finish_cut_turn(run, &key, answer, 7).unwrap());
+    assert_eq!(registry.run_ahead_of(queued).unwrap(), None);
+}
+
+/// Once it was asked to go on, only what it then reports ends the run.
+#[test]
+fn a_run_that_went_on_does_not_end_with_the_turn_before() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, _queued) = at_work(&mut registry, &spawn);
+    registry.interrupt_unproven_agent_runs(5).unwrap();
+    let key = registry.uncounted_cut_turn(run).unwrap().unwrap();
+    assert!(claim(&mut registry, run, 6));
+    start(&mut registry, run, 7);
+    let answer = said("Done.", 0, 0);
+    assert!(!registry.finish_cut_turn(run, &key, answer, 8).unwrap());
+    assert_eq!(registry.agent_run(run).unwrap().state, State::Running);
+}
+
 /// The owner reads one result, with the work from before each cut and limit.
 #[test]
 fn a_run_cut_off_reports_all_of_its_work() {

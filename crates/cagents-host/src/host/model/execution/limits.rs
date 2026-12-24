@@ -908,6 +908,37 @@ impl Registry {
         Ok(true)
     }
 
+    /// Ends `run` with the answer its provider saved for the turn `key`, which
+    /// it was thought to be cut off in: its process outlived the daemon, or
+    /// completed the turn as the daemon went, so there is nothing to go on
+    /// with. Not once the run went on or had that turn counted. Whether it did.
+    pub(in crate::host) fn finish_cut_turn(
+        &mut self,
+        run: RunId,
+        key: &str,
+        turn: ResultSummary,
+        now_ms: u64,
+    ) -> Result<bool, String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        if !stopped(&tx, run)?.is_some_and(|stopped| stopped.cut && !stopped.counted) {
+            return Ok(false);
+        }
+        let run = super::read_agent_run(&tx, run)?;
+        if run.state != State::Accepted || run.provider_key.as_deref() != Some(key) {
+            return Ok(false);
+        }
+        let answered = super::Update::Finished {
+            state: State::Succeeded,
+            result: turn,
+        };
+        super::apply_run_update(&tx, run, answered, now_ms, super::Settler::Daemon)?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(true)
+    }
+
     /// Has every run under way go on with the next daemon, as this one is told
     /// to end by the computer and takes the agents' processes with it. What
     /// those still report is about the turn that was cut off. Returns how many

@@ -106,8 +106,8 @@ impl Rollout {
     }
 
     /// What came after the message its sender gave the ID `message`
-    /// (`clientUserMessageId`), oldest first, or `None` if it isn't there.
-    pub fn after_message(&self, message: &str) -> std::io::Result<Option<Vec<Item>>> {
+    /// (`clientUserMessageId`), or `None` if it isn't there.
+    pub fn after_message(&self, message: &str) -> std::io::Result<Option<After>> {
         let length = self.metadata.len();
         let mut reader = BufReader::with_capacity(64 * 1024, self.span(0, length));
         let mut record = Vec::new();
@@ -127,8 +127,12 @@ impl Rollout {
                         && item["client_id"] == message
                 })
             {
-                let rest = self.span(end, length.saturating_sub(end));
-                return Ok(Some(parse_from(rest, line, &self.stopped_by_updates)));
+                let answered = answered_at(&mut reader)?;
+                let rest = answered.unwrap_or_else(|| length.saturating_sub(end));
+                return Ok(Some(After {
+                    items: parse_from(self.span(end, rest), line, &self.stopped_by_updates),
+                    answered: answered.is_some(),
+                }));
             }
         }
         Ok(None)
@@ -653,6 +657,46 @@ struct IdentityPayload<'a> {
 #[derive(Deserialize)]
 struct IdentityItem {
     id: Option<String>,
+}
+
+/// What a rollout has after one message.
+pub struct After {
+    /// Oldest first, and only of the message's own turn where that `answered`.
+    pub items: Vec<Item>,
+    /// Whether Codex completed the message's turn with an answer. A turn that
+    /// failed, was stopped or never ended did not.
+    pub answered: bool,
+}
+
+/// How many bytes on in `reader` the turn under way there ends, if it was
+/// completed with an answer.
+fn answered_at(reader: &mut impl BufRead) -> std::io::Result<Option<u64>> {
+    let mut record = Vec::new();
+    let mut end = 0;
+    loop {
+        record.clear();
+        let bytes = reader.read_until(b'\n', &mut record)?;
+        if bytes == 0 || !record.ends_with(b"\n") {
+            return Ok(None);
+        }
+        end += bytes as u64;
+        // Most records are long and none of these.
+        if !std::str::from_utf8(&record).is_ok_and(|record| record.contains("\"event_msg\"")) {
+            continue;
+        }
+        let Ok(record) = serde_json::from_slice::<Value>(&record) else {
+            continue;
+        };
+        let payload = &record["payload"];
+        match RecordKind::of(record["type"].as_str(), payload["type"].as_str()) {
+            RecordKind::TurnEnd => {
+                let answer = payload["last_agent_message"].as_str().unwrap_or_default();
+                return Ok((!answer.trim().is_empty()).then_some(end));
+            }
+            RecordKind::TurnStart | RecordKind::Aborted | RecordKind::Error => return Ok(None),
+            _ => {}
+        }
+    }
 }
 
 fn starts_turn(line: &[u8]) -> bool {
