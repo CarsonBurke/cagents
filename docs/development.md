@@ -4005,7 +4005,8 @@ committing or pushing images by hand. It refuses every image if any of them
 shows an identity, then commits exactly those images under `pr-screenshots/` on
 top of `BRANCH-screenshots`, without touching the checkout, its index or its
 branch, pushes it, and prints the immutable links with a Before/After table
-for each `before-NAME.webp` and `after-NAME.webp` pair:
+for each `before-NAME.webp` and `after-NAME.webp` pair, for the PR and for
+your last answer:
 
 ```sh
 scripts/pr-screenshots publish ~/.local/state/cev/pr1234-prs/shots/{before,after}-channel-prs.webp
