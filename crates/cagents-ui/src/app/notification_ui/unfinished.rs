@@ -135,6 +135,11 @@ impl Cagents {
             .console_disconnected(session.id)
     }
 
+    /// What `session`, or an earlier one of its conversation, left unfinished.
+    pub(in crate::app) fn left_unfinished(&self, session: &Session) -> Option<&Fact> {
+        Some(&self.notification_ui.unfinished.chat(session)?.fact)
+    }
+
     /// Every open chat whose last run went wrong, and how, until it is
     /// tried again, carries on or is marked as done, and every one that
     /// could not start.

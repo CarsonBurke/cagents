@@ -1841,7 +1841,9 @@ fn watch_directory(
 ///
 /// - Every checkout when the owner has no registered baseline. Even a
 ///   checkout with only metadata watches may have changed since a status
-///   read that ran before registration.
+///   read that ran before registration. The Work board, which reads them
+///   first to decide what to watch, passes over those it asks no file
+///   watches for.
 /// - One whose plan asks for it ([`Worktree::needs_read_after`]).
 /// - One whose files are watched only now, because the budget reached it:
 ///   an edit made while it was unwatched would otherwise never show.

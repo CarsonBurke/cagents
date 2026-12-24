@@ -1870,6 +1870,7 @@ mod tests {
             remote_heads: Vec::new(),
             operation: None,
             upstream_replaced: 0,
+            created_base: None,
         });
         let digest = crate::repository::SnapshotDigest::fixture(1);
         app.sidebar_model.source_control = Some(

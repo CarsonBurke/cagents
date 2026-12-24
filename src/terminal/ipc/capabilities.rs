@@ -81,6 +81,7 @@ pub enum Capability {
     ChatContinueOn,
     ChatClaudeSettings,
     HostedChat,
+    WorktreeRestore,
 }
 
 impl Capability {
@@ -153,6 +154,7 @@ impl Capability {
         Self::ChatContinueOn,
         Self::ChatClaudeSettings,
         Self::HostedChat,
+        Self::WorktreeRestore,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -227,6 +229,7 @@ impl Capability {
             // names one of `agent_recovery::documented_claude_setting`.
             Self::ChatClaudeSettings => "chat.claude_settings.v1",
             Self::HostedChat => "chat.hosted.v1",
+            Self::WorktreeRestore => "worktree.restore.v1",
         }
     }
 

@@ -84,6 +84,7 @@ use std::{
 };
 
 mod complete_inventory;
+mod created_base;
 mod default_branch;
 pub use default_branch::is_ref_of_branch;
 mod discard_checkout;
@@ -943,6 +944,9 @@ pub struct StatusSnapshot {
     /// This read deliberately skipped untracked files; zero is not authoritative.
     #[serde(default)]
     pub untracked_omitted: bool,
+    /// They were asked for, and there are too many to list.
+    #[serde(default)]
+    pub untracked_overflow: bool,
     pub head: HeadState,
     pub tracking: TrackingState,
     pub dirty: DirtyState,
@@ -1357,6 +1361,10 @@ pub struct RepositorySnapshot {
     /// brings them back.
     #[serde(default)]
     pub upstream_replaced: u64,
+    /// What the checked-out branch was started from, where that says more
+    /// about its changes than the default branch does.
+    #[serde(default)]
+    pub created_base: Option<ValidatedRefName>,
 }
 
 impl RepositorySnapshot {
@@ -1370,29 +1378,48 @@ impl RepositorySnapshot {
             .map(|head| &head.target)
     }
 
-    /// The branch comparison base to open with, or `None` when nothing
-    /// resolves.
+    /// The branch comparison base to open with: what the branch was started
+    /// from, or [`Self::default_branch_base`].
+    #[must_use]
+    pub fn comparison_base(&self) -> Option<&ValidatedRefName> {
+        self.created_base
+            .as_ref()
+            .or_else(|| self.default_branch_base())
+    }
+
+    /// The default branch to compare with, or `None` when nothing resolves.
     ///
     /// The upstream's symbolic remote HEAD is tried first, then
     /// `refs/remotes/origin/HEAD`. A name is never guessed: without a
     /// resolvable symbolic HEAD the caller must show the ref selector.
     #[must_use]
     pub fn default_branch_base(&self) -> Option<&ValidatedRefName> {
-        let upstream_remote = self
+        let upstream = self
             .local_refs
             .iter()
             .find(|record| record.head)
-            .and_then(|record| record.upstream.as_ref())
-            .and_then(|upstream| {
-                self.remote_refs
-                    .iter()
-                    .find(|record| record.name == *upstream)
-                    .map(|record| record.remote.as_str())
-            });
-        upstream_remote
-            .and_then(|remote| self.remote_head(remote))
-            .or_else(|| self.remote_head("origin"))
+            .and_then(|record| record.upstream.as_ref());
+        default_base(upstream, &self.remote_refs, &self.remote_heads)
     }
+}
+
+/// [`RepositorySnapshot::default_branch_base`] for a branch whose upstream is
+/// `upstream`.
+fn default_base<'a>(
+    upstream: Option<&ValidatedRefName>,
+    remote_refs: &[RemoteRefRecord],
+    remote_heads: &'a [RemoteHead],
+) -> Option<&'a ValidatedRefName> {
+    let head_of = |remote: &str| {
+        remote_heads
+            .iter()
+            .find(|head| head.remote == remote)
+            .map(|head| &head.target)
+    };
+    upstream
+        .and_then(|upstream| remote_refs.iter().find(|record| record.name == *upstream))
+        .and_then(|record| head_of(&record.remote))
+        .or_else(|| head_of("origin"))
 }
 
 /// A multi-step Git operation that stopped part-way and is waiting for the

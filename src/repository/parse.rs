@@ -285,6 +285,7 @@ pub fn parse_status(output: &[u8]) -> Result<StatusSnapshot, GitParseError> {
     };
     Ok(StatusSnapshot {
         untracked_omitted: false,
+        untracked_overflow: false,
         head,
         tracking,
         dirty,
@@ -1020,6 +1021,7 @@ pub(super) fn snapshot_digest(
         &[
             u8::from(options.untracked_changes),
             u8::from(options.untracked_files),
+            u8::from(listing.status.untracked_overflow),
         ],
     );
     part(&mut hasher, &listing.status_output);
