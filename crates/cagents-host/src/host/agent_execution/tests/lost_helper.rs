@@ -131,6 +131,26 @@ fn owner_of(host: &SharedHost, agent: AgentId) -> crate::daemon::holder_registry
     target_os = "macos",
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
+fn a_turn_cut_off_by_stopping_the_daemon_says_so() {
+    if isolated_retained() {
+        return;
+    }
+    let work = AtWork::new();
+    crate::host::finish_chat_shutdown(&work.host).unwrap();
+    let registry = registry(&work.host).unwrap();
+    let run = registry.lock().unwrap().agent_run(work.run).unwrap();
+    assert_eq!(run.state, State::Cancelled);
+    assert_eq!(
+        run.result.diagnostic.as_deref(),
+        Some("The background service was stopped before this finished")
+    );
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
 fn an_agent_whose_helper_dies_goes_on_with_its_run_and_then_its_queue() {
     if isolated_retained() {
         return;
