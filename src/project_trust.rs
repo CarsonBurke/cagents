@@ -84,14 +84,7 @@ impl Place {
                     if !matches!(linked, Ok(Some(_))) {
                         return None;
                     }
-                    match git.common.parent() {
-                        Some(primary)
-                            if git.common.file_name().is_some_and(|name| name == ".git") =>
-                        {
-                            primary.to_path_buf()
-                        }
-                        _ => git.common.clone(),
-                    }
+                    primary_root(&git.common)
                 };
                 Self {
                     project: added(ProjectKind::Git, &git.common)
@@ -139,6 +132,17 @@ impl Place {
             .chain(linked)
             .filter_map(|path| path.to_str().map(str::to_owned))
             .collect()
+    }
+}
+
+/// The primary checkout of the repository whose Git directory is `common`, or
+/// that directory itself where there is none.
+fn primary_root(common: &Path) -> PathBuf {
+    match common.parent() {
+        Some(primary) if common.file_name().is_some_and(|name| name == ".git") => {
+            primary.to_path_buf()
+        }
+        _ => common.to_path_buf(),
     }
 }
 
@@ -199,14 +203,21 @@ pub fn trust_claude(arguments: &mut Vec<String>, recipe: &LaunchRecipe, place: &
 /// project is trusted. `None` where the person answered Codex.
 pub fn codex_undecided(recipe: &LaunchRecipe, directory: &Path) -> Option<CodexTrust> {
     let directory = fs::canonicalize(directory).ok()?;
-    let checkout = directory
+    let (checkout, root) = directory
         .ancestors()
-        .find(|ancestor| crate::project_location::git_directories(ancestor).is_some())
-        .unwrap_or(&directory)
-        .to_path_buf();
+        .find_map(|ancestor| {
+            let git = crate::project_location::git_directories(ancestor)?;
+            let root = if git.private == git.common {
+                ancestor.to_path_buf()
+            } else {
+                primary_root(&git.common)
+            };
+            Some((ancestor.to_path_buf(), root))
+        })
+        .unwrap_or_else(|| (directory.clone(), directory.clone()));
     let place = Place {
         project: checkout.clone(),
-        root: checkout.clone(),
+        root,
         checkout,
         directory,
     };
