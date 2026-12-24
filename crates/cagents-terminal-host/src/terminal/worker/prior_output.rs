@@ -91,7 +91,7 @@ fn draw(printed: &[u8], options: TerminalOptions) -> Result<Option<Vec<u8>>, Str
     // Back to a plain primary screen, whatever was running, at the new
     // terminal's width, past which nothing in a row can be drawn, and with all
     // of it scrolled out.
-    screen.vt_write(b"\x18\x1b[?6l\x1b[?69l\x1b[r\x1b[0m\x1b]8;;\x1b\\");
+    screen.vt_write(b"\x18\x1b[?47l\x1b[?6l\x1b[?69l\x1b[r\x1b[0m\x1b]8;;\x1b\\");
     screen.resize(columns, rows, 1, 1).map_err(failed)?;
     screen.vt_write(format!("\x1b[{rows};1H").as_bytes());
     screen.vt_write(&b"\r\n".repeat(usize::from(rows)));

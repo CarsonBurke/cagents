@@ -6386,7 +6386,7 @@ fn recorded_session(
 
 fn prior(session: &TerminalSession) -> Option<String> {
     let options = TerminalOptions {
-        cols: 40,
+        cols: 80,
         rows: 5,
         max_scrollback: 1 << 20,
     };
@@ -6511,7 +6511,7 @@ fn earlier_output_from_a_wider_pane_keeps_its_lines() {
         let drawn = prior(&recorded_session("exit", root.path(), Some(&other))).unwrap();
         // The pane is narrow when it starts and wide once it is laid out.
         let mut terminal = Terminal::new(TerminalOptions {
-            cols: 40,
+            cols: 80,
             rows: 5,
             max_scrollback: 1 << 20,
         })
