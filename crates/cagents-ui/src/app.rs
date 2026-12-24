@@ -647,6 +647,8 @@ pub struct Cagents {
     pending_panel_open: Option<PendingPanelOpen>,
     /// Diff panes whose "Save and stage" is waiting on its save.
     stage_after_save: HashMap<CardId, branch_ui::StageAfterSave>,
+    /// When a diff's header last staged a file and went on to the next.
+    review_advanced: Option<Instant>,
     deferred_navigation: VecDeque<Message>,
     /// What the messages dispatched since the last projection owe it; see
     /// [`Cagents::dispatch`].
@@ -1744,6 +1746,7 @@ impl Application for Cagents {
             tab_moves_focus: false,
             pending_panel_open: None,
             stage_after_save: HashMap::new(),
+            review_advanced: None,
             deferred_navigation: VecDeque::new(),
             owed_projection: None,
             attention_scope_changed: false,

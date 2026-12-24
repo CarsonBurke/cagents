@@ -746,7 +746,7 @@ pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'a>(
 
 /// Below this width the diff header puts its comparison controls on a line
 /// of their own, under the file stepper and the primary action.
-const DIFF_HEADER_ONE_LINE: f32 = 720.0;
+const DIFF_HEADER_ONE_LINE: f32 = 880.0;
 
 /// The header of a pane's diff: where the file is among its changes and the
 /// way to the others, what it is compared against, its size, the way
@@ -781,6 +781,8 @@ pub(super) fn diff_header<'a, M: Clone + 'a>(
             let button = crate::ui_controls::button::primary(action.label)
                 .keep_room_for(action.labels.iter().copied())
                 .compact()
+                // It is back as soon as Git is done, and the keyboard with it.
+                .focus_stop(true)
                 .on_press_maybe(action.message.clone());
             let button = match action.disabled_reason.clone() {
                 Some(reason) => button.disabled_reason(reason),
@@ -823,9 +825,12 @@ pub(super) fn diff_header<'a, M: Clone + 'a>(
             children.extend(action);
             line(children)
         } else {
-            let mut first: Vec<Element<'a, M>> = stepper.into_iter().collect();
-            first.push(spacer());
-            first.extend(action);
+            let first = (stepper.is_some() || action.is_some()).then(|| {
+                let mut first: Vec<Element<'a, M>> = stepper.into_iter().collect();
+                first.push(spacer());
+                first.extend(action);
+                line(first)
+            });
             // The narrowest pane is narrower than these controls together, so
             // a group that does not fit goes to the next line whole.
             let comparison: Element<'a, RepositoryAction> = comparison
@@ -834,13 +839,17 @@ pub(super) fn diff_header<'a, M: Clone + 'a>(
                 .into();
             let comparison = widget::container(comparison.map(map.clone()))
                 .padding(iced::Padding {
-                    top: 0.0,
+                    top: if first.is_some() {
+                        0.0
+                    } else {
+                        crate::design::space::S
+                    },
                     right: crate::design::TOOLBAR_INSET,
                     bottom: crate::design::space::S,
                     left: crate::design::TOOLBAR_INSET,
                 })
                 .width(Length::Fill);
-            widget::column::with_children(vec![line(first), comparison.into()])
+            widget::column::with_children(first.into_iter().chain([comparison.into()]))
                 .width(Length::Fill)
                 .into()
         }
@@ -2805,7 +2814,23 @@ pub(super) fn diff_surface<'a>(
                 && runtime.subject_has_changes(true)
                 && !runtime.subject_has_changes(false) =>
             {
-                information_state("Nothing unstaged", "All of this file’s changes are staged.")
+                information_state(
+                    "Nothing unstaged",
+                    match runtime.others_unstaged() {
+                        0 => "Every change in this worktree is staged.".to_owned(),
+                        1 => "All of this file’s changes are staged. One other file has changes that aren’t."
+                            .to_owned(),
+                        others => format!(
+                            "All of this file’s changes are staged. {others} other files have changes that aren’t."
+                        ),
+                    },
+                )
+            }
+            None if runtime.diff_basis == DiffBasis::HeadToIndex
+                && runtime.subject_has_changes(false)
+                && !runtime.subject_has_changes(true) =>
+            {
+                information_state("Nothing staged", "None of this file’s changes are staged.")
             }
             None => information_state(
                 "Nothing to compare",

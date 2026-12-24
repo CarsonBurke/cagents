@@ -9,7 +9,10 @@ use std::sync::Arc;
 
 /// The fixed shortcut that stages or unstages, which a diff's header action
 /// answers to.
-const STAGE_SHORTCUT: &str = "Stage / unstage selected lines";
+const STAGE_SHORTCUT: &str = "Stage / unstage the open file";
+/// How soon after the last file a press is still part of the click that
+/// staged it.
+const DOUBLE_PRESS: Duration = Duration::from_millis(400);
 
 /// A "Save and stage" waiting on its save: what to stage when the save
 /// lands, and where to go next.
@@ -450,7 +453,7 @@ impl Cagents {
     pub(super) fn review_position(
         &self,
         card: CardId,
-    ) -> Option<(ActiveWorktreeKey, ReviewScope, ReviewPosition)> {
+    ) -> Option<(ActiveWorktreeKey, ReviewScope, ReviewPosition<'_>)> {
         let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
             return None;
         };
@@ -561,7 +564,7 @@ impl Cagents {
             return None;
         }
         let (key, scope, position) = self.review_position(card)?;
-        let file = position.current()?;
+        let path = position.current()?.path.clone();
         let update = self.workspace.focus(opener).ok()?;
         // The row takes the keyboard rather than the pane's own control, which
         // has it only while the list draws no such row.
@@ -578,7 +581,7 @@ impl Cagents {
             pane_inspector::card_sections_id(opener),
             &key,
             &scope,
-            &file.path,
+            &path,
         )
         .map(cosmic::Action::App);
         Some(Task::batch([viewport, uncover, pane, row]))
@@ -591,9 +594,10 @@ impl Cagents {
         let Some((key, scope, position)) = self.review_position(card) else {
             return Task::none();
         };
-        let Some(file) = position.neighbor(forward).cloned() else {
+        let Some(file) = position.neighbor(forward).map(ReviewFile::from) else {
             return Task::none();
         };
+        self.review_advanced = None;
         self.go_to_review_file(key, scope, file, card)
     }
 
@@ -624,10 +628,12 @@ impl Cagents {
     /// Whether `card`'s diff offers to stage or unstage its file.
     pub(super) fn finishes_file(&self, card: CardId) -> bool {
         matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime))
-            if matches!(
-                runtime.selected_diff_basis(),
-                DiffBasis::IndexToWorktree | DiffBasis::HeadToIndex
-            ) && self
+            if !runtime.resolves_comparison()
+                && matches!(
+                    runtime.selected_diff_basis(),
+                    DiffBasis::IndexToWorktree | DiffBasis::HeadToIndex
+                )
+                && self
                 .sidebar_model
                 .source_control
                 .as_ref()
@@ -686,7 +692,8 @@ impl Cagents {
             .sidebar_model
             .source_control
             .as_ref()
-            .filter(|source| source.key.canonical_path == runtime.descriptor.worktree);
+            .filter(|source| source.key.canonical_path == runtime.descriptor.worktree)
+            .filter(|_| !runtime.resolves_comparison());
         let stage = match (runtime.selected_diff_basis(), source) {
             (DiffBasis::IndexToWorktree, Some(_)) => true,
             (DiffBasis::HeadToIndex, Some(_)) => false,
@@ -711,7 +718,7 @@ impl Cagents {
         } else {
             "Stage file"
         };
-        let disabled_reason = if source.is_some_and(|source| source.busy()) {
+        let disabled_reason = if source.is_some_and(|source| !source.accepts_index_changes()) {
             Some("Waiting for Git to finish the last change")
         } else if runtime.is_saving() {
             Some("Waiting for the save to finish")
@@ -727,6 +734,8 @@ impl Cagents {
             } else {
                 "This file has no staged changes"
             })
+        } else if !runtime.shows_comparison() {
+            Some("Waiting for the file's changes to load")
         } else if runtime.selected_staging_selection(stage).is_none() {
             Some("Waiting for the file's Git status to refresh")
         } else {
@@ -752,17 +761,25 @@ impl Cagents {
     }
 
     /// Stages or unstages the file `card`'s diff compares, as its header's
-    /// action does, then goes on to the next file in its list, or the one
-    /// before when it was the last. A file with unsaved edits is saved
+    /// action does, then goes on to the next file in its list. After the last
+    /// one the pane stays, and says so. A file with unsaved edits is saved
     /// first and staged once the save lands. A conflicted file stays on
     /// screen, as marking it resolved may first ask about its markers.
     pub(super) fn finish_review_file(&mut self, card: CardId) -> Task<Message> {
-        if self.modal_is_open() {
+        // The second press of a double click was meant for the file before.
+        if self.modal_is_open()
+            || self
+                .review_advanced
+                .is_some_and(|at| at.elapsed() < DOUBLE_PRESS)
+        {
             return Task::none();
         }
         let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
             return Task::none();
         };
+        if !runtime.shows_comparison() {
+            return Task::none();
+        }
         let stage = match runtime.selected_diff_basis() {
             DiffBasis::IndexToWorktree => true,
             DiffBasis::HeadToIndex => false,
@@ -773,7 +790,8 @@ impl Cagents {
             .source_control
             .as_ref()
             .filter(|source| {
-                source.key.canonical_path == runtime.descriptor.worktree && !source.busy()
+                source.key.canonical_path == runtime.descriptor.worktree
+                    && source.accepts_index_changes()
             })
             .map(|source| source.key.clone())
         else {
@@ -784,10 +802,7 @@ impl Cagents {
             if scope == ReviewScope::Changes(ChangeArea::Conflict) {
                 return None;
             }
-            let file = position
-                .neighbor(true)
-                .or_else(|| position.neighbor(false))
-                .cloned()?;
+            let file = position.neighbor(true).map(ReviewFile::from)?;
             Some((key, scope, file))
         });
         if stage && runtime.is_dirty() {
@@ -834,20 +849,34 @@ impl Cagents {
         next: Option<(ActiveWorktreeKey, ReviewScope, ReviewFile)>,
     ) -> Task<Message> {
         let selection = vec![selection];
+        // A commit or pull that has started since refuses it, and the file
+        // stays where it was, on screen.
+        let accepted = self
+            .sidebar_model
+            .source_control
+            .as_ref()
+            .is_some_and(|source| source.key == key && source.accepts_index_changes());
+        if !accepted {
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                "The file wasn’t staged: Git was busy with another change. Try again.",
+            ));
+            return Task::none();
+        }
+        if next.is_none()
+            && let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card)
+        {
+            runtime.keep_comparison();
+        }
+        self.review_advanced = Some(Instant::now());
         let staging = self.dispatch(Message::Sidebar(if stage {
             SidebarAction::Stage { key, selection }
         } else {
             SidebarAction::Unstage { key, selection }
         }));
-        // A refused mutation leaves the file where it was, on screen.
-        let started = self
-            .sidebar_model
-            .source_control
-            .as_ref()
-            .is_some_and(|source| source.busy());
         let advance = match next {
-            Some((key, scope, file)) if started => self.go_to_review_file(key, scope, file, card),
-            _ => Task::none(),
+            Some((key, scope, file)) => self.go_to_review_file(key, scope, file, card),
+            None => Task::none(),
         };
         Task::batch([staging, advance])
     }

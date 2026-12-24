@@ -1104,7 +1104,7 @@ impl Cagents {
                 trailing,
                 &chords,
                 self.tab_focus(),
-                Some(self.diff_review(id, &chords)),
+                runtime.shows_diff().then(|| self.diff_review(id, &chords)),
                 Message::Repository,
             ) {
                 rows.push(toolbar);
