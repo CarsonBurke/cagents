@@ -1448,9 +1448,11 @@ impl Cagents {
     /// lists: storage holds its tombstone, and an identity is never reopened.
     /// A fenced pane has a close of its own, and so does a chat whose
     /// started conversation is stopping, or that the daemon refused to stop.
+    /// A chat a save only left out was not closed.
     pub(super) fn closed_here(&self, id: CardId) -> bool {
         self.card_state(id).is_some_and(|card| {
-            matches!(&card.existence, Existence::Closed { tombstone }
+            !cagents_window_store::chat_may_return(card)
+                && matches!(&card.existence, Existence::Closed { tombstone }
                 if tombstone.operation_id.is_some()
                     || (!self.shared_views.quarantined.contains(&id)
                         && !self.chat_close_returns_through_stop(id)))
