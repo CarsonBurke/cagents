@@ -3134,6 +3134,10 @@ scripts/run-ceditor-development /path/to/project   # isolated development identi
 - Open tabs, their order, and the active tab restore on launch; explicit paths
   are also opened, and a new session with no paths browses the current
   directory. `ceditor FILE:LINE` or `FILE:LINE:COLUMN` puts the caret there.
+  When ceditor can't reopen the saved tabs safely, or can't use its settings
+  folder, it says why, leaves them saved, and asks about untitled notes when it
+  closes. A saved-tab list it can't make sense of is kept beside the settings
+  as `session.unreadable.json`.
 - While ceditor is open, running `ceditor` again, from a terminal or a file
   manager, opens its paths in that window and raises it instead of starting
   a second editor. A file or folder already open comes forward in its tab.
