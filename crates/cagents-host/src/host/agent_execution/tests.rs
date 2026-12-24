@@ -6115,7 +6115,17 @@ fn an_owner_declines_a_background_request_its_settled_run_left_but_cannot_approv
         return;
     }
     let (host, mut request, path) = fixture();
-    let owner = Authority::default();
+    // Nothing asks this owner, so only its settled run holds it back.
+    let mut parent = request.clone();
+    let Destination::New(spec) = &mut parent.destination else {
+        unreachable!()
+    };
+    spec.permission_mode = Some("bypassPermissions".into());
+    parent.prompt = "parent".into();
+    parent.idempotency_key = "parent".into();
+    let parent = submit(&host, &Authority::default(), parent).unwrap();
+    assert_eq!(settled(&host, parent.run.id).state, State::Succeeded);
+    let owner = agent_authority(&host, parent.agent.id);
     request.prompt = "BACKGROUND_PERMISSION while the turn ends".into();
     let accepted = submit(&host, &owner, request).unwrap();
     let agent = accepted.agent.id;

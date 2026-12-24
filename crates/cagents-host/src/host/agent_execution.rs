@@ -3856,7 +3856,12 @@ pub(super) fn process(
             account_info::read(host, &authority, query).map(Reply::AccountInfo)
         }
         Operation::Requests(id) => {
-            let (_, _, handle) = owned_provider(host, &authority, id)?;
+            // The person may answer any agent's, so they may read them too.
+            let (agent, _) = match caller_ceiling(host, &authority)? {
+                None => standing_run(host, id)?,
+                Some(_) => status(host, &authority, id)?,
+            };
+            let handle = open_provider(host, &agent)?;
             refresh_retained_requests(&handle);
             Ok(Reply::Requests(displayed_requests(&handle)))
         }
@@ -3998,16 +4003,11 @@ fn suspend_for_update(
 
 const NO_LIVE_PROVIDER: &str = "The agent's provider is no longer live";
 
-/// The live provider of an open agent the caller owns, and the agent's
-/// latest run.
-fn owned_provider(
-    host: &SharedHost,
-    authority: &Authority,
-    id: AgentId,
-) -> Result<(Agent, Run, chat::runtime::Handle), String> {
-    let (agent, run) = status(host, authority, id)?;
-    let handle = open_provider(host, &agent)?;
-    Ok((agent, run, handle))
+/// An agent and its standing run, whoever owns it.
+fn standing_run(host: &SharedHost, id: AgentId) -> Result<(Agent, Run), String> {
+    let registry = registry(host)?;
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    Ok((registry.agent(id)?, registry.standing_agent_run(id)?))
 }
 
 /// The live provider of `agent`, which must be open.
@@ -4202,11 +4202,7 @@ fn control(
     // Ownership first, so a caller cannot make the daemon keep a gate for an
     // agent it does not own.
     let standing = || match by_person {
-        true => {
-            let registry = registry(host)?;
-            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            Ok((registry.agent(id)?, registry.standing_agent_run(id)?))
-        }
+        true => standing_run(host, id),
         false => status(host, authority, id),
     };
     standing()?;
@@ -4485,7 +4481,7 @@ fn control(
                 answers,
             };
             let synchronization = super::chat::retained_actor::AnswerSync::capture(host, handle)?;
-            if run.state.is_terminal() || ceiling.is_some() {
+            if (run.state.is_terminal() && !by_person) || ceiling.is_some() {
                 handle
                     .decline_answer(command)
                     .map_err(|error| match &ceiling {

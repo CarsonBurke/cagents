@@ -758,14 +758,13 @@ pub fn outlasts_chat(action: &chat::Choice) -> bool {
     let ends_with_it = matches!(
         action.id.as_str(),
         "allow_session" | "acceptForSession" | "grant-session" | chat::ALLOW_TOOL_IN_CHAT
-    ) || !says_always
-        && matches!(
-            // An ACP agent words its own options, and these say which kind one is.
-            // One it calls "always" isn't taken at that word.
-            action.description.as_str(),
-            chat::ACP_ALLOW_ONCE_DESCRIPTION | chat::ACP_REJECT_ONCE_DESCRIPTION
-        )
-        || action.label.ends_with(chat::FOR_THIS_CHAT)
+    ) || match action.description.as_str() {
+        // An ACP agent words its own options, and these say which kind one is.
+        // One it calls "always" isn't taken at that word.
+        chat::ACP_ALLOW_ONCE_DESCRIPTION => !says_always,
+        chat::ACP_REJECT_ONCE_DESCRIPTION => true,
+        _ => false,
+    } || action.label.ends_with(chat::FOR_THIS_CHAT)
         || matches!(
             action.label.as_str(),
             "Allow once" | "Allow for session" | "Grant for session"
