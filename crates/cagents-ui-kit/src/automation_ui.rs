@@ -3850,7 +3850,10 @@ impl State {
                     self.notice = None;
                 }
             }
-            Action::CancelEdit => self.draft = None,
+            Action::CancelEdit => {
+                self.draft = None;
+                self.notice = None;
+            }
             Action::KeepDraft(_) | Action::DiscardDraft(_) => {}
             Action::Save => return self.save(),
             Action::Field(field, value) => {

@@ -150,14 +150,12 @@ impl State {
         self.unsent = unsent;
     }
 
-    /// Opens a form, with what was left in it. Says whether anything was.
-    pub(super) fn open_draft(&mut self, mut draft: Draft) -> bool {
-        let left = self.unsent.iter().position(|left| draft.takes_back(left));
-        if let Some(index) = left {
+    /// Opens a form, with what was left in it.
+    pub(super) fn open_draft(&mut self, mut draft: Draft) {
+        if let Some(index) = self.unsent.iter().position(|left| draft.takes_back(left)) {
             draft.put_back(self.unsent.remove(index));
         }
         self.draft = Some(draft);
-        left.is_some()
     }
 
     /// Whether changes to the automation `id` wait for its form to open.

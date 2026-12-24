@@ -2578,11 +2578,10 @@ pub struct UnsentText {
     /// Answers begun to the questions agents ask in chats.
     #[serde(default)]
     pub answers: Vec<UnsentAnswer>,
-    /// Automations and saved commands written in their forms. One this version
-    /// can't read, as with a provider it doesn't know, is left out.
-    #[serde(default, deserialize_with = "readable")]
+    /// Automations and saved commands written in their forms.
+    #[serde(default)]
     pub automations: Vec<crate::automations::UnsentAutomation>,
-    #[serde(default, deserialize_with = "readable")]
+    #[serde(default)]
     pub commands: Vec<crate::commands::UnsentCommand>,
     /// The chat being written over the window, in no channel yet.
     #[serde(default)]
@@ -2592,19 +2591,6 @@ pub struct UnsentText {
     /// put in again.
     #[serde(default)]
     pub chat_picture: Option<String>,
-}
-
-/// The entries of a list that can be read.
-fn readable<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: serde::de::DeserializeOwned,
-{
-    let entries = Vec::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(entries
-        .into_iter()
-        .filter_map(|entry| serde_json::from_value(entry).ok())
-        .collect())
 }
 
 impl UnsentText {
@@ -2960,37 +2946,6 @@ mod durable_save_workload;
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
-
-    /// What a newer version wrote in one form costs none of the others.
-    #[test]
-    fn a_form_this_version_cannot_read_is_left_out() {
-        let saved = serde_json::json!({
-            "chat_picture": "kept",
-            "automations": [{ "agent": { "provider": "unheard-of" } }],
-            "commands": [
-                { "agents": [{ "provider": "unheard-of" }] },
-                {
-                    "base": null,
-                    "name": "Triage",
-                    "description": "",
-                    "accepts": crate::commands::Accepts::Issue,
-                    "asks": false,
-                    "input_label": "",
-                    "prompt": "Sort it",
-                    "agents": [],
-                    "automatic": true,
-                    "pinned": [],
-                    "background": false,
-                    "request": Uuid::nil(),
-                },
-            ],
-        });
-        let read: UnsentText = serde_json::from_value(saved).unwrap();
-        assert!(read.automations.is_empty());
-        assert_eq!(read.commands.len(), 1);
-        assert_eq!(read.commands[0].name, "Triage");
-        assert_eq!(read.chat_picture.as_deref(), Some("kept"));
-    }
 
     /// A rolled-back build reads every saved channel name, so an agent's
     /// is saved as one someone gave, as the registry's downgrade keeps it.
