@@ -20,6 +20,13 @@
 #   elsewhere the same, with another channel shown, so the request is found
 #             from the sidebar.
 #   review    the review dialog the request's Review request opens.
+#
+# The channel is then deleted while its request still waits:
+#
+#   closed    the request's own project, another channel shown.
+#   closed-elsewhere  another project shown.
+#   closed-review     the review, opened from there by the request's row in the
+#             sidebar. Skipped where the sidebar has no such row.
 set -euo pipefail
 
 here=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
@@ -156,3 +163,33 @@ evidence drive click 'Review request' >/dev/null
 await 'Approve and enable|Approve scheduled work' 60
 shot review
 evidence drive key Escape >/dev/null
+
+# The conversation closes before anyone answered it.
+second=$fixture/home/second
+require_fixture_home HOME "$second"
+git init -q -b main "$second"
+git -C "$second" -c user.name=Fixture -c user.email=fixture@example.invalid \
+    commit -q --allow-empty -m 'Start the project'
+evidence cli channel close "$id" >/dev/null
+show 'Notes'
+# The row and the notice both come from one read of the pending requests.
+await "isn't open here" 60
+log closed
+shot closed
+
+evidence cli project open "$second" >/dev/null
+elsewhere=$(evidence cli --json channel spawn --repository "$second" --title 'Elsewhere' |
+    jq -er '.data.channel.id')
+[ -n "$elsewhere" ]
+sleep 2
+show 'Elsewhere'
+log closed-elsewhere
+shot closed-elsewhere
+
+if point=$(sidebar_row 'Daily risk review'); then
+    log closed-review
+    evidence drive click "$point" >/dev/null
+    await 'Approve and enable|Approve scheduled work' 60
+    shot closed-review
+    evidence drive key Escape >/dev/null
+fi
