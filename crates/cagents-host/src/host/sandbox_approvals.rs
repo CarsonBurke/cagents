@@ -136,6 +136,9 @@ struct PendingEntry {
     id: String,
     request: Request,
     reading: RequestReading,
+    /// Whether a notice has told of it. The thread that began it does so
+    /// first; only then can it be announced again.
+    announced: bool,
 }
 
 #[derive(Default)]
@@ -162,16 +165,18 @@ enum Notice {
 }
 
 impl ChatOverlay {
-    /// Has the chat's waiting notice tell of the first approval that waits.
+    /// Has the chat's waiting notice tell of the first approval that waits and
+    /// that was announced before, or of none.
     fn announce_again(
         &mut self,
         session: &chat::Session,
         notifications: &super::notifications::Handle,
     ) {
-        let Some(entry) = self.pending.first() else {
+        notifications.clear_session_waiting(session.id);
+        let Some(entry) = self.pending.iter().find(|entry| entry.announced) else {
+            self.notice = Notice::Unannounced;
             return;
         };
-        notifications.clear_session_waiting(session.id);
         let summary = entry.request.summary(
             Some(session.launch.recipe.working_directory.as_path()),
             Some(&entry.reading),
@@ -241,13 +246,11 @@ impl SandboxApprovals {
         let overlay = inner.chats.entry(chat_id).or_default();
         overlay.generation = overlay.generation.saturating_add(1);
         let generation = overlay.generation;
-        if overlay.pending.is_empty() {
-            overlay.notice = Notice::Unannounced;
-        }
         overlay.pending.push(PendingEntry {
             id: id.clone(),
             request: request.clone(),
             reading,
+            announced: false,
         });
         (id, generation, request)
     }
@@ -508,9 +511,12 @@ impl SandboxApprovals {
         let added = added_request_id.and_then(|id| {
             overlay
                 .pending
-                .iter()
+                .iter_mut()
                 .find(|entry| entry.id == id)
-                .map(|entry| entry.request.summary(directory, Some(&entry.reading)))
+                .map(|entry| {
+                    entry.announced = true;
+                    entry.request.summary(directory, Some(&entry.reading))
+                })
         });
         if added.is_some() {
             overlay.notice = Notice::Approval(added_request_id.unwrap_or_default().to_owned());

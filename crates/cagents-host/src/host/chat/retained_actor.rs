@@ -1533,7 +1533,11 @@ mod startup_retryability_tests {
         let approvals = host.services().sandbox_approvals();
         let approval = begin_sandbox_approval(&host, target.source.id);
         let first = format!("sandbox:{approval}");
-        notifications.record(waiting_notice(&target.source, &first));
+        crate::host::sandbox_approvals::notify_chat_changed(
+            &host,
+            target.source.id,
+            Some(&approval),
+        );
         let request = waiting_notice(&target.source, "request");
         assert!(
             queue_attention(&host, &target, request.clone(), 3)
@@ -1623,7 +1627,10 @@ mod startup_retryability_tests {
         });
 
         approvals.finish_wait(chat, &second);
+        // One that has yet to be announced is left to the thread that began it.
+        let third = begin_sandbox_approval(&host, chat);
         notify_chat_changed(&host, chat, None);
+        approvals.finish_wait(chat, &third);
         let [again] = <[_; 1]>::try_from(queued()).unwrap();
         assert!(again.evidence.key.starts_with(&format!("sandbox:{first}:")));
 
