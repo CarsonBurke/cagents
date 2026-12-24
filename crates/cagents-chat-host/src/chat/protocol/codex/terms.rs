@@ -42,6 +42,19 @@ pub(super) fn asks_for_tool(meta: &Value) -> bool {
 /// Codex runs the person's connectors as one MCP server of its own.
 const CONNECTORS: &str = "codex_apps";
 
+/// `text` on one line, so no part of it can pass for a line of cagents' own.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// What lists and notices call a form that asks to approve an MCP tool's call.
+pub(super) fn tool_title(params: &Value) -> String {
+    match params["_meta"]["tool_name"].as_str() {
+        Some(tool) => format!("MCP tool {}", one_line(tool)),
+        None => "MCP tool approval".into(),
+    }
+}
+
 /// What a form that asks to approve an MCP tool's call asks, as `subject`'s
 /// parts and, returned, in one text: its own words, whose tool it is and what
 /// the tool would be given. Codex names the server, so that says whose request
@@ -56,8 +69,6 @@ pub(super) fn tool_call(params: &Value, child: bool, subject: &mut chat::Subject
     }
     .into();
     subject.reason = message.into();
-    // In one text, a line of the server's own could pass for one of these.
-    let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut description = one_line(message);
     if let Some(tool) = meta["tool_name"].as_str() {
         let tool = one_line(tool);

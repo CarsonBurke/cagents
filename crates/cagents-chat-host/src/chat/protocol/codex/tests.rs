@@ -10313,6 +10313,8 @@ fn an_mcp_tool_approval_shows_what_the_tool_would_be_given() {
     let request = asked(&|_| {});
     let subject = request.subject.as_ref().unwrap();
     assert_eq!(subject.literal, "berth: north quay\nvessels: 2");
+    assert_eq!(request.kind, chat::RequestKind::Approval);
+    assert_eq!(request.title, "MCP tool deploy");
     assert_eq!(detail(&request, "MCP server").as_deref(), Some("fixture"));
     assert_eq!(detail(&request, "Tool").as_deref(), Some("deploy"));
     assert_eq!(request.main_answer().unwrap().id, "accept");
@@ -10377,6 +10379,7 @@ fn an_mcp_tool_approval_shows_what_the_tool_would_be_given() {
     // Any other form is the server's own question.
     let request = asked(&|params| params["_meta"] = json!({"tool_params": {"a": 1}}));
     assert!(request.subject.is_none());
+    assert_eq!(request.kind, chat::RequestKind::Consent);
 }
 
 #[test]

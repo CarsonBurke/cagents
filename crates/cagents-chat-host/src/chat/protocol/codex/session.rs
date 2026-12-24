@@ -2207,8 +2207,8 @@ impl Codex {
             "item/tool/requestUserInput" | "mcpServer/elicitation/request" => terms::Asked::Form,
             _ => terms::Asked::Other,
         };
-        // Whether a form asks to approve an MCP tool's call.
-        let mut tool_call = false;
+        // The title of a form that asks to approve an MCP tool's call.
+        let mut tool_call = None;
         let (title, kind) = match method {
             "item/commandExecution/requestApproval" => {
                 description = format!(
@@ -2416,7 +2416,7 @@ impl Codex {
                                 if fields.is_empty() {
                                     actions.extend(terms::lasting_tool_approvals(&params["_meta"]));
                                     if terms::asks_for_tool(&params["_meta"]) {
-                                        tool_call = true;
+                                        tool_call = Some(terms::tool_title(params));
                                         description = terms::tool_call(params, child, &mut subject);
                                     }
                                 }
@@ -2449,19 +2449,24 @@ impl Codex {
         step.events.push(Event::Request(Request {
             kind: match &kind {
                 RequestKind::Decision | RequestKind::Permissions => chat::RequestKind::Approval,
+                // A form with nothing to fill in: it asks for permission.
+                RequestKind::Elicitation if tool_call.is_some() => chat::RequestKind::Approval,
                 RequestKind::Questions => chat::RequestKind::Question,
                 RequestKind::Elicitation => chat::RequestKind::Consent,
             },
             id: id.clone(),
-            title: if child {
-                format!("Child agent · {title}")
-            } else {
-                title.into()
+            title: {
+                let title = tool_call.as_deref().unwrap_or(title);
+                if child {
+                    format!("Child agent · {title}")
+                } else {
+                    title.into()
+                }
             },
             description,
             fields,
             actions: choices,
-            subject: (tool_call
+            subject: (tool_call.is_some()
                 || matches!(kind, RequestKind::Decision | RequestKind::Permissions))
             .then(|| Box::new(subject)),
         }));
