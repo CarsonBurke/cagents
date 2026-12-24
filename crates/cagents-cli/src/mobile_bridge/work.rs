@@ -679,13 +679,23 @@ fn worktree(project: &ModelProject, name: &str) -> Result<PathBuf, api::Error> {
     }
 }
 
+/// Whether the project is a Git repository now. The registry keeps the kind of
+/// one whose `.git` was removed from its folder, which is a plain folder again.
+fn has_repository(project: &ModelProject) -> bool {
+    project.kind == ProjectKind::Git
+        && !matches!(
+            cagents::project_location::recorded_repository(&project.repository),
+            Ok(None)
+        )
+}
+
 /// The project's main checkout: a folder itself, or the checkout of a Git
 /// repository, as `cagents agent spawn` finds it. `None` when the repository
 /// has none it can be found from, such as a bare one, or a separate Git
 /// directory without a recorded checkout.
 pub(super) fn main_checkout(project: &ModelProject) -> Option<PathBuf> {
     let repository = &project.repository;
-    if project.kind == ProjectKind::Folder {
+    if !has_repository(project) {
         return Some(repository.clone());
     }
     let lexical = workspace_model::primary_checkout(repository);
@@ -1200,7 +1210,7 @@ fn options(
         default_provider: harness
             .provider
             .map(|provider| translate::provider_id(provider).into()),
-        can_create_worktrees: project.kind == ProjectKind::Git && has_main_checkout,
+        can_create_worktrees: has_repository(project) && has_main_checkout,
         worktrees: worktrees(project)
             .into_iter()
             .map(|(name, _)| name)
@@ -1217,7 +1227,7 @@ fn create_worktree(
     project: &ModelProject,
     branch: &str,
 ) -> Result<String, api::Error> {
-    if project.kind != ProjectKind::Git {
+    if !has_repository(project) {
         return Err(bad_request(
             "This project isn't a Git repository, so it can't have worktrees.",
         ));

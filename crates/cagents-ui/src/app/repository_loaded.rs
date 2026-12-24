@@ -713,11 +713,19 @@ impl Cagents {
                 self.repository_load
                     .github_availability
                     .insert(project_id, unavailable);
-                self.status = Some(TransientNotice::failure(
-                    Raised::Background,
-                    "Couldn't read one of your projects. It stays in the sidebar.",
-                    &error,
-                ));
+                // The row says so until a read succeeds, and it is read again
+                // whenever the window is used.
+                let said = self
+                    .sidebar_model
+                    .project(project_id)
+                    .is_some_and(|project| project.unreachable.is_some());
+                if open_cards || !said {
+                    self.status = Some(TransientNotice::failure(
+                        Raised::Background,
+                        "Couldn't read one of your projects. It stays in the sidebar.",
+                        &error,
+                    ));
+                }
                 finish_repository_load_failure(&mut self.sidebar_model, project_id, error);
                 task = self.apply_closed_project_tombstones();
             }

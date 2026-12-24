@@ -35,15 +35,25 @@ pub(super) fn resolve(
         existing_project,
         uses_repository,
         remembered,
-        |project| {
-            git.remotes(
-                &crate::project_location::common_directory(project),
-                &cancellation,
-            )
-            .map_err(|error| RunError::ContextUnavailable(error.to_string()))
-        },
+        |project| own_remotes(&git, project, &cancellation),
         Path::exists,
     )
+}
+
+/// The remotes of the project's own repository: none once that is gone, even
+/// inside another one.
+fn own_remotes(
+    git: &RepositoryService,
+    project: &Path,
+    cancellation: &CancellationToken,
+) -> Result<Vec<RemoteRecord>, RunError> {
+    let Some(repository) = crate::project_location::recorded_repository(project)
+        .map_err(|error| RunError::ContextUnavailable(error.to_string()))?
+    else {
+        return Ok(Vec::new());
+    };
+    git.remotes(&repository, cancellation)
+        .map_err(|error| RunError::ContextUnavailable(error.to_string()))
 }
 
 fn resolve_with(
@@ -380,6 +390,39 @@ mod tests {
             idempotency_key: Uuid::new_v4(),
             account: None,
         }
+    }
+
+    #[test]
+    fn a_project_without_its_repository_has_no_remotes_of_the_one_around_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let around = directory.path().canonicalize().unwrap();
+        let folder = around.join("notes");
+        std::fs::create_dir(&folder).unwrap();
+        for (repository, name) in [(&around, "around"), (&folder, "notes")] {
+            let url = format!("https://github.com/owner/{name}");
+            for arguments in [&["init", "--quiet"][..], &["remote", "add", "origin", &url]] {
+                let status = std::process::Command::new("git")
+                    .args(arguments)
+                    .current_dir(repository)
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+        }
+        let read = || {
+            let git = RepositoryService::system("git");
+            own_remotes(&git, &folder, &CancellationToken::new()).map(|remotes| {
+                remotes
+                    .into_iter()
+                    .filter_map(|remote| remote.fetch_url)
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(read().unwrap(), ["https://github.com/owner/notes"]);
+        std::fs::remove_file(folder.join(".git/HEAD")).unwrap();
+        assert!(matches!(read(), Err(RunError::ContextUnavailable(_))));
+        std::fs::remove_dir_all(folder.join(".git")).unwrap();
+        assert!(read().unwrap().is_empty());
     }
 
     fn fetch_remote(name: &str, url: &str) -> RemoteRecord {

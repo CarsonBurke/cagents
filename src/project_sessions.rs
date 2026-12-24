@@ -123,6 +123,20 @@ impl ProjectSessionScope {
 
     pub fn contains(&self, directory: &Path) -> bool {
         let directory = resolve_scope_path(directory).unwrap_or_else(|| directory.to_path_buf());
+        if !self.owns(&directory) {
+            return false;
+        }
+        // No other project can list a worktree whose repository is gone, so
+        // one inside a root belongs with the place its repository was in.
+        crate::device::is_remote()
+            || directory
+                .ancestors()
+                .take_while(|path| !self.roots.iter().any(|root| root == path))
+                .filter_map(crate::project_location::lost_repository)
+                .all(|repository| self.owns(&repository))
+    }
+
+    fn owns(&self, directory: &Path) -> bool {
         let depth = |roots: &[PathBuf]| {
             roots
                 .iter()
@@ -180,6 +194,17 @@ pub fn shared_project_session_scope(
 mod tests {
     use super::*;
 
+    fn git(cwd: &Path, arguments: &[&str]) {
+        let output = std::process::Command::new("git")
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(arguments)
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {arguments:?}: {output:?}");
+    }
+
     /// Closing such a project must not reach the sessions of the repository
     /// around it.
     #[test]
@@ -189,16 +214,6 @@ mod tests {
         let folder = around.join("notes");
         let linked = around.join("linked");
         std::fs::create_dir(&folder).unwrap();
-        let git = |cwd: &Path, arguments: &[&str]| {
-            let output = std::process::Command::new("git")
-                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
-                .args(["-c", "commit.gpgsign=false"])
-                .args(arguments)
-                .current_dir(cwd)
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "git {arguments:?}: {output:?}");
-        };
         for repository in [&around, &folder] {
             git(repository, &["init", "--quiet"]);
             git(
@@ -225,5 +240,75 @@ mod tests {
         std::fs::remove_dir_all(folder.join(".git")).unwrap();
         assert_eq!(project_worktrees(&folder).unwrap(), [folder.as_path()]);
         assert!(project_worktrees(&around.join("missing")).is_err());
+    }
+
+    /// Its project can't list it any more, so nothing else says whose it is.
+    #[test]
+    fn a_worktree_whose_repository_is_gone_is_not_the_surrounding_projects() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let around = root.join("around");
+        let notes = root.join("notes");
+        let bare = root.join("bare.git");
+        for folder in [&around, &notes] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        git(&notes, &["init", "--quiet"]);
+        git(&notes, &["commit", "--quiet", "--allow-empty", "-m", "one"]);
+        git(
+            &root,
+            &[
+                "clone",
+                "--quiet",
+                "--bare",
+                "notes",
+                bare.to_str().unwrap(),
+            ],
+        );
+        let of_notes = around.join("of-notes");
+        let of_bare = around.join("of-bare");
+        let inside = notes.join("inside");
+        for (repository, checkout) in [(&notes, &of_notes), (&notes, &inside), (&bare, &of_bare)] {
+            git(
+                repository,
+                &[
+                    "worktree",
+                    "add",
+                    "--quiet",
+                    "--detach",
+                    checkout.to_str().unwrap(),
+                ],
+            );
+        }
+        let project = |repository: &Path| crate::workspace_model::ModelProject {
+            repository: repository.to_path_buf(),
+            name: "Project".into(),
+            kind: ProjectKind::Git,
+            ordinal: 1,
+        };
+        let projects = [project(&notes), project(&bare)];
+        let closing = |key: &Path| {
+            shared_project_session_scope(&[key.to_path_buf()], key, &projects, project_worktrees)
+                .unwrap()
+        };
+        let kept = |scope: &ProjectSessionScope| {
+            assert!(scope.contains(&around.join("own")));
+            for checkout in [&of_notes, &of_bare] {
+                assert!(!scope.contains(checkout));
+                assert!(!scope.contains(&checkout.join("deeper")));
+            }
+        };
+        kept(&closing(&around));
+        std::fs::remove_dir_all(notes.join(".git")).unwrap();
+        std::fs::remove_file(bare.join("HEAD")).unwrap();
+        kept(&closing(&around));
+        assert!(
+            closing(&notes).contains(&inside),
+            "the project it was made in still closes it"
+        );
+        assert!(
+            ProjectSessionScope::new(vec![of_notes.clone()], Vec::new()).contains(&of_notes),
+            "a worktree closed by name is what was asked for"
+        );
     }
 }

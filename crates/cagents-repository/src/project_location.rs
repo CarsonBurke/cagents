@@ -93,6 +93,17 @@ pub fn recorded_repository(key: &Path) -> io::Result<Option<PathBuf>> {
     }
 }
 
+/// Where the repository of the linked worktree at `checkout` was, when that is
+/// no repository any more: the nearest directory still there on the way to it.
+pub fn lost_repository(checkout: &Path) -> Option<PathBuf> {
+    let content = git_marker_text(&checkout.join(".git")).ok()?;
+    let named = checkout.join(line(content.strip_prefix("gitdir: ")?));
+    if git_directories(checkout).is_some_and(|found| is_git_directory(&found.common)) {
+        return None;
+    }
+    named.ancestors().find_map(|path| path.canonicalize().ok())
+}
+
 fn git_marker_text(path: &Path) -> io::Result<String> {
     use std::os::unix::fs::OpenOptionsExt;
 

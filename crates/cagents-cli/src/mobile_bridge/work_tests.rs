@@ -1527,6 +1527,48 @@ fn a_repository_without_a_main_checkout_offers_no_worktree_or_start_there() {
 }
 
 #[test]
+fn a_project_whose_repository_was_removed_starts_work_in_its_folder() {
+    let mut computer = Computer::new();
+    let directory = tempfile::tempdir().unwrap();
+    let around = directory.path().canonicalize().unwrap();
+    let folder = around.join("notes");
+    std::fs::create_dir(&folder).unwrap();
+    git(&around, &["init", "--quiet"]);
+    computer.model.projects.push(ModelProject {
+        repository: folder.clone(),
+        name: "notes".into(),
+        kind: ProjectKind::Git,
+        ordinal: 4,
+    });
+    let channel = computer.channel(&folder, None, false);
+    let (done, asked) = computer.ask("session.start", start_params(channel, "claude"));
+    assert!(done.is_ok(), "{done:?}");
+    assert!(asked.iter().any(|request| matches!(
+        request,
+        ClientRequest::Agent {
+            operation: Operation::Submit(Submit {
+                destination: Destination::New(spec),
+                ..
+            }),
+            ..
+        } if spec.target.directory == folder
+    )));
+
+    let project = folder.to_string_lossy().into_owned();
+    let (done, _) = computer.ask("work.options", json!({"project": project}));
+    let Done::Options(options) = done.unwrap() else {
+        panic!("options");
+    };
+    assert!(!options.can_create_worktrees);
+    let (code_, asked) = code(computer.ask(
+        "worktree.create",
+        json!({"project": project, "branch": "topic"}),
+    ));
+    assert_eq!(code_, api::ErrorCode::BadRequest);
+    assert_eq!(asked, [ClientRequest::ReadWorkspaceModel]);
+}
+
+#[test]
 fn options_for_a_worktree_read_its_own_policy() {
     let computer = Computer::new();
     forbid_bypass(&computer.checkout.main);

@@ -393,6 +393,44 @@ mod tests {
         assert_eq!(around.worktrees.len(), 1);
     }
 
+    #[test]
+    fn a_project_that_stays_unreadable_is_said_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let folder = root.join("notes");
+        let (mut app, project, _) = window(&root);
+        init(&folder);
+        let config = folder.join(".git/config");
+        let valid = std::fs::read(&config).unwrap();
+        for _ in 0..2 {
+            std::fs::write(&config, &valid).unwrap();
+            read(&mut app, folder.clone(), project);
+            assert!(
+                app.sidebar_model
+                    .project(project)
+                    .unwrap()
+                    .unreachable
+                    .is_none()
+            );
+            app.status = None;
+
+            std::fs::write(&config, "[broken\n").unwrap();
+            read(&mut app, folder.clone(), project);
+            assert!(app.status.take().is_some());
+            let again = found(&app);
+            assert_eq!(again, [(project, folder.clone())]);
+            follow(&mut app, again);
+            assert!(app.status.is_none());
+            assert!(
+                app.sidebar_model
+                    .project(project)
+                    .unwrap()
+                    .unreachable
+                    .is_some()
+            );
+        }
+    }
+
     /// Older builds sharing the registry could open the repository as well.
     #[test]
     fn a_project_open_under_both_keys_is_read_on_each_row() {
