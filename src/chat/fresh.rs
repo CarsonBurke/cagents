@@ -56,6 +56,28 @@ pub fn claude_arity(flag: &str) -> Option<ArgumentArity> {
     })
 }
 
+/// The value `arguments` give Claude Code's `flag`, the last one where it
+/// repeats, as Claude Code reads it.
+pub fn claude_option<'a>(arguments: &'a [String], flag: &str) -> Option<&'a str> {
+    let mut found = None;
+    let mut arguments = arguments.iter().map(String::as_str);
+    while let Some(argument) = arguments.next() {
+        if argument == "--" {
+            break;
+        }
+        if argument == flag {
+            found = arguments.next();
+        } else if let Some((name, value)) = argument.split_once('=') {
+            if name == flag {
+                found = Some(value);
+            }
+        } else if claude_arity(argument) == Some(ArgumentArity::Value) {
+            arguments.next();
+        }
+    }
+    found.filter(|value| !value.is_empty())
+}
+
 fn arity(provider: Provider, flag: &str) -> Option<ArgumentArity> {
     use ArgumentArity::*;
     match provider {

@@ -213,6 +213,13 @@ response arrives, and a single-file or folder dialog that returns no selection
 reads as cancelled rather than panicking in `url()`. The `async-std` feature,
 which upstream removes, maps to ashpd's renamed `async-io` runtime.
 
+# The open dialog starts in the directory it is given
+
+`open::Dialog::directory` reached only the `rfd` backend; the portal's request
+now carries it as `current_folder`, which ashpd 0.13 exposes. Without it GTK's
+chooser opens on "Recent", which is empty for someone new and never lists
+folders.
+
 # A dismissed file dialog is a cancel
 
 The portal answers a file dialog with response code 1 when the person presses
@@ -247,6 +254,17 @@ keep the arrow.
 `interaction::context_menu::tests::only_rows_that_do_something_show_the_pointer`
 in `crates/cagents-ui-kit` covers it.
 
+# Applications can read an open context menu
+
+A context menu is an overlay, which iced's accessibility tree never reads, and
+its rows are shared widgets with no names of their own (cagents #9687).
+`menu_items` now names each row it makes and `Tree::named` names a custom one;
+`ContextMenu::open_menus` lists the menus open now with their rows' names,
+states and bounds. cagents' menu surface makes its accessibility nodes from it.
+
+`interaction::context_menu::tests::an_open_menu_reads_as_a_menu_of_its_items`
+in `crates/cagents-ui-kit` covers it.
+
 # Applications hear that Tab moved the focus
 
 `keyboard_nav::Action::FocusNext` and `FocusPrevious` moved the focus with
@@ -256,3 +274,18 @@ visible part of a list with the list left where it was (cagents #2652).
 none by default. cagents and ceditor return
 `cagents_ui_kit::interaction::reveal_focused`, which scrolls every list around
 the focused control to it.
+
+# Command edits by the line on macOS
+
+`text_input` knew Option for words on macOS and nothing for Command, so
+Cmd+Left and Cmd+Right moved by one character and Cmd+Backspace deleted one.
+Command and a sideways arrow now go to the ends of the text, and Command with
+Backspace or Delete deletes up to them, as iced's own `text_input` does.
+
+# A button with no content layout raises no overlay
+
+`Button::overlay` unwrapped its content's layout, although `Button::draw`
+already returns when there is none. A layout made for another widget now costs
+the overlay for that frame instead of the application. The known cause is
+fixed in `vendor/iced-runtime/README.cagents.md`, "An overlay is drawn with its
+own layout".

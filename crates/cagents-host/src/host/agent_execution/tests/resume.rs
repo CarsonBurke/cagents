@@ -508,6 +508,98 @@ fn resume_starts_no_second_writer_for_a_successor_that_never_started() {
     );
 }
 
+/// An agent whose run had succeeded, but whose command still ran when the
+/// computer stopped, is listed with what it lost, until its conversation works again.
+#[test]
+fn a_stopped_agent_says_which_command_was_cut_off() {
+    if in_child("a_stopped_agent_says_which_command_was_cut_off") {
+        return;
+    }
+    let (host, accepted, _) = run_and_stop(BootId::new("a-later-boot"), false);
+    let session = session_of(&host, accepted.agent.id);
+    let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap());
+    let why = || {
+        let found = stopped_in(&host, Scope::Sessions(Sessions::All)).sessions;
+        assert_eq!(found.len(), 1);
+        found[0].failure.clone()
+    };
+    let _writer = records_chats(&host, &root);
+    assert_eq!(why(), None, "nothing was running");
+    crate::host::unfinished::commands(&host, &session, &["Run host tests".into()]);
+    assert_eq!(why(), None, "the command still runs");
+    crate::host::unfinished::restored(&host);
+    assert_eq!(
+        why().as_deref(),
+        Some("cut off; 1 command was still running: Run host tests")
+    );
+    let lost = |authority: &Authority| -> Vec<_> {
+        super::super::losses(&host, authority)
+            .unwrap()
+            .into_iter()
+            .map(|lost| (lost.agent, lost.why))
+            .collect()
+    };
+    let person = Authority::default();
+    let known = vec![(accepted.agent.id, why().unwrap())];
+    assert_eq!(lost(&person), known);
+    // The person reads it of an agent another one started too, as they read
+    // its status; an agent reads only that of its own.
+    let project = root.join("project");
+    let other = submit(
+        &host,
+        &person,
+        Submit {
+            name: None,
+            destination: Destination::New(Spec {
+                provider: Provider::Claude,
+                account: None,
+                target: Target {
+                    repository: project.clone(),
+                    directory: project,
+                    placement: None,
+                },
+                surface: Surface::Chat,
+                model: None,
+                permission_mode: None,
+                reasoning_effort: None,
+            }),
+            prompt: "Read the owned fixture".into(),
+            idempotency_key: "other".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(settled(&host, other.run.id).state, State::Succeeded);
+    let asking = session_of(&host, other.agent.id).id;
+    let agent = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .retained_agent_authority(asking)
+        .unwrap();
+    assert!(lost(&agent).is_empty());
+    let origin = serde_json::to_string(&super::super::origin(&host, &agent).unwrap()).unwrap();
+    registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .fixture_connection()
+        .execute(
+            "UPDATE agents SET origin=?1, record=json_set(record,'$.origin',json(?1)) WHERE id=?2",
+            [origin, accepted.agent.id.to_string()],
+        )
+        .unwrap();
+    assert_eq!(lost(&person), known);
+    assert_eq!(lost(&agent), known);
+    // Another session that reopened the conversation has not made it good.
+    let unfinished = host.services().unfinished().unwrap();
+    let mut reopened = session.clone();
+    reopened.id = crate::model::TerminalId::new();
+    assert_eq!(unfinished.lost(&reopened).as_ref(), Some(&known[0].1));
+    crate::host::unfinished::activity(&host, &reopened, crate::agent::ActivityState::Working);
+    assert_eq!(unfinished.lost(&reopened), None);
+    assert!(lost(&person).is_empty());
+}
+
 /// An agent no pane shows is listed in the scope it was placed in, and only
 /// while its session is the one its lineage last continued.
 #[test]

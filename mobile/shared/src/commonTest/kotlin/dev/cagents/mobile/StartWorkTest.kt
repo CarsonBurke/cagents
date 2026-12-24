@@ -857,6 +857,40 @@ class StartWorkTest {
     }
 
     @Test
+    fun anUntouchedStartNamesTheModelClaudesSettingsChoose() {
+        fun options(defaultModel: String?) = WorkOptions(
+            listOf(claude.copy(models = twoAccounts.models, defaultModel = defaultModel)), defaultProvider = "claude",
+        )
+        fun shown(defaultModel: String?) = StartChoices().resolve(options(defaultModel))
+        // Named, and still not sent as a choice.
+        assertEquals("Haiku 5" to null, shown("haiku").let { modelLabel(it) to it.model })
+        assertEquals("Default (Opus 5.5)", modelLabel(shown("default")))
+        // The default stays a choice beside it.
+        val rows = shown("haiku").offer.modelRows(null)
+        assertEquals(listOf("default" to "Default (Opus 5.5)", "haiku" to "Haiku 5"), rows.map { it.id to it.label })
+        val default = StartChoices().withModel(rows.first(), shown("haiku")).resolve(options("haiku"))
+        assertEquals("Default (Opus 5.5)" to "default", modelLabel(default) to default.model)
+        // One the list doesn't have isn't passed off as the default.
+        assertEquals("Set in Claude's settings" to null, shown(null).let { modelLabel(it) to it.model })
+    }
+
+    @Test
+    fun anEffortAloneLeavesTheModelToClaudesSettings() {
+        val models = twoAccounts.models.map { it.copy(reasoning = listOf("low", "high")) }
+        fun chosen(defaultModel: String?): Pair<String?, String?> {
+            val options = WorkOptions(listOf(claude.copy(models = models, defaultModel = defaultModel)), defaultProvider = "claude")
+            val own = StartChoices().resolve(options)
+            return StartChoices().withReasoning("high", own).resolve(options).let { it.model to it.reasoning }
+        }
+        // One the settings name, listed or not.
+        assertEquals(null to "high", chosen("haiku"))
+        assertEquals(null to "high", chosen(null))
+        assertEquals("default" to "high", chosen("default"))
+        // One the default already names, which the list then leaves out.
+        assertEquals(null to "high", chosen("opus"))
+    }
+
+    @Test
     fun choicesTheComputerNoLongerOffersFallBack() {
         val stale = StartChoices(permissionMode = ModePick("yolo"), checkout = CheckoutChoice.Worktree("gone"))
         val resolved = stale.resolve(options)
@@ -938,6 +972,37 @@ class StartWorkTest {
         assertEquals(emptyList(), mode.copy(provider = "claude").resolve(replaced).replaced)
         // A choice the computer no longer offers is none.
         assertEquals(shown.replaced, StartChoices(permissionMode = ModePick("gone"), model = ModelPick("gone", null)).resolve(replaced).replaced)
+    }
+
+    @Test
+    fun aChoiceThatIsGoneIsNeverSwappedInSilence() {
+        val before = WorkOptions(listOf(claude.copy(models = listOf(opus))), defaultProvider = "claude")
+        val chosen = StartChoices(model = ModelPick("opus", null))
+        assertEquals(emptyList(), chosen.resolve(before).replaced)
+        val renewed = WorkOptions(listOf(claude.copy(models = emptyList())), defaultProvider = "claude")
+        assertEquals(listOf("The model you chose isn't offered here now."), chosen.resolve(renewed).replaced)
+        assertEquals(
+            listOf("The permissions you chose aren't offered here now.", "The account you chose isn't offered here now."),
+            StartChoices(permissionMode = ModePick("gone"), account = "gone").resolve(before).replaced,
+        )
+        // Not even for the one used last, where the computer's own words are of another.
+        val sonnet = ModelChoice("sonnet", "Sonnet 5.6")
+        val said = WorkOptions(listOf(claude.copy(models = listOf(opus, sonnet), modelReplaced = "No haiku.")), defaultProvider = "claude")
+        val last = LastStart().then(AgentChoice(Surface.Chat, "claude", null, "sonnet", null), said)
+        val swapped = StartChoices(model = ModelPick("gone", null)).resolve(said, last)
+        assertEquals("sonnet", swapped.model)
+        assertEquals(listOf("The model you chose isn't offered here now."), swapped.replaced)
+        // The default is what starts, whatever an account without a list calls it.
+        val default = StartChoices(model = ModelPick("default", null)).resolve(said, last)
+        assertNull(default.model)
+        assertEquals(emptyList(), default.replaced)
+        val gone = StartChoices("codex", ModePick("gone"), account = "gone", model = ModelPick(null, null))
+        val shown = gone.resolve(before)
+        assertEquals(listOf("The agent you chose isn't offered here now."), shown.replaced)
+        // Choosing again settles it.
+        val again = gone.withModel(shown.offer.modelRow("opus"), shown)
+        assertEquals(StartChoices(provider = "claude", model = ModelPick("opus", null)), again)
+        assertEquals(emptyList(), again.resolve(before).replaced)
     }
 
     @Test

@@ -61,7 +61,7 @@ impl Adapter for Omp {
         command: Command,
     ) -> Result<Step, String> {
         if self.unresolved_legacy_slash.is_some() {
-            return Err("Oh My Pi hasn't reported the previous slash command's result. Wait for the result or start a new Oh My Pi agent before sending another managed prompt.".into());
+            return Err("Oh My Pi hasn't reported the previous slash command's result. It takes more work from other agents once the result shows in its chat. To go on meanwhile, start a new Oh My Pi agent.".into());
         }
         if self.activity.is_busy()
             || self.execution.is_some()
@@ -711,6 +711,7 @@ impl Adapter for Omp {
                             self.clear_children();
                             self.branch_request = None;
                             self.configured_reasoning = None;
+                            self.plan.clear();
                             self.usage = chat::Usage::default();
                             self.follow_ups.clear();
                             step.events.push(Event::Reset {
@@ -887,6 +888,16 @@ impl Adapter for Omp {
                                 .clone()
                                 .or_else(|| data["thinkingLevel"].as_str().map(str::to_owned)),
                         });
+                        // A list all done was finished before this was asked.
+                        if !self.plan.is_empty()
+                            || deliveries::plan(&data["todoPhases"]).is_some_and(|steps| {
+                                steps
+                                    .iter()
+                                    .any(|step| step.status != chat::PlanState::Done)
+                            })
+                        {
+                            self.publish_plan(&data["todoPhases"], &mut step);
+                        }
                         let usage = &data["contextUsage"];
                         self.usage.context_tokens = usage["tokens"].as_u64().unwrap_or(0);
                         self.usage.context_limit = usage["contextWindow"].as_u64().unwrap_or(0);
@@ -1037,6 +1048,9 @@ impl Adapter for Omp {
                     }
                     "set_model" | "set_thinking_level" | "compact" => {
                         step = self.refresh();
+                        if command == "compact" {
+                            self.publish_compaction(data, &mut step);
+                        }
                         if tracked_compaction {
                             // OMP replies after its manual compaction completes.
                             step.compaction = Some(CompactionOutcome::Completed);
@@ -1117,34 +1131,43 @@ impl Adapter for Omp {
             "tool_execution_start" | "tool_execution_update" | "tool_execution_end" => {
                 let id = text(&frame, "toolCallId").to_owned();
                 let name = text(&frame, "toolName");
-                let content = if text(&frame, "type") == "tool_execution_end" {
+                if text(&frame, "type") == "tool_execution_end" {
                     let status = if frame["isError"].as_bool() == Some(true) {
                         ToolStatus::Failed
                     } else {
                         ToolStatus::Succeeded
                     };
-                    self.result(
+                    let result = &frame["result"];
+                    let content = self.result(
                         &id,
                         name,
-                        content_text(&frame["result"]["content"]),
-                        &frame["result"]["details"],
+                        content_text(&result["content"]),
+                        &result["details"],
                         status,
-                    )
+                    );
+                    step.events.extend(
+                        self.tool_items(&id, content, &result["content"])
+                            .into_iter()
+                            .map(Event::Item),
+                    );
+                    if name == "todo" {
+                        self.publish_plan(&result["details"]["phases"], &mut step);
+                    }
                 } else {
-                    self.running(
+                    let content = self.running(
                         &id,
                         name,
                         &frame["args"],
                         content_text(&frame["partialResult"]["content"]),
-                    )
-                };
-                step.events.push(Event::Item(Item {
-                    id: format!("tool:{id}"),
-                    role: Role::Assistant,
-                    content,
-                    started_at: None,
-                    at: None,
-                }));
+                    );
+                    step.events.push(Event::Item(Item {
+                        id: format!("tool:{id}"),
+                        role: Role::Assistant,
+                        content,
+                        started_at: None,
+                        at: None,
+                    }));
+                }
             }
             "command_output" => {
                 self.sequence += 1;
@@ -1160,19 +1183,49 @@ impl Adapter for Omp {
                     at: None,
                 }));
             }
-            "tool_stream_update" => {
-                step.events.push(Event::Item(Item {
-                    id: format!("tool:{}", text(&frame, "toolCallId")),
-                    role: Role::Assistant,
-                    content: ItemContent::Tool {
-                        name: text(&frame, "toolName").into(),
-                        input: String::new(),
-                        output: frame["update"].to_string(),
-                        status: ToolStatus::Running,
-                    },
-                    started_at: None,
-                    at: None,
-                }));
+            // OMP's own preview of a call still being written, laid out for its
+            // terminal; the call follows whole.
+            "tool_stream_update" => {}
+            "auto_retry_start" => {
+                let attempt = frame["attempt"].as_u64().unwrap_or(1);
+                // One row tells a round of retries, whichever it is at.
+                if attempt <= 1 || self.retries == 0 {
+                    self.retries += 1;
+                }
+                let of = frame["maxAttempts"]
+                    .as_u64()
+                    .map(|most| format!(" of {most}"))
+                    .unwrap_or_default();
+                step.events.push(Event::Item(deliveries::notice(
+                    format!("retry:{}:{}", self.process_tag.0, self.retries),
+                    format!("The model didn't answer · retry {attempt}{of}"),
+                    text(&frame, "errorMessage").trim(),
+                )));
+            }
+            "retry_fallback_applied" => {
+                self.sequence += 1;
+                step.events.push(Event::Item(deliveries::notice(
+                    format!("notice:{}", self.sequence),
+                    format!(
+                        "Switched from {} to {} after an error",
+                        text(&frame, "from"),
+                        text(&frame, "to")
+                    ),
+                    "",
+                )));
+                step.writes.push(self.request("get_state"));
+            }
+            // Routine ones say what OMP is about to do.
+            "notice" if matches!(text(&frame, "level"), "warning" | "error") => {
+                let (summary, body) = deliveries::headed(text(&frame, "message"));
+                if !summary.is_empty() {
+                    self.sequence += 1;
+                    step.events.push(Event::Item(deliveries::notice(
+                        format!("notice:{}", self.sequence),
+                        summary,
+                        body,
+                    )));
+                }
             }
             "subagent_lifecycle" | "subagent_progress" => {
                 let payload = &frame["payload"];
@@ -1250,6 +1303,18 @@ impl Adapter for Omp {
             "auto_compaction_end" => {
                 self.activity.set_compacting(false);
                 step = self.refresh();
+                self.publish_compaction(&frame["result"], &mut step);
+                if let Some(error) = frame["errorMessage"]
+                    .as_str()
+                    .filter(|error| frame["aborted"] != true && !error.trim().is_empty())
+                {
+                    self.sequence += 1;
+                    step.events.push(Event::Item(deliveries::notice(
+                        format!("notice:{}", self.sequence),
+                        "Couldn't compact the context",
+                        error.trim(),
+                    )));
+                }
                 step.events.push(self.activity_status());
             }
             "agent_end" if agent_continues(&frame) => {

@@ -15,6 +15,7 @@ pub(super) use capacity::open_saved_history;
 mod codex_owners;
 mod commands;
 mod publish;
+mod trust;
 use publish::*;
 mod account_recovery;
 #[cfg(all(test, target_os = "linux"))]
@@ -1424,15 +1425,18 @@ fn resolve_source(
         Provider::Codex => "Chat can't take over Codex while it runs in this terminal. To continue in chat, quit Codex and open the conversation from Resume conversation.",
         Provider::Claude => "Claude has not published an exact live conversation yet. Retry once its live session is available; the terminal has not been stopped.",
         Provider::Omp => "OMP has not published an exact live conversation or fresh-session boundary for this terminal. The terminal has not been stopped; no recent history will be selected.",
-        // Antigravity holds its conversation from the first message on, which
-        // only Linux lets the daemon see; elsewhere the command line must
-        // name it.
-        Provider::Antigravity if cfg!(target_os = "linux") => "Antigravity hasn't started a conversation in this terminal yet. Send it a message, then switch.",
-        Provider::Antigravity => "This terminal does not name its Antigravity conversation. Resume it with `agy --conversation ID` in the terminal, then switch.",
+        // Neither leaves anything but its command line to go by there, and
+        // that may name a conversation since left.
+        Provider::Antigravity | Provider::Muse if cfg!(target_os = "macos") => "On a Mac, cagents can't tell which conversation this agent is in, so its terminal can't switch to chat.",
+        // Antigravity holds its conversation from the first message on.
+        Provider::Antigravity => "Antigravity hasn't started a conversation in this terminal yet. Send it a message, then switch.",
         // Muse publishes no live conversation of its own.
         Provider::Muse => "This terminal does not name its conversation, so it cannot switch to chat. Resume a conversation by its ID in the terminal, then retry.",
         };
-        if provider == Provider::Codex { unavailable(message) } else { retryable_unavailable(message) }
+        let settled = provider == Provider::Codex
+            || cfg!(target_os = "macos")
+                && matches!(provider, Provider::Antigravity | Provider::Muse);
+        if settled { unavailable(message) } else { retryable_unavailable(message) }
     })?;
     let mut recipe = bind_session(&process.recovery, &id).ok_or_else(|| error(
         "The active launch contains options that cannot be safely preserved. Resume the exact conversation with supported account and permission options, then retry.",

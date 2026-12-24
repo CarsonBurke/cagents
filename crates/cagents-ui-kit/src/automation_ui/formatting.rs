@@ -52,85 +52,115 @@ pub(super) fn launch_description<'a>(
     } else {
         format!("{directory}, a worktree of {}", folder_name(checkout)).into()
     };
-    let mut lines = Vec::new();
+    let mut facts: Vec<(&'static str, String)> = Vec::new();
     // One started by hand starts now, whatever starts the others.
     if !now {
-        lines.push(match &definition.when {
-            When::Schedule(_) => {
-                format!("Starts: {}", when_description(&definition.when, calendar))
-            }
-            When::PermissionPrompt { scope }
-            | When::PullRequestMerged { scope }
-            | When::StewardQueue { scope, .. } => format!(
-                "Starts: {} ({})",
-                definition.when.event_summary().unwrap_or_default(),
-                scope.label().to_lowercase()
-            ),
-        });
+        facts.push((
+            "Starts",
+            match &definition.when {
+                When::Schedule(_) => when_description(&definition.when, calendar),
+                When::PermissionPrompt { scope }
+                | When::PullRequestMerged { scope }
+                | When::StewardQueue { scope, .. } => format!(
+                    "{}, {}",
+                    definition.when.event_summary().unwrap_or_default(),
+                    scope.label().to_lowercase()
+                ),
+            },
+        ));
     }
-    lines.extend([
-        match &definition.when {
-            // As the automation's page says it.
-            When::StewardQueue { scope, .. } => format!(
-                "Runs in: Each item's worktree. One without a worktree runs in {place}{}",
-                match scope {
-                    PromptScope::Everywhere => ", or in its own project's folder",
-                    PromptScope::Project => "",
+    facts.extend([
+        (
+            "Runs in",
+            match &definition.when {
+                // As the automation's page says it.
+                When::StewardQueue { scope, .. } => format!(
+                    "Each item's worktree. One without a worktree runs in {place}{}",
+                    match scope {
+                        PromptScope::Everywhere => ", or in its own project's folder",
+                        PromptScope::Project => "",
+                    }
+                ),
+                _ => place.into_owned(),
+            },
+        ),
+        (
+            "Agent",
+            format!(
+                "{}{} · Account: {account}",
+                provider_index(agent.provider).map_or(agent.provider.label(), |index| {
+                    AUTOMATION_PROVIDERS[index].label()
+                }),
+                // Its own defaults go without saying.
+                [&agent.model, &agent.reasoning_effort]
+                    .into_iter()
+                    .flatten()
+                    .map(|chosen| format!(" · {chosen}"))
+                    .collect::<String>(),
+            ),
+        ),
+        (
+            "Permissions",
+            format!(
+                "{}. {}",
+                permission_label(agent.provider, agent.permission_mode.as_deref()),
+                if definition.when.answers_prompts() {
+                    "It can read files and run commands that change nothing.".to_owned()
+                } else {
+                    permission_effect(
+                        agent.provider,
+                        agent.permission_mode.as_deref(),
+                        while_asking(
+                            definition.when.stewards(),
+                            matches!(definition.when, When::PullRequestMerged { .. }),
+                        ),
+                    )
                 }
             ),
-            _ => format!("Runs in: {place}"),
-        },
-        format!(
-            "Agent: {}{} · Account: {account}",
-            provider_index(agent.provider).map_or(agent.provider.label(), |index| {
-                AUTOMATION_PROVIDERS[index].label()
-            }),
-            // Its own defaults go without saying.
-            [&agent.model, &agent.reasoning_effort]
-                .into_iter()
-                .flatten()
-                .map(|chosen| format!(" · {chosen}"))
-                .collect::<String>(),
-        ),
-        format!(
-            "Permissions: {}. {}",
-            permission_label(agent.provider, agent.permission_mode.as_deref()),
-            if definition.when.answers_prompts() {
-                "It can read files and run commands that change nothing.".to_owned()
-            } else {
-                permission_effect(
-                    agent.provider,
-                    agent.permission_mode.as_deref(),
-                    while_asking(
-                        definition.when.stewards(),
-                        matches!(definition.when, When::PullRequestMerged { .. }),
-                    ),
-                )
-            }
         ),
     ]);
     if definition.session_mode == SessionMode::Reuse {
-        lines.push(match definition.reuse_minutes {
-            None => "Runs continue in the same agent.".to_owned(),
-            Some(minutes) => format!(
-                "Runs continue in the same agent, starting a new one after {} idle.",
-                reuse_time_label(Some(minutes))
-            ),
-        });
+        facts.push((
+            "Chat",
+            match definition.reuse_minutes {
+                None => "Runs continue in the same agent.".to_owned(),
+                Some(minutes) => format!(
+                    "Runs continue in the same agent, starting a new one after {} idle.",
+                    reuse_time_label(Some(minutes))
+                ),
+            },
+        ));
     }
-    let mut column = widget::column::with_children(vec![
-        crate::design::body(lines.join("\n")).into(),
-        crate::design::body(definition.prompt.as_str()).into(),
-    ])
-    .spacing(space::S);
     if let Some(precheck) = &definition.precheck {
-        column = column.push(crate::design::body(format!(
-            "Command to run first (up to {} seconds):\n{}",
-            precheck.timeout_seconds, precheck.command
-        )));
+        facts.push((
+            "First runs",
+            format!(
+                "{}\nFor up to {} seconds",
+                precheck.command, precheck.timeout_seconds
+            ),
+        ));
     }
-    column.into()
+    facts.push(("Instructions", definition.prompt.clone()));
+    widget::column::with_children(facts.into_iter().map(|(name, value)| {
+        widget::row::with_children(vec![
+            widget::container(
+                crate::design::body(name)
+                    .class(cosmic::theme::Text::Custom(crate::design::muted_text)),
+            )
+            .width(Length::Fixed(FACT_NAME_WIDTH))
+            .into(),
+            crate::design::body(value).width(Length::Fill).into(),
+        ])
+        .spacing(space::M)
+        .into()
+    }))
+    .spacing(space::S)
+    .width(Length::Fill)
+    .into()
 }
+
+/// The column that names what an automation starts with.
+const FACT_NAME_WIDTH: f32 = 84.0;
 
 /// What an agent of `provider` started with permission `mode` is said to have.
 pub fn permission_label(provider: Provider, mode: Option<&str>) -> &str {
@@ -222,7 +252,7 @@ pub(super) fn progress_label(pending: Pending) -> &'static str {
         Pending::List { .. } => "Loading automations…",
         Pending::Show { .. } => "Loading automation…",
         Pending::Reload => "Loading automation…",
-        Pending::Save => "Saving automation…",
+        Pending::Save | Pending::Resave => "Saving automation…",
         Pending::Mutate => "Updating automation…",
         Pending::History { .. } => "Loading run history…",
         Pending::Lifecycle { .. } => "Loading lifecycle…",

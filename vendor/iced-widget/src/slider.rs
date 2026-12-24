@@ -705,7 +705,7 @@ where
             accesskit::{Node, NodeId, Rect, Role},
         };
 
-        let bounds = layout.bounds();
+        let bounds = layout.bounds() - layout.virtual_offset();
         let _is_hovered = cursor.is_over(bounds);
         let Rectangle {
             x,

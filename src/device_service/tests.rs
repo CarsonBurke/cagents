@@ -708,6 +708,9 @@ fn read_refusals_are_recognized_from_the_daemons_message() {
         load("large.log", &vec![b'x'; MAX_TEXT_BYTES as usize + 1]),
         Some(ReadRefusal::TooLarge)
     );
+    let mut photo = vec![b'x'; MAX_TEXT_BYTES as usize + 1];
+    photo[4] = 0;
+    assert_eq!(load("photo.raw", &photo), Some(ReadRefusal::Binary));
     let missing = execute(Operation::Read {
         root: directory.path().into(),
         path: "missing".into(),

@@ -44,6 +44,13 @@ fn project(root: &Path) -> Project {
     }
 }
 
+impl Project {
+    /// What `event` changed, taking a configuration write to be a shared one.
+    fn change(&self, event: &Event) -> Option<Change> {
+        self.changed_by(event, || Moved::Shared)
+    }
+}
+
 #[test]
 fn linked_administration_watches_checkout_state_without_reflogs() {
     let directory = tempfile::tempdir().unwrap();
@@ -1431,6 +1438,53 @@ fn file_changes_are_local_but_shared_refs_invalidate_each_worktree() {
 }
 
 #[test]
+fn a_branchs_settings_invalidate_only_the_worktree_it_is_checked_out_in() {
+    let root = tempfile::tempdir().unwrap();
+    let project = project(root.path());
+    let common = project.common_dir.clone();
+    let [first, linked] = [project.worktrees[0].id, project.worktrees[1].id];
+    std::fs::create_dir_all(&project.worktrees[1].git_dir).unwrap();
+    std::fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(
+        project.worktrees[1].git_dir.join("HEAD"),
+        "ref: refs/heads/topic\n",
+    )
+    .unwrap();
+    let id = project.id;
+    let mut pending = Pending::default();
+    let projects = BTreeMap::from([(id, Arc::new(project))]);
+    let roots = Pending::project_roots(&projects);
+    pending.replace_projects(projects, roots);
+    let config = common.join("config");
+    let mut write = |text: &str| {
+        std::fs::write(&config, text).unwrap();
+        assert!(pending.event(Ok(modified(config.clone()))));
+        pending.changes.remove(&id).unwrap()
+    };
+
+    // What the file held before the first event is not known.
+    let mut text = "[core]\n\tbare = false\n".to_owned();
+    let change = write(&text);
+    assert!(change.configuration);
+    assert_eq!(change.worktrees, BTreeSet::from([first, linked]));
+    for (branch, worktrees) in [("elsewhere", vec![]), ("topic", vec![linked])] {
+        text.push_str(&format!("[branch \"{branch}\"]\n\tremote = origin\n"));
+        let change = write(&text);
+        assert!(change.references && !change.configuration);
+        assert_eq!(change.worktrees, BTreeSet::from_iter(worktrees), "{branch}");
+    }
+    let change = write(&text.replace("bare = false", "bare = false\n\tfileMode = false"));
+    assert!(change.configuration);
+    assert_eq!(change.worktrees, BTreeSet::from([first, linked]));
+
+    // Nor is it after events were lost.
+    pending.event(Err(notify::Error::generic("lost")));
+    pending.changes.remove(&id);
+    assert!(pending.event(Ok(modified(config.clone()))));
+    assert!(pending.changes[&id].configuration);
+}
+
+#[test]
 fn events_from_external_linked_administration_reach_its_worktree() {
     let mut project = project(Path::new("/repo"));
     let linked = &mut project.worktrees[1];
@@ -1763,6 +1817,173 @@ fn shared_registered_paths_keep_all_owners_when_content_work_is_exhausted() {
     assert_eq!(registrations.desired.len(), metadata + 2);
 }
 
+/// `count` checkouts inside another one, beside it and beside each other by
+/// name, all tracking `files`, whose directories exist.
+fn nested_checkouts(directory: &Path, count: usize, files: &[&str]) -> Project {
+    let mut project = project(directory);
+    let [first, linked] = [0, 1].map(|index| project.worktrees[index].clone());
+    let census = census(files);
+    let roots = [
+        first.root.clone(),
+        directory.join("first-2"),
+        directory.join("first.old"),
+    ]
+    .into_iter()
+    .chain((0..count).map(|index| first.root.join(format!(".worktrees/topic-{index}"))));
+    project.worktrees = roots
+        .enumerate()
+        .map(|(index, root)| Worktree {
+            id: WorktreeId::new(),
+            git_dir: if index == 0 {
+                first.git_dir.clone()
+            } else {
+                project.common_dir.join(format!("worktrees/{index}"))
+            },
+            root,
+            census: census.clone(),
+            interest: Interest::Shown,
+            ..linked.clone()
+        })
+        .collect();
+    std::fs::create_dir_all(project.common_dir.join("refs/heads")).unwrap();
+    for worktree in &project.worktrees {
+        std::fs::create_dir_all(&worktree.git_dir).unwrap();
+        for directory in worktree.census.directories.iter() {
+            std::fs::create_dir_all(worktree.absolute(directory)).unwrap();
+        }
+    }
+    project
+}
+
+#[test]
+fn every_owner_and_outermost_recursive_root_is_found_among_nested_checkouts() {
+    let directory = tempfile::tempdir().unwrap();
+    let files = [
+        "src/main.rs",
+        "src/app/view.rs",
+        ".worktrees/topic-0/src/x.rs",
+    ];
+    let checkouts = nested_checkouts(directory.path(), 2, &files);
+    let only = |index: usize, interest| {
+        Arc::new(Project {
+            id: ProjectId::new(),
+            worktrees: vec![Worktree {
+                interest,
+                ..checkouts.worktrees[index].clone()
+            }],
+            ..checkouts.clone()
+        })
+    };
+    // The outer checkout tracks files where the inner one is. The inner one
+    // is watched first, so with little budget the outer one never claims the
+    // directories they share, and must still be told of changes there.
+    let outer = only(0, Interest::Shown);
+    let inner = only(3, Interest::Active);
+    let beside = only(1, Interest::Shown);
+    let shared = inner.worktrees[0].root.join("src");
+    let projects =
+        BTreeMap::from([&outer, &inner, &beside].map(|project| (project.id, project.clone())));
+    let mut claimed_by_inner_alone = false;
+    for limit in 0..64 {
+        let registrations = Registrations::within(&projects, limit);
+        for path in registrations.desired.keys() {
+            for project in projects.values() {
+                if project.worktrees[0].tracks(path) == Some(Tracked::Directory) {
+                    assert!(
+                        registrations.owners[path].contains(&project.id),
+                        "{path:?} with {limit}"
+                    );
+                }
+            }
+        }
+        claimed_by_inner_alone |= registrations.desired.contains_key(&shared)
+            && registrations
+                .unwatched
+                .get(&outer.id)
+                .is_some_and(|unwatched| unwatched.contains(&outer.worktrees[0].id));
+    }
+    assert!(claimed_by_inner_alone);
+
+    let mut registrations = Registrations::within(&projects, DEFAULT_DIRECTORY_BUDGET);
+    // `src-2` sorts after everything beneath `src`, and isn't beneath it.
+    let first = &outer.worktrees[0].root;
+    for path in ["src", "src/app"] {
+        registrations
+            .desired
+            .insert(first.join(path), RecursiveMode::Recursive);
+    }
+    registrations
+        .desired
+        .insert(first.join("src-2"), RecursiveMode::NonRecursive);
+    let desired = registrations.desired.clone();
+    let expected = desired
+        .keys()
+        .filter_map(|path| {
+            let root = path
+                .ancestors()
+                .skip(1)
+                .filter(|root| desired.get(*root) == Some(&RecursiveMode::Recursive))
+                .last()?;
+            Some((path.clone(), root.to_owned()))
+        })
+        .collect::<BTreeMap<_, _>>();
+    assert!(expected.contains_key(&first.join("src/app")));
+    assert_eq!(registrations.combine_overlapping_watches(), expected);
+}
+
+/// What one more registration costs with the whole directory budget in use,
+/// as on a machine with hundreds of checkouts.
+#[test]
+#[ignore = "a measurement"]
+fn measure_registration_with_hundreds_of_checkouts() {
+    // Tens of thousands of directories don't belong in a RAM-backed `/tmp`.
+    let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+    let files = (0..100)
+        .map(|index| format!("crates/part-{}/src/area/module-{index}/mod.rs", index % 10))
+        .collect::<Vec<_>>();
+    let files = files.iter().map(String::as_str).collect::<Vec<_>>();
+    let project = Arc::new(nested_checkouts(directory.path(), 300, &files));
+    let projects = BTreeMap::from([(project.id, project.clone())]);
+    let mut watcher = LimitedWatcher {
+        capacity: usize::MAX,
+        ..LimitedWatcher::default()
+    };
+    let mut registered = BTreeMap::new();
+    for pass in ["first", "second", "third"] {
+        let started = Instant::now();
+        let mut lap = started;
+        let mut step = |name: &str| {
+            println!("{pass} {name}: {:?}", lap.elapsed());
+            lap = Instant::now();
+        };
+        let mut plan = Registrations::within(&projects, MAX_DIRECTORY_BUDGET);
+        step("plan");
+        let covered = plan.combine_overlapping_watches();
+        step("combine");
+        let watches = WatchOwners::new(&plan.desired, Arc::new(plan.owners.clone()), covered);
+        step("owners");
+        reconcile(
+            &mut watcher,
+            &mut registered,
+            &mut BTreeMap::new(),
+            &plan.desired,
+            &plan.metadata,
+            &watches.paths,
+            &Rearm::default(),
+            &mut plan.failures,
+        );
+        step("reconcile");
+        project.watched_files(&registered, false);
+        project.watched_files(&registered, true);
+        step("watched files");
+        println!(
+            "{pass}: {} watches, {:?}",
+            registered.len(),
+            started.elapsed()
+        );
+    }
+}
+
 #[test]
 fn symlink_and_missing_ancestors_are_not_followed_and_can_be_recreated() {
     let directory = tempfile::tempdir().unwrap();
@@ -2015,6 +2236,127 @@ impl LimitedWatcher {
                 .add_path(path.to_owned())
         })
     }
+}
+
+/// FSEvents replaces its stream once per batch, and can fail to start the
+/// replacement after accepting every path.
+#[derive(Default)]
+struct StreamWatcher {
+    paths: LimitedWatcher,
+    batches: usize,
+    submitted: usize,
+    fail_to_start: bool,
+}
+
+impl Watcher for StreamWatcher {
+    fn new<F: notify::EventHandler>(_: F, _: notify::Config) -> notify::Result<Self> {
+        Ok(Self::default())
+    }
+
+    fn watch(&mut self, path: &Path, mode: RecursiveMode) -> notify::Result<()> {
+        self.batches += 1;
+        self.paths.watch(path, mode)
+    }
+
+    fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
+        self.batches += 1;
+        self.paths.unwatch(path)
+    }
+
+    fn update_paths(&mut self, operations: Vec<PathOp>) -> Result<(), notify::UpdatePathsError> {
+        self.batches += 1;
+        self.submitted += operations.len();
+        self.paths.update_paths(operations)?;
+        if !self.fail_to_start {
+            return Ok(());
+        }
+        Err(notify::UpdatePathsError::new(
+            notify::Error::generic("unable to start FSEvent stream"),
+            None,
+            Vec::new(),
+        ))
+    }
+
+    fn kind() -> notify::WatcherKind {
+        notify::WatcherKind::NullWatcher
+    }
+}
+
+#[test]
+fn a_repository_is_registered_in_batches_and_again_after_its_stream_stops() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = (0..40)
+        .map(|index| directory.path().join(index.to_string()))
+        .collect::<Vec<_>>();
+    for path in &paths {
+        std::fs::create_dir(path).unwrap();
+    }
+    let (first, second) = (ProjectId::new(), ProjectId::new());
+    let desired = paths
+        .iter()
+        .map(|path| (path.clone(), RecursiveMode::NonRecursive))
+        .collect::<BTreeMap<_, _>>();
+    let metadata = BTreeSet::from([paths[0].clone(), paths[1].clone()]);
+    let owners = paths
+        .iter()
+        .map(|path| (path.clone(), BTreeSet::from([first])))
+        .chain([(paths[1].clone(), BTreeSet::from([second]))])
+        .collect::<BTreeMap<_, _>>();
+    let mut watcher = StreamWatcher {
+        paths: LimitedWatcher {
+            capacity: paths.len(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut registered = BTreeMap::new();
+    let mut pass = |watcher: &mut StreamWatcher, all, desired: &BTreeMap<_, _>| {
+        let mut failures = BTreeMap::new();
+        watcher.batches = 0;
+        reconcile(
+            watcher,
+            &mut registered,
+            &mut BTreeMap::new(),
+            desired,
+            &metadata,
+            &owners,
+            &Rearm {
+                all,
+                paths: BTreeSet::new(),
+            },
+            &mut failures,
+        );
+        (
+            registered.len(),
+            failures.into_keys().collect::<BTreeSet<_>>(),
+        )
+    };
+
+    assert_eq!(pass(&mut watcher, false, &desired), (40, BTreeSet::new()));
+    assert_eq!(watcher.batches, 2, "metadata, then content");
+    assert_eq!(pass(&mut watcher, false, &desired), (40, BTreeSet::new()));
+    assert_eq!(watcher.batches, 0, "nothing changed");
+    assert_eq!(pass(&mut watcher, true, &desired), (40, BTreeSet::new()));
+    assert_eq!(watcher.batches, 3, "one more to release them");
+
+    // Removing one directory stops delivery for every project.
+    let mut fewer = desired.clone();
+    fewer.remove(&paths[39]);
+    watcher.fail_to_start = true;
+    assert_eq!(
+        pass(&mut watcher, false, &fewer),
+        (0, BTreeSet::from([first, second]))
+    );
+    watcher.fail_to_start = false;
+    assert_eq!(pass(&mut watcher, false, &fewer), (39, BTreeSet::new()));
+
+    // Refusing every directory costs no more than two tries of each.
+    watcher.paths.active.clear();
+    watcher.paths.capacity = 0;
+    watcher.submitted = 0;
+    let (kept, failed) = pass(&mut watcher, true, &fewer);
+    assert_eq!((kept, failed), (0, BTreeSet::from([first, second])));
+    assert!(watcher.submitted <= 4 * 39, "{}", watcher.submitted);
 }
 
 #[test]

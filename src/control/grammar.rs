@@ -20,6 +20,7 @@ pub mod mobile_notify;
 pub mod providers;
 pub mod resume;
 pub mod sessions;
+mod tips;
 pub mod transcript;
 pub mod usage;
 pub mod work;
@@ -248,7 +249,7 @@ impl Cli {
             {
                 Self::help_command().try_get_matches_from(&arguments)?
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(tips::with_tip(error, &Self::grammar(), &arguments)),
         };
         Self::from_arg_matches_mut(&mut matches)
             .map_err(|error| error.format(&mut Self::command()))
@@ -733,6 +734,19 @@ pub enum DaemonCommand {
         /// Return when shutdown is accepted, before the background service has exited.
         #[arg(long)]
         no_wait: bool,
+    },
+    /// Stop the background service and start it again, even when it doesn't answer.
+    #[command(
+        after_help = "Says what closes and asks first. The service gets five seconds to exit before that same process is killed. \
+            A script passes the `daemon` that --check names to --confirm; one that changed since is left alone."
+    )]
+    Restart {
+        /// Report what a restart would stop, and change nothing.
+        #[arg(long, conflicts_with = "confirm")]
+        check: bool,
+        /// Restart the service --check named, without asking.
+        #[arg(long, value_name = "DAEMON")]
+        confirm: Option<String>,
     },
     /// Print a short-lived shutdown capability for `daemon stop --confirm`.
     Preflight,

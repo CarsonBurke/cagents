@@ -968,6 +968,10 @@ pub trait Adapter: Send {
     /// Maintain the saved receipt for a turn whose outcome the provider
     /// could not confirm. An idle unknown outcome supplies its finish time.
     fn maintain_turn_outcome(&mut self, _unknown: Option<super::UnknownTurnOutcome>) {}
+    /// Settles whether the conversation's project is trusted, for providers
+    /// that take it with the conversation rather than as a launch option.
+    /// Called before [`Self::initialize`].
+    fn trust_project(&mut self, _trust: crate::project_trust::CodexTrust) {}
     fn initialize(&mut self) -> Result<Step, String>;
     /// Preserve resource failures during history preparation without treating
     /// malformed initialization data as an invitation to repeat it.
@@ -1459,15 +1463,24 @@ pub fn create_history(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>)
     create_history_for_start(launch).map_err(|error| error.to_string())
 }
 
+/// A reader of about the last `bytes` of a saved Claude conversation. It fails
+/// rather than show a page that needs anything earlier; [`create_history`]
+/// reads those.
+pub fn create_claude_history_ending(
+    launch: &Launch,
+    bytes: u64,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
+    claude::create_history_ending(launch, bytes).map_err(|error| error.to_string())
+}
+
 pub fn create_history_for_start(
     launch: &Launch,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
     match launch.provider {
         crate::agent::Provider::Claude => claude::create_history_for_start(launch),
-        crate::agent::Provider::Codex => codex::create_history_for_start(
-            launch,
-            "Saved conversation history is read-only; no provider was started.",
-        ),
+        crate::agent::Provider::Codex => {
+            codex::create_history_for_start(launch, crate::chat::ReadOnlyReason::NOT_STARTED)
+        }
         // An ACP agent replays a conversation only to the process serving it,
         // and keeps no history cagents could read without starting one.
         _ => {

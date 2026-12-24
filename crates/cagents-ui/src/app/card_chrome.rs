@@ -528,11 +528,22 @@ impl Cagents {
         };
         let caption_source = self.card_caption_source(card);
         let works_in = home.and_then(|home| self.pane_works_elsewhere(card, home));
+        #[cfg(target_os = "linux")]
+        let page = self.page_title(card);
+        #[cfg(not(target_os = "linux"))]
+        let page = None;
         let chrome = if self.card_chrome.get(&card.id).is_none_or(|chrome| {
-            !chrome.describes(type_label, &title, &caption_source, works_in.as_deref())
+            !chrome.describes(
+                type_label,
+                &title,
+                page,
+                &caption_source,
+                works_in.as_deref(),
+            )
         }) {
             let caption = caption_source.caption();
             let mut chrome = CardChrome::new(card.id, type_label, &title, &caption)
+                .with_page_title(page)
                 .with_caption_source(caption_source.into_owned())
                 .with_works_in(works_in);
             if let CardKind::Terminal(session) = &card.kind
@@ -1139,7 +1150,7 @@ impl Cagents {
             return self.browser_agent_title(session.id).unwrap_or_else(|| {
                 #[cfg(target_os = "linux")]
                 let session = self.browser_stand_in(card.id).unwrap_or(session);
-                browser_host::site(session)
+                session.site()
             });
         }
         if let CardKind::Chat(session) = &card.kind {
@@ -1345,6 +1356,7 @@ impl Cagents {
         self.sidebar_state.forget_card_attention(card);
         self.sidebar_state.clear_agent_activity(card);
         self.pull_request_inspector.forget_card(card);
+        self.forget_file_search(card);
         if let Some(runtime) = self.cards.remove(&card) {
             match runtime {
                 CardRuntime::Terminal(_handle) => {

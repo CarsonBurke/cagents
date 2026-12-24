@@ -1258,7 +1258,7 @@ fn compact_project_identity_and_waiting_badge_are_deterministic() {
     assert!(
         names.iter().any(|name| name.contains(&project.name)
             && name.contains(&format!(
-                "\n{}: clean, 1 agent waiting for your input\n",
+                "\n{}: no changes, 1 agent waiting for your input\n",
                 project.worktrees[0].label()
             ))
             && name.ends_with("\n1 agent waiting for your input")),
@@ -2045,6 +2045,7 @@ fn worktree(id: u128, branch: &str, dirty: bool) -> SidebarWorktree {
         },
         Some(&StatusSnapshot {
             untracked_omitted: false,
+            untracked_overflow: false,
             head: crate::repository::HeadState::Unknown,
             tracking: TrackingState::NoUpstream,
             dirty: DirtyState {
@@ -4859,6 +4860,21 @@ fn a_row_without_focus_pointer_or_menu_leaves_keys_alone() {
     }
     assert_eq!(walks(), before, "an idle row walked its controls for a key");
 
+    // Nor does a shortcut, which moves focus to no control of a row's.
+    let mut shortcut = press(
+        keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+        keyboard::key::Code::ArrowDown,
+    );
+    if let Event::Keyboard(keyboard::Event::KeyPressed { modifiers, .. }) = &mut shortcut {
+        *modifiers = keyboard::Modifiers::ALT;
+    }
+    dispatch(&mut element, &mut tree, shortcut, away);
+    assert_eq!(
+        walks(),
+        before,
+        "an idle row walked its controls for Alt+Down"
+    );
+
     // A key that moves focus still reaches its controls: the tooltip of the
     // one it moves focus to watches for it, to open for a key's focus.
     let down = press(
@@ -7650,6 +7666,7 @@ fn a_comparisons_row_takes_the_keyboard_back_in_view() {
         key: main_key(),
         scope: ChangeTreeScope::Area(ChangeArea::Unstaged),
         path: repo_path("src"),
+        innermost: repo_path("src"),
     });
     let kind = |path: &str| back(&state, &panel, &unstaged, path).map(|row| row.mark.kind);
     assert_eq!(kind(&names[30]), Some(crate::interaction::RowKind::Folder));
@@ -8397,7 +8414,7 @@ fn f2_and_delete_on_a_managed_row_rename_and_delete_it() {
 }
 
 #[test]
-fn a_device_file_menu_offers_neither_this_computers_editors_nor_its_file_manager() {
+fn a_device_file_menu_offers_its_own_browser_rather_than_this_computers_file_manager() {
     let mut model = SidebarModel {
         device: Some("amd".into()),
         file_management: true,
@@ -8405,14 +8422,11 @@ fn a_device_file_menu_offers_neither_this_computers_editors_nor_its_file_manager
     };
     model.external_editors.push(SidebarEditor {
         id: "code".into(),
-        name: "Open in Code".into(),
+        name: "Code".into(),
         icon: "code".into(),
     });
     let menus = FileMenus::of(&model);
-    assert!(
-        menus.editors.is_empty(),
-        "editors open this computer's files"
-    );
+    assert_eq!(menus.editors.len(), 1, "one that reaches the device");
     let commands = file_commands(false, menus).collect::<Vec<_>>();
     assert_eq!(
         commands
@@ -8459,10 +8473,60 @@ fn the_main_checkout_offers_no_deletion() {
 }
 
 #[test]
+fn a_worktrees_menu_offers_to_steward_its_work_where_there_is_a_queue() {
+    use crate::candidates::steward::Mode;
+    let worktree = Some(WorktreeId::from_uuid(Uuid::from_u128(2)));
+    let offered = |worktree, git, steward, primary, selected| {
+        project_menu_commands(
+            project_id(1),
+            worktree,
+            git,
+            true,
+            ProjectMenus {
+                primary,
+                steward,
+                ..ProjectMenus::default()
+            },
+            Some(selected),
+        )
+        .into_iter()
+        .filter_map(|(label, _, command)| match command {
+            ProjectCommand::Steward(mode) => Some((label, mode)),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        offered(worktree, true, true, false, 1),
+        [
+            ("Steward".to_owned(), Mode::Soft),
+            ("Steward and merge".to_owned(), Mode::Merge),
+        ]
+    );
+    assert!(
+        offered(worktree, true, false, false, 1).is_empty(),
+        "no queue"
+    );
+    assert!(
+        offered(worktree, true, true, true, 1).is_empty(),
+        "main checkout"
+    );
+    assert!(
+        offered(worktree, false, true, false, 1).is_empty(),
+        "no Git"
+    );
+    assert!(offered(None, true, true, false, 1).is_empty(), "a project");
+    assert!(
+        offered(worktree, true, true, false, 2).is_empty(),
+        "several"
+    );
+}
+
+#[test]
 fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
     let editors = [SidebarEditor {
         id: "code".into(),
-        name: "Open in Code".into(),
+        name: "Code".into(),
         icon: "code".into(),
     }];
     let worktree = Some(WorktreeId::from_uuid(Uuid::from_u128(2)));
@@ -8476,6 +8540,7 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
                 editors: &editors,
                 device,
                 primary: false,
+                steward: false,
             },
             Some(1),
         )
@@ -8496,6 +8561,10 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
         );
     }
     assert!(local.contains(&("Show in file manager".into(), ProjectCommand::Reveal)));
+    assert!(local.contains(&(
+        "Open in Code".into(),
+        ProjectCommand::OpenEditor("code".into())
+    )));
     for github_ready in [false, true] {
         for row in [worktree, None] {
             let device = labels(row, github_ready, Some("amd"));
@@ -8516,9 +8585,7 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
                 "{device:?}"
             );
             assert!(
-                device
-                    .iter()
-                    .all(|(_, command)| !matches!(command, ProjectCommand::OpenEditor(_))),
+                offers(ProjectCommand::OpenEditor("code".into())),
                 "{device:?}"
             );
         }
@@ -10990,6 +11057,7 @@ fn no_two_controls_in_one_frame_share_an_identity() {
                     file_management: false,
                     device: None,
                     beside_start_page: false,
+                    steward_queue: false,
                 };
                 for selection in &selections {
                     for controls_expanded in [false, true] {
@@ -13944,7 +14012,7 @@ fn cached_project_list_preserves_actual_accessibility_press_focus_and_overlay_st
     let mut folder = project().with_kind(ProjectKind::Folder);
     folder.worktrees.clear();
     // Nothing is under this folder's heading, so pressing it opens the folder.
-    let expected = project_heading_action(&folder).unwrap();
+    let expected = project_heading_action(&folder, true).unwrap();
     let id = folder.chrome.open_id.clone();
     let name = format!("Project {}", folder.name);
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![folder]);
@@ -14625,7 +14693,7 @@ fn folder_root_attention_is_rendered_and_filtered_without_a_child_worktree() {
         ),
     );
     assert!(
-        actions.contains(&project_heading_action(&sidebar.model.projects[0]).unwrap()),
+        actions.contains(&project_heading_action(&sidebar.model.projects[0], true).unwrap()),
         "the unchanged actual Folder control folds it, as a repository's does"
     );
 }
@@ -14922,7 +14990,7 @@ fn folder_projects_remain_selectable_without_git_actions_in_both_sidebar_modes()
     entry.revoke_github();
     // A folder with nothing under its heading has nothing to fold, so its
     // heading opens it; once it holds a channel, its heading folds it.
-    let open = project_heading_action(&entry).unwrap();
+    let open = project_heading_action(&entry, true).unwrap();
     let empty = SidebarModel::ready(SidebarMode::Expanded, vec![entry.clone()]);
     entry.channels.push(SidebarChannel::new(
         ChannelId::from_uuid(Uuid::from_u128(21)),
@@ -14934,7 +15002,7 @@ fn folder_projects_remain_selectable_without_git_actions_in_both_sidebar_modes()
         true,
         1,
     ));
-    let toggle = project_heading_action(&entry).unwrap();
+    let toggle = project_heading_action(&entry, true).unwrap();
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
     let state = SidebarState::default();
     for compact in [false, true] {
@@ -14954,6 +15022,27 @@ fn folder_projects_remain_selectable_without_git_actions_in_both_sidebar_modes()
     }
 }
 
+/// Clicking a repository just added, with only its own checkout, opens it:
+/// folding nothing left the next message going to the project before it.
+#[test]
+fn a_repository_with_nothing_under_its_heading_opens() {
+    let mut entry = project();
+    entry.worktrees.truncate(1);
+    entry.worktrees[0].path = entry.repository.clone();
+    entry.channels.clear();
+    entry.panes.clear();
+    let opens = |entry: &SidebarProject, checkouts_shown| {
+        navigation::Activation::project_heading(entry, checkouts_shown)
+            .unwrap()
+            .opens_workspace()
+    };
+    assert!(opens(&entry, true));
+    // Another worktree is a row to fold, where checkouts have rows.
+    entry.worktrees.push(worktree(3, "fix-sidebar", true));
+    assert!(!opens(&entry, true));
+    assert!(opens(&entry, false));
+}
+
 #[test]
 fn an_unreadable_project_keeps_its_row_and_offers_try_again_and_remove() {
     let renderer = headless_renderer();
@@ -14969,7 +15058,7 @@ fn an_unreadable_project_keeps_its_row_and_offers_try_again_and_remove() {
         1,
     ));
     entry.unreachable = Some("fatal: not a git repository".into());
-    let reload = project_heading_action(&entry).unwrap();
+    let reload = project_heading_action(&entry, true).unwrap();
     let remove = SidebarAction::ProjectCommand {
         project_id: entry.id,
         worktree_id: None,
@@ -15312,12 +15401,15 @@ fn a_project_waiting_on_its_device_keeps_its_listing_or_waits_quietly() {
     entry.unreachable = Some("lost the connection to studio".into());
     entry.awaiting = Some("studio".into());
     // What Try again presses for the same row once the device answers.
-    let retry = project_heading_action(&SidebarProject {
-        awaiting: None,
-        ..entry.clone()
-    })
+    let retry = project_heading_action(
+        &SidebarProject {
+            awaiting: None,
+            ..entry.clone()
+        },
+        true,
+    )
     .unwrap();
-    let fold = project_heading_action(&entry).unwrap();
+    let fold = project_heading_action(&entry, true).unwrap();
     assert_ne!(fold, retry);
     let failure = |name: &String| name.starts_with("Couldn’t read");
 
@@ -16736,7 +16828,6 @@ fn partial_status_does_not_claim_untracked_files_are_clean() {
     };
     worktree.apply_status(&status);
     assert!(worktree.chrome.tooltip.contains("no tracked changes"));
-    assert!(!worktree.chrome.tooltip.contains("clean"));
     status.dirty.unstaged = 1;
     worktree.apply_status(&status);
     assert_eq!(
@@ -16746,6 +16837,9 @@ fn partial_status_does_not_claim_untracked_files_are_clean() {
     status.untracked_omitted = false;
     worktree.apply_status(&status);
     assert_eq!(worktree.chrome.dirty_badge.as_deref(), Some("1 change"));
+    status.dirty.unstaged = 0;
+    worktree.apply_status(&status);
+    assert!(worktree.chrome.tooltip.contains("no changes"));
 }
 
 #[test]
@@ -16779,6 +16873,7 @@ fn branch_only_changes_keep_historical_paths_and_accent() {
             remote_heads: Vec::new(),
             operation: None,
             upstream_replaced: 0,
+            created_base: None,
         },
     );
     assert!(!source.has_changes());
@@ -16820,6 +16915,49 @@ fn branch_only_changes_keep_historical_paths_and_accent() {
 }
 
 #[test]
+fn a_folded_folder_stays_folded_as_its_neighbours_leave_and_return() {
+    let rows =
+        |paths: &[&str]| change_rows(&paths.iter().map(|path| repo_path(path)).collect::<Vec<_>>());
+    let shown = |rows: &[FileRow], folded: &BTreeSet<RepoPath>| {
+        visible_change_rows(rows, Some(folded), false)
+            .0
+            .iter()
+            .map(|row| row.innermost.display().into_owned())
+            .collect::<Vec<_>>()
+    };
+    let toggle = |row: &FileRow, folded: &mut BTreeSet<RepoPath>| {
+        toggle_folded(folded, &row.path, &row.innermost);
+    };
+    let both = rows(&["crates/a/src/lib.rs", "crates/b/x.rs"]);
+    let one = rows(&["crates/a/src/lib.rs"]);
+
+    // The folder above both.
+    let mut folded = BTreeSet::new();
+    toggle(&both[0], &mut folded);
+    assert_eq!(shown(&both, &folded), ["crates"]);
+    assert_eq!(shown(&one, &folded), ["crates/a/src"]);
+
+    // One of the two, which then shares the row above it, and the other way
+    // around: what comes back beside it shows.
+    let mut within = BTreeSet::new();
+    toggle(&both[1], &mut within);
+    let mut joined = BTreeSet::new();
+    toggle(&one[0], &mut joined);
+    for folded in [&within, &joined] {
+        assert_eq!(shown(&one, folded), ["crates/a/src"]);
+        assert_eq!(
+            shown(&both, folded),
+            ["crates", "crates/a/src", "crates/b", "crates/b/x.rs"]
+        );
+    }
+
+    // Unfolding the shared row leaves none of its folders folded.
+    folded.append(&mut within);
+    toggle(&one[0], &mut folded);
+    assert!(folded.is_empty(), "{folded:?}");
+}
+
+#[test]
 fn change_folders_fold_independently_and_survive_view_restore() {
     let source = source_control();
     let mut state = SidebarState::default();
@@ -16843,6 +16981,7 @@ fn change_folders_fold_independently_and_survive_view_restore() {
         key: main_key(),
         scope,
         path: repo_path("src"),
+        innermost: repo_path("src"),
     });
     assert_eq!(paths(&state, scope, false), ["src", "README.md"]);
     assert_eq!(
@@ -17689,6 +17828,102 @@ fn a_discard_offers_undo_until_its_files_are_back() {
 }
 
 #[test]
+fn stashes_are_listed_this_branch_s_first_and_deleted_only_once_confirmed() {
+    let key = main_key();
+    let model = panel_model();
+    let mut state = panel_state(&model);
+    let mut without_conflict = snapshot();
+    without_conflict.status.entries.pop();
+    let mut source = SourceControlModel::ready(key.clone(), &without_conflict);
+    let stash = |seed: u8, branch: &str, message: &str| Stash {
+        oid: oid_of(seed),
+        branch: Some(branch.into()),
+        message: message.into(),
+        unix_seconds: 0,
+    };
+    let (elsewhere, here) = (stash(1, "elsewhere", "theirs"), stash(2, "main", "ours"));
+    fn body<'a>(
+        model: &'a SidebarModel,
+        state: &'a SidebarState,
+        source: &'a SourceControlModel,
+    ) -> Element<'a, SidebarAction> {
+        git_inspector_panel_for(model, state, Some(source), PanelScope::Standalone, false).body
+    }
+    let texts = |state: &SidebarState, source: &SourceControlModel| {
+        laid_out_texts(body(&model, state, source), Size::new(400.0, 4_000.0))
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect::<Vec<_>>()
+    };
+    let presses = |state: &SidebarState, source: &SourceControlModel| {
+        frame_enter_presses(&headless_renderer(), body(&model, state, source))
+    };
+    assert!(!texts(&state, &source).contains(&"Stashes".to_owned()));
+
+    for stashes in [Some(vec![elsewhere.clone(), here.clone()]), None] {
+        // The second read failed, which says nothing about what is there.
+        state.apply(&SidebarAction::StashesRead {
+            key: key.clone(),
+            stashes,
+        });
+        let texts = texts(&state, &source);
+        let at = |wanted: &str| texts.iter().position(|text| text == wanted).unwrap();
+        assert!(at("Stashes") < at("ours") && at("ours") < at("theirs"));
+        assert!(texts.iter().any(|text| text.starts_with("elsewhere · ")));
+    }
+
+    let restore = SidebarAction::RestoreStash {
+        key: key.clone(),
+        stash: here.oid.clone(),
+    };
+    let request = SidebarAction::RequestDropStash {
+        key: key.clone(),
+        stash: here.clone(),
+    };
+    let offered = presses(&state, &source);
+    assert!(offered.contains(&restore) && offered.contains(&request));
+    source.set_mutation(Some(MutationKind::Stage));
+    let offered = presses(&state, &source);
+    assert!(!offered.contains(&restore) && !offered.contains(&request));
+
+    let confirm = SidebarAction::ConfirmDropStash {
+        key,
+        stash: here.oid,
+    };
+    assert!(!state.accepts_confirmation(&confirm));
+    state.apply(&request);
+    assert!(state.accepts_confirmation(&confirm));
+    state.apply(&confirm);
+    assert!(!state.accepts_confirmation(&confirm));
+}
+
+#[test]
+fn a_stash_is_named_after_its_files_and_never_made_over_conflicts() {
+    let key = main_key();
+    assert!(!source_control().can_stash(), "it has a conflict");
+    let mut snapshot = snapshot();
+    snapshot.status.entries.pop();
+    let source = SourceControlModel::ready(key.clone(), &snapshot);
+    assert!(source.can_stash());
+    assert_eq!(source.stash_message().as_deref(), Some("app.rs and 2 more"));
+
+    // One staged and changed again is one file.
+    snapshot.status.entries.truncate(1);
+    snapshot.status.entries.push(changed(
+        repo_path("src/app.rs"),
+        ChangeArea::Unstaged,
+        ChangeKind::Modified,
+        None,
+    ));
+    let source = SourceControlModel::ready(key.clone(), &snapshot);
+    assert_eq!(source.stash_message().as_deref(), Some("app.rs"));
+
+    snapshot.status.entries.clear();
+    let source = SourceControlModel::ready(key, &snapshot);
+    assert_eq!(source.stash_message(), None);
+}
+
+#[test]
 fn sidebar_worktree_and_tab_headers_share_the_same_separator_baseline() {
     use cosmic::iced::Point;
     let renderer = headless_renderer();
@@ -18075,6 +18310,34 @@ fn a_clean_worktree_opens_on_its_branch_once() {
     // A change arriving later does not move the view under the reader.
     state.settle_changes_tab(&dirty);
     assert_eq!(state.changes_tab(), ChangesTab::Branch);
+
+    // Unless the view it opened on turns out to be empty: a new worktree's
+    // branch has no commits when its agent makes the first edits.
+    let compared = |paths: &[&str]| {
+        let mut source = dirty.clone();
+        source.branch_changes =
+            BranchChanges::Ready(Arc::new(BranchChangesModel::new(BranchComparison {
+                base_ref: ref_name("refs/heads/trunk"),
+                base_oid: oid_of(0x22),
+                head: oid_of(0x11),
+                merge_base: oid_of(0x22),
+                entries: paths
+                    .iter()
+                    .map(|path| crate::repository::DiffEntry {
+                        path: repo_path(path),
+                        old_path: None,
+                        kind: ChangeKind::Modified,
+                        added_lines: Some(1),
+                        removed_lines: Some(0),
+                    })
+                    .collect(),
+            })));
+        source
+    };
+    state.leave_empty_branch(&compared(&["src/lib.rs"]));
+    assert_eq!(state.changes_tab(), ChangesTab::Branch);
+    state.leave_empty_branch(&compared(&[]));
+    assert_eq!(state.changes_tab(), ChangesTab::Changes);
 
     // Another worktree picks again; a read of a worktree not bound picks
     // nothing.
@@ -18589,6 +18852,82 @@ fn committing_is_offered_only_by_the_working_tree_view() {
             "{tab:?} offered Commit: {commits}"
         );
     }
+}
+
+/// Someone who has never staged anything can still commit: with nothing
+/// staged the button takes every listed file, and once something is staged,
+/// that choice.
+#[test]
+fn commit_takes_everything_while_nothing_is_staged() {
+    let renderer = headless_renderer();
+    let presses = |snapshot: &RepositorySnapshot| {
+        let model = panel_model()
+            .with_source_control(Some(SourceControlModel::ready(main_key(), snapshot)));
+        let mut state = panel_state(&model);
+        state.changes_tab = ChangesTab::Changes;
+        state.apply(&SidebarAction::CommitMessageChanged {
+            key: main_key(),
+            message: "a message".into(),
+        });
+        frame_enter_presses(&renderer, git_panel(&model, &state, 380.0, false))
+            .into_iter()
+            .filter(|action| {
+                matches!(
+                    action,
+                    SidebarAction::Commit { .. } | SidebarAction::CommitAll { .. }
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut changed = snapshot();
+    changed
+        .status
+        .entries
+        .retain(|entry| entry.area != ChangeArea::Conflict);
+    changed.status.dirty.conflicted = 0;
+    assert!(
+        presses(&changed)
+            .iter()
+            .all(|action| matches!(action, SidebarAction::Commit { .. }))
+    );
+
+    changed
+        .status
+        .entries
+        .retain(|entry| entry.area != ChangeArea::Staged);
+    changed.status.dirty.staged = 0;
+    let all = presses(&changed);
+    assert!(!all.is_empty());
+    assert!(
+        all.iter()
+            .all(|action| matches!(action, SidebarAction::CommitAll { message, .. } if message == "a message"))
+    );
+    let source = SourceControlModel::ready(main_key(), &changed);
+    assert_eq!(
+        source.commit_all_selection().len(),
+        changed.status.entries.len()
+    );
+
+    // A repository inside this one is left to be staged by hand.
+    let mut nested = changed.clone();
+    for entry in &mut nested.status.entries {
+        entry.submodule = true;
+    }
+    assert!(presses(&nested).is_empty());
+    nested.status.entries[0].submodule = false;
+    let source = SourceControlModel::ready(main_key(), &nested);
+    assert_eq!(source.commit_all_extent(), (1, true));
+
+    // A file staged a moment ago, before the list was read again.
+    let mut source = SourceControlModel::ready(main_key(), &changed);
+    source
+        .settled_clicks
+        .extend(false, [changed.status.entries[0].path.clone()]);
+    assert!(!source.commits_all());
+
+    // Files that weren't read can't be promised.
+    changed.status.untracked_omitted = true;
+    assert!(presses(&changed).is_empty());
 }
 
 /// Every change group discloses the same way. `Unstaged` used to be the
@@ -19158,6 +19497,29 @@ fn panel_texts(model: &SidebarModel, state: &SidebarState) -> Vec<String> {
     .into_iter()
     .map(|(text, _)| text)
     .collect()
+}
+
+#[test]
+fn too_many_untracked_files_are_said_and_never_called_clean() {
+    let mut snapshot = snapshot();
+    snapshot.status.entries.clear();
+    snapshot.status.untracked_omitted = true;
+    snapshot.status.untracked_overflow = true;
+    for operation in [None, Some(merge_in_progress(None))] {
+        snapshot.operation = operation;
+        let (model, state) = operation_panel(&snapshot);
+        let texts = panel_texts(&model, &state);
+        let says = |start: &str| texts.iter().any(|text| text.starts_with(start));
+        assert!(
+            says("Untracked") && says("Too many files to list"),
+            "{texts:?}"
+        );
+        assert!(says("No tracked changes"), "{texts:?}");
+        assert!(
+            !says("Working tree clean") && !says("No changes"),
+            "{texts:?}"
+        );
+    }
 }
 
 /// Someone who wrote a message to amend one commit must see that another came
@@ -21206,4 +21568,81 @@ fn attention_decisions_bar_shows_count_refresh_and_holds_height_under_hover() {
         "{:?}",
         names(&state)
     );
+}
+
+/// A request that no open pane shows has a row under its project, folded or
+/// open, that opens its review, and the Attention list names the project.
+#[test]
+fn a_project_offers_its_requests_that_no_pane_shows() {
+    let renderer = headless_renderer();
+    let entry = project();
+    let id = entry.id;
+    let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
+    let mut state = SidebarState::default();
+    let quiet = sidebar_props(&model, &state);
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    assert!(filtered_projects(&model, &state, false).is_empty());
+
+    let request = ProjectRequest {
+        id: uuid::Uuid::new_v4(),
+        revision: 3,
+        name: "Morning triage".into(),
+        origin: "Asked by “Tidy the backlog”, which isn't open here.".into(),
+    };
+    let review = SidebarAction::ReviewRequest {
+        id: request.id,
+        revision: 3,
+    };
+    let requests = BTreeMap::from([(id, vec![request])]);
+    assert!(state.set_project_requests(requests.clone()));
+    assert!(!state.set_project_requests(requests));
+    assert_eq!(filtered_projects(&model, &state, false).len(), 1);
+    let offered = |state: &SidebarState, compact, modal_open| {
+        frame_enter_presses(&renderer, body(&model, state, compact, modal_open)).contains(&review)
+    };
+    for compact in [false, true] {
+        assert!(
+            offered(&state, compact, false),
+            "attention, compact {compact}"
+        );
+    }
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::All));
+    for _ in 0..2 {
+        for compact in [false, true] {
+            assert!(offered(&state, compact, false), "all, compact {compact}");
+        }
+        assert!(!offered(&state, false, true), "offered behind a dialog");
+        state.apply(&SidebarAction::ToggleProject(id));
+    }
+    // A search finds it by its name.
+    for (query, found) in [("triage", 1), ("nothing like it", 0)] {
+        state.apply(&SidebarAction::SearchChanged(query.into()));
+        assert_eq!(
+            filtered_projects(&model, &state, false).len(),
+            found,
+            "{query}"
+        );
+    }
+    state.apply(&SidebarAction::SearchChanged(String::new()));
+    // The row tells of it, so the heading does not repeat it.
+    assert_eq!(state.project_attention(id).state(), None);
+    assert_ne!(quiet, sidebar_props(&model, &state));
+
+    assert!(state.set_project_requests(BTreeMap::new()));
+    assert_eq!(quiet, sidebar_props(&model, &state));
+}
+
+#[test]
+fn paths_told_apart_by_their_ends_compare_as_paths_do() {
+    let paths = [
+        "/", "/..", "a", "/a", "/a/", "/a/.", "/a//.//", "/a/..", "/a/b", "/a//b", "/a/./b",
+        "/a/b/", "/a/b/.", "/a/ab", "/a/b.", "/a/b/..", "/ab", "/a/.b", "b", "",
+    ]
+    .map(std::path::Path::new);
+    for path in paths {
+        let is_path = super::same_path_as(path);
+        for other in paths {
+            assert_eq!(is_path(other), other == path, "{other:?} and {path:?}");
+        }
+    }
 }
