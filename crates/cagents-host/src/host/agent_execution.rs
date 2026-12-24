@@ -2665,8 +2665,8 @@ fn named_chat<'a>(
 }
 
 /// What `agent` said after `run`'s own turn was over, as its provider saved
-/// it, before what the run says so far; see [`transcript::after_turn`]. It takes a while for a long
-/// conversation, so the caller holds no lock on the registry.
+/// it, before what the run says so far; see [`transcript::after_turn`]. It takes
+/// a while for a long conversation, so the caller holds no lock on the registry.
 pub(super) fn said_after(
     host: &SharedHost,
     registry: &SharedRegistry,
