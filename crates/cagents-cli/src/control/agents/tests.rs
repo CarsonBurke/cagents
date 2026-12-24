@@ -177,7 +177,8 @@ fn a_full_agent_limit_reports_its_counts_holders_and_remedy() {
     assert_eq!(lines[3], format!("  {}  interrupted", handle(theirs)));
     assert_eq!(lines[4], "  and 1 more");
     assert!(lines[5].contains("agent close --interrupted"), "{text}");
-    assert!(lines[6].contains("agent limits --per-caller N"), "{text}");
+    // Nothing sends an agent to a person for a higher limit.
+    assert_eq!(lines.len(), 6, "{text}");
 
     // Another caller's runs are counted, never named.
     let global = LimitReached {
@@ -193,7 +194,7 @@ fn a_full_agent_limit_reports_its_counts_holders_and_remedy() {
         text.contains("32 agent runs are active or unconfirmed across all callers"),
         "{text}"
     );
-    assert!(text.contains("agent limits --total N"), "{text}");
+    assert!(!text.contains("agent limits"), "{text}");
 
     // A sentence that only looks like one, or a final refusal, is not.
     assert_eq!(protocol_error(remote(false)).kind, "protocol");

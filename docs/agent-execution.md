@@ -241,7 +241,6 @@ Yours:
   5e6f7a8b  interrupted
   ...
 Retry once one finishes (`cagents agent wait AGENT`), or close one you no longer need (`cagents agent close AGENT`). Use `cagents agent close --interrupted` to close your interrupted agents, or inspect a conversation and transfer its slot to a new run with `cagents agent send --acknowledge-interrupted`.
-A person can raise the limit with `cagents agent limits --per-caller N`.
 ```
 
 With `--json`, `error.details` has `scope` (`caller` or `global`), `running`, `limit`, `retryable: true`, `yours` (how many of the runs are the caller's) and `holders`: up to 64 of the caller's own runs, each with its `agent`, `run` and `state`. The daemon sends the refusal as `QueueFull` with `retryable: true`, and its message carries the same fields, so an older client still sees a refusal it can retry.

@@ -1977,13 +1977,6 @@ fn limit_message(
             " Use `{program} agent close --interrupted` to close your interrupted agents, or inspect a chat and transfer its slot to a new run with `{program} agent send --acknowledge-interrupted`."
         ));
     }
-    let flag = match refusal.scope {
-        Scope::Caller => "--per-caller",
-        Scope::Global => "--total",
-    };
-    text.push_str(&format!(
-        "\nA person can raise the limit with `{program} agent limits {flag} N`."
-    ));
     text
 }
 
