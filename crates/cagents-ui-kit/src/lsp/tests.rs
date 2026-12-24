@@ -5811,9 +5811,8 @@ fn location_request(worktree: &Path, uri: &Arc<Url>) -> PendingRequest {
         doc: LspDocumentId(1),
         uri: Arc::clone(uri),
         worktree: Arc::from(worktree.to_path_buf()),
-        kind: RequestKind::Definition,
+        ask: Ask::Definition,
         position: lsp_types::Position::new(0, 0),
-        indentation: Default::default(),
         version: 1,
     }
 }
@@ -5979,9 +5978,8 @@ fn a_completion_with_an_unconvertible_additional_edit_is_refused_whole() {
         doc: LspDocumentId(1),
         uri: Arc::clone(&uri),
         worktree: Arc::from(PathBuf::from("/tmp")),
-        kind: RequestKind::Completion,
+        ask: Ask::Completion,
         position: lsp_types::Position::new(0, 3),
-        indentation: Default::default(),
         version: 1,
     };
     let event = convert_result(

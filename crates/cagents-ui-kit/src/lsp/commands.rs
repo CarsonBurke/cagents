@@ -311,9 +311,8 @@ mod tests {
                 doc: LspDocumentId(1),
                 uri: Arc::clone(&uri),
                 worktree: Arc::from(Path::new("/")),
-                kind: RequestKind::Hover,
+                ask: Ask::Hover,
                 position: lsp_types::Position::new(0, 0),
-                indentation: Default::default(),
                 version: 1,
             }),
             SessionCommand::Close {

@@ -34,7 +34,7 @@
 //! working.
 
 use crate::repository_widget::text_editor::{Position as NativePosition, TextSnapshot};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::future::Future;
 use std::ops::{ControlFlow, Range};
@@ -931,6 +931,8 @@ fn event_doc(event: &LspEvent) -> Option<LspDocumentId> {
         | LspEvent::Hover { doc, .. }
         | LspEvent::Locations { doc, .. }
         | LspEvent::Formatting { doc, .. }
+        | LspEvent::CodeActions { doc, .. }
+        | LspEvent::WorkspaceEdit { doc, .. }
         | LspEvent::Status { doc, .. }
         | LspEvent::Progress { doc, .. }
         | LspEvent::ServerMessage { doc, .. }
@@ -1213,8 +1215,58 @@ enum RequestKind {
     Hover,
     Definition,
     References,
-    /// Layout for the whole document.
     Formatting,
+    Rename,
+    CodeActions,
+    ResolveCodeAction,
+}
+
+impl RequestKind {
+    const ALL: [Self; 8] = [
+        Self::Completion,
+        Self::Hover,
+        Self::Definition,
+        Self::References,
+        Self::Formatting,
+        Self::Rename,
+        Self::CodeActions,
+        Self::ResolveCodeAction,
+    ];
+}
+
+/// What one request asks, beyond the document and position it is about.
+#[derive(Debug, Clone)]
+enum Ask {
+    Completion,
+    Hover,
+    Definition,
+    References,
+    /// Layout for the whole document, with this for a level of indentation.
+    Formatting(crate::editor_indent::Indentation),
+    /// The edits that give the symbol this name everywhere.
+    Rename(String),
+    /// What the server offers to do about the text from the position to `end`.
+    CodeActions {
+        end: lsp_types::Position,
+        diagnostics: Vec<lsp_types::Diagnostic>,
+    },
+    /// The edits of an offered action that came without them.
+    ResolveCodeAction(Arc<lsp_types::CodeAction>),
+}
+
+impl Ask {
+    const fn kind(&self) -> RequestKind {
+        match self {
+            Self::Completion => RequestKind::Completion,
+            Self::Hover => RequestKind::Hover,
+            Self::Definition => RequestKind::Definition,
+            Self::References => RequestKind::References,
+            Self::Formatting(_) => RequestKind::Formatting,
+            Self::Rename(_) => RequestKind::Rename,
+            Self::CodeActions { .. } => RequestKind::CodeActions,
+            Self::ResolveCodeAction(_) => RequestKind::ResolveCodeAction,
+        }
+    }
 }
 
 /// One client request, already converted to protocol coordinates.
@@ -1224,10 +1276,8 @@ struct PendingRequest {
     doc: LspDocumentId,
     uri: Arc<Url>,
     worktree: Arc<Path>,
-    kind: RequestKind,
+    ask: Ask,
     position: lsp_types::Position,
-    /// What a level of indentation is, for a request to lay text out.
-    indentation: crate::editor_indent::Indentation,
     /// Snapshot version the position was converted against; a result that
     /// arrives after the document moved on is refused.
     version: i32,
@@ -1261,6 +1311,10 @@ enum SessionCommand {
     Cancel {
         request: LspRequestId,
     },
+    /// Files written on disk that no open document announces.
+    FilesChanged {
+        uris: Vec<Url>,
+    },
     Shutdown,
 }
 
@@ -1288,18 +1342,20 @@ enum RawResult {
     Definition(Option<lsp_types::GotoDefinitionResponse>),
     References(Option<Vec<lsp_types::Location>>),
     Formatting(Option<Vec<lsp_types::TextEdit>>),
+    Rename(Option<lsp_types::WorkspaceEdit>),
+    CodeActions(Option<lsp_types::CodeActionResponse>),
+    ResolvedCodeAction(Box<lsp_types::CodeAction>),
 }
 
 /// Issues one request about a document against an owned socket, so the returned
 /// future borrows nothing from the session state.
 async fn perform(
     server: ServerSocket,
-    kind: RequestKind,
+    ask: Ask,
     position: lsp_types::TextDocumentPositionParams,
-    indentation: crate::editor_indent::Indentation,
 ) -> Result<RawResult, async_lsp::Error> {
-    match kind {
-        RequestKind::Completion => server
+    match ask {
+        Ask::Completion => server
             .request::<request::Completion>(lsp_types::CompletionParams {
                 text_document_position: position,
                 work_done_progress_params: lsp_types::WorkDoneProgressParams::default(),
@@ -1308,14 +1364,14 @@ async fn perform(
             })
             .await
             .map(RawResult::Completion),
-        RequestKind::Hover => server
+        Ask::Hover => server
             .request::<request::HoverRequest>(lsp_types::HoverParams {
                 text_document_position_params: position,
                 work_done_progress_params: lsp_types::WorkDoneProgressParams::default(),
             })
             .await
             .map(RawResult::Hover),
-        RequestKind::Definition => server
+        Ask::Definition => server
             .request::<request::GotoDefinition>(lsp_types::GotoDefinitionParams {
                 text_document_position_params: position,
                 work_done_progress_params: lsp_types::WorkDoneProgressParams::default(),
@@ -1323,7 +1379,7 @@ async fn perform(
             })
             .await
             .map(RawResult::Definition),
-        RequestKind::References => server
+        Ask::References => server
             .request::<request::References>(lsp_types::ReferenceParams {
                 text_document_position: position,
                 work_done_progress_params: lsp_types::WorkDoneProgressParams::default(),
@@ -1334,7 +1390,7 @@ async fn perform(
             })
             .await
             .map(RawResult::References),
-        RequestKind::Formatting => server
+        Ask::Formatting(indentation) => server
             .request::<request::Formatting>(lsp_types::DocumentFormattingParams {
                 text_document: position.text_document,
                 options: lsp_types::FormattingOptions {
@@ -1346,6 +1402,32 @@ async fn perform(
             })
             .await
             .map(RawResult::Formatting),
+        Ask::Rename(new_name) => server
+            .request::<request::Rename>(lsp_types::RenameParams {
+                text_document_position: position,
+                new_name,
+                work_done_progress_params: lsp_types::WorkDoneProgressParams::default(),
+            })
+            .await
+            .map(RawResult::Rename),
+        Ask::CodeActions { end, diagnostics } => server
+            .request::<request::CodeActionRequest>(lsp_types::CodeActionParams {
+                text_document: position.text_document,
+                range: lsp_types::Range::new(position.position, end),
+                context: lsp_types::CodeActionContext {
+                    diagnostics,
+                    only: None,
+                    trigger_kind: Some(lsp_types::CodeActionTriggerKind::INVOKED),
+                },
+                work_done_progress_params: lsp_types::WorkDoneProgressParams::default(),
+                partial_result_params: lsp_types::PartialResultParams::default(),
+            })
+            .await
+            .map(RawResult::CodeActions),
+        Ask::ResolveCodeAction(action) => server
+            .request::<request::CodeActionResolveRequest>(Arc::unwrap_or_clone(action))
+            .await
+            .map(|action| RawResult::ResolvedCodeAction(Box::new(action))),
     }
 }
 
@@ -1640,6 +1722,47 @@ fn client_capabilities() -> lsp_types::ClientCapabilities {
             }),
             formatting: Some(lsp_types::DocumentFormattingClientCapabilities {
                 dynamic_registration: Some(false),
+            }),
+            rename: Some(lsp_types::RenameClientCapabilities {
+                dynamic_registration: Some(false),
+                ..Default::default()
+            }),
+            code_action: Some(lsp_types::CodeActionClientCapabilities {
+                dynamic_registration: Some(false),
+                code_action_literal_support: Some(lsp_types::CodeActionLiteralSupport {
+                    code_action_kind: lsp_types::CodeActionKindLiteralSupport {
+                        value_set: [
+                            lsp_types::CodeActionKind::EMPTY,
+                            lsp_types::CodeActionKind::QUICKFIX,
+                            lsp_types::CodeActionKind::REFACTOR,
+                            lsp_types::CodeActionKind::REFACTOR_EXTRACT,
+                            lsp_types::CodeActionKind::REFACTOR_INLINE,
+                            lsp_types::CodeActionKind::REFACTOR_REWRITE,
+                            lsp_types::CodeActionKind::SOURCE,
+                            lsp_types::CodeActionKind::SOURCE_ORGANIZE_IMPORTS,
+                            lsp_types::CodeActionKind::SOURCE_FIX_ALL,
+                        ]
+                        .iter()
+                        .map(|kind| kind.as_str().to_owned())
+                        .collect(),
+                    },
+                }),
+                is_preferred_support: Some(true),
+                disabled_support: Some(true),
+                data_support: Some(true),
+                resolve_support: Some(lsp_types::CodeActionCapabilityResolveSupport {
+                    properties: vec!["edit".to_owned()],
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        // Creating, renaming and deleting files isn't offered, so a server
+        // that would need it says so instead of asking for it.
+        workspace: Some(lsp_types::WorkspaceClientCapabilities {
+            workspace_edit: Some(lsp_types::WorkspaceEditClientCapabilities {
+                document_changes: Some(true),
+                ..Default::default()
             }),
             ..Default::default()
         }),
@@ -2132,6 +2255,18 @@ impl SessionState {
                         .await;
                 }
             }
+            SessionCommand::FilesChanged { uris } => {
+                let _ = self.server.notify::<notification::DidChangeWatchedFiles>(
+                    lsp_types::DidChangeWatchedFilesParams {
+                        changes: uris
+                            .into_iter()
+                            .map(|uri| {
+                                lsp_types::FileEvent::new(uri, lsp_types::FileChangeType::CHANGED)
+                            })
+                            .collect(),
+                    },
+                );
+            }
             SessionCommand::Shutdown => {}
         }
     }
@@ -2147,7 +2282,7 @@ impl SessionState {
         self.flush_changes(&request.uri);
         // Supersession is per document and kind, as two tabs on one file each
         // get their own answers.
-        let slot = (request.doc, request.kind);
+        let slot = (request.doc, request.ask.kind());
         if let Some(previous) = self.in_flight.remove(&slot) {
             self.by_request.remove(&previous.id);
             self.cancel_wire(previous.wire_id);
@@ -2192,7 +2327,7 @@ impl SessionState {
         // meaningful.
         let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
-            let mut call = Box::pin(perform(server, request.kind, position, request.indentation));
+            let mut call = Box::pin(perform(server, request.ask.clone(), position));
             let mut settled: Option<Result<RawResult, async_lsp::Error>> = None;
             std::future::poll_fn(|context| {
                 if let Poll::Ready(value) = call.as_mut().poll(context) {
@@ -2250,13 +2385,7 @@ impl SessionState {
     }
 
     async fn cancel_for_doc(&mut self, doc: LspDocumentId, events: &EventSink) {
-        for kind in [
-            RequestKind::Completion,
-            RequestKind::Hover,
-            RequestKind::Definition,
-            RequestKind::References,
-            RequestKind::Formatting,
-        ] {
+        for kind in RequestKind::ALL {
             if let Some(entry) = self.in_flight.remove(&(doc, kind)) {
                 self.by_request.remove(&entry.id);
                 self.cancel_wire(entry.wire_id);
@@ -3463,7 +3592,7 @@ impl LspManager {
     }
 
     pub fn request_completion(&mut self, doc: LspDocumentId, at: LspPosition) -> LspRequestId {
-        self.request(doc, at, RequestKind::Completion)
+        self.request(doc, at, Ask::Completion)
     }
 
     /// Automatic completion starts only after the server advertises support.
@@ -3489,15 +3618,15 @@ impl LspManager {
     }
 
     pub fn request_hover(&mut self, doc: LspDocumentId, at: LspPosition) -> LspRequestId {
-        self.request(doc, at, RequestKind::Hover)
+        self.request(doc, at, Ask::Hover)
     }
 
     pub fn request_definition(&mut self, doc: LspDocumentId, at: LspPosition) -> LspRequestId {
-        self.request(doc, at, RequestKind::Definition)
+        self.request(doc, at, Ask::Definition)
     }
 
     pub fn request_references(&mut self, doc: LspDocumentId, at: LspPosition) -> LspRequestId {
-        self.request(doc, at, RequestKind::References)
+        self.request(doc, at, Ask::References)
     }
 
     /// Asks for the edits that lay the whole document out, with levels of
@@ -3507,12 +3636,78 @@ impl LspManager {
         doc: LspDocumentId,
         indentation: crate::editor_indent::Indentation,
     ) -> LspRequestId {
-        self.request_with(
-            doc,
-            LspPosition::new(0, 0),
-            RequestKind::Formatting,
-            indentation,
-        )
+        self.request(doc, LspPosition::new(0, 0), Ask::Formatting(indentation))
+    }
+
+    /// Asks for the edits that rename the symbol at `at` everywhere.
+    pub fn request_rename(
+        &mut self,
+        doc: LspDocumentId,
+        at: LspPosition,
+        new_name: String,
+    ) -> LspRequestId {
+        self.request(doc, at, Ask::Rename(new_name))
+    }
+
+    /// Asks what the server offers to do about `range`, whose problems are
+    /// `diagnostics` where they stand in the buffer now.
+    pub fn request_code_actions<'a>(
+        &mut self,
+        doc: LspDocumentId,
+        range: LspRange,
+        diagnostics: impl IntoIterator<Item = &'a LspDiagnostic>,
+    ) -> LspRequestId {
+        self.request_with(doc, |snapshot| {
+            let range = snapshot.utf16_range(range)?;
+            let diagnostics = diagnostics
+                .into_iter()
+                .filter_map(|diagnostic| {
+                    let mut protocol = (*diagnostic.protocol).clone();
+                    // Edits since it was published may have moved it.
+                    protocol.range = snapshot.utf16_range(diagnostic.range).ok()?;
+                    Some(protocol)
+                })
+                .collect();
+            Ok((
+                range.start,
+                Ask::CodeActions {
+                    end: range.end,
+                    diagnostics,
+                },
+            ))
+        })
+    }
+
+    /// Asks for the edits of an action the server offered for `doc`, which
+    /// answers at once when the offer carried them.
+    pub fn request_code_action_edit(
+        &mut self,
+        doc: LspDocumentId,
+        action: &LspCodeAction,
+    ) -> LspRequestId {
+        self.request_with(doc, |_| {
+            Ok((
+                lsp_types::Position::new(0, 0),
+                Ask::ResolveCodeAction(Arc::clone(&action.action)),
+            ))
+        })
+    }
+
+    /// Tells the servers that these files changed on disk other than by a
+    /// save of an open document.
+    pub fn files_changed(&self, paths: &[PathBuf]) {
+        let uris: Vec<Url> = paths
+            .iter()
+            .filter_map(|path| Url::from_file_path(path).ok())
+            .collect();
+        if uris.is_empty() {
+            return;
+        }
+        for session in self.sessions.values() {
+            let _ = session
+                .commands
+                .send(SessionCommand::FilesChanged { uris: uris.clone() });
+        }
     }
 
     /// Cancels an in-flight request, sending `$/cancelRequest` to the server
@@ -3734,16 +3929,16 @@ impl LspManager {
         }
     }
 
-    fn request(&mut self, doc: LspDocumentId, at: LspPosition, kind: RequestKind) -> LspRequestId {
-        self.request_with(doc, at, kind, Default::default())
+    fn request(&mut self, doc: LspDocumentId, at: LspPosition, ask: Ask) -> LspRequestId {
+        self.request_with(doc, |snapshot| Ok((snapshot.utf16_position(at)?, ask)))
     }
 
+    /// Issues the request `ask` makes of the document's text as the server
+    /// has it.
     fn request_with(
         &mut self,
         doc: LspDocumentId,
-        at: LspPosition,
-        kind: RequestKind,
-        indentation: crate::editor_indent::Indentation,
+        ask: impl FnOnce(&Snapshot) -> Result<(lsp_types::Position, Ask), LspError>,
     ) -> LspRequestId {
         let id = LspRequestId(self.next_request);
         self.next_request += 1;
@@ -3764,23 +3959,28 @@ impl LspManager {
         let Some(snapshot) = self.snapshots.latest(&reference.uri) else {
             return fail(&self.events, LspError::UnknownDocument(doc.0));
         };
-        let position = match snapshot.utf16_position(at) {
-            Ok(position) => position,
+        let (position, ask) = match ask(&snapshot) {
+            Ok(asked) => asked,
             Err(error) => return fail(&self.events, error),
         };
-        if let Err(reason) = session
-            .commands
-            .send(SessionCommand::Request(PendingRequest {
-                id,
-                doc,
-                uri: Arc::clone(&reference.uri),
-                worktree: Arc::clone(&reference.worktree),
-                kind,
-                position,
-                indentation,
-                version: snapshot.version,
-            }))
+        let request = PendingRequest {
+            id,
+            doc,
+            uri: Arc::clone(&reference.uri),
+            worktree: Arc::clone(&reference.worktree),
+            ask,
+            position,
+            version: snapshot.version,
+        };
+        if let Ask::ResolveCodeAction(action) = &request.ask
+            && action.edit.is_some()
         {
+            let resolved = RawResult::ResolvedCodeAction(Box::new((**action).clone()));
+            self.events
+                .emit_now(convert_result(&self.snapshots, &request, resolved));
+            return id;
+        }
+        if let Err(reason) = session.commands.send(SessionCommand::Request(request)) {
             return fail(&self.events, LspError::Protocol(reason.to_owned()));
         }
         id

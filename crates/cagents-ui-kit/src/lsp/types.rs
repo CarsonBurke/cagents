@@ -466,6 +466,34 @@ pub struct LspLocation {
     pub coordinates: LspCoordinates,
 }
 
+/// The edits a server asks for in one file, each addressed against the file
+/// as it was when the server answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspFileEdits {
+    /// Inside the requesting worktree.
+    pub path: PathBuf,
+    pub edits: Vec<LspTextEdit>,
+    /// `Scalar` in the document the request was about, whose text is known
+    /// here, and `Utf16` in every other file.
+    pub coordinates: LspCoordinates,
+}
+
+/// Edits that belong together, across the files of a worktree: applied in
+/// part they would leave code that doesn't build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspWorkspaceEdit {
+    pub files: Vec<LspFileEdits>,
+}
+
+/// Something a server offers to do about a piece of text, such as adding a
+/// missing import.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LspCodeAction {
+    pub title: String,
+    /// The offer as the server made it, which is what it resolves into edits.
+    pub(super) action: Arc<lsp_types::CodeAction>,
+}
+
 /// Server progress report, forwarded for a status line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LspProgress {
@@ -560,6 +588,19 @@ pub enum LspEvent {
         doc: LspDocumentId,
         edits: Vec<LspTextEdit>,
     },
+    /// What the server offers to do, best first. Every one can be asked for
+    /// its edits.
+    CodeActions {
+        request: LspRequestId,
+        doc: LspDocumentId,
+        items: Vec<LspCodeAction>,
+    },
+    /// The edits a rename or an offered action makes, never empty.
+    WorkspaceEdit {
+        request: LspRequestId,
+        doc: LspDocumentId,
+        edit: LspWorkspaceEdit,
+    },
     Status {
         doc: LspDocumentId,
         status: LspStatus,
@@ -605,6 +646,8 @@ impl LspEvent {
             | Self::Hover { doc, .. }
             | Self::Locations { doc, .. }
             | Self::Formatting { doc, .. }
+            | Self::CodeActions { doc, .. }
+            | Self::WorkspaceEdit { doc, .. }
             | Self::Status { doc, .. }
             | Self::Progress { doc, .. }
             | Self::ServerMessage { doc, .. }
@@ -645,6 +688,12 @@ pub enum LspError {
     Protocol(String),
     #[error("the language server doesn't offer this")]
     Unsupported,
+    #[error("the language server found nothing to change")]
+    NothingToChange,
+    #[error("it would also change {0}, which is outside this folder")]
+    OutsideWorktree(String),
+    #[error("it would also create, rename or delete files")]
+    FileOperations,
     #[error("superseded by a newer request")]
     Cancelled,
     /// The server dropped the request because the document changed while it
