@@ -130,6 +130,8 @@ impl Draft {
         self.shell = text_editor::Content::with_text(&unsent.shell);
         self.timeout = unsent.timeout;
         self.reveal_hidden_settings();
+        // A new one's name is there too.
+        self.advanced |= self.base.is_none() && !self.name.is_empty();
         self.refresh_timezone_matches();
     }
 }

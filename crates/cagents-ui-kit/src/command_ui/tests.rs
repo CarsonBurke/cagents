@@ -759,6 +759,18 @@ fn what_was_written_in_a_form_comes_back_with_it() {
         Request::Edit { revision: 3, definition, .. } if definition.name == "Review"
     ));
 
+    // The palette's Edit opens the same form.
+    let mut state = State::default();
+    let saved = command("Review PR", 3);
+    let id = saved.id;
+    open(&mut state, saved.clone());
+    state.update(Action::Edit);
+    type_name(&mut state, "Review");
+    let mut state = reopened(&state);
+    let effect = state.edit_saved(id);
+    reply(&mut state, effect, Response::Command(Box::new(saved)));
+    assert_eq!(state.draft.as_ref().unwrap().name, "Review");
+
     // Discarded, or its command gone, it is kept no longer.
     let mut state = State::default();
     state.start_new();

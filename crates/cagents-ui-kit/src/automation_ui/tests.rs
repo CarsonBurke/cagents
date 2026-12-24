@@ -163,6 +163,24 @@ fn what_was_written_in_an_automation_comes_back_with_its_form() {
     assert_eq!(draft.base, base);
     assert_eq!(draft.saved, None);
 }
+/// A new automation's name is under "Show more settings", which opens so that
+/// it is seen to be back.
+#[test]
+fn the_name_written_for_a_new_automation_is_seen_when_it_comes_back() {
+    for name in ["Morning review", ""] {
+        let mut state = State::default();
+        state.update(Action::New);
+        state.update(Action::Field(Field::Name, name.into()));
+        state.update(Action::Schedule(3));
+        let left = state.unsent();
+        let mut state = State::default();
+        state.restore_unsent(left);
+        state.update(Action::New);
+        let draft = state.draft.as_ref().unwrap();
+        assert_eq!(draft.name, name);
+        assert_eq!(draft.advanced, !name.is_empty());
+    }
+}
 /// A project and an account that aren't offered any more are chosen again
 /// before the form can be saved: no other takes their place, however often the
 /// window goes.
