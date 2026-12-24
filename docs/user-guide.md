@@ -495,7 +495,8 @@ its number, such as `#123`, and choose **Open #123**. **Alt+PageDown** and
 **Alt+PageUp** open the next and the previous one in the list, as it is
 filtered, from anywhere in the pane. Going back to the list returns to the row
 of the one that was open. One opened from [Candidates](#candidates) goes on to
-the next one listed there instead, whichever project it is in.
+the next one listed there instead, whichever project it is in, and Candidates
+keeps its order meanwhile.
 
 A pull request opens on its description. Its start is shown whole, and so is a
 section of a few lines of text. A longer one is a single line, the heading and the first

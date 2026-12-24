@@ -2451,6 +2451,31 @@ fn scrolling_holds_the_rows() {
     assert!(!state.scrolled.get());
 }
 
+/// A comment makes its pull request the latest touched. The list keeps its
+/// order all the same while one opened from it is read, so that the next is
+/// one not read yet.
+#[test]
+fn reading_what_was_opened_holds_the_rows() {
+    let listing = |first: u64, second: u64| {
+        let items = vec![
+            branch("atlas", "a", "First", first),
+            branch("atlas", "b", "Second", second),
+        ];
+        Arc::new(board(&["atlas"], items))
+    };
+    let mut state = viewing(Board::clone(&listing(1, 2)), Vec::new());
+    state.go_on_from(state.shown[1].clone());
+    state.touched = None;
+    state.show_board(Some(&listing(2, 1)));
+    assert_eq!(shown(&state), ["First", "Second"]);
+    state.shown_again(false);
+    assert_eq!(shown(&state), ["First", "Second"]);
+
+    state.done_reading();
+    state.shown_again(false);
+    assert_eq!(shown(&state), ["Second", "First"]);
+}
+
 #[test]
 fn dismissing_asks_once_then_deletes_the_worktrees_of_those_dismissed() {
     let mut state = inbox();

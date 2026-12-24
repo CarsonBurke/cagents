@@ -71,6 +71,9 @@ pub const LIST_POLL: Duration = Duration::from_secs(10);
 /// here. Work that changes meanwhile changes where it stands; only when they
 /// have been away a while is it sorted again.
 const SETTLED: Duration = Duration::from_secs(10 * 60);
+/// How long they do so while a pull request opened from here is read, whose
+/// place the next one goes on from.
+const READING: Duration = Duration::from_secs(60 * 60);
 
 /// A live agent session as the daemon's directory reports it, for naming a
 /// candidate's author and saying whether anyone works on it now.
@@ -564,6 +567,8 @@ pub struct State {
     unfolded: Option<bool>,
     /// When the person last did something here, which holds the rows still.
     touched: Option<Instant>,
+    /// When the pull request being read was opened from here.
+    reading: Option<Instant>,
     /// Whether they scrolled the list since this was last looked at, and
     /// how far down it is, which the list notes as it moves.
     scrolled: Cell<bool>,
@@ -1161,11 +1166,11 @@ impl State {
     /// What the view needs read when it is shown: what was filed, and when
     /// `include_page` is true, the open page's candidate. Someone who comes
     /// back to it finds the latest work first, unless they left a selection
-    /// among the rows.
+    /// among the rows or are reading what they opened from one.
     pub fn shown_again(&mut self, include_page: bool) -> Vec<Effect> {
         self.now_ms = now_ms();
         self.touched = Some(Instant::now());
-        if self.selection.is_empty() {
+        if self.selection.is_empty() && !self.reads_on(Instant::now()) {
             self.arrange(None);
         }
         self.read_again(include_page)
@@ -1798,7 +1803,14 @@ impl State {
             && (!self.selection.is_empty()
                 || self
                     .touched
-                    .is_some_and(|at| now.saturating_duration_since(at) < SETTLED))
+                    .is_some_and(|at| now.saturating_duration_since(at) < SETTLED)
+                || self.reads_on(now))
+    }
+
+    /// Whether a pull request opened from here is still being read.
+    fn reads_on(&self, now: Instant) -> bool {
+        self.reading
+            .is_some_and(|at| now.saturating_duration_since(at) < READING)
     }
 
     /// Works the rows out again from the board and what was filed. With
@@ -2087,11 +2099,22 @@ impl State {
         }
     }
 
-    /// Has the keyboard go on from a row whose work was opened elsewhere.
+    /// Whether the old rows are folded away with pull requests among them.
+    pub fn folds_pull_requests(&self) -> bool {
+        !self.unfolds() && (self.listing.old.iter()).any(|row| self.rows[*row].pull_request)
+    }
+
+    /// Has the keyboard go on from a row whose pull request is now read,
+    /// while the rows hold their places.
     pub fn go_on_from(&mut self, card: CardRef) {
-        self.touched = Some(Instant::now());
+        self.reading = Some(Instant::now());
         self.selection.anchor_at(&card);
         self.cursor = Some(Cursor::Card(card));
+    }
+
+    /// The pull request opened from here was closed.
+    pub fn done_reading(&mut self) {
+        self.reading = None;
     }
 
     /// Leaves the keyboard on the row a press just acted on, so that no key

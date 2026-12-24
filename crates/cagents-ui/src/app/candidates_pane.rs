@@ -558,19 +558,32 @@ impl Cagents {
             .pull_requests_beside(&pane.repository, shown, forward)
             .into_iter()
             .find_map(|(card, number)| {
-                Some((self.reviewed_here(&card.project, number)?, card, number))
+                let project = (self.sidebar_model.projects.iter())
+                    .find(|project| project.repository == card.project)?;
+                Some((project.id, card, number))
             });
-        if let Some((project, card, number)) = next {
-            return Some(self.review_candidate(None, project, card, number));
-        }
-        self.status = Some(TransientNotice::success(
-            Raised::Asked,
-            if forward {
-                "That’s the last pull request in Candidates."
-            } else {
-                "That’s the first pull request in Candidates."
-            },
-        ));
+        let said = match next {
+            // One GitHub's last answer doesn't list opens by its number, but
+            // only once it is known which repository it is in.
+            Some((project, _, number))
+                if self.repository_load.read_repository(project).is_none() =>
+            {
+                let why = (self.repository_load.github_availability.get(&project))
+                    .map(GitHubAvailability::guidance)
+                    .unwrap_or_else(|| "Its project is still loading.".into());
+                format!("Pull request #{number} can’t be opened yet. {why}")
+            }
+            Some((project, card, number)) => {
+                return Some(self.review_candidate(None, project, card, number));
+            }
+            None if forward && self.candidates_ui.folds_pull_requests() => {
+                "That’s the last pull request in Candidates, but for the older ones folded away."
+                    .into()
+            }
+            None if forward => "That’s the last pull request in Candidates.".into(),
+            None => "That’s the first pull request in Candidates.".into(),
+        };
+        self.status = Some(TransientNotice::success(Raised::Asked, said));
         Some(Task::none())
     }
 

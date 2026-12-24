@@ -4144,6 +4144,9 @@ impl State {
             .or_else(|| self.search_request.error.clone());
         match why {
             Some(why) => format!("Couldn’t list more pull requests. {why}"),
+            None if self.lists_more() => {
+                "GitHub can’t be read right now. Try again in a moment.".into()
+            }
             None => "The list has no other pull request.".into(),
         }
     }
