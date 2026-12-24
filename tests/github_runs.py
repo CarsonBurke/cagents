@@ -121,13 +121,13 @@ class Reading(unittest.TestCase):
         self.assertIn(f"[Rust run 3](https://github.example/runs/103) of main failed at `{self.commits[3]}`", entry["opening"])
         self.assertIn(f"/compare/{self.commits[1]}...{self.commits[3]}", entry["opening"])
         self.assertEqual(entry["detail"].splitlines()[2:], [
-            "Rust cli: failed in Test",
-            "  test one::breaks in -p cagents --lib",
-            "  harness --test crashed",
-            "",
             f"Commits since {self.commits[1][:12]}, which passed:",
             f"  {self.git('-C', str(self.repo), 'log', '-1', '--format=%h', self.commits[3])} change 3",
-            f"  {self.git('-C', str(self.repo), 'log', '-1', '--format=%h', self.commits[2])} change 2"])
+            f"  {self.git('-C', str(self.repo), 'log', '-1', '--format=%h', self.commits[2])} change 2",
+            "",
+            "Rust cli: failed in Test",
+            "  test one::breaks in -p cagents --lib",
+            "  harness --test crashed"])
         # Read once: the same list costs one request without a body.
         self.assertEqual(self.read(), (known, asked[:1]))
         # Until a later run passes, which needs no more than the list.
@@ -179,14 +179,14 @@ class Reading(unittest.TestCase):
         self.run_at(1, "failure")
         self.job(1, name="Rust host", log=stamped(json.dumps(verdict)))
         entry = self.read()[0][RUST]
-        self.assertEqual(entry["detail"].splitlines()[2:4],
+        self.assertEqual(entry["detail"].splitlines()[-2:],
                          ["Rust host: failed only for warnings; its tests passed", "  a.rs:1: warning: said"])
         self.assertEqual(entry["lanes"], ["host"])
         # A test that skipped its purpose fails the run too.
         verdict["skipped_tests"] = [{"test": "a::keyring", "says": "skipped: no keyring"}]
         self.run_at(2, "failure")
         self.job(2, name="Rust host", log=stamped(json.dumps(verdict)))
-        self.assertEqual(self.read()[0][RUST]["detail"].splitlines()[2], "Rust host: failed in Test")
+        self.assertIn("\nRust host: failed in Test\n", self.read()[0][RUST]["detail"])
 
     def test_a_pass_between_two_failures_clears_the_lanes(self):
         self.run_at(1, "failure")
@@ -281,7 +281,7 @@ release signatures reads install.sh, which its entry does not declare
 Post job cleanup."""))
         known, _ = self.read()
         self.assertIsNone(known[RUST]["detail"])
-        self.assertEqual(known[SCRIPTS]["detail"].splitlines()[2:8], [
+        self.assertEqual(known[SCRIPTS]["detail"].splitlines()[4:10], [
             "Script contracts 1: failed in Run this job's suites",
             "  a suite 1/2: FAIL (exit 1)",
             "    FAIL: test_a (__main__.Case.test_a)",
@@ -328,6 +328,82 @@ Post job cleanup."""))
         entry = self.read()[0][RUST]
         self.assertIn("its log could not be read", entry["detail"])
         self.assertEqual(entry["lanes"], ["cli"])
+
+    def test_a_commit_the_checkout_lacks_is_fetched_for_the_list(self):
+        elsewhere = self.root / "elsewhere"
+        self.git("clone", "-q", str(self.repo), str(elsewhere))
+        self.git("-C", str(self.repo), "remote", "add", "origin", str(elsewhere))
+        self.repo, here = elsewhere, self.repo
+        self.commits[3] = self.commit("change made elsewhere")
+        self.repo = here
+        self.run_at(2, "success")
+        self.run_at(3, "failure")
+        self.job(3)
+        self.assertIn(" change made elsewhere", self.read()[0][RUST]["detail"])
+        self.assertFalse((here / ".git/FETCH_HEAD").exists())
+
+    def test_a_run_that_leaves_the_list_before_it_ends_is_still_judged(self):
+        self.run_at(1, None, status="in_progress")
+        self.read()
+        going, self.runs = self.runs[0], []
+        self.answers = [["actions/runs/101", 200, {}, json.dumps(going)]]
+        self.run_at(2, "success", path=SCRIPTS)
+        self.assertNotIn(RUST, self.read()[0])
+        self.answers = [["actions/runs/101", 200, {}, json.dumps(going | {"status": "completed", "conclusion": "failure"})]]
+        self.job(1)
+        self.run_at(3, "success", path=SCRIPTS)
+        known, asked = self.read()
+        self.assertEqual(known[RUST]["lanes"], ["cli"])
+        self.assertIn("actions/runs/101", asked)
+        self.run_at(4, "success", path=SCRIPTS)
+        self.assertEqual(len(self.read()[1]), 1)
+
+    def test_a_workflow_nobody_answers_for_leaves_the_others_their_turn(self):
+        self.run_at(1, "failure")
+        self.run_at(2, "failure", path=SCRIPTS)
+        self.job(2, name="Script contracts 1", log=stamped("a suite 1/2: FAIL (exit 1)"))
+        known, _ = self.read()
+        self.assertEqual(list(known), [SCRIPTS])
+        # The same list is read again for the one that is missing.
+        self.job(1)
+        self.assertEqual(set(self.read()[0]), {RUST, SCRIPTS})
+
+    def test_hours_without_a_word_are_reported(self):
+        def quiet():
+            return github_runs.quiet(self.repo, self.state)
+
+        self.assertIsNone(quiet())
+        landed = int(self.git("-C", str(self.repo), "log", "-1", "--format=%ct", self.commits[2]))
+        self.now = landed
+        self.git("-C", str(self.repo), "update-ref", "refs/remotes/origin/main", self.commits[1])
+        self.run_at(1, "success")
+        self.read()
+        self.now += github_runs.QUIET * 2
+        self.read()
+        self.assertIsNone(quiet(), "nothing landed since")
+        self.git("-C", str(self.repo), "update-ref", "refs/remotes/origin/main", self.commits[4])
+        said = quiet()
+        self.assertIn(f"ended since the one at {self.commits[1][:12]}", said)
+        self.assertTrue(said.endswith(" change 2"), said)
+        # A run in progress says nothing yet, and one that ends does.
+        self.run_at(4, None, status="in_progress")
+        self.read()
+        self.assertEqual(quiet(), said)
+        self.run_at(4, "failure")
+        self.job(4)
+        self.read()
+        self.assertIsNone(quiet())
+        # Going again takes nothing back.
+        self.run_at(4, None, status="in_progress", attempt=2)
+        self.read()
+        self.assertIsNone(quiet())
+        with patch.object(github_runs, "ask", side_effect=[github_runs.Refused("no network"), github_runs.Refused("still none")]):
+            self.read()
+            self.assertIsNone(quiet())
+            self.read(wait=github_runs.QUIET)
+        self.assertRegex(quiet(), r"could not be read since [\d-]+ [\d:]+ UTC: no network")
+        self.read()
+        self.assertIsNone(quiet())
 
     def test_a_log_without_a_verdict_blames_no_lane(self):
         self.run_at(1, "failure")
