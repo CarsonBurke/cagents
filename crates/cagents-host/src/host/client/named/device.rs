@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::device_service;
+use crate::host::control_gate::{ControlGate, Shared};
 
 pub(super) fn relay_statuses(
     host: &SharedHost,
@@ -69,6 +70,51 @@ pub(super) fn relay(
     reply::<crate::device_trust::Relay>(frame, proof, relayed, Vec::new())
 }
 
+/// Admits an operation on the device file `path` in `root` for as long as the
+/// answer is held. Reads and fenced saves of a file both use the baseline
+/// Device file admission; the versioned operation itself runs only under it.
+fn admit_file<'a>(
+    host: &SharedHost,
+    client_id: ClientId,
+    gate: &'a ControlGate,
+    root: &std::path::Path,
+    path: &std::path::Path,
+) -> Result<Shared<'a>, ProtocolError> {
+    let baseline = ClientRequest::DeviceOperation {
+        operation: device_service::Operation::Read {
+            root: root.to_owned(),
+            path: path.to_owned(),
+        },
+    };
+    ensure_request_open(host, &baseline)?;
+    ensure_startup_recovery_request(host, &baseline)?;
+    let shared = gate.shared();
+    ensure_request_open(host, &baseline)?;
+    ensure_startup_recovery_request(host, &baseline)?;
+    crate::host::agent_execution::terminals::admit(host, client_id, &baseline)?;
+    crate::host::account_lifecycle::admit(host, &baseline)?;
+    crate::host::worktree_removal::admit(host, &baseline)?;
+    Ok(shared)
+}
+
+/// Looks at, or saves over, a device file by its digest, admitted as the
+/// editor's saves are.
+pub(super) fn replace_file(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use device_service::file_replace::Request;
+    let request = payload::<Request>(frame)?;
+    let (Request::Look { root, path } | Request::Replace { root, path, .. }) = &request;
+    let gate = control_gate(host);
+    let _shared = admit_file(host, client_id, &gate, root, path)?;
+    let replaced = device_service::file_replace::execute(request)
+        .map_err(|error| ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false))?;
+    reply::<Request>(frame, proof, replaced, Vec::new())
+}
+
 pub(super) fn edit_file(
     host: &SharedHost,
     client_id: ClientId,
@@ -86,23 +132,8 @@ pub(super) fn edit_file(
     let (root, path) = match &request {
         Request::Read { root, path } | Request::Write { root, path, .. } => (root, path),
     };
-    // Both editor operations use the baseline Device file admission.
-    // The versioned operation itself runs only under that admission.
-    let baseline = ClientRequest::DeviceOperation {
-        operation: device_service::Operation::Read {
-            root: root.clone(),
-            path: path.clone(),
-        },
-    };
-    ensure_request_open(host, &baseline)?;
-    ensure_startup_recovery_request(host, &baseline)?;
     let gate = control_gate(host);
-    let _shared = gate.shared();
-    ensure_request_open(host, &baseline)?;
-    ensure_startup_recovery_request(host, &baseline)?;
-    crate::host::agent_execution::terminals::admit(host, client_id, &baseline)?;
-    crate::host::account_lifecycle::admit(host, &baseline)?;
-    crate::host::worktree_removal::admit(host, &baseline)?;
+    let _shared = admit_file(host, client_id, &gate, root, path)?;
     let saved = device_service::editor::execute(request)
         .map_err(|error| ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false))?;
     reply::<Request>(frame, proof, saved, Vec::new())

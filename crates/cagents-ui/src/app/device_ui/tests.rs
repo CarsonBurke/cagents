@@ -4342,8 +4342,8 @@ fn a_file_files_cannot_show_offers_this_computers_app() {
         assert_eq!(
             app.device_ui.notice.as_deref(),
             Some(
-                "Opened a read-only copy of report.pdf: only text files up to 512 KiB \
-                     save back to the device."
+                "Opened a read-only copy of report.pdf: the device runs an older cagents that \
+                     takes back only text files up to 512 KiB; update it from the device banner."
             )
         );
 

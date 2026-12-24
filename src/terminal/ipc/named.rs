@@ -4394,6 +4394,48 @@ mod tests {
     }
 
     #[test]
+    fn device_file_replace_frames_match_the_recording() {
+        use crate::device_service::{
+            editor::Saved,
+            file_replace::{Reply, Request},
+        };
+
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let revision = |inode| {
+            serde_json::from_value(serde_json::json!({
+                "device": 3, "inode": inode, "changed_seconds": 7, "changed_nanoseconds": 9,
+            }))
+            .unwrap()
+        };
+        let response = Reply::Replaced(Saved {
+            revision: Some(revision(5)),
+            durability_error: None,
+        });
+        assert_eq!(
+            recorded_exchange(
+                include_str!(
+                    "../../../tests/fixtures/wire-formats/capabilities/device.file.replace.v1.json"
+                ),
+                &proof,
+                Request::Replace {
+                    root: "/project".into(),
+                    path: "logo.png".into(),
+                    expected: crate::digest::sha256_hex("A"),
+                    revision: revision(4),
+                    staged: Some("/uploads/logo.png".into()),
+                    sha256: crate::digest::sha256_hex("B"),
+                },
+                response.clone(),
+            ),
+            response
+        );
+    }
+
+    #[test]
     fn device_editor_frames_match_the_recording() {
         use crate::device_service::editor::{Reply, Request, Saved};
 
