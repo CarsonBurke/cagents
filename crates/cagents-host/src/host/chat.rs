@@ -932,7 +932,10 @@ fn changed_for_instance(
         }
         if matches!(
             update,
-            Update::Activity { .. } | Update::ConversationNameChanged | Update::FailureChanged
+            Update::Activity { .. }
+                | Update::ConversationNameChanged
+                | Update::FailureChanged
+                | Update::Ready
         ) {
             host.watchers().mobile_sessions_changed();
         }

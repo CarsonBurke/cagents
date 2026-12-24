@@ -1,12 +1,14 @@
 package dev.cagents.mobile.client
 
 import dev.cagents.mobile.protocol.Activity
+import dev.cagents.mobile.protocol.AgentStanding
 import dev.cagents.mobile.protocol.Session
 
 /**
  * The one state a sidebar row marks, most pressing first, as the desktop's
  * sidebar ranks them: a permission, then a plan to review, then a question,
- * then a wait no one named, then a failure, then a wait for usage, then work.
+ * then a wait no one named, then a failure, then a wait for usage, then work,
+ * then what goes on without the agent.
  */
 enum class RowState {
     Approval,
@@ -17,10 +19,13 @@ enum class RowState {
 
     /** A usage limit stopped it, which passes by itself, as the desktop's Work page tells it from a failure. */
     Limited,
-    Working;
+    Working,
+
+    /** It does nothing itself while something it left running goes on. */
+    Background;
 
     /** Whether it needs the person: a request to answer, or a failure. */
-    val needsYou: Boolean get() = this != Limited && this != Working
+    val needsYou: Boolean get() = this < Limited
 }
 
 /**
@@ -76,8 +81,9 @@ data class RowMark(
 
         /** What [session] alone would mark its row with. */
         fun stateOf(session: Session, dismissed: Set<String> = emptySet()): RowState? {
-            val failed = AttentionInbox.problemKey(session)?.let { it !in dismissed } == true &&
-                AttentionInbox.quietKey(session.id) !in dismissed
+            val problem = AttentionInbox.problemKey(session)
+            val cleared = AttentionInbox.quietKey(session.id) in dismissed || (problem != null && problem in dismissed)
+            val failed = !cleared && (problem != null || session.wentWrong)
             return when {
                 session.exited -> RowState.Failed.takeIf { failed }
                 session.activity == Activity.Waiting -> when (AttentionInbox.askOf(session)) {
@@ -86,7 +92,10 @@ data class RowMark(
                     Ask.Question -> RowState.Question
                     else -> RowState.Waiting
                 }
-                session.activity == Activity.Working -> RowState.Working
+                // Its subagents may go on.
+                session.standing == AgentStanding.Limited && !cleared -> RowState.Limited
+                inBackground(session.activity, session.standing, session.background) && !(failed && session.activity != Activity.Working) -> RowState.Background
+                session.atWork -> RowState.Working
                 failed -> if (session.limit != null) RowState.Limited else RowState.Failed
                 else -> null
             }

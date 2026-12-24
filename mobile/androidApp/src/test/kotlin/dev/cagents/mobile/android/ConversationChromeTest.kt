@@ -15,6 +15,7 @@ import dev.cagents.mobile.android.ui.planProgress
 import dev.cagents.mobile.android.ui.subagentsLabel
 import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.protocol.Activity
+import dev.cagents.mobile.protocol.AgentStanding
 import dev.cagents.mobile.protocol.Catalog
 import dev.cagents.mobile.protocol.ConversationState
 import dev.cagents.mobile.protocol.ModelChoice
@@ -94,6 +95,32 @@ class ConversationChromeTest {
             assertEquals("Working", heading.status)
             assertFalse(heading.limited)
         }
+    }
+
+    @Test
+    fun aLimitIsSaidOverTheSubagentsThatGoOn() {
+        val listed = Session("s", provider = "claude", title = "Find the flaky test", activity = Activity.Working, standing = AgentStanding.Limited)
+        val view = ConversationView.of(RemoteState(sessions = listOf(listed)), "desk", "s")
+        val limit = "Out of usage until 18:00"
+        for (heading in listOf(
+            SessionHeading.of(listed, worktree = null, limit = limit),
+            SessionHeading.of(view, ConversationState(activity = Activity.Working, busy = true), worktree = null, limit = limit, listed = AgentStanding.Limited),
+        )) {
+            assertEquals(limit, heading.status)
+            assertTrue(heading.limited)
+        }
+    }
+
+    @Test
+    fun aConversationSaysThatItStartsStopsOrLeftSomethingRunning() {
+        val view = ConversationView.of(RemoteState(sessions = listOf(Session("s", provider = "claude"))), "desk", "s")
+        fun status(state: ConversationState) = SessionHeading.of(view, state, worktree = null)
+        assertEquals("Starting", status(ConversationState(activity = Activity.Idle, standing = AgentStanding.Starting)).status)
+        assertEquals("Stopping", status(ConversationState(activity = Activity.Working, busy = true, standing = AgentStanding.Stopping)).status)
+        val left = status(ConversationState(activity = Activity.Idle, standing = AgentStanding.LeftRunning, background = "Running a dev server"))
+        assertEquals("Running a dev server", left.status)
+        assertTrue(left.background)
+        assertEquals("Idle", status(ConversationState(activity = Activity.Idle)).status)
     }
 
     @Test

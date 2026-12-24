@@ -45,7 +45,11 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.cagents.mobile.client.atWork
+import dev.cagents.mobile.client.inBackground
+import dev.cagents.mobile.client.standingText
 import dev.cagents.mobile.protocol.Activity
+import dev.cagents.mobile.protocol.AgentStanding
 import dev.cagents.mobile.protocol.Catalog
 import dev.cagents.mobile.protocol.ConversationState
 import dev.cagents.mobile.protocol.PlanStatus
@@ -76,17 +80,38 @@ internal data class SessionHeading(
     val failed: Boolean = false,
     /** A usage limit stopped it, which passes by itself: it hasn't failed. */
     val limited: Boolean = false,
+    /** It does nothing itself while something it left running goes on. */
+    val background: Boolean = false,
 ) {
     companion object {
         /**
          * A conversation's heading from what its watch says, which knows more
          * than the list. [limit] is what stopped it when a usage limit did, as
          * [limitHeadline][dev.cagents.mobile.client.limitHeadline] says it.
+         * [listed] is what the list says of it, which knows what the
+         * conversation doesn't show.
          */
-        fun of(view: ConversationView, state: ConversationState, worktree: String?, failed: Boolean = false, limit: String? = null, catalog: Catalog = Catalog()): SessionHeading {
+        fun of(
+            view: ConversationView,
+            state: ConversationState,
+            worktree: String?,
+            failed: Boolean = false,
+            limit: String? = null,
+            catalog: Catalog = Catalog(),
+            listed: AgentStanding? = null,
+        ): SessionHeading {
             val provider = view.provider
             val stopped = state.activity == Activity.Idle && !state.exited
-            val said = stoppedStatus(failed, limit).takeIf { stopped }
+            // Only its subagents go on.
+            val limited = limit != null && (stopped || listed == AgentStanding.Limited && state.activity == Activity.Working && !state.exited)
+            val said = when {
+                state.exited || state.activity == Activity.Waiting -> null
+                limited -> limit
+                stopped && failed -> wentWrong(listed)
+                state.busy && listed == AgentStanding.Stopping -> standingText(listed, null)
+                state.activity == Activity.Unknown && listed == AgentStanding.NotConnected -> standingText(listed, null)
+                else -> standingText(state.standing, state.background)
+            }
             return SessionHeading(
                 title = state.title ?: view.listedName?.text ?: "Chat",
                 provider = provider,
@@ -102,16 +127,17 @@ internal data class SessionHeading(
                     view.providerBeside(state.title).takeUnless { hasProviderMark(provider) },
                 ),
                 worktree = worktree,
-                failed = stopped && failed,
-                limited = stopped && limit != null,
+                failed = stopped && failed && !limited,
+                limited = limited,
+                background = !state.exited && inBackground(state.activity, state.standing, state.background),
             )
         }
 
         /** A session's heading from the list alone, as for a terminal, or a conversation still loading. */
         fun of(session: Session, worktree: String?, kind: String? = null, failed: Boolean = false, limit: String? = null): SessionHeading {
             val name = sessionName(session)
-            val stopped = session.activity != Activity.Working
-            val said = stoppedStatus(failed, limit).takeIf { stopped && !session.exited }
+            val stopped = !session.atWork
+            val said = (limit ?: wentWrong(session.standing).takeIf { failed }).takeIf { stopped && !session.exited }
             return SessionHeading(
                 title = name.text,
                 provider = session.provider,
@@ -127,10 +153,15 @@ internal data class SessionHeading(
                 worktree = worktree,
                 failed = stopped && failed,
                 limited = stopped && limit != null,
+                background = !session.exited && session.activity != Activity.Waiting && inBackground(session.activity, session.standing, session.background),
             )
         }
 
-        private fun stoppedStatus(failed: Boolean, limit: String?): String? = limit ?: "Failed".takeIf { failed }
+        /** How it went wrong, as the computer says it. */
+        private fun wentWrong(standing: AgentStanding?): String = when (standing) {
+            AgentStanding.Crashed, AgentStanding.CutOff -> standingText(standing, null)
+            else -> null
+        } ?: "Failed"
     }
 }
 
@@ -281,6 +312,8 @@ private fun StatusMark(heading: SessionHeading) {
         Icon(DesktopMark.Error, null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.error)
     } else if (heading.limited) {
         Icon(DesktopMark.UsageLimit, null, Modifier.size(14.dp), tint = LocalStatusColors.current.attention)
+    } else if (heading.background) {
+        Icon(DesktopMark.Background, null, Modifier.size(14.dp), tint = LocalStatusColors.current.working)
     } else {
         ActivityMark(heading.activity, heading.exited, Modifier.size(14.dp))
     }

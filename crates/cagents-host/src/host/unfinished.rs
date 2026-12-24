@@ -1018,6 +1018,7 @@ impl Handle {
             && self.change(|record| record.settle(&sessions))
         {
             host.watchers().notifications_changed();
+            host.watchers().mobile_sessions_changed();
         }
         self.reply(host)
     }
@@ -1026,6 +1027,7 @@ impl Handle {
     pub(super) fn settle(&self, host: &SharedHost, seen: &[Seen]) -> Reply {
         if self.change(|record| record.settle_seen(seen)) {
             host.watchers().notifications_changed();
+            host.watchers().mobile_sessions_changed();
         }
         self.reply(host)
     }
@@ -1124,6 +1126,7 @@ pub(super) fn failed(host: &HostLock, session: &Session) {
         && unfinished.failed(session)
     {
         host.watchers().notifications_changed();
+        host.watchers().mobile_sessions_changed();
     }
 }
 
@@ -1134,6 +1137,7 @@ pub(super) fn turn_started(host: &HostLock, id: TerminalId, turn: u64) {
         && unfinished.turn_started(id, turn)
     {
         host.watchers().notifications_changed();
+        host.watchers().mobile_sessions_changed();
     }
 }
 
@@ -1260,6 +1264,9 @@ pub(super) fn stopping(
     let stopping = chat
         .zip(unfinished.as_ref())
         .filter(|(chat, unfinished)| unfinished.stop(*chat, handle.turn_generation()));
+    if stopping.is_some() {
+        host.watchers().mobile_sessions_changed();
+    }
     if let Some(chat) = chat {
         ask_agent_to_stop(host, chat, true);
     }
@@ -1267,6 +1274,7 @@ pub(super) fn stopping(
     if matches!(interrupted, Err(Rejection::Refused(_))) {
         if let Some((chat, unfinished)) = stopping {
             unfinished.not_stopping(chat);
+            host.watchers().mobile_sessions_changed();
         }
         if let Some(chat) = chat {
             ask_agent_to_stop(host, chat, false);

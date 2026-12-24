@@ -88,6 +88,7 @@ import dev.cagents.mobile.client.WorkReading
 import dev.cagents.mobile.client.WorkStep
 import dev.cagents.mobile.client.WorkSteps
 import dev.cagents.mobile.client.allowToMerge
+import dev.cagents.mobile.client.atWork
 import dev.cagents.mobile.client.committedCount
 import dev.cagents.mobile.client.everyFile
 import dev.cagents.mobile.client.pairAgainToPublish
@@ -289,7 +290,7 @@ fun WorkItemScreen(
     if (publishes) {
         StepSheet(
             id, model, steps,
-            working = remember(sessions) { sessions.any { RowMark.stateOf(it, agents?.dismissed.orEmpty()) == RowState.Working } },
+            working = remember(sessions) { sessions.any { RowMark.stateOf(it, agents?.dismissed.orEmpty()).let { state -> state == RowState.Working || state == RowState.Background && it.atWork } } },
             live = link.live,
         )
     }
