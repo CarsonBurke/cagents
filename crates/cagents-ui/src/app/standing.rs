@@ -38,9 +38,14 @@ impl Cagents {
                 let starting = !lost && (opening || self.chat_start_pending(card.id));
                 let connected = matches!(runtime, Some(CardRuntime::Chat(runtime))
                     if runtime.is_connected_live());
+                // Only a chat on screen has a current snapshot: another's may
+                // tell of a stop that is long over.
+                let stopping = matches!(runtime, Some(CardRuntime::Chat(runtime))
+                    if runtime.is_hydrated_live() && runtime.latest_snapshot().stopping());
                 (
                     session.launch.provider,
                     Evidence {
+                        stopping,
                         starting,
                         ended,
                         out_of_reach: lost || known.activity.is_none() && !ended && !connected,
