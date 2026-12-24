@@ -445,7 +445,8 @@ fn without_generated<'a>(root: &Path, listing: &'a [u8]) -> Vec<&'a [u8]> {
 }
 
 /// Whether the `.gitignore` in `directory` ignores everything there and says
-/// nothing else, as tools write it.
+/// nothing else, as tools write it. Reads a line as Git does, which takes one
+/// carriage return and then spaces off its end, but no tab.
 fn ignores_all(directory: &Path) -> bool {
     /// More than a comment and the one pattern.
     const LONGEST: u64 = 4096;
@@ -459,7 +460,13 @@ fn ignores_all(directory: &Path) -> bool {
     std::fs::read(file).is_ok_and(|content| {
         let mut patterns = content
             .split(|byte| *byte == b'\n')
-            .map(<[u8]>::trim_ascii_end)
+            .map(|line| {
+                let mut line = line.strip_suffix(b"\r").unwrap_or(line);
+                while let Some(rest) = line.strip_suffix(b" ") {
+                    line = rest;
+                }
+                line
+            })
             .filter(|line| !line.is_empty() && !line.starts_with(b"#"));
         patterns.next() == Some(b"*") && patterns.next().is_none()
     })

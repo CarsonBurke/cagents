@@ -460,6 +460,37 @@ fn an_ignored_file_nothing_makes_again_is_always_named() {
     let found = made(&fixture);
     assert!(found.contains(&"private/".to_owned()), "{found:?}");
     assert!(found.contains(&".venv/.gitignore".to_owned()), "{found:?}");
+
+    // One whose own list, for the tab, isn't the one tools write.
+    let fixture = with_tracked(&[(".gitignore", ".env\n.gitignore\n")]);
+    write(&fixture.worktree, "build/.gitignore", "*\t\n");
+    write(&fixture.worktree, "build/.env", "mine");
+    let found = made(&fixture);
+    assert!(found.contains(&"build/.env".to_owned()), "{found:?}");
+}
+
+#[cfg(target_os = "linux")] // APFS refuses names that aren't text.
+#[test]
+fn folders_whose_names_only_look_alike_are_told_apart() {
+    let fixture = with_tracked(&[("readme", "tracked")]);
+    let root = &fixture.worktree;
+    let exclude = git(
+        root,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "info/exclude",
+        ],
+    );
+    std::fs::create_dir_all(Path::new(&exclude).parent().unwrap()).unwrap();
+    std::fs::write(&exclude, b"build/\npriv\xff/\n").unwrap();
+    for (folder, file) in [(&b"priv\xff"[..], "plan"), (b"priv\xfe/build", "output")] {
+        let folder = root.join(OsStr::from_bytes(folder));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(file), "x").unwrap();
+    }
+    assert!(made(&fixture).contains(&"priv\u{fffd}/".to_owned()));
 }
 
 #[test]
