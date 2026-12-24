@@ -780,19 +780,18 @@ async fn typed_completion_is_deferred_against_the_version_and_caret() {
     manager.shutdown();
 }
 
-/// An agent puts a line into a file no document holds open, so the server
-/// offers a fix for the version before. It is told, asked again, and the fix
-/// lands where it belongs.
+/// An agent puts a line into a file no document holds open, and the server
+/// answers from the version before for as long as it isn't shown the file: it
+/// is told of the change and gets round to it later. The fix, one of two with
+/// the same name, lands where it belongs.
 #[tokio::test]
 async fn a_fix_that_reaches_a_file_the_server_has_not_read_lands_in_the_right_place() {
     use crate::lsp::test_support::{
         handle_of, incremental_capabilities, install_fake, next_matching, rust_language,
         rust_manager, workspace,
     };
-    use crate::repository_widget::{
-        RepositoryView,
-        test_support::{finish, isolated_test},
-    };
+    use crate::model::RepositoryView;
+    use crate::repository_widget::test_support::{finish, isolated_test};
     use serde_json::json;
     use std::sync::atomic::{AtomicU32, Ordering};
     if isolated_test(
@@ -821,22 +820,30 @@ async fn a_fix_that_reaches_a_file_the_server_has_not_read_lands_in_the_right_pl
     let mut manager = rust_manager();
     let slot = install_fake(&mut manager, incremental_capabilities(), move |incoming| {
         let result = match incoming.method.as_str() {
-            "workspace/didChangeWatchedFiles" => {
-                line.store(1, Ordering::SeqCst);
+            "textDocument/didOpen" if incoming.params["textDocument"]["uri"] == *target => {
+                let text = incoming.params["textDocument"]["text"].as_str().unwrap();
+                let at = text.lines().position(|line| line == "main();").unwrap();
+                line.store(at.try_into().unwrap(), Ordering::SeqCst);
                 return Vec::new();
             }
-            "textDocument/codeAction" => {
-                json!([{ "title": "Call start", "kind": "quickfix", "data": 1 }])
+            "textDocument/didClose" => {
+                line.store(0, Ordering::SeqCst);
+                return Vec::new();
             }
+            "textDocument/codeAction" => json!([
+                { "title": "Call start", "kind": "quickfix", "data": "stop" },
+                { "title": "Call start", "kind": "refactor", "data": "start" },
+            ]),
             "codeAction/resolve" => {
                 let line = line.load(Ordering::SeqCst);
                 let mut action = incoming.params.clone();
+                let name = action["data"].clone();
                 action["edit"] = json!({ "changes": { target.as_str(): [{
                     "range": {
                         "start": { "line": line, "character": 0 },
                         "end": { "line": line, "character": 4 },
                     },
-                    "newText": "start",
+                    "newText": name,
                 }] } });
                 action
             }
@@ -906,15 +913,19 @@ async fn a_fix_that_reaches_a_file_the_server_has_not_read_lands_in_the_right_pl
         for intent in runtime.take_lsp_intents() {
             match intent {
                 LspIntent::FilesChanged(paths) => manager.files_changed(&paths),
-                LspIntent::ConfirmRefactor(purpose) => {
-                    attachment.confirm_refactor(&mut manager, &mut runtime, purpose);
+                LspIntent::ConfirmRefactor { purpose, files } => {
+                    attachment.confirm_refactor(&mut manager, &mut runtime, purpose, &files);
                 }
                 _ => {}
             }
         }
     }
-    // For the version before, for the one it was told of, and the same again.
+    // For the version before, for the one it was shown, and the same again.
     assert_eq!(answers, 3);
     assert_eq!(handle.entries("textDocument/codeAction").len(), 3);
+    // Shown twice, and closed after each answer.
+    let closed = handle.wait_for_count("textDocument/didClose", 2).await;
+    assert_eq!(closed.len(), 2);
+    assert_eq!(handle.entries("textDocument/didOpen").len(), 3);
     manager.shutdown();
 }

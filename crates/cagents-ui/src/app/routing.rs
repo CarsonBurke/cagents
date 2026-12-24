@@ -547,6 +547,18 @@ pub(super) fn command_answers_save_refusal(message: &Message) -> bool {
     )
 }
 
+/// Whether a message is the person going to another pane. A save holds that
+/// off too briefly to notice, but a change to many files may not.
+pub(super) fn moves_focus(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::FocusCard(_)
+            | Message::ShowBeside { .. }
+            | Message::PaneWidgetFocused(_)
+            | Message::FocusAdjacent(_)
+    )
+}
+
 /// A shared model update, alone or in a run.
 pub(super) fn observes_workspace_model(message: &Message) -> bool {
     matches!(

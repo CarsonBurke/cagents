@@ -1331,11 +1331,27 @@ enum SessionCommand {
     Cancel {
         request: LspRequestId,
     },
+    /// Opens files no buffer holds, for what `doc` asks next: a server takes
+    /// an open document's text before the requests that follow it.
+    Show {
+        doc: LspDocumentId,
+        files: Vec<ShownFile>,
+    },
+    /// Closes what `doc` was shown.
+    Hide {
+        doc: LspDocumentId,
+    },
     /// Files written on disk that no open document announces.
     FilesChanged {
         uris: Vec<Url>,
     },
     Shutdown,
+}
+
+struct ShownFile {
+    uri: Arc<Url>,
+    language_id: String,
+    text: Arc<str>,
 }
 
 struct PendingChange {
@@ -1961,6 +1977,7 @@ async fn run_session(context: SessionContext, mut commands: commands::Receiver) 
         sync,
         next_wire_id,
         open: HashMap::new(),
+        shown: HashMap::new(),
         bindings: HashMap::new(),
         pending: HashMap::new(),
         in_flight: HashMap::new(),
@@ -2114,12 +2131,20 @@ async fn await_stderr(drain: Option<tokio::task::JoinHandle<()>>) {
     }
 }
 
+/// The version a file no buffer holds is shown under.
+const SHOWN_VERSION: i32 = -1;
+/// How much text a server is shown at once, well within what may wait to be
+/// sent to it.
+const MAX_SHOWN_BYTES: usize = 16 * 1024 * 1024;
+
 struct SessionState {
     server: ServerSocket,
     sync: SyncSupport,
     next_wire_id: i32,
     /// Refcount per open URI, so two tabs on one file produce one `didOpen`.
     open: HashMap<Arc<Url>, usize>,
+    /// The files shown for a document's sake, each counted in `open`.
+    shown: HashMap<LspDocumentId, Vec<Arc<Url>>>,
     /// Documents bound to each URI, so closing one tab cancels only its own
     /// requests.
     bindings: HashMap<Arc<Url>, Vec<LspDocumentId>>,
@@ -2233,31 +2258,17 @@ impl SessionState {
                 {
                     bound.remove(index);
                 }
-                let remaining = match self.open.get_mut(&uri) {
-                    Some(count) => {
-                        *count = count.saturating_sub(1);
-                        *count
-                    }
-                    None => 0,
-                };
-                if remaining > 0 {
-                    // The file is still open in another tab, so its debounced
-                    // edits must still be delivered.
-                    return;
-                }
-                self.open.remove(&uri);
-                self.bindings.remove(&uri);
-                self.pending.remove(&uri);
+                self.release(&uri);
+                self.hide(doc);
+            }
+            SessionCommand::Show { doc, files } => {
+                self.hide(doc);
                 if self.sync.open_close {
-                    let _ = self.server.notify::<notification::DidCloseTextDocument>(
-                        lsp_types::DidCloseTextDocumentParams {
-                            text_document: lsp_types::TextDocumentIdentifier {
-                                uri: (*uri).clone(),
-                            },
-                        },
-                    );
+                    let shown = files.into_iter().map(|file| self.show(file)).collect();
+                    self.shown.insert(doc, shown);
                 }
             }
+            SessionCommand::Hide { doc } => self.hide(doc),
             SessionCommand::Request(request) => self.dispatch(request, context, done).await,
             SessionCommand::Cancel { request } => {
                 if let Some(slot) = self.by_request.remove(&request)
@@ -2288,6 +2299,58 @@ impl SessionState {
                 );
             }
             SessionCommand::Shutdown => {}
+        }
+    }
+
+    fn show(&mut self, file: ShownFile) -> Arc<Url> {
+        let count = self.open.entry(Arc::clone(&file.uri)).or_insert(0);
+        *count += 1;
+        if *count == 1 {
+            let _ = self.server.notify::<notification::DidOpenTextDocument>(
+                lsp_types::DidOpenTextDocumentParams {
+                    text_document: lsp_types::TextDocumentItem {
+                        uri: (*file.uri).clone(),
+                        language_id: file.language_id,
+                        // Below any a buffer opening it meanwhile goes on with.
+                        version: SHOWN_VERSION,
+                        text: file.text.to_string(),
+                    },
+                },
+            );
+        } else {
+            // A buffer has it open with this text, which may still be waiting
+            // to be sent.
+            self.flush_changes(&file.uri);
+        }
+        file.uri
+    }
+
+    fn hide(&mut self, doc: LspDocumentId) {
+        for uri in self.shown.remove(&doc).unwrap_or_default() {
+            self.release(&uri);
+        }
+    }
+
+    /// Lets go of one use of `uri`, and closes it with the last. Until then
+    /// its debounced edits must still be delivered.
+    fn release(&mut self, uri: &Arc<Url>) {
+        if let Some(count) = self.open.get_mut(uri)
+            && *count > 1
+        {
+            *count -= 1;
+            return;
+        }
+        self.open.remove(uri);
+        self.bindings.remove(uri);
+        self.pending.remove(uri);
+        if self.sync.open_close {
+            let _ = self.server.notify::<notification::DidCloseTextDocument>(
+                lsp_types::DidCloseTextDocumentParams {
+                    text_document: lsp_types::TextDocumentIdentifier {
+                        uri: (**uri).clone(),
+                    },
+                },
+            );
         }
     }
 
@@ -3727,6 +3790,65 @@ impl LspManager {
             let _ = session
                 .commands
                 .send(SessionCommand::FilesChanged { uris: uris.clone() });
+        }
+    }
+
+    /// Shows `doc`'s server how `files` read, as documents it has open until
+    /// [`Self::hide_files`], so that what `doc` asks next is answered for that
+    /// text. Refuses if a buffer has one of them open with other text.
+    pub fn show_files(&self, doc: LspDocumentId, files: &[LspFileText]) -> Result<(), LspError> {
+        let reference = self
+            .documents
+            .get(&doc)
+            .ok_or(LspError::UnknownDocument(doc.0))?;
+        let session = self
+            .sessions
+            .get(&reference.session)
+            .ok_or(LspError::NoServer)?;
+        if files.iter().map(|file| file.text.len()).sum::<usize>() > MAX_SHOWN_BYTES {
+            return Err(LspError::TooMuchText);
+        }
+        let files = files
+            .iter()
+            .map(|file| {
+                let name = || {
+                    let path = &file.path;
+                    let path = path.strip_prefix(&reference.worktree).unwrap_or(path);
+                    path.display().to_string()
+                };
+                let uri = Url::from_file_path(&file.path)
+                    .map_err(|()| LspError::UnrepresentablePath(name()))?;
+                if self
+                    .snapshots
+                    .latest(&uri)
+                    .is_some_and(|open| **open.full_text() != *file.text)
+                {
+                    return Err(LspError::OpenElsewhere(name()));
+                }
+                Ok(ShownFile {
+                    uri: Arc::new(uri),
+                    language_id: self
+                        .language_for(&file.path)
+                        .map_or_else(|| "plaintext".to_owned(), |language| language.language_id),
+                    text: Arc::clone(&file.text),
+                })
+            })
+            .collect::<Result<Vec<_>, LspError>>()?;
+        session
+            .commands
+            .send(SessionCommand::Show { doc, files })
+            .map_err(|reason| LspError::Protocol(reason.to_owned()))
+    }
+
+    /// Closes the files `doc`'s server was shown, which it then reads from
+    /// disk again.
+    pub fn hide_files(&self, doc: LspDocumentId) {
+        if let Some(session) = self
+            .documents
+            .get(&doc)
+            .and_then(|reference| self.sessions.get(&reference.session))
+        {
+            let _ = session.commands.send(SessionCommand::Hide { doc });
         }
     }
 

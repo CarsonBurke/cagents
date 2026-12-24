@@ -2006,7 +2006,7 @@ fn refactor_popup(card: CardId, popup: &RefactorPopup) -> Element<'_, Repository
                 .width(320),
             )
         }
-        RefactorPopup::Working(doing) => editor_popup(
+        RefactorPopup::Working { doing, .. } => editor_popup(
             crate::design::caption(doing.as_str())
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                 .width(320),

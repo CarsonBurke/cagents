@@ -299,7 +299,7 @@ impl Cagents {
                     }
                 }
                 LspIntent::FilesChanged(paths) => self.lsp_ui.manager.files_changed(&paths),
-                LspIntent::ConfirmRefactor(purpose) => {
+                LspIntent::ConfirmRefactor { purpose, files } => {
                     if let Some(state) = self.lsp_ui.contexts.get_mut(&card)
                         && let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card)
                     {
@@ -307,6 +307,7 @@ impl Cagents {
                             &mut self.lsp_ui.manager,
                             runtime,
                             purpose,
+                            &files,
                         );
                     }
                 }

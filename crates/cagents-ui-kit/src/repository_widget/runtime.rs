@@ -1540,7 +1540,7 @@ impl RepositoryRuntime {
         self.language.selected = items.iter().position(|item| item.preselect).unwrap_or(0);
         self.language.completion_epoch = CompletionEpoch::new();
         self.language.completions = items.into_iter().map(Arc::new).collect();
-        self.language.refactor = None;
+        self.language.close_refactor();
         self.language.hide_hover();
     }
 
@@ -4737,14 +4737,15 @@ impl RepositoryRuntime {
     ///
     /// A post-persist durability warning describes unresolved disk state, not
     /// merely unsaved editor contents. Discarding the buffer cannot resolve it.
+    /// While files are written for a change made here, discarding this one
+    /// would leave the others changed without it.
     pub fn can_abandon_unsaved_changes(&self) -> bool {
         !self.has_editor_recovery()
+            && !self.is_saving()
             && matches!(
                 &self.document,
                 DocumentState::Editable(document)
-                    if document.dirty
-                        && document.active_save.is_none()
-                        && document.durability_warning().is_none()
+                    if document.dirty && document.durability_warning().is_none()
             )
     }
 

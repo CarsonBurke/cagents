@@ -10,13 +10,13 @@ use std::time::Duration;
 use crate::{
     lsp::{
         LocationKind, LspCompletionItem, LspDiagnostic, LspDocumentId, LspError, LspEvent,
-        LspLanguage, LspLocation, LspManager, LspPosition, LspRequestId, LspStatus, LspTextEdit,
-        LspWorkspaceEdit, shift_diagnostics,
+        LspFileText, LspLanguage, LspLocation, LspManager, LspPosition, LspRange, LspRequestId,
+        LspStatus, LspTextEdit, LspWorkspaceEdit, shift_diagnostics,
     },
     model::CardId,
     repository_widget::{
         CompletionTarget, EditorLspAction, LspChangeText, LspIntent, RefactorAction,
-        RefactorPurpose, RepositoryAction, RepositoryRuntime,
+        RefactorPurpose, RepositoryAction, RepositoryRuntime, TakenFix,
     },
 };
 
@@ -252,12 +252,19 @@ pub struct AttachmentState {
     /// What the rename or fix in hand is about, for as long as the text
     /// stands as it was asked about.
     refactor_about: Option<RefactorAbout>,
+    /// The server was shown files for the pending step, to be closed after it.
+    files_shown: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 enum RefactorAbout {
     Symbol(LspPosition),
-    Text(LspRange, Vec<LspDiagnostic>),
+    Text {
+        range: LspRange,
+        problems: Vec<LspDiagnostic>,
+        /// The fix taken from those offered for it.
+        taken: Option<TakenFix>,
+    },
 }
 
 /// What the pending step of a rename or a fix asked the server.
@@ -354,7 +361,9 @@ impl AttachmentState {
     pub fn close_document(&mut self, manager: &mut LspManager) -> Option<LspDocumentId> {
         let document = self.document.take();
         if let Some(doc) = document {
+            // Closes the files shown for it as well.
             manager.close(doc);
+            self.files_shown = false;
         }
         self.clear_results();
         document
@@ -374,6 +383,7 @@ impl AttachmentState {
             rt.set_lsp_document(None);
             rt.set_editor_diagnostics(Vec::new());
             rt.set_editor_hover(None, None);
+            rt.close_refactor_popup();
         }
         document
     }
@@ -429,6 +439,7 @@ impl AttachmentState {
         {
             manager.cancel(request);
         }
+        self.hide_files(manager);
     }
 
     /// Drops every answer that describes text the buffer no longer holds.
@@ -505,6 +516,7 @@ impl AttachmentState {
             manager.cancel(request);
             runtime.refactor_failed(asked.failed(), &LspError::ContentModified);
         }
+        self.hide_files(manager);
         runtime.set_editor_diagnostics(self.results.diagnostics.clone());
     }
 
@@ -522,10 +534,13 @@ impl AttachmentState {
         dismiss_results: bool,
     ) {
         if let Some(rt) = runtime {
-            self.synchronize_runtime_change(manager, rt, version, edits, text);
+            // First, so that what a rename or a fix ends with is said under
+            // the editor rather than in a popup that goes with it.
             if dismiss_results {
                 rt.dismiss_editor_results();
-            } else {
+            }
+            self.synchronize_runtime_change(manager, rt, version, edits, text);
+            if !dismiss_results {
                 rt.set_editor_hover(None, None);
             }
         } else if let Some(pending) = self.synchronize_change(manager, version, edits, text) {
@@ -696,6 +711,17 @@ impl AttachmentState {
         if let Some((request, _)) = self.refactor_request.take() {
             manager.cancel(request);
         }
+        self.hide_files(manager);
+    }
+
+    /// Closes the files the server was shown, unless a step still needs them.
+    fn hide_files(&mut self, manager: &LspManager) {
+        if self.refactor_request.is_none()
+            && std::mem::take(&mut self.files_shown)
+            && let Some(doc) = self.document
+        {
+            manager.hide_files(doc);
+        }
     }
 
     /// Takes a step of renaming a symbol or taking a fix. `unsaved` names the
@@ -757,20 +783,26 @@ impl AttachmentState {
                     self.cancel_refactor(manager);
                     let request = manager.request_code_actions(doc, range, &problems);
                     self.refactor_request = Some((request, RefactorRequest::Fixes));
-                    self.refactor_about = Some(RefactorAbout::Text(range, problems));
-                    runtime.wait_for_refactor("Looking for fixes\u{2026}");
+                    self.refactor_about = Some(RefactorAbout::Text {
+                        range,
+                        problems,
+                        taken: None,
+                    });
+                    runtime.wait_for_refactor(
+                        "Looking for fixes\u{2026}",
+                        RefactorRequest::Fixes.failed(),
+                    );
                 }
                 Task::none()
             }
             RefactorAction::TakeFix { index, list } => {
                 self.reconcile_runtime_completion(manager, runtime);
                 if let Some(fix) = runtime.take_fix(index, list) {
-                    let purpose = RefactorPurpose::Fix {
-                        title: fix.title.clone(),
-                    };
-                    if self.refactor_about.is_some() {
-                        let request = manager.request_code_action_edit(doc, &fix);
+                    let purpose = fix.purpose.clone();
+                    if let Some(RefactorAbout::Text { taken, .. }) = &mut self.refactor_about {
+                        let request = manager.request_code_action_edit(doc, &fix.fix);
                         self.refactor_request = Some((request, RefactorRequest::Edit(purpose)));
+                        *taken = Some(fix);
                     } else {
                         // The file changed under the list.
                         runtime.refactor_failed(purpose.failed(), &LspError::ContentModified);
@@ -789,27 +821,45 @@ impl AttachmentState {
         manager: &mut LspManager,
         runtime: &mut RepositoryRuntime,
         purpose: RefactorPurpose,
+        files: &[LspFileText],
     ) {
-        let Some(doc) = self.document else {
-            runtime.refactor_failed(purpose.failed(), &LspError::NoServer);
-            return;
-        };
-        self.refactor_request = match (&self.refactor_about, purpose) {
-            (Some(RefactorAbout::Symbol(at)), RefactorPurpose::Rename { old, new }) => Some((
-                manager.request_rename(doc, *at, new.clone()),
-                RefactorRequest::Edit(RefactorPurpose::Rename { old, new }),
-            )),
-            (Some(RefactorAbout::Text(range, problems)), purpose @ RefactorPurpose::Fix { .. }) => {
-                Some((
-                    manager.request_code_actions(doc, *range, problems),
-                    RefactorRequest::Again(purpose),
-                ))
+        if let Err(error) = self.ask_again(manager, &purpose, files) {
+            runtime.refactor_failed(purpose.failed(), &error);
+        }
+    }
+
+    fn ask_again(
+        &mut self,
+        manager: &mut LspManager,
+        purpose: &RefactorPurpose,
+        files: &[LspFileText],
+    ) -> Result<(), LspError> {
+        let doc = self.document.ok_or(LspError::NoServer)?;
+        match (&self.refactor_about, purpose) {
+            (Some(RefactorAbout::Symbol(at)), RefactorPurpose::Rename { new, .. }) => {
+                manager.show_files(doc, files)?;
+                let request = manager.request_rename(doc, *at, new.clone());
+                self.refactor_request = Some((request, RefactorRequest::Edit(purpose.clone())));
             }
-            (_, purpose) => {
-                runtime.refactor_failed(purpose.failed(), &LspError::ContentModified);
-                None
+            (
+                Some(RefactorAbout::Text {
+                    range,
+                    problems,
+                    taken: Some(taken),
+                }),
+                RefactorPurpose::Fix { .. },
+            ) => {
+                if !taken.distinct {
+                    return Err(LspError::AmbiguousFix);
+                }
+                manager.show_files(doc, files)?;
+                let request = manager.request_code_actions(doc, *range, problems);
+                self.refactor_request = Some((request, RefactorRequest::Again(purpose.clone())));
             }
-        };
+            _ => return Err(LspError::ContentModified),
+        }
+        self.files_shown = true;
+        Ok(())
     }
 
     /// The completion request a typed `character` asks for, deferred by
@@ -1137,14 +1187,25 @@ impl AttachmentState {
                         return RuntimeEventOutcome::Ignored;
                     };
                     if let RefactorRequest::Again(purpose) = asked {
-                        let fix = items.iter().find(|item| {
-                            matches!(&purpose, RefactorPurpose::Fix { title } if *title == item.title)
-                        });
-                        if let (Some(fix), Some(doc)) = (fix, self.document) {
-                            let request = manager.request_code_action_edit(doc, fix);
-                            self.refactor_request = Some((request, RefactorRequest::Edit(purpose)));
-                        } else if let Some(rt) = runtime {
-                            rt.refactor_failed(purpose.failed(), &LspError::NothingToChange);
+                        let fix = match &self.refactor_about {
+                            Some(RefactorAbout::Text {
+                                taken: Some(taken), ..
+                            }) => taken.fix.again_in(&items),
+                            _ => Err(LspError::ContentModified),
+                        };
+                        match (fix, self.document) {
+                            (Ok(fix), Some(doc)) => {
+                                let request = manager.request_code_action_edit(doc, fix);
+                                self.refactor_request =
+                                    Some((request, RefactorRequest::Edit(purpose)));
+                            }
+                            (fix, _) => {
+                                let error = fix.err().unwrap_or(LspError::NoServer);
+                                if let Some(rt) = runtime {
+                                    rt.refactor_failed(purpose.failed(), &error);
+                                }
+                                self.hide_files(manager);
+                            }
                         }
                         return RuntimeEventOutcome::Ignored;
                     }
@@ -1158,10 +1219,11 @@ impl AttachmentState {
                     RuntimeEventOutcome::FixesListed
                 }
                 LspEvent::WorkspaceEdit { request, edit, .. } => {
-                    match self
+                    let asked = self
                         .refactor_request
-                        .take_if(|(pending, _)| *pending == request)
-                    {
+                        .take_if(|(pending, _)| *pending == request);
+                    self.hide_files(manager);
+                    match asked {
                         Some((_, RefactorRequest::Edit(purpose))) => {
                             RuntimeEventOutcome::WorkspaceEdit { edit, purpose }
                         }
@@ -1193,6 +1255,7 @@ impl AttachmentState {
                         if let Some(rt) = runtime {
                             rt.refactor_failed(asked.failed(), &error);
                         }
+                        self.hide_files(manager);
                         return RuntimeEventOutcome::Ignored;
                     }
                     // Correlated by request identity first: a failure of a

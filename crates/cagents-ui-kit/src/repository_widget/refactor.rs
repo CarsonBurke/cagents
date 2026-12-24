@@ -5,7 +5,9 @@
 use super::view::rename_focus_id;
 use super::*;
 use crate::editor::retained_save;
-use crate::lsp::{LspCodeAction, LspCoordinates, LspDiagnostic, LspError, LspWorkspaceEdit};
+use crate::lsp::{
+    LspCodeAction, LspCoordinates, LspDiagnostic, LspError, LspFileText, LspWorkspaceEdit,
+};
 
 /// A step of renaming a symbol or taking a fix.
 #[derive(Debug, Clone)]
@@ -70,29 +72,43 @@ pub(super) enum RefactorPopup {
         selected: usize,
     },
     /// The server is looking for fixes, or for what one changes.
-    Working(String),
+    Working {
+        doing: String,
+        /// What to say if nothing comes of it.
+        failed: String,
+    },
 }
 
-impl RefactorPopup {
-    /// Whether the server's answer is still wanted: closing the popup is how
-    /// the reader stops waiting for it.
-    fn waits(&self) -> bool {
-        matches!(self, Self::Naming { asked: true, .. } | Self::Working(_))
-    }
+/// A fix the reader took from the list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TakenFix {
+    pub fix: LspCodeAction,
+    pub purpose: RefactorPurpose,
+    /// Nothing else on the list reads the same, so the fix can be found again
+    /// when the server is asked again.
+    pub distinct: bool,
 }
 
 /// One file before and after a change, by its path in the worktree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileChange {
     path: PathBuf,
-    before: String,
+    before: Arc<str>,
     after: String,
 }
 
-/// The files a change reaches beyond the buffer, as they were read, and the
-/// folder they were read in, which any write is held to.
+/// The files an answer reaches beyond the buffer, as they were read.
 #[derive(Debug, Clone)]
 pub struct FilesRead {
+    texts: Arc<[LspFileText]>,
+    /// What becomes of them, or why the answer can't be followed.
+    others: Result<OtherFiles, String>,
+}
+
+/// The files a change reaches beyond the buffer, and the folder they were
+/// read in, which any write is held to.
+#[derive(Debug, Clone)]
+struct OtherFiles {
     root: Arc<crate::fs_safety::Root>,
     changes: Arc<[FileChange]>,
 }
@@ -113,7 +129,7 @@ pub(super) struct WorkspaceChange {
     /// The row that was open, whose pane says what happened.
     path: Option<PathBuf>,
     own: Option<OwnChange>,
-    others: FilesRead,
+    others: OtherFiles,
 }
 
 impl WorkspaceChange {
@@ -145,15 +161,17 @@ pub(super) enum RefactorNotice<'a> {
 /// An answer that reaches other files, on its way to being made.
 ///
 /// Agents write files no server is told about, so its places may be those of
-/// an older version. The files are read, the server is told of them and asked
-/// again, and the edits are made only once it gives the same answer twice: it
-/// then holds for the text that was read, which the writes are held to.
-struct Asking {
+/// an older version. The files are read and shown to the server as open
+/// documents, whose text it takes before the request that follows, where a
+/// notice that a file changed may be acted on any time later. The edits are
+/// made once that answer is the one the files were read for: it then holds
+/// for the text that was read, which the writes are held to.
+pub(super) struct Asking {
     ticket: u64,
     edit: LspWorkspaceEdit,
     purpose: RefactorPurpose,
     round: u8,
-    read: Option<Result<FilesRead, String>>,
+    read: Option<Result<OtherFiles, String>>,
 }
 
 /// How many different answers are followed before the reader is told that
@@ -176,7 +194,6 @@ struct Running {
 pub(super) struct Refactors {
     said: Option<Said>,
     done: Option<Done>,
-    asking: Option<Asking>,
     running: Option<Running>,
     next_ticket: u64,
 }
@@ -198,8 +215,31 @@ impl RepositoryRuntime {
 
     /// Whether files are being written for a change made here, which ends
     /// like a save: until then the pane, its file and the window stay.
-    pub(super) const fn refactor_running(&self) -> bool {
+    pub const fn refactor_running(&self) -> bool {
         self.refactors.running.is_some()
+    }
+
+    /// Stands as if a rename's files were being written, in `root`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn write_files_for_test(&mut self, root: &Path) {
+        self.refactors.running = Some(Running {
+            ticket: 0,
+            change: WorkspaceChange {
+                purpose: RefactorPurpose::Rename {
+                    old: "old".into(),
+                    new: "new".into(),
+                },
+                path: None,
+                own: None,
+                others: OtherFiles {
+                    root: Arc::new(crate::editor::open_read_root(root).unwrap()),
+                    changes: Arc::default(),
+                },
+            },
+            back: false,
+            put: false,
+            save_asked: false,
+        });
     }
 
     /// Notes a save asked for while files are being written for a change
@@ -305,6 +345,8 @@ impl RepositoryRuntime {
             *new = value;
             *asked = false;
             *problem = None;
+            // The answer on its way is about the name before.
+            self.language.asking = None;
         }
     }
 
@@ -329,7 +371,7 @@ impl RepositoryRuntime {
         *asked = true;
         *problem = None;
         let request = (at, old.clone(), wanted.to_owned());
-        self.refactors.asking = None;
+        self.language.asking = None;
         Some(request)
     }
 
@@ -406,12 +448,36 @@ impl RepositoryRuntime {
 
     /// Shows that the server is at work, until it answers or the reader
     /// closes it.
-    pub fn wait_for_refactor(&mut self, doing: impl Into<String>) {
-        self.language.refactor = Some(RefactorPopup::Working(doing.into()));
+    pub fn wait_for_refactor(&mut self, doing: impl Into<String>, failed: impl Into<String>) {
+        self.language.refactor = Some(RefactorPopup::Working {
+            doing: doing.into(),
+            failed: failed.into(),
+        });
+    }
+
+    /// What to say if the name being typed, or what the server is working on,
+    /// has to be given up.
+    pub(super) fn refactor_heading(&self) -> Option<String> {
+        match self.language.refactor.as_ref()? {
+            RefactorPopup::Naming { old, new, .. } => Some(
+                RefactorPurpose::Rename {
+                    old: old.clone(),
+                    new: new.clone(),
+                }
+                .failed(),
+            ),
+            RefactorPopup::Working { failed, .. } => Some(failed.clone()),
+            RefactorPopup::Fixes { .. } => None,
+        }
+    }
+
+    /// Closes the rename field or the fixes when their document goes away.
+    pub fn close_refactor_popup(&mut self) {
+        self.language.close_refactor();
     }
 
     pub fn show_fixes(&mut self, items: Vec<LspCodeAction>) {
-        self.language.refactor = None;
+        self.language.close_refactor();
         if items.is_empty() {
             self.say_refactor(
                 "No fixes here",
@@ -447,7 +513,7 @@ impl RepositoryRuntime {
     }
 
     /// Takes the fix chosen from `list`, if that list is still on screen.
-    pub fn take_fix(&mut self, index: usize, list: CompletionEpoch) -> Option<LspCodeAction> {
+    pub fn take_fix(&mut self, index: usize, list: CompletionEpoch) -> Option<TakenFix> {
         let Some(RefactorPopup::Fixes {
             list: shown, items, ..
         }) = &self.language.refactor
@@ -457,22 +523,38 @@ impl RepositoryRuntime {
         if *shown != list {
             return None;
         }
-        let item = items.get(index)?.clone();
-        self.refactors.asking = None;
-        self.wait_for_refactor(format!("Applying \u{201c}{}\u{201d}\u{2026}", item.title));
-        Some(item)
+        let fix = items.get(index)?.clone();
+        let distinct = fix.again_in(items).is_ok();
+        let purpose = RefactorPurpose::Fix {
+            title: fix.title.clone(),
+        };
+        self.language.asking = None;
+        self.wait_for_refactor(
+            format!("Applying \u{201c}{}\u{201d}\u{2026}", fix.title),
+            purpose.failed(),
+        );
+        Some(TakenFix {
+            fix,
+            purpose,
+            distinct,
+        })
     }
 
     /// Says why the server didn't do as asked, in the field where the reader
     /// is still typing a name and under the editor otherwise.
     pub fn refactor_failed(&mut self, heading: String, error: &LspError) {
-        self.refactors.asking = None;
-        if matches!(self.language.refactor, Some(RefactorPopup::Working(_))) {
+        self.language.asking = None;
+        if matches!(self.language.refactor, Some(RefactorPopup::Working { .. })) {
             self.language.refactor = None;
         }
         let detail = match error {
-            // Typed over, or closed: nobody is waiting for this.
-            LspError::Cancelled | LspError::UnknownDocument(_) => return,
+            // The reader's own cancelling never gets here: the server gave up.
+            LspError::Cancelled => {
+                "The language server stopped working on this. Try again.".to_owned()
+            }
+            LspError::UnknownDocument(_) => {
+                "The language server isn't ready for this file yet. Try again.".to_owned()
+            }
             LspError::ContentModified | LspError::StaleVersion { .. } => {
                 "The text changed while the language server was working. Try again.".to_owned()
             }
@@ -509,7 +591,7 @@ impl RepositoryRuntime {
             );
         }
         let asking = self
-            .refactors
+            .language
             .asking
             .take()
             .filter(|asking| asking.purpose == purpose && asking.read.is_some());
@@ -592,7 +674,7 @@ impl RepositoryRuntime {
         Ok((before != after).then(|| OwnChange {
             change: FileChange {
                 path: document.source.clone(),
-                before,
+                before: before.into(),
                 after,
             },
             save: !document.dirty,
@@ -616,7 +698,7 @@ impl RepositoryRuntime {
             .filter(|file| file.coordinates != LspCoordinates::Scalar)
             .cloned()
             .collect();
-        self.refactors.asking = Some(Asking {
+        self.language.asking = Some(Asking {
             ticket,
             edit,
             purpose: purpose.clone(),
@@ -624,39 +706,28 @@ impl RepositoryRuntime {
             read: None,
         });
         cosmic::task::future(async move {
-            let result = tokio::task::spawn_blocking(move || {
+            let read = tokio::task::spawn_blocking(move || {
                 read_changes(&worktree, &source, others, &purpose)
             })
             .await
-            .unwrap_or_else(|error| Err(error.to_string()));
-            RepositoryAction::WorkspaceEditRead {
-                card,
-                ticket,
-                result,
-            }
+            .unwrap_or_else(|error| FilesRead {
+                texts: Arc::default(),
+                others: Err(error.to_string()),
+            });
+            RepositoryAction::WorkspaceEditRead { card, ticket, read }
         })
     }
 
-    /// The files were read: has the server told of them and asked again.
-    pub(super) fn workspace_edit_read(&mut self, ticket: u64, result: Result<FilesRead, String>) {
-        let waits = self
-            .language
-            .refactor
-            .as_ref()
-            .is_some_and(RefactorPopup::waits);
+    /// The files were read: has the server shown them and asked again.
+    pub(super) fn workspace_edit_read(&mut self, ticket: u64, read: FilesRead) {
         let Some(asking) = self
-            .refactors
+            .language
             .asking
             .as_mut()
             .filter(|asking| asking.ticket == ticket)
         else {
             return;
         };
-        if !waits {
-            // The reader closed it, or went on with something else.
-            self.refactors.asking = None;
-            return;
-        }
         let paths = asking
             .edit
             .files
@@ -664,10 +735,13 @@ impl RepositoryRuntime {
             .filter(|file| file.coordinates != LspCoordinates::Scalar)
             .map(|file| file.path.clone())
             .collect();
-        asking.read = Some(result);
+        asking.read = Some(read.others);
         let purpose = asking.purpose.clone();
         self.lsp_intents.push(LspIntent::FilesChanged(paths));
-        self.lsp_intents.push(LspIntent::ConfirmRefactor(purpose));
+        self.lsp_intents.push(LspIntent::ConfirmRefactor {
+            purpose,
+            files: read.texts,
+        });
     }
 
     /// Makes a confirmed change: in the buffer now, and in `others` by a
@@ -677,7 +751,7 @@ impl RepositoryRuntime {
         card: CardId,
         edit: LspWorkspaceEdit,
         purpose: RefactorPurpose,
-        others: FilesRead,
+        others: OtherFiles,
         unsaved: Vec<PathBuf>,
     ) -> Task<RepositoryAction> {
         let own = match self.own_change(&edit) {
@@ -793,7 +867,7 @@ impl RepositoryRuntime {
             return refused(change, "These files can't be changed safely right now.");
         };
         let worktree = self.descriptor.worktree.clone();
-        let operation = match crate::operation_recovery::begin_operation(
+        let operation = match crate::operation_recovery::queue_operation(
             &window,
             worktree.clone(),
             Arc::clone(&change.others.root),
@@ -821,16 +895,20 @@ impl RepositoryRuntime {
             save_asked: false,
         });
         let written = cosmic::task::future(async move {
-            let result = tokio::task::spawn_blocking(move || {
-                operation.start();
-                let paths = writer.files.changes.iter().map(|file| &file.path);
-                let result = refuse_unsaved(&worktree, paths.chain(&own_path), &unsaved)
-                    .and_then(|()| writer.write(back));
-                operation.finish(None);
-                result
-            })
-            .await
-            .unwrap_or_else(|error| Err(error.to_string()));
+            let write = async move {
+                let operation = operation.turn().await?;
+                tokio::task::spawn_blocking(move || {
+                    operation.start();
+                    let paths = writer.files.changes.iter().map(|file| &file.path);
+                    let result = refuse_unsaved(&worktree, paths.chain(&own_path), &unsaved)
+                        .and_then(|()| writer.write(back));
+                    operation.finish(None);
+                    result
+                })
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()))
+            };
+            let result = write.await;
             RepositoryAction::WorkspaceEditWritten {
                 card,
                 ticket,
@@ -876,15 +954,24 @@ impl RepositoryRuntime {
                     own.save && self.holds(&own.change, own.change.sides(back).1)
                 });
                 if back {
+                    let mut undone = change.purpose.undone();
+                    if let Some(own) = &change.own
+                        && !self.holds(&own.change, &own.change.before)
+                    {
+                        undone.push(' ');
+                        undone.push_str(KEEPS_ITS_PART);
+                    }
                     self.say_refactor(
                         format!("Undone in {}", counted_files(change.files())),
-                        change.purpose.undone(),
+                        undone,
                     );
                 } else {
                     self.refactors.done = Some(Done {
                         change,
                         problem: None,
                     });
+                    // The reader may have undone this file's part meanwhile.
+                    self.note_refactor_stepped();
                 }
             }
             Err(mut problem) => {
@@ -892,8 +979,9 @@ impl RepositoryRuntime {
                     let (from, to) = own.change.sides(back);
                     if self.holds(&own.change, to) {
                         self.put_text(from);
-                    } else {
-                        problem.push_str(" This file was edited meanwhile and keeps its part.");
+                    } else if !self.holds(&own.change, from) {
+                        problem.push(' ');
+                        problem.push_str(KEEPS_ITS_PART);
                     }
                 }
                 if back {
@@ -975,6 +1063,8 @@ impl RefactorPurpose {
     }
 }
 
+const KEEPS_ITS_PART: &str = "This file was edited meanwhile and keeps its part.";
+
 /// An error's words as a sentence of their own.
 fn sentence(error: &str) -> String {
     let mut characters = error.chars();
@@ -988,76 +1078,110 @@ fn sentence(error: &str) -> String {
 
 /// Reads each file `files` names and works out what it becomes. Nothing is
 /// written, so an answer that can't be followed everywhere costs nothing.
+/// Every file is read even then: shown them all, the server may answer with
+/// something that can.
 fn read_changes(
     worktree: &Path,
     own: &Path,
     files: Vec<crate::lsp::LspFileEdits>,
     purpose: &RefactorPurpose,
-) -> Result<FilesRead, String> {
-    let root = crate::editor::open_read_root(worktree).map_err(|error| error.to_string())?;
+) -> FilesRead {
+    let root = match crate::editor::open_read_root(worktree) {
+        Ok(root) => root,
+        Err(error) => {
+            return FilesRead {
+                texts: Arc::default(),
+                others: Err(error.to_string()),
+            };
+        }
+    };
+    let mut texts = Vec::with_capacity(files.len());
     let mut changes: BTreeMap<PathBuf, FileChange> = BTreeMap::new();
+    let mut problem = None;
     for file in files {
-        let relative = within(worktree, &file.path)
-            .ok_or_else(|| format!("{} is outside this folder.", file.path.display()))?;
-        let name = relative.display().to_string();
-        let loaded =
-            crate::editor::load_file_at(&root, &relative, crate::editor::PdfTone::Original)
-                .map_err(|error| format!("{name}: {error}."))?;
-        let FileContent::Editable { text, .. } = loaded.content else {
-            return Err(format!("{name} isn't a text file that can be edited here."));
-        };
-        let doesnt_fit = || {
-            format!(
-                "The language server has an older version of {name}. Wait for it to catch up, or restart it, then try again."
-            )
-        };
-        let edits = crate::lsp::scalar_edits(&text, file.edits).map_err(|_| doesnt_fit())?;
-        if let RefactorPurpose::Rename { old, .. } = purpose
-            && !names_replaced(&text, &edits, old)
-        {
-            return Err(doesnt_fit());
-        }
-        let crlf = text
-            .split_once('\n')
-            .is_some_and(|(first, _)| first.ends_with('\r'));
-        let after = with_edits(&text, &edits, |_, new_text| {
-            if !new_text.contains('\n') {
-                return Cow::Borrowed(new_text);
+        let name = file.path.clone();
+        match read_change(worktree, &root, file, purpose, &mut texts) {
+            Ok(change) => {
+                // One file under two names would be written twice, the second
+                // time over what the first wrote.
+                if change.path == own || changes.insert(change.path.clone(), change).is_some() {
+                    let name = name.strip_prefix(worktree).unwrap_or(&name).display();
+                    problem.get_or_insert(format!("{name} is reached under two names."));
+                }
             }
-            let plain = new_text.replace("\r\n", "\n");
-            Cow::Owned(if crlf {
-                plain.replace('\n', "\r\n")
-            } else {
-                plain
-            })
-        })
-        .ok_or_else(doesnt_fit)?;
-        if retained_save::write_protected(&root, &loaded.source) {
-            return Err(format!("{name} is read-only."));
-        }
-        // One file under two names would be written twice, the second time
-        // over what the first wrote.
-        if loaded.source == own
-            || changes
-                .insert(
-                    loaded.source.clone(),
-                    FileChange {
-                        path: loaded.source,
-                        before: text,
-                        after,
-                    },
-                )
-                .is_some()
-        {
-            return Err(format!("{name} is reached under two names."));
+            Err(error) => {
+                problem.get_or_insert(error);
+            }
         }
     }
-    Ok(FilesRead {
-        root: Arc::new(root),
-        changes: changes
-            .into_values()
-            .filter(|change| change.before != change.after)
-            .collect(),
+    FilesRead {
+        texts: texts.into(),
+        others: match problem {
+            Some(problem) => Err(problem),
+            None => Ok(OtherFiles {
+                root: Arc::new(root),
+                changes: changes
+                    .into_values()
+                    .filter(|change| *change.before != *change.after)
+                    .collect(),
+            }),
+        },
+    }
+}
+
+fn read_change(
+    worktree: &Path,
+    root: &crate::fs_safety::Root,
+    file: crate::lsp::LspFileEdits,
+    purpose: &RefactorPurpose,
+    texts: &mut Vec<LspFileText>,
+) -> Result<FileChange, String> {
+    let relative = within(worktree, &file.path)
+        .ok_or_else(|| format!("{} is outside this folder.", file.path.display()))?;
+    let name = relative.display().to_string();
+    let loaded = crate::editor::load_file_at(root, &relative, crate::editor::PdfTone::Original)
+        .map_err(|error| format!("{name}: {error}."))?;
+    let FileContent::Editable { text, .. } = loaded.content else {
+        return Err(format!("{name} isn't a text file that can be edited here."));
+    };
+    let text: Arc<str> = text.into();
+    texts.push(LspFileText {
+        path: file.path,
+        text: Arc::clone(&text),
+    });
+    let doesnt_fit = || {
+        format!(
+            "The language server has an older version of {name}. Wait for it to catch up, or restart it, then try again."
+        )
+    };
+    let edits = crate::lsp::scalar_edits(&text, file.edits).map_err(|_| doesnt_fit())?;
+    if let RefactorPurpose::Rename { old, .. } = purpose
+        && !names_replaced(&text, &edits, old)
+    {
+        return Err(doesnt_fit());
+    }
+    let crlf = text
+        .split_once('\n')
+        .is_some_and(|(first, _)| first.ends_with('\r'));
+    let after = with_edits(&text, &edits, |_, new_text| {
+        if !new_text.contains('\n') {
+            return Cow::Borrowed(new_text);
+        }
+        let plain = new_text.replace("\r\n", "\n");
+        Cow::Owned(if crlf {
+            plain.replace('\n', "\r\n")
+        } else {
+            plain
+        })
+    })
+    .ok_or_else(doesnt_fit)?;
+    if retained_save::write_protected(root, &loaded.source) {
+        return Err(format!("{name} is read-only."));
+    }
+    Ok(FileChange {
+        path: loaded.source,
+        before: text,
+        after,
     })
 }
 
@@ -1154,7 +1278,7 @@ impl FileChange {
 /// only while it holds the text it is changed from, up to the moment it is
 /// replaced.
 struct Writer {
-    files: FilesRead,
+    files: OtherFiles,
     own: Option<OwnFile>,
     window: crate::operation_recovery::Shared,
     scope: PathBuf,

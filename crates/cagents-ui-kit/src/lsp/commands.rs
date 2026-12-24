@@ -98,6 +98,7 @@ impl SessionCommand {
         match self {
             Self::Open { text, .. } => text.byte_len(),
             Self::Save { text, .. } => text.len(),
+            Self::Show { files, .. } => files.iter().map(|file| file.text.len()).sum(),
             Self::Change {
                 full, incremental, ..
             } => {

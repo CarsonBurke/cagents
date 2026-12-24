@@ -85,6 +85,12 @@ fn done(runtime: &RepositoryRuntime) -> (String, Option<&str>) {
     }
 }
 
+fn asked_again(runtime: &mut RepositoryRuntime, about: &RefactorPurpose) -> bool {
+    runtime.take_lsp_intents().iter().any(
+        |intent| matches!(intent, LspIntent::ConfirmRefactor { purpose, .. } if purpose == about),
+    )
+}
+
 /// Hands over the server's `edit`, whose files are read, and says whether the
 /// server is to be asked again.
 async fn answer(
@@ -95,9 +101,7 @@ async fn answer(
 ) -> bool {
     let task = runtime.apply_workspace_edit(card, edit, purpose.clone(), Vec::new());
     drop(finish(runtime, task).await);
-    runtime
-        .take_lsp_intents()
-        .contains(&LspIntent::ConfirmRefactor(purpose))
+    asked_again(runtime, &purpose)
 }
 
 /// Makes `edit` as a server does that gives the same answer when asked again.
@@ -108,7 +112,7 @@ async fn confirmed(
     purpose: RefactorPurpose,
     unsaved: Vec<PathBuf>,
 ) {
-    runtime.wait_for_refactor("Working");
+    runtime.wait_for_refactor("Working", "Couldn't");
     assert!(answer(card, runtime, edit.clone(), purpose.clone()).await);
     let task = runtime.apply_workspace_edit(card, edit, purpose, unsaved);
     drop(finish(runtime, task).await);
@@ -189,7 +193,8 @@ async fn undoing_this_file_by_hand_leaves_the_way_to_undo_the_others() {
     assert!(done(&runtime).1.unwrap().starts_with("Only this file"));
 
     // Another change that fails keeps the way back from this one.
-    drop(runtime.start_rename(card, Some(LspPosition::new(0, 10))));
+    runtime.move_cursor_to(LspPosition::new(0, 10));
+    drop(runtime.start_rename(card, None));
     assert_eq!(said(&runtime).0, "Nothing to rename here");
     runtime.move_cursor_to(LspPosition::new(1, 0));
     assert!(done(&runtime).1.is_some());
@@ -218,7 +223,7 @@ async fn an_answer_about_an_older_file_is_asked_for_again() {
     let mut fresh = everywhere(root);
     fresh.files[1].edits[0].range = at(2, 9, 12);
 
-    runtime.wait_for_refactor("Working");
+    runtime.wait_for_refactor("Working", "Couldn't");
     assert!(answer(card, &mut runtime, everywhere(root), fix.clone()).await);
     // Told of the file, the server answers with other places: those are held
     // to the same test.
@@ -242,7 +247,7 @@ async fn an_answer_about_an_older_file_is_asked_for_again() {
     assert_eq!(read(root, "uses.rs"), theirs.replace("foo", "bar"));
 
     // Closing the popup is how the reader stops waiting.
-    runtime.wait_for_refactor("Working");
+    runtime.wait_for_refactor("Working", "Couldn't");
     runtime.dismiss_editor_results();
     let mut back = everywhere(root);
     back.files[1].edits[0] = edit(at(2, 9, 12), "foo");
@@ -278,7 +283,7 @@ async fn a_file_that_cant_be_saved_stops_the_change_before_any_is_written() {
 
     // An agent wrote the open file, and the editor hasn't heard yet.
     std::fs::write(root.join("main.rs"), "theirs\n").unwrap();
-    runtime.wait_for_refactor("Working");
+    runtime.wait_for_refactor("Working", "Couldn't");
     assert!(answer(card, &mut runtime, everywhere(root), rename()).await);
     let task = runtime.apply_workspace_edit(card, everywhere(root), rename(), Vec::new());
     assert!(runtime.is_saving() && runtime.blocks_navigation());
@@ -317,6 +322,120 @@ async fn a_change_that_cant_be_made_everywhere_is_made_nowhere() {
     assert_eq!(read(root, "uses.rs"), USES);
 }
 
+#[tokio::test]
+async fn an_answer_the_reader_stopped_waiting_for_is_not_taken_up_again() {
+    if isolated_test(
+        "repository_widget::refactor::tests::an_answer_the_reader_stopped_waiting_for_is_not_taken_up_again",
+    ) {
+        return;
+    }
+    let (directory, card, mut runtime) = opened(&[("main.rs", OPEN), ("uses.rs", USES)]).await;
+    let root = directory.path();
+    let fix = RefactorPurpose::Fix {
+        title: "Import".into(),
+    };
+    runtime.wait_for_refactor("Applying", "Couldn't");
+    let reading = runtime.apply_workspace_edit(card, everywhere(root), fix.clone(), Vec::new());
+    // Fixes are asked for again before the files were read.
+    assert!(runtime.fix_request(None).is_some());
+    runtime.wait_for_refactor("Looking for fixes", "Couldn't look");
+    drop(finish(&mut runtime, reading).await);
+    assert!(!asked_again(&mut runtime, &fix));
+    assert!(runtime.has_editor_results(), "the list is still awaited");
+
+    // The open file changing under the wait ends it, and says so.
+    let reading = runtime.apply_workspace_edit(card, everywhere(root), fix.clone(), Vec::new());
+    drop(runtime.reload_in_place(card, format!("{OPEN}// theirs\n"), blake3::hash(b"")));
+    drop(finish(&mut runtime, reading).await);
+    assert!(!asked_again(&mut runtime, &fix));
+    assert!(!runtime.has_editor_results());
+    assert_eq!(
+        said(&runtime),
+        (
+            "Couldn't look",
+            "This file changed on disk meanwhile. Try again."
+        )
+    );
+}
+
+#[tokio::test]
+async fn while_files_are_written_this_one_cant_be_discarded_and_may_be_undone() {
+    if isolated_test(
+        "repository_widget::refactor::tests::while_files_are_written_this_one_cant_be_discarded_and_may_be_undone",
+    ) {
+        return;
+    }
+    let (directory, card, mut runtime) = opened(&[("main.rs", OPEN), ("uses.rs", USES)]).await;
+    let root = directory.path();
+    let renamed = USES.replace("foo", "bar");
+    runtime.wait_for_refactor("Working", "Couldn't");
+    assert!(answer(card, &mut runtime, everywhere(root), rename()).await);
+    let writing = runtime.apply_workspace_edit(card, everywhere(root), rename(), Vec::new());
+    assert!(runtime.is_dirty() && !runtime.can_abandon_unsaved_changes());
+    drop(runtime.update(RepositoryAction::Undo { card }));
+    assert_eq!(runtime.editor_text().as_deref(), Some(OPEN));
+    drop(finish(&mut runtime, writing).await);
+    assert_eq!(read(root, "uses.rs"), renamed);
+    assert_eq!(read(root, "main.rs"), OPEN);
+    assert!(done(&runtime).1.unwrap().starts_with("Only this file"));
+
+    let undo = runtime.undo_workspace_edit(card, Vec::new());
+    drop(finish(&mut runtime, undo).await);
+    assert_eq!(read(root, "uses.rs"), USES);
+
+    // Undone by hand while the others couldn't be written: nothing is left.
+    runtime.wait_for_refactor("Working", "Couldn't");
+    assert!(answer(card, &mut runtime, everywhere(root), rename()).await);
+    std::fs::write(root.join("uses.rs"), "theirs\n").unwrap();
+    let writing = runtime.apply_workspace_edit(card, everywhere(root), rename(), Vec::new());
+    drop(runtime.update(RepositoryAction::Undo { card }));
+    drop(finish(&mut runtime, writing).await);
+    assert_eq!(
+        said(&runtime).1,
+        "uses.rs has changed since. No other file was changed."
+    );
+    assert_eq!(runtime.editor_text().as_deref(), Some(OPEN));
+}
+
+#[tokio::test]
+async fn a_save_in_another_pane_follows_the_files_being_written() {
+    if isolated_test(
+        "repository_widget::refactor::tests::a_save_in_another_pane_follows_the_files_being_written",
+    ) {
+        return;
+    }
+    let (directory, card, mut runtime) = opened(&[
+        ("main.rs", OPEN),
+        ("uses.rs", USES),
+        ("notes.md", "notes\n"),
+    ])
+    .await;
+    let root = directory.path();
+    let window = crate::operation_recovery::Shared::default();
+    assert!(runtime.configure_save_recovery(window.clone(), vec![root.to_owned()]));
+    let other = CardId::new();
+    let mut notes = RepositoryRuntime::new_directory(runtime.descriptor.clone());
+    let task = notes.open_file(other, "notes.md".into());
+    drop(finish(&mut notes, task).await);
+    assert!(notes.configure_save_recovery(window, vec![root.to_owned()]));
+
+    runtime.wait_for_refactor("Working", "Couldn't");
+    assert!(answer(card, &mut runtime, everywhere(root), rename()).await);
+    let writing = runtime.apply_workspace_edit(card, everywhere(root), rename(), Vec::new());
+    drop(notes.update(RepositoryAction::EditorAction {
+        card: other,
+        action: text_editor::Action::Edit(text_editor::Edit::Insert('!')),
+    }));
+    let saving = notes.request_save(other, false);
+    assert!(notes.is_saving() && notes.save_error().is_none());
+    tokio::join!(finish(&mut notes, saving), finish(&mut runtime, writing));
+    assert_eq!(read(root, "uses.rs"), USES.replace("foo", "bar"));
+    assert_eq!(read(root, "main.rs"), OPEN.replace("foo", "bar"));
+    assert_eq!(read(root, "notes.md"), notes.editor_text().unwrap());
+    assert!(read(root, "notes.md").contains('!'));
+    assert!(!notes.is_dirty() && notes.save_error().is_none());
+}
+
 #[test]
 fn files_already_written_are_put_back_when_a_later_one_refuses() {
     if isolated_test(
@@ -334,7 +453,7 @@ fn files_already_written_are_put_back_when_a_later_one_refuses() {
         after: "two".into(),
     };
     let writer = Writer {
-        files: FilesRead {
+        files: OtherFiles {
             root: Arc::new(crate::editor::open_read_root(root).unwrap()),
             changes: Arc::from([change("a"), change("b")]),
         },
@@ -388,6 +507,17 @@ fn the_rename_field_outlives_the_editor_losing_the_keyboard_and_not_the_caret_mo
     assert!(matches!(
         &runtime.language.refactor,
         Some(RefactorPopup::Naming { problem: Some(problem), .. }) if problem == "bar is taken"
+    ));
+    assert!(runtime.take_rename_request().is_some());
+    // So may one who sees the server give up.
+    runtime.refactor_failed(String::new(), &LspError::Cancelled);
+    assert!(matches!(
+        &runtime.language.refactor,
+        Some(RefactorPopup::Naming {
+            asked: false,
+            problem: Some(_),
+            ..
+        })
     ));
     assert!(runtime.take_rename_request().is_some());
 

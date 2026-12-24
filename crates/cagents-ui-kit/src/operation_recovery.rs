@@ -24,7 +24,14 @@ pub struct State {
     /// The failing step's own words, beneath the message.
     detail: String,
     close_blocked: bool,
+    next_turn: u64,
+    /// Told whenever an operation ends, for those waiting their turn.
+    ended: Arc<tokio::sync::Notify>,
 }
+
+const MAX_OPERATIONS: usize = 32;
+const EARLIER_OPERATIONS: &str =
+    "Resolve or finish earlier file operations before changing files in this worktree.";
 
 const UNFINISHED: &str = "A file change didn't finish.";
 
@@ -46,6 +53,8 @@ pub enum Notice {
 
 struct PendingOperation {
     scope: PathBuf,
+    /// Its place among the operations asked for.
+    turn: u64,
     started: bool,
     interrupted: bool,
     // An unknown worker retains the SAME original read root, not a pathname
@@ -162,28 +171,68 @@ pub fn begin_operation(
     let mut store = state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if store.operations.len() >= 32 || store.blocks(&scope) {
-        return Err(
-            "Resolve or finish earlier file operations before changing files in this worktree."
-                .into(),
-        );
+    if store.operations.len() >= MAX_OPERATIONS || store.blocks(&scope) {
+        return Err(EARLIER_OPERATIONS.into());
     }
-    let id = uuid::Uuid::new_v4();
-    store.operations.insert(
-        id,
-        PendingOperation {
-            scope,
-            started: false,
-            interrupted: false,
-            _root: root,
-        },
-    );
-    Ok(OperationTicket {
-        state: state.clone(),
-        id: Some(id),
-    })
+    Ok(store.admit(state, scope, root))
+}
+
+/// As [`begin_operation`], for a change that follows those being made in the
+/// worktree instead of being refused: a save in one pane while another pane
+/// writes. What needs the person to resolve it still refuses.
+pub fn queue_operation(
+    state: &Shared,
+    scope: PathBuf,
+    root: Arc<crate::fs_safety::Root>,
+) -> Result<QueuedOperation, String> {
+    let mut store = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if store.operations.len() >= MAX_OPERATIONS || store.needs_resolving(&scope) {
+        return Err(EARLIER_OPERATIONS.into());
+    }
+    Ok(QueuedOperation(store.admit(state, scope, root)))
+}
+
+/// An operation the window already counts as pending, before its turn.
+pub struct QueuedOperation(OperationTicket);
+
+impl QueuedOperation {
+    /// Waits until every operation asked for before this one in its worktree
+    /// has ended. Refuses if one of them left something to resolve.
+    pub(crate) async fn turn(self) -> Result<OperationTicket, String> {
+        let ended = Arc::clone(&self.0.lock().ended);
+        loop {
+            // Made before looking, so an end in between isn't missed.
+            let next = ended.notified();
+            {
+                let store = self.0.lock();
+                let Some(own) = self.0.id.and_then(|id| store.operations.get(&id)) else {
+                    return Err(EARLIER_OPERATIONS.into());
+                };
+                if store.needs_resolving(&own.scope) {
+                    return Err(EARLIER_OPERATIONS.into());
+                }
+                if !store
+                    .operations
+                    .values()
+                    .any(|other| other.scope == own.scope && other.turn < own.turn)
+                {
+                    break;
+                }
+            }
+            next.await;
+        }
+        Ok(self.0)
+    }
 }
 impl OperationTicket {
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub(crate) fn start(&self) {
         if let Some(id) = self.id {
             let mut state = self
@@ -211,6 +260,7 @@ impl OperationTicket {
         if !state.is_pending() {
             state.close_blocked = false;
         }
+        state.ended.notify_waiters();
     }
 }
 impl Drop for OperationTicket {
@@ -232,6 +282,7 @@ impl Drop for OperationTicket {
         if !state.is_pending() {
             state.close_blocked = false;
         }
+        state.ended.notify_waiters();
     }
 }
 
@@ -304,8 +355,40 @@ impl State {
             false
         }
     }
-    pub fn blocks(&self, scope: &Path) -> bool {
+    fn admit(
+        &mut self,
+        state: &Shared,
+        scope: PathBuf,
+        root: Arc<crate::fs_safety::Root>,
+    ) -> OperationTicket {
+        let id = uuid::Uuid::new_v4();
+        self.next_turn += 1;
+        self.operations.insert(
+            id,
+            PendingOperation {
+                scope,
+                turn: self.next_turn,
+                started: false,
+                interrupted: false,
+                _root: root,
+            },
+        );
+        OperationTicket {
+            state: state.clone(),
+            id: Some(id),
+        }
+    }
+    /// Whether an earlier change under `scope` ended in a way that waiting
+    /// doesn't settle.
+    fn needs_resolving(&self, scope: &Path) -> bool {
         (self.authority_pending() && (self.unknown_scope || self.scopes.contains(scope)))
+            || self
+                .operations
+                .values()
+                .any(|operation| operation.interrupted && operation.scope == scope)
+    }
+    pub fn blocks(&self, scope: &Path) -> bool {
+        self.needs_resolving(scope)
             || self
                 .operations
                 .values()
@@ -449,6 +532,42 @@ mod tests {
         drop(interrupted);
         assert!(state.lock().unwrap().blocks(Path::new("/b")));
     }
+    #[tokio::test]
+    async fn queued_operations_take_turns_and_stop_at_one_that_needs_resolving() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = Arc::new(crate::fs_safety::Root::open(directory.path()).unwrap());
+        let state = Shared::default();
+        let queue = |scope: &str| queue_operation(&state, scope.into(), root.clone());
+        let first = queue("/a").unwrap().turn().await.unwrap();
+        first.start();
+        let second = queue("/a").unwrap();
+        let third = queue("/a").unwrap();
+        // Another worktree's changes don't wait for these.
+        drop(queue("/b").unwrap().turn().await.unwrap());
+        assert!(begin_operation(&state, "/a".into(), root.clone()).is_err());
+
+        async fn waits(
+            turn: &mut (impl Future<Output = Result<OperationTicket, String>> + Unpin),
+        ) -> bool {
+            std::future::poll_fn(|context| {
+                std::task::Poll::Ready(std::pin::Pin::new(&mut *turn).poll(context).is_pending())
+            })
+            .await
+        }
+        let mut second = Box::pin(second.turn());
+        assert!(waits(&mut second).await);
+        let mut third = Box::pin(third.turn());
+        assert!(waits(&mut third).await);
+        first.finish(None);
+        assert!(waits(&mut third).await);
+        let second = second.await.unwrap();
+        second.start();
+        // Its worker went away without saying how the change ended.
+        drop(second);
+        assert!(third.await.is_err());
+        assert!(queue("/a").is_err());
+    }
+
     #[tokio::test]
     async fn recovery_retains_old_receipt_when_new_completion_arrives_during_retry() {
         let a_ready = Arc::new(AtomicBool::new(false));

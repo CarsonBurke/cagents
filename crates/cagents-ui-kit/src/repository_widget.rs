@@ -37,7 +37,7 @@ pub use device_host::{EarlierSaves, SelectedDevice, UnreachableDevice};
 pub use file_host::{DeviceFiles, FileHost};
 pub use match_target::{MatchMiss, MatchTarget};
 use refactor::{Done, RefactorNotice, RefactorPopup, Refactors};
-pub use refactor::{FilesRead, RefactorAction, RefactorPurpose};
+pub use refactor::{FilesRead, RefactorAction, RefactorPurpose, TakenFix};
 pub use trail::Travel;
 pub use typing::LineEdit;
 #[cfg(test)]
@@ -509,9 +509,12 @@ pub enum LspIntent {
     Save { text: String },
     /// Files other than the buffer's were written, which no document says.
     FilesChanged(Vec<PathBuf>),
-    /// Asks again for the edits this is for, now that the server knows how
+    /// Asks again for the edits `purpose` is for, with the server shown how
     /// the files they reach read.
-    ConfirmRefactor(RefactorPurpose),
+    ConfirmRefactor {
+        purpose: RefactorPurpose,
+        files: Arc<[crate::lsp::LspFileText]>,
+    },
     /// The buffer is gone: another file was opened over it, or the card
     /// returned to its file list.
     Close,
@@ -605,6 +608,9 @@ struct EditorLanguageState {
     /// The rename field or the offered fixes, which stand where completions
     /// do and never beside them.
     refactor: Option<RefactorPopup>,
+    /// What that popup waits for while the files it reaches are read and the
+    /// server is asked again.
+    asking: Option<refactor::Asking>,
     hover: Arc<[markdown::Item]>,
     hover_source: Option<Box<str>>,
     hover_visible: bool,
@@ -624,7 +630,13 @@ impl EditorLanguageState {
     fn retire_completions(&mut self, intent: &mut u64) {
         *intent = intent.wrapping_add(1);
         self.completions.clear();
+        self.close_refactor();
+    }
+
+    /// Closes the rename field or the fixes, and gives up what they wait for.
+    fn close_refactor(&mut self) {
         self.refactor = None;
+        self.asking = None;
     }
 
     fn hover_items(&self) -> &[markdown::Item] {
@@ -879,7 +891,7 @@ pub enum RepositoryAction {
     WorkspaceEditRead {
         card: CardId,
         ticket: u64,
-        result: Result<FilesRead, String>,
+        read: FilesRead,
     },
     /// Those files were written, or put back.
     WorkspaceEditWritten {

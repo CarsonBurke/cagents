@@ -5471,6 +5471,15 @@ fn renames_and_fixes_arrive_as_edits_to_every_file_or_not_at_all() {
         let asked = manager.request_code_action_edit(doc, &fixes[0]);
         assert_eq!(answered(asked).await, Ok(expected));
 
+        // Found again by all an offer says of itself, or not at all.
+        assert_eq!(fixes[1].again_in(&fixes), Ok(&fixes[1]));
+        let twice = [fixes[1].clone(), fixes[1].clone()];
+        assert_eq!(fixes[1].again_in(&twice), Err(LspError::AmbiguousFix));
+        assert_eq!(
+            fixes[1].again_in(&fixes[2..]),
+            Err(LspError::NothingToChange)
+        );
+
         manager.files_changed(std::slice::from_ref(&other));
         let sent = handle.wait_for("workspace/didChangeWatchedFiles").await;
         assert_eq!(sent.params["changes"][0]["uri"], json!(uri(&other)));

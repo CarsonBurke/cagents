@@ -1260,7 +1260,7 @@ impl RepositoryRuntime {
                 // selection, which isn't the reader leaving the name.
                 let naming = matches!(
                     self.language.refactor,
-                    Some(RefactorPopup::Naming { .. } | RefactorPopup::Working(_))
+                    Some(RefactorPopup::Naming { .. } | RefactorPopup::Working { .. })
                 );
                 if !matches!(action, text_editor::Action::Scroll { .. })
                     && !(naming && matches!(action, text_editor::Action::ClearSelection))
@@ -1331,8 +1331,8 @@ impl RepositoryRuntime {
                     Task::none()
                 }
             }
-            RepositoryAction::WorkspaceEditRead { ticket, result, .. } => {
-                self.workspace_edit_read(ticket, result);
+            RepositoryAction::WorkspaceEditRead { ticket, read, .. } => {
+                self.workspace_edit_read(ticket, read);
                 Task::none()
             }
             RepositoryAction::WorkspaceEditWritten {
