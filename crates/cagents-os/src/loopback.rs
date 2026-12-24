@@ -22,9 +22,10 @@ pub fn listen(address: SocketAddr) -> io::Result<TcpListener> {
 
 /// Whether a server here has `port` on every address, asked without contact
 /// with it. With `SO_REUSEADDR`, macOS refuses only the very address another
-/// socket has, so neither a server on one address nor the connections a
-/// stopped one left behind count. Not listening keeps its firewall from
-/// asking the user about it.
+/// of this user's sockets has, so neither a server of theirs on one address
+/// nor the connections a stopped one left behind count. Another user's do,
+/// which only moves on to another port. The socket never listens, so nobody
+/// can connect to it meanwhile.
 fn taken_on_every_address(port: u16) -> bool {
     let bind = |address: SocketAddr| {
         let socket = Socket::new(Domain::for_address(address), Type::STREAM, None)?;
@@ -55,14 +56,32 @@ mod tests {
         let refused = listen((Ipv4Addr::LOCALHOST, port).into()).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::AddrInUse);
 
-        // Many development servers take IPv6's, which stands for both.
-        let Ok(six) = TcpListener::bind((Ipv6Addr::UNSPECIFIED, 0)) else {
+        // Many development servers take IPv6's, which stands for both. With
+        // IPv6 off, that can still be bound while its loopback can't.
+        if TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_err() {
             return;
-        };
+        }
+        let six = TcpListener::bind((Ipv6Addr::UNSPECIFIED, 0)).unwrap();
         let port = six.local_addr().unwrap().port();
         assert!(taken_on_every_address(port));
         let refused = listen((Ipv6Addr::LOCALHOST, port).into()).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::AddrInUse);
+    }
+
+    /// Linux refuses every address of a port that has a listener on one.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_server_on_one_address_or_one_that_stopped_is_not_on_every_address() {
+        let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = server.local_addr().unwrap();
+        assert!(!taken_on_every_address(address.port()));
+
+        // The side that closes first keeps the port in TIME_WAIT.
+        let client = std::net::TcpStream::connect(address).unwrap();
+        drop(server.accept().unwrap());
+        drop(client);
+        drop(server);
+        assert!(!taken_on_every_address(address.port()));
     }
 
     #[test]
