@@ -6485,33 +6485,53 @@ fn earlier_output_leaves_out_what_was_cleared_and_full_screen_programs() {
     assert_eq!(earlier(b""), None);
 }
 
-/// It wraps to the width of the pane it is shown in.
+/// Its lines wrap again at the width of the pane they are shown in, with what
+/// was set apart in them where it was.
 #[test]
 fn earlier_output_from_a_wider_pane_keeps_its_lines() {
     let root = tempdir().unwrap();
-    let other = recorded_session("exit", root.path(), None);
     let line = "0123456789".repeat(11);
-    let log = other.transcript_path.clone().unwrap();
-    let writer = TranscriptWriter::start(log, other.id, 1 << 20).unwrap();
     let size = |columns| TerminalSize {
         columns,
         rows: 5,
         cell_width_px: 1,
         cell_height_px: 1,
     };
-    writer.send_size(size(120)).unwrap();
-    // The end of a line is past the width it is drawn at first.
-    writer
-        .send(format!("{line}\r\nleft\x1b[100Gright\r\n").into_bytes())
+    for last in [120, 60] {
+        let other = recorded_session("exit", root.path(), None);
+        let log = other.transcript_path.clone().unwrap();
+        let writer = TranscriptWriter::start(log, other.id, 1 << 20).unwrap();
+        writer.send_size(size(120)).unwrap();
+        writer
+            .send(format!("{line}\r\nleft\x1b[100Gright\r\n").into_bytes())
+            .unwrap();
+        writer.send_size(size(last)).unwrap();
+        writer.send(b"after\r\n".to_vec()).unwrap();
+        writer.finish();
+        let drawn = prior(&recorded_session("exit", root.path(), Some(&other))).unwrap();
+        // The pane is narrow when it starts and wide once it is laid out.
+        let mut terminal = Terminal::new(TerminalOptions {
+            cols: 40,
+            rows: 5,
+            max_scrollback: 1 << 20,
+        })
         .unwrap();
-    writer.send_size(size(60)).unwrap();
-    writer.send(b"narrower\r\n".to_vec()).unwrap();
-    writer.finish();
-    let shown = prior(&recorded_session("exit", root.path(), Some(&other))).unwrap();
-    assert!(shown.contains(&line), "{shown:?}");
-    let right = shown.lines().find(|line| line.contains("right")).unwrap();
-    assert_eq!(right.find("right"), Some(99), "{shown:?}");
-    assert!(shown.contains("narrower"), "{shown:?}");
+        terminal.vt_write(drawn.as_bytes());
+        terminal.resize(120, 30, 1, 1).unwrap();
+        let options = ghostty_vt::fmt::FormatterOptions::new()
+            .with_format(ghostty_vt::fmt::Format::Plain)
+            .with_unwrap(true);
+        let shown = ghostty_vt::fmt::Formatter::new(&terminal, options)
+            .unwrap()
+            .format_vec()
+            .unwrap();
+        let shown = String::from_utf8(shown).unwrap();
+        let shown: Vec<&str> = shown.lines().map(str::trim_end).collect();
+        assert!(shown.contains(&line.as_str()), "{last}: {shown:?}");
+        let apart = format!("left{}right", " ".repeat(95));
+        assert!(shown.contains(&apart.as_str()), "{last}: {shown:?}");
+        assert!(shown.contains(&"after"), "{last}: {shown:?}");
+    }
 }
 
 #[test]

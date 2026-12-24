@@ -60,7 +60,11 @@ fn printed(path: &std::path::Path) -> Option<Vec<u8>> {
         Ok((cut, printed)) => {
             let cut = cut || printed.starts_with(TRANSCRIPT_TRUNCATED_MARKER);
             let end = end_of(&on_primary_screen(&printed, cut), DRAWN);
-            (end.len() > last_size(&end).len()).then_some(end)
+            let mut rest = end.as_slice();
+            while let Some((0, length, _)) = next_size(rest) {
+                rest = &rest[length..];
+            }
+            (!rest.is_empty()).then_some(end)
         }
         Err(error) => {
             if error.kind() != std::io::ErrorKind::NotFound {
@@ -75,6 +79,7 @@ fn printed(path: &std::path::Path) -> Option<Vec<u8>> {
 /// titles or requests reach that terminal.
 fn draw(printed: &[u8], options: TerminalOptions) -> Result<Option<Vec<u8>>, String> {
     let failed = |error: ghostty_vt::Error| error.to_string();
+    let (columns, rows) = (options.cols, options.rows);
     let mut screen = Terminal::new(options).map_err(failed)?;
     let mut rest = printed;
     while let Some((at, length, (columns, rows))) = next_size(rest) {
@@ -83,10 +88,11 @@ fn draw(printed: &[u8], options: TerminalOptions) -> Result<Option<Vec<u8>>, Str
         rest = &rest[at + length..];
     }
     screen.vt_write(rest);
-    // Back to a plain primary screen, whatever was running, with all of it
-    // scrolled out.
-    let rows = screen.rows().map_err(failed)?;
-    screen.vt_write(b"\x18\x1b[?1049l\x1b[?6l\x1b[?69l\x1b[r\x1b[0m\x1b]8;;\x1b\\");
+    // Back to a plain primary screen, whatever was running, at the new
+    // terminal's width, past which nothing in a row can be drawn, and with all
+    // of it scrolled out.
+    screen.vt_write(b"\x18\x1b[?6l\x1b[?69l\x1b[r\x1b[0m\x1b]8;;\x1b\\");
+    screen.resize(columns, rows, 1, 1).map_err(failed)?;
     screen.vt_write(format!("\x1b[{rows};1H").as_bytes());
     screen.vt_write(&b"\r\n".repeat(usize::from(rows)));
     let mut drawn = carry::scrolled_out(&screen, DRAWN)?;
@@ -130,14 +136,12 @@ fn on_primary_screen(printed: &[u8], cut: bool) -> Vec<u8> {
             }
             at += length;
         } else if let Some((length, enters)) = screen_switch(rest) {
-            if enters && !alternate {
-                kept.extend_from_slice(&printed[from..at]);
-            } else if !enters && !alternate && !switched && cut {
+            if !enters && !alternate && !switched && cut {
                 kept.extend_from_slice(last_size(&printed[..at]));
-                from = at + length;
-            } else if !enters && alternate {
-                from = at + length;
+            } else if !alternate {
+                kept.extend_from_slice(&printed[from..at]);
             }
+            from = at + length;
             alternate = enters;
             switched = true;
             at += length;

@@ -1471,8 +1471,11 @@ fn reviewing_an_update_leaves_a_streaming_terminal_untouched() {
             .unwrap()
             .ends_with(b"STREAM_DONE\r\n")
     });
+    // The log opens with the terminal's size, which nothing changed.
+    let recorded = fs::read(root.join("stream.log")).unwrap();
+    let size = recorded.iter().position(|&byte| byte == b'\x07').unwrap();
     assert!(
-        fs::read(root.join("stream.log")).unwrap() == expected,
+        recorded[size + 1..] == expected,
         "the terminal's recorded output differs from what its program wrote"
     );
     assert_eq!(handle.close_checked(true), TerminalCloseResult::Closed);
