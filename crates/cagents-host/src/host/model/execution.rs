@@ -4712,7 +4712,10 @@ fn apply_run_update(
                 && matches!(state, State::Failed | State::Cancelled)
                 && (settler != Settler::Close || run_is_unsent(tx, id)?)
             {
-                super::mailbox::return_run_message_in(tx, id)?;
+                let returned = super::mailbox::return_run_message_in(tx, id)?;
+                if returned && result.diagnostic.as_deref() == Some(UNVERIFIED_BEHIND) {
+                    result.diagnostic = Some(UNVERIFIED_BEHIND_MESSAGE.into());
+                }
             }
             // What follows an update's stop is not for it to promise once
             // the agent closes, or its owner interrupted it and withdrew
@@ -5116,6 +5119,9 @@ const STOPPED_BEHIND_MESSAGE: &str = "Not run: the agent's process stopped durin
 /// Why a prompt waiting behind a run interrupted without proof of its outcome
 /// was not sent.
 pub(crate) const UNVERIFIED_BEHIND: &str = "Not sent: the run ahead of it was interrupted without proof of its outcome. Inspect the conversation before continuing the agent";
+/// [`UNVERIFIED_BEHIND`] of a run made of a message, which went back to wait
+/// for the conversation: sent again, it would arrive twice.
+const UNVERIFIED_BEHIND_MESSAGE: &str = "Not run: the run ahead of it was interrupted without proof of its outcome. The message waits for the conversation and arrives there once it runs again; do not send it again";
 
 /// The earliest of `agent`'s runs that has not finished, if any.
 fn active_run(db: &Connection, agent: AgentId) -> Result<Option<RunId>, String> {

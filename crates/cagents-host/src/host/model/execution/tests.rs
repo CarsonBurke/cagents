@@ -6750,6 +6750,42 @@ fn continuation_replaces_the_uncertain_slot_and_keeps_the_old_run() {
     assert!(matches!(next, AcceptanceError::LimitReached(_)));
 }
 
+/// Continuing past a run that ended without proof of its outcome ends what
+/// waited behind it. A message among that goes back to wait, so its run
+/// doesn't ask for it to be sent again.
+#[test]
+fn a_message_behind_a_cut_off_run_says_it_still_arrives() {
+    use crate::agent_execution::mailbox::State as Mail;
+    let (mut registry, _directory, spawn) = fixture();
+    let head = registry.submit_agent(&Origin::User, &spawn, 1).unwrap();
+    let agent = head.agent.id;
+    // Claimed and never confirmed started, it can't go on by itself.
+    assert!(registry.claim_agent_dispatch(&head, 2).unwrap());
+    let source = source();
+    registry.bind_agent(agent, None, source.clone()).unwrap();
+    registry.register_agent_authority(&source).unwrap();
+    let (message, queued) = message_run(&mut registry, &head.agent, &source, 3);
+    assert_eq!(message_state(&registry, &message), Mail::Delivered);
+    registry.interrupt_unproven_agent_runs(4).unwrap();
+
+    registry
+        .submit_agent_with_spec(
+            &Origin::User,
+            &follow_up(agent, "continue"),
+            Selection::default(),
+            Some(head.run.id),
+            5,
+        )
+        .unwrap();
+    let run = registry.agent_run(queued.run.id).unwrap();
+    assert_eq!(run.state, State::Failed);
+    assert_eq!(
+        run.result.diagnostic.as_deref(),
+        Some(UNVERIFIED_BEHIND_MESSAGE)
+    );
+    assert_eq!(message_state(&registry, &message), Mail::Pending);
+}
+
 #[test]
 fn an_old_acknowledgment_cannot_clear_a_new_interruption() {
     let (mut registry, directory, request) = fixture();
