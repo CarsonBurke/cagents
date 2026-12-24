@@ -261,3 +261,30 @@ fn an_agent_goes_on_once_its_conversation_can_be_opened() {
     assert!(!refusal.exists(), "its first start is refused");
     assert_eq!(prompts(&work.root), 3, "it carries on once");
 }
+
+/// The helper that reopened the conversation is killed too, before its
+/// provider was ready. Nothing was sent to it, so the same run goes on.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn an_agent_goes_on_when_the_helper_that_reopened_it_dies_too() {
+    if isolated_retained() {
+        return;
+    }
+    let mut work = AtWork::new();
+    std::fs::write(work.root.join("hold-start-once"), "").unwrap();
+    work.courier = Some(mailbox::Courier::start(&work.host).unwrap());
+    work.lose_helper();
+    eventually(
+        || work.root.join("start-held").exists(),
+        "its conversation was never opened again",
+    );
+    let first = std::mem::replace(&mut work.owner, owner_of(&work.host, work.agent));
+    assert_ne!(first, work.owner);
+    work.lose_helper();
+    let ended = settled(&work.host, work.run);
+    assert_eq!(ended.state, State::Succeeded, "{ended:?}");
+    assert_eq!(prompts(&work.root), 3, "it carries on once");
+}

@@ -3013,10 +3013,22 @@ fn an_agent_cut_off_that_cannot_be_reopened_reports_what_it_did() {
     // The next look must not find it before the daemon is gone.
     agent.chat.courier = None;
     cut_off_at_exit(&agent.chat.host);
+    let starts = || {
+        let root = std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap();
+        let starts = std::fs::read_to_string(Path::new(&root).join("directories"));
+        starts.unwrap().lines().count()
+    };
+    let before = starts();
     agent.chat.reboot();
 
     let ended = run_ended(&agent.chat.host, run);
     assert_eq!(ended.state, RunState::Interrupted, "{ended:?}");
+    let reason = ended.result.diagnostic.as_deref().unwrap_or_default();
+    assert!(
+        reason.contains("cagents could not carry it on: "),
+        "{reason}"
+    );
+    assert_eq!(starts() - before, 5, "it is tried a few times");
     assert_eq!(ended.result.text, "Read the code.");
     assert_eq!(ended.result.usage.output_tokens, 5);
     assert_eq!(agent.chat.prompts().len(), 2, "it is asked nothing more");

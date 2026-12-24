@@ -1173,6 +1173,9 @@ fn start_with_interrupt(
     if mailbox::defers_for_update(host) {
         return Ok((Start::Queued { behind: None }, None));
     }
+    if resumes && host.execution().reopening_waits(agent.id, id, now()) {
+        return Ok((Start::Queued { behind: None }, None));
+    }
     let current = |agent| Accepted {
         agent,
         run: run.clone(),
@@ -1213,9 +1216,6 @@ fn start_with_interrupt(
             if let Some(agent) = unused {
                 dispatch_accepted(host, current(agent))?;
                 return Ok((Start::Sent { resumed: false }, None));
-            }
-            if resumes && host.execution().reopening_waits(agent.id, id, now()) {
-                return Ok((Start::Queued { behind: None }, None));
             }
             // A process this daemon never had left no settings with it.
             let unseen = !host
@@ -1932,9 +1932,11 @@ fn requeue_busy(
 }
 
 /// Puts a run the daemon goes on with back in its queue after its reopened
-/// conversation ended before it was sent anything, unless it was tried often
-/// enough. The process had nothing of the run, whose turn began in an earlier
-/// one. A run stopped by a usage limit goes on only in the process it has.
+/// conversation ended, or its helper did, before it was sent anything, unless
+/// it was tried often enough. The process had nothing of the run, whose turn
+/// began in an earlier one. One a shutdown cut short is the next daemon's to
+/// try. A run stopped by a usage limit goes on only in the process it has, and
+/// one that gave way to an interrupting prompt doesn't go on.
 /// The caller wakes the courier once it lets go of the agent.
 fn waits_to_reopen(
     host: &SharedHost,
@@ -1944,20 +1946,17 @@ fn waits_to_reopen(
     error: &str,
 ) -> Result<bool, (State, String)> {
     let before = |message| (State::Failed, message);
-    if !resumes
-        || registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .held_run_goes_on_in(accepted.run.id)
-            .map_err(before)?
-            .is_some()
-    {
-        return Ok(false);
-    }
-    Ok(
-        reopens_later(host, accepted.agent.id, accepted.run.id, error)
-            && requeue_busy(registry, accepted, resumes).map_err(before)?,
-    )
+    let run = accepted.run.id;
+    let goes_on = resumes && {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        registry.held_run_goes_on_in(run).map_err(before)?.is_none()
+            && !registry
+                .agent_run_continuation_forgone(run)
+                .map_err(before)?
+    };
+    Ok(goes_on
+        && (error == SHUT_DOWN || reopens_later(host, accepted.agent.id, run, error))
+        && requeue_busy(registry, accepted, resumes).map_err(before)?)
 }
 
 /// If cached idle already covers the turn's end, its wake may have arrived
@@ -2308,14 +2307,20 @@ fn dispatch(
         wake_if_idle_after_requeue(host, &handle);
         return Ok(());
     }
-    if let Err((State::Failed, error)) = &ready
-        && waits_to_reopen(host, &registry, accepted, resumes, error)?
-    {
-        drop(dispatch);
-        mailbox::wake(host);
-        return Ok(());
+    if let Err((state, error)) = ready {
+        if waits_to_reopen(host, &registry, accepted, resumes, &error)? {
+            drop(dispatch);
+            mailbox::wake(host);
+            return Ok(());
+        }
+        // Nothing was sent, whatever became of the process.
+        let state = if resumes && error != SHUT_DOWN {
+            State::Failed
+        } else {
+            state
+        };
+        return Err((state, error));
     }
-    ready?;
     host.execution().reopening_ended(accepted.agent.id);
     save_identity();
     let automatic_dispatch_permitted =
