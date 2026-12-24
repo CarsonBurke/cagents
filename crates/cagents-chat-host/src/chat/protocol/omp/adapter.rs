@@ -421,11 +421,9 @@ impl Adapter for Omp {
                         if frame["success"] == false {
                             self.unresolved_legacy_slash = None;
                             let reason = prompt_failure_reason(frame["error"].as_str(), None);
-                            // Held there only once its conversation was left.
-                            let held = self.detached_failures.len();
                             self.detached_failures
                                 .retain(|failure| failure.request != id);
-                            if self.detached_failures.len() < held {
+                            if self.previous_session_request(id) {
                                 publish_detached_failure(
                                     id,
                                     &earlier_chat_failure(reason),

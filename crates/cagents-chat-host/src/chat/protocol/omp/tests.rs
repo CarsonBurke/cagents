@@ -2590,6 +2590,56 @@ fn stopping_a_pending_slash_command_holds_managed_sends_for_its_receipt() {
     );
 }
 
+/// A slash command stopped before the pane left its conversation can still
+/// fail there, and is then told as that chat's failure, not the new one's.
+#[test]
+fn a_stopped_slash_command_that_fails_after_a_switch_is_an_earlier_chats() {
+    for switched in [false, true] {
+        let mut adapter = Omp {
+            ready: true,
+            started: true,
+            session_id: Some("original".into()),
+            async_slash_commands: Some(HashMap::from([(
+                "slow-extension".to_owned(),
+                AsyncSlashCommand::Extension,
+            )])),
+            ..Omp::default()
+        };
+        let send = adapter
+            .command_for_run(
+                RunId::new(),
+                Command::Prompt {
+                    text: "/slow-extension".into(),
+                    attachments: vec![],
+                    mode: PromptMode::Send,
+                },
+            )
+            .unwrap();
+        let id = &send.writes[0]["id"];
+        let interrupt = adapter.command(Command::Interrupt).unwrap();
+        adapter.receive(abort_reply(&interrupt.writes[0])).unwrap();
+        assert_eq!(adapter.unresolved_legacy_slash.as_deref(), id.as_str());
+        if switched {
+            let state = adapter.request("get_state");
+            adapter.receive(state_reply(&state, "new")).unwrap();
+        }
+        let failed = adapter
+            .receive(json!({"type":"response","command":"prompt","id":id,
+                "success":false,"error":"Cost cap reached."}))
+            .unwrap();
+        let expected = if switched {
+            "An earlier chat in this pane failed: Cost cap reached."
+        } else {
+            "Cost cap reached."
+        };
+        assert_eq!(
+            failed.detached_turn_content.unwrap().preview,
+            expected,
+            "switched: {switched}"
+        );
+    }
+}
+
 #[test]
 fn stop_releases_an_acknowledged_prompt_that_never_started() {
     use crate::{agent_execution::ProviderEvent, notifications::Kind};
