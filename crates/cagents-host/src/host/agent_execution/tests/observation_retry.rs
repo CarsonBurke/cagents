@@ -52,23 +52,28 @@ fn stop_preserves_a_completed_actors_pending_result() {
 }
 
 #[test]
-fn a_turn_cut_off_by_stopping_the_daemon_says_so() {
-    let name = "host::agent_execution::tests::observation_retry::a_turn_cut_off_by_stopping_the_daemon_says_so";
+fn a_local_turn_cut_off_by_stopping_the_daemon_says_so() {
+    let name = "host::agent_execution::tests::observation_retry::a_local_turn_cut_off_by_stopping_the_daemon_says_so";
     if isolated(name).is_some() {
         return;
     }
-    let (host, request, path) = fixture();
-    let first = busy_agent(&host, request, path.parent().unwrap());
-    let (session, handle, instance) = local_actor(&host, first.agent.id);
-    host.lifecycle().begin_ordinary_exit_cleanup();
-    handle.close().unwrap();
-    flush_observations(&host, session.id, instance).unwrap();
+    let (host, mut request, path) = fixture();
+    request.prompt = "HOLD_UNTIL_INTERRUPT".into();
+    let first = submit(&host, &Authority::default(), request).unwrap();
+    let root = path.parent().unwrap();
+    eventually(
+        || root.join("turn-open").exists(),
+        "the provider never began its open turn",
+    );
+    let (_, handle, _) = local_actor(&host, first.agent.id);
+    assert!(handle.actor_identity().is_none(), "expected a local actor");
+    crate::host::finish_chat_shutdown(&host).unwrap();
     let store = registry(&host).unwrap();
     let ended = store.lock().unwrap().agent_run(first.run.id).unwrap();
     assert_eq!(ended.state, State::Cancelled);
     assert_eq!(
         ended.result.diagnostic.as_deref(),
-        Some("The background service was stopped before this finished")
+        Some(crate::host::model::execution::STOPPED_WITH_DAEMON)
     );
 }
 

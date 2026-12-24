@@ -223,9 +223,9 @@ pub fn merged(item: &Item) -> Option<bool> {
     Some(shown.state == PullRequestState::Merged)
 }
 
-/// Whether `entry` was to be merged and its run ended without that.
-fn left_unmerged(entry: &Entry, merged: Option<bool>) -> bool {
-    entry.state == State::Done && entry.mode == Mode::Merge && merged == Some(false)
+/// Whether `entry`'s run ended and it was to be merged.
+fn was_to_merge(entry: &Entry) -> bool {
+    entry.state == State::Done && entry.mode == Mode::Merge
 }
 
 /// An entry's state in a few words, with its place while it waits and whether
@@ -233,11 +233,12 @@ fn left_unmerged(entry: &Entry, merged: Option<bool>) -> bool {
 /// whether it is, as far as `merged` tells; see [`merged`].
 pub fn words(queue: &Queue, entry: &Entry, merged: Option<bool>) -> Cow<'static, str> {
     let label = entry.state.label();
-    if left_unmerged(entry, merged) {
-        return format!("{label} · not merged").into();
-    }
-    if entry.state == State::Done && entry.mode == Mode::Merge && merged == Some(true) {
-        return "Merged".into();
+    if let Some(merged) = merged.filter(|_| was_to_merge(entry)) {
+        return if merged {
+            "Merged".into()
+        } else {
+            format!("{label} · not merged").into()
+        };
     }
     if entry.state != State::Queued {
         // Its run has something to say only while it can't go on.
@@ -286,8 +287,8 @@ pub fn tip(entry: &Entry, merged: Option<bool>) -> RichTip<'static> {
         (State::NeedsMe, Some(name)) if entry.is_held() => {
             Some(format!("“{name}” is working on it and waits for you"))
         }
-        (State::Done, Some(name)) if left_unmerged(entry, merged) => Some(format!(
-            "“{name}” worked on it without merging it. Its chat says how far it came"
+        (State::Done, Some(name)) if was_to_merge(entry) && merged == Some(false) => Some(format!(
+            "“{name}” worked on it, and its pull request hasn’t merged. Its chat says how far it came"
         )),
         (State::NeedsMe | State::Done | State::Failed, Some(name)) => {
             Some(format!("“{name}” worked on it"))
@@ -304,7 +305,8 @@ pub fn tip(entry: &Entry, merged: Option<bool>) -> RichTip<'static> {
 /// How an entry's state is drawn as text.
 fn text_class(entry: &Entry, merged: Option<bool>) -> fn(&Theme) -> iced::widget::text::Style {
     match entry.state {
-        State::Done if left_unmerged(entry, merged) => design::muted_text,
+        // Green only once it is what was asked for.
+        State::Done if was_to_merge(entry) && merged != Some(true) => design::muted_text,
         State::Queued => design::muted_text,
         State::Running => design::accent_text,
         State::NeedsMe => design::warning_text,
@@ -570,7 +572,7 @@ mod tests {
         assert_eq!(words(&queue, &done, Some(false)), "Finished · not merged");
         assert_eq!(
             tip(&done, Some(false)).plain(),
-            "Steward and merge\n“Nightly” worked on it without merging it. Its chat says how far it came"
+            "Steward and merge\n“Nightly” worked on it, and its pull request hasn’t merged. Its chat says how far it came"
         );
         done.state = State::Failed;
         assert_eq!(words(&queue, &done, Some(false)), "Failed");

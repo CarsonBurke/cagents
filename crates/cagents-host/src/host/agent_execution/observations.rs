@@ -6,7 +6,7 @@ use super::{
     now, persist_confirmed_identity,
 };
 use crate::{
-    agent_execution::{State, Update},
+    agent_execution::Update,
     host::{automations, model::ExecutionError, service, state::SharedHost},
     model::{RunId, TerminalId},
 };
@@ -17,8 +17,6 @@ use std::{
 };
 use uuid::Uuid;
 
-/// Why a run ended that was still going when the daemon was stopped.
-const STOPPED_WITH_DAEMON: &str = "The background service was stopped before this finished";
 const RETRY: Duration = Duration::from_secs(1);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(15);
 const WARN_INTERVAL: Duration = Duration::from_secs(30);
@@ -122,20 +120,8 @@ pub(in crate::host) fn observed(
     session: TerminalId,
     instance: Uuid,
     run: RunId,
-    mut update: Update,
+    update: Update,
 ) {
-    // A provider closed with the daemon says only that its turn was cancelled.
-    // An update stops turns itself and says so.
-    if let Update::Finished {
-        state: State::Cancelled,
-        result,
-    } = &mut update
-        && host.lifecycle().snapshot().ordinary_exit_admitted()
-    {
-        result
-            .diagnostic
-            .get_or_insert_with(|| STOPPED_WITH_DAEMON.into());
-    }
     let source = (session, instance);
     let Some((_, handle)) = host
         .chat_presentation()

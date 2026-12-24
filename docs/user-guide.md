@@ -1683,8 +1683,9 @@ automation for one project takes that project's items before one for every
 project does, and each run uses an account as the automation's other runs would.
 An item's row shows whether it is queued, running, finished, failed or needs you:
 because its run asks something, or was cut off and may have left work half done.
-One marked **Steward and merge** says **Merged** once its pull request has, or
-**Finished · not merged** when its run ended without that.
+One marked **Steward and merge** whose run ended while its pull request is still
+open says **Finished · not merged**. Once it merges, its work leaves the list,
+and its page and pull request say **Merged**.
 A run that waits for your answer doesn't count towards **At once**, so one
 question doesn't hold up the items after it; an automation still has at most 8
 runs open. Answer the question in its chat, or with `cagents agent requests` and
