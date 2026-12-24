@@ -337,6 +337,16 @@ impl Presenters {
         }
     }
 
+    /// Someone pressed something in `client`'s window here at `at`, which may
+    /// have had the keyboard all along. Whether that changes whose windows are
+    /// in use.
+    pub(super) fn use_here(&mut self, client: ClientId, at: Instant, now: Instant) -> bool {
+        let before = self.attended(now);
+        let (_, used) = self.here.entry(client).or_default();
+        *used = (*used).max(Some(at));
+        self.attended(now) != before
+    }
+
     /// The computer notices go to now, if not this one.
     pub(super) fn elected(&self) -> Option<Presenter> {
         let here = self.used_here();
@@ -360,7 +370,13 @@ impl Presenters {
     pub(super) fn attended(&self, now: Instant) -> Option<Side> {
         if self.offers.is_empty() {
             let (used, since) = self.dropped?;
-            return (now < since + DROPPED && Some(used) >= self.used_here()).then_some(Side::Away);
+            return (now < since + DROPPED).then(|| {
+                if Some(used) >= self.used_here() {
+                    Side::Away
+                } else {
+                    Side::Here
+                }
+            });
         }
         Some(match self.elected() {
             Some(_) => Side::Away,
@@ -421,6 +437,7 @@ impl Presenters {
             .map(|(rank, notice)| (notice.id, (rank, notice)))
             .collect();
         let mut settled = Settled::default();
+        self.dropped = self.dropped.filter(|(_, since)| now < *since + DROPPED);
         for shown in self.shown.values() {
             if shown
                 .unconfirmed
@@ -469,13 +486,15 @@ impl Presenters {
         settled
     }
 
-    /// When the first notice still unconfirmed comes back.
+    /// When the first notice still unconfirmed comes back, or a computer that
+    /// dropped off stops counting.
     pub(super) fn deadline(&self) -> Option<Instant> {
         self.shown
             .values()
             .filter_map(|shown| shown.unconfirmed)
-            .min()
             .map(|since| since + CONFIRMATION)
+            .chain(self.dropped.map(|(_, since)| since + DROPPED))
+            .min()
     }
 }
 
@@ -597,11 +616,12 @@ mod tests {
         assert_eq!(presenters.attended(at(21)), Some(Side::Away));
         assert_eq!(elected(&presenters), None, "it can't show anything");
         assert_eq!(presenters.attended(at(20) + DROPPED), None);
+        assert_eq!(presenters.deadline(), Some(at(20) + DROPPED));
 
         // They use a window at home before it returns.
         windows.insert(OWN, presence("main", true));
         presenters.attend(&windows, at(30), false);
-        assert_eq!(presenters.attended(at(31)), None);
+        assert_eq!(presenters.attended(at(31)), Some(Side::Here));
 
         // One that says it is done is no longer where they work.
         offer(&mut presenters, LAPTOP, at(40));
@@ -611,6 +631,26 @@ mod tests {
         };
         presenters.offer(LAPTOP, done, &Snapshot::default(), at(50));
         assert_eq!(presenters.attended(at(51)), None);
+    }
+
+    /// Going back to a window that kept the keyboard changes no focus.
+    #[test]
+    fn typing_in_a_window_left_in_front_brings_its_person_back() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut presenters = Presenters::default();
+        let windows = BTreeMap::from([(OWN, presence("main", true))]);
+        presenters.attend(&windows, start, false);
+        offer(&mut presenters, LAPTOP, at(10));
+        assert_eq!(presenters.attended(at(11)), Some(Side::Away));
+
+        // A press from before the laptop was used says nothing new.
+        assert!(!presenters.use_here(OWN, at(5), at(12)));
+        assert!(presenters.use_here(OWN, at(20), at(20)));
+        assert_eq!(presenters.attended(at(20)), Some(Side::Here));
+        assert_eq!(elected(&presenters), None);
+        presenters.attend(&windows, at(21), false);
+        assert_eq!(presenters.attended(at(21)), Some(Side::Here));
     }
 
     #[test]

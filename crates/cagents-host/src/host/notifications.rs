@@ -853,6 +853,21 @@ impl Handle {
         Some(notices)
     }
 
+    /// Someone pressed something in `client`'s window, one of this computer's
+    /// own, `ago`.
+    pub(in crate::host) fn window_used(&self, client: ClientId, ago: Duration) {
+        let now = Instant::now();
+        let changed = self
+            .0
+            .presenters
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .use_here(client, now.checked_sub(ago).unwrap_or(now), now);
+        if changed {
+            self.change(|_| {});
+        }
+    }
+
     /// Whose windows are in use; see [`presenters::Presenters::attended`].
     pub(in crate::host) fn attended(&self) -> Option<crate::notifications::Side> {
         self.0

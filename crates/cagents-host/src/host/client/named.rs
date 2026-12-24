@@ -300,16 +300,18 @@ fn dispatch(
             reply::<PresentNotices>(frame, proof, PresentNoticesReply { notices }, Vec::new())
         }
         Some(AttendedSide::CAPABILITY) => {
-            let AttendedSide {} = payload::<AttendedSide>(frame)?;
+            let AttendedSide { used_ms_ago } = payload::<AttendedSide>(frame)?;
             super::super::agent_execution::terminals::admit_person_only(
                 host,
                 client_id,
                 super::super::agent_execution::terminals::Guardrail::Attention,
             )?;
-            let side = host
-                .services()
-                .notifications()
-                .and_then(|notifications| notifications.attended());
+            let side = host.services().notifications().and_then(|notifications| {
+                if let Some(ago) = used_ms_ago {
+                    notifications.window_used(client_id, std::time::Duration::from_millis(ago));
+                }
+                notifications.attended()
+            });
             reply::<AttendedSide>(frame, proof, AttendedSideReply { side }, Vec::new())
         }
         Some(ShowDeviceNotices::CAPABILITY) => {

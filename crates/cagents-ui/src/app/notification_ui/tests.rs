@@ -676,7 +676,35 @@ fn a_window_nobody_uses_leaves_a_fresh_notice_unread() {
     drop(app.update(Message::AcknowledgeVisiblePane { card, epoch }));
     assert!(!app.notification_ui.acknowledged_for_test(id));
 
-    // They come back to it.
+    // Losing touch with that computer brings nobody back, and typing does.
+    drop(app.update_notifications(Action::Attended(None)));
+    drop(app.sync_visible_attention());
+    drop(app.update(Message::AcknowledgeVisiblePane { card, epoch }));
+    assert!(!app.notification_ui.acknowledged_for_test(id));
+    drop(app.update_notifications(Action::Used));
+    assert!(app.notification_ui.pending.lock().unwrap().used.is_some());
+    assert!(!app.left_in_front());
+    drop(app.sync_visible_attention());
+    let epoch = app.attention_focus_epoch;
+    drop(app.update(Message::AcknowledgeVisiblePane { card, epoch }));
+    assert!(app.notification_ui.acknowledged_for_test(id));
+}
+
+/// So does returning to the window.
+#[test]
+fn a_window_someone_returns_to_reads_its_notice() {
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    app.core.set_main_window_id(Some(window::Id::RESERVED));
+    app.settings.notifications.while_focused = false;
+    app.refresh_ui.focused = true;
+    drop(app.update(Message::RefreshUi(refresh_ui::Action::Tick)));
+    let card = app.durable.cards[0].id;
+    let snapshot = attention_snapshot(card_session(&app.durable.cards[0]).unwrap());
+    let id = snapshot.notices[0].id;
+    drop(app.update_notifications(Action::Attended(Some(Side::Away))));
+    drop(app.update_notifications(Action::Snapshot(snapshot)));
+    assert!(!app.notification_ui.acknowledged_for_test(id));
+
     app.refresh_ui.focused = false;
     drop(app.update(Message::RefreshUi(refresh_ui::Action::Tick)));
     app.refresh_ui.focused = true;

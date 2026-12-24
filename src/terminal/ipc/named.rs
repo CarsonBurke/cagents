@@ -1514,9 +1514,14 @@ impl Operation for ShowDeviceNotices {
 
 /// Asks whose windows are in use, now that another computer can show this
 /// daemon's notices. A window left in front on the other side reads nothing by
-/// itself.
+/// itself, until someone presses something there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AttendedSide {}
+pub struct AttendedSide {
+    /// How long ago someone pressed something in the asking window, one of
+    /// this computer's own. It may have had the keyboard all along, so its
+    /// presence doesn't say.
+    pub used_ms_ago: Option<u64>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttendedSideReply {
@@ -5011,7 +5016,9 @@ mod tests {
             include_str!(
                 "../../../tests/fixtures/wire-formats/capabilities/notifications.attended.v1.json"
             ),
-            &AttendedSide {},
+            &AttendedSide {
+                used_ms_ago: Some(300),
+            },
             &AttendedSideReply {
                 side: Some(crate::notifications::Side::Away),
             },

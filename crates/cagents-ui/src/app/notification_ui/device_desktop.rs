@@ -126,6 +126,11 @@ impl DeviceDesktop {
         });
     }
 
+    /// Someone pressed something in the window, which had the keyboard already.
+    pub(super) fn used(&self) {
+        self.want(|wanted| wanted.used = Instant::now());
+    }
+
     fn want(&self, change: impl FnOnce(&mut Wanted)) {
         let mut wanted = self.wanted.lock().unwrap_or_else(|p| p.into_inner());
         let before = *wanted;

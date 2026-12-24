@@ -23,6 +23,8 @@ pub enum Action {
     /// Whose windows the daemon says are in use, ahead of the notices that
     /// may have come since; see [`crate::terminal_ipc::named::AttendedSide`].
     Attended(Option<Side>),
+    /// Someone pressed something in a window that was left in front.
+    Used,
     /// What stopped chats left unfinished changed.
     Unfinished(crate::chat::unfinished::Reply),
     /// What waits for usage changed.
@@ -233,6 +235,8 @@ impl ManagedActivation {
 #[derive(Default)]
 struct Pending {
     presence: Option<Presence>,
+    /// When someone came back to this window without its focus changing.
+    used: Option<Instant>,
     preferences: Option<Preferences>,
     acknowledged: BTreeSet<uuid::Uuid>,
     /// Chats the person says left nothing to do, each with what they saw.
@@ -523,7 +527,7 @@ fn observe_attended(
     client: &mut ControlClient,
     sender: &async_channel::Sender<Action>,
 ) -> Result<(), String> {
-    let side = match client.attended_side() {
+    let side = match client.attended_side(None) {
         Ok(side) => side,
         Err(error @ crate::control::ControlError::Remote { .. }) => {
             tracing::debug!(%error, "the background service did not say whose windows are in use");
@@ -658,6 +662,7 @@ fn deliver_control(
             // focus/settings update win.
             let mut newer = pending.lock().unwrap_or_else(|p| p.into_inner());
             newer.presence = newer.presence.take().or(requests.presence);
+            newer.used = newer.used.or(requests.used);
             newer.preferences = newer.preferences.or(requests.preferences);
             newer.acknowledged.extend(requests.acknowledged);
             for (chat, seen) in requests.settled {
@@ -740,6 +745,15 @@ fn deliver(client: &mut ControlClient, requests: &Pending) -> Result<(), Undeliv
         client
             .notification_presence(presence)
             .map_err(|error| Undelivered::of(&error, presence_refusal_notice(&error)))?;
+    }
+    if requests.used.is_some() {
+        match client.attended_side(requests.used) {
+            Ok(_) => {}
+            Err(error @ crate::control::ControlError::Remote { .. }) => {
+                tracing::debug!(%error, "the background service did not note that the window is in use");
+            }
+            Err(error) => return Err(Undelivered::of(&error, None)),
+        }
     }
     if requests.preferences.is_some() {
         client
@@ -1185,7 +1199,7 @@ impl Cagents {
 
     /// Whether someone works from another computer, so isn't reading what is
     /// left in front here. It waits until this window is used again.
-    fn left_in_front(&self) -> bool {
+    pub(super) fn left_in_front(&self) -> bool {
         self.notification_ui
             .attended
             .is_some_and(|side| side != Side::of_window(instance::window_slot()))
@@ -1491,10 +1505,26 @@ impl Cagents {
             }
             Action::Attended(side) => {
                 let left = self.left_in_front();
-                self.notification_ui.attended = side;
-                if left && side.is_some() && !self.left_in_front() {
+                // Losing touch with the other computer brings nobody here.
+                if !left || side.is_some() {
+                    self.notification_ui.attended = side;
+                }
+                if left && !self.left_in_front() {
                     // The dwell that ended meanwhile read nothing.
                     self.notification_ui.visible_pane = None;
+                }
+                Task::none()
+            }
+            Action::Used => {
+                if self.left_in_front() {
+                    self.notification_ui.attended = Some(Side::of_window(instance::window_slot()));
+                    self.notification_ui.visible_pane = None;
+                    match &self.notification_ui.device_desktop {
+                        Some(desktop) => desktop.used(),
+                        None => self
+                            .notification_ui
+                            .changed(|pending| pending.used = Some(Instant::now())),
+                    }
                 }
                 Task::none()
             }
