@@ -14,8 +14,6 @@ import androidx.work.workDataOf
 import dev.cagents.mobile.android.BuildConfig
 import dev.cagents.mobile.android.ComputerLink
 import dev.cagents.mobile.android.graph
-import dev.cagents.mobile.android.ssh.PhoneKey
-import dev.cagents.mobile.android.ssh.SshBridgeTransport
 import dev.cagents.mobile.client.ConnectionLost
 import dev.cagents.mobile.client.ControllerConfig
 import dev.cagents.mobile.client.NotAnswered
@@ -76,11 +74,7 @@ class AnswerWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         }
         // The computer the answer was written for, whatever is saved meanwhile.
         val settings = link.settings.value
-        val transport = SshBridgeTransport(
-            phoneKey = { PhoneKey.get(applicationContext) },
-            settings = { settings },
-            hostKeys = applicationContext.graph.hostKeys,
-        )
+        val transport = link.transport { settings }
         giveAnswer(transport, answer, ControllerConfig().clientName, BuildConfig.VERSION_NAME)
     }
 

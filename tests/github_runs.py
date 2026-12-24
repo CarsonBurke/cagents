@@ -322,6 +322,18 @@ Post job cleanup."""))
         self.job(1, status=410, log="")
         self.assertIn("Rust cli: failed in Test\n  its log could not be read: HTTP 410", self.read()[0][RUST]["detail"])
 
+    def test_a_log_nobody_could_read_leaves_the_lane_to_its_step(self):
+        self.run_at(1, "failure")
+        self.job(1, status=403, log="no")
+        entry = self.read()[0][RUST]
+        self.assertIn("its log could not be read", entry["detail"])
+        self.assertEqual(entry["lanes"], ["cli"])
+
+    def test_a_log_without_a_verdict_blames_no_lane(self):
+        self.run_at(1, "failure")
+        self.job(1, log=stamped("##[group]Run python3 -I -B scripts/rust-ci test cli\nNo space left on device\n##[error]failed"))
+        self.assertEqual(self.read()[0][RUST]["lanes"], [])
+
     def test_no_answer_keeps_what_is_known(self):
         self.run_at(1, "success")
         known, _ = self.read()
@@ -335,6 +347,16 @@ class Failures(unittest.TestCase):
         verdict = {"sha": "a", "lane": "ui", "result": "none", "step": "setup"}
         self.assertEqual(github_runs.failure_lines(stamped(json.dumps(verdict))),
                          ["not judged: it stopped in setup, for a reason outside the code"])
+
+    def test_tests_that_were_stopped_say_where(self):
+        verdict = {"sha": "a", "lane": "host", "result": "none", "step": "tests", "failed_tests": [], "failed_targets": [],
+                   "diagnostics": [], "skipped_tests": [], "stopped": [{"part": "test-others", "says": "ended with status 137", "running": ["a::hangs"]}]}
+        stopped = ["test-others ended with status 137", "  a::hangs had been running for over a minute"]
+        self.assertEqual(github_runs.failure_lines(stamped(json.dumps(verdict))),
+                         ["not judged: its tests gave no answer", *stopped])
+        verdict |= {"result": "failed", "failed_tests": [{"target": None, "test": "a::one"}]}
+        self.assertEqual(github_runs.failure_lines(stamped(json.dumps(verdict))),
+                         ["test a::one", *stopped])
 
     def test_compile_errors_come_without_the_warnings_beside_them(self):
         verdict = {"sha": "a", "lane": "ui", "result": "failed", "step": "build", "failed_tests": [], "failed_targets": [], "skipped_tests": [],

@@ -461,6 +461,7 @@ impl Listing {
                         diagnostic: None,
                         skipped_occurrences: None,
                         account: None,
+                        said: None,
                     }]
                 } else {
                     vec![]
