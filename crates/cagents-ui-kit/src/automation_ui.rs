@@ -586,8 +586,12 @@ pub struct Draft {
     base: Option<(Uuid, u64)>,
     /// The saved definition this edits, as it was at that revision.
     saved: Option<Box<Definition>>,
+    /// What was sent to be saved since then, whose replies may have been lost.
+    sent: Vec<Definition>,
     /// Why its last save was refused, while the automation is read again.
     refusal: Option<String>,
+    /// The next save replaces an edit made elsewhere.
+    replaces: bool,
     name: String,
     /// The model and reasoning effort, for the chosen provider.
     launch: ModelSelection,
@@ -648,7 +652,9 @@ impl Draft {
             baseline: None,
             base: None,
             saved: None,
+            sent: Vec::new(),
             refusal: None,
+            replaces: false,
             name: String::new(),
             launch: ModelSelection::default(),
             permission: String::new(),
@@ -1491,6 +1497,14 @@ pub struct State {
     list_unconfirmed: bool,
 }
 
+/// Whether the daemon saved `sent` as `current`: it settles by itself whether
+/// the account was chosen.
+fn saved_as(sent: &Definition, current: &Definition) -> bool {
+    let mut sent = sent.clone();
+    sent.account_chosen = current.account_chosen;
+    sent == *current
+}
+
 /// The run that keeps a blocked `automation` from starting others. Of several
 /// it holds, nothing says which.
 fn blocking_run(automation: &Automation) -> Option<Uuid> {
@@ -2019,11 +2033,11 @@ impl State {
         let automation = self.selected.as_ref().filter(|open| open.id == id)?;
         if automation.blocked.is_some() {
             Some(
-                "It’s stopped at a run. Until you see to that run, only its name and whether its runs show in the window can be changed.",
+                "It’s stopped at a run. Until that is settled, only its name, whether its runs show in the window and when its chat starts over can be changed.",
             )
         } else if automation.active_firing.is_some() {
             Some(
-                "It has a run under way. Until that ends, only its name and whether its runs show in the window can be changed.",
+                "It had a run under way when this was last read. Until that run ends or is cancelled, only its name, whether its runs show in the window and when its chat starts over can be changed.",
             )
         } else {
             None
@@ -2032,9 +2046,12 @@ impl State {
 
     /// Sends the draft to be saved over the revision it is based on.
     fn save(&mut self) -> Option<Effect> {
-        let draft = self.draft.as_ref()?;
+        let draft = self.draft.as_mut()?;
         match draft.definition(&self.models) {
             Ok(definition) => {
+                if draft.base.is_some() {
+                    draft.sent.push(definition.clone());
+                }
                 let request = match draft.base {
                     Some((id, revision)) => Request::Edit {
                         id,
@@ -2046,15 +2063,28 @@ impl State {
                 self.request(Pending::Save, request)
             }
             Err(error) => {
-                if draft.refused_for_hidden_setting(&self.models)
-                    && let Some(draft) = &mut self.draft
-                {
+                if draft.refused_for_hidden_setting(&self.models) {
                     draft.advanced = true;
                 }
                 self.set_error(error, true);
                 None
             }
         }
+    }
+
+    /// Whether `result`, read after a save failed, has that save in it: only
+    /// its reply was lost.
+    fn save_landed(&self, result: &Result<Response, String>) -> bool {
+        let (Some(draft), Ok(Response::Automation(current))) = (&self.draft, result) else {
+            return false;
+        };
+        draft
+            .base
+            .is_some_and(|(id, revision)| current.id == id && current.revision != revision)
+            && draft
+                .sent
+                .last()
+                .is_some_and(|sent| saved_as(sent, &current.definition))
     }
 
     /// An edit was refused, and `result` is the automation as it is now. One
@@ -2068,7 +2098,11 @@ impl State {
             (Ok(Response::Automation(current)), Some((id, revision))) if current.id == *id => {
                 let changed = current.revision != *revision;
                 *revision = current.revision;
-                let edited = draft.saved.as_deref() != Some(&current.definition);
+                let edited = draft.saved.as_deref() != Some(&current.definition)
+                    && !draft
+                        .sent
+                        .iter()
+                        .any(|sent| saved_as(sent, &current.definition));
                 draft.saved = Some(Box::new(current.definition.clone()));
                 self.selected = Some(*current);
                 changed.then_some(edited)
@@ -2077,11 +2111,8 @@ impl State {
         };
         match changed {
             Some(false) => return self.save(),
-            Some(true) => self.set_error(
-                "This automation was changed elsewhere since you opened it. Save again to replace those changes with yours."
-                    .into(),
-                true,
-            ),
+            // The form says so until it is saved or closed.
+            Some(true) => draft.replaces = true,
             None => {
                 // The daemon doesn't say which field it refused, and the
                 // visible ones passed here: show the rest beside it.
@@ -3081,9 +3112,11 @@ impl State {
                 }
                 return None;
             }
-            if matches!(pending, Pending::Resave) {
-                return self.read_after_refusal(result);
-            }
+            let pending = match pending {
+                Pending::Resave if self.save_landed(&result) => Pending::Save,
+                Pending::Resave => return self.read_after_refusal(result),
+                pending => pending,
+            };
             match result {
                 Err(error) => {
                     if let (Pending::Save, Some(draft)) = (pending, &mut self.draft)
@@ -3179,7 +3212,7 @@ impl State {
                     }
                 }
                 Ok(Response::Automation(automation)) => {
-                    let id = automation.id;
+                    let (id, enabled) = (automation.id, automation.enabled);
                     if self.selected.as_ref().map(|selected| selected.id) != Some(id) {
                         self.forget_lifecycle();
                     }
@@ -3193,8 +3226,12 @@ impl State {
                         self.rows.sort_by_key(|row| row.id);
                     }
                     self.selected = Some(*automation);
-                    if matches!(pending, Pending::Show { .. }) {
+                    if matches!(pending, Pending::Show { .. }) && !self.shows_commands() {
                         self.opened = Some(id);
+                    }
+                    // It was reviewed, which is what a saved one asks for.
+                    if matches!(pending, Pending::Mutate) && enabled {
+                        self.notice = None;
                     }
                     if matches!(pending, Pending::Save) {
                         self.draft = None;
@@ -3505,10 +3542,6 @@ impl State {
             {
                 self.manual_requests
                     .insert(*id, (*execution_revision, *request));
-            }
-            // It was reviewed, which is what a saved one asks for.
-            if matches!(confirmation.request, Request::SetEnabled { .. }) {
-                self.notice = None;
             }
             return self.request(Pending::Mutate, confirmation.request);
         }

@@ -7385,14 +7385,15 @@ fn an_edit_replaces_one_made_elsewhere_only_when_saved_again() {
     now.revision += 1;
     now.definition.prompt.push_str(" And say so.");
     assert!(refuse_save(&mut state, "Automation changed; reload it", Ok(now.clone())).is_none());
+    // It is still said once something else is changed.
+    state.update(Action::Field(Field::Name, "Renamed again".into()));
     assert!(
-        state
-            .error
-            .as_deref()
-            .unwrap()
-            .contains("changed elsewhere")
+        Outline::of(&state, 900.0, 2400.0)
+            .texts
+            .iter()
+            .any(|(text, _)| text.contains("changed elsewhere"))
     );
-    assert_eq!(state.draft.as_ref().unwrap().name, "Renamed");
+    assert_eq!(state.draft.as_ref().unwrap().name, "Renamed again");
     assert!(matches!(
         state.update(Action::Save),
         Some(Effect::Request { request: Request::Edit { revision, .. }, .. })
@@ -7445,6 +7446,74 @@ fn enabling_a_saved_automation_clears_its_notice() {
     };
     state.update(Action::Enable);
     let generation = state.confirmation.as_ref().unwrap().generation;
-    assert!(state.update(Action::Confirm(generation)).is_some());
+    let Some(Effect::Request { sequence, .. }) = state.update(Action::Confirm(generation)) else {
+        panic!("it is enabled");
+    };
+    assert!(state.notice.is_some(), "it may still be refused");
+    let mut enabled = state.selected.clone().unwrap();
+    enabled.enabled = true;
+    state.update(Action::Received {
+        sequence,
+        result: std::sync::Arc::new(Ok(Response::Automation(enabled.into()))),
+    });
     assert_eq!(state.notice, None);
+}
+
+/// A save whose reply was lost is found saved, not taken for someone else's
+/// edit; also when the automation could be read only after another try.
+#[test]
+fn a_save_whose_reply_was_lost_is_found_saved() {
+    for read_failed_first in [false, true] {
+        let (mut state, mut now) = editing(None, None);
+        state.update(Action::Field(Field::Name, "Renamed".into()));
+        now.revision += 1;
+        now.definition = state.draft.as_ref().unwrap().definition(&models()).unwrap();
+        now.definition.account_chosen = !now.definition.account_chosen;
+        if read_failed_first {
+            let lost = Err("Connection lost".to_owned());
+            assert!(refuse_save(&mut state, "Connection lost", lost).is_none());
+            assert!(state.draft.is_some());
+        }
+        refuse_save(&mut state, "Connection lost", Ok(now.clone()));
+        assert!(state.draft.is_none(), "it was saved");
+        assert!(state.error.is_none());
+        assert!(state.notice.as_deref().unwrap().starts_with("Saved."));
+        assert_eq!(state.selected.as_ref().unwrap().revision, now.revision);
+    }
+}
+
+/// What is written after a save whose reply was lost is saved over it.
+#[test]
+fn an_edit_is_saved_over_its_own_save_whose_reply_was_lost() {
+    let (mut state, mut now) = editing(None, None);
+    state.update(Action::Field(Field::Name, "Renamed".into()));
+    now.revision += 1;
+    now.definition = state.draft.as_ref().unwrap().definition(&models()).unwrap();
+    let lost = Err("Connection lost".to_owned());
+    assert!(refuse_save(&mut state, "Connection lost", lost).is_none());
+    state.update(Action::Field(Field::Name, "Renamed again".into()));
+    assert!(matches!(
+        refuse_save(&mut state, "Automation changed; reload it", Ok(now.clone())),
+        Some(Effect::Request { request: Request::Edit { revision, definition, .. }, .. })
+            if revision == now.revision && definition.name == "Renamed again"
+    ));
+}
+
+/// An automation read behind the saved commands was not seen.
+#[test]
+fn an_automation_read_behind_the_commands_is_not_opened() {
+    let row = automation();
+    let mut state = State {
+        rows: vec![row.summary(None)].into(),
+        ..State::default()
+    };
+    let Some(Effect::Request { sequence, .. }) = state.update(Action::Select(row.id)) else {
+        panic!("the automation is read");
+    };
+    state.show_commands();
+    state.update(Action::Received {
+        sequence,
+        result: std::sync::Arc::new(Ok(Response::Automation(row.into()))),
+    });
+    assert_eq!(state.take_opened(), None);
 }

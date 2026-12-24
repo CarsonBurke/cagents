@@ -236,6 +236,9 @@ impl Draft {
             "A run is skipped if the one before is still going, or if it's missed by more than 15 minutes."
         };
         fields = fields.push(crate::design::caption(format!("{saving} {overlap}")));
+        if self.replaces {
+            fields = fields.push(crate::design::failure(CHANGED_ELSEWHERE));
+        }
         if let Some(error) = error {
             fields = fields.push(crate::design::failure(error));
         }
@@ -257,6 +260,8 @@ impl Draft {
 }
 
 use crate::launch_form::section as form_section;
+
+const CHANGED_ELSEWHERE: &str = "This automation was changed elsewhere since you opened it. Save again to replace those changes with yours, or cancel to see them.";
 
 /// What the prompt of an automation on the steward queue can name, and that
 /// it is all the agent is told.
