@@ -545,19 +545,19 @@ fn view_scope_hold_detail<'a>(
         if state.refused_saved_checkouts.contains_key(scope) {
             Some((scope, "its saved checkout could not be verified"))
         } else if state.seeding.contains(scope) {
-            Some((
-                scope,
-                "its view is still being restored into the shared workspace",
-            ))
+            Some((scope, "its panes are still being restored"))
         } else if state.seed_failures.contains_key(scope) {
-            Some((scope, "the shared workspace refused its saved view"))
+            Some((scope, "the background service refused its saved panes"))
         } else if state.blocked.contains(scope) {
             Some((
                 scope,
                 "its view holds a managed agent this window may not show yet",
             ))
         } else if !state.initialized.contains(scope) {
-            Some((scope, "the shared workspace has not admitted its view"))
+            Some((
+                scope,
+                "the background service has not accepted its panes yet",
+            ))
         } else {
             None
         }

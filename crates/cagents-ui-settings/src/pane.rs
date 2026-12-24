@@ -2347,6 +2347,9 @@ fn former_shortcut_words(field: SettingsField) -> &'static str {
         SettingsField::ShortcutNewThread => "thread conversation",
         SettingsField::ShortcutChatPermissions => "permission mode conversation",
         SettingsField::ShortcutToggleCheckouts => "checkouts",
+        SettingsField::ShortcutOpenProject => "new project add project",
+        SettingsField::ShortcutPreviousWorkspace => "previous workspace",
+        SettingsField::ShortcutNextWorkspace => "next workspace",
         _ => "",
     }
 }

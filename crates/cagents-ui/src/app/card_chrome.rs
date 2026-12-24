@@ -1754,7 +1754,7 @@ impl Cagents {
         {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                "Cagents needs to reach this pane's shared workspace before it can retry the terminal. Reconnect, then try again.",
+                "cagents needs to reach its background service before it can retry the terminal. Reconnect, then try again.",
             ));
             return Task::none();
         }

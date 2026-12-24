@@ -1082,15 +1082,14 @@ pub(super) fn footer<'a>(compact: bool, modal_open: bool) -> Element<'a, Sidebar
 /// this box.
 pub(super) fn search<'a>(state: &'a SidebarState, modal_open: bool) -> Element<'a, SidebarAction> {
     let width = Length::Fill;
-    let mut input =
-        crate::ui_controls::field::search("Search projects, branches, channels", &state.nav.query)
-            // The rows' inset rather than the list grid's, so the field's
-            // placeholder starts on the rows' label column. COSMIC keeps 8px
-            // between a field's glyph and its text, where the rows keep 4px
-            // after a wider icon column, so the glyph's centre sits 2px
-            // before the row icons' centres; the text lines up exactly.
-            .padding([crate::ui_controls::field::INSET_Y, ROW_GUTTER])
-            .width(width);
+    let mut input = crate::ui_controls::field::search("Search projects", &state.nav.query)
+        // The rows' inset rather than the list grid's, so the field's
+        // placeholder starts on the rows' label column. COSMIC keeps 8px
+        // between a field's glyph and its text, where the rows keep 4px
+        // after a wider icon column, so the glyph's centre sits 2px
+        // before the row icons' centres; the text lines up exactly.
+        .padding([crate::ui_controls::field::INSET_Y, ROW_GUTTER])
+        .width(width);
     if !modal_open {
         input = input
             .on_input(SidebarAction::SearchChanged)

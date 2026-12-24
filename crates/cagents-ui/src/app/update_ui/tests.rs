@@ -84,8 +84,7 @@ fn an_installed_window_inspects_while_focused_and_when_focus_or_the_daemon_chang
 /// each window has already shown; only something it has not said is new.
 #[test]
 fn a_failed_update_does_not_repeat_what_this_window_reported() {
-    let report =
-        "2 saved panes are waiting for the shared workspace: \u{201c}A\u{201d}, \u{201c}B\u{201d}.";
+    let report = "2 saved panes are waiting for your projects to load: \u{201c}A\u{201d}, \u{201c}B\u{201d}.";
     for (message, shown) in [
         (
             format!(

@@ -344,7 +344,7 @@ pub(super) async fn flush_workspace(
             .and_then(|()| {
                 save.flush
                     .recv_timeout(Duration::from_secs(20))
-                    .map_err(|error| format!("workspace save did not complete: {error}"))?
+                    .map_err(|error| format!("this window did not finish saving: {error}"))?
             });
         (saved, result)
     })

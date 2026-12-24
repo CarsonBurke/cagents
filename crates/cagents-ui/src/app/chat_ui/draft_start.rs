@@ -1517,7 +1517,7 @@ impl Cagents {
                 return adopted;
             };
             runtime.error = Some(if source_matches {
-                "The workspace changed while saving. Nothing was started; your draft is retained, so send it again when ready.".into()
+                "Your projects changed while saving. Nothing was started; your draft is retained, so send it again when ready.".into()
             } else {
                 "This draft changed in another window while saving. Nothing was started; your draft is retained, so review it and send again.".into()
             });
@@ -1545,7 +1545,7 @@ impl Cagents {
         {
             self.release_draft_start_capture(target.card);
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
-                runtime.error = Some("The draft or its workspace changed while saving. Nothing was started; review it and send again.".into());
+                runtime.error = Some("The draft or its channel changed while saving. Nothing was started; review it and send again.".into());
             }
             return self.restore_failed_draft_start_focus(target, &source);
         }

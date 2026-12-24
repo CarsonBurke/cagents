@@ -404,9 +404,7 @@ impl Cagents {
                         .map_err(|error| super::request_failure::Failure::of(activity, error))?
                         != registry
                     {
-                        return Err(
-                            "The automation's workspace changed. Open the agent again.".into()
-                        );
+                        return Err("Your projects changed meanwhile. Open the agent again.".into());
                     }
                     let agent = crate::model::AgentId::from_uuid(card.as_uuid());
                     // Without an answer, opening it for good loses nothing the

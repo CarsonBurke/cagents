@@ -1024,9 +1024,7 @@ impl Cagents {
         if self.shared_views.seeding.contains(&scope) {
             Some("This pane opens once cagents finishes restoring its channel.")
         } else if self.shared_views.seed_failures.contains_key(&scope) {
-            Some(
-                "cagents couldn't restore this channel into the shared workspace, so this pane can't open yet.",
-            )
+            Some("cagents couldn't restore this channel, so this pane can't open yet.")
         } else if self.shared_views.blocked.contains(&scope) {
             Some(
                 "This pane opens once cagents finishes restoring another view that shares a chat with this channel.",
