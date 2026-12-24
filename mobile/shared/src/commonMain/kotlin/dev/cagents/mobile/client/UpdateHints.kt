@@ -12,6 +12,12 @@ fun diffHint(computer: String): String = "Diffs need a newer cagents on ${named(
 /** Where a transcript image would open. */
 fun imageHint(computer: String): String = "Images need a newer cagents on ${named(computer)}"
 
+/** Said beneath an answer whose pictures the computer doesn't send. */
+fun pictureHint(computer: String): String = "Update cagents on ${named(computer)} to see the pictures here."
+
+/** Said beneath an answer whose pictures this phone isn't allowed to see. */
+fun allowPicturesHint(computer: String): String = "To see the pictures here, allow this phone to start work in cagents on ${named(computer)}."
+
 /** For attaching a photo. */
 fun photoHint(computer: String): String = "Update cagents on ${named(computer)} to send photos."
 

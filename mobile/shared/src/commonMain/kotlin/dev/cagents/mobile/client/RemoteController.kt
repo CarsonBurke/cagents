@@ -244,6 +244,9 @@ class RemoteController(
      */
     private val stopping = Mutex()
 
+    /** Held while the computer reads a page of a transcript detail. */
+    private val readingDetail = Mutex()
+
     /** Restarts under way, each of which starts the loop once done. Guarded by [locked]. */
     private var restarts = 0
 
@@ -693,9 +696,13 @@ class RemoteController(
     }
 
     suspend fun readDetail(request: Call.ReadDetail): DetailPage {
-        // Reads can end with their watch when the app goes to the background.
-        val bridge = current ?: throw ConnectionLost("Not connected to the computer.")
-        val page = bridge.call(request).page
+        // The computer reads one at a time, and refuses another meanwhile. One
+        // whose reader left is heard out, since it goes on there all the same.
+        val page = readingDetail.withLock {
+            // Reads can end with their watch when the app goes to the background.
+            val bridge = current ?: throw ConnectionLost("Not connected to the computer.")
+            withContext(NonCancellable) { bridge.call(request).page }
+        }
         if (page == null || page.kind != request.kind || (page.next != null && page.next == request.cursor)) {
             throw RequestFailed(RemoteError(ErrorCode.Internal, "The computer sent an unexpected transcript page."))
         }

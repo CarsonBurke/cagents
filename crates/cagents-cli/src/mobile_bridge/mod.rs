@@ -31,6 +31,7 @@ mod history;
 mod merge;
 mod overview;
 mod partials;
+mod pictures;
 mod presence;
 mod publish;
 mod push;
@@ -145,6 +146,8 @@ impl Scope {
             (self.start_work, api::Feature::StartWork),
             (self.publish, api::Feature::Publish),
             (self.merge, api::Feature::Merge),
+            // Files an agent names, which it could be led to name.
+            (self.start_work, api::Feature::Pictures),
         ]
         .into_iter()
         .filter_map(|(allowed, feature)| (!allowed).then_some(feature))
@@ -381,6 +384,7 @@ const FEATURES: &[api::Feature] = &[
     api::Feature::Publish,
     api::Feature::Usage,
     api::Feature::AccountDefault,
+    api::Feature::Pictures,
 ];
 
 /// How long the computer waits to take an answer given outside its
@@ -925,7 +929,7 @@ impl Bridge {
             outcome_slots: Arc::new(()),
             searches: Arc::default(),
             settings: work::installation_settings(),
-            detail: Arc::default(),
+            detail: Arc::new(details::Shared::new(scope.start_work)),
             terminal: None,
             outbox,
             push,
@@ -1183,8 +1187,17 @@ impl Bridge {
             api::Call::ReadImage {
                 session,
                 item,
+                picture,
                 cursor,
-            } => self.read_detail(id, &session, details::Request::Image { item, cursor }),
+            } => self.read_detail(
+                id,
+                &session,
+                details::Request::Image {
+                    item,
+                    picture,
+                    cursor,
+                },
+            ),
             api::Call::SendImage {
                 session,
                 text,

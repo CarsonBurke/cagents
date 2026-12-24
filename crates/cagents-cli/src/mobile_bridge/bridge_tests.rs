@@ -85,6 +85,7 @@ fn a_phone_from_before_features_still_connects_and_keeps_its_details() {
             "publish",
             "usage",
             "account_default",
+            "pictures",
             "merge",
             "answer_unwatched",
             "history",
@@ -152,18 +153,20 @@ fn a_phone_paired_without_start_work_is_told_it_is_withheld() {
     let follow = Scope::from(Allowed::follow());
     let welcome = welcome(api::API_VERSION, follow, None, CURRENT);
     assert!(!welcome.features.contains(&api::Feature::StartWork));
+    assert!(!welcome.features.contains(&api::Feature::Pictures));
     assert_eq!(
         welcome.withheld,
         [
             api::Feature::StartWork,
             api::Feature::Publish,
-            api::Feature::Merge
+            api::Feature::Merge,
+            api::Feature::Pictures
         ]
     );
     let line = serde_json::to_value(api::ServerLine::Welcome(welcome)).unwrap();
     assert_eq!(
         line["withheld"],
-        serde_json::json!(["start_work", "publish", "merge"])
+        serde_json::json!(["start_work", "publish", "merge", "pictures"])
     );
     // One allowed when the question named only starting agents may still
     // start them, and is refused the rest by name.

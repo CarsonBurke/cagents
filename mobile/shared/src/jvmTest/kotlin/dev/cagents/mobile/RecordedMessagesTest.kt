@@ -530,6 +530,19 @@ class RecordedMessagesTest {
     }
 
     @Test
+    fun anAnswerSaysWhatItsPicturesAre() {
+        assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome pictures")).welcome.supports(Feature.Pictures))
+        val (before, after) = event<Event.Conversation>("event conversation pictures").update.items.single().pictures
+        assertEquals("/tmp/before.png", before.address)
+        assertEquals(1080 to 2400, before.width to before.height)
+        assertTrue(before.changed)
+        assertNull(before.unavailable)
+        assertEquals("This picture isn’t on the computer.", after.unavailable)
+        assertEquals(0, after.width)
+        assertTrue(event<Event.Conversation>("event conversation").update.items.all { it.pictures.isEmpty() })
+    }
+
+    @Test
     fun severalPhotosNeedTheirOwnFeature() {
         assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome multiple images")).welcome.supports(Feature.MultipleImages))
         assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome start work")).welcome.supports(Feature.MultipleImages))
@@ -819,6 +832,7 @@ class RecordedMessagesTest {
             "conversation.output" to Call.ReadDetail(session, "c", DetailKind.Output),
             "conversation.diff" to Call.ReadDetail(session, "edit", DetailKind.Diff, "src/lib.rs", "next"),
             "conversation.image" to Call.ReadDetail(session, "image", DetailKind.Image),
+            "conversation.image picture" to Call.ReadDetail(session, "answer", DetailKind.Image, picture = "3f1c9a7be0d24c58"),
             "conversation.send_image" to Call.SendImage(session, "Look here", SendMode.Send, ImageAttachment("image.png", "aW1hZ2U=")),
             "conversation.send_images" to Call.SendImages(
                 session,

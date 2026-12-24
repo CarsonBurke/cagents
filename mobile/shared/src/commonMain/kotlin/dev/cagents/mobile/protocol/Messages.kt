@@ -123,6 +123,9 @@ enum class Feature(override val wire: String) : WireEnum {
 
     /** Reading how a conversation a usage limit stopped goes on, and changing it, with [Call.ReadLimitWait]. */
     LimitWaits("limit_waits"),
+
+    /** [Item.pictures]: showing the pictures of an answer and of an agent's tools where they are. */
+    Pictures("pictures"),
 }
 
 /**
@@ -1112,6 +1115,25 @@ data class Item(
     val at: Long? = null,
     /** What the desktop's row for this step says; absent for text and deliveries. Sent under [Feature.StepTitles]. */
     val step: StepTitle? = null,
+    /** What the images in an agent's text are, or the image an image item is. Sent under [Feature.Pictures]. */
+    val pictures: List<Picture> = emptyList(),
+)
+
+/** A picture an [Item] shows, read with [Call.ReadDetail]'s `picture`. */
+@Serializable
+data class Picture(
+    val id: String,
+    /** The image's address in the item's text, as written there; empty for an image item's own. */
+    val address: String = "",
+    /** Its size in pixels as it shows; 0 when the computer couldn't tell. */
+    val width: Int = 0,
+    val height: Int = 0,
+    /** Changes when the file does. */
+    val version: String = "",
+    /** The file was written again after the text that shows it. */
+    val changed: Boolean = false,
+    /** Why there is nothing to load, for the person. */
+    val unavailable: String? = null,
 )
 
 /**

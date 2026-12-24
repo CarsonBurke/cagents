@@ -7,6 +7,7 @@ import kotlinx.serialization.descriptors.buildClassSerialDescriptor
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -181,6 +182,9 @@ object ItemSerializer : KSerializer<Item> {
             at = obj.long("at"),
             // A step the app can't read leaves the item without one rather than failing the update.
             step = (obj["step"] as? JsonObject)?.let { runCatching { json.decodeFromJsonElement<StepTitle>(it) }.getOrNull() },
+            pictures = (obj["pictures"] as? JsonArray).orEmpty().mapNotNull {
+                runCatching { json.decodeFromJsonElement<Picture>(it) }.getOrNull()
+            },
         )
     }
 
@@ -442,11 +446,14 @@ sealed class Call(val op: String) {
         val kind: DetailKind,
         val path: String? = null,
         val cursor: String? = null,
+        /** The [Picture.id] of one of the item's [Item.pictures]; without it, the image the item is. */
+        val picture: String? = null,
     ) : OnSession("conversation.${kind.wire}") {
         override fun params() = buildJsonObject {
             put("session", session)
             put("item", item)
             path?.let { put("path", it) }
+            picture?.let { put("picture", it) }
             cursor?.let { put("cursor", it) }
         }
     }

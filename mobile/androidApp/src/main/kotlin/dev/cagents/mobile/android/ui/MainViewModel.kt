@@ -68,6 +68,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.Dispatchers
@@ -627,6 +628,8 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
 
     suspend fun readDetail(request: Call.ReadDetail) = controller.readDetail(request)
 
+    /** Held while an image of a transcript is on its way from the computer. */
+    internal val readingImage = Mutex()
 
     fun interrupt(session: String) = change { controller.interrupt(session) }
 
