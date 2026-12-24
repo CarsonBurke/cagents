@@ -1,7 +1,8 @@
 //! A device window's GitHub. The device's gh reads each project's pull
 //! requests and creates new ones, so the sidebar shows a device checkout's
 //! pull request and checks, and the project's pull requests, as a local
-//! window shows its own; a pull request or repository opens on GitHub here.
+//! window shows its own. A pull request opens in this window, a repository on
+//! GitHub.
 
 use super::*;
 use crate::repository::{GitHubRead, RepositoryRequest};

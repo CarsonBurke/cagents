@@ -228,6 +228,10 @@ impl Application for Editor {
             app.lsp_next(),
             app.load_checkout_journal(),
         ];
+        if !cagents::device::is_remote() {
+            // So that the first commit needn't wait for it.
+            std::thread::spawn(cagents::account::probe::ask_shell);
+        }
         tasks.push(app.sync_window_title());
         tasks.push(app.next_launch_request());
         // What the command line named opens after the saved tabs, beside
@@ -1554,7 +1558,7 @@ impl Application for Editor {
                                     cagents::repository::selection_pathspecs(&request.tracked);
                                 paths.extend(request.untracked.iter().cloned());
                                 let result = tokio::task::spawn_blocking(move || {
-                                    Index::new(&RepositoryService::system("git"))
+                                    Index::new(&changing_git())
                                         .discard_undoably(&request, &CancellationToken::default())
                                 })
                                 .await
@@ -1647,7 +1651,7 @@ impl Application for Editor {
                             cosmic::task::future(async move {
                                 let submitted = message.clone();
                                 let result = tokio::task::spawn_blocking(move || {
-                                    let service = RepositoryService::system("git");
+                                    let service = changing_git();
                                     HistoryMutations::new(&service).commit_shown(
                                         &CommitRequest { worktree, message },
                                         amend,
@@ -1694,7 +1698,7 @@ impl Application for Editor {
                             };
                             cosmic::task::future(async move {
                                 let result = tokio::task::spawn_blocking(move || {
-                                    RepositoryService::system("git").push(
+                                    changing_git().push(
                                         &PushRequest {
                                             worktree,
                                             branch,

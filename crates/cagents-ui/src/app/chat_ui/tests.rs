@@ -18848,20 +18848,26 @@ fn a_conversations_activity_projects_nothing() {
     let card = live_chat(&mut app, Some("session"));
     app.open_pane_inspector_now(card);
     let conversation = chat_runtime(&app, card).session.id;
-    let listing = Arc::new(crate::app::chat_activity::Listing {
-        children_truncated: true,
-        ..Default::default()
-    });
+    let read = |app: &mut Cagents, children_truncated| {
+        let listing = Arc::new(crate::app::chat_activity::Listing {
+            children_truncated,
+            ..Default::default()
+        });
+        let before = projections();
+        drop(
+            app.update(Message::ChatActivity(crate::app::chat_activity::Read {
+                conversation,
+                listing: listing.clone(),
+            })),
+        );
+        assert!(Arc::ptr_eq(&chat_runtime(app, card).activity, &listing));
+        projections() - before
+    };
 
-    let before = projections();
-    drop(
-        app.update(Message::ChatActivity(crate::app::chat_activity::Read {
-            conversation,
-            listing: listing.clone(),
-        })),
-    );
-    assert!(Arc::ptr_eq(&chat_runtime(&app, card).activity, &listing));
-    assert_eq!(projections(), before);
+    // Opening the inspector outside an update left its projection owed, which
+    // the first update of any kind pays.
+    assert_eq!(read(&mut app, false), 1);
+    assert_eq!(read(&mut app, true), 0);
 }
 
 #[test]
