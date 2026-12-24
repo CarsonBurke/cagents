@@ -73,6 +73,10 @@ use std::sync::Condvar;
 /// conversation or terminal starting, settling or leaving, a window releasing
 /// the person's follow-ups, an account file changing, or a deadline.
 const RETRY: Duration = Duration::from_secs(15);
+/// When the courier first looks again at a chat whose helper died and left
+/// something running. That is mostly a provider on its way out, so it looks
+/// soon, and then less and less often, up to [`RETRY`].
+const LOST_HELPER_RETRY: Duration = Duration::from_millis(500);
 const CLAIM_LOCK_RETRY: Duration = Duration::from_millis(50);
 const CLAIM_WARNING_INTERVAL: Duration = Duration::from_secs(300);
 /// Only used when the courier cannot start a thread to wait for an answer.
@@ -1551,6 +1555,9 @@ struct WakeState {
     claim_retries: Option<ClaimRetries>,
     last_claim_warning: Option<Instant>,
     late_answers: Vec<PendingAnswer>,
+    /// How long until the next look at a chat whose helper died and left
+    /// something running, while there is one.
+    lost_helper_wait: Option<Duration>,
     #[cfg(test)]
     fail_answer_spawn: bool,
     compactions: BTreeMap<TerminalId, compact::Pending>,
@@ -2098,10 +2105,7 @@ impl Handle {
             state.delivery_retry_at.take_if(|at| *at <= super::now());
         }
         // Before the queued prompts, as an agent it cuts off goes on with them.
-        let lost_helper = with_control(host, || {
-            crate::host::chat::retained_actor::settle_lost_helpers(host)
-        })
-        .unwrap_or(false);
+        let lost_helper_due = self.settle_lost_helpers(host);
         // From the first pass on, something starts what was cut off.
         crate::host::unfinished::runs_changed(host);
         let (queued_failed, deferred) = self.start_queued(host);
@@ -2121,7 +2125,6 @@ impl Handle {
         };
         // A held update fence wakes the courier when it releases.
         let retry = (queued_failed
-            || lost_helper
             || (delivery_failed && update != UpdateWait::Held)
             || update == UpdateWait::Retry
             || !watching_accounts && !limits.is_empty())
@@ -2130,6 +2133,7 @@ impl Handle {
             released,
             reset,
             retry,
+            lost_helper_due,
             deferred,
             compaction_due,
             continuation_due,
@@ -2138,6 +2142,25 @@ impl Handle {
         .into_iter()
         .flatten()
         .min())
+    }
+
+    /// Settles the chats whose helper died, and returns when to look again at
+    /// one that is left. Without one, the pass waits for no admission.
+    fn settle_lost_helpers(&self, host: &SharedHost) -> Option<u64> {
+        let left = !host.chat_presentation().lost_helpers().is_empty()
+            && with_control(host, || {
+                crate::host::chat::retained_actor::settle_lost_helpers(host)
+            })
+            // An update holds it, and wakes the courier once it ends.
+            .unwrap_or(false);
+        let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        let wait = left.then(|| {
+            state
+                .lost_helper_wait
+                .map_or(LOST_HELPER_RETRY, |last| (last * 2).min(RETRY))
+        });
+        state.lost_helper_wait = wait;
+        wait.map(|wait| super::now().saturating_add(wait.as_millis() as u64))
     }
 
     fn deferred_deadline(&self, now: u64) -> Option<u64> {

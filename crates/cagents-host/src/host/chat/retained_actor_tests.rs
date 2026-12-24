@@ -5098,6 +5098,7 @@ fn a_same_boot_claude_actor_killed_without_retirement_closes_once_nothing_surviv
             panic!("expected a prepared resume");
         };
         assert_eq!(session.launch.session_id, confirmed.launch.session_id);
+        let reopened = session.id;
         start_execution(
             &host,
             0,
@@ -5105,9 +5106,9 @@ fn a_same_boot_claude_actor_killed_without_retirement_closes_once_nothing_surviv
             Arc::new(chat::protocol::ExecutionContext::capture(&root.join("project")).unwrap()),
         )
         .expect("a conversation whose helper died can be opened again");
-        let successor = host.lock().unwrap().chats[&id].handle();
+        let successor = host.lock().unwrap().chats[&reopened].handle();
         assert_ne!(successor.actor_identity().unwrap(), identity);
-        process(&host, 0, ClientRequest::ChatClose { chat_id: id }).unwrap();
+        process(&host, 0, ClientRequest::ChatClose { chat_id: reopened }).unwrap();
         return;
     }
     if mode == "open" {
