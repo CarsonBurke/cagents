@@ -657,6 +657,17 @@ impl<Message> Widget<Message, Theme, Renderer> for Reorder<'_, Message> {
                     .contains(*point)
                 })
             });
+            // Dropped there it goes last, whichever tabs are scrolled beneath
+            // that end of the strip.
+            let successor = |drag: &Drag| {
+                let past = !*alt
+                    && clipped.is_some_and(|bounds| drag.position.x >= bounds.x + bounds.width);
+                if past {
+                    None
+                } else {
+                    before(items, drag.source, drag.position.x - layout.bounds().x)
+                }
+            };
             if !cancel
                 && !shell.is_event_captured()
                 && matches!(
@@ -708,7 +719,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Reorder<'_, Message> {
                         Event::Window(window::Event::RedrawRequested(now)) => *now,
                         _ => Instant::now(),
                     };
-                    let successor = before(items, drag.source, drag.position.x - layout.bounds().x);
+                    let successor = successor(drag);
                     if let Some(due) = Settling::follow(&mut drag.marker, successor, now) {
                         shell.request_redraw_at(due);
                     }
@@ -721,8 +732,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Reorder<'_, Message> {
                     let drag = state.drag.take().unwrap();
                     if dragged.is_some() {
                         if drag.moved {
-                            let successor =
-                                before(items, drag.source, drag.position.x - layout.bounds().x);
+                            let successor = successor(&drag);
                             if destination(&drag.order, drag.source, successor)
                                 != drag.order.iter().position(|id| *id == drag.source)
                             {

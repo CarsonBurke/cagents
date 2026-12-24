@@ -2516,24 +2516,21 @@ impl Cagents {
         &'a self,
         content: Element<'a, Message>,
     ) -> Element<'a, Message> {
-        // Built as it is laid out, so that the frame that resizes the strip
-        // draws its tabs at their new width.
-        let tabs = crate::ui_controls::responsive(|size| self.tab_strip(size.width))
-            .height(Length::Shrink);
-        let tabs = crate::interaction::hover_region(
-            widget::container(tabs).id(tab_strip_id()),
-            // Answered while the pointer stays, whether or not the hold
-            // still fits the strip: `refresh_tabs_hold` renews it.
-            self.chrome_ui.tabs_hold.is_held(),
-            |over| Message::ChromeUi(Action::TabsHover(over)),
+        let tabs = crate::tab_strip::laid_out(
+            tab_strip_id(),
+            crate::tab_strip::Hover {
+                // Answered while the pointer stays, whether or not the hold
+                // still fits the strip: `refresh_tabs_hold` renews it.
+                held: self.chrome_ui.tabs_hold.is_held(),
+                on_hover: Box::new(|over| Message::ChromeUi(Action::TabsHover(over))),
+            },
+            |width| Message::ChromeUi(Action::TabsMeasured(width)),
+            |width| self.tab_strip(width),
         );
         let actions = widget::row::with_children(self.workflow_header())
             .spacing(space::XXS)
             .align_y(Alignment::Center);
-        // Reported on the first layout and whenever the strip's size changes.
-        let tabs = iced::widget::sensor(tabs)
-            .on_resize(|size: iced::Size| Message::ChromeUi(Action::TabsMeasured(size.width)));
-        let header = self.native_header(tabs.into(), Some(actions.into()), true);
+        let header = self.native_header(tabs, Some(actions.into()), true);
         // Its tips open over the panes, and a browser page draws over what
         // the window draws.
         #[cfg(target_os = "linux")]
@@ -3024,7 +3021,8 @@ impl Cagents {
         // or crashed tab does, rather than a slot after the title: on a
         // shrunk tab every trailing icon is title the reader cannot see. So
         // does what the agent is up to there, which a wider tab shows after
-        // its title; the tab's tip says all of it.
+        // its title: only a failure beside something it asks for keeps a
+        // mark there, since neither hides the other. The tab's tip says it.
         let mut trailing_attention = sidebar::attention_indicator(attention);
         let mark: Element<'_, Message> = match status.as_ref().map(|status| status.mark) {
             Some(TabMark::Spinner) => crate::ui_controls::activity_spinner(
@@ -3038,7 +3036,16 @@ impl Cagents {
                 .into(),
             Some(TabMark::Own) | None => match attention.state().filter(|_| compact) {
                 Some(state) => {
-                    trailing_attention = None;
+                    trailing_attention =
+                        attention
+                            .failure()
+                            .filter(|_| state.waits_on_user())
+                            .map(|_| {
+                                sidebar::attention_mark(
+                                    AttentionState::Failed,
+                                    design::ROW_ICON_SIZE,
+                                )
+                            });
                     sidebar::attention_mark(state, design::ROW_ICON_SIZE)
                 }
                 None => self.card_icon(id).icon().size(design::ROW_ICON_SIZE).into(),
