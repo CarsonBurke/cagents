@@ -308,8 +308,11 @@ and `comparison shown MS` run from asking for a view to the first frame where
 nothing in the visible panes is still loading; opening another view first
 starts the time over. `palette shown MS` runs to the palette's first frame.
 `scripts/native-evidence start SIDE --ui-trace` sets the variable for a session;
-the lines go to its `logs/ui-SIDE.log`. Without the variable a scope reads one
-flag, and other builds compile the trace out.
+the lines go to its `logs/ui-SIDE.log`. With the variable set, one thread writes
+these and the ordinary debug lines, so no timed step includes waiting for a busy
+disk to take a line; a crash loses the last few. Without it a scope reads one
+flag, the UI thread writes its own debug lines, and other builds compile the
+trace out.
 
 Use it to tell which work keeps the UI thread busy when the app stalls. Pair it
 with `/proc/PID/task/PID/syscall` sampling to see whether the thread is ever
