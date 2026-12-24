@@ -64,11 +64,13 @@ data class AgentsTree(
                         id = project.id,
                         name = project.name,
                         channels = project.channels.map { channel ->
+                            val members = byChannel[channel.id].orEmpty()
                             ChannelGroup(
                                 id = channel.id,
-                                title = channel.title,
+                                // The computer's app names a channel after its chat, but only while it is open.
+                                title = channel.title.ifBlank { members.firstNotNullOfOrNull { it.session.title?.ifBlank { null } }.orEmpty() },
                                 worktree = channel.worktree,
-                                entries = byChannel[channel.id].orEmpty(),
+                                entries = members,
                             )
                         },
                         loose = loose[project.id].orEmpty(),
@@ -123,7 +125,7 @@ data class ProjectGroup(
 
 data class ChannelGroup(
     val id: String,
-    /** Empty until the channel is named. */
+    /** Its first chat's title until it is named; empty while that has none either. */
     val title: String,
     /** The linked worktree the channel works in, by branch; null for the main checkout. */
     val worktree: String?,
