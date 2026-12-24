@@ -137,7 +137,7 @@ fn a_watch_starts_with_everything_and_then_streams_text_as_appends() {
 }
 
 #[test]
-fn an_expired_claude_login_says_where_to_sign_in_without_terminal_commands() {
+fn an_expired_login_says_where_to_sign_in_without_terminal_commands() {
     let report = chat::failure::claude_error_report(
         "authentication_failed",
         "Failed to authenticate: this login reached its time limit and cannot be renewed. Run \
@@ -161,7 +161,16 @@ fn an_expired_claude_login_says_where_to_sign_in_without_terminal_commands() {
         shown(cagents::agent::Provider::Claude, "The model is overloaded"),
         "The model is overloaded"
     );
-    assert_eq!(shown(cagents::agent::Provider::Codex, &report), report);
+    assert_eq!(
+        shown(
+            cagents::agent::Provider::Codex,
+            "Your access token could not be refreshed. Please log out and sign in again."
+        ),
+        "Codex sign-in is no longer valid. Sign in to the account on your computer to continue."
+    );
+    // A tool's refusal is not the account's.
+    let refused = "The server answered 401 Unauthorized";
+    assert_eq!(shown(cagents::agent::Provider::Codex, refused), refused);
 
     // The transcript has the same report, in the terminal's words.
     let mut said = text("refused", chat::failure::reported_text(&report));
