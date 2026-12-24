@@ -16143,8 +16143,8 @@ fn a_chooser_choice_stages_every_file_after_a_deferred_account_change() {
     assert!(runtime.composer_note().is_none());
     assert_eq!(
         task.units(),
-        3,
-        "skills and permission are refreshed while the files stage"
+        4,
+        "skills, permission and the model are refreshed while the files stage"
     );
     assert!(runtime.draft_permission.pending.is_some());
     assert_eq!(
