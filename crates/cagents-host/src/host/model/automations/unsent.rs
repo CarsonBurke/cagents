@@ -135,7 +135,7 @@ impl Registry {
         // Where the work of its item is gone, starting it says so.
         let Ok(elsewhere) = steward_queue::work_of(&tx, &firing)?
             .as_ref()
-            .map(work_target)
+            .map(|work| work_target(work, &definition.agent.target))
             .transpose()
         else {
             return Ok(None);

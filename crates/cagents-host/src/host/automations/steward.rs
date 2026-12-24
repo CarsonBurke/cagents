@@ -19,11 +19,15 @@ use crate::{
     },
     host::{
         agent_execution,
-        model::steward_queue::{Waiting, taker},
+        model::steward_queue::{PROJECT_CLOSED, Waiting, taker},
         state::SharedHost,
     },
     work::{Board, Forge, Item, ItemKey, PullRequestState},
 };
+
+/// How old what GitHub said of an item may be as its run starts: nobody wants
+/// an agent sent to a pull request that merged since.
+const RECENT: Duration = Duration::from_secs(2 * 60);
 
 /// Why each item an automation couldn't start on last failed, so a failure
 /// repeated at every look is reported once.
@@ -75,10 +79,15 @@ pub(super) fn tick(
         }
         let board = boards
             .entry(project.clone())
-            .or_insert_with(|| work.last_read(host, project).ok());
-        let work = match look(board.as_ref(), item) {
-            Look::Work(work) => work,
-            Look::Wait => {
+            .or_insert_with(|| work.last_read(host, project, RECENT).ok());
+        let work = match look(board.as_ref().map(|(board, _)| board), item) {
+            Look::Work(work) if board.as_ref().is_some_and(|(_, current)| *current) => work,
+            Look::Work(_) => {
+                again(RETRY);
+                continue;
+            }
+            Look::Wait(why) => {
+                registry().steward_item_says(item.attempt, why)?;
                 again(RETRY);
                 continue;
             }
@@ -92,6 +101,17 @@ pub(super) fn tick(
                 continue;
             }
         };
+        // The ones after it may have a folder of their own.
+        let folder = work.folder(&steward.repository, &steward.directory);
+        if registry()
+            .steward_folders()?
+            .iter()
+            .any(|held| held == folder)
+        {
+            registry().steward_item_says(item.attempt, Some(FOLDER_IN_USE))?;
+            again(BUSY_FALLBACK);
+            continue;
+        }
         let (id, name) = (steward.id, steward.name.clone());
         match broker.fire_on_steward(id, steward.execution_revision, item.attempt, &work) {
             Ok(()) => {
@@ -100,6 +120,7 @@ pub(super) fn tick(
             Err(error) => {
                 again(RETRY);
                 held_up.push(id);
+                registry().steward_item_says(item.attempt, Some(&error))?;
                 if failures.get(&item.attempt) != Some(&error) {
                     tracing::warn!(
                         %error,
@@ -116,11 +137,13 @@ pub(super) fn tick(
     Ok((true, next))
 }
 
+const FOLDER_IN_USE: &str = "Waits for the run that works in the same folder";
+
 #[derive(Debug, PartialEq, Eq)]
 enum Look {
     Work(Work),
-    /// Nothing says yet how it stands.
-    Wait,
+    /// Nothing says yet how it stands; why, where that may last.
+    Wait(Option<&'static str>),
     Ended(State, &'static str),
 }
 
@@ -128,7 +151,7 @@ enum Look {
 /// isn't open.
 fn look(board: Option<&Board>, waiting: &Waiting) -> Look {
     let Some(board) = board else {
-        return Look::Wait;
+        return Look::Wait(Some(PROJECT_CLOSED));
     };
     let Some(project) = board
         .projects
@@ -136,7 +159,7 @@ fn look(board: Option<&Board>, waiting: &Waiting) -> Look {
         .find(|project| project.repository == waiting.item.project)
         .filter(|project| project.scanned_at_unix_ms.is_some())
     else {
-        return Look::Wait;
+        return Look::Wait(None);
     };
     if let Some(item) = find(&board.items, &waiting.item) {
         return match finished(item, &waiting.item) {
@@ -146,6 +169,7 @@ fn look(board: Option<&Board>, waiting: &Waiting) -> Look {
             Some(_) => Look::Ended(State::Done, "Its pull request was closed before its turn"),
             None => Look::Work(Work {
                 project: item.project.clone(),
+                root: project.root.clone(),
                 worktree: item.worktree.as_ref().map(|worktree| worktree.path.clone()),
                 branch: item.branch.clone(),
                 pull_request: waiting
@@ -158,14 +182,15 @@ fn look(board: Option<&Board>, waiting: &Waiting) -> Look {
         };
     }
     if project.scan_error.is_some() {
-        return Look::Wait;
+        return Look::Wait(Some("Its project can't be read. See the Candidates list"));
     }
     if waiting.item.pull_request.is_none() {
         return Look::Ended(State::Failed, "Its branch was gone before its turn");
     }
     match &project.forge {
-        Forge::Pending | Forge::Unavailable { .. } | Forge::Synced { error: Some(_), .. } => {
-            Look::Wait
+        Forge::Pending => Look::Wait(None),
+        Forge::Unavailable { .. } | Forge::Synced { error: Some(_), .. } => {
+            Look::Wait(Some("Its pull request can't be read from GitHub"))
         }
         Forge::NotGitHub | Forge::Synced { error: None, .. } => Look::Ended(
             State::NeedsMe,

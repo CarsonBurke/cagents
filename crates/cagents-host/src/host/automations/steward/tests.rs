@@ -137,10 +137,10 @@ fn an_item_finished_or_gone_before_its_turn_ends_without_a_run() {
 #[test]
 fn an_item_waits_while_the_board_cannot_speak_for_it() {
     let its = waiting("fix", Some(ADDRESS));
-    assert_eq!(look(None, &its), Look::Wait);
+    assert_eq!(look(None, &its), Look::Wait(Some(PROJECT_CLOSED)));
     let mut unread = board(Vec::new());
     unread.projects[0].scanned_at_unix_ms = None;
-    assert_eq!(look(Some(&unread), &waiting("fix", None)), Look::Wait);
+    assert_eq!(look(Some(&unread), &waiting("fix", None)), Look::Wait(None));
     for forge in [
         Forge::Pending,
         Forge::Unavailable {
@@ -153,6 +153,7 @@ fn an_item_waits_while_the_board_cannot_speak_for_it() {
     ] {
         let mut offline = board(Vec::new());
         offline.projects[0].forge = forge;
-        assert_eq!(look(Some(&offline), &its), Look::Wait);
+        let look = look(Some(&offline), &its);
+        assert!(matches!(look, Look::Wait(_)), "{look:?}");
     }
 }

@@ -1667,14 +1667,16 @@ it. cagents adds nothing to it, and only fills in these:
 
 One that an item has nothing for reads `none`, such as `{pull_request}` before
 one is opened. An item without a worktree is worked on in the automation's own
-folder.
+folder, or for one of another project, in that project's main checkout. No two
+runs work in the same folder at a time.
 
 One item is taken at a time unless you raise **At once**, to at most 8. An
 automation for one project takes that project's items before one for every
 project does, and each run uses an account as the automation's other runs would.
 An item's row shows whether it is queued, running, finished, failed or needs you:
 because its run asks something, or was cut off and may have left work half done.
-While it waits you can move it or take it off the queue; while an agent works on
+A run that waits for your answer keeps its place, so with one **At once** the
+next item waits too. While an item waits you can move it or take it off the queue; while an agent works on
 it, stop its run first. The queue is kept when cagents restarts, and no item is
 given to two runs. An item whose pull request merged or closed before its turn is
 marked finished without a run. Finished items stay listed for 30 days.

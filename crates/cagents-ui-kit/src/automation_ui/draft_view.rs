@@ -110,7 +110,7 @@ impl Draft {
                     )
                     .name("At once"),
                 )
-                .push(crate::design::caption(steward_hint()));
+                .push(crate::design::caption(steward_hint(&self.prompt.text())));
         } else if self.answers_prompts() {
             schedule = schedule
                 .push(crate::design::caption("Which requests"))
@@ -260,12 +260,23 @@ use crate::launch_form::section as form_section;
 
 /// What the prompt of an automation on the steward queue can name, and that
 /// it is all the agent is told.
-fn steward_hint() -> String {
+fn steward_hint(prompt: &str) -> String {
     let placeholders = crate::candidates::steward::PLACEHOLDERS
         .map(|(name, stands_for)| format!("{name} for {stands_for}"))
         .join(", ");
+    let has = |name: &str| prompt.contains(name);
+    let lacks = if !["{worktree}", "{branch}", "{pull_request}"]
+        .into_iter()
+        .any(has)
+    {
+        " So far it doesn’t say which item is meant."
+    } else if !has("{mode}") {
+        " Without {mode}, the agent can’t tell which items you marked to be merged."
+    } else {
+        ""
+    };
     format!(
-        "Each run works on one item you marked, in its worktree. What you write above is sent as written, and cagents adds nothing to it. It can hold {placeholders}, which are filled in for each item."
+        "Each run works on one item you marked, in its worktree if it has one. What you write above is sent as written, and cagents adds nothing to it. It can hold {placeholders}, which are filled in for each item.{lacks}"
     )
 }
 

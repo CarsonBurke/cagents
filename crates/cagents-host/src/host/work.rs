@@ -1654,10 +1654,38 @@ impl Handle {
     }
 
     /// The board of the open project at `repository` as it stands, without
-    /// waiting for anything: one not scanned yet has nothing on it.
-    pub(super) fn last_read(&self, host: &SharedHost, repository: &Path) -> Result<Board, String> {
+    /// waiting for anything: one not scanned yet has nothing on it. Also says
+    /// whether its pull requests are as GitHub had them within `recent`. Where
+    /// not, they are read again, unless GitHub was failing or refusing reads:
+    /// then what was read before is all there is.
+    pub(super) fn last_read(
+        &self,
+        host: &SharedHost,
+        repository: &Path,
+        recent: Duration,
+    ) -> Result<(Board, bool), String> {
         let selected = self.resolve(host, &Scope::Project(repository.to_owned()))?;
-        Ok(self.assemble(host, &selected))
+        let mut current = true;
+        {
+            let mut shared = self.shared();
+            for project in &selected {
+                let Some(tracked) = shared.projects.get_mut(&project.repository) else {
+                    continue;
+                };
+                if tracked.forge != Forge::NotGitHub
+                    && tracked.failures == 0
+                    && !tracked.paused()
+                    && tracked.last_poll.is_none_or(|at| at.elapsed() >= recent)
+                {
+                    tracked.poll_requested = true;
+                    current = false;
+                }
+            }
+        }
+        if !current {
+            self.0.forge.notify();
+        }
+        Ok((self.assemble(host, &selected), current))
     }
 
     /// Waits, within a bound, for what a board of `selected` needs: each

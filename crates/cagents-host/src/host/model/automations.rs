@@ -1393,7 +1393,16 @@ impl Registry {
         }
         firing.release_pending = false;
         automation.release(firing.id);
-        let recovered = automation.blocked.take().is_some();
+        // Another run beside it may be what blocks the automation.
+        let blocks = automation
+            .held()
+            .map(|held| read_firing(&tx, held))
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .any(|held| {
+                held.release_pending || held.run.is_none() && held.state == FiringState::Interrupted
+            });
+        let recovered = !blocks && automation.blocked.take().is_some();
         automation.updated_ms = now_ms;
         if agent.closed && automation.reuse_agent == Some(agent.id) {
             automation.reuse_agent = None;
@@ -2681,14 +2690,22 @@ fn launch_spec(
     Ok(spec)
 }
 
-/// Where a run about `work` starts: its worktree, in that worktree's channel.
-/// `None` where the work has none, whose run starts where the automation does.
+/// Where a run about `work` starts: its worktree, in that worktree's channel,
+/// or for one without in another project than the automation's `own`, that
+/// project's main checkout. `None` where it starts as the automation does.
 /// Refused once the worktree is gone.
 fn work_target(
     work: &crate::candidates::steward::Work,
+    own: &crate::agent_execution::Target,
 ) -> Result<Option<crate::agent_execution::Target>, String> {
     let Some(worktree) = &work.worktree else {
-        return Ok(None);
+        return Ok(
+            (work.project != own.repository).then(|| crate::agent_execution::Target {
+                repository: work.project.clone(),
+                directory: work.folder(&own.repository, &own.directory).to_path_buf(),
+                placement: None,
+            }),
+        );
     };
     // The main checkout has no view of its own.
     let linked = super::execution::require_checkout(&work.project, worktree, &work.project)?;
@@ -2700,6 +2717,15 @@ fn work_target(
             path,
         }),
     }))
+}
+
+fn project_is_open(tx: &Transaction<'_>, project: &std::path::Path) -> Result<bool, String> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM projects WHERE repository=?1)",
+        [super::repository_key(project)?],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
 }
 
 fn channel_in_project(
@@ -2864,15 +2890,7 @@ impl Registry {
         if automation.blocked.is_some() {
             return Err("Resolve the interrupted run before starting more work".into());
         }
-        let project_open: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM projects WHERE repository=?1)",
-                [super::repository_key(
-                    &automation.definition.agent.target.repository,
-                )?],
-                |row| row.get(0),
-            )
-            .map_err(|e| e.to_string())?;
+        let project_open = project_is_open(&tx, &automation.definition.agent.target.repository)?;
         // One answering in every project whose project just closed is moved
         // to an open one before it runs again; until then, nothing starts.
         if !project_open && answers_everywhere(&automation) {
@@ -3268,7 +3286,7 @@ impl Registry {
 
 /// Every firing an automation holds, beside its automation: the one it has,
 /// and those under way beside that one.
-const HELD: &str = "(SELECT id AS automation, active_firing AS firing FROM automations
+pub(super) const HELD: &str = "(SELECT id AS automation, active_firing AS firing FROM automations
          WHERE active_firing IS NOT NULL
      UNION ALL SELECT a.id, also.value
          FROM automations a, json_each(a.record, '$.also_active') also
@@ -3375,7 +3393,21 @@ fn accept_firing(
     // One of the steward queue works in its item's worktree, and is shown in
     // that worktree's channel rather than one the automation keeps.
     let work = steward_queue::work_of(tx, firing)?;
-    let elsewhere = match work.as_ref().map(work_target).transpose() {
+    if let Some(work) = &work
+        && !project_is_open(tx, &work.project)?
+    {
+        // Nothing ran, so the item waits in its place until the project opens.
+        firing.state = FiringState::Skipped;
+        firing.finished_ms = Some(now_ms);
+        firing.diagnostic = Some(steward_queue::PROJECT_CLOSED.into());
+        automation.release(firing.id);
+        return Ok(None);
+    }
+    let elsewhere = match work
+        .as_ref()
+        .map(|work| work_target(work, &definition.agent.target))
+        .transpose()
+    {
         Ok(target) => target.flatten(),
         Err(gone) => {
             refuse_start(tx, automation, firing, gone, false, now_ms)?;

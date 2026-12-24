@@ -187,6 +187,9 @@ pub fn tip(entry: &Entry) -> RichTip<'static> {
     let taken = match (entry.state, automation) {
         (State::Queued, Some(name)) => Some(format!("“{name}” takes it when its turn comes")),
         (State::Queued, None) => Some("No automation that is on takes the queue".to_owned()),
+        (State::Running, Some(name)) if entry.agent.is_none() => Some(format!(
+            "“{name}” has taken it. Its agent hasn’t started yet"
+        )),
         (State::Running, Some(name)) => Some(format!("“{name}” is working on it")),
         (State::NeedsMe, Some(name)) if entry.is_held() => {
             Some(format!("“{name}” is working on it and waits for you"))

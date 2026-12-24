@@ -4,7 +4,7 @@
 //! [`When::StewardQueue`](crate::automations::When::StewardQueue) once for
 //! each item, in that item's worktree, with a prompt they wrote.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -181,8 +181,12 @@ impl Queue {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Work {
     pub project: PathBuf,
-    /// The checkout the run works in; `None` for a branch without one, whose
-    /// run starts in the automation's own folder.
+    /// The project's main checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<PathBuf>,
+    /// The checkout the run works in; `None` for a branch without one. Its run
+    /// starts in the automation's own folder, or for work of another project,
+    /// in that one's main checkout.
     pub worktree: Option<PathBuf>,
     pub branch: Option<String>,
     /// Its address.
@@ -200,6 +204,17 @@ pub const PLACEHOLDERS: [(&str, &str); 4] = [
 ];
 
 impl Work {
+    /// The folder its run works in, for an automation of `own` project that
+    /// works in `directory`.
+    pub fn folder<'a>(&'a self, own: &Path, directory: &'a Path) -> &'a Path {
+        match (&self.worktree, &self.root) {
+            (Some(worktree), _) => worktree,
+            (None, _) if self.project == own => directory,
+            (None, Some(root)) => root,
+            (None, None) => &self.project,
+        }
+    }
+
     /// `prompt` with its placeholders filled in, and nothing else changed. One
     /// the item has nothing for reads “none”.
     pub fn prompt(&self, prompt: &str) -> String {
@@ -266,6 +281,7 @@ mod tests {
     fn work() -> Work {
         Work {
             project: "/app/.git".into(),
+            root: Some("/app".into()),
             worktree: Some("/app/.worktrees/fix".into()),
             branch: Some("{mode}".into()),
             pull_request: None,
@@ -280,6 +296,22 @@ mod tests {
             "Review {mode} in /app/.worktrees/fix (none); merge. {other} {"
         );
         assert_eq!(work().prompt("Tidy up"), "Tidy up");
+    }
+
+    #[test]
+    fn a_run_works_in_the_items_worktree_or_else_in_its_projects_folder() {
+        let folder = |work: &Work, own: &str| {
+            work.folder(Path::new(own), Path::new("/automation"))
+                .to_path_buf()
+        };
+        let mut work = work();
+        assert_eq!(
+            folder(&work, "/other/.git"),
+            Path::new("/app/.worktrees/fix")
+        );
+        work.worktree = None;
+        assert_eq!(folder(&work, "/app/.git"), Path::new("/automation"));
+        assert_eq!(folder(&work, "/other/.git"), Path::new("/app"));
     }
 
     #[test]

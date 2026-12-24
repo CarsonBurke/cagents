@@ -92,14 +92,23 @@ mod steward {
         }
 
         fn claim(&mut self, waiting: &Waiting) -> Result<Claimed, String> {
-            self.now += 100;
-            let work = Work {
+            let work = self.work(waiting);
+            self.claim_as(waiting, &work)
+        }
+
+        fn work(&self, waiting: &Waiting) -> Work {
+            Work {
                 project: self.checkout.repository.clone(),
+                root: Some(self.checkout.main.clone()),
                 worktree: Some(self.checkout.linked.clone()),
                 branch: Some(branch(waiting)),
                 pull_request: None,
                 mode: waiting.mode,
-            };
+            }
+        }
+
+        fn claim_as(&mut self, waiting: &Waiting, work: &Work) -> Result<Claimed, String> {
+            self.now += 100;
             let current = self.registry.automation(self.automation.id)?;
             self.registry.claim_automation(
                 self.automation.id,
@@ -113,7 +122,7 @@ mod steward {
                 },
                 None,
                 false,
-                Some(&serde_json::to_string(&work).unwrap()),
+                Some(&serde_json::to_string(work).unwrap()),
                 self.now,
             )
         }
@@ -149,6 +158,11 @@ mod steward {
         /// The run cut off by [`Self::restart`] can't go on, and is released
         /// as the scheduler's next look does.
         fn settle_cut(&mut self, run: crate::model::RunId, agent: crate::model::AgentId) {
+            self.cut(run);
+            self.let_go(run, agent);
+        }
+
+        fn cut(&mut self, run: crate::model::RunId) {
             self.now += 1;
             let revision = self.registry.agent_run(run).unwrap().revision;
             self.registry
@@ -162,6 +176,9 @@ mod steward {
                     self.now,
                 )
                 .unwrap();
+        }
+
+        fn let_go(&mut self, run: crate::model::RunId, agent: crate::model::AgentId) {
             let firing = self
                 .registry
                 .reconcile_automation_run(run, self.now)
@@ -379,6 +396,99 @@ mod steward {
         std::fs::rename(&elsewhere, &queue.checkout.linked).unwrap();
         assert!(queue.registry.stewards().unwrap()[0].has_room);
         assert!(queue.take().accepted.is_some());
+    }
+
+    #[test]
+    fn an_item_of_another_project_without_a_worktree_is_worked_on_in_that_project() {
+        let mut queue = Queue::new(2);
+        let other = crate::workspace_model::CheckoutFixture::new();
+        let open = |queue: &mut Queue| {
+            let opening = ModelEdit::OpenProject {
+                repository: other.repository.clone(),
+                name: "Other".into(),
+                kind: ProjectKind::Git,
+            };
+            queue.registry.apply(&opening).unwrap();
+        };
+        queue.mark(&["a"], Mode::Soft);
+        let next = queue.registry.waiting_for_steward().unwrap().remove(0);
+        let mut work = queue.work(&next);
+        work.project = other.repository.clone();
+        work.root = Some(other.main.clone());
+        work.worktree = None;
+
+        // Its project isn't open: nothing runs, and it keeps its place.
+        assert!(queue.claim_as(&next, &work).unwrap().accepted.is_none());
+        let entry = queue.entry("a");
+        assert_eq!(entry.state, State::Queued);
+        assert_eq!(
+            entry.note.as_deref(),
+            Some(crate::host::model::steward_queue::PROJECT_CLOSED)
+        );
+        assert!(queue.registry.steward_folders().unwrap().is_empty());
+
+        open(&mut queue);
+        let next = queue.registry.waiting_for_steward().unwrap().remove(0);
+        let claim = queue.claim_as(&next, &work).unwrap();
+        let target = &claim.accepted.as_ref().unwrap().agent.spec.target;
+        assert_eq!(target.directory, other.main);
+        assert_eq!(target.repository, other.repository);
+        assert_eq!(
+            queue.registry.steward_folders().unwrap(),
+            [other.main.clone()]
+        );
+        placement_finish(&mut queue.registry, claim, queue.now + 1);
+        assert!(queue.registry.steward_folders().unwrap().is_empty());
+    }
+
+    #[test]
+    fn letting_go_of_one_run_leaves_the_block_of_another() {
+        let mut queue = Queue::new(2);
+        queue.mark(&["a", "b", "c"], Mode::Soft);
+        let runs: Vec<_> = [queue.take(), queue.take()]
+            .into_iter()
+            .map(|claim| claim.accepted.unwrap())
+            .collect();
+        queue.restart();
+        for run in &runs {
+            queue.cut(run.run.id);
+        }
+        let blocked = |queue: &Queue| {
+            let automation = queue.registry.automation(queue.automation.id).unwrap();
+            automation.blocked.is_some()
+        };
+        let stuck = queue
+            .registry
+            .reconcile_automation_run(runs[1].run.id, queue.now)
+            .unwrap()
+            .unwrap();
+        queue
+            .registry
+            .block_automation_release(stuck.id, "It can't be closed".into(), queue.now)
+            .unwrap();
+        queue.let_go(runs[0].run.id, runs[0].agent.id);
+        assert!(blocked(&queue), "the other is still stuck");
+        queue.let_go(runs[1].run.id, runs[1].agent.id);
+        assert!(!blocked(&queue));
+    }
+
+    #[test]
+    fn an_item_says_what_it_waits_for_until_its_run_starts() {
+        let mut queue = Queue::new(1);
+        queue.mark(&["a"], Mode::Soft);
+        let attempt = queue.registry.waiting_for_steward().unwrap()[0].attempt;
+        queue
+            .registry
+            .steward_item_says(attempt, Some("Waits"))
+            .unwrap();
+        assert_eq!(queue.entry("a").note.as_deref(), Some("Waits"));
+        queue.take();
+        assert_eq!(queue.entry("a").note, None);
+        queue
+            .registry
+            .steward_item_says(attempt, Some("Waits"))
+            .unwrap();
+        assert_eq!(queue.entry("a").note, None);
     }
 
     #[test]

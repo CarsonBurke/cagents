@@ -82,6 +82,9 @@ pub(super) fn downgrade(tx: &Transaction<'_>) -> Result<(), String> {
     tx.execute_batch(&batch).map_err(|error| error.to_string())
 }
 
+/// What an item whose project was closed waits for.
+pub(crate) const PROJECT_CLOSED: &str = "Its project is closed. It goes on once you open it again";
+
 /// An automation that works through the queue now: on, and not removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Steward {
@@ -90,6 +93,8 @@ pub(crate) struct Steward {
     pub(crate) execution_revision: u64,
     /// Its own project.
     pub(crate) repository: std::path::PathBuf,
+    /// Where it works on what has no worktree in that project.
+    pub(crate) directory: std::path::PathBuf,
     pub(crate) scope: PromptScope,
     pub(crate) created_ms: u64,
     /// Whether it may start another run beside those it has.
@@ -325,7 +330,10 @@ impl Standing {
                 let unwanted = !automation.enabled
                     || automation.blocked.is_some()
                     || automation.execution_revision != firing.revision;
-                if firing.started_ms.is_none() && (firing.state == FiringState::Skipped || unwanted)
+                // One cancelled as it started may have been sent its prompt.
+                let sent = firing.state == FiringState::Cancelled && firing.run.is_some();
+                if firing.started_ms.is_none()
+                    && (firing.state == FiringState::Skipped || unwanted && !sent)
                 {
                     Self::Back { note }
                 } else {
@@ -414,6 +422,7 @@ impl Registry {
                     scope,
                     name: automation.definition.name,
                     repository: automation.definition.agent.target.repository,
+                    directory: automation.definition.agent.target.directory,
                 })
             })
             .collect())
@@ -498,7 +507,7 @@ impl Registry {
                 changed = true;
             }
             if !changed && !items.is_empty() {
-                return Err("An agent is already on it. Stop its run to queue it again".into());
+                return Err("An automation has already taken it. Stop its run to queue it again".into());
             }
             tx.execute(
                 "DELETE FROM automation_steward_queue WHERE finished_ms IS NOT NULL
@@ -557,7 +566,7 @@ impl Registry {
             for row in rows(tx)?.iter().filter(|row| ids.contains(&row.entry.id)) {
                 if row.entry.is_held() {
                     return Err(format!(
-                        "An agent works on {}. Stop its run before taking it off the queue",
+                        "An automation has taken {}. Stop its run, in the automation's history, before taking it off the queue",
                         name(&row.entry.item)
                     ));
                 }
@@ -565,6 +574,56 @@ impl Registry {
             }
             Ok(())
         })
+    }
+
+    /// The folders the queue's runs work in, until each is let go of: no two
+    /// work in one at a time.
+    pub(crate) fn steward_folders(&self) -> Result<Vec<std::path::PathBuf>, String> {
+        let held: Vec<(String, String)> = self
+            .db
+            .prepare_cached(&format!(
+                "SELECT f.record, a.record FROM {HELD}
+                 JOIN automation_firings f ON f.id = held.firing
+                 JOIN automations a ON a.id = held.automation
+                 WHERE json_type(f.record, '$.trigger.steward_queue') = 'object'",
+                HELD = super::automations::HELD
+            ))
+            .and_then(|mut query| {
+                query
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()
+            })
+            .map_err(|error| error.to_string())?;
+        let mut folders = Vec::with_capacity(held.len());
+        for (firing, automation) in held {
+            let read = |error: serde_json::Error| error.to_string();
+            let firing: Firing = serde_json::from_str(&firing).map_err(read)?;
+            let automation: Automation = serde_json::from_str(&automation).map_err(read)?;
+            let own = &automation.definition.agent.target;
+            if let Some(work) = work_of(&self.db, &firing)? {
+                folders.push(work.folder(&own.repository, &own.directory).to_path_buf());
+            }
+        }
+        Ok(folders)
+    }
+
+    /// Has the item waiting as `attempt` say what keeps it from its run, or
+    /// nothing any more.
+    pub(crate) fn steward_item_says(
+        &mut self,
+        attempt: Uuid,
+        note: Option<&str>,
+    ) -> Result<(), String> {
+        // Looked at time and again, so left alone where it says so already.
+        self.db
+            .execute(
+                "UPDATE automation_steward_queue SET note = ?2
+                     WHERE attempt = ?1 AND firing IS NULL AND finished_ms IS NULL
+                       AND note IS NOT ?2",
+                params![attempt.to_string(), note],
+            )
+            .map(drop)
+            .map_err(|error| error.to_string())
     }
 
     /// Ends the item waiting as `attempt` without a run. Nothing changes if it

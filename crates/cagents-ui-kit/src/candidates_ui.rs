@@ -666,11 +666,19 @@ impl State {
             .get(*self.stewarded.get(card)?)
     }
 
-    /// The selected rows the steward queue can take.
+    /// The selected rows the steward queue can take: one that isn't work any
+    /// more would have it refuse them all.
     fn stewardable(&self) -> impl Iterator<Item = &crate::work::Item> {
+        let projects = self.board.as_ref().map(|board| &board.projects);
         self.selected_rows()
             .into_iter()
             .filter_map(move |row| self.item(row))
+            .filter(move |item| {
+                projects
+                    .into_iter()
+                    .flatten()
+                    .any(|project| project.repository == item.project && item.is_candidate(project))
+            })
     }
 
     /// What keeps the agents on `row` from finishing, by their chats: those in
