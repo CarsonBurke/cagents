@@ -24,8 +24,8 @@ pub(in crate::app) enum Readiness {
     Checking,
     /// It is installed and picks between accounts it signs in to by itself.
     SelfManaged,
-    /// It is installed and answered, without saying who is signed in, as
-    /// Codex does on an API key.
+    /// It is installed and answered, without saying whether it is signed in,
+    /// as Codex does with a model provider of its own.
     Unreported,
     /// It is installed, and no current check says whether it is signed in.
     /// `signed_in_at` is when one last did.
@@ -74,9 +74,8 @@ impl Readiness {
             Self::OutOfUsage => "Signed in, usage limit reached",
             Self::Checking => "Checking…",
             Self::SelfManaged => "Installed, keeps its own sign-ins",
-            Self::Unreported | Self::Unconfirmed { signed_in_at: None } => {
-                "Installed, sign-in not confirmed"
-            }
+            Self::Unreported => "Installed, reports no sign-in",
+            Self::Unconfirmed { signed_in_at: None } => "Installed, sign-in not confirmed",
             Self::Unconfirmed {
                 signed_in_at: Some(_),
             } => "Signed in when last checked",
@@ -396,6 +395,14 @@ mod tests {
             state.readiness(Provider::Codex),
             Readiness::SignedOut { again: false }
         );
+    }
+
+    #[test]
+    fn a_key_that_names_nobody_is_ready() {
+        let (mut state, id) = installed(Provider::Codex);
+        answered(&mut state, &id, UsageStatus::Unavailable, None, NOW);
+        state.account_mut(&id).unwrap().usage_for_test().identity = Some(Identity::default());
+        assert_eq!(state.readiness(Provider::Codex), Readiness::Ready);
     }
 
     #[test]

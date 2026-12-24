@@ -618,6 +618,53 @@ fn a_session_says_which_command_goes_on() {
     }
 }
 
+/// The state a listing names is what the daemon knows, not only what the
+/// provider last said; an older daemon can't say, and then it is that.
+#[test]
+fn a_listing_names_what_the_daemon_knows_an_agent_is_doing() {
+    use cagents::agent::standing::{Failure, Standing};
+    let mut member = live(entry());
+    for (reported, standing, says) in [
+        (ActivityState::Idle, None, "idle"),
+        (ActivityState::Working, None, "working"),
+        (ActivityState::Idle, Some(Standing::Idle), "idle"),
+        (
+            ActivityState::Unknown,
+            Some(Standing::Failed(Failure::Crashed)),
+            "crashed",
+        ),
+        (
+            ActivityState::Idle,
+            Some(Standing::Failed(Failure::CutOff)),
+            "cut off",
+        ),
+        (ActivityState::Idle, Some(Standing::Starting), "starting"),
+        (ActivityState::Working, Some(Standing::Stopping), "stopping"),
+        (ActivityState::Idle, Some(Standing::NotConnected), "unknown"),
+        // The two were read apart and can't both hold.
+        (
+            ActivityState::Working,
+            Some(Standing::Failed(Failure::Failed)),
+            "working",
+        ),
+        (ActivityState::Idle, Some(Standing::Stopping), "idle"),
+    ] {
+        member.session.state = reported;
+        member.standing = standing;
+        assert_eq!(
+            member.state_label(),
+            Some(says),
+            "{reported:?} {standing:?}"
+        );
+        let word = says.replace(' ', "_");
+        assert_eq!(session_row(&member, None, Detail::Sparse, 0)["state"], word);
+        assert!(format_member_line(&member).contains(&word));
+    }
+    member.exited = true;
+    member.standing = Some(Standing::Failed(Failure::Failed));
+    assert_eq!(member.state_label(), Some("exited"));
+}
+
 pub(in crate::control) fn live(session: Entry) -> Member {
     Member {
         session,
@@ -630,6 +677,7 @@ pub(in crate::control) fn live(session: Entry) -> Member {
         context: None,
         request: None,
         background: None,
+        standing: None,
     }
 }
 
@@ -1146,6 +1194,7 @@ fn a_channel_lists_how_each_member_ended_and_when_it_last_worked() {
         context: None,
         request: None,
         background: None,
+        standing: None,
     };
     let mut members = Members {
         channel,

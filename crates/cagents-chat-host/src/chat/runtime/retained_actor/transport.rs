@@ -438,6 +438,10 @@ pub struct Resident {
     /// The proxy found the helper's process gone. A helper never sets it.
     #[serde(skip)]
     pub helper_lost: bool,
+    /// The proxy lost its attachment, whether or not the helper lives on, so
+    /// nothing here says what the provider does. A helper never sets it.
+    #[serde(skip)]
+    pub attachment_lost: bool,
     changed: u64,
 }
 impl Resident {
@@ -1004,6 +1008,7 @@ impl RemoteActor {
             waiting_attention: Some(super::journal::WaitingAttention::Unknown),
             legacy_waiting_settled: false,
             helper_lost: false,
+            attachment_lost: false,
             changed: 1,
         };
         Self(Arc::new(Remote {
@@ -2500,6 +2505,7 @@ impl RemoteActor {
             state.activity = crate::agent::ActivityState::Unknown;
             state.owns_work = true;
             state.helper_lost = dead;
+            state.attachment_lost = true;
             generation = state.generation;
         }
         for pending in &mut *self.0.pending.lock().unwrap_or_else(|p| p.into_inner()) {

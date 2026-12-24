@@ -368,10 +368,13 @@ fn model_pools_of(account: &AccountState) -> Vec<&str> {
 fn order(state: &State, sort: Sort, left: &AccountState, right: &AccountState) -> Ordering {
     let name = |account: &AccountState| state.display_name(account).to_lowercase();
     let by_name = || name(left).cmp(&name(right));
-    // Rows with no figures go last in either figure order.
-    let last = |left: Option<f64>, right: Option<f64>, descending: bool| match (left, right) {
+    // Rows with no figures go last in either figure order, and so does one
+    // whose figure isn't a number: calling it equal to every other would
+    // leave no order for the sort to find.
+    let figure = |value: Option<f64>| value.filter(|value| !value.is_nan());
+    let last = |left, right, descending: bool| match (figure(left), figure(right)) {
         (Some(left), Some(right)) => {
-            let ordering = left.partial_cmp(&right).unwrap_or(Ordering::Equal);
+            let ordering = left.total_cmp(&right);
             if descending {
                 ordering.reverse()
             } else {

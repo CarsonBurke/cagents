@@ -13,6 +13,10 @@ use crate::{
     model::{RunId, TerminalId},
 };
 
+/// Ends the evidence key of a notice that a scheduled run failed before it had
+/// an agent; one its schedule skipped has the same key without it.
+pub const FAILED_RUN: &str = ":failed";
+
 /// Why a merged worktree alert was raised, without naming any user files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum MergedWorktreeReason {
@@ -281,8 +285,7 @@ impl Kind {
             Self::ReviewRequested => "Your review was requested",
             Self::Interrupted => "Agent outcome unknown",
             Self::MessageReceived => "Session messages waiting",
-            Self::AutomationPaused => "Automation pause recorded",
-            Self::AutomationBlocked => "Automation block recorded",
+            Self::AutomationPaused | Self::AutomationBlocked => "Automation paused",
             Self::NotResumed => "Did not resume when this computer started",
             Self::MergedWorktree => "Merged worktree needs review",
         }
@@ -473,7 +476,8 @@ impl Event {
                             .key
                             .starts_with(&format!("automation:{id}:{what}:"))
                     }),
-                    // Its schedule skipped a run.
+                    // Its schedule skipped a run, or one failed before it had
+                    // an agent.
                     Kind::Failed => self
                         .evidence
                         .key

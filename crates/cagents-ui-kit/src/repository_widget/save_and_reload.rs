@@ -758,9 +758,9 @@ impl RepositoryRuntime {
         })
     }
 
-    /// Begins a read of the open file, which waits out what is answered: a
-    /// large file that keeps changing leaves its device's link to others for
-    /// twice as long as it last took.
+    /// Notes that a read of the open file begins, and answers how long it is
+    /// to wait first: a large file that keeps changing leaves its device's
+    /// link to others for twice as long as it last took.
     pub(super) fn document_read_starts(&mut self) -> Duration {
         let now = Instant::now();
         let rest = self

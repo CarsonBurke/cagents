@@ -56,8 +56,9 @@ wrapper whose `Focusable::is_focus_stop` is false (see
 `vendor/iced-core/README.cagents.md`), so traversal passes it over. It is still
 reported, because the app locates buttons such as a selected tab through focus
 operations. A button disabled while focused keeps its focus, and Tab moves on
-from it. Where its style rings focus with an outline, it also keeps that
-ring: the disabled style takes the outline of the focused active one, so the
+from it. Where its style rings focus with an outline, or with a border only a
+focused button has, it also keeps that
+ring: the disabled style takes it from the focused active one, so the
 keyboard isn't left where it can't be seen. A release clears the pressed state
 of a button disabled since its press.
 

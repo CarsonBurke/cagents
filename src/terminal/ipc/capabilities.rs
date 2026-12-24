@@ -89,6 +89,7 @@ pub enum Capability {
     ShowDeviceNotices,
     AttendedSide,
     WorktreeCreation,
+    AgentStandings,
     WatchFiles,
     SearchFiles,
 }
@@ -171,6 +172,7 @@ impl Capability {
         Self::ShowDeviceNotices,
         Self::AttendedSide,
         Self::WorktreeCreation,
+        Self::AgentStandings,
         Self::WatchFiles,
         Self::SearchFiles,
     ];
@@ -255,6 +257,7 @@ impl Capability {
             Self::ShowDeviceNotices => "notifications.device.v1",
             Self::AttendedSide => "notifications.attended.v1",
             Self::WorktreeCreation => "device.worktree.creation.v1",
+            Self::AgentStandings => "agent.standing.v1",
             Self::WatchFiles => "device.files.watch.v1",
             Self::SearchFiles => "device.files.search.v1",
         }

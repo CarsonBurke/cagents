@@ -15,7 +15,7 @@ mod stash;
 pub mod upstream;
 
 #[cfg(all(test, target_os = "linux"))]
-use cagents::process;
+use cagents::{process, test_fixture};
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../../../tests/support/isolated_git.rs"]
 mod isolated_git;
@@ -280,7 +280,7 @@ fn read_statuses<E: ProcessExecutor>(
     };
     std::thread::scope(|scope| {
         let readers = (0..STATUS_READERS.min(checkouts.len()))
-            .map(|_| scope.spawn(&read))
+            .map(|_| scope.spawn(read))
             .collect::<Vec<_>>();
         readers
             .into_iter()

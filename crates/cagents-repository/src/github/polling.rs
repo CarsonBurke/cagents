@@ -79,6 +79,8 @@ fn budget_key(host: &str) -> String {
     })
 }
 
+#[cfg(any(feature = "ui", test))]
+pub use crate::github_rate_limit::wait_for;
 pub use crate::github_rate_limit::{RateLimit, now};
 
 /// Where this process shares its GitHub cooldowns, once it has chosen to.

@@ -211,9 +211,14 @@ widget with the same name used to replace the first one's state silently. The
 widget left without state then panicked later, far from the cause, such as
 cosmic's `Button::draw` reporting "Downcast on stateless state". Debug builds
 now assert when extraction meets a name it has already taken, naming the ID,
-wherever the two widgets sit in the tree. Release builds keep the upstream
-behavior. `extracting_named_state_reports_duplicates_across_branches` in
-`tests/support/iced_tree.rs` covers it.
+wherever the two widgets sit in the tree. In a release build `Tree::diff` gives
+the widget left without state its initial state and children again, so repeated
+IDs lose what that widget remembered instead of ending the application. That
+covers widgets of one type which are diffed: one of another type, or in a
+subtree that skips `diff`, still needs its ID to be unique.
+`extracting_named_state_reports_duplicates_across_branches` and
+`a_widget_whose_state_another_took_starts_afresh` in
+`tests/support/iced_tree.rs` cover both.
 
 ## Reduced motion and smooth wheel animation hooks (#3501)
 

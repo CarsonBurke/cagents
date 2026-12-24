@@ -1622,12 +1622,11 @@ impl Cagents {
             saved_copy = Some(retained);
             let position = self.workspace.order().position(|id| id == pane.id);
             if let Some(index) = position {
-                let card = WorkspaceCard::new(
+                let card = WorkspaceCard::from_saved(
                     retained,
-                    local_card.title,
-                    CardWidth::Fraction(local_card.width_fraction),
-                )
-                .expect("saved pane is valid");
+                    &local_card.title,
+                    local_card.width_fraction,
+                );
                 let update = self
                     .workspace
                     .add_card(card, index + 1, false)
