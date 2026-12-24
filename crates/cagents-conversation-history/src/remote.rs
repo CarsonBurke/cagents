@@ -284,6 +284,17 @@ pub fn draft_permission(launch: crate::chat::Launch) -> Result<Option<String>, S
     }
 }
 
+/// The model a draft of the device's `launch` that names none runs on, read
+/// from the device's provider settings as
+/// [`crate::chat::draft_model::configured`] reads this computer's. A device
+/// from before this request answers with an error.
+pub fn draft_model(launch: crate::chat::Launch) -> Result<Option<String>, String> {
+    match ask(&mut connect()?, &Request::DraftModel { launch })? {
+        Reply::DraftModel(model) => Ok(model),
+        _ => Err(unexpected()),
+    }
+}
+
 /// Resolve an inherited permission against policy on the selected device.
 /// A daemon that supplies only the ordinary preview has approved no override.
 pub fn remembered_draft_permission(

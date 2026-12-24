@@ -7,6 +7,7 @@ use cosmic::iced::advanced::mouse;
 use cosmic::iced::keyboard::{self, key::Named};
 use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
 use cosmic::iced::{Event, Point, Size};
+use iced_accessibility::accesskit::{Node, NodeId, Role};
 
 const SIZE: Size = Size::new(900.0, 400.0);
 
@@ -105,6 +106,19 @@ impl Pane {
             1.0,
             cosmic::iced::Color::TRANSPARENT,
         )
+    }
+
+    /// The pane as assistive technologies read it now.
+    fn nodes(&mut self) -> Vec<(NodeId, Node)> {
+        let ui: UserInterface<'_, _, cosmic::Theme, _> = UserInterface::build(
+            diff_surface(self.card, &self.runtime, None),
+            SIZE,
+            self.cache.take().expect("a cache between events"),
+            &mut self.renderer,
+        );
+        let nodes = ui.a11y_nodes(mouse::Cursor::Unavailable).into();
+        self.cache = Some(ui.into_cache());
+        nodes
     }
 
     fn typography(&self) -> DiffTypography {
@@ -355,6 +369,65 @@ fn switching_layout_keeps_a_selection_of_one_side() {
     assert_eq!(pane.runtime.selection(), None);
 }
 
+/// The unified row of a line whose whitespace change is hidden shows the new
+/// text, where a place in the old one means nothing.
+#[test]
+fn a_selection_in_hidden_old_text_does_not_change_layout() {
+    let model = super::super::tests::unspaced_diff("\u{e9}  a\nsame\n", "\u{e9} a\nsame\n");
+    assert_eq!(model.hidden_whitespace(), 1);
+    let select = |side, row, byte| Selection::caret(side, At { row, byte });
+    for (selection, kept) in [
+        (select(OLD, 0, 3), false),
+        (select(NEW, 0, 3), true),
+        (select(OLD, 1, 2), true),
+    ] {
+        assert_eq!(
+            relaid(&model, DiffMode::Split, selection).is_some(),
+            kept,
+            "{selection:?}"
+        );
+    }
+}
+
+/// A patch without the hidden changes would not be the selected lines', and
+/// nor would one that moves another line. A message about them says what they
+/// leave out.
+#[test]
+fn hidden_whitespace_withholds_the_patch() {
+    let mut pane = Pane::new(BEFORE, AFTER);
+    let after = AFTER.replace("fn main() {", "fn  main() {");
+    for (model, copies, hides) in [
+        (
+            super::super::tests::unspaced_diff(BEFORE, after.as_str()),
+            false,
+            true,
+        ),
+        (
+            super::super::tests::unspaced_diff("y\nx\n  x\n", "x\ny\n"),
+            false,
+            false,
+        ),
+        (build_diff(BEFORE, &after), true, false),
+    ] {
+        pane.runtime.set_diff_state(
+            DiffBasis::IndexToWorktree,
+            DiffState::ready(super::super::tests::staged_text_diff(model)),
+        );
+        drop(
+            pane.runtime
+                .diff_text_command(pane.card, DiffTextCommand::SelectAll),
+        );
+        assert_eq!(pane.runtime.diff_patch().is_some(), copies);
+        assert!(pane.runtime.diff_reference().is_some());
+        let quote = pane.runtime.diff_quote().unwrap();
+        assert_eq!(
+            quote.contains("the unstaged changes (whitespace changes are hidden):"),
+            hides,
+            "{quote}"
+        );
+    }
+}
+
 /// The comparison is one stop for the keyboard, and shows its caret there.
 #[test]
 fn the_text_is_where_the_keyboard_goes() {
@@ -454,4 +527,29 @@ fn a_drag_goes_on_from_its_word_when_the_comparison_is_replaced() {
     let above = pane.at(UNIFIED, 1, 0.5);
     pane.move_to(above);
     assert_eq!(pane.copied().as_deref(), Some("fn main() {\n    let"));
+}
+
+/// The document names the caret's line by the node that line has, and by the
+/// same one each time, or a reader would lose it or hear it again.
+#[test]
+fn the_carets_line_is_one_node_from_read_to_read() {
+    let mut pane = Pane::new(BEFORE, AFTER);
+    let point = pane.at(UNIFIED, 0, 0.0);
+    pane.press(point);
+    let mut line = || {
+        let nodes = pane.nodes();
+        let (_, document) = nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::Document)
+            .expect("the diff is a document");
+        let id = document.active_descendant().expect("the caret has a line");
+        let (_, line) = nodes
+            .iter()
+            .find(|(node, _)| *node == id)
+            .expect("the line is in the tree");
+        (id, line.label().map(str::to_owned))
+    };
+    let first = line();
+    assert_eq!(first.1.as_deref(), Some("fn main() {"));
+    assert_eq!(line(), first);
 }

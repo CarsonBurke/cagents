@@ -198,9 +198,11 @@ impl RepositoryRuntime {
         else {
             return Task::none();
         };
-        // Highlighting that arrived meanwhile left the rows as they were.
+        // Highlighting that arrived meanwhile left the rows as they were;
+        // ignoring whitespace, or not, gives the same texts other ones.
         if !Arc::ptr_eq(&model.before, &key.model.before)
             || !Arc::ptr_eq(&model.after, &key.model.after)
+            || model.ignored_whitespace.is_some() != key.model.ignored_whitespace.is_some()
             || model.row_count(mode) != key.model.row_count(mode)
         {
             return Task::none();

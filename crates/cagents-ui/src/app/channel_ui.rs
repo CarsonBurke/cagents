@@ -4255,44 +4255,7 @@ impl Cagents {
                     {
                         schedules.push(schedule);
                     }
-                    // A live agent shows as its provider; an open shell with no
-                    // agent as a terminal. A chat whose provider has not
-                    // started, or has ended, has no one to show.
-                    let member = match (state.card_activity(*id), &card.kind) {
-                        // A native chat reports an unknown state once its
-                        // provider has exited, and before it has started.
-                        (Some(activity), CardKind::Chat(_))
-                            if activity.state == crate::agent::ActivityState::Unknown =>
-                        {
-                            None
-                        }
-                        (Some(activity), _) => Some(sidebar::ChannelMember::Agent(
-                            activity.provider,
-                            sidebar::ChannelMemberState::of(activity.state, attention.limited != 0),
-                        )),
-                        // A shell that ended, or whose runtime failed, has
-                        // nobody in it.
-                        (None, CardKind::Terminal(session))
-                            if !super::terminal_ended(session)
-                                && !matches!(
-                                    session.continuity,
-                                    TerminalContinuity::Failed { .. }
-                                ) =>
-                        {
-                            Some(
-                                match crate::agent::Provider::recognize_launch(&session.launch) {
-                                    // An agent launched in the terminal that has
-                                    // yet to report what it is doing.
-                                    Some(provider) => sidebar::ChannelMember::Agent(
-                                        provider,
-                                        sidebar::ChannelMemberState::Running,
-                                    ),
-                                    None => sidebar::ChannelMember::Terminal,
-                                },
-                            )
-                        }
-                        (None, _) => None,
-                    };
+                    let member = self.channel_member(card);
                     // The row's mark is the leftmost agent pane, the one the
                     // user reads the channel by in its pane strip; the cards
                     // are in pane order. Who needs the user is still told

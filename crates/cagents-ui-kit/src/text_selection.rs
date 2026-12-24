@@ -7,6 +7,7 @@
 //! The chat transcript selects its own prose (`chat_ui::selection` in the
 //! application) and shares this module's glyph geometry.
 
+use std::cell::RefCell;
 use std::ops::Range;
 
 use cosmic::iced::advanced::Renderer as _;
@@ -19,6 +20,10 @@ use cosmic::iced::widget::markdown;
 use cosmic::iced::widget::text::{Catalog as _, LineHeight, Shaping, Span, Wrapping};
 use cosmic::iced::{self, Event, Font, Length, Pixels, Point, Rectangle, Size, Vector, keyboard};
 use cosmic::{Element, Renderer, Theme};
+use iced_accessibility::{
+    A11yNode, A11yTree, IdEq,
+    accesskit::{Action, Node, Rect, Role},
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 pub mod document;
@@ -193,6 +198,9 @@ struct State<Link> {
     hovered: Option<usize>,
     /// The link a press landed on, and where.
     pressed: Option<(usize, Point)>,
+    a11y_id: Id,
+    /// One for each span, used by those that are links.
+    link_ids: RefCell<Vec<Id>>,
 }
 
 impl<'a, Link, Message> Widget<Message, Theme, Renderer> for Rich<'a, Link, Message>
@@ -209,6 +217,8 @@ where
             text: Selectable::default(),
             hovered: None,
             pressed: None,
+            a11y_id: Id::unique(),
+            link_ids: RefCell::default(),
         })
     }
 
@@ -424,6 +434,46 @@ where
         renderer.fill_paragraph(paragraph, bounds.position(), ink, *viewport);
     }
 
+    /// The text as one paragraph, with each of its links in it.
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, _cursor: mouse::Cursor) -> A11yTree {
+        let state = tree.state.downcast_ref::<State<Link>>();
+        if state.text.plain.trim().is_empty() {
+            return A11yTree::default();
+        }
+        let rect = |bounds: Rectangle| {
+            Rect::new(
+                f64::from(bounds.x),
+                f64::from(bounds.y),
+                f64::from(bounds.x + bounds.width),
+                f64::from(bounds.y + bounds.height),
+            )
+        };
+        let bounds = layout.bounds() - layout.virtual_offset();
+        let origin = bounds.position() - Point::ORIGIN;
+        let mut node = Node::new(Role::Paragraph);
+        node.set_label(state.text.plain.as_str());
+        node.set_bounds(rect(bounds));
+        let spans = self.spans.as_ref().as_ref();
+        if self.on_link_click.is_none() || spans.iter().all(|span| span.link.is_none()) {
+            return A11yTree::leaf(node, state.a11y_id.clone());
+        }
+        let mut ids = state.link_ids.borrow_mut();
+        ids.resize_with(spans.len(), Id::unique);
+        let links = spans.iter().zip(ids.iter()).enumerate();
+        let links = links.filter(|(_, (span, _))| span.link.is_some());
+        let links = A11yTree::join(links.map(|(index, (span, id))| {
+            let mut link = Node::new(Role::Link);
+            link.set_label(&*span.text);
+            link.add_action(Action::Click);
+            let runs = state.text.paragraph.span_bounds(index).into_iter();
+            if let Some(shown) = runs.reduce(|all, run| all.union(&run)) {
+                link.set_bounds(rect(shown + origin));
+            }
+            A11yTree::leaf(link, id.clone())
+        }));
+        A11yTree::node_with_child_tree(A11yNode::new(node, state.a11y_id.clone()), links)
+    }
+
     fn update(
         &mut self,
         tree: &mut Tree,
@@ -440,6 +490,20 @@ where
         };
         let state = tree.state.downcast_mut::<State<Link>>();
         let spans = self.spans.as_ref().as_ref();
+        if let Event::A11y(target, request) = event {
+            if request.action == Action::Click
+                && let Some(link) = state
+                    .link_ids
+                    .get_mut()
+                    .iter()
+                    .position(|id| IdEq::eq(id, target))
+                    .and_then(|index| spans.get(index)?.link.clone())
+            {
+                shell.publish(on_link_click(link));
+                shell.capture_event();
+            }
+            return;
+        }
         let hovered = cursor
             .position_in(layout.bounds())
             .filter(|_| cursor.is_over(*viewport))

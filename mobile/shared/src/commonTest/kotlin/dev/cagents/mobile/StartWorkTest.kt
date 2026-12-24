@@ -857,6 +857,40 @@ class StartWorkTest {
     }
 
     @Test
+    fun anUntouchedStartNamesTheModelClaudesSettingsChoose() {
+        fun options(defaultModel: String?) = WorkOptions(
+            listOf(claude.copy(models = twoAccounts.models, defaultModel = defaultModel)), defaultProvider = "claude",
+        )
+        fun shown(defaultModel: String?) = StartChoices().resolve(options(defaultModel))
+        // Named, and still not sent as a choice.
+        assertEquals("Haiku 5" to null, shown("haiku").let { modelLabel(it) to it.model })
+        assertEquals("Default (Opus 5.5)", modelLabel(shown("default")))
+        // The default stays a choice beside it.
+        val rows = shown("haiku").offer.modelRows(null)
+        assertEquals(listOf("default" to "Default (Opus 5.5)", "haiku" to "Haiku 5"), rows.map { it.id to it.label })
+        val default = StartChoices().withModel(rows.first(), shown("haiku")).resolve(options("haiku"))
+        assertEquals("Default (Opus 5.5)" to "default", modelLabel(default) to default.model)
+        // One the list doesn't have isn't passed off as the default.
+        assertEquals("Set in Claude's settings" to null, shown(null).let { modelLabel(it) to it.model })
+    }
+
+    @Test
+    fun anEffortAloneLeavesTheModelToClaudesSettings() {
+        val models = twoAccounts.models.map { it.copy(reasoning = listOf("low", "high")) }
+        fun chosen(defaultModel: String?): Pair<String?, String?> {
+            val options = WorkOptions(listOf(claude.copy(models = models, defaultModel = defaultModel)), defaultProvider = "claude")
+            val own = StartChoices().resolve(options)
+            return StartChoices().withReasoning("high", own).resolve(options).let { it.model to it.reasoning }
+        }
+        // One the settings name, listed or not.
+        assertEquals(null to "high", chosen("haiku"))
+        assertEquals(null to "high", chosen(null))
+        assertEquals("default" to "high", chosen("default"))
+        // One the default already names, which the list then leaves out.
+        assertEquals(null to "high", chosen("opus"))
+    }
+
+    @Test
     fun choicesTheComputerNoLongerOffersFallBack() {
         val stale = StartChoices(permissionMode = ModePick("yolo"), checkout = CheckoutChoice.Worktree("gone"))
         val resolved = stale.resolve(options)

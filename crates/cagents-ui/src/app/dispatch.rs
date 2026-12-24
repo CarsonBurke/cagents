@@ -1293,6 +1293,7 @@ impl Cagents {
             Message::UpdateUi(action) => self.update_update_ui(action),
             Message::UpdateResume(action) => self.update_update_resume(action),
             Message::MovedPane(action) => self.update_pane_follow(action),
+            Message::WorktreeRestore(action) => self.update_worktree_restore(action),
             Message::NoticeRow(action) => {
                 // The pointer coming and going changes nothing but the row,
                 // and a notice's details nothing but the list.
@@ -2213,6 +2214,7 @@ impl Cagents {
                     activation,
                 ])
             }
+            Message::ActivateNotice { notice, token } => self.open_device_notice(notice, token),
             Message::OpenBrowserFromPage(url) => self.add_browser(url),
             #[cfg(target_os = "linux")]
             Message::OpenPageWindow {
@@ -3845,6 +3847,7 @@ impl Cagents {
         let sign_in_return = self.settle_sign_in_return();
         let settled_sign_ins = self.tidy_settled_sign_ins();
         projection_stage!("automation_accounts", self.sync_automation_accounts());
+        let installs = projection_stage!("installs", self.sync_installs());
         let start_page = projection_stage!("start_page", self.sync_start_page());
         // Last, after everything above that may change the accounts, so the
         // frame this update ends in reads its conversations' account choices.
@@ -3866,6 +3869,7 @@ impl Cagents {
             sign_in_return,
             settled_sign_ins,
             saved_views,
+            installs,
             start_page,
         ])
     }

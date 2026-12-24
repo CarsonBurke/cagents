@@ -601,7 +601,7 @@ pub(super) fn start_publishing(
         && restart_launch.is_none()
         && !saved_history_only
         && session.launch.session_id.is_none()
-        && let Some(login_path) = crate::account::probe::shell_search_path()
+        && let Some(login_path) = crate::account::probe::current_search_path()
         && let Some(path) = combined_login_search_path(&process_launch.recipe, &login_path)
     {
         process_launch
@@ -722,6 +722,12 @@ pub(super) fn start_publishing(
         chat::protocol::create_for_terminal_handoff(&process_launch)
     } else if let Some(policy) = &antigravity_policy {
         chat::protocol::create_for_antigravity_policy_resume(&process_launch, policy)
+    } else if process_launch.provider == Provider::Claude
+        && !process_launch.needs_read_only_history()
+        && retained_actor::enabled(Provider::Claude, &chat::protocol::TransportSpec::JsonLines)
+    {
+        // The helper reads the history it will show and page through.
+        chat::protocol::create_unread_claude(&process_launch, claude_settings)
     } else if let Some(settings) = claude_settings {
         chat::protocol::claude::create_with_resume_settings(&process_launch, settings)
     } else if process_launch.provider == Provider::Antigravity

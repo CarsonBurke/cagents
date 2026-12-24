@@ -112,6 +112,12 @@ pub(super) struct State {
     /// doesn't double-count the entry, and stopping it restores `prev_last`.
     #[cfg(target_os = "linux")]
     typed_clean: HashMap<BrowserId, (usize, usize)>,
+    /// The clean entry a document the person didn't ask for by address began
+    /// loading from, as by a link or a script. The history that follows says
+    /// whether it took a new entry or, as after `location.replace`, that one,
+    /// with the agent's entries still ahead.
+    #[cfg(target_os = "linux")]
+    followed: HashMap<BrowserId, usize>,
     /// Whose browser sessions the window knows for certain, from this run's
     /// model or a record an earlier run saved.
     #[cfg(target_os = "linux")]
@@ -1433,6 +1439,7 @@ impl Cagents {
         state.lingering.retain(|browser, _| kept(browser));
         state.clean.retain(|browser, _| kept(browser));
         state.typed_clean.retain(|browser, _| kept(browser));
+        state.followed.retain(|browser, _| kept(browser));
         // A page opens as the person's only as a popup of a page the person
         // has. One that opens beside a page that warns may be the warning
         // page's, whose code can reach into it, so it warns too.
@@ -1459,7 +1466,8 @@ impl Cagents {
     /// with none after it, the list grows by one; with two or more, it
     /// shrinks, which a step never does. With exactly one, a step forward
     /// whose page then rewrote its address with `replaceState` would read
-    /// the same, so that page warns again, as stepping onto it should.
+    /// the same, so that page warns again, as stepping onto it should, unless
+    /// the main frame just started a document that isn't from the history.
     #[cfg(target_os = "linux")]
     pub(super) fn browser_history_moved(&mut self, card: CardId, entries: &[Url], current: usize) {
         let Some(CardKind::Browser(session)) = self.card_state(card).map(|card| &card.kind) else {
@@ -1474,16 +1482,25 @@ impl Cagents {
                 entry,
             })) if from == entry && current < entry
         );
+        let followed = self.browser_agents.followed.get(&browser) == Some(&from);
         let clean = self.browser_agents.clean.get(&browser).copied();
         let added = clean.is_some_and(|(first, last)| {
             let ahead = before.len().saturating_sub(from + 1);
             current == from + 1
-                && ahead != 1
                 && current + 1 == entries.len()
                 && (first..=last).contains(&from)
-                && before.get(..current) == Some(&entries[..current])
-                && entries != before
+                && if followed {
+                    // Reports merge: a page that replaced the one left, then
+                    // a step forward, changes that entry and not the next.
+                    entries.get(from) == before.get(from)
+                        || entries.get(current) != before.get(current)
+                } else {
+                    ahead != 1
+                        && before.get(..current) == Some(&entries[..current])
+                        && entries != before
+                }
         });
+        self.browser_agents.followed.remove(&browser);
         if cancel_lingering {
             self.browser_agents.lingering.insert(browser, None);
         }
@@ -1706,6 +1723,7 @@ impl Cagents {
         };
         let (browser, at) = (session.id, session.history_index);
         let state = &mut self.browser_agents;
+        state.followed.remove(&browser);
         if let Some(Some(pending)) = state.lingering.get(&browser).copied()
             && pending.arrival == arrival
         {
@@ -1713,11 +1731,15 @@ impl Cagents {
             state.clean.insert(browser, (pending.entry, pending.entry));
             return;
         }
-        // The entry the document takes: a reload keeps its own, and back
-        // or forward lands where the history will say.
+        // The entry the document takes: a reload keeps its own, and where
+        // any other lands but a typed address, the history will say.
         let entry = match arrival {
             DocumentArrival::Reload => at,
-            DocumentArrival::Typed | DocumentArrival::Other => at + 1,
+            DocumentArrival::Typed => at + 1,
+            DocumentArrival::Other => {
+                state.followed.insert(browser, at);
+                return;
+            }
             DocumentArrival::History => return,
         };
         if let Some((first, last)) = state.clean.get_mut(&browser) {

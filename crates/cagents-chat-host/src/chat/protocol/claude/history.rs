@@ -79,13 +79,17 @@ impl History {
         Ok((config, cwd))
     }
 
-    pub(super) fn open(
+    /// Whether a conversation has a transcript to resume from that can be
+    /// opened, without reading any of it.
+    pub(super) fn confirm(config: &Path, cwd: &Path, id: &str) -> Result<(), HistoryUnavailable> {
+        Self::transcript(config, cwd, id).map(drop)
+    }
+
+    fn transcript(
         config: &Path,
         cwd: &Path,
         id: &str,
-        saved_root: Option<&Path>,
-        ending: Option<u64>,
-    ) -> Result<Self, HistoryUnavailable> {
+    ) -> Result<(PathBuf, File), HistoryUnavailable> {
         let path = crate::agent::claude_transcript_for_start(config, cwd, id).map_err(|error| {
             let error = match error {
                 crate::agent::ClaudeTranscriptError::Missing(diagnostic) => {
@@ -120,6 +124,17 @@ impl History {
                 HistoryUnavailable::Unreadable(super::super::SetupError::Unavailable(diagnostic))
             }
         })?;
+        Ok((path, file))
+    }
+
+    pub(super) fn open(
+        config: &Path,
+        cwd: &Path,
+        id: &str,
+        saved_root: Option<&Path>,
+        ending: Option<u64>,
+    ) -> Result<Self, HistoryUnavailable> {
+        let (path, file) = Self::transcript(config, cwd, id)?;
         let stops = saved_root
             .map(|root| stop_markers::load(root, id))
             .transpose()

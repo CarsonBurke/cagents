@@ -4241,6 +4241,39 @@ fn wheel_prefetch_asks_once_and_only_for_a_page_that_exists() {
     }
 }
 
+/// Coming back to the end has the window follow the newest items again, so
+/// each notch that leaves it is told, though no item arrived between them to
+/// move the window's middle. How the reader came back makes no difference.
+#[test]
+fn leaving_the_end_again_is_told_again() {
+    let at = |top: f32| Scroll::new(top, 10_000.0, 800.0).with_kept(kept(5_000.0, 5_000.0));
+    let live = Pages {
+        earlier: true,
+        later: false,
+    };
+    let (end, off) = (9_200.0, 9_140.0);
+    assert!(at(end).at_bottom() && !at(off).at_bottom());
+    let mut anchor = Anchor::default();
+    let go = |anchor: &mut Anchor, from: f32, to: f32, wheel: Option<f32>| {
+        let direction = navigation_input(Some(from), to, at(to), wheel, false, live);
+        anchor.ahead_once(direction, wheel.is_some(), at(to), Some("a"))
+    };
+    // One notch back down, then End, which is no wheel.
+    for back in [Some(-1.0), None] {
+        assert_eq!(
+            go(&mut anchor, end, off, Some(1.0)),
+            Some(view::Page::Earlier)
+        );
+        assert_eq!(go(&mut anchor, off, end, back), Some(view::Page::Newer));
+    }
+    assert_eq!(
+        go(&mut anchor, end, off, Some(1.0)),
+        Some(view::Page::Earlier)
+    );
+    // Reading on from there is still told nothing.
+    assert_eq!(go(&mut anchor, off, off - 60.0, Some(1.0)), None);
+}
+
 /// A wheel heading for a loaded edge asks for its page a couple of screens
 /// ahead of it, so the page is there when the reader is; reading elsewhere
 /// asks for nothing (#3102).

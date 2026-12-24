@@ -38,7 +38,7 @@ jiff.workspace = true
 libc.workspace = true
 percent-encoding = "2.3"
 postcard = { workspace = true, features = ["use-std"] }
-rusqlite = { workspace = true, features = ["bundled"] }
+rusqlite.workspace = true
 semver = { workspace = true, features = ["serde"] }
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true, features = ["raw_value"] }
