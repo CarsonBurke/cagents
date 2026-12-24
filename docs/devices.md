@@ -89,7 +89,10 @@ device user's home directory. Hover for cores and load average, memory and swap
 in gigabytes, and disk use of its capacity. A device that isn't reporting shows
 empty rings and a dash. The daemon reads these only while a window is
 watching, every two seconds, and sends a reading only when a shown figure
-changes.
+changes. A window stops watching while its status bar is off, or while the
+desktop reports the window hidden, such as when it is minimized; not every
+desktop reports that. Back in view, it shows its last figures until new ones
+arrive, and only then says whether the disk filled up meanwhile.
 Named windows are scoped to their device; the internal `device-` namespace is reserved.
 
 Settings such as Appearance, Editor, and Keyboard are saved on this computer.

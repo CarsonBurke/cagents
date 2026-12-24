@@ -1020,10 +1020,13 @@ impl Cagents {
             self.work_ui.watch_detached();
         }
         crate::ui_controls::animate_activity(now_watching);
+        // Not part of catching up, which regained focus also does and hiding
+        // doesn't.
+        let load = self.sync_device_load_watch();
         if now_watching && !was_watching {
-            self.catch_up_watching()
+            Task::batch([load, self.catch_up_watching()])
         } else {
-            Task::none()
+            load
         }
     }
 

@@ -123,8 +123,8 @@ impl PartialEq<DeviceLoad> for SharedDeviceLoad {
 }
 
 /// Owns the window's live device-load watch task. Dropping it immediately
-/// hangs up the daemon connection and aborts the task stream so a hidden
-/// status bar neither polls nor wakes the UI thread.
+/// hangs up the daemon connection and aborts the task stream so a status bar
+/// nobody can see neither polls nor wakes the UI thread.
 pub(super) struct LoadWatch {
     _task: iced::task::Handle,
     link: Arc<Mutex<Link>>,
@@ -320,12 +320,29 @@ pub(super) fn detail(load: &DeviceLoad, device: &str) -> RichTip<'static> {
     ])
 }
 
+/// What the bar shows once `next` arrives over `held`. A new watch may be
+/// answered before the device was read, and then without processor use, which
+/// takes two readings. The last figures stand until it has its own.
+fn carried(held: &DeviceLoad, next: DeviceLoad) -> DeviceLoad {
+    match (held, next) {
+        (DeviceLoad::Live(_), DeviceLoad::Waiting) => held.clone(),
+        (DeviceLoad::Live(held), DeviceLoad::Live(next)) if next.cpu.is_none() => {
+            DeviceLoad::Live(DeviceStats {
+                cpu: held.cpu,
+                ..next
+            })
+        }
+        (_, next) => next,
+    }
+}
+
 impl Cagents {
     /// Starts or stops this window's device-load watch to match whether the
-    /// status bar is shown. Hiding the bar drops the [`LoadWatch`], which hangs
-    /// up at once so the daemon stops sampling and no redraws fire.
+    /// status bar can be seen: it is shown, and the window isn't hidden.
+    /// Otherwise the [`LoadWatch`] is dropped, which hangs up at once so the
+    /// daemon stops sampling for it and no redraws fire.
     pub(super) fn sync_device_load_watch(&mut self) -> Task<Message> {
-        if !self.settings.show_status_bar {
+        if !self.settings.show_status_bar || self.refresh_ui.is_occluded() {
             self.device_ui.load_watch = None;
             return Task::none();
         }
@@ -921,7 +938,7 @@ fn watch_load_stream(
                 if guard.closed {
                     break;
                 }
-                match shared.apply(load) {
+                match shared.apply(carried(&shared.get(), load)) {
                     LoadChange::Unchanged => continue,
                     LoadChange::LiveUpdated => WatchUpdate::Redraw,
                     LoadChange::Transition => WatchUpdate::Rebuild,
@@ -1650,6 +1667,58 @@ pub(super) mod tests {
         drop(app.sync_device_load_watch());
         assert!(app.device_ui.load_watch.is_none());
         assert!(lock(&link).closed);
+    }
+
+    #[test]
+    fn a_hidden_window_stops_its_watch_until_it_can_be_seen() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.settings.show_status_bar = true;
+        app.refresh_ui.focused = false;
+        let link = |app: &Cagents| {
+            app.device_ui
+                .load_watch
+                .as_ref()
+                .map(|watch| watch.link.clone())
+        };
+        // Nothing says whether the window is hidden, so it watches.
+        drop(app.sync_device_load_watch());
+        let first = link(&app).expect("a watch");
+
+        // In view without focus, the same watch goes on.
+        drop(app.main_window_occlusion_changed(false));
+        assert!(Arc::ptr_eq(&first, &link(&app).expect("a watch")));
+
+        drop(app.main_window_occlusion_changed(true));
+        assert!(link(&app).is_none());
+        assert!(lock(&first).closed);
+        // Turning the bar on doesn't start one that nobody sees.
+        drop(app.sync_device_load_watch());
+        assert!(link(&app).is_none());
+
+        drop(app.main_window_occlusion_changed(false));
+        let second = link(&app).expect("a new watch");
+        assert!(!lock(&second).closed);
+    }
+
+    #[test]
+    fn a_new_watch_keeps_the_last_figures_until_it_has_its_own() {
+        let without_cpu = |memory, disk| match reading(0, memory, disk) {
+            DeviceLoad::Live(stats) => DeviceLoad::Live(DeviceStats { cpu: None, ..stats }),
+            other => other,
+        };
+        let shared = SharedDeviceLoad::new(reading(35, 40, 60));
+        let arrive = |next| shared.apply(carried(&shared.get(), next));
+        assert_eq!(arrive(DeviceLoad::Waiting), LoadChange::Unchanged);
+        assert_eq!(arrive(without_cpu(41, 60)), LoadChange::LiveUpdated);
+        assert_eq!(shared, reading(35, 41, 60));
+        assert_eq!(arrive(reading(70, 41, 60)), LoadChange::LiveUpdated);
+        // A disk that filled up meanwhile is still news.
+        assert_eq!(arrive(without_cpu(41, 92)), LoadChange::Transition);
+        // A device that stops answering still says so, and has nothing to keep.
+        let gone = DeviceLoad::Unavailable("gone".into());
+        assert_eq!(arrive(gone), LoadChange::Transition);
+        assert_eq!(arrive(DeviceLoad::Waiting), LoadChange::Transition);
+        assert_eq!(shared, DeviceLoad::Waiting);
     }
 
     #[test]
