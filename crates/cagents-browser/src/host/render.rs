@@ -536,15 +536,20 @@ fn copy_selection(frame: &Frame, cut: bool) {
 /// in the same script context, may run no listeners.
 fn report_guard(frame: &Frame) {
     let id = identifier(frame);
-    let Some((mut context, finisher)) = FRAMES.with(|frames| frames.borrow().get(&id).cloned())
-    else {
+    let Some((context, finisher)) = FRAMES.with(|frames| frames.borrow().get(&id).cloned()) else {
         return;
     };
+    // A property reads as nothing outside a context, and a focus change comes
+    // from outside one.
+    if context.enter() == 0 {
+        return;
+    }
     let live = finisher
         .value_bykey(Some(&CefString::from("live")))
         .filter(|live| live.is_function() == 1)
-        .and_then(|live| live.execute_function_with_context(Some(&mut context), None, None))
+        .and_then(|live| live.execute_function(None, None))
         .is_some_and(|ran| ran.is_bool() == 1 && ran.bool_value() == 1);
+    context.exit();
     if GUARDED.with(|frames| frames.borrow_mut().insert(id, live)) != Some(live) {
         send(frame, GUARDED_MESSAGE, |list| {
             list.set_bool(0, live.into());
