@@ -956,6 +956,14 @@ impl Cagents {
                         ));
                     }
                 }
+                // The pane keeps its output and says so under it.
+                TerminalEvent::Error {
+                    operation: "wait for processes left running",
+                    ..
+                } => {
+                    metadata_changed = true;
+                    self.terminal_ui.left_running.insert(card, worker);
+                }
                 TerminalEvent::Error { operation, message } => {
                     metadata_changed = true;
                     let pane = self.terminal_notice_pane(card);

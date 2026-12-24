@@ -109,6 +109,17 @@ impl Cagents {
             .filter(|session| terminal_ended(session))
     }
 
+    /// A terminal whose program ended while something it started still runs.
+    /// Its end is recorded, and a restart offered, once that has ended too.
+    pub(super) fn terminal_left_running(&self, id: CardId) -> Option<&TerminalSession> {
+        let worker = self.terminal_ui.left_running.get(&id)?;
+        let Some(CardRuntime::Terminal(handle)) = self.cards.get(&id) else {
+            return None;
+        };
+        self.settled_terminal(id)
+            .filter(|session| !terminal_ended(session) && handle.execution_instance() == *worker)
+    }
+
     /// Renames a card to the title its own runtime reported, and answers whether
     /// the durable state changed.
     ///

@@ -465,7 +465,33 @@ pub(super) fn ended_terminal_footer_view<'a>(
         ));
     }
 
-    widget::container(widget::column::with_children(rows).spacing(space::S))
+    footer_surface(widget::column::with_children(rows).spacing(space::S).into())
+}
+
+/// `fish ended. Something it started is still running.`
+pub(super) fn left_running_headline(session: &TerminalSession) -> String {
+    format!(
+        "{} ended. Something it started is still running.",
+        terminal_process_name(session)
+    )
+}
+
+/// The footer of a terminal whose program ended before what it started. It
+/// wraps in a narrow pane, as its second sentence is the news.
+pub(super) fn left_running_footer_view<'a>(headline: String) -> Element<'a, Message> {
+    footer_surface(
+        widget::row::with_children(vec![
+            crate::ui_controls::badge("ended".to_owned(), TerminalOutcome::Unknown.tone()),
+            design::heading(headline).width(Length::Fill).into(),
+        ])
+        .spacing(space::M)
+        .align_y(Alignment::Center)
+        .into(),
+    )
+}
+
+fn footer_surface(content: Element<'_, Message>) -> Element<'_, Message> {
+    widget::container(content)
         .padding([space::S, space::L])
         .width(Length::Fill)
         // A narrow card gives the summary up first, then clips the actions

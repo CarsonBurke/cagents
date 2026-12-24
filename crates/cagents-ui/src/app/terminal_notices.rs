@@ -152,14 +152,6 @@ pub(super) fn operation_notice(
             )
             .with_key(key(card, TerminalTopic::Output))
         }
-        // The pane keeps showing the output.
-        "wait for processes left running" => TransientNotice::warning(
-            Raised::Background,
-            format!(
-                "The program in {pane} ended, but something it started may still be running. Closing the pane asks before stopping it."
-            ),
-        )
-        .with_key(key(card, TerminalTopic::Output)),
         "review completed terminal" => TransientNotice::error(
             Raised::Background,
             format!("Couldn't show the final output of {pane}."),
