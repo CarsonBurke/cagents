@@ -1160,7 +1160,7 @@ impl Runtime {
     /// Why what is queued can't be sent now, while Send now is under way, was
     /// declined, or waits for a stop to finish: the queue then says how that
     /// stands in place of the control.
-    pub(super) fn send_now_waits(&self) -> Option<Cow<'static, str>> {
+    pub(in crate::app::chat_ui) fn send_now_waits(&self) -> Option<Cow<'static, str>> {
         let count = self.send_now_count();
         if count == 0 {
             return None;
@@ -3261,7 +3261,9 @@ impl Runtime {
             })
             .or_else(|| {
                 waiting_for_account_home.then_some(blocked_recovery::Unsendable {
-                    placeholder: "Relink to send",
+                    // The pane above offers the way: Restore account, or
+                    // Relink original home.
+                    placeholder: "Bring this chat's account back to send",
                 })
             })
             .or_else(|| {

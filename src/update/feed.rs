@@ -279,8 +279,8 @@ impl Feed {
             && metadata.protocol != Some(expected)
         {
             let actual = metadata.protocol.map_or_else(
-                || "no daemon protocol".to_owned(),
-                |n| format!("daemon protocol {n}"),
+                || "no background service protocol".to_owned(),
+                |n| format!("background service protocol {n}"),
             );
             return Err(invalid(format!(
                 "The signed release for cagents {version} declares {actual}; this computer needs protocol {expected}"

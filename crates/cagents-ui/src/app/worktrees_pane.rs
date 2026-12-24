@@ -32,6 +32,11 @@ impl Cagents {
                 self.save_settings_task(false)
             }
             Effect::OpenCandidate(id) => self.open_candidates(Some(id)),
+            Effect::DeletionReasonShown(worktree) => {
+                self.notices
+                    .shown_on_row(NoticeKey::WorktreeDelete(worktree));
+                Task::none()
+            }
         }
     }
 

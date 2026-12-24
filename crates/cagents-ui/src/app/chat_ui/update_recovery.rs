@@ -330,6 +330,11 @@ impl Cagents {
                     let session = runtime.session.clone();
                     // An agent's pane rejoins the agent the daemon restored,
                     // and starts nothing beside it (see `reattach`).
+                    if self.chat_awaiting_admission(card) {
+                        // It connects once it is open, and nobody pressed
+                        // anything it would have to answer.
+                        continue;
+                    }
                     releases.push(if self.chat_runs_as_open_agent(card, &session) {
                         // Nothing is left for a later release to retry.
                         self.chat_ui.blocked_starts.remove(&card);

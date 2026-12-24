@@ -3486,6 +3486,29 @@ fn provider_drops(
     });
 }
 
+/// A version of the provider with no way to give a message back says so with
+/// its refusal, which withdraws the offer.
+#[test]
+fn a_take_back_this_version_cannot_do_is_not_called_a_failed_try() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, handle) =
+        provider_queue(&mut app, vec![provider_message("a", "Then the docs.")]);
+    let _ = app.handle_chat_ui(Action::TakeBackQueued(
+        target,
+        Some(QueueEntry::Provider("a".into())),
+    ));
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.capabilities.queue_remove = false;
+    });
+    provider_drops(&mut app, target, &handle, "a", Some(false));
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some(
+            "This version of Codex can't give queued messages back, so that one will still be sent."
+        )
+    );
+}
+
 /// A message already with the agent, as Antigravity lists one steered into
 /// its turn until it reads it, cannot be taken back, moved, removed or sent
 /// again, and only the rest of the queue goes early.
@@ -10734,7 +10757,7 @@ pub(super) fn chat_runtime(app: &Cagents, card: CardId) -> &Runtime {
 }
 
 /// [`chat_runtime`], mutably.
-pub(super) fn chat_runtime_mut(app: &mut Cagents, card: CardId) -> &mut Runtime {
+pub(in crate::app) fn chat_runtime_mut(app: &mut Cagents, card: CardId) -> &mut Runtime {
     match app.cards.get_mut(&card) {
         Some(CardRuntime::Chat(runtime)) => runtime,
         _ => panic!("the card holds a chat"),
@@ -32217,6 +32240,48 @@ fn codex_keeps_its_source_pty_even_when_the_daemon_record_is_not_marked_live() {
     );
 }
 
+/// After `/clear`, the chat Claude was started in is one it has left.
+#[test]
+fn a_cleared_claude_terminal_waits_for_its_new_chat_before_it_converts() {
+    let mut card = crate::app::tests::terminal_card_state();
+    let CardKind::Terminal(terminal) = &mut card.kind else {
+        unreachable!();
+    };
+    terminal.launch.program = "claude".into();
+    terminal.launch.arguments = vec![
+        "--resume".into(),
+        "a1b2c3d4-1111-4111-8111-123456789abc".into(),
+    ];
+    let hint = |recipe: &LaunchRecipe| {
+        Some(serde_json::json!({"version": 2, "recipe": recipe}).to_string())
+    };
+    terminal.resume_hint = hint(&terminal.launch);
+    let stopped = terminal.continuity.clone();
+    assert!(stopped.live_proof().is_none());
+    terminal.continuity = TerminalContinuity::Live {
+        host_session_id: crate::model::HostSessionId::new("host"),
+        boot_id: crate::model::BootId::new("boot"),
+        host_incarnation: crate::model::HostIncarnation::new("incarnation"),
+    };
+    assert_eq!(
+        conversion(terminal).unwrap_err(),
+        super::UNCONFIRMED_CONVERSION
+    );
+
+    // Once Claude has stopped, nobody can send it that message, so the switch
+    // stays available and opens a new chat.
+    let live = std::mem::replace(&mut terminal.continuity, stopped);
+    let converted = conversion(terminal).expect("a stopped Claude converts");
+    assert_eq!(converted.launch.session_id, None);
+    terminal.continuity = live;
+
+    // One that was started in no chat opens a new one.
+    terminal.launch.arguments.clear();
+    terminal.resume_hint = hint(&terminal.launch);
+    let fresh = conversion(terminal).expect("a new Claude converts");
+    assert_eq!(fresh.launch.session_id, None);
+}
+
 /// A message naming several skills goes out as one message, each skill
 /// in the provider's own spelling; only a draft that is a command as a
 /// whole is dispatched as one.
@@ -41879,7 +41944,7 @@ fn removing_a_message_that_has_left_the_queue_says_so() {
     drop(app.handle_chat_ui(Action::RemoveQueued(target, QueueEntry::Local(7))));
     assert_eq!(
         chat_runtime(&app, card).composer_note(),
-        Some("That message has already been sent, so it can't be removed.")
+        Some("That message has left the queue, so it can't be removed.")
     );
 }
 
@@ -41900,7 +41965,7 @@ fn a_picker_shortcut_the_pane_cannot_answer_says_why() {
         ),
         (
             GlobalShortcut::ChatAccount,
-            "This chat's account can't be changed from here.",
+            "To use another, start a new chat on it.",
         ),
     ] {
         drop(app.open_chat_control(shortcut));

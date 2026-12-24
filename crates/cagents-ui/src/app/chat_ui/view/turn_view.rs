@@ -1466,12 +1466,13 @@ impl Runtime {
     ///
     /// Without one, a draft whose provider isn't installed says so, before
     /// it is tried. That follows Accounts, so it has nothing to dismiss.
-    pub(super) fn composer_note_view(
+    pub(in crate::app::chat_ui) fn composer_note_view(
         &self,
         provider_note: Option<String>,
         can_copy_draft: bool,
     ) -> Option<Element<'_, Message>> {
-        let (mut note, dismiss): (Cow<'_, str>, _) = match self.composer_note() {
+        let mut lines = self.composer_note_lines();
+        let (mut note, dismiss): (Cow<'_, str>, _) = match lines.next() {
             Some(note) => (note.into(), true),
             None => (provider_note?.into(), false),
         };
@@ -1487,13 +1488,21 @@ impl Runtime {
             note = ANTIGRAVITY_ORIGINAL_HOME_NOTE.into();
             None
         };
+        let said = move |line: Cow<'_, str>| {
+            design::caption(line.into_owned())
+                .live(if dismiss { Live::Polite } else { Live::Off })
+                .class(cosmic::theme::Text::Custom(design::warning_text))
+                .wrapping(iced::widget::text::Wrapping::Word)
+                .width(Length::Fill)
+                .into()
+        };
+        let mut said_lines: Vec<Element<'_, Message>> = vec![said(note)];
+        said_lines.extend(lines.map(|line| said(line.into())));
         let notice = widget::row::with_children(
             [
                 crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE),
-                design::caption(note)
-                    .live(if dismiss { Live::Polite } else { Live::Off })
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
-                    .wrapping(iced::widget::text::Wrapping::Word)
+                widget::column::with_children(said_lines)
+                    .spacing(step::GAP_XS)
                     .width(Length::Fill)
                     .into(),
             ]
@@ -1537,7 +1546,7 @@ impl Runtime {
             Replaced::Harness {
                 why: Unavailable::TurnedOff,
                 ..
-            } => ("Open Settings", action(Action::OpenNewChatsSettings)),
+            } => ("Open Settings", action(Action::OpenAgentSettings)),
             Replaced::Harness { .. } => (
                 "Open Accounts",
                 Message::AccountUi(crate::app::account_ui::Action::OpenPane),

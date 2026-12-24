@@ -19,7 +19,7 @@ pub mod markdown_source;
 pub mod math;
 pub mod monospace;
 pub mod patch_view;
-pub mod picture_grid;
+pub use cagents_ui_kit::picture_grid;
 pub mod prose_document;
 pub mod pull_request_links;
 pub mod quotes;

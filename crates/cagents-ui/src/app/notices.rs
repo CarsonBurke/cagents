@@ -175,8 +175,6 @@ pub(super) enum NoticeKey {
     /// The pane that last left the channel this window shows, and the way to
     /// it or back.
     PaneMoved,
-    /// The chats whose tabs were last closed while they carry on.
-    PutAway,
 }
 
 /// What a pane's terminal notice is about. Each holds its own report, so an
@@ -520,6 +518,16 @@ impl NoticeLog {
         }
     }
 
+    /// Takes `key`'s answer out of the status bar because the row it is about
+    /// has shown it: one thing is told in one place. It stays in Notices, and
+    /// one with details says more than the row does, so it stays in both.
+    pub(super) fn shown_on_row(&mut self, key: NoticeKey) {
+        for entry in &mut self.entries {
+            entry.put_away |=
+                entry.notice.details.is_none() && entry.notice.key.as_ref() == Some(&key);
+        }
+    }
+
     pub(super) fn clear(&mut self) {
         self.entries.clear();
     }
@@ -754,7 +762,7 @@ impl TransientNotice {
     /// work still under way.
     fn lifetime(&self) -> Option<Duration> {
         (self.severity == NoticeSeverity::Success && !self.kept).then_some(match self.key {
-            Some(NoticeKey::PaneMoved | NoticeKey::PutAway) => NOTICE_OFFER_LIFETIME,
+            Some(NoticeKey::PaneMoved) => NOTICE_OFFER_LIFETIME,
             _ => NOTICE_SUCCESS_LIFETIME,
         })
     }

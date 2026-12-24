@@ -2095,9 +2095,17 @@ fn retained_notice(detail: &str) -> TransientNotice {
         .with_details(bounded_detail(detail))
 }
 
-/// How the retained report begins, in every build that has written one.
-const RETAINED_LEAD: &str =
-    "the background service could not reconnect saved chats and terminals after the update";
+/// How the retained report begins, in the words of every build that has
+/// written one, in lower case.
+const RETAINED_LEADS: [&str; 2] = [
+    "the background service could not reconnect saved chats and terminals after the update",
+    "the terminal service could not reconnect saved sessions after the update",
+];
+
+/// Whether a failed update's message, in lower case, holds a retained report.
+pub(super) fn is_retained_report(message: &str) -> bool {
+    RETAINED_LEADS.iter().any(|lead| message.contains(lead))
+}
 
 /// A failed update's job as someone reads it. The updater that wrote the
 /// message is the build updated from, which may list each window's handshake
@@ -2113,7 +2121,7 @@ pub(super) struct UpdateFailure {
 
 pub(super) fn update_failure(message: &str) -> UpdateFailure {
     let grouped = group_window_reports(message);
-    if grouped.to_lowercase().contains(RETAINED_LEAD) {
+    if is_retained_report(&grouped.to_lowercase()) {
         return UpdateFailure {
             summary: "saved chats and terminals could not be fully restored".to_owned(),
             notice: TransientNotice::warning(Raised::Asked, RETAINED_NOTICE).with_details(grouped),

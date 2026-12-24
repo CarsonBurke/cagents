@@ -17,11 +17,11 @@ struct Starts {
 }
 
 impl Starts {
-    fn new(start_with: StartWith) -> Self {
+    /// `choose` settles which of them are defaults.
+    fn new(choose: impl FnOnce(&mut AppSettings)) -> Self {
         let (host, request, executable) = fixture();
         let path = crate::instance::settings_path().unwrap();
         let mut settings = AppSettings::default();
-        settings.new_agents.start_with = start_with;
         settings.set_new_agent_harness(Some(Provider::Claude));
         settings.set_chat_model_preference(
             Provider::Claude,
@@ -29,6 +29,7 @@ impl Starts {
             Some("high".into()),
         );
         settings.set_chat_permission_mode(Provider::Claude, "bypassPermissions");
+        choose(&mut settings);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         crate::settings::save(&path, &settings).unwrap();
         Self {
@@ -152,7 +153,7 @@ fn what_was_used_last_reaches_no_start_that_leaves_its_mode_out() {
     if isolated("host::agent_execution::tests::new_chat_defaults::what_was_used_last_reaches_no_start_that_leaves_its_mode_out").is_some() {
         return;
     }
-    let starts = Starts::new(StartWith::LastUsed);
+    let starts = Starts::new(|_| {});
     // The provider's own configuration decides, as before defaults existed.
     let providers = (None, None, None);
     assert_eq!(named(&starts.command_line()), providers);
@@ -169,7 +170,8 @@ fn a_default_the_person_set_reaches_every_start_of_theirs_and_no_agent_s() {
     if isolated("host::agent_execution::tests::new_chat_defaults::a_default_the_person_set_reaches_every_start_of_theirs_and_no_agent_s").is_some() {
         return;
     }
-    let starts = Starts::new(StartWith::Fixed);
+    // As chosen in the settings of a build that had them hold everywhere.
+    let starts = Starts::new(|settings| settings.new_agents.start_with = StartWith::Fixed);
     let mode = Some("bypassPermissions".to_owned());
     let set = (
         Some("opus".to_owned()),
@@ -194,10 +196,36 @@ fn a_default_the_person_set_reaches_every_start_of_theirs_and_no_agent_s() {
     // A retry finds its agent, whatever the person has set since.
     let path = crate::instance::settings_path().unwrap();
     let mut settings = crate::settings::load(path.clone()).unwrap();
-    settings.set_chat_permission_mode(Provider::Claude, "manual");
+    settings.make_default_permission_mode(Provider::Claude, "manual");
     crate::settings::save(&path, &settings).unwrap();
     let again = starts.command_line();
     assert_eq!((again.id, named(&again)), (command.id, set));
+}
+
+/// "Make default" in a chat's menu names one choice, and never lets an agent
+/// that starts away from the desk skip approvals.
+#[test]
+fn a_default_made_in_a_chat_that_skips_approvals_reaches_no_start_elsewhere() {
+    if isolated("host::agent_execution::tests::new_chat_defaults::a_default_made_in_a_chat_that_skips_approvals_reaches_no_start_elsewhere").is_some() {
+        return;
+    }
+    let starts = Starts::new(|settings| {
+        settings.make_default_model(Provider::Claude, Some("opus".into()), None);
+        settings.make_default_permission_mode(Provider::Claude, "bypassPermissions");
+    });
+    let model = (Some("opus".to_owned()), None, None);
+    assert_eq!(named(&starts.command_line()), model);
+    assert_eq!(named(&starts.phone()), (None, None, None));
+    assert_eq!(named(&starts.comment()), model);
+    assert_eq!(named(&starts.automation()), (None, None, None));
+
+    // One that asks does reach them.
+    let path = crate::instance::settings_path().unwrap();
+    let mut settings = crate::settings::load(path.clone()).unwrap();
+    settings.make_default_permission_mode(Provider::Claude, "manual");
+    crate::settings::save(&path, &settings).unwrap();
+    let asked = starts.start(&Authority::default(), "later", Unnamed::Provider, None);
+    assert_eq!(named(&asked), (None, None, Some("manual".into())));
 }
 
 #[test]

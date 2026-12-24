@@ -355,6 +355,18 @@ pub fn before_request_subjects<T>(_: &T) -> bool {
     encoding_before(REQUEST_SUBJECTS)
 }
 
+/// The first protocol whose snapshots say how many rows the history has
+/// dropped, and whose search results and copies name rows counting those.
+pub const TERMINAL_PRUNED_ROWS: u16 = 328;
+
+pub fn before_pruned_rows<T>(_: &T) -> bool {
+    encoding_before(TERMINAL_PRUNED_ROWS)
+}
+
+/// The first protocol that passes on what a terminal's program writes to the
+/// clipboard. A client from before it is never sent one.
+pub const TERMINAL_CLIPBOARD_WRITES: u16 = 328;
+
 /// Reads a struct whose last `omitted` fields a source from before the
 /// protocol that added them never encoded. Postcard reads a struct as a tuple
 /// of its fields, so the struct is read as a tuple of the fields that source

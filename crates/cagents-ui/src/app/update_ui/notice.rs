@@ -61,6 +61,9 @@ pub(super) struct UpdateNoticePresentation {
 const MAX_INLINE_UPDATE_NOTICE_BYTES: usize = 220;
 const MAX_INLINE_PROGRESS_BYTES: usize = 140;
 
+/// Parts of what a build's updater wrote. The updater that wrote a job can be
+/// an older or a newer build than this window, so these phrases stay as
+/// released, whatever cagents calls the thing elsewhere.
 const CENSUS_OR_RECOVERY_MARKERS: &[&str] = &[
     "update recovery is unverified",
     "original terminals were verified",
@@ -70,20 +73,17 @@ const CENSUS_OR_RECOVERY_MARKERS: &[&str] = &[
     "keep the checkpoint",
     "do not delete recovery state",
     "cannot recover this prepared checkpoint",
-    "current background service readiness and the original inventory are unverified",
+    "current daemon readiness and the original inventory are unverified",
     "partial checkpoint restoration is unverified",
     "a different source owns the checkpoint",
     "no pre-update terminal census exists",
     "no pre-update census exists",
     "fresh readiness verification is pending",
-    "the ready background service's identity or inventory differs",
-    "the background service answered but is not ready; retained or pending restoration",
-    "the listed inventory matches but the background service is not ready",
+    "the ready daemon's identity or inventory differs",
+    "the daemon answered but is not ready; retained or pending restoration",
+    "the listed inventory matches but the daemon is not ready",
     "recovery lineage could not be verified",
 ];
-
-const RETAINED_LEAD: &str =
-    "the background service could not reconnect saved chats and terminals after the update";
 
 pub(super) fn is_internal_census_dump(message: &str) -> bool {
     let lower = message.to_lowercase();
@@ -221,6 +221,11 @@ fn is_for_developers(lower: &str) -> bool {
             "os error",
             "checkpoint",
             "exit status",
+            "launch fence",
+            "ownership",
+            "inventory",
+            "descriptor",
+            "live window",
         ]
         .iter()
         .any(|word| lower.contains(word))
@@ -272,13 +277,14 @@ pub(super) fn present_update_failure(job: &UpdateJob) -> UpdateNoticePresentatio
             (summary, headline)
         } else if let Some(missing) = missing {
             let noun = if missing == 1 {
-                "saved session"
+                "saved chat or terminal"
             } else {
                 "saved chats and terminals"
             };
             let summary =
                 format!("{subject} needs attention — {missing} {noun} couldn't be verified");
-            let headline = format!("{summary}. Your running sessions were left untouched.");
+            let headline =
+                format!("{summary}. Your running chats and terminals were left untouched.");
             (summary, headline)
         } else if lower.contains("differs from the pre-update census")
             || lower.contains("original terminals were verified")
@@ -287,7 +293,8 @@ pub(super) fn present_update_failure(job: &UpdateJob) -> UpdateNoticePresentatio
             let summary = format!(
                 "{subject} needs attention — saved chats and terminals couldn't be verified"
             );
-            let headline = format!("{summary}. Your running sessions were left untouched.");
+            let headline =
+                format!("{summary}. Your running chats and terminals were left untouched.");
             (summary, headline)
         } else if lower.contains("prepared checkpoint") || lower.contains("keep the checkpoint") {
             let summary = format!("{subject} needs a recovery check");
@@ -318,10 +325,10 @@ pub(super) fn present_update_failure(job: &UpdateJob) -> UpdateNoticePresentatio
         };
     }
 
-    if lower.contains(RETAINED_LEAD) {
+    if startup_gate::is_retained_report(&lower) {
         let base = startup_gate::update_failure(&job.message);
         let headline = format!(
-            "{subject} couldn't reconnect every saved session. Original processes are still running."
+            "{subject} couldn't reconnect every saved chat and terminal. Original processes are still running."
         );
         let notice = TransientNotice::warning(Raised::Asked, headline.clone());
         let record = UpdateNoticeRecord {

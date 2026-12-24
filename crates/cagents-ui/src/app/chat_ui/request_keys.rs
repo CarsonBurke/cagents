@@ -226,17 +226,24 @@ impl Cagents {
         if let Some(card) = runtime.request_cards.get(&request.id) {
             answered_from.push(view::card_answer_id(target, card.serial, &action));
         }
-        let sent = self.enqueue_chat_command(
+        let command = Command::Answer {
+            request_id: request.id.clone(),
+            action,
+            answers,
+        };
+        let refusal = self.command_refusal(target, &command);
+        let Some(sent) = self.enqueue_chat_command(
             target,
-            Command::Answer {
-                request_id: request.id.clone(),
-                action,
-                answers,
-            },
+            command,
             Carrying::Nothing,
             None,
             LatestReader::Follow,
-        )?;
+        ) else {
+            if let Some(refusal) = refusal {
+                self.say_in_chat(target.card, refusal);
+            }
+            return None;
+        };
         if let Some(runtime) = self.chat_runtime(target) {
             runtime.rest_composer_keys();
         }
