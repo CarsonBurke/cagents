@@ -3492,6 +3492,17 @@ impl Runtime {
                             target, mode,
                         ))));
                     }
+                    // These go between the messages of the conversation.
+                    if own_message_modifiers(press.modifiers)
+                        && matches!(
+                            press.key,
+                            keyboard::Key::Named(
+                                keyboard::key::Named::PageUp | keyboard::key::Named::PageDown
+                            )
+                        )
+                    {
+                        return None;
+                    }
                     text_editor::Binding::from_key_press(press)
                         .map(|binding| noting_copy(target, binding))
                 })
@@ -3598,10 +3609,7 @@ impl Runtime {
                             .composer_history(target, redo)
                             .map(text_editor::Binding::Custom);
                     }
-                    if !press.modifiers.shift()
-                        && !press.modifiers.control()
-                        && !press.modifiers.alt()
-                        && !press.modifiers.logo()
+                    if (press.modifiers.is_empty() || own_message_modifiers(press.modifiers))
                         && matches!(
                             press.key,
                             keyboard::Key::Named(

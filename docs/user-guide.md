@@ -214,6 +214,7 @@ last column.
 | Command palette | `Ctrl+Shift+P` | `Cmd+Shift+P` |
 | Run a saved command (outside a terminal, which keeps `Ctrl+P` for shell history) | `Ctrl+P` | `Cmd+P` |
 | Search the text of the worktree's files | `Ctrl+Alt+F` | `Cmd+Option+F` |
+| Previous / next message you sent, in a chat | `Ctrl+Shift+PageUp` / `Ctrl+Shift+PageDown` | `Ctrl+Shift+PageUp` / `Ctrl+Shift+PageDown` |
 | Find in the focused pane | `Ctrl+F` (in a terminal, `Ctrl+Shift+F`) | `Cmd+F` |
 | Copy / paste in a terminal | `Ctrl+Shift+C` / `Ctrl+Shift+V` | `Cmd+C` / `Cmd+V` |
 | Bigger / smaller / normal text in an editor or terminal | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | `Cmd+=` / `Cmd+-` / `Cmd+0` |
@@ -2918,6 +2919,14 @@ and path so the producer can supply a concrete supported image.
 - **Home** and **End** go to the start and end of the chat while the
   message field is empty; with a draft they move the cursor, and `Ctrl+Home`
   and `Ctrl+End` (`Cmd+Home` and `Cmd+End` on macOS) move the chat.
+- **Ctrl+Shift+PageUp** and **Ctrl+Shift+PageDown** go to the previous and the
+  next message you sent, wherever you are in the chat and with a draft in the
+  message field. Messages sent one right after another count as one. Before
+  your first message they go to the chat's start, and after your newest to its
+  end. In a subagent's transcript, which holds one request, they go to its start
+  and end. A message from before what is loaded is looked for first; the message
+  field says so when that takes a while, and dismissing the note, or scrolling,
+  leaves you where you are.
 - While an agent is working, messages you send wait in the queue above the
   composer. `Up` in an empty composer (or `Alt+Up` with a draft) takes the
   newest one back to edit, and `Ctrl+Up` (`Cmd+Up` on macOS) takes them all. Escape in the composer interrupts active
