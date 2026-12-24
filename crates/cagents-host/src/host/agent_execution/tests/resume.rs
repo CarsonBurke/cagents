@@ -1223,6 +1223,14 @@ fn after_a_reboot_the_pane_of_an_agent_in_a_terminal_shows_its_conversation() {
     crate::host::agent_execution::resume_after_boot(Arc::downgrade(host));
     assert!(console().is_some_and(|kept| kept.id == ended.console.id));
     started_by(Origin::User);
+    // As a daemon that stopped it before the computer did recorded.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE agents SET record=json_set(record,'$.process_end',session_id) WHERE id=?1",
+            [ended.agent.to_string()],
+        )
+        .unwrap();
 
     // Twice, as a daemon restarted within the boot does it again.
     for _ in 0..2 {
@@ -1235,6 +1243,11 @@ fn after_a_reboot_the_pane_of_an_agent_in_a_terminal_shows_its_conversation() {
         assert_eq!(chat.terminal, None);
         assert!(host.lock().unwrap().chats.is_empty(), "nothing started");
     }
+    let stopped = || {
+        let store = store.lock().unwrap();
+        store.agent_process_ended(ended.agent).unwrap()
+    };
+    assert!(stopped(), "its stop is still recorded");
 
     crate::host::agent_execution::resume::resume(
         host,
@@ -1242,6 +1255,7 @@ fn after_a_reboot_the_pane_of_an_agent_in_a_terminal_shows_its_conversation() {
         &ended.agent.to_string(),
     )
     .unwrap();
+    assert!(!stopped());
     assert_eq!(
         std::fs::read_to_string(ended.root.join("spawns")).unwrap(),
         "spawn\nspawn\n"

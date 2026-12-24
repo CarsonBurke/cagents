@@ -3186,9 +3186,14 @@ impl Registry {
         Ok(true)
     }
 
+    /// Saves `agent` with the stop recorded of it, which only the stored
+    /// record holds: see [`process_ended`].
     fn save_agent_console(tx: &Transaction<'_>, agent: &Agent) -> Result<(), String> {
         tx.execute(
-            "UPDATE agents SET record = ?2 WHERE id = ?1",
+            "UPDATE agents SET record = CASE
+                 WHEN json_extract(record, '$.process_end') IS NULL THEN ?2
+                 ELSE json_set(?2, '$.process_end', json_extract(record, '$.process_end')) END
+             WHERE id = ?1",
             params![agent.id.to_string(), encode(agent)?],
         )
         .map_err(|e| e.to_string())?;
