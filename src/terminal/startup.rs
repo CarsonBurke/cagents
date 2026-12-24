@@ -20,13 +20,19 @@ use crate::upgrade::handoff::{STARTUP_BASE, StartupInventory};
     all(test, not(any(feature = "host", feature = "ui")))
 ))]
 use super::ipc::client_session::connect_until_with_owner;
-use super::ipc::{PROTOCOL_VERSION, client_session::connect_until, daemon_socket_path};
+use super::ipc::{
+    PROTOCOL_VERSION, ShutdownState, client_session::connect_until, daemon_socket_path,
+};
 
 const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(5);
 const DAEMON_READY_POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// How long a listener that closes connections unanswered is looked at again.
 /// A killed daemon's descriptors close within moments of each other.
 const DAEMON_LEAVING_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long an explicit start waits for the previous daemon to finish
+/// stopping, as long as the CLI waits for a stop it asked for.
+const DAEMON_STOPPING_TIMEOUT: Duration = Duration::from_secs(30);
+const DAEMON_STOPPING_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Why the daemon couldn't be started or reached. Apps show this text to the
 /// person, so a variant they can meet leads with what happened and what to do,
@@ -35,6 +41,14 @@ const DAEMON_LEAVING_TIMEOUT: Duration = Duration::from_secs(1);
 pub enum HostedTerminalStartError {
     #[error("the expected cagents daemon proof is incomplete")]
     InvalidProof,
+    #[error(
+        "The background service is still stopping, so a new one couldn't start. It's waiting for its chats and terminals to close. See how it's going with `cagents daemon status`, then try again."
+    )]
+    StillStopping,
+    #[error(
+        "The background service couldn't finish stopping, so a new one couldn't start. Run `cagents daemon stop` to try stopping it again, then `cagents daemon start`."
+    )]
+    StopBlocked,
     #[error(
         "Cagents couldn't find where its background service listens. Restart Cagents. (could not locate the daemon socket: {0})"
     )]
@@ -123,6 +137,61 @@ pub fn ensure_daemon_ready() -> Result<PathBuf, HostedTerminalStartError> {
 /// doesn't connect and handshake again.
 pub fn connect_ready_daemon() -> Result<ReadyDaemon, HostedTerminalStartError> {
     connect_ready_daemon_for(crate::notifications::Application::Cagents)
+}
+
+/// Starts the daemon because a person asked for it. A daemon that is still
+/// stopping keeps its listener and answers, but takes no work, so it isn't
+/// the one they asked for: wait for it to end and start the next. Background
+/// callers use [`ensure_daemon_ready`], which never waits for a stop.
+pub fn start_daemon() -> Result<PathBuf, HostedTerminalStartError> {
+    if crate::device::registry().primary().is_remote() {
+        return ensure_daemon_ready();
+    }
+    start_past_stopping_daemon(
+        DAEMON_STOPPING_TIMEOUT,
+        DAEMON_STOPPING_POLL_INTERVAL,
+        || {
+            let ReadyDaemon { socket, mut client } = connect_ready_daemon()?;
+            Ok(match client.daemon_status() {
+                Ok(status) => Reached::Serving(socket, status.shutdown),
+                Err(error) if error.is_connection_closed() => Reached::Ended,
+                // The handshake proved it ready. Only its status is unknown.
+                Err(error) => {
+                    tracing::warn!(target: "cagents::terminal::hosted", %error, "could not read whether the daemon is stopping");
+                    Reached::Serving(socket, None)
+                }
+            })
+        },
+    )
+}
+
+/// What an explicit start found once a daemon answered.
+enum Reached {
+    Serving(PathBuf, Option<ShutdownState>),
+    /// It ended before saying whether it was stopping.
+    Ended,
+}
+
+fn start_past_stopping_daemon(
+    timeout: Duration,
+    poll_interval: Duration,
+    mut reach: impl FnMut() -> Result<Reached, HostedTerminalStartError>,
+) -> Result<PathBuf, HostedTerminalStartError> {
+    let started = Instant::now();
+    loop {
+        match reach()? {
+            Reached::Serving(socket, None | Some(ShutdownState::Running)) => return Ok(socket),
+            Reached::Serving(_, Some(ShutdownState::CleanupFailed { .. })) => {
+                return Err(HostedTerminalStartError::StopBlocked);
+            }
+            Reached::Serving(_, Some(ShutdownState::Draining)) | Reached::Ended => {}
+        }
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(HostedTerminalStartError::StillStopping);
+        }
+        thread::sleep(poll_interval.min(remaining));
+    }
 }
 
 pub fn existing_daemon_socket_path() -> io::Result<PathBuf> {
@@ -389,7 +458,10 @@ fn connect_existing_daemon(
         Err(error)
             if matches!(
                 error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                // `Interrupted`: the owner this waited for has ended.
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::Interrupted
             ) =>
         {
             Ok(None)
@@ -655,6 +727,10 @@ fn start_daemon_at(
         path: daemon_binary.to_owned(),
         source,
     };
+    // A daemon that has closed its listener still holds the lease until it
+    // ends, and one started meanwhile exits at once. That exit says nothing
+    // about the next, so it is launched again when the lease is free.
+    let mut outlived_owner = another_daemon_holds_lease(socket)?;
     // Child does not reap on drop. Secure a waiter before either launch path.
     let reaper = reserve_reaper().map_err(HostedTerminalStartError::ReaperThread)?;
     let child = match launch(scoped) {
@@ -684,6 +760,14 @@ fn start_daemon_at(
             Ok(None) => thread::sleep(
                 DAEMON_READY_POLL_INTERVAL.min(timeout.saturating_sub(started.elapsed())),
             ),
+            Err(HostedTerminalStartError::HostExited { status, .. })
+                if outlived_owner && started.elapsed() < timeout =>
+            {
+                tracing::info!(target: "cagents::terminal::hosted",%status, "the previous daemon has ended; launching the next one again");
+                outlived_owner = false;
+                // try_wait already reaped the first launch.
+                startup_child.child = Some(launch(scoped).map_err(launch_error)?);
+            }
             // A user manager may disappear or reject transient units after
             // our availability check. Fall back only after the launcher has
             // exited and no concurrent daemon owns the lease. Never terminate
@@ -785,6 +869,14 @@ fn spawn_daemon(
     command.spawn()
 }
 
+/// Whether a daemon this process didn't hand its own lease to holds it.
+fn another_daemon_holds_lease(socket: &Path) -> Result<bool, HostedTerminalStartError> {
+    Ok(!crate::daemon::lease_handoff::has_inherited_lease()
+        .map_err(|error| HostedTerminalStartError::HostStartup(error.to_string()))?
+        && crate::daemon::HostLease::is_held_at(socket)
+            .map_err(|error| HostedTerminalStartError::HostStartup(error.to_string()))?)
+}
+
 fn daemon_startup_ready(
     socket: &Path,
     timeout: Duration,
@@ -817,11 +909,7 @@ fn daemon_startup_ready(
     if let Some(status) = child_status {
         // A concurrent launch can win the lease while our child exits. Its
         // listener may not be bound yet; the lease proves its ownership.
-        if crate::daemon::lease_handoff::has_inherited_lease()
-            .map_err(|error| HostedTerminalStartError::HostStartup(error.to_string()))?
-            || !crate::daemon::HostLease::is_held_at(socket)
-                .map_err(|error| HostedTerminalStartError::HostStartup(error.to_string()))?
-        {
+        if !another_daemon_holds_lease(socket)? {
             return Err(HostedTerminalStartError::HostExited {
                 path: socket.to_owned(),
                 status,
