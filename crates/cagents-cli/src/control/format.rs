@@ -294,7 +294,7 @@ pub(super) fn program() -> String {
     }
 }
 
-fn device_program(device: &str) -> String {
+pub(super) fn device_program(device: &str) -> String {
     // A name beginning with '-' needs '=' so clap does not see another flag.
     let separator = if device.starts_with('-') { '=' } else { ' ' };
     format!("cagents --device{separator}{}", shell_word(device))

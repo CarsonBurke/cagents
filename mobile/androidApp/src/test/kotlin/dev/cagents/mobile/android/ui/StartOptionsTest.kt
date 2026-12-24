@@ -16,9 +16,14 @@ import kotlin.test.assertTrue
 class StartOptionsTest {
     /** Each load asked for, to answer in whatever order the test needs. */
     private val asked = mutableListOf<Pair<OptionsPlace, CompletableDeferred<WorkOptions>>>()
+
+    /** The slower loads that follow, once the computer has read its models again. */
+    private val renewals = mutableListOf<Pair<OptionsPlace, CompletableDeferred<WorkOptions>>>()
     private val options = StartOptions(
         CoroutineScope(Dispatchers.Unconfined),
-        { project, worktree -> CompletableDeferred<WorkOptions>().also { asked += OptionsPlace(project, worktree) to it }.await() },
+        { project, worktree, fresh ->
+            CompletableDeferred<WorkOptions>().also { (if (fresh) renewals else asked) += OptionsPlace(project, worktree) to it }.await()
+        },
         { it.message.orEmpty() },
     )
     private val state get() = options.state.value
@@ -38,6 +43,22 @@ class StartOptionsTest {
         asked[1].second.complete(WorkOptions())
         assertNull(state.options)
         asked[2].second.complete(shop)
+        assertEquals(OptionsState(OptionsPlace("shop", null), shop), state)
+    }
+
+    @Test
+    fun theComputersOldListStandsUntilItHasReadANewOne() {
+        val newer = shop.copy(defaultProvider = "claude")
+        options.load("shop", null)
+        asked[0].second.complete(shop)
+        assertTrue(state.answers("shop", null))
+        assertEquals(shop, state.options)
+        renewals[0].second.complete(newer)
+        assertEquals(OptionsState(OptionsPlace("shop", null), newer), state)
+        // One it can't read changes nothing, and is no failure of the list shown.
+        options.reload()
+        asked[1].second.complete(shop)
+        renewals[1].second.completeExceptionally(IllegalStateException("Busy"))
         assertEquals(OptionsState(OptionsPlace("shop", null), shop), state)
     }
 

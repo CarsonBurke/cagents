@@ -226,11 +226,11 @@ const REVIEW_REMOVED_ENVIRONMENT: &[&str] = &[
 ];
 
 /// `command`, a review's, confined to what the daemon chose: Git without
-/// hooks, a file system monitor or a bare repository it happens upon,
-/// neither program paging or prompting, and neither pointed elsewhere by the
-/// daemon's own environment. The system's Git configuration stays: it is the
-/// administrator's, and holds the credential helpers, proxies and
-/// certificates a fetch may need.
+/// hooks, a file system monitor other than the person's own or a bare
+/// repository it happens upon, neither program paging or prompting, and
+/// neither pointed elsewhere by the daemon's own environment. The system's Git
+/// configuration stays: it is the administrator's, and holds the credential
+/// helpers, proxies and certificates a fetch may need.
 pub(crate) fn confined(command: &cagents::process::CommandSpec) -> cagents::process::CommandSpec {
     let mut command = command.clone();
     if command.program == std::path::Path::new("git") {

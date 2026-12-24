@@ -3,11 +3,11 @@
 //! each has started for, so none starts it twice, however long its history
 //! is kept.
 
-use rusqlite::{Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use uuid::Uuid;
 
 use super::Registry;
-use crate::automations::{Automation, PromptScope, When, builtin};
+use crate::automations::{Automation, Firing, PromptScope, Trigger, When, builtin, merges};
 
 /// Whether a row of `automations`, as `row`, is listening for merges now.
 const LISTENING: &str = "{row}.enabled = 1 AND {row}.deleted_ms IS NULL
@@ -20,7 +20,8 @@ fn listening(row: &str) -> String {
 /// Schema 63. An automation is armed from the moment it starts listening:
 /// it is turned on as one a merge starts, or one already on becomes one.
 /// Triggers keep this beside every write of `automations`, so no path that
-/// turns one on can forget it. A start is kept until its automation is gone,
+/// turns one on can forget it. They can't tell who turned one off, which
+/// [`keep_arm`] makes up for. A start is kept until its automation is gone,
 /// as a merge happens once.
 pub(super) fn migrate(tx: &Transaction<'_>) -> Result<(), String> {
     let (new, old) = (listening("NEW"), listening("OLD"));
@@ -120,7 +121,8 @@ pub(crate) struct Listener {
     /// Its own project.
     pub(crate) repository: std::path::PathBuf,
     pub(crate) scope: PromptScope,
-    /// When it was last turned on as one a merge starts.
+    /// When it was last turned on as one a merge starts, other than after it
+    /// stopped by itself.
     pub(crate) armed_ms: u64,
     /// A run of it is still active or interrupted, so a merge waits.
     pub(crate) busy: bool,
@@ -134,6 +136,40 @@ impl Listener {
             PromptScope::Project => project == self.repository,
         }
     }
+}
+
+/// When `automation` was armed, whether or not it listens now.
+pub(super) fn armed(db: &Connection, automation: Uuid) -> Result<Option<i64>, String> {
+    db.query_row(
+        "SELECT armed_ms FROM automation_merge_arms WHERE automation = ?1",
+        [automation.to_string()],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|error| error.to_string())
+}
+
+/// Keeps `automation` armed since `armed_ms` over a write that stopped it or
+/// turned it on again. One that stopped at a run it can't go on from still
+/// owes the merges since then, so they start it once it is on again. The
+/// person turning it off, or changing what starts it, [disarms](disarm) it.
+pub(super) fn keep_arm(db: &Connection, automation: Uuid, armed_ms: i64) -> Result<(), String> {
+    db.execute(
+        "INSERT OR REPLACE INTO automation_merge_arms(automation, armed_ms) VALUES (?1, ?2)",
+        params![automation.to_string(), armed_ms],
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
+}
+
+/// Has `automation` listen only from when it is next turned on.
+pub(super) fn disarm(db: &Connection, automation: Uuid) -> Result<(), String> {
+    db.execute(
+        "DELETE FROM automation_merge_arms WHERE automation = ?1",
+        [automation.to_string()],
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
 }
 
 /// Whether the merge `occurrence` already started `automation`.
@@ -161,6 +197,27 @@ pub(super) fn start(
     tx.execute(
         "INSERT INTO automation_merge_starts(automation, occurrence) VALUES (?1, ?2)",
         params![automation.to_string(), occurrence],
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
+}
+
+/// Forgets that the merge `firing` is about started its automation, which
+/// stopped before anything was sent, so that merge starts it once it is on
+/// again.
+pub(super) fn unstart(tx: &Transaction<'_>, firing: &Firing) -> Result<(), String> {
+    let Trigger::PullRequestMerged {
+        repository, number, ..
+    } = &firing.trigger
+    else {
+        return Ok(());
+    };
+    tx.execute(
+        "DELETE FROM automation_merge_starts WHERE automation = ?1 AND occurrence = ?2",
+        params![
+            firing.automation.to_string(),
+            merges::occurrence(repository, *number)
+        ],
     )
     .map(drop)
     .map_err(|error| error.to_string())

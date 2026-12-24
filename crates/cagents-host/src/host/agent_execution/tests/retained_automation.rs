@@ -716,6 +716,36 @@ fn a_finished_run_stays_finished_when_a_window_opens_after_a_restart() {
     let handle = host.lock().unwrap().chats[&source.id].handle();
     let conversation = handle.confirmed_session_id().unwrap();
     save_confirmed_claude_history(&path, &conversation, &automation.definition.prompt);
+    // A window that read the pane before the provider named the conversation
+    // writes the descriptor it saw.
+    let forget = || {
+        use crate::{model::CardKind, workspace_model::views::Change};
+        let mut store = store.lock().unwrap();
+        let scope = store.agent(accepted.agent.id).unwrap().placement;
+        let view = store.view_snapshot(&scope).unwrap().0.unwrap();
+        let shows = |kind: &CardKind| matches!(kind, CardKind::Chat(chat) if chat.id == source.id);
+        let before = view.panes.iter().find(|pane| shows(&pane.kind)).unwrap();
+        let mut pane = before.clone();
+        let CardKind::Chat(chat) = &mut pane.kind else {
+            unreachable!()
+        };
+        assert!(chat.launch.session_id.take().is_some());
+        store
+            .apply(&ModelEdit::ChangeView {
+                scope,
+                expected_revision: view.revision,
+                operation: uuid::Uuid::new_v4(),
+                change: Change::Update {
+                    before: before.clone(),
+                    pane,
+                },
+            })
+            .unwrap();
+        let saved = store.chat_pane_descriptor(source.id).unwrap().unwrap();
+        saved.launch.session_id
+    };
+    // It could have been cleared while its process ran.
+    assert_eq!(forget(), None);
     let control = host.lock().unwrap().control_gate.clone();
     wait_until(
         || {
@@ -729,6 +759,16 @@ fn a_finished_run_stays_finished_when_a_window_opens_after_a_restart() {
         },
         "the finished run did not release its provider",
     );
+    let named = {
+        let store = store.lock().unwrap();
+        store.chat_pane_descriptor(source.id).unwrap().unwrap()
+    };
+    assert_eq!(
+        named.launch.session_id.as_deref(),
+        Some(conversation.as_str()),
+        "the finished run's pane names its conversation again"
+    );
+    assert_eq!(forget().as_deref(), Some(conversation.as_str()));
     // What the window saved: the pane with the conversation it last showed.
     let source = {
         let store = store.lock().unwrap();

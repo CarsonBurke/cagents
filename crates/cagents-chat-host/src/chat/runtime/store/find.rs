@@ -806,7 +806,7 @@ mod tests {
             false,
         );
         let one = |query: &str| {
-            let found = unhurried(&store, &request(query, Start::Newest), ANSWER_BYTES);
+            let found = within(&store, query, Start::Newest, ANSWER_BYTES);
             assert!(!format!("{found:?}").contains(query), "a log never has it");
             let [found] = &found.matches[..] else {
                 panic!("one match: {found:?}")
