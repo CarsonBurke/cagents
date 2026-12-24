@@ -59,7 +59,6 @@ impl Draft {
 
     pub(super) fn view<'a>(
         &'a self,
-        busy: bool,
         models: &'a Models,
         turned_off: &BTreeSet<Provider>,
         steward_queue: bool,

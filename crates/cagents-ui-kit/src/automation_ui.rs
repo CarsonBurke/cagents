@@ -4662,8 +4662,7 @@ impl State {
             if let Some(limit) = self.edit_limit() {
                 content = content.push(crate::design::caption(limit));
             }
-            content =
-                content.push(draft.view(busy, &self.models, &self.turned_off, self.steward_queue));
+            content = content.push(draft.view(&self.models, &self.turned_off, self.steward_queue));
         } else {
             if self.run.is_none() {
                 if !self.is_all_history() {
