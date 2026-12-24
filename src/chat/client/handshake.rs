@@ -794,6 +794,7 @@ pub(super) fn restore(
                 && hosted != session
                 && hosted.is_saved_history_projection_of(&session)
             {
+                *upgrade_recovery = Some((session, hosted.clone()));
                 return Ok(ClientRequest::ChatAttach { session: hosted });
             }
             if retry_explicit_start && session.launch.provider == crate::agent::Provider::Claude {
