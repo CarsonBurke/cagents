@@ -17,8 +17,8 @@ use ashpd::{
 use futures_util::StreamExt;
 use uuid::Uuid;
 
-use super::{MAX_ACTIVATION_TOKEN, Shared, batching};
-use crate::notifications::{Notice, TestOutcome};
+use super::{MAX_ACTIVATION_TOKEN, Shared, Toast};
+use crate::notifications::TestOutcome;
 
 const PORTAL_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -406,21 +406,12 @@ pub(super) async fn connect(
 
 pub(super) async fn send(
     portal: &Portal,
-    notice: &Notice,
+    toast: &Toast,
     application_action: bool,
 ) -> Result<(), String> {
-    // Content reaching this point has already passed broker privacy policy.
-    let message = crate::notifications::presentation::message(&notice.event, true);
-    let id = batching::desktop_id(&notice.event.target).to_string();
-    let exact = notice.id.to_string();
-    let target = if matches!(
-        notice.event.target,
-        crate::notifications::Target::Automation { .. }
-    ) {
-        &exact
-    } else {
-        &id
-    };
+    let Toast { message, .. } = toast;
+    let id = toast.id.to_string();
+    let target = toast.opens.to_string();
     let action = if application_action {
         format!("app.{OPEN_ACTION}")
     } else {

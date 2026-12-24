@@ -1934,9 +1934,10 @@ impl Anchor {
 
     /// A wheel heading for an edge asks for its page once: further notches
     /// toward the same edge, before the page moves the window, would only
-    /// cost the model an update each. A reader who turns back, or a window
-    /// around another item, asks again. In unloaded history every notch is
-    /// reported, since each moves where the window has to go.
+    /// cost the model an update each. A reader who turns back, one who has
+    /// been at the end since, or a window around another item, asks again.
+    /// In unloaded history every notch is reported, since each moves where
+    /// the window has to go.
     fn ahead_once(
         &mut self,
         direction: Option<view::Page>,
@@ -1944,6 +1945,11 @@ impl Anchor {
         scroll: Scroll,
         pivot: Option<&str>,
     ) -> Option<view::Page> {
+        // However the reader came back to the end, the window follows the
+        // newest items again, so leaving it has to be told again.
+        if scroll.at_bottom() {
+            self.prefetched = None;
+        }
         if !wheel || scroll.at_top() || scroll.at_bottom() || scroll.unseen().is_some() {
             return direction;
         }

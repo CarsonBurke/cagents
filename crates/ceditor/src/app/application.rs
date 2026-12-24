@@ -1763,7 +1763,7 @@ impl Application for Editor {
                             // stale result and run exactly one fresh snapshot.
                             return self.refresh_snapshot(id, false);
                         }
-                        match result {
+                        match *result {
                             Ok(snapshot) => {
                                 if let Some(key) = tab.navigation.active_worktree().cloned() {
                                     // The header names the branch from this

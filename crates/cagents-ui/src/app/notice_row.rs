@@ -374,7 +374,7 @@ impl Cagents {
                         NoticeKey::TerminalSave(..)
                             | NoticeKey::UpdateVerification(_)
                             | NoticeKey::MergedWorktree(_)
-                            | NoticeKey::DiskFull
+                            | NoticeKey::DiskNearlyFull
                     )
                 )
                 && self.logged_actions(entry).is_empty()
@@ -530,7 +530,7 @@ impl Cagents {
                 .worktree_restore_action(*offer, chrome_ui::notice_restore_id(entry.id))
                 .into_iter()
                 .collect(),
-            Some(NoticeKey::DiskFull) if self.offers_finished_worktrees() => {
+            Some(NoticeKey::DiskNearlyFull) if self.offers_finished_worktrees() => {
                 vec![NoticeAction::new(
                     "Open settings",
                     "Open the Projects settings, to have finished worktrees deleted",

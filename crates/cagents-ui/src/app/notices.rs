@@ -119,7 +119,7 @@ pub(super) enum NoticeKey {
     PaneUnload(CardId),
     /// Saving this window's changes, for which the daemon's disk has no room.
     /// The first one saved withdraws it.
-    DiskFull,
+    ChangesUnsaved,
     /// Reading the settings file, which holds something cagents can't use. A
     /// later read of it mended withdraws this.
     SettingsFile,
@@ -181,7 +181,7 @@ pub(super) enum NoticeKey {
     /// Reviewing a merged checkout before removing it.
     MergedWorktree(crate::model::WorktreeId),
     /// The device's home disk is almost full, said once until it has room.
-    DiskFull,
+    DiskNearlyFull,
     /// Preparing to check out the pull request reviewed in this card.
     PrCheckout(CardId),
     /// Queuing the work of the worktree at this path for stewarding.
@@ -225,6 +225,9 @@ pub(super) enum TerminalTopic {
     Output,
     /// Input, pastes, drops, copies and searches it refused or held back.
     Input,
+    /// Typing that a dropped connection may have lost. It stands until the
+    /// reader dismisses it or closes the pane.
+    Typing,
     /// The terminal theme, which didn't reach it. Applying a theme to it
     /// again withdraws it.
     Theme,
@@ -234,7 +237,8 @@ pub(super) enum TerminalTopic {
 }
 
 impl TerminalTopic {
-    pub(super) const ALL: [Self; 5] = [
+    /// What no longer holds once the terminal has started or reconnected.
+    pub(super) const RECOVERABLE: [Self; 5] = [
         Self::Runtime,
         Self::Output,
         Self::Input,
