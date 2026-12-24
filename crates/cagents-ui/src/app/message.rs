@@ -672,6 +672,8 @@ pub enum Message {
     ToggleWorktreeAdvanced,
     /// Start the new worktree from this base instead.
     UseWorktreeBase(String),
+    /// One of the branches offered under a field of the New worktree dialog.
+    PickWorktreeBranch(WorktreeField, String),
     /// Linear answered about the issue the new worktree's Branch field named
     /// as `typed`, or `None` if it was edited since.
     WorktreeIssueAnswered {
@@ -794,6 +796,12 @@ pub enum Message {
     SettingsChanged {
         field: SettingsField,
         value: String,
+    },
+    /// Changes the person's answer about trusting a project, named as the
+    /// settings keep it.
+    TrustProject {
+        project: String,
+        trusted: bool,
     },
     /// Retains the typed draft until its per-field debounce expires.
     SettingsDraftChanged {

@@ -401,7 +401,7 @@ fn spawn_device_reconnect(
     request: &cagents_ui::app::DeviceReconnectRequest,
 ) -> std::io::Result<()> {
     let payload = serde_json::to_string(request).map_err(std::io::Error::other)?;
-    std::process::Command::new(cagents::process::current_executable()?)
+    cagents::descriptor_limit::companion(cagents::process::current_executable()?)
         .args([DEVICE_RECONNECT, &payload])
         .env_remove(cagents::instance::UI_LAUNCH_HANDSHAKE_ENV)
         .env_remove(cagents::instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV)
@@ -417,7 +417,7 @@ fn spawn_device_reconnect(
 /// show the dialog itself: it must answer the launcher's handshake, and the
 /// launcher kills it the moment that answer is an error.
 fn spawn_startup_error_dialog(message: &str, trouble: StartupTrouble) -> std::io::Result<()> {
-    let mut command = std::process::Command::new(cagents::process::current_executable()?);
+    let mut command = cagents::descriptor_limit::companion(cagents::process::current_executable()?);
     command
         .arg(STARTUP_ERROR)
         .arg(message)
@@ -558,7 +558,7 @@ fn spawn_startup_update_dialog(
     request: &cagents_ui::startup_window::Request,
 ) -> std::io::Result<()> {
     let payload = serde_json::to_string(request).map_err(std::io::Error::other)?;
-    std::process::Command::new(cagents::process::current_executable()?)
+    cagents::descriptor_limit::companion(cagents::process::current_executable()?)
         .args([STARTUP_UPDATE, &payload])
         .env_remove(cagents::instance::UI_LAUNCH_HANDSHAKE_ENV)
         .env_remove(cagents::instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV)
@@ -750,6 +750,12 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
         command.args(std::env::args_os().skip(1));
         return Err(command.exec().into());
     }
+    // An application opened from the Dock may hold 256 descriptors, and a
+    // process may watch only a twelfth as many directories, which is less than
+    // one project has. Linux limits watches on their own. The staged window
+    // above raises its own limit, from the one this process was given.
+    #[cfg(target_os = "macos")]
+    cagents::descriptor_limit::raise();
     let fixture =
         cfg!(feature = "latency-harness") && std::env::var_os("CAGENTS_LATENCY_OUTPUT").is_some();
     #[cfg(target_os = "linux")]

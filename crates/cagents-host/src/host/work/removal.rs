@@ -11,6 +11,7 @@ pub(in crate::host) mod restore;
 use std::path::{Path, PathBuf};
 
 use analysis::ContentError;
+pub(super) use clearing::Stays;
 
 use super::{Handle, SharedHost, agent_execution};
 use crate::{
@@ -28,10 +29,25 @@ const CHANGED: &str = "The worktree changed since its removal plan; review the n
 const INVALID_BRANCH_NAME: &str = "This branch's name is not valid UTF-8; remove it with Git";
 
 /// A card's worktree, with what its content is judged against.
-struct Subject {
-    item: Item,
+pub(super) struct Subject {
+    pub(super) item: Item,
     request: worktree_content::Request,
     merged_pull_request: Option<u64>,
+}
+
+/// Who answers for a removal.
+#[derive(Clone, Copy)]
+pub(super) enum Care<'a> {
+    /// A person who saw its plan.
+    Accepted,
+    /// Nobody: this must still allow it once nothing new can start in the
+    /// worktree, and Git isn't told to force it, so Git's own check for
+    /// changed and untracked files comes last.
+    Unattended {
+        allows: &'a dyn Fn() -> Result<(), String>,
+        /// Stops it until Git starts to delete.
+        cancellation: &'a CancellationToken,
+    },
 }
 
 impl Handle {
@@ -52,10 +68,25 @@ impl Handle {
     }
 
     pub(super) fn remove(&self, host: &SharedHost, removal: &Removal) -> Result<Removed, String> {
-        use crate::worktree_cleanup::{FencedTarget, WindowPolicy, remove_fenced};
         let subject = self.subject(host, &removal.scope, &removal.item)?;
+        self.remove_judged(host, &subject, removal, Care::Accepted)
+    }
+
+    /// Removes the worktree of `subject` as `removal` asks, if it still is
+    /// what the plan with its token judged.
+    pub(super) fn remove_judged(
+        &self,
+        host: &SharedHost,
+        subject: &Subject,
+        removal: &Removal,
+        care: Care<'_>,
+    ) -> Result<Removed, String> {
+        use crate::worktree_cleanup::{FencedTarget, WindowPolicy, remove_fenced};
         let request = &subject.request;
-        let cancellation = &self.0.cancellation;
+        let cancellation = match care {
+            Care::Accepted => &self.0.cancellation,
+            Care::Unattended { cancellation, .. } => cancellation,
+        };
         // From here no session starts inside the worktree.
         let reservation = super::super::worktree_removal::Reservation::install(host, &request.path)
             .map_err(|error| error.message)?;
@@ -64,6 +95,9 @@ impl Handle {
         }
         reservation.ensure_unoccupied(host)?;
         reservation.ensure_no_processes()?;
+        if let Care::Unattended { allows, .. } = care {
+            allows()?;
+        }
         let inspection =
             analysis::inspect(request, cancellation).map_err(|error| error.to_string())?;
         if inspection.token.as_deref() != Some(removal.token.as_str()) {
@@ -98,9 +132,15 @@ impl Handle {
                             ContentError::Changed => CHANGED.into(),
                             error => error.to_string(),
                         })
-                })
+                })?;
+                // Git's deletion is not to be cut short, so this is the last
+                // moment to stop it.
+                if matches!(care, Care::Unattended { .. }) && cancellation.is_cancelled() {
+                    return Err("the daemon is about to stop".into());
+                }
+                Ok(())
             },
-            true,
+            matches!(care, Care::Accepted),
             GIT_REMOVE_TIMEOUT,
         );
         if let Err(error) = removed {
@@ -174,7 +214,11 @@ impl Handle {
     /// default branch, and a merged pull request's base and exact head.
     fn subject(&self, host: &SharedHost, scope: &Scope, name: &str) -> Result<Subject, String> {
         let board = self.board(host, scope, false)?;
-        let item = Self::card(&board, name)?;
+        self.subject_of(Self::card(&board, name)?)
+    }
+
+    /// [`Self::subject`] for a card already found.
+    pub(super) fn subject_of(&self, item: Item) -> Result<Subject, String> {
         if let crate::work::ItemKey::Branch(identity) = &item.key
             && crate::work::branch_name(identity).to_str().is_none()
         {

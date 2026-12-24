@@ -28,6 +28,9 @@ pub(in crate::host) struct Prepared<'a> {
     pub request: &'a RunRequest,
     pub subject: Option<&'a Subject>,
     pub project: &'a Path,
+    /// The checkout in it that the run works in: the project itself, or one
+    /// of its linked worktrees.
+    pub place: &'a Path,
     pub session: Session,
     pub routing: Option<&'a RoutingDecision>,
     pub continued_in_background: bool,
@@ -136,7 +139,7 @@ impl Registry {
         &mut self,
         origin: &Origin,
         request: &RunRequest,
-        project: &Path,
+        place: &Path,
         subject: Option<&Subject>,
     ) -> Result<Option<RunOutcome>, RunError> {
         let origin = encode(origin)?;
@@ -146,7 +149,7 @@ impl Registry {
             return Ok(Some(outcome));
         }
         require_command_revision(&self.db, request.command, request.revision)?;
-        let key = subject_key(project, subject, request)?;
+        let key = subject_key(place, subject, request)?;
         if active(&self.db, &origin, request.command, &key)?.is_none() {
             return Ok(None);
         }
@@ -244,7 +247,7 @@ pub(super) fn previous_or_running_in(
         tx,
         &encode(origin)?,
         prepared.request,
-        &subject_key(prepared.project, prepared.subject, prepared.request)?,
+        &subject_key(prepared.place, prepared.subject, prepared.request)?,
     )
 }
 
@@ -279,7 +282,7 @@ pub(super) fn record_run_in(
             request.command.to_string(),
             request.revision,
             origin_json,
-            subject_key(prepared.project, prepared.subject, request)?,
+            subject_key(prepared.place, prepared.subject, request)?,
             run.accepted_ms,
             encode(&record)?,
         ],
@@ -390,15 +393,16 @@ fn save_receipt(
 }
 
 /// Keep each subject stable across names and SSH/HTTPS remote spellings. A
-/// subjectless command can run in different projects at the same time.
+/// subjectless command can run in different projects, and in different
+/// worktrees of one, at the same time.
 fn subject_key(
-    project: &Path,
+    place: &Path,
     subject: Option<&Subject>,
     request: &RunRequest,
 ) -> Result<String, RunError> {
     let subject = match (subject, request.agent) {
         (None, Some(agent)) => format!("agent:{agent}"),
-        (None, None) => format!("project:{}", repository_key(project).map_err(unavailable)?),
+        (None, None) => format!("project:{}", repository_key(place).map_err(unavailable)?),
         (Some(subject), _) => {
             let repository = subject.repository.as_ref().ok_or_else(|| {
                 RunError::InvalidRequest(

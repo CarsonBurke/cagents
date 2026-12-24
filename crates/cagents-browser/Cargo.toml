@@ -70,6 +70,10 @@ required-features = ["engine"]
 [[test]]
 name = "agent_pdfs"
 required-features = ["engine"]
+
+[[test]]
+name = "titles"
+required-features = ["engine"]
 [dependencies]
 rustix = { workspace = true, features = ["fs", "net", "process"] }
 serde = { workspace = true, features = ["derive"] }

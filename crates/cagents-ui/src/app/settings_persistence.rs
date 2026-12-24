@@ -361,6 +361,7 @@ impl Cagents {
                 .project_ui
                 .acknowledged_merged_worktree_notices
                 .clone(),
+            saw_disk_is_full: self.device_ui.disk_notice.seen,
             slots: self.slots_ui.slots.clone(),
             put_away: self.put_away.cards().collect(),
         };
@@ -1010,6 +1011,7 @@ impl Cagents {
             tasks.push(self.save_settings_task(false));
             self.refresh_settings_feedback();
         }
+        tasks.push(self.settle_project_trust(None));
         Task::batch(tasks)
     }
 

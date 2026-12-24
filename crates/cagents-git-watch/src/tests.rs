@@ -2238,6 +2238,127 @@ impl LimitedWatcher {
     }
 }
 
+/// FSEvents replaces its stream once per batch, and can fail to start the
+/// replacement after accepting every path.
+#[derive(Default)]
+struct StreamWatcher {
+    paths: LimitedWatcher,
+    batches: usize,
+    submitted: usize,
+    fail_to_start: bool,
+}
+
+impl Watcher for StreamWatcher {
+    fn new<F: notify::EventHandler>(_: F, _: notify::Config) -> notify::Result<Self> {
+        Ok(Self::default())
+    }
+
+    fn watch(&mut self, path: &Path, mode: RecursiveMode) -> notify::Result<()> {
+        self.batches += 1;
+        self.paths.watch(path, mode)
+    }
+
+    fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
+        self.batches += 1;
+        self.paths.unwatch(path)
+    }
+
+    fn update_paths(&mut self, operations: Vec<PathOp>) -> Result<(), notify::UpdatePathsError> {
+        self.batches += 1;
+        self.submitted += operations.len();
+        self.paths.update_paths(operations)?;
+        if !self.fail_to_start {
+            return Ok(());
+        }
+        Err(notify::UpdatePathsError::new(
+            notify::Error::generic("unable to start FSEvent stream"),
+            None,
+            Vec::new(),
+        ))
+    }
+
+    fn kind() -> notify::WatcherKind {
+        notify::WatcherKind::NullWatcher
+    }
+}
+
+#[test]
+fn a_repository_is_registered_in_batches_and_again_after_its_stream_stops() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = (0..40)
+        .map(|index| directory.path().join(index.to_string()))
+        .collect::<Vec<_>>();
+    for path in &paths {
+        std::fs::create_dir(path).unwrap();
+    }
+    let (first, second) = (ProjectId::new(), ProjectId::new());
+    let desired = paths
+        .iter()
+        .map(|path| (path.clone(), RecursiveMode::NonRecursive))
+        .collect::<BTreeMap<_, _>>();
+    let metadata = BTreeSet::from([paths[0].clone(), paths[1].clone()]);
+    let owners = paths
+        .iter()
+        .map(|path| (path.clone(), BTreeSet::from([first])))
+        .chain([(paths[1].clone(), BTreeSet::from([second]))])
+        .collect::<BTreeMap<_, _>>();
+    let mut watcher = StreamWatcher {
+        paths: LimitedWatcher {
+            capacity: paths.len(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut registered = BTreeMap::new();
+    let mut pass = |watcher: &mut StreamWatcher, all, desired: &BTreeMap<_, _>| {
+        let mut failures = BTreeMap::new();
+        watcher.batches = 0;
+        reconcile(
+            watcher,
+            &mut registered,
+            &mut BTreeMap::new(),
+            desired,
+            &metadata,
+            &owners,
+            &Rearm {
+                all,
+                paths: BTreeSet::new(),
+            },
+            &mut failures,
+        );
+        (
+            registered.len(),
+            failures.into_keys().collect::<BTreeSet<_>>(),
+        )
+    };
+
+    assert_eq!(pass(&mut watcher, false, &desired), (40, BTreeSet::new()));
+    assert_eq!(watcher.batches, 2, "metadata, then content");
+    assert_eq!(pass(&mut watcher, false, &desired), (40, BTreeSet::new()));
+    assert_eq!(watcher.batches, 0, "nothing changed");
+    assert_eq!(pass(&mut watcher, true, &desired), (40, BTreeSet::new()));
+    assert_eq!(watcher.batches, 3, "one more to release them");
+
+    // Removing one directory stops delivery for every project.
+    let mut fewer = desired.clone();
+    fewer.remove(&paths[39]);
+    watcher.fail_to_start = true;
+    assert_eq!(
+        pass(&mut watcher, false, &fewer),
+        (0, BTreeSet::from([first, second]))
+    );
+    watcher.fail_to_start = false;
+    assert_eq!(pass(&mut watcher, false, &fewer), (39, BTreeSet::new()));
+
+    // Refusing every directory costs no more than two tries of each.
+    watcher.paths.active.clear();
+    watcher.paths.capacity = 0;
+    watcher.submitted = 0;
+    let (kept, failed) = pass(&mut watcher, true, &fewer);
+    assert_eq!((kept, failed), (0, BTreeSet::from([first, second])));
+    assert!(watcher.submitted <= 4 * 39, "{}", watcher.submitted);
+}
+
 #[test]
 fn registration_retries_a_directory_replaced_while_installing_its_watch() {
     let directory = tempfile::tempdir().unwrap();

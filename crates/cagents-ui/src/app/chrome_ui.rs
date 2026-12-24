@@ -30,6 +30,10 @@ const TAB_CHROME_WIDTH: f32 = 4.0 * space::XS
     + 2.0 * (design::PRIMARY_CONTROL_SIZE + space::XXS)
     + 40.0;
 
+/// The room a page's title asks for, whatever it says: a page may change its
+/// title every second, and the tabs share the width of the longest.
+pub(super) const PAGE_TITLE_WIDTH: f32 = 180.0;
+
 /// The id of the scrolling row of tabs in the title bar.
 pub(super) fn tabs_id() -> widget::Id {
     widget::Id::new("workspace.tabs")
@@ -398,7 +402,7 @@ pub enum Action {
     ToggleProjects,
     ToggleNewTab,
     ToggleNotices,
-    MergedWorktreeNoticeVisible(u64),
+    NoticeVisible(u64),
     /// Opens or closes the waiting update's popover.
     ToggleUpdate,
     ShowNoticesFor(CardId),
@@ -640,6 +644,10 @@ pub(super) fn notice_retry_close_id(id: u64) -> String {
 
 pub(super) fn notice_device_copy_id(id: u64, choice: &str) -> String {
     format!("chrome.notices.device-copy.{choice}.{id}")
+}
+
+pub(super) fn notice_disk_settings_id(id: u64) -> String {
+    format!("chrome.notices.disk-settings.{id}")
 }
 
 pub(super) fn notice_open_pane_id(id: u64) -> String {
@@ -1298,12 +1306,12 @@ impl Cagents {
                 self.set_projects_collapsed(!self.chrome_ui.projects_collapsed);
                 self.save_settings_task(false)
             }
-            Action::MergedWorktreeNoticeVisible(id) => {
+            Action::NoticeVisible(id) => {
                 if self.chrome_ui.popup == Some(Popup::Notices)
                     && self.refresh_ui.focused
                     && !self.modal_is_open()
                 {
-                    self.acknowledge_merged_worktree_notices(Some(id))
+                    self.acknowledge_notices(Some(id))
                 } else {
                     Task::none()
                 }
@@ -2093,6 +2101,14 @@ impl Cagents {
                     body,
                     entry.id,
                     self.refresh_ui.focused && unread && !self.modal_is_open(),
+                )
+            } else if entry.notice.key == Some(super::NoticeKey::DiskFull) {
+                notice_visibility::observe(
+                    body,
+                    entry.id,
+                    self.refresh_ui.focused
+                        && !self.device_ui.disk_notice.seen
+                        && !self.modal_is_open(),
                 )
             } else {
                 body
@@ -3122,7 +3138,7 @@ impl Cagents {
         let chrome = self.card_chrome.get(&id);
         let title = chrome.map_or_else(
             || card.map_or("Column", |card| self.card_display_title(card)),
-            |chrome| chrome.title.as_str(),
+            CardChrome::tab_title,
         );
         let focus_id = self.card_header_widget_id(id);
         let caption = chrome
