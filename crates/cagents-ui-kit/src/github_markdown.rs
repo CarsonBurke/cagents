@@ -2,9 +2,9 @@
 //! description, read by its sections.
 //!
 //! Long descriptions are skimmed before they are read. How one opens is drawn
-//! whole, and every section after that as one line, its heading and the first
-//! sentence under it, which opens in place. One without headings is drawn as
-//! it is.
+//! whole, as is a section of a few lines. Every other section is one line, its
+//! heading and the first sentence under it, which opens in place. A
+//! description without headings is drawn as it is.
 
 mod arrange;
 mod links;
@@ -75,7 +75,7 @@ struct Section {
     label: String,
     /// What it says first, shown while it is folded.
     line: String,
-    /// Whether `line` is all of it.
+    /// Whether it is short enough to be shown whole, never folded.
     whole: bool,
     /// Whether it holds a picture that is shown.
     pictured: bool,
@@ -451,6 +451,10 @@ Opens it.
 
 Ran it. Twice.
 
+```sh
+mise run test
+```
+
 ## Risks
 
 None.
@@ -459,6 +463,10 @@ None.
 
 - one
 - two
+
+```sh
+ship it
+```
 ";
 
     fn article(open: bool) -> Article {
@@ -601,6 +609,10 @@ Opens it.
 ## Testing
 
 Ran it. Twice.
+
+```sh
+mise run test
+```
 ";
 
     #[tokio::test]

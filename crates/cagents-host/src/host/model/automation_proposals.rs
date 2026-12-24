@@ -9,6 +9,7 @@ use crate::{
     automations::{
         Definition, DirectoryIdentity, Occurrence, Proposal, ProposalState, ProposalSummary,
     },
+    model::TerminalId,
 };
 
 pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
@@ -60,6 +61,58 @@ impl Registry {
         owner: Option<&Origin>,
     ) -> Result<Option<Proposal>, String> {
         read(&self.db, id, owner)
+    }
+
+    /// The latest request to schedule work or save a command that the
+    /// conversation of `session` made and nobody has decided, and what it asks.
+    pub(in crate::host) fn undecided_request(
+        &self,
+        session: TerminalId,
+    ) -> Result<Option<(Uuid, String)>, String> {
+        let asker = self.chat_lineage(session)?;
+        let owner = encode(&Origin::Child { parent: asker })?;
+        let scheduled = self
+            .db
+            .prepare_cached(
+                "SELECT json_extract(record,'$.created_ms'), summary FROM automation_proposals
+                WHERE owner=?1 AND pending=1 ORDER BY 1 DESC, id DESC LIMIT 1",
+            )
+            .and_then(|mut query| {
+                query
+                    .query_row([&owner], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .optional()
+            })
+            .map_err(|error| error.to_string())?
+            .map(|(created, summary)| {
+                serde_json::from_str::<ProposalSummary>(&summary)
+                    .map(|asks| {
+                        (
+                            created,
+                            asks.id,
+                            format!("Run “{}” on a schedule", asks.name),
+                        )
+                    })
+                    .map_err(|error| error.to_string())
+            })
+            .transpose()?;
+        let command = self.undecided_command(asker)?.map(|(created, asks)| {
+            let does = match asks.change {
+                crate::commands::Change::Create => "Save",
+                crate::commands::Change::Edit { .. } => "Change",
+            };
+            (
+                created,
+                asks.id,
+                format!("{does} the command “{}”", asks.name),
+            )
+        });
+        Ok(scheduled
+            .into_iter()
+            .chain(command)
+            .max_by_key(|(created, ..)| *created)
+            .map(|(_, id, asks)| (id, asks)))
     }
 
     /// Oldest first, a page at a time: `after` is the last proposal of the
@@ -439,6 +492,56 @@ mod tests {
             )
             .unwrap();
         (root, registry, proposal)
+    }
+
+    #[test]
+    fn a_conversations_latest_undecided_request_is_what_it_waits_for() {
+        let (_root, mut registry, scheduled) = fixture();
+        let Origin::Child { parent } = scheduled.owner else {
+            unreachable!()
+        };
+        let asked = |registry: &Registry| registry.undecided_request(parent.0).unwrap();
+        let schedule = (
+            scheduled.id,
+            format!("Run “{}” on a schedule", scheduled.definition.name),
+        );
+        assert_eq!(asked(&registry), Some(schedule.clone()));
+        assert_eq!(registry.undecided_request(TerminalId::new()), Ok(None));
+
+        let command = Uuid::new_v4();
+        registry
+            .db
+            .execute(
+                "INSERT INTO command_proposals(id,owner,pending,record,summary) VALUES(?1,?2,1,?3,?4)",
+                params![
+                    command.to_string(),
+                    parent.to_string(),
+                    r#"{"proposal":{"created_ms":101}}"#,
+                    encode(&crate::commands::ProposalSummary {
+                        id: command,
+                        revision: 1,
+                        owner: parent,
+                        change: crate::commands::Change::Create,
+                        name: "Release notes".into(),
+                        state: crate::commands::ProposalState::Pending,
+                    })
+                    .unwrap(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            asked(&registry),
+            Some((command, "Save the command “Release notes”".into()))
+        );
+        registry
+            .db
+            .execute("UPDATE command_proposals SET pending=0", [])
+            .unwrap();
+        assert_eq!(asked(&registry), Some(schedule));
+        registry
+            .resolve_automation_proposal(&scheduled, None, 200)
+            .unwrap();
+        assert_eq!(asked(&registry), None);
     }
 
     #[test]

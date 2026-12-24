@@ -206,6 +206,9 @@ pub(super) fn discover_checkout_error(
         DiscoverError::NotADirectory { path } => {
             RepositoryLoadError::plain(format!("{} is not a folder", display_path(&path)))
         }
+        DiscoverError::GitMissing | DiscoverError::GitTooOld { .. } => {
+            RepositoryLoadError::plain(cause)
+        }
         DiscoverError::RunGit { .. } => {
             RepositoryLoadError::with_cause(format!("Could not run Git to inspect {shown}"), cause)
         }

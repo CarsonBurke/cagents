@@ -195,7 +195,7 @@ impl Handle {
         let mut snapshots = Vec::new();
         for project in self.resolve(host, scope)? {
             let (repository, name) = (project.repository, project.name);
-            let command = branch::git_command(&repository)
+            let command = branch::git_read_command(&repository)
                 .args([
                     "for-each-ref",
                     "--format=%(refname)%00%(objectname)%00%(creatordate:unix)%00%(subject)%00%(trailers:key=Cagents-Worktree,valueonly,separator=%x00)",
@@ -356,7 +356,7 @@ impl Subject {
 /// lives on whichever remote it was opened against.
 fn remote_branches(worktree: &Path, branch: &str) -> Result<Vec<String>, String> {
     use crate::process::ProcessExecutor;
-    let command = branch::git_command(worktree)
+    let command = branch::git_read_command(worktree)
         .args(["for-each-ref", "--format=%(refname)"])
         .arg(format!("refs/remotes/*/{branch}"))
         .output_limits(64 * 1024, 64 * 1024);

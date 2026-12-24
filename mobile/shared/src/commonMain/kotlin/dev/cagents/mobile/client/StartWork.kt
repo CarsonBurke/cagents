@@ -1,6 +1,7 @@
 package dev.cagents.mobile.client
 
 import dev.cagents.mobile.protocol.Call
+import dev.cagents.mobile.protocol.Catalog
 import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.ModelChoice
@@ -646,10 +647,15 @@ data class StartChoices(
 
     /**
      * Chooses the model of [row], keeping the reasoning effort [shown] where
-     * that model offers it, as switching a conversation's model does.
+     * that model offers it, as switching a conversation's model does. What
+     * was chosen before and is gone since is let go of.
      */
-    fun withModel(row: ModelRow, shown: ResolvedStart): StartChoices =
-        copy(model = ModelPick(row.id, shown.reasoning?.takeIf { it in row.reasoning }))
+    fun withModel(row: ModelRow, shown: ResolvedStart): StartChoices = copy(
+        provider = provider?.let { shown.provider?.id },
+        permissionMode = permissionMode?.takeIf { it.mode == null || it.mode == shown.permissionMode?.id },
+        account = account?.takeIf { it == shown.account?.id },
+        model = ModelPick(row.id, shown.reasoning?.takeIf { it in row.reasoning }),
+    )
 
     /** Chooses the reasoning effort [level] of the model [shown], or with null that model's own. */
     fun withReasoning(level: String?, shown: ResolvedStart): StartChoices = copy(model = ModelPick(shown.modelRow.id, level))
@@ -670,6 +676,8 @@ data class StartChoices(
         val picked = permissionMode?.takeIf { pick -> pick.mode == null || modes.any { it.id == pick.mode } }
         val modeId = if (picked != null) picked.mode else offer.defaultPermissionMode
         val mode = modes.firstOrNull { it.id == modeId }
+        // The provider's default by its name in a list, chosen where there is none.
+        val model = model?.let { if (it.model == DEFAULT_ALIAS && offer.models.none { listed -> listed.id == DEFAULT_ALIAS }) it.copy(model = null) else it }
         // Another account may not have the model chosen, or not at that
         // effort. The one the computer remembers is there to choose even
         // while its list isn't known.
@@ -678,12 +686,19 @@ data class StartChoices(
             ?: used?.takeIf { it.model == null && offer.models.isNotEmpty() || offer.models.any { model -> model.id == it.model } }
         val pick = chosenModel?.let { pick -> pick.copy(reasoning = pick.reasoning?.takeIf { it in offer.modelRow(pick.model).reasoning }) }
             ?: offer.pick
-        // Each says why a default isn't what was chosen for new chats, until the person chooses here.
+        // Each says why a default isn't what was chosen for new chats, until the person chooses here,
+        // or that what they chose here is gone, as once the computer has read its models again.
+        val agentGone = provider != null && agent != null && agent.id != provider
+        val gone = listOfNotNull(
+            "model".takeIf { model != null && chosenModel?.model != model.model && (chosenModel != null || offer.modelReplaced == null) },
+            "permissions".takeIf { permissionMode != null && picked == null && offer.permissionModeReplaced == null },
+            "account".takeIf { this.account != null && account?.id != this.account },
+        )
         val replaced = listOfNotNull(
             options.defaultProviderReplaced.takeIf { agent != named && agent?.id == options.defaultProvider },
             offer.modelReplaced.takeIf { chosenModel == null },
             offer.permissionModeReplaced.takeIf { picked == null },
-        )
+        ) + (if (agentGone) listOf("agent") else gone).map { "The $it you chose ${if (it == "permissions") "aren't" else "isn't"} offered here now." }
         val checkout = when (checkout) {
             CheckoutChoice.Main -> CheckoutChoice.Main
             is CheckoutChoice.Worktree -> checkout.takeIf { it.name in options.worktrees } ?: CheckoutChoice.Main
@@ -839,7 +854,7 @@ fun ResolvedStart.fixedTo(agent: AgentChoice): ResolvedStart {
 // ---------------------------------------------------------------------------
 
 /** What a provider's default is called while it hasn't said which model that is. */
-private const val UNNAMED_DEFAULT = "Default model"
+const val UNNAMED_DEFAULT = "Default model"
 
 /** Claude lists its default as a model of its own, under this ID. */
 private const val DEFAULT_ALIAS = "default"
@@ -894,13 +909,23 @@ fun StartOffer.modelRow(id: String?): ModelRow = modelRows(id).let { rows -> row
 /** Whether [this] is a default its provider hasn't named, which says nothing without the provider beside it. */
 val ModelRow.unnamed: Boolean get() = isDefault && label == UNNAMED_DEFAULT
 
-/** What starts, as the button that changes it says: the model, or the agent on a default it doesn't name, and the effort where that isn't the model's own. */
+/** What starts, as the button that changes it says: the model, and the effort where that isn't the model's own. */
 val ResolvedStart.modelLabel: String
-    get() = modelLabel(if (modelRow.unnamed) provider?.label.orEmpty() else modelRow.label, reasoning, modelRow.defaultReasoning)
+    get() = modelLabel(modelRow.label, reasoning, modelRow.defaultReasoning)
 
-/** A model's button: its [name], and [effort] unless that is its [usual] one. */
+/** The one of these a chat on [model] runs on: the provider's default where it names none. */
+fun Catalog.current(model: String?): ModelChoice? = models.firstOrNull { it.id == (model ?: DEFAULT_ALIAS) }
+
+/** What a list calls "Default (Opus 5.6)", by the model it stands for; "Default (recommended)" doesn't say which. */
+private val DEFAULT_OF = Regex("""Default \((.+)\)""", RegexOption.IGNORE_CASE)
+private fun modelName(name: String): String = when (val of = DEFAULT_OF.matchEntire(name)?.groupValues?.get(1)) {
+    null -> name
+    else -> if (of.equals("recommended", ignoreCase = true)) UNNAMED_DEFAULT else of
+}
+
+/** A model's button: its [name], a default's being the model it stands for, and [effort] unless that is its [usual] one. */
 fun modelLabel(name: String, effort: String?, usual: String?, fast: Boolean = false): String =
-    listOfNotNull(name, effort?.takeIf { it.isNotBlank() && it != usual }?.let(::reasoningLabel), "Fast".takeIf { fast }).joinToString(" · ")
+    listOfNotNull(modelName(name), effort?.takeIf { it.isNotBlank() && it != usual }?.let(::reasoningLabel), "Fast".takeIf { fast }).joinToString(" · ")
 
 /** What [this] row's own effort is called: "Default (High)" where the provider says what it is. */
 val ModelRow.defaultReasoningLabel: String

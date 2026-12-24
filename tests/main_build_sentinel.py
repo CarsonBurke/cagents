@@ -458,6 +458,7 @@ if Path('warning-' + lane).exists():
 
         def github(path, state, *args):
             if args[:2] == ("issue", "list"):
+                self.assertEqual(args[args.index("--author") + 1], "@me")
                 return "[]"
             if args[:2] == ("issue", "create"):
                 bodies.append(Path(args[args.index("--body-file") + 1]).read_text())

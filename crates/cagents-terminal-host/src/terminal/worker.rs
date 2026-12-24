@@ -1836,6 +1836,8 @@ struct Worker {
     /// The directory retains the last report while foreground discovery
     /// temporarily loses the process. Only a confirmed observation clears it.
     published_conversation_title: Option<String>,
+    /// The agent that report came from: another one here withdraws it.
+    published_conversation_agent: Option<crate::model::agent_recovery::AgentProcessIdentity>,
     /// The activity the last title showed, so that only a change of it, not
     /// each frame of a spinner, observes the foreground again.
     title_activity: Option<crate::agent::Activity>,
@@ -2003,6 +2005,32 @@ fn apply_subagent_cache(command: &mut CommandBuilder, execution: &LaunchRecipe) 
     });
     for (name, value) in variables.into_iter().flatten() {
         command.env(name, value);
+    }
+}
+
+/// Creates `~/.codex` before Codex first runs on this computer. Codex creates
+/// it itself when `CODEX_HOME` is unset, but refuses to start, even to sign
+/// in, when the variable names a folder that doesn't exist, and cagents always
+/// exports it. Any other home was chosen by somebody and may be on a disk
+/// that isn't mounted, so Codex's own refusal stands for those.
+fn create_default_codex_home(command: &CommandBuilder, execution: &LaunchRecipe) {
+    use crate::agent::Provider;
+    use std::os::unix::fs::DirBuilderExt;
+    if !matches!(Provider::launched(execution), Some((Provider::Codex, _))) {
+        return;
+    }
+    let (Some(home), Some(user)) = (command.get_env("CODEX_HOME"), command.get_env("HOME")) else {
+        return;
+    };
+    let home = std::path::Path::new(home);
+    if !home.is_absolute() || home != std::path::Path::new(user).join(".codex") {
+        return;
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(home) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+            tracing::warn!(%error, "could not create the Codex home");
+        }
+        _ => {}
     }
 }
 

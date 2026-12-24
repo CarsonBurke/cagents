@@ -403,7 +403,10 @@ impl Tracked {
         if self.forge == Forge::NotGitHub {
             forge::NOT_GITHUB_INTERVAL
         } else {
-            forge::interval(self.being_read(watching), self.failures)
+            // After a lot of new branches, a few polls close together say
+            // what merged, rather than one batch every ten minutes.
+            let soon = self.being_read(watching) || self.memory.catching_up();
+            forge::interval(soon, self.failures)
         }
     }
 
@@ -514,6 +517,7 @@ impl Tracked {
 
     fn restore_snapshot(&mut self, synced_at_unix_ms: u64, snapshot: forge::Snapshot) {
         self.memory.seed_from_snapshot(&snapshot);
+        self.memory.restore_merged(&snapshot);
         self.hints = Arc::new(snapshot.hints());
         self.snapshot = Some(Arc::new(snapshot));
         self.last_forge_activity_write = Some(Instant::now());

@@ -45,7 +45,9 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import dev.cagents.mobile.client.Conversation
+import dev.cagents.mobile.client.UNNAMED_DEFAULT
 import dev.cagents.mobile.client.chatSettingsHint
+import dev.cagents.mobile.client.current
 import dev.cagents.mobile.client.fileHint
 import dev.cagents.mobile.client.modelLabel
 import dev.cagents.mobile.client.photoHint
@@ -65,11 +67,11 @@ internal fun changesModel(conversation: Conversation, caps: Capabilities): Boole
 
 private val FastMode.on: Boolean get() = state == FastModeState.On || state == FastModeState.Cooldown
 
-/** The model a chat is on, as its button says it, or its [agent] on the default; null until the computer has said. */
-internal fun chatModelLabel(catalog: Catalog, state: ConversationState, agent: String?): String? {
-    val listed = catalog.models.firstOrNull { it.id == state.model }
-    val name = listed?.label ?: state.model?.ifBlank { null } ?: return if (catalog.models.isEmpty() && state.fastMode == null) null else agent ?: "Default model"
-    return modelLabel(name, state.reasoning, listed?.defaultReasoning, fast = state.fastMode?.on == true)
+/** The model a chat's next message runs on, as its button says it; null until the computer has said. */
+internal fun chatModelLabel(catalog: Catalog, state: ConversationState): String? {
+    if (state.model == null && catalog.models.isEmpty() && state.fastMode == null) return null
+    val listed = catalog.current(state.model)
+    return modelLabel(listed?.label ?: state.model ?: UNNAMED_DEFAULT, state.reasoning, listed?.defaultReasoning, fast = state.fastMode?.on == true)
 }
 
 /**
@@ -125,7 +127,7 @@ internal fun ComposerSheet(
     ModalBottomSheet(onDismissRequest = close, sheetState = sheet) {
         Column(Modifier.keepSheetInView(sheet).verticalScroll(rememberScrollState()).windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)).clearOfSidesCentred(BottomSheetDefaults.SheetMaxWidth).padding(bottom = 16.dp)) {
             AddActions(
-                watch.attached, photoLimit.takeIf { offer.photo } ?: 0, offer.files, enabled = !watch.sending, photos,
+                watch.attached, photoLimit.takeIf { offer.photo } ?: 0, offer.files, enabled = true, photos,
                 chooseFiles = chooseFiles, onChosen = close,
             )
             if (offer.typed) {
@@ -258,7 +260,7 @@ internal fun AddActions(
     if (photoLimit > 0) {
         // Where one photo fits, a new one takes its place.
         val full = photoLimit > 1 && attached.images.size + attached.preparing >= photoLimit
-        Action(Icons.Outlined.PhotoCamera, "Take a photo", if (full) photoLimitNote(photoLimit) else "With the camera", enabled = enabled && !full) {
+        Action(Icons.Outlined.PhotoCamera, "Take a photo", if (full) photoLimitNote(photoLimit) else null, enabled = enabled && !full) {
             onChosen()
             photos.takePhoto()
         }
@@ -290,10 +292,10 @@ internal fun AddActions(
 }
 
 @Composable
-private fun Action(icon: androidx.compose.ui.graphics.vector.ImageVector, title: String, detail: String, enabled: Boolean = true, onClick: () -> Unit) {
+private fun Action(icon: androidx.compose.ui.graphics.vector.ImageVector, title: String, detail: String?, enabled: Boolean = true, onClick: () -> Unit) {
     ListItem(
         headlineContent = { Text(title) },
-        supportingContent = { Text(detail) },
+        supportingContent = detail?.let { { Text(it) } },
         leadingContent = { Icon(icon, null) },
         colors = sheetRowColors(enabled),
         modifier = Modifier.clickable(enabled = enabled, role = Role.Button, onClick = onClick),

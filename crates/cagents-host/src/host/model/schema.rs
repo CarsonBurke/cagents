@@ -25,7 +25,7 @@ struct Inspection {
     objects: Vec<(String, String, String, Vec<String>)>,
 }
 
-fn connect(path: &Path, readonly: bool) -> Result<Connection, String> {
+pub(super) fn connect(path: &Path, readonly: bool) -> Result<Connection, String> {
     let access = if readonly {
         OpenFlags::SQLITE_OPEN_READ_ONLY
     } else {
