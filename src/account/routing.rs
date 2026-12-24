@@ -1468,7 +1468,6 @@ fn pass_over_for_model(
 #[cfg(feature = "host")]
 #[allow(clippy::too_many_arguments)]
 pub fn select_among<'e>(
-    registry: &super::registry::Registry,
     among: &[super::Account],
     entries: &std::collections::BTreeMap<String, super::cache::RoutingEntry>,
     load: &dyn Fn(&AccountId) -> Vec<capacity::Session>,
@@ -1479,24 +1478,7 @@ pub fn select_among<'e>(
     model: Option<&str>,
     reasoning_effort: Option<&str>,
 ) -> Option<Selected> {
-    // The room of another login that has taken an account's place is not the
-    // room of the account that was chosen.
-    let replaced = |account: &super::Account| {
-        account
-            .registry_key()
-            .and_then(|key| registry.find(key))
-            .zip(account.cache_key().and_then(|key| entries.get(&key)))
-            .and_then(|(registered, reading)| Some((registered, reading.identity()?)))
-            .is_some_and(|(registered, identity)| registered.conflicts_with(identity))
-    };
-    let mut candidates: Vec<_> = among
-        .iter()
-        .filter(|account| !replaced(account))
-        .cloned()
-        .collect();
-    if candidates.is_empty() {
-        candidates = among.to_vec();
-    }
+    let mut candidates = among.to_vec();
     pass_over_for_model(&mut candidates, entries, now, model);
     let first = candidates.first()?.clone();
     if candidates.len() > 1

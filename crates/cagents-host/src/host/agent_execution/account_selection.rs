@@ -1049,7 +1049,6 @@ impl AccountSelection {
         reasoning_effort: Option<&str>,
     ) -> Option<routing::Selected> {
         routing::select_among(
-            &self.registry,
             among,
             self.readings(),
             &|account| self.load.sessions(account),
@@ -1239,18 +1238,19 @@ impl AccountSelection {
             .is_some_and(|reading| routing::past_its_plan(account, reading.snapshot(), self.now))
     }
 
-    /// Whether the login `account` was added with has given way to an API key
-    /// in the same Codex home, where each use is billed.
-    pub(in crate::host) fn moved_to_a_key(&self, account: &Account) -> bool {
-        account.provider == Provider::Codex
-            && account
-                .registry_key()
-                .and_then(|key| self.registry.find(key))
-                .is_some_and(|registered| registered.email.is_some())
-            && self
-                .reading(account)
-                .and_then(RoutingEntry::identity)
-                .is_some_and(|identity| identity.email.is_none())
+    /// Whether `account` is no longer the login it was added as: its home has
+    /// another one now or, for Codex, an API key, where each use is billed.
+    pub(in crate::host) fn replaced(&self, account: &Account) -> bool {
+        account
+            .registry_key()
+            .and_then(|key| self.registry.find(key))
+            .zip(self.reading(account).and_then(RoutingEntry::identity))
+            .is_some_and(|(registered, identity)| {
+                registered.conflicts_with(identity)
+                    || account.provider == Provider::Codex
+                        && registered.email.is_some()
+                        && identity.email.is_none()
+            })
     }
 
     /// Whether `account` was read since `since`, in Unix milliseconds, and

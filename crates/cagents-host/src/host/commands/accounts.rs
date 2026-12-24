@@ -107,14 +107,11 @@ fn place(accounts: &AccountSelection, spec: &Spec, allowed: &Accounts) -> Placed
             }
             placed.first = placed.among.first().cloned();
             let mut open = Vec::new();
-            // One chosen for its login that is on a key now takes nothing over
-            // from the others, since each use of it is billed.
-            let on_a_login = placed
-                .among
-                .iter()
-                .any(|account| !accounts.moved_to_a_key(account));
+            // One that isn't the login it was chosen as, or is on a key now,
+            // takes nothing over from the others. Chosen alone it still runs.
+            let alone = placed.among.len() == 1 && placed.refused.is_empty();
             for account in &placed.among {
-                if on_a_login && accounts.moved_to_a_key(account) {
+                if !alone && accounts.replaced(account) {
                     placed.refused.push((Some(account.id()), None));
                     continue;
                 }
@@ -868,27 +865,42 @@ mod tests {
         );
     }
 
-    /// Someone chose two logins. One's home is on an API key since, which the
-    /// command doesn't turn to when the other is used up.
+    /// Someone chose three logins. One's home is on an API key since and one's
+    /// on another login, which the command doesn't turn to when the first is
+    /// used up.
     #[test]
-    fn a_command_does_not_move_to_a_login_that_became_a_key() {
+    fn a_command_does_not_move_to_a_replaced_login() {
         let fixture = crate::fixture_tempdir().unwrap();
         let store = registry::Store::at(fixture.path().join("registry"));
         let cache = cache::Cache::at(fixture.path().join("cache"));
         let login = linked(&store, fixture.path(), Provider::Codex, 1);
         let key = linked(&store, fixture.path(), Provider::Codex, 2);
-        store
-            .update(|registry| {
-                registry.observe_identity(
-                    key.registry_key().unwrap(),
-                    &crate::account::Identity {
-                        email: Some("someone@example.com".into()),
-                        ..Default::default()
-                    },
-                )
-            })
-            .unwrap();
+        let another = linked(&store, fixture.path(), Provider::Codex, 3);
+        let email = |email: &str| crate::account::Identity {
+            email: Some(email.into()),
+            ..Default::default()
+        };
+        for (account, added_as) in [(&key, "one@example.com"), (&another, "two@example.com")] {
+            store
+                .update(|registry| {
+                    registry.observe_identity(account.registry_key().unwrap(), &email(added_as))
+                })
+                .unwrap();
+        }
         measured(&cache, &login, UsageStatus::Ok, 0.2, 1.0, NOW);
+        cache
+            .store(
+                &another.cache_key().unwrap(),
+                cache::Entry {
+                    identity: Some(email("someone.else@example.com")),
+                    snapshot: UsageSnapshot {
+                        ordinary_usage_allowed: Some(true),
+                        ..UsageSnapshot::state(UsageStatus::Ok, "", NOW)
+                    },
+                    inventory_observed_at: None,
+                },
+            )
+            .unwrap();
         cache
             .store(
                 &key.cache_key().unwrap(),
@@ -908,12 +920,17 @@ mod tests {
             command.variants[0].model = Some("gpt-5.3-codex-spark".into());
             select_from(&command, &target(), None, None, &accounts)
         };
-        assert!(matches!(
-            run(vec![login.id(), key.id()]),
-            Err(RunError::NoEligibleAccount { .. })
-        ));
-        // Chosen alone, it is what the command was given.
-        assert_eq!(run(vec![key.id()]).unwrap().spec.account, Some(key.id()));
+        for replaced in [&key, &another] {
+            assert!(matches!(
+                run(vec![login.id(), replaced.id()]),
+                Err(RunError::NoEligibleAccount { .. })
+            ));
+            // Chosen alone, it is what the command was given.
+            let alone = run(vec![replaced.id()]).unwrap();
+            assert_eq!(alone.spec.account, Some(replaced.id()));
+        }
+        // Neither stands in for the other: one of them is billed for each use.
+        assert!(run(vec![another.id(), key.id()]).is_err());
     }
 
     /// The default account's own model is Fable, which both have used up. The
