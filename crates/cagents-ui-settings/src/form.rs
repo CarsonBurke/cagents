@@ -323,7 +323,7 @@ impl SettingsField {
 
     /// Newer actions listed right after an older one they belong with,
     /// rather than at the end of the table.
-    const SHORTCUTS_LISTED_BESIDE: [(Self, Self); 8] = [
+    const SHORTCUTS_LISTED_BESIDE: [(Self, Self); 9] = [
         (Self::ShortcutSearchProjects, Self::ShortcutSearchFiles),
         (Self::ShortcutCloseFocusedColumn, Self::ShortcutEndChat),
         (Self::ShortcutFilterAttention, Self::ShortcutNextDecision),
