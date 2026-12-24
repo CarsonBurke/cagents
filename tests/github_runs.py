@@ -718,11 +718,17 @@ class UnderWay(GitHub):
         self.assertEqual(self.read(), (known, asked[:2]))
         # Another job, then the end.
         self.lanes(1, cli=self.failed("cli", "a::one"), host=self.failed("host", "b::two"), ui="success")
-        entry = self.read()[0][RUST]
+        known, asked = self.read()
+        # Only the log it has not read.
+        self.assertEqual(asked[1:], ["actions/runs/101/jobs?per_page=100", "actions/jobs/1001/logs"])
+        entry = known[RUST]
         self.assertIn("test b::two", entry["detail"])
         self.assertEqual(entry["lanes"], ["cli", "host"])
         self.run_at(1, "failure")
-        entry = self.read()[0][RUST]
+        known, asked = self.read()
+        self.assertEqual(asked[1:], ["actions/runs/101/jobs?per_page=100"])
+        entry = known[RUST]
+        self.assertIn("test b::two", entry["detail"])
         self.assertNotIn("not finished", entry["opening"] + entry["detail"])
         self.assertEqual(entry["lanes"], ["cli", "host"])
         self.assertEqual(len(self.read()[1]), 1)

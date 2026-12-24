@@ -1223,9 +1223,10 @@ lane and closes no issue. A later
 run that passes closes it; a cancelled or replaced run changes nothing, and
 neither does a push that a workflow doesn't run for, such as one that leaves the
 website alone. It reads at the start of a tick and after each lane, at most once
-in five minutes, with one conditional request that covers every workflow and one
+in two minutes, with one conditional request that covers every workflow and one
 more for a failed run's jobs and each failed job's log. While a Rust or Rust
-compile run goes on, it also reads its jobs, as conditionally. When GitHub limits
+compile run goes on, it also reads its jobs, as conditionally and as often, and
+the log of each that failed once. When GitHub limits
 requests, it waits as long as the answer says. What it last read is in
 `github-runs.json` in the state directory. See `scripts/github_runs.py`. The
 Rust workflow's issue lists each lane whose code failed, and `scripts/land-pr`

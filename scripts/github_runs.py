@@ -71,7 +71,7 @@ RUST_KEPT = 200
 UNDER_WAY = ("id", "path", "run_number", "run_attempt", "head_sha", "html_url", "status")
 FAILED = ("failure", "timed_out", "startup_failure")
 # The least time between two readings, also after one that failed.
-INTERVAL = 5 * 60
+INTERVAL = 2 * 60
 # How long to wait where GitHub limits requests without saying until when.
 LIMITED = 10 * 60
 # The longest wait a saved time is believed for, as a clock can be set back.
@@ -319,7 +319,20 @@ def jobs_of(repository, run):
     return f"repos/{repository}/actions/runs/{run['id']}/jobs?per_page=100"
 
 
-def failed_jobs(repository, run, every):
+def job_log(repository, job, logs):
+    """The status of JOB's log, what failed by it, and its verdict, from LOGS where it was read before."""
+    if not (read := logs.get(key := str(job["id"]))):
+        status, _, log = ask(f"repos/{repository}/actions/jobs/{key}/logs")
+        if status != 200:
+            return status, [f"its log could not be read: HTTP {status}"], None
+        read = {"lines": failure_lines(log), "verdict": rust_verdict(log)}
+        # Printed last, so one that has it has all.
+        if read["verdict"]:
+            logs[key] = read
+    return 200, read["lines"], read["verdict"]
+
+
+def failed_jobs(repository, run, every, logs):
     """What failed among EVERY job of RUN: each job, the step it failed in, and what
     that said; how each Rust lane whose code failed did, as "failed", "unbuilt" or
     "warned", without those stopped by something else; and each finding, after the lane its job is for."""
@@ -335,12 +348,10 @@ def failed_jobs(repository, run, every):
         status = verdict = lane = None
         how = "failed"
         try:
-            status, _, log = ask(f"repos/{repository}/actions/jobs/{job['id']}/logs")
+            status, lines, verdict = job_log(repository, job, logs)
             if status != 200 and run["status"] != "completed":
                 # Worth asking again for as long as the run goes on.
                 raise Refused(f"the log of {job['name']}: HTTP {status}")
-            lines = failure_lines(log) if status == 200 else [f"its log could not be read: HTTP {status}"]
-            verdict = rust_verdict(log) if status == 200 else None
             if (verdict and verdict.get("result") == "failed" and verdict.get("step") == "lint"
                     and not verdict.get("skipped_tests") and not verdict.get("stopped")):
                 # The job fails in its test step, which reads as a failed test.
@@ -427,12 +438,12 @@ def link_to(run):
     return f"[{WORKFLOWS[run['path']]} run {run['run_number']}]({run['html_url']})"
 
 
-def failure(checkout, repository, run, jobs, before):
-    """What to say of RUN, of whose JOBS some failed, after what BEFORE says of its
-    workflow. The lanes failing there stay until their job passes."""
+def failure(checkout, repository, run, jobs, before, logs):
+    """What to say of RUN, of whose JOBS some failed, with LOGS read before, after what
+    BEFORE says of its workflow. The lanes failing there stay until their job passes."""
     sha, passed, going = run["head_sha"], before.get("passed"), run["status"] != "completed"
     compare = f" [Changes since it last passed](https://github.com/{repository}/compare/{passed}...{sha})." if passed else ""
-    said_of, lanes, found = failed_jobs(repository, run, jobs)
+    said_of, lanes, found = failed_jobs(repository, run, jobs, logs)
     prefix = LANE_JOBS.get(run["path"])
     green = {job["name"].removeprefix(prefix) for job in jobs if prefix and job["conclusion"] == "success"}
     failed = [lane for lane, how in lanes.items() if how != "warned"]
@@ -452,13 +463,13 @@ def failure(checkout, repository, run, jobs, before):
                        f"{compare} This closes once a later run passes."}
 
 
-def judge(checkout, repository, run, before):
+def judge(checkout, repository, run, before, logs):
     """What to keep of RUN, the newest that passed or failed, after what BEFORE says of its workflow."""
     entry = {"number": run["run_number"], "attempt": run["run_attempt"], "passed": before.get("passed")}
     if run["conclusion"] == "success":
         return entry | {"passed": run["head_sha"], "detail": None,
                         "recovery": f"GitHub's {link_to(run)} passed at `{run['head_sha']}`."}
-    return entry | failure(checkout, repository, run, fetch(jobs_of(repository, run))["jobs"], before)
+    return entry | failure(checkout, repository, run, fetch(jobs_of(repository, run))["jobs"], before, logs)
 
 
 def on_main(repository, runs, path):
@@ -541,8 +552,15 @@ def lanes_after(before, now, cleared=()):
             "warned": [lane for lane in dict.fromkeys(warned) if lane not in failed_at]}
 
 
-def update(checkout, repository, runs, known, keep):
-    """Brings KNOWN up to date with RUNS, calling KEEP after each change. A
+def read_so_far(noted, run):
+    """The logs of RUN's jobs that NOTED has, from this attempt at it."""
+    entry = noted.get(str(run["id"]), {})
+    return entry.get("logs", {}) if entry.get("run", {}).get("run_attempt") == run["run_attempt"] else {}
+
+
+def update(checkout, repository, runs, known, noted, keep):
+    """Brings KNOWN up to date with RUNS, of which NOTED has the logs read while they
+    went on, calling KEEP after each change. A
     workflow GitHub does not answer for leaves the others their turn."""
     refused = None
     for path in WORKFLOWS:
@@ -557,7 +575,7 @@ def update(checkout, repository, runs, known, keep):
         stood = {"passed": max(passes, key=lambda run: run["run_number"])["head_sha"]} if passes else before
         # A pass keeps the failure's opening, for a report that has yet to be made.
         try:
-            found = judge(checkout, repository, newest, stood)
+            found = judge(checkout, repository, newest, stood, read_so_far(noted, newest))
         except Refused as error:
             if error.retry_at:
                 raise
@@ -599,8 +617,9 @@ def read_under_way(checkout, repository, known, noted, keep):
             jobs = json.loads(body).get("jobs", [])
             failed = sorted(job["id"] for job in jobs if job["conclusion"] in FAILED)
             if failed and not (still and failed == entry.get("failed")):
-                entry["said"] = failure(checkout, repository, run, jobs, since)
+                entry["said"] = failure(checkout, repository, run, jobs, since, entry.setdefault("logs", {}))
         except Refused as error:
+            keep()
             if error.retry_at:
                 raise
             continue
@@ -692,7 +711,7 @@ def read(checkout, directory, repository, not_before=0):
                 key=lambda run: run["number"])
             keep()
             try:
-                update(checkout, repository, runs, known, keep)
+                update(checkout, repository, runs, known, under_way, keep)
             finally:
                 # What could not be read is asked for again.
                 done = {run["id"] for run in runs if run["status"] == "completed"} - unread(repository, runs, known)
