@@ -15729,6 +15729,27 @@ fn an_unreadable_project_keeps_its_row_and_offers_try_again_and_remove() {
     }
 }
 
+/// The first folder a person picks has no row to carry its failure, and
+/// `Refresh` with no project opens the folder picker.
+#[test]
+fn a_first_folder_that_fails_offers_to_choose_one() {
+    let renderer = headless_renderer();
+    let state = SidebarState::default();
+    let model = SidebarModel::error(SidebarMode::Expanded, "/mnt/notes is not a folder");
+    for (compact, label) in [
+        (false, "Choose a folder"),
+        (
+            true,
+            "Couldn’t open the folder. /mnt/notes is not a folder. Choose a folder",
+        ),
+    ] {
+        let names = accessible_names(&renderer, body(&model, &state, compact, false));
+        assert!(names.iter().any(|name| name == label), "{names:?}");
+        let actions = frame_enter_presses(&renderer, body(&model, &state, compact, false));
+        assert!(actions.contains(&SidebarAction::Refresh), "{actions:?}");
+    }
+}
+
 /// The folder going away takes none of the person's work with it: the
 /// project's channels and open panes stay listed, and reachable by keyboard,
 /// under the reason and its two ways out (#1114).

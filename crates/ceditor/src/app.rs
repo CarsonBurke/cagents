@@ -1767,6 +1767,13 @@ fn overlay_over_backdrop(placed: Element<'_, Message>, dismiss: Message) -> Elem
     cagents_ui_kit::interaction::layer(backdrop, placed)
 }
 
+/// Git for something that changes a checkout, whose hooks and filters find
+/// what a terminal's do. May wait for the shell, so not on the thread that draws.
+fn changing_git() -> RepositoryService {
+    cagents::account::probe::ask_shell();
+    RepositoryService::system("git")
+}
+
 mod actions;
 mod application;
 

@@ -1401,13 +1401,15 @@ pub(super) fn error<'a>(
     compact: bool,
     modal_open: bool,
 ) -> Element<'a, SidebarAction> {
+    let reason = crate::ui_controls::sentence(message);
+    // Shown only while there is no project, when `Refresh` asks for a folder.
     if compact {
         return widget::container(
             widget::column::with_children(vec![
                 Icon::Warning.handle().icon().size(STATUS_ICON_SIZE).into(),
                 icon_action(
-                    Icon::Refresh,
-                    format!("Couldn't load projects. {message}. Try again"),
+                    Icon::OpenFolder,
+                    format!("Couldn’t open the folder. {reason} Choose a folder"),
                     gated(SidebarAction::Refresh, modal_open),
                     stable_id("error.retry"),
                 ),
@@ -1422,11 +1424,11 @@ pub(super) fn error<'a>(
     widget::container(
         widget::column::with_children(vec![
             Icon::Warning.handle().icon().size(STATUS_ICON_SIZE).into(),
-            design::heading("Couldn’t load projects").into(),
-            design::caption(message)
+            design::heading("Couldn’t open the folder").into(),
+            design::caption(reason)
                 .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                 .into(),
-            crate::ui_controls::button::secondary("Try again")
+            crate::ui_controls::button::secondary("Choose a folder")
                 .id(stable_id("error.retry"))
                 .on_press_maybe(gated(SidebarAction::Refresh, modal_open))
                 .into(),
