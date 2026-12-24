@@ -802,7 +802,7 @@ impl Cagents {
         let now = state.now_ms;
         let mode = self.settings.account_usage_display;
         let provider = account.account.provider;
-        let summary = choice_chip(account, now, mode);
+        let (window, summary) = choice_figure(account, now, mode);
         let conflict = state.login_conflict(account);
         let ring: Element<'a, Message> = match summary
             .usage_fraction
@@ -813,14 +813,20 @@ impl Cagents {
             }
             None => iced::widget::Space::new().into(),
         };
-        let (figure, tone) = match &conflict {
-            Some(conflict) => (conflict.label().to_owned(), ChipTone::Attention),
+        let (window, figure, tone) = match &conflict {
+            Some(conflict) => (None, conflict.label().to_owned(), ChipTone::Attention),
             // Figures for a home that has gone are stale.
-            None if !account.usage().present => ("Unavailable".to_owned(), ChipTone::Stale),
-            None => (summary.words().into_owned(), summary.tone),
+            None if !account.usage().present => (None, "Unavailable".to_owned(), ChipTone::Stale),
+            None => (window, summary.words().into_owned(), summary.tone),
         };
         let name = state.display_name(account);
-        let mut spoken = vec![name.clone(), figure.clone()];
+        let mut spoken = vec![
+            name.clone(),
+            match window {
+                Some(window) => format!("{window}: {figure}"),
+                None => figure.clone(),
+            },
+        ];
         let mut line: Vec<Element<'a, Message>> = Vec::new();
         if names_agent && !name.starts_with(provider.label()) {
             spoken.insert(0, provider.label().to_owned());
@@ -862,14 +868,19 @@ impl Cagents {
                 next.caption(state.forecasts.accounts.get(&account.id)),
             ));
         }
-        let mut under: Vec<Element<'a, Message>> = vec![
-            // A limit's long name gives way, keeping when it resets.
-            crate::ui_controls::FadeText::caption(figure)
-                .edge(crate::ui_controls::FadeEdge::Middle)
-                .class(tone.alert_class())
-                .width(Length::Fill)
-                .into(),
-        ];
+        let caption =
+            |text: String| crate::ui_controls::FadeText::caption(text).class(tone.alert_class());
+        let mut under: Vec<Element<'a, Message>> = vec![match window {
+            // A limit's long name gives way before what is left of it and
+            // when it resets.
+            Some(window) => crate::ui_controls::split_line(
+                caption(format!("{window}:")),
+                caption(format!(" {figure}")),
+            )
+            .whole_qualifier()
+            .into(),
+            None => caption(figure).width(Length::Fill).into(),
+        }];
         // An account named for where it lives is not told so twice.
         if let Some(origin) = state
             .account_origin(account)
