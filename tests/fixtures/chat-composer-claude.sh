@@ -1016,7 +1016,9 @@ resolved_model() {
     fi
 }
 # Optional usage report: fixture-usage.json is the get_usage control
-# response's inner response, as Claude Code answers the account check.
+# response's inner response, as Claude Code answers the account check. While
+# fixture-usage-refused has a line, the check is refused in that line's words
+# and prompts still work, so an earlier reading grows old.
 usage_file=$config/fixture-usage.json
 # Keep one reader/state owner even while a reply is streaming. A timed read
 # may return part of a JSON line; retain it until a newline arrives. EOF drops
@@ -1206,8 +1208,10 @@ handle_control() {
     fi
     response=$(jq -cn --arg id "$id" --argjson metadata "$metadata" \
         '{type:"control_response",response:{subtype:"success",request_id:$id,response:$metadata}}')
-    if [ "$subtype" = get_usage ] && [ -s "$refused_login" ]; then
-        response=$(jq -cn --arg id "$id" --rawfile error "$refused_login" \
+    refused_usage=$refused_login
+    [ -s "$refused_usage" ] || refused_usage=$config/fixture-usage-refused
+    if [ "$subtype" = get_usage ] && [ -s "$refused_usage" ]; then
+        response=$(jq -cn --arg id "$id" --rawfile error "$refused_usage" \
             '{type:"control_response",response:{subtype:"error",request_id:$id,error:($error | sub("\\s+$"; ""))}}')
     fi
     [ -n "$late" ] || printf '%s\n' "$response"

@@ -83,10 +83,14 @@ import dev.cagents.mobile.client.RowMark
 import dev.cagents.mobile.client.RowState
 import dev.cagents.mobile.client.WorkFile
 import dev.cagents.mobile.client.WorkReading
+import dev.cagents.mobile.client.MergeQuestion
 import dev.cagents.mobile.client.WorkStep
 import dev.cagents.mobile.client.WorkSteps
 import dev.cagents.mobile.client.RequestFailed
+import dev.cagents.mobile.client.allowToMerge
+import dev.cagents.mobile.client.askAboutMerge
 import dev.cagents.mobile.client.everyFile
+import dev.cagents.mobile.client.mergeConfirmed
 import dev.cagents.mobile.client.pairAgainToPublish
 import dev.cagents.mobile.client.readWork
 import dev.cagents.mobile.client.steps
@@ -96,6 +100,7 @@ import dev.cagents.mobile.protocol.ChangeKind
 import dev.cagents.mobile.protocol.Check
 import dev.cagents.mobile.protocol.CheckState
 import dev.cagents.mobile.protocol.FileChange
+import dev.cagents.mobile.protocol.NextStepGroup
 import dev.cagents.mobile.protocol.PullRequestPage
 import dev.cagents.mobile.protocol.PullRequestState
 import dev.cagents.mobile.protocol.ReviewState
@@ -107,6 +112,7 @@ import dev.cagents.mobile.protocol.WorkNext
 import dev.cagents.mobile.protocol.WorkPullRequest
 import dev.cagents.mobile.protocol.WorkSize
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -144,6 +150,14 @@ internal class WorkItemModel(private val vm: MainViewModel) : ViewModel() {
 
     /** As [commitDraft], for a pull request; null until something is changed. */
     internal var pullRequestDraft: PullRequestDraft? by mutableStateOf(null)
+
+    private val _merge = MutableStateFlow<MergeQuestion?>(null)
+
+    /** What the person was last asked about merging it, kept with what they typed while its sheet is closed. */
+    val question: StateFlow<MergeQuestion?> = _merge.asStateFlow()
+
+    /** Its sheet is open. */
+    var merging by mutableStateOf(false)
 
     /** How many steps were tried: after each, its sheet shows the work as it is by then. */
     var tries by mutableIntStateOf(0)
@@ -211,6 +225,56 @@ internal class WorkItemModel(private val vm: MainViewModel) : ViewModel() {
         }
     }
 
+    /** Asks the person about merging it, the one press before the one that merges it. */
+    fun openMerge() {
+        if (_merge.value?.doing == MergeQuestion.Doing.Merging) {
+            merging = true
+            return
+        }
+        // The commit the page shows.
+        val shown = _reading.value.pullRequest?.range?.substringAfter("..", "")?.ifEmpty { null }
+        _merge.value = (_merge.value ?: MergeQuestion()).reopened(shown)
+        merging = true
+        askMerge()
+    }
+
+    /** Has the computer ask GitHub where it stands now; the last to ask is the one answered. */
+    fun askMerge() {
+        val item = item ?: return
+        val held = _merge.value?.takeIf { it.doing != MergeQuestion.Doing.Merging } ?: return
+        asking?.cancel()
+        asking = viewModelScope.launch {
+            askAboutMerge(held, { vm.mergeQuestion(item.id, it) }, vm::mergeFailure, ::showMerge)
+        }
+    }
+
+    /** The one lookup or merge under way: a later lookup takes the place of an earlier one, whatever that was for. */
+    private var asking: Job? = null
+
+    /** Changes what the person answers, except while the computer has it. */
+    fun editMerge(change: MergeQuestion.() -> MergeQuestion) = _merge.update { if (it?.editable == true) it.change() else it }
+
+    fun confirmMerge() {
+        val item = item ?: return
+        val held = _merge.value ?: return
+        val call = held.confirmed(item.id) ?: return
+        _merge.value = held.copy(doing = MergeQuestion.Doing.Merging)
+        asking?.cancel()
+        asking = viewModelScope.launch {
+            val done = mergeConfirmed(call, held, vm::takeStep, { vm.mergeQuestion(item.id, it) }, vm::mergeFailure, ::showMerge) ?: return@launch
+            _merge.value = null
+            merging = false
+            vm.tell(done.text)
+            refresh()
+        }
+    }
+
+    private fun showMerge(question: MergeQuestion) {
+        _merge.value = question
+        // Merged meanwhile, here or elsewhere, the page says so too.
+        if (question.offer?.merged == true && _reading.value.pullRequest?.state != PullRequestState.Merged) refresh()
+    }
+
     fun refresh() {
         refresh = true
         item?.let(::follow)
@@ -245,6 +309,14 @@ fun WorkItemScreen(
     val item = listed ?: model.item
     LaunchedEffect(listed, link.live) { if (link.live && listed != null) model.follow(listed) }
     val steps by model.steps.collectAsStateWithLifecycle()
+    val question by model.question.collectAsStateWithLifecycle()
+    val mergeButton = when {
+        listed?.pullRequest == null -> MergeButton.None
+        (reading.pullRequest?.state ?: listed.pullRequest?.state) != PullRequestState.Open -> MergeButton.None
+        (reading.pullRequest?.draft ?: listed.pullRequest?.draft) == true -> MergeButton.None
+        listed.nextStep?.group == NextStepGroup.ReadyToMerge -> MergeButton.Next
+        else -> MergeButton.Offered
+    }
     // A pull request whose branch isn't on the computer has nothing to commit or push there.
     val publishes = link.publish && item?.branch != null
     LaunchedEffect(listed, link.live, publishes) { if (link.live && publishes) model.readNext(id) }
@@ -264,13 +336,21 @@ fun WorkItemScreen(
             live = link.live,
         )
     }
+    // Merged, closed or its branch deleted, as far as the list the computer read says.
+    val gone = item != null && listed == null && work.work?.projects?.any { it.id == item.project && !it.reading && it.problem == null } == true
+    question?.takeIf { model.merging }?.let {
+        MergeSheet(model, it, it.offer?.number ?: item?.pullRequest?.number ?: 0, gone, unpushed = item?.unpushed == true, live = link.live)
+    }
     CompositionLocalProvider(LocalLive provides link.live, LocalClockAhead provides link.clockAhead) {
         Scaffold(
             modifier = Modifier.nestedScroll(scroll.nestedScrollConnection),
             snackbarHost = { SnackbarHost(snackbar) },
             bottomBar = {
                 val next = steps.next.takeIf { publishes && listed != null }
-                if (next != null && next.steps.isNotEmpty()) StepBar(next, enabled = link.live && steps.taking == null) { model.open = it }
+                val merges = mergeButton.takeIf { link.merge } ?: MergeButton.None
+                if (next?.steps?.isNotEmpty() == true || merges != MergeButton.None) {
+                    StepBar(next, merges, enabled = link.live && steps.taking == null, onMerge = model::openMerge) { model.open = it }
+                }
             },
             topBar = {
                 Column {
@@ -324,12 +404,13 @@ fun WorkItemScreen(
                 ) {
                     Page(
                         vm, item, reading,
-                        gone = listed == null && work.work?.projects?.any { it.id == item.project && !it.reading && it.problem == null } == true,
+                        gone = gone,
                         sessions = sessions,
                         note = when {
                             listed == null -> null
-                            publishes -> steps.next?.blocked
+                            publishes && steps.next?.blocked != null -> steps.next?.blocked
                             link.publishWithheld && (item.uncommitted > 0 || item.unpushed) -> pairAgainToPublish(computer)
+                            link.mergeWithheld && mergeButton == MergeButton.Next -> allowToMerge(computer)
                             else -> null
                         },
                         bottom = padding.calculateBottomPadding(),

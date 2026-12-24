@@ -75,6 +75,8 @@ pub(super) struct History {
     /// The reader's messages that steered a turn the agent was at work on.
     pub(super) steers: HashSet<u64>,
     pub(super) stop_markers: HashMap<u64, Vec<String>>,
+    /// The records whose stop was an update's rather than the person's.
+    pub(super) update_stops: HashSet<u64>,
     pub(super) stopped_tools: HashMap<u64, HashMap<usize, u64>>,
     pub(super) unavailable_results: HashMap<u64, HashSet<usize>>,
     pub(super) tool_identities: history_branches::ToolIdentities,
@@ -368,6 +370,8 @@ pub(super) struct HistoryRecord {
     /// The reader's message here steered a turn the agent was at work on.
     pub(super) steered: bool,
     pub(super) stop_markers: Vec<String>,
+    /// An update made the stop shown here.
+    pub(super) stopped_by_update: bool,
     pub(super) stopped_tools: HashSet<usize>,
     pub(super) unavailable_results: HashSet<usize>,
     pub(super) tool_calls: HistoryCalls,

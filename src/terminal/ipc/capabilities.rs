@@ -72,7 +72,9 @@ pub enum Capability {
     StartAgent,
     ChatSettle,
     ChatFind,
+    ChatStop,
     PullRequestMerge,
+    CheckoutChannel,
 }
 
 impl Capability {
@@ -136,7 +138,9 @@ impl Capability {
         Self::StartAgent,
         Self::ChatSettle,
         Self::ChatFind,
+        Self::ChatStop,
         Self::PullRequestMerge,
+        Self::CheckoutChannel,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -200,7 +204,9 @@ impl Capability {
             Self::StartAgent => "agent.start.v1",
             Self::ChatSettle => "chat.settle.v1",
             Self::ChatFind => "chat.find.v1",
+            Self::ChatStop => "chat.stop.v1",
             Self::PullRequestMerge => "pull_request.merge.v1",
+            Self::CheckoutChannel => "workspace.checkout_channel.v1",
         }
     }
 
@@ -208,14 +214,18 @@ impl Capability {
         Self::ALL.iter().copied().find(|entry| entry.name() == name)
     }
 
-    fn bit(self) -> u64 {
+    fn bit(self) -> u128 {
         1 << self as u8
     }
 }
 
 /// The locally understood feature names from a single hello.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Capabilities(u64);
+pub struct Capabilities(u128);
+
+/// A bit past the last would wrap around in a release build and stand for
+/// another capability.
+const _: () = assert!(Capability::ALL.len() <= u128::BITS as usize);
 
 impl Capabilities {
     /// The control connection does not handle streaming terminal replay.
@@ -446,6 +456,25 @@ mod tests {
             .unwrap();
         assert_eq!(hello.envelope, 273);
         assert_eq!(hello.capabilities.unwrap(), None);
+    }
+
+    /// Every released reader refuses a longer list, and with it every name.
+    #[test]
+    fn every_capability_has_its_own_bit_and_all_fit_in_one_hello() {
+        let mut bits = 0;
+        for capability in Capability::ALL {
+            assert_eq!(bits & capability.bit(), 0, "{capability:?}");
+            bits |= capability.bit();
+        }
+        assert_eq!(bits, Capabilities::supported().0);
+        let device: DeviceId = "b6fee368-3b3e-415a-b33b-5c271ed98ba6".parse().unwrap();
+        let mut frame = Vec::new();
+        write_frame(
+            &mut frame,
+            &Capabilities::supported().with_device_id((), Some(device)),
+        )
+        .unwrap();
+        assert!(frame.len() <= MAX_NAMES_BYTES, "{} bytes", frame.len());
     }
 
     #[test]

@@ -286,6 +286,9 @@ pub enum Action {
     /// send it, keeping it in the composer.
     CancelAutomaticSend(CardId),
     CommandFinished(Target, u64, Result<(), String>),
+    /// The Stop with this ID was for a turn that had ended, so the agent's
+    /// next one runs on.
+    StopCameLate(Target, u64),
     ProviderParkedBeforeSend(Target, u64),
     /// The daemon's answers about messages whose outcome was never confirmed.
     UnconfirmedBecame(Target, Vec<(chat::DeliveryKey, chat::sent::Became)>),
@@ -1005,6 +1008,7 @@ impl Action {
             Self::DisarmInterrupt(..) => "DisarmInterrupt",
             Self::CancelAutomaticSend(..) => "CancelAutomaticSend",
             Self::CommandFinished(..) => "CommandFinished",
+            Self::StopCameLate(..) => "StopCameLate",
             Self::ProviderParkedBeforeSend(..) => "ProviderParkedBeforeSend",
             Self::UnconfirmedBecame(..) => "UnconfirmedBecame",
             Self::AskDeliveringAgain(..) => "AskDeliveringAgain",
@@ -1268,6 +1272,7 @@ impl Action {
                 | Self::UpdateRecoveryReady
                 | Self::UpdatesAcknowledged(..)
                 | Self::CommandFinished(..)
+                | Self::StopCameLate(..)
                 | Self::ProviderParkedBeforeSend(..)
                 | Self::UnconfirmedBecame(..)
                 | Self::AskDeliveringAgain(..)
