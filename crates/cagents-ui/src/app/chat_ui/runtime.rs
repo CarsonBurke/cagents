@@ -3269,6 +3269,7 @@ impl Runtime {
             && self.queued.is_none()
             && (self.is_draft()
                 || self.sends_by_reconnecting()
+                || self.sends_by_resuming_saved()
                 || (!self.disconnected
                     && (!self.provider_stopped() || self.can_send_after_idle_resume())
                     && self.snapshot.read_only_reason.is_none()

@@ -1051,20 +1051,37 @@ mod tests {
                 assert_eq!(request.version, protocol);
                 assert_eq!(request.proof, Some(proof()));
                 let response = match (step, request.request) {
-                    (0, ClientRequest::ChatAttach { session }) if session == expected => ServerResponse::ChatAttached {
-                        session,
-                        snapshot: crate::chat::Snapshot {
-                            session_id: expected.launch.session_id.clone(), exited: true, history_loading: true,
-                            read_only_reason: Some("Saved conversation history is read-only; no provider was started.".into()),
-                            ..Default::default()
+                    (0, ClientRequest::ChatAttach { session }) if session == expected => {
+                        ServerResponse::ChatAttached {
+                            session,
+                            snapshot: crate::chat::Snapshot {
+                                session_id: expected.launch.session_id.clone(),
+                                exited: true,
+                                history_loading: true,
+                                read_only_reason: Some(chat::ReadOnlyReason::NOT_STARTED.into()),
+                                ..Default::default()
+                            },
+                        }
+                    }
+                    (
+                        1,
+                        ClientRequest::ChatVisibility {
+                            chat_id,
+                            visible: true,
                         },
-                    },
-                    (1, ClientRequest::ChatVisibility { chat_id, visible: true }) if chat_id == expected.id => ServerResponse::Accepted,
-                    (2, ClientRequest::ChatRead { chat_id, after_generation: None }) if chat_id == expected.id => ServerResponse::ChatSnapshot {
+                    ) if chat_id == expected.id => ServerResponse::Accepted,
+                    (
+                        2,
+                        ClientRequest::ChatRead {
+                            chat_id,
+                            after_generation: None,
+                        },
+                    ) if chat_id == expected.id => ServerResponse::ChatSnapshot {
                         chat_id,
                         snapshot: Some(crate::chat::Snapshot {
-                            session_id: expected.launch.session_id.clone(), exited: true,
-                            read_only_reason: Some("Saved conversation history is read-only; no provider was started.".into()),
+                            session_id: expected.launch.session_id.clone(),
+                            exited: true,
+                            read_only_reason: Some(chat::ReadOnlyReason::NOT_STARTED.into()),
                             // A saved edit, which the source encodes in its own layout.
                             items: vec![std::sync::Arc::new(crate::chat::Item {
                                 started_at: None,
@@ -1085,8 +1102,12 @@ mod tests {
                             ..Default::default()
                         }),
                     },
-                    (3, ClientRequest::ChatDetach { chat_id }) if chat_id == expected.id => ServerResponse::Detached,
-                    other => panic!("Unexpected history request (no Start, Close or Release permitted): {other:?}"),
+                    (3, ClientRequest::ChatDetach { chat_id }) if chat_id == expected.id => {
+                        ServerResponse::Detached
+                    }
+                    other => panic!(
+                        "Unexpected history request (no Start, Close or Release permitted): {other:?}"
+                    ),
                 };
                 // Only exact target-chat events may interleave with the reply.
                 ipc::write_frame(
