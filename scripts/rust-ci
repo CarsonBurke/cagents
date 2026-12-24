@@ -30,8 +30,9 @@
         what `mise run test:LANE` runs, in two steps and with this machine's
         Cargo in place of the build gate: compile every target through Clippy,
         then run the tests. A warning from the workspace's crates fails the
-        second step, once the tests have run. The program that takes most of the
-        `host` lane's time runs beside the others, which run one after another
+        second step, once the tests have run. The program that takes the most
+        of the `ui` or `host` lane's time runs beside the lane's others, which
+        run one after another
   scripts/rust-ci program longest|others NAME PROGRAM...
         what Cargo runs in place of each test program, for `test`: PROGRAM, if it
         belongs to that part
@@ -109,9 +110,12 @@ TEMPORARY = Path("/var/tmp/ct/t")
 # The daemon the `host` lane's tests start, which the build gate builds for them
 # before it runs any, and names to them in this variable.
 HOST_HELPER = "CAGENTS_TEST_RETAINED_ACTOR_HELPER"
-# The test program that takes more than half of a lane's time, most of it waiting.
-# It runs beside the lane's others.
-LONGEST = {"host": "cagents_host"}
+# The test program that takes the most of a lane's time. It runs beside the
+# lane's others, as together they leave cores idle.
+LONGEST = {"ui": "cagents_ui", "host": "cagents_host"}
+# How many of its tests run at once where that is more than there are cores,
+# since most of their time goes to waiting for processes.
+LONGEST_THREADS = {"cagents_host": 8}
 # What makes Cargo start a test program through another.
 RUNNER = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"
 # What stands in a part's log for a test program the other part runs.
@@ -357,7 +361,8 @@ def run_in_two(command, out, environment, longest):
     and for the others. Each has its own log and exit status, and the job's
     output has the others' once both have ended."""
     def part(name):
-        return {**environment, RUNNER: f"{sys.executable} -I -B {ROOT / 'scripts/rust-ci'} program {name} {longest}"}
+        threads = {"RUST_TEST_THREADS": str(LONGEST_THREADS[longest])} if name == "longest" and longest in LONGEST_THREADS else {}
+        return {**environment, **threads, RUNNER: f"{sys.executable} -I -B {ROOT / 'scripts/rust-ci'} program {name} {longest}"}
 
     log = out / "test-others.log"
     with open(log, "wb") as copy, subprocess.Popen(

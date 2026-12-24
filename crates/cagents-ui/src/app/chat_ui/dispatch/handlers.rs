@@ -26,12 +26,18 @@ impl Cagents {
             // Its labels missed whatever changed while it was parked.
             runtime.relabel_pull_requests();
             let session = runtime.session.clone();
+            let disconnected = runtime.disconnected;
             if let Some(CardRuntime::Terminal(terminal)) =
                 self.cards.insert(card, CardRuntime::Chat(runtime))
             {
                 self.retire_switched_terminal(terminal, &session);
             }
             self.commit_chat_session(card, session);
+            // It may have lost its connection behind the terminal, where
+            // nothing brings it back.
+            if disconnected {
+                return self.chat_connection_lost(card, Instant::now());
+            }
             return Task::none();
         }
         match self.card_state(card).map(|state| &state.kind) {

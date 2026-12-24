@@ -1129,7 +1129,7 @@ fn choosing_a_new_line_reanchors_the_kept_draft_to_the_current_head() {
     drop(state.update_discussion(Action::Begin(extended.clone())));
     let composer = state.discussion.composer.as_ref().unwrap();
     assert_eq!(composer.content.text(), "Keep this draft");
-    assert!(composer.preview);
+    assert!(!composer.preview, "it is there to type into");
     assert!(matches!(&composer.destination, Destination::Line(a) if a.line == 9));
     drop(state.update_discussion(Action::Reply("another-thread".into())));
     assert!(matches!(
@@ -1741,6 +1741,123 @@ fn press_in_box(state: &State, name: &str) -> Option<Action> {
         .collect();
     assert!(asked.len() < 2, "one action: {asked:?}");
     asked.first().map(|action| (*action).clone())
+}
+
+/// What Ctrl+Enter in the box `id` of `element` asks for, unfenced.
+fn sent_from<'a>(
+    element: Element<'a, super::super::Action>,
+    id: &widget::Id,
+) -> Vec<super::super::Action> {
+    use cosmic::iced::advanced::{clipboard, mouse, widget::operation::focusable};
+    use cosmic::iced::keyboard::{self, Key, key::Named};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut ui = UserInterface::build(
+        element,
+        iced::Size::new(900.0, 2000.0),
+        Cache::default(),
+        &mut renderer,
+    );
+    ui.operate(&renderer, &mut focusable::focus(id.clone()));
+    let mut messages = Vec::new();
+    let _ = ui.update(
+        &[cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(Named::Enter),
+            modified_key: Key::Named(Named::Enter),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::COMMAND,
+            text: None,
+            repeat: false,
+        })],
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut messages,
+    );
+    messages
+        .into_iter()
+        .map(|message| match message {
+            super::super::Action::Discussion(Action::Fenced { action, .. }) => {
+                super::super::Action::Discussion(*action)
+            }
+            other => other,
+        })
+        .collect()
+}
+
+/// It only puts the comment in a chat, unsent. Posting it takes its button.
+#[test]
+fn ctrl_enter_in_the_comment_box_asks_an_agent() {
+    let (state, _) = commented("Rename this");
+    let id = widget::Id::unique();
+    let asked = sent_from(state.comment_box(id.clone()).expect("it is open"), &id);
+    assert!(
+        matches!(
+            asked.as_slice(),
+            [super::super::Action::Discussion(Action::AskAgent)]
+        ),
+        "{asked:?}"
+    );
+}
+
+/// In a review's summary it goes on to the question, which a review that
+/// can't be submitted isn't asked.
+#[test]
+fn ctrl_enter_in_a_review_summary_asks_to_submit_it() {
+    let mut state = ready();
+    drop(state.update_discussion(Action::ToggleReview));
+    let sent =
+        |state: &State| sent_from(state.review_popup_for_test(), &state.question_ids.summary);
+    assert!(sent(&state).is_empty(), "nothing is written yet");
+    state.discussion.summary = text_editor::Content::with_text("Needs work");
+    let asked = sent(&state);
+    assert!(
+        matches!(
+            asked.as_slice(),
+            [super::super::Action::Discussion(Action::PrepareSubmit)]
+        ),
+        "{asked:?}"
+    );
+}
+
+/// Choosing a line is followed by typing, and by Ctrl+Enter, which does what
+/// the comment's first button does.
+#[test]
+fn a_comment_on_a_line_is_written_and_sent_from_the_keyboard() {
+    let mut state = ready();
+    let id = state.question_ids.composer.clone();
+    let begun = state.update_discussion(Action::Begin(anchor()));
+    assert!(crate::ui_controls::focuses(begun, &id));
+    let sent = |state: &State| {
+        sent_from(
+            state.annotation("file.rs", None, Some(7), false),
+            &state.question_ids.composer,
+        )
+    };
+    assert!(sent(&state).is_empty(), "nothing is written yet");
+    drop(
+        state.update_discussion(Action::Composer(text_editor::Action::Edit(
+            text_editor::Edit::Insert('x'),
+        ))),
+    );
+    let posted = sent(&state);
+    assert!(
+        matches!(
+            posted.as_slice(),
+            [super::super::Action::Discussion(Action::SaveNow)]
+        ),
+        "{posted:?}"
+    );
+    // Another line takes the comment there, and the keyboard with it, also
+    // from its preview.
+    drop(state.update_discussion(Action::Preview));
+    let moved = state.update_discussion(Action::Begin(Anchor {
+        line: 8,
+        ..anchor()
+    }));
+    assert!(crate::ui_controls::focuses(moved, &id));
+    assert!(!state.discussion.composer.as_ref().unwrap().preview);
 }
 
 #[test]

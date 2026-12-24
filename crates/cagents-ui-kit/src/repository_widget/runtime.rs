@@ -164,6 +164,7 @@ impl RepositoryRuntime {
             restored_navigation: None,
             pending_editor_navigation: None,
             pending_line: None,
+            pending_match: None,
             trail: trail::Trail::default(),
             pending_editor_focus: None,
             next_save_ticket: 0,
@@ -4578,6 +4579,17 @@ impl RepositoryRuntime {
             DocumentState::Editable(document)
                 | DocumentState::Loading { predecessor: Some(document) }
                 if document.dirty)
+    }
+
+    /// The text of a buffer with unsaved changes, which the disk lacks.
+    pub fn unsaved_text(&self) -> Option<String> {
+        match &self.document {
+            DocumentState::Editable(document)
+            | DocumentState::Loading {
+                predecessor: Some(document),
+            } if document.dirty => Some(document.content.text()),
+            _ => None,
+        }
     }
 
     pub fn can_save(&self) -> bool {

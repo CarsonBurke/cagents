@@ -5560,14 +5560,10 @@ mod tests {
         );
         json_exchanges_match_their_recording(
             SearchFiles,
-            &[
-                r#"{"Names":{"root":"/project","query":"plan","limit":200}}"#,
-                r#"{"Contents":{"root":"/project","query":"TODO","options":{"find":{"case_sensitive":true,"regex":false,"whole_word":false},"include_ignored":false,"include_hidden":false}}}"#,
-            ],
+            &[r#"{"Names":{"root":"/project","query":"plan","limit":200}}"#],
             |text| file_search::Request::decode(text)?.encode(),
             &[
                 r#"{"Names":{"paths":["src/plan.rs"],"hidden":3,"coverage":{"stopped":{"Entries":50000},"skipped_folders":false}}}"#,
-                r#"{"Contents":{"files":[{"path":"src/plan.rs","matches":[{"line":4,"range":{"start":3,"end":7},"snippet":"// TODO","snippet_start":0}]}],"summary":{"truncated":false,"skipped":1}}}"#,
             ],
             |text| file_search::Reply::decode(text)?.encode(),
         );

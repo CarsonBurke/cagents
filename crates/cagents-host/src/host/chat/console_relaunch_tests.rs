@@ -928,6 +928,12 @@ pub(in crate::host) fn fixture_root(matched_cli_path: &str) -> Option<std::path:
     Some(std::path::PathBuf::from(std::env::var_os(ROOT).unwrap()))
 }
 
+/// Closing a turn asks the provider to stop and gives it 30 seconds to. This one
+/// reads nothing while it is held at its third frame, so it would take them all.
+fn let_the_provider_go_on(root: &Path) {
+    fs::write(root.join("lease-third-frame-release"), b"continue").unwrap();
+}
+
 fn run_case(crash: Option<&'static str>, rollback: bool, way_out: WayOut) {
     use crate::upgrade::handoff::{Phase, Store};
 
@@ -1344,6 +1350,9 @@ fn run_case(crash: Option<&'static str>, rollback: bool, way_out: WayOut) {
             }
             _ => {}
         }
+        if !helper_died {
+            let_the_provider_go_on(&root);
+        }
         let closed = super::super::agent_execution::process(
             &successor,
             crate::agent_execution::Authority::default(),
@@ -1402,6 +1411,8 @@ fn run_case(crash: Option<&'static str>, rollback: bool, way_out: WayOut) {
             Some(HostedSession::Chat(conversation)) => conversation,
             other => panic!("the agent has no conversation: {other:?}"),
         };
+        // The provider stays held, so it never ends the turn it is asked to, and
+        // only its forced stop lets this close.
         super::close_retained_from_pane(&successor, &conversation).unwrap();
         assert!(!successor.lock().unwrap().terminals.contains_key(&id));
         assert!(successor.lock().unwrap().held_agent(id).is_none());
@@ -1611,7 +1622,7 @@ fn run_case(crash: Option<&'static str>, rollback: bool, way_out: WayOut) {
         expected_views,
         "each view replacement needs exact closure of the previous startup owner's view"
     );
-    fs::write(root.join("lease-third-frame-release"), b"continue").unwrap();
+    let_the_provider_go_on(&root);
     wait(
         || {
             registry

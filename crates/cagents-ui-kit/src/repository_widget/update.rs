@@ -271,8 +271,14 @@ impl RepositoryRuntime {
                     relist
                 }
             }
-            RepositoryAction::OpenFile { .. } | RepositoryAction::OpenFileFromBrowser { .. }
-                if self.blocks_navigation() =>
+            RepositoryAction::OpenFile { .. }
+            | RepositoryAction::OpenFileFromBrowser { .. }
+            | RepositoryAction::OpenMatch { .. }
+                if self.blocks_navigation()
+                    && !matches!(
+                        &action,
+                        RepositoryAction::OpenMatch { path, .. } if self.has_open_file(path)
+                    ) =>
             {
                 self.defer_open(action)
             }
@@ -555,6 +561,7 @@ impl RepositoryRuntime {
                     // move the retained buffer's original caret or selection.
                     self.pending_editor_navigation = None;
                     self.pending_line = None;
+                    self.pending_match = None;
                     // The accepted read can finish while another surface or
                     // dialog owns the keyboard. Let the shell restore focus
                     // only when this editor is mounted and owns input again.
@@ -621,6 +628,7 @@ impl RepositoryRuntime {
                         }
                         _ => None,
                     };
+                    let line = line.or_else(|| self.land_pending_match(identity.card));
                     let fragment = self
                         .pending_fragment
                         .take()
@@ -803,6 +811,9 @@ impl RepositoryRuntime {
                     line_task = self
                         .place_on_line(identity.card, line, column)
                         .unwrap_or_else(Task::none);
+                }
+                if let Some(task) = self.land_pending_match(identity.card) {
+                    line_task = task;
                 }
                 self.refresh_find_matches();
                 // A read-only or unreadable file is not a document a language
@@ -2392,8 +2403,21 @@ impl RepositoryRuntime {
                 self.deferred_open = None;
                 self.travel(card, travel)
             }
+            RepositoryAction::OpenMatch {
+                card,
+                path,
+                target,
+                focus,
+            } => {
+                self.deferred_open = None;
+                self.open_match(card, path, target, focus)
+            }
+            RepositoryAction::MatchMissed { .. } => Task::none(),
             RepositoryAction::EditorFocus { change, .. } => {
                 self.keyboard_focus = change == text_editor::FocusChange::Keyboard;
+                if change != text_editor::FocusChange::Lost {
+                    self.settle_on_match();
+                }
                 Task::none()
             }
             RepositoryAction::ZoomFont { .. } | RepositoryAction::ToggleTabFocus { .. } => {

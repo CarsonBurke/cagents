@@ -315,6 +315,18 @@ pub struct SidebarModel {
     pub source_control: Option<SourceControlModel>,
 }
 
+/// `path == other` for many others. Paths compare by component, which parses
+/// both; one that ends in another name is told apart by its last bytes. Only
+/// a trailing `/` or `/.` can follow the name of an equal path.
+fn same_path_as(path: &Path) -> impl Fn(&Path) -> bool {
+    let name = path.file_name().map(|name| name.as_encoded_bytes());
+    move |other| {
+        let bytes = other.as_os_str().as_encoded_bytes();
+        name.is_none_or(|name| bytes.ends_with(name) || matches!(bytes.last(), Some(b'/' | b'.')))
+            && other == path
+    }
+}
+
 impl SidebarModel {
     pub fn has_project_rows(&self) -> bool {
         !self.projects.is_empty() || !self.unavailable_projects.is_empty()
@@ -535,8 +547,10 @@ impl SidebarModel {
     /// a terminal running in a subdirectory of a worktree is not the worktree,
     /// and resolving symlinks here would be filesystem I/O inside the view.
     pub fn worktree_at(&self, path: &Path) -> Option<ActiveWorktreeKey> {
+        // Asked for each pane and row, among every worktree of every project.
+        let is_path = same_path_as(path);
         self.projects.iter().find_map(|project| {
-            if project.repository == path
+            if is_path(&project.repository)
                 && let Some(key) = project.folder_key()
             {
                 return Some(key);
@@ -544,7 +558,7 @@ impl SidebarModel {
             project
                 .worktrees
                 .iter()
-                .find(|worktree| worktree.path == path)
+                .find(|worktree| is_path(&worktree.path))
                 .map(|worktree| ActiveWorktreeKey {
                     project_id: project.id,
                     worktree_id: worktree.id,

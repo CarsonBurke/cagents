@@ -1319,6 +1319,7 @@ impl Cagents {
             file_panel_collapsed: view.file_panel_collapsed,
             read: None,
             attended: false,
+            from_candidates: None,
         }
     }
 
@@ -1455,6 +1456,17 @@ impl Cagents {
             && !self.project_elsewhere(project)
     }
 
+    /// The open pane `repository`'s pull requests are reviewed in.
+    pub(super) fn pull_requests_card(&self, repository: &Path) -> Option<CardId> {
+        (self.durable.cards.iter())
+            .find(|card| {
+                card.existence.is_open()
+                    && self.workspace.card(card.id).is_some()
+                    && matches!(&card.kind, CardKind::PullRequests(view) if view.repository == repository)
+            })
+            .map(|card| card.id)
+    }
+
     /// Shows a pull request in the review pane for its project: the open
     /// pull request card for that repository in this workspace, or a new one.
     /// It opens on its description, or with `changes` on its first file not
@@ -1489,13 +1501,8 @@ impl Cagents {
         else {
             return Task::none();
         };
-        let existing = self.durable.cards.iter().find(|card| {
-            card.existence.is_open()
-                && self.workspace.card(card.id).is_some()
-                && matches!(&card.kind, CardKind::PullRequests(view) if view.repository == repository)
-        });
-        let (card, created) = match existing {
-            Some(card) => (card.id, Task::none()),
+        let (card, created) = match self.pull_requests_card(&repository) {
+            Some(card) => (card, Task::none()),
             None => self.add_pull_requests_card(repository),
         };
         let focus = cosmic::task::message(match list {

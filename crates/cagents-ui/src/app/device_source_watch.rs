@@ -187,7 +187,7 @@ impl Cagents {
     /// Reads the panels again because the device said that something changed.
     pub(super) fn device_sources_changed(&mut self, id: uuid::Uuid) {
         // What was under way when the panel closed is no news.
-        if !self.refresh_ui.device_source_watch.is(id) || self.workspace_view_shown().is_none() {
+        if !self.refresh_ui.device_source_watch.is(id) || !self.workspace_shown() {
             return;
         }
         for entry in self.inspector_sources.entries.values_mut() {

@@ -1031,6 +1031,12 @@ impl ProcessExecutor for SystemProcessExecutor {
 }
 
 impl SystemProcessExecutor {
+    /// Runs a command that is this computer's own whichever device the
+    /// window works on, such as the SSH client that reaches one.
+    pub fn execute_here(&self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessFailure> {
+        poll::execute(spec, &CancellationToken::new(), None)
+    }
+
     /// Stop the child when the connection that would receive its reply closes.
     /// A peer can finish writing requests and continue reading the reply.
     pub fn execute_with_output_peer(

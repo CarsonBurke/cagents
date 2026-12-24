@@ -2125,11 +2125,14 @@ fn shortcut_group(field: SettingsField) -> &'static str {
         | Action::ReviewPreviousFile
         | Action::ReviewNextUnviewed
         | Action::ReviewNextChange
+        | Action::ReviewNextPullRequest
+        | Action::ReviewPreviousPullRequest
         | Action::ReviewPreviousChange => "Review",
         Action::CycleWorkspace(_)
         | Action::CommandPalette
         | Action::RunSavedCommand
         | Action::FocusProjectSearch
+        | Action::SearchFiles
         | Action::ToggleProjects
         | Action::FilterAttention
         | Action::ToggleCheckouts

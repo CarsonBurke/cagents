@@ -84,6 +84,7 @@ mod card_runtime;
 mod card_views;
 mod chat_activity;
 mod file_navigation;
+mod file_search;
 mod file_ui;
 #[cfg(any(debug_assertions, feature = "development"))]
 mod fixture_seed;
@@ -654,6 +655,8 @@ pub struct Cagents {
     stage_after_save: HashMap<CardId, branch_ui::StageAfterSave>,
     /// When a diff's header last staged a file and went on to the next.
     review_advanced: Option<Instant>,
+    /// Each pane's search of its worktree's files.
+    file_searches: file_search::Searches,
     deferred_navigation: VecDeque<Message>,
     /// What the messages dispatched since the last projection owe it; see
     /// [`Cagents::dispatch`].
@@ -1793,6 +1796,7 @@ impl Application for Cagents {
             pending_panel_open: None,
             stage_after_save: HashMap::new(),
             review_advanced: None,
+            file_searches: file_search::Searches::default(),
             deferred_navigation: VecDeque::new(),
             owed_projection: None,
             attention_scope_changed: false,
