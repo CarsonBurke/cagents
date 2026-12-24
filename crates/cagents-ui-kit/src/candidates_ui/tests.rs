@@ -1518,7 +1518,7 @@ fn a_selection_is_marked_as_read() {
     read_looks(&mut state, vec![fresh.clone()], looks);
     state.update(Action::SelectAll);
     let effects = state.update(Action::ReadSelected);
-    let [Effect::MarkRead(read)] = &effects[..] else {
+    let [Effect::MarkRead(read), ..] = &effects[..] else {
         panic!("{effects:?}");
     };
     let look = Look {
@@ -1538,6 +1538,32 @@ fn a_selection_is_marked_as_read() {
         ),
         "{effects:?}"
     );
+}
+
+/// A scan that began before the person last opened the work can be what shows
+/// its new commit, and the daemon keeps only a later look.
+#[test]
+fn work_marked_as_read_is_so_later_than_it_was_last_opened() {
+    let opened = Look {
+        at_unix_ms: SCANNED + 1_000,
+        head: Some("b".repeat(40)),
+    };
+    let items = vec![branch("atlas", "a", "First", 1)];
+    let mut scanned = board(&["atlas"], items.clone());
+    scanned.projects[0].scanned_at_unix_ms = Some(SCANNED);
+    let mut state = viewing(scanned, Vec::new());
+    let known = || HashMap::from([(named(&items[0]), Some(opened.clone()))]);
+    read_looks(&mut state, Vec::new(), known());
+    assert_eq!(unread(&state), ["First"]);
+    state.update(Action::SelectAll);
+    let effects = state.update(Action::ReadSelected);
+    let [Effect::MarkRead(read), ..] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    assert!(read.items[0].1.at_unix_ms > opened.at_unix_ms);
+    // An answer that missed it doesn't undo it.
+    read_looks(&mut state, Vec::new(), known());
+    assert!(unread(&state).is_empty());
 }
 
 #[test]

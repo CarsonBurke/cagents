@@ -812,11 +812,17 @@ impl State {
                 // A file can be dated later than the scan that found it.
                 .max(last_edited(item))
         };
+        let name = look_name(row, item);
+        // The daemon keeps the later of two looks. The list can hear of a
+        // commit in a scan that began before the last one.
+        let after = (self.looks.as_ref())
+            .and_then(|looks| looks.get(&name)?.as_ref())
+            .map_or(0, |known| known.at_unix_ms.saturating_add(1));
         let look = Look {
-            at_unix_ms: read_at.unwrap_or(self.now_ms),
+            at_unix_ms: read_at.unwrap_or(self.now_ms).max(after),
             head: shown_commit(row, item).map(str::to_owned),
         };
-        (look_name(row, item), look)
+        (name, look)
     }
 
     /// Takes the daemon's account of the person's looks, or keeps the last
@@ -1405,7 +1411,10 @@ impl State {
                     return Vec::new();
                 }
                 self.take_read(&read);
-                vec![Effect::MarkRead(read)]
+                // Its button goes, and the keyboard with it.
+                let mut effects = vec![Effect::MarkRead(read)];
+                effects.extend(self.left_on());
+                effects
             }
             Action::MarkedRead(Ok(())) => Vec::new(),
             Action::MarkedRead(Err(error)) => {

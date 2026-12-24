@@ -316,8 +316,20 @@ impl Cagents {
             // keep the last time is told once more.
             pane.read = None;
         }
-        pane.attended |= attends(&action);
+        let attends = attends(&action);
+        let wanted = match &action {
+            pull_request_review::Action::Open(target) => Some(target.pull_request.number),
+            pull_request_review::Action::OpenNumber(number) => Some(*number),
+            _ => None,
+        };
         let (review_task, applied) = pane.review.apply_action(card, action, &mut pane.runtime);
+        // A draft can keep the pane from opening another. The person asked
+        // for that one, not for what is new in this.
+        let refused = wanted.is_some_and(|wanted| {
+            let shown = pane.review.target();
+            shown.is_some_and(|shown| shown.pull_request.number != wanted)
+        });
+        pane.attended |= attends && !refused;
         let observed_reads = pane.review.take_observed_reads();
         // A panel opened to go from the description to a file, or back, has
         // served its purpose where it leaves no room to read either.
@@ -665,12 +677,26 @@ impl Cagents {
 /// Whether the person is looking at the pull request as they do this, unlike
 /// a read that comes back or a refresh.
 fn attends(action: &pull_request_review::Action) -> bool {
-    use pull_request_review::Action;
-    if let Action::Fenced { action, .. } | Action::BrowserFenced { action, .. } = action {
-        return attends(action);
-    }
-    if action.is_completion() {
-        return false;
+    use pull_request_review::{Action, discussion_ui::Action as Discussion};
+    match action {
+        Action::Fenced { action, .. } | Action::BrowserFenced { action, .. } => {
+            return attends(action);
+        }
+        Action::Description(action) => return !action.is_completion(),
+        Action::Discussion(action) => {
+            let mut action = action;
+            while let Discussion::Fenced { action: inner, .. } = action {
+                action = inner;
+            }
+            return !matches!(
+                action,
+                Discussion::Loaded { .. }
+                    | Discussion::Finished { .. }
+                    | Discussion::Reanchored { .. }
+                    | Discussion::HandedOver(_)
+            );
+        }
+        _ => {}
     }
     matches!(
         action,
@@ -679,7 +705,8 @@ fn attends(action: &pull_request_review::Action) -> bool {
             | Action::OpenNumber(_)
             | Action::ShowDescription(_)
             | Action::ReviewChanges(_)
-            | Action::Description(_)
+            | Action::Merge(_)
+            | Action::Refresh
             | Action::SelectFile(_)
             | Action::NextFile
             | Action::PreviousFile
@@ -926,6 +953,26 @@ mod tests {
         review::finish_load(&mut open.review, pushed);
         assert_eq!(act(&mut app, Action::DismissNotice), commit("a"));
         assert_eq!(act(&mut app, Action::NextFile), commit("d"));
+    }
+
+    #[test]
+    fn answering_a_pull_request_is_looking_at_it_and_a_reply_from_github_is_not() {
+        use review::discussion_ui::{Action as Discussion, Outcome};
+        let fenced = |action| {
+            Action::Discussion(Discussion::Fenced {
+                generation: 1,
+                authority_revision: 1,
+                action: Box::new(action),
+            })
+        };
+        assert!(attends(&fenced(Discussion::PostComment)));
+        assert!(attends(&Action::Discussion(Discussion::ConfirmSubmit)));
+        assert!(attends(&Action::Refresh));
+        assert!(!attends(&Action::RefreshIfDue(std::time::Instant::now())));
+        assert!(!attends(&fenced(Discussion::Finished {
+            generation: 1,
+            outcome: Outcome::Unknown(String::new()),
+        })));
     }
 
     /// Beside its files a narrow card has no room to read, so they make way for
