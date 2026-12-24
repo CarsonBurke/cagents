@@ -525,7 +525,7 @@ fn a_run_waiting_for_its_account_reads_as_waiting() {
     // Only a run started by hand can wait while the automation is paused.
     state.rows[0].enabled = false;
     let outline = Outline::of(&state, 900.0, 700.0);
-    outline.part("Waiting for usage · its waiting run, started by hand, goes on");
+    outline.part("Waiting for usage · Started by hand");
 
     waiting.diagnostic = None;
     state.refresh_last_outcome(&waiting, true);
@@ -1239,7 +1239,7 @@ fn an_unseen_pause_is_marked_until_its_automation_is_opened() {
         Outline::of(&state, 900.0, 700.0)
             .texts
             .iter()
-            .any(|(text, _)| text == UNSEEN_PAUSE)
+            .any(|(text, _)| text.contains(UNSEEN_PAUSE))
     );
 
     let show = |state: &mut State, action: Action, result: Result<Response, String>| {
@@ -2968,7 +2968,7 @@ fn the_list_and_detail_show_paths_from_home_and_times_by_day() {
     };
     let vancouver = read_in("America/Vancouver");
     let outline = Outline::of(&vancouver, 900.0, 700.0);
-    outline.text("Next: Tomorrow at 05:30 · ~/projects/acme-api");
+    outline.text("acme-api · Next: Tomorrow at 05:30");
     outline.text("Enabled · Next: Tomorrow at 05:30 (08:30 America/New_York)");
     outline.text("Weekdays at 08:30 America/New_York · ~/projects/acme-api");
     let home = home.to_string_lossy();
@@ -2982,7 +2982,7 @@ fn the_list_and_detail_show_paths_from_home_and_times_by_day() {
     );
     // In the schedule's own zone, neither line names it.
     let new_york = Outline::of(&read_in("America/New_York"), 900.0, 700.0);
-    new_york.text("Next: Today at 08:30 · ~/projects/acme-api");
+    new_york.text("acme-api · Next: Today at 08:30");
     new_york.text("Enabled · Next: Today at 08:30");
     new_york.text("Weekdays at 08:30 · ~/projects/acme-api");
 }
@@ -3296,6 +3296,28 @@ fn the_form_asks_what_then_when_then_where() {
     }
 }
 
+/// Saving stays in reach at any width, and why it was refused stands under it,
+/// above the form that scrolls, whose fields keep their places in the tree.
+#[test]
+fn a_refused_save_says_why_beneath_save() {
+    let (mut state, _) = editing(None, None);
+    for width in [360.0, 560.0, 1200.0] {
+        state.error = None;
+        let before = Outline::of(&state, width, 700.0);
+        let save = before.text("Save");
+        assert!(save.x + save.width <= width, "{width}: {save:?}");
+        state.error = Some("The account is signed out".into());
+        let after = Outline::of(&state, width, 700.0);
+        let why = after.text("The account is signed out");
+        assert_eq!(after.text("Save"), save, "{width}");
+        assert!(save.y + save.height <= why.y, "{width}");
+        assert!(
+            why.y + why.height <= after.text("What the agent should do").y,
+            "{width}"
+        );
+    }
+}
+
 /// A new automation asks for what, when and where; the rest has its defaults
 /// and waits under "Show more settings".
 #[test]
@@ -3318,9 +3340,9 @@ fn a_new_automation_shows_what_when_and_where_first() {
     );
     state.update(Action::New);
     let hidden = ["Agent", "Account", "Name", "Continue in the same chat"];
-    // All of it, down to saving, fits a pane without scrolling.
-    let save = Outline::of(&state, 1130.0, 2400.0).text("Save");
-    assert!(save.y + save.height < 780.0, "{save:?}");
+    // All of it fits a pane without scrolling.
+    let last = Outline::of(&state, 1130.0, 2400.0).text("Show more settings");
+    assert!(last.y + last.height < 780.0, "{last:?}");
     let shown = |state: &State, label: &str| {
         Outline::of(state, 1200.0, 2400.0)
             .texts
@@ -4772,7 +4794,7 @@ fn loaded_automation_pages_refresh_outcomes_without_moving_native_search_or_pagi
         Some(crate::automations::FiringState::Failed)
     );
     let outline = Outline::of(&state, 900.0, 700.0);
-    outline.part("Failed · ");
+    outline.text("Failed");
     outline.text("Fixture cleanup needs inspection");
     let ui = frame(&state, cache, &mut renderer);
     assert_eq!(bounds(&ui, "Filter automations"), search_bounds);
@@ -4853,7 +4875,7 @@ fn loaded_automation_pages_refresh_outcomes_without_moving_native_search_or_pagi
     let _ = ui.into_cache();
     state.update(messages.remove(0));
     state.update(Action::Search("Job 0051".into()));
-    Outline::of(&state, 900.0, 700.0).part("Finished · ");
+    Outline::of(&state, 900.0, 700.0).part(" · Finished");
     let Some(Effect::Request { sequence, .. }) = state.update(Action::Refresh) else {
         panic!()
     };

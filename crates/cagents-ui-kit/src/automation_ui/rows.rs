@@ -122,9 +122,14 @@ pub(super) struct AutomationRow {
     /// The system paused it and nobody has looked at that yet.
     unseen_pause: bool,
     paused: bool,
-    /// What tells it apart at a glance, on one line: how its last run went,
-    /// when it runs next or what starts it, and where.
+    /// Its last run failed, which stands at the row's end instead of among
+    /// the facts.
+    failed: bool,
+    /// What tells it apart at a glance, on one line: where, how its last run
+    /// went, and when it runs next or what starts it.
     facts: String,
+    /// The same with the whole path, for the row's tip.
+    told: String,
     blocked: Option<String>,
 }
 
@@ -190,20 +195,24 @@ impl State {
         // Automations counts: it says so, with the unread mark, until the
         // row is opened.
         let unseen_pause = !row.enabled && self.unseen_pauses.contains(&row.id);
-        AutomationRow {
-            id: row.id,
-            name: row.name.clone(),
-            unseen_pause,
-            paused: !row.enabled,
-            facts: [
+        let failed = row.enabled
+            && row.waiting.is_none()
+            && row.last_state == Some(crate::automations::FiringState::Failed);
+        // Where comes first: it tells apart two of one name. The folder's own
+        // name does that, and the row's tip has the whole path.
+        let scope = scope_label(row);
+        let place = scope.rsplit('/').next().unwrap_or(&scope);
+        let facts = |place: &str| {
+            [
+                Some(place.to_owned()),
                 unseen_pause.then(|| UNSEEN_PAUSE.to_owned()),
-                last_label(row).map(str::to_owned),
+                last_label(row).filter(|_| !failed).map(str::to_owned),
                 // An event says what starts it; a schedule, when. Pausing
                 // ends the run that waits then, so one waiting under a paused
                 // automation was started by hand since, and goes on.
                 match row.event.as_ref().and_then(When::event_summary) {
                     _ if !row.enabled && row.waiting.is_some() => {
-                        Some("its waiting run, started by hand, goes on".to_owned())
+                        Some("Started by hand".to_owned())
                     }
                     Some(event) => Some(event.to_owned()),
                     None => row
@@ -211,12 +220,20 @@ impl State {
                         .as_ref()
                         .map(|next| format!("Next: {}", moment(calendar, next.due_ms))),
                 },
-                Some(scope_label(row).into_owned()),
             ]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>()
-            .join(" · "),
+            .join(" · ")
+        };
+        AutomationRow {
+            id: row.id,
+            name: row.name.clone(),
+            unseen_pause,
+            paused: !row.enabled,
+            failed,
+            facts: facts(place),
+            told: facts(&scope),
             blocked: row.blocked.clone(),
         }
     }
@@ -365,7 +382,11 @@ fn automation_button(row: &AutomationRow, selected: bool, busy: bool) -> Element
         } else {
             format!("Select automation {}", row.name)
         })
-        .description(row.facts.clone())
+        .description(if row.failed {
+            format!("Failed · {}", row.told)
+        } else {
+            row.told.clone()
+        })
         .selected(selected)
         .on_press_maybe((!busy).then_some(Action::Select(row.id)));
     // One that runs is the rule; only the others say so.
@@ -374,11 +395,20 @@ fn automation_button(row: &AutomationRow, selected: bool, busy: bool) -> Element
             crate::sidebar::AttentionState::Unread,
             crate::design::ROW_ICON_SIZE,
         ));
+    } else if row.failed {
+        line = line.trailing(
+            crate::design::caption("Failed")
+                .class(cosmic::theme::Text::Custom(crate::design::destructive_text)),
+        );
     } else if row.paused {
         line = line.trailing(crate::design::caption("Paused"));
     }
     let content = widget::column::with_capacity(2)
-        .push(line)
+        // The name and the facts are cut to a line each.
+        .push(crate::interaction::tooltip(
+            line,
+            crate::interaction::RichTip::new(row.name.clone()).note(row.told.clone()),
+        ))
         .push_maybe(row.blocked.clone().map(|blocked| {
             widget::container(crate::design::caption(blocked)).padding([
                 0.0,

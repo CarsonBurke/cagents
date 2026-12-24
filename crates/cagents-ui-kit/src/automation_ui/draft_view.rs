@@ -41,13 +41,28 @@ pub(super) fn decision_row<'a>(
 }
 
 impl Draft {
+    /// Why it wasn't saved, for the place under the Save that was pressed.
+    /// The form scrolls beneath it, so the reason is seen from anywhere in it.
+    pub(super) fn refusal<'a>(&self, error: Option<&'a str>) -> Option<Element<'a, Action>> {
+        let reasons = [self.replaces.then_some(CHANGED_ELSEWHERE), error]
+            .into_iter()
+            .flatten()
+            .map(crate::design::failure)
+            .collect::<Vec<_>>();
+        (!reasons.is_empty()).then(|| {
+            widget::column::with_children(reasons)
+                .spacing(space::S)
+                .width(Length::Fill)
+                .into()
+        })
+    }
+
     pub(super) fn view<'a>(
         &'a self,
         busy: bool,
         models: &'a Models,
         turned_off: &BTreeSet<Provider>,
         steward_queue: bool,
-        error: Option<&'a str>,
     ) -> Element<'a, Action> {
         let what: Element<'a, Action> =
             crate::ui_controls::field::editor("What the agent should do", &self.prompt)
@@ -146,9 +161,21 @@ impl Draft {
                 ));
             }
             schedule = schedule.push(match self.schedule {
-                0 => row_input("Minutes past the hour", "0", &self.minute, Field::Minute),
-                4 => row_input("Cron", "0 9 * * 1-5", &self.cron, Field::Cron),
-                _ => row_input("Time", "9:30", &self.time, Field::Time),
+                0 => row_input(
+                    "Minutes past the hour",
+                    "0",
+                    &self.minute,
+                    Field::Minute,
+                    SHORT_FIELD_WIDTH,
+                ),
+                4 => row_input(
+                    "Cron",
+                    "0 9 * * 1-5",
+                    &self.cron,
+                    Field::Cron,
+                    ROW_FIELD_WIDTH,
+                ),
+                _ => row_input("Time", "9:30", &self.time, Field::Time, SHORT_FIELD_WIDTH),
             });
             schedule = schedule.push(self.timezone_picker()).push(self.next_run());
         }
@@ -156,14 +183,6 @@ impl Draft {
         let mut fields = widget::column::with_capacity(12)
             .spacing(space::M)
             .width(Length::Fill);
-        // Why it wasn't saved stands where the form opens, under the Save
-        // that was pressed.
-        if self.replaces {
-            fields = fields.push(crate::design::failure(CHANGED_ELSEWHERE));
-        }
-        if let Some(error) = error {
-            fields = fields.push(crate::design::failure(error));
-        }
         if let Some(reference) = &self.builtin {
             fields = fields.push(crate::design::caption(format!(
                 "Built-in: {}. Your edits are kept when cagents updates its default.",
@@ -233,6 +252,7 @@ fn row_input<'a>(
     example: &'static str,
     value: &'a str,
     field: Field,
+    width: f32,
 ) -> Element<'a, Action> {
     form_row(
         label,
@@ -241,14 +261,14 @@ fn row_input<'a>(
                 .name(label)
                 .on_input(move |value| Action::Field(field, value)),
         )
-        .width(SHORT_FIELD_WIDTH),
+        .width(width),
     )
 }
 
-/// Room for a time or a cron expression.
+/// Room for a time.
 const SHORT_FIELD_WIDTH: f32 = 128.0;
 
-const CHANGED_ELSEWHERE: &str = "This automation was changed elsewhere since you opened it. Save again to replace those changes with yours, or cancel to see them.";
+const CHANGED_ELSEWHERE: &str = "This automation was changed elsewhere since you opened it. Save again to replace those changes with yours, or leave without saving to see them.";
 
 /// Whether the cursor stands right after a word, a sentence or another
 /// placeholder.

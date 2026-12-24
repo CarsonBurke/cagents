@@ -4651,13 +4651,8 @@ impl State {
             if let Some(limit) = self.edit_limit() {
                 content = content.push(crate::design::caption(limit));
             }
-            content = content.push(draft.view(
-                busy,
-                &self.models,
-                &self.turned_off,
-                self.steward_queue,
-                self.error.as_deref(),
-            ));
+            content =
+                content.push(draft.view(busy, &self.models, &self.turned_off, self.steward_queue));
         } else {
             if self.run.is_none() {
                 if !self.is_all_history() {
@@ -5368,9 +5363,34 @@ impl State {
                 .into()
             }
         };
+        // Its place is kept while there is none: a field typed into beneath it
+        // stays the same field as the reason comes and goes.
+        let refusal = widget::container(
+            self.draft
+                .as_ref()
+                .filter(|_| self.confirmation.is_none())
+                .and_then(|draft| draft.refusal(self.error.as_deref()))
+                .map_or_else(
+                    || widget::space::vertical().height(0.0).into(),
+                    |refusal| {
+                        Element::from(
+                            widget::scrollable(
+                                widget::container(refusal)
+                                    .padding([space::S, space::L])
+                                    .width(Length::Fill),
+                            )
+                            .direction(vertical())
+                            .width(Length::Fill),
+                        )
+                    },
+                ),
+        )
+        .max_height(size.height * STACKED_LIST_SHARE)
+        .width(Length::Fill);
         widget::column::with_children(vec![
             self.header(busy, width),
             crate::design::horizontal_rule(),
+            refusal.into(),
             body,
         ])
         .width(Length::Fill)
