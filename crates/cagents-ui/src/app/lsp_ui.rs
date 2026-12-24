@@ -551,7 +551,7 @@ impl Cagents {
             &mut RepositoryRuntime,
             CardId,
             LspPosition,
-        ) -> Result<Task<RepositoryAction>, repository_widget::RevealRefusal>,
+        ) -> Result<iced::Task<RepositoryAction>, repository_widget::RevealRefusal>,
     ) -> Task<Message> {
         // From Preview or Diff, the buffer comes on screen first: the reader
         // asked to see the line.
