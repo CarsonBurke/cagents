@@ -462,6 +462,160 @@ mod steward {
     }
 
     #[test]
+    fn an_item_known_never_to_have_been_sent_waits_again_once_its_automation_is_off() {
+        let mut queue = Queue::new(1);
+        queue.mark(&["a", "b"], Mode::Soft);
+        let accepted = queue.take().accepted.expect("the run is accepted");
+        queue.enabled(false);
+        assert_eq!(queue.entry("a").state, State::Running);
+        let claimed = queue
+            .registry
+            .claim_agent_dispatch(&accepted, queue.now + 1)
+            .unwrap();
+        assert!(!claimed);
+        let entry = queue.entry("a");
+        assert_eq!((entry.state, entry.firing), (State::Queued, None));
+        assert!(entry.note.unwrap().contains("before this run started"));
+        assert_eq!(queue.waiting(), ["a", "b"], "in its place");
+        queue.enabled(true);
+        assert!(queue.take().accepted.is_some());
+    }
+
+    #[test]
+    fn a_finished_item_carries_what_its_agent_said_and_what_ended_with_its_chat() {
+        use crate::agent_execution::{ResultSummary, State as RunState, Update};
+        let mut queue = Queue::new(1);
+        queue.mark(&["a", "b"], Mode::Merge);
+        let claim = queue.take();
+        let accepted = claim.accepted.expect("the run is accepted");
+        let agent = bind_fixture_agent(&mut queue.registry, &accepted.agent);
+        let mut revision = accepted.run.revision;
+        for update in [
+            Update::Started {
+                provider_key: "turn".into(),
+            },
+            Update::Finished {
+                state: RunState::Succeeded,
+                result: ResultSummary {
+                    text: "Waiting for the checks before I merge.".into(),
+                    ..Default::default()
+                },
+            },
+        ] {
+            queue.now += 1;
+            revision = queue
+                .registry
+                .update_agent_run(accepted.run.id, revision, update, queue.now)
+                .unwrap()
+                .revision;
+        }
+        queue
+            .registry
+            .reconcile_automation_run(accepted.run.id, queue.now)
+            .unwrap();
+        // It ended, but its automation holds it until its agent is let go of.
+        let ended = queue.registry.stewards().unwrap()[0].holds_ended_ms;
+        assert_eq!(ended, Some(queue.now));
+        let said = "When its run ended, its agent said: “Waiting for the checks before I merge.”";
+        assert_eq!(queue.entry("a").note.as_deref(), Some(said));
+
+        queue
+            .registry
+            .automation_left_running(claim.firing.id, &["gh pr checks".into()], queue.now)
+            .unwrap();
+        let closed = queue.registry.close_agent(&agent.origin, agent.id).unwrap();
+        queue
+            .registry
+            .finish_automation_release(claim.firing.id, &closed, queue.now)
+            .unwrap();
+        let entry = queue.entry("a");
+        assert_eq!(entry.state, State::Done);
+        let stopped = "What its agent had left running in the background stopped with it: ";
+        assert_eq!(
+            entry.note,
+            Some(format!("{stopped}gh pr checks. {said}")),
+            "kept once the run is let go of"
+        );
+        assert_eq!(queue.registry.stewards().unwrap()[0].holds_ended_ms, None);
+    }
+
+    #[test]
+    fn an_item_marked_by_its_branch_is_found_by_the_pull_request_opened_from_it() {
+        let mut queue = Queue::new(1);
+        queue.mark(&["a"], Mode::Soft);
+        let id = queue.entry("a").id;
+        for address in [
+            "https://github.com/o/r/pull/7",
+            "https://github.com/o/r/pull/8",
+        ] {
+            queue.registry.steward_item_opened(id, address).unwrap();
+        }
+        let entries = queue.registry.steward_queue().unwrap().entries;
+        assert_eq!(
+            entries[0].item.pull_request.as_deref(),
+            Some("https://github.com/o/r/pull/7"),
+            "the first one stays"
+        );
+    }
+
+    /// One run asks the person while the next is under way: the list says so,
+    /// and a refused start of a third still tells them that all of it stopped.
+    #[test]
+    fn another_run_under_way_hides_neither_a_question_nor_a_stop() {
+        use crate::agent_execution::Update;
+        let mut queue = Queue::new(2);
+        queue.mark(&["a", "b", "c"], Mode::Soft);
+        for updates in [2, 1] {
+            let accepted = queue.take().accepted.expect("the run is accepted");
+            bind_fixture_agent(&mut queue.registry, &accepted.agent);
+            let started = Update::Started {
+                provider_key: "turn".into(),
+            };
+            let mut revision = accepted.run.revision;
+            for update in [started, Update::Waiting].into_iter().take(updates) {
+                queue.now += 1;
+                revision = queue
+                    .registry
+                    .update_agent_run(accepted.run.id, revision, update, queue.now)
+                    .unwrap()
+                    .revision;
+            }
+            queue
+                .registry
+                .reconcile_automation_run(accepted.run.id, queue.now)
+                .unwrap();
+        }
+        let listed = |queue: &Queue| queue.registry.automations(None, 10).unwrap().remove(0);
+        assert_eq!(queue.entry("b").state, State::Running);
+        assert_eq!(listed(&queue).last_state, Some(FiringState::Waiting));
+
+        queue
+            .registry
+            .use_concurrency(crate::agent_execution::concurrency::Setting::fixed(
+                crate::agent_execution::concurrency::Limits {
+                    per_caller: 0,
+                    total: 0,
+                },
+            ));
+        let third = queue.take();
+        assert!(third.accepted.is_none());
+        queue
+            .registry
+            .fail_automation_start(
+                third.firing.id,
+                "Refused".into(),
+                queue.now + 1,
+                Some(crate::automations::StartProblem::Folder),
+            )
+            .unwrap();
+        assert!(!listed(&queue).enabled);
+        assert_eq!(listed(&queue).last_state, Some(FiringState::Waiting));
+        let notices = queue.registry.pending_automation_notifications(10).unwrap();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].event().firing, Some(third.firing.id));
+    }
+
+    #[test]
     fn an_item_whose_worktree_is_gone_fails_and_the_queue_goes_on() {
         let mut queue = Queue::new(1);
         queue.mark(&["a", "b"], Mode::Soft);
@@ -566,12 +720,17 @@ mod steward {
         assert_eq!(queue.entry("a").note.as_deref(), Some("Waits"));
         queue
             .registry
-            .steward_items_unsay(&["Something else"])
+            .steward_items_unsay(None, &["Something else"])
             .unwrap();
         assert_eq!(queue.entry("a").note.as_deref(), Some("Waits"));
         queue
             .registry
-            .steward_items_unsay(&["Something else", "Waits"])
+            .steward_items_unsay(Some(Uuid::new_v4()), &["Waits"])
+            .unwrap();
+        assert_eq!(queue.entry("a").note.as_deref(), Some("Waits"));
+        queue
+            .registry
+            .steward_items_unsay(Some(attempt), &["Something else", "Waits"])
             .unwrap();
         assert_eq!(queue.entry("a").note, None);
         queue

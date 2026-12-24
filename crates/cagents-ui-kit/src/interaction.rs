@@ -49,7 +49,9 @@ mod row_focus;
 pub use row_focus::retain_row_focus;
 pub(crate) use row_focus::{Passing, RowKind, RowMark, focus_row, passing_control};
 mod focus_fallback;
-pub use focus_fallback::{Watch, focus_fallbacks, region_focus_fallback};
+pub use focus_fallback::{
+    Watch, focus_fallbacks, region_focus_fallback, region_focus_fallback_beside,
+};
 mod attended;
 pub use attended::{Announcement, attended};
 mod focus_report;
@@ -1245,13 +1247,61 @@ thread_local! {
     static TAB_START: RefCell<Option<Id>> = const { RefCell::new(None) };
     /// The popover the last key was pressed in: see [`key_popover`].
     static KEY_POPOVER: RefCell<Option<Id>> = const { RefCell::new(None) };
+    /// Whether the Space held down pressed a control, whose repeats then
+    /// type nothing where the press took the keyboard.
+    static SPACE_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a Space pressed a control since [`take_space_press`] last asked.
+/// The application's key filter, which asks, runs off the UI thread.
+static SPACE_PRESSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the Space just captured pressed a control, as Enter does, rather
+/// than being typed. Answers once for each press.
+pub fn take_space_press() -> bool {
+    SPACE_PRESSED.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+/// Whether the Space held down now pressed a control: what it does until it
+/// is let go is that press's, and never typing.
+pub fn space_press_held() -> bool {
+    SPACE_HELD.get()
+}
+
+fn note_space_press() {
+    SPACE_HELD.set(true);
+    SPACE_PRESSED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether `event` repeats a Space that pressed a control. Its press may have
+/// moved the keyboard into a field, which would take the repeats as typing.
+fn repeats_space_press(event: &Event) -> bool {
+    use cosmic::iced::keyboard;
+    if let Event::Keyboard(
+        keyboard::Event::KeyPressed {
+            key, repeat: false, ..
+        }
+        | keyboard::Event::KeyReleased { key, .. },
+    ) = event
+        && *key == keyboard::Key::Character(" ".into())
+    {
+        SPACE_HELD.set(false);
+    }
+    SPACE_HELD.get()
+        && matches!(
+            event,
+            Event::Keyboard(keyboard::Event::KeyPressed { key, repeat: true, .. })
+                if *key == keyboard::Key::Character(" ".into())
+        )
 }
 
 /// `content`, noting whether the reader's last press there was a key or the
 /// pointer, for [`pointer_pressed_last`], wherever in it the press lands.
 /// The application notes every press in its window, and a popover's
 /// surface, which may be drawn apart from it, the press that closes it, so
-/// that only a reader on the keyboard is handed back to its opener.
+/// that only a reader on the keyboard is handed back to its opener. A dialog's
+/// surface does too. In each, Space presses the focused control: see
+/// [`window_input`].
 pub fn notes_input<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
@@ -1284,6 +1334,12 @@ pub(crate) fn notes_popover_input<'a, Message: 'a>(
 /// Notes input for the whole window. If the window owns Tab traversal and
 /// nothing holds focus, an unclaimed Tab can continue from a closed
 /// popover's opener.
+///
+/// Here, and in a [`notes_input`] surface, a Space that nothing took presses the
+/// focused control, as it does everywhere else on the desktop: buttons
+/// themselves answer only Enter. It reaches them as that Enter, so whatever
+/// holds an Enter back, as an approval request does until all of it has been
+/// in view, holds back a Space too.
 pub fn window_input<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     keyboard_nav: bool,
@@ -1549,12 +1605,13 @@ pub fn form_focus_scope<'a, Message: 'a>(
     .into()
 }
 
-/// Lets Space press whichever button inside `content` holds focus, as Enter
-/// does, for a row of controls outside a [`focus_scope`], such as a toolbar
-/// over content that keeps its own arrows. A held Space presses once, and
-/// Space on a focused button that can't act presses nothing; neither is
-/// typed elsewhere. A Space a focused text field typed is its own, and one
-/// with nothing inside focused is left for the window.
+/// Lets Space press whichever button inside `content` holds focus before
+/// anything around it sees the key, for a row of controls whose surroundings
+/// use Space themselves; elsewhere the window does so: see [`window_input`].
+/// A held Space presses once, and Space on a focused button that can't act
+/// presses nothing; neither is typed elsewhere. A Space a focused text field
+/// typed is its own, and one with nothing inside focused is left for the
+/// window.
 pub fn space_presses<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
@@ -1792,6 +1849,30 @@ fn is_typed_text(event: &Event) -> bool {
             ..
         }) if character.as_str() != " "
             && !is_chord(*modifiers)
+    )
+}
+
+/// Whether `event` is a Space pressed alone, not a repeat of one held down.
+pub fn is_space(event: &cosmic::iced::keyboard::Event) -> bool {
+    use cosmic::iced::keyboard;
+    matches!(
+        event,
+        keyboard::Event::KeyPressed { key, modifiers, repeat: false, .. }
+            if modifiers.is_empty() && *key == keyboard::Key::Character(" ".into())
+    )
+}
+
+/// Whether `event` is Down pressed alone, which goes from a control into what
+/// it heads: from a pane's tab into the pane, or from a strip to its list.
+pub fn is_plain_down(event: &cosmic::iced::keyboard::Event) -> bool {
+    use cosmic::iced::keyboard;
+    matches!(
+        event,
+        keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+            modifiers,
+            ..
+        } if modifiers.is_empty()
     )
 }
 
@@ -3521,6 +3602,44 @@ impl<Message> Effect<'_, Message> {
         focus.0
     }
 
+    /// Presses the focused control inside with a Space that nothing took, by
+    /// sending it the Enter it answers. A held Space presses once. One that
+    /// does nothing on Enter leaves the Space for whatever else answers it.
+    fn press_with_space(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        if shell.is_event_captured() || is_held_activation(event) {
+            return;
+        }
+        let Some(enter) = space_as_enter(event) else {
+            return;
+        };
+        if !self.child_focused(tree, layout, renderer) {
+            return;
+        }
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            &enter,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+        if shell.is_event_captured() {
+            note_space_press();
+        }
+    }
+
     /// Where the focused control inside is, if Tab stops on it.
     fn focused_stop(
         &mut self,
@@ -3765,6 +3884,10 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                     }
                 }
                 _ => {}
+            }
+            if repeats_space_press(event) {
+                shell.capture_event();
+                return;
             }
         }
         if matches!(self.kind, Kind::A11yTarget)
@@ -4051,6 +4174,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 if focus.0 {
                     // A held Space would press again with every repeat.
                     if !is_held_activation(event) {
+                        note_space_press();
                         self.content.as_widget_mut().update(
                             &mut tree.children[0],
                             &enter,
@@ -4116,6 +4240,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 && !shell.is_event_captured()
                 && let Some(enter) = space_as_enter(event)
             {
+                note_space_press();
                 // Buttons here answer only Enter. Space, which every
                 // toolkit also uses to press a focused button, reaches them
                 // as Enter once no focused control has taken it for itself,
@@ -4131,6 +4256,10 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                     viewport,
                 );
                 shell.capture_event();
+            } else if form {
+                self.press_with_space(
+                    tree, event, layout, cursor, renderer, clipboard, shell, viewport,
+                );
             }
             return;
         }
@@ -4175,6 +4304,14 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 shell.capture_event();
                 return;
             }
+        }
+        if matches!(
+            self.kind,
+            Kind::NotesInput { .. } | Kind::WindowInput { .. }
+        ) {
+            self.press_with_space(
+                tree, event, layout, cursor, renderer, clipboard, shell, viewport,
+            );
         }
         // A popover overlay sees Tab before the window. Leave the opener
         // available unless the overlay claims the key or already has focus.

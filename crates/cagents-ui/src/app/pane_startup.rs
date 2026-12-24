@@ -1202,14 +1202,13 @@ impl Cagents {
         let (index, durable_index) = self.pane_insertion_indices_after(source_id);
         let id = card.id;
         let update = match self.workspace.add_card(
-            WorkspaceCard::new(
+            WorkspaceCard::from_saved(
                 id,
                 user_title
                     .as_deref()
                     .unwrap_or_else(|| browser_host::presentation_title(&card.kind, &card.title)),
-                CardWidth::Fraction(card.width_fraction),
-            )
-            .expect("cloned pane has valid width"),
+                card.width_fraction,
+            ),
             index,
             true,
         ) {
@@ -1317,7 +1316,6 @@ impl Cagents {
             }));
         review.set_syntax_theme(self.settings.syntax_theme());
         review.set_review_requests_tracked(self.tracks_review_requests(&view.repository));
-        review.set_checkout_device(crate::device::selected().map(|device| device.name.clone()));
         review.set_steward(self.steward.queue.clone());
         review.show_pull_requests(&self.pull_request_observations);
         PullRequestPane {

@@ -421,7 +421,9 @@ impl Cagents {
             pane.project(&self.sidebar_model)
                 .map(|project| (project, target))
         });
-        let checkout_open = applied.open_checkout;
+        let checkout_open = applied
+            .open_checkout
+            .map(|path| (pane.project(&self.sidebar_model), path));
         let descriptions_open = applied.descriptions_open;
         if let Some(asked) = applied.merge {
             tasks.push(self.ask_merge(asked));
@@ -466,8 +468,11 @@ impl Cagents {
         for url in links {
             tasks.push(self.open_clicked_link_from(Some(card), url));
         }
-        if let Some(path) = checkout_open {
-            tasks.push(self.open_checkout(path, false, DurableChange::Navigation).1);
+        if let Some((project, path)) = checkout_open {
+            tasks.push(match project.filter(|_| crate::device::is_remote()) {
+                Some(project) => self.open_device_pull_request_checkout(project, path),
+                None => self.open_checkout(path, false, DurableChange::Navigation).1,
+            });
         }
         if let Some((project, target)) = checkout {
             tasks.push(self.prepare_pr_checkout(card, project, target));
@@ -722,6 +727,7 @@ impl Cagents {
         } else {
             None
         };
+        self.pull_request_sending(&dialog);
         let creation = cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || match device_request {
                 Some(device_request) => device_github::create_on_device(device_request),
@@ -783,7 +789,8 @@ fn attends(action: &pull_request_review::Action) -> bool {
             | Action::PreviousChange
             | Action::ToggleViewed(_)
             | Action::SetDirectoryViewed { .. }
-            | Action::ToggleViewedAndAdvance
+            | Action::MarkViewedAndAdvance
+            | Action::ShowWhole { .. }
     )
 }
 

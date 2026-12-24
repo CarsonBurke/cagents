@@ -272,10 +272,23 @@ impl Runtime {
         // items after it rather than at its end.
         let held_activity = self.window_held
             && snapshot.has_later
-            && view::later_history(&snapshot) > view::later_history(&self.snapshot);
+            && self
+                .last_presented_start
+                .as_ref()
+                .zip(snapshot.items.first())
+                .is_some_and(|((start, later), first)| {
+                    *start == first.id && view::later_history(&snapshot) > *later
+                });
+        // A window coming back to the end presents its newest item for the
+        // first time, however long ago that arrived.
+        let reached_end = self
+            .last_presented_start
+            .as_ref()
+            .is_some_and(|(_, later)| *later > 0);
         if !self.parent_scroll().at_bottom()
             && (held_activity
                 || !snapshot.has_later
+                    && !reached_end
                     && self.page_request.is_none()
                     && !snapshot.history_loading
                     && snapshot.items.last().is_some_and(|item| {
@@ -540,24 +553,12 @@ impl Runtime {
             for field in &request.fields {
                 self.answers
                     .entry((request.id.clone(), field.id.clone()))
-                    .or_insert_with(|| {
-                        // A preset a choices-only field would refuse is not
-                        // shown as an answer the reader could not have given.
-                        let refused = field.choices_only
-                            && !field
-                                .choices
-                                .iter()
-                                .any(|choice| choice.id == field.initial);
-                        if field.initial.is_empty() || refused {
-                            Vec::new()
-                        } else {
-                            vec![field.initial.clone()]
-                        }
-                    });
+                    .or_insert_with(|| unsent_answers::initial(field));
             }
         }
         self.request_cards
             .follow(&snapshot.requests, self.syntax_theme);
+        self.leave_gone_request();
         self.aim_empty_draft();
         if snapshot.composer != self.snapshot.composer
             && self.composer.text().trim().is_empty()
@@ -727,8 +728,13 @@ impl Runtime {
             .items
             .last()
             .map(|item| (item.id.clone(), ChangeToken::of(&item.content)));
+        self.last_presented_start = snapshot
+            .items
+            .first()
+            .map(|item| (item.id.clone(), view::later_history(&snapshot)));
         self.snapshot = snapshot;
         self.mark_snapshot_synced();
+        self.put_answers_back();
         self.unfold_emptied_queue();
         drop(retired_metadata);
         self.presentation_evicted = false;

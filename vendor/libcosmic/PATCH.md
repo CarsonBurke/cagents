@@ -56,8 +56,9 @@ wrapper whose `Focusable::is_focus_stop` is false (see
 `vendor/iced-core/README.cagents.md`), so traversal passes it over. It is still
 reported, because the app locates buttons such as a selected tab through focus
 operations. A button disabled while focused keeps its focus, and Tab moves on
-from it. Where its style rings focus with an outline, it also keeps that
-ring: the disabled style takes the outline of the focused active one, so the
+from it. Where its style rings focus with an outline, or with a border only a
+focused button has, it also keeps that
+ring: the disabled style takes it from the focused active one, so the
 keyboard isn't left where it can't be seen. A release clears the pressed state
 of a button disabled since its press.
 
@@ -297,12 +298,16 @@ own layout".
 
 `rust-embed` puts a crate's files in a release build, but in a debug build only
 the absolute path of their directory, to read them from when the program runs.
-That path is part of the crate's hash, so each build slot's libcosmic differed
-from every other's and the unit store (`docs/development.md`, "Compiled units
-shared between slots") could share neither it nor any crate built on it, which
-is every UI crate. Debug builds now embed the translations as release builds
-do, with `debug-embed`. `deterministic-timestamps` leaves out the files'
-modification times, which differ between checkouts and which nothing reads.
+That path is part of the crate's hash, so where a build generates code, each
+slot's libcosmic differed from every other's and the unit store
+(`docs/development.md`, "Compiled units shared between slots") could share
+neither it nor any crate built on it, which is every UI crate. A program also
+panicked on its first libcosmic text once the directory it was built in was
+gone. Debug builds now embed the translations as release builds do, with
+`debug-embed`. `deterministic-timestamps` leaves out the files' modification
+times, which differ between checkouts and which nothing reads. `build.rs`
+watches the directory, as rustc reports only the files it embedded. Builds for
+macOS still name the checkout, through the bundled icons.
 
 # A hidden field's menu copies nothing
 

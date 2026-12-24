@@ -1991,13 +1991,15 @@ mod tests {
         let deletes: Vec<_> = (1..=130)
             .map(|idx| PathBuf::from(format!("/blocked/transcript-{idx:04}.jsonl")))
             .collect();
-        let err = sqlite_store::save_incremental(
+        // The reader never lets go, so waiting longer for it proves nothing.
+        let err = sqlite_store::save_waiting(
             &path,
             &[],
             &deletes,
             CACHE_LIMIT,
             file_limit,
             file_limit,
+            std::time::Duration::from_millis(10),
         )
         .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);

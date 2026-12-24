@@ -233,24 +233,24 @@ pub(super) fn folder_name(path: &std::path::Path) -> String {
 pub(super) struct PauseCause {
     pub(super) id: Uuid,
     pub(super) updated_ms: u64,
-    pub(super) cause: Option<crate::automations::LifecycleCause>,
+    pub(super) pause: Option<SystemPause>,
 }
 
-/// The system's cause of the last pause in `events`, newest first: the first
-/// receipt that paused without the user, unless the user paused it or it was
-/// enabled again since.
-pub(super) fn system_pause(
+/// With what the system paused an automation, and when.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SystemPause {
+    pub(super) cause: crate::automations::LifecycleCause,
+    pub(super) occurred_ms: u64,
+}
+
+/// The system's last pause of an automation, of `events` newest first.
+pub(super) fn last_system_pause(
     events: &[crate::automations::LifecycleEvent],
-) -> Option<crate::automations::LifecycleCause> {
-    use crate::automations::LifecycleCause as Cause;
-    events
-        .iter()
-        .take_while(|event| !event.enabled)
-        .find(|event| {
-            event.cause.pause_reason().is_some()
-                || matches!(event.cause, Cause::Created | Cause::Disabled)
-        })
-        .and_then(|event| event.cause.pause_reason().map(|_| event.cause))
+) -> Option<SystemPause> {
+    crate::automations::system_pause(events.iter().cloned()).map(|event| SystemPause {
+        cause: event.cause,
+        occurred_ms: event.occurred_ms,
+    })
 }
 
 pub(super) fn progress_label(pending: Pending) -> &'static str {

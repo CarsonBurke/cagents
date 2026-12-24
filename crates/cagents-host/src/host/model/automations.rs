@@ -26,7 +26,8 @@ pub(super) fn migrate_history(tx: &Transaction<'_>) -> Result<(), String> {
 use crate::automations::LifecycleCause;
 use crate::automations::{
     AccountReason, Automation, Definition, Firing, FiringState, HistoryCursor, HistoryPage,
-    MAX_HISTORY_PAGE, Occurrence, PromptScope, RunAccount, SessionMode, Summary, Visibility, When,
+    MAX_HISTORY_PAGE, Occurrence, PromptScope, RunAccount, SessionMode, StartProblem, Summary,
+    Visibility, WAITED_FOR_ANSWER, When,
 };
 use crate::host::automations::target::Identity as TargetIdentity;
 
@@ -370,6 +371,21 @@ impl Registry {
         .map_err(|error| error.to_string())?;
         tx.commit().map_err(|error| error.to_string())
     }
+}
+
+/// Whether `firing`, once cut off, stops its automation until the person has
+/// seen to its agent. A run answering prompts only reads, and nothing it says
+/// is used once it ended this way; one of the steward queue leaves it to its
+/// item, which then needs the person and holds nobody else up. The agent of
+/// either is closed instead, and the automation goes on.
+pub(super) fn interruption_pauses(db: &Connection, firing: &Firing) -> Result<bool, String> {
+    if let Some(agent) = firing.agent
+        && automation_chat_detached(db, agent)?
+    {
+        return Ok(false);
+    }
+    let definition = read_definition(db, firing.automation, firing.revision)?;
+    Ok(!definition.when.outlives_interruption())
 }
 
 fn automation_chat_detached(db: &Connection, agent: crate::model::AgentId) -> Result<bool, String> {
@@ -1006,12 +1022,14 @@ impl Registry {
     /// The service discovered invalid authority before attempting dispatch.
     /// Refuse this shortcut once a launch claim exists: cleanup is then owned
     /// by the execution service and cannot be inferred from an error here.
+    /// `pause` is what is wrong where it would stop every later run too, which
+    /// pauses the automation.
     pub(crate) fn fail_automation_start(
         &mut self,
         firing_id: Uuid,
         mut diagnostic: String,
         now_ms: u64,
-        pause: bool,
+        pause: Option<StartProblem>,
     ) -> Result<(), String> {
         let tx = self
             .db
@@ -1035,9 +1053,11 @@ impl Registry {
         firing.state = FiringState::Failed;
         firing.finished_ms = Some(now_ms);
         firing.diagnostic = Some(diagnostic);
+        firing.stopped_by = pause
+            .filter(|_| automation.enabled && automation.execution_revision == firing.revision);
         automation.release(firing.id);
         automation.updated_ms = now_ms;
-        if pause && automation.execution_revision == firing.revision {
+        if firing.stopped_by.is_some() {
             automation.enabled = false;
             automation.next = None;
             automation_merges::unstart(&tx, &firing)?;
@@ -1045,7 +1065,7 @@ impl Registry {
         write_firing(&tx, &firing)?;
         write_automation(&tx, &automation)?;
         tell_of_failed_start(&tx, &automation, &firing, now_ms)?;
-        if pause && automation.execution_revision == firing.revision {
+        if firing.stopped_by.is_some() {
             automation_audit::record(
                 &tx,
                 &automation,
@@ -1199,6 +1219,7 @@ impl Registry {
         firing.finished_ms = Some(now_ms);
         firing.diagnostic = Some(diagnostic.clone());
         automation.blocked = Some(diagnostic);
+        let was_enabled = automation.enabled;
         automation.enabled = false;
         automation.next = None;
         automation.updated_ms = now_ms;
@@ -1210,12 +1231,14 @@ impl Registry {
             LifecycleCause::PrecheckInterrupted,
             Some(firing.id),
         )?;
-        automation_notifications::queue(
-            &tx,
-            &automation,
-            LifecycleCause::PrecheckInterrupted,
-            Some(firing.id),
-        )?;
+        if was_enabled {
+            automation_notifications::queue(
+                &tx,
+                &automation,
+                LifecycleCause::PrecheckInterrupted,
+                Some(firing.id),
+            )?;
+        }
         tx.commit().map_err(|e| e.to_string())
     }
 
@@ -1397,6 +1420,43 @@ impl Registry {
         tx.commit().map_err(|e| e.to_string())
     }
 
+    /// Has a run whose chat was closed say what of its own was still running
+    /// and ended with it, as its agent may have finished only to wait for that.
+    pub(crate) fn automation_left_running(
+        &mut self,
+        firing_id: Uuid,
+        commands: &[String],
+        now_ms: u64,
+    ) -> Result<(), String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let mut firing = read_firing(&tx, firing_id)?;
+        let mut automation = read_automation(&tx, firing.automation)?;
+        let says = |note: &String| note != SLOT_WAITED;
+        // How a run that was stopped or failed ended matters more.
+        if !automation.holds(firing.id)
+            || firing.state != FiringState::Succeeded
+            || firing.diagnostic.as_ref().is_some_and(says)
+        {
+            return Ok(());
+        }
+        let mut note = format!(
+            "{}{}",
+            crate::automations::STOPPED_WITH_IT,
+            commands.join(", ")
+        );
+        if crate::agent_execution::truncate(&mut note, 400) {
+            note.push('…');
+        }
+        firing.diagnostic = Some(note);
+        automation.updated_ms = now_ms;
+        write_firing(&tx, &firing)?;
+        write_automation(&tx, &automation)?;
+        tx.commit().map_err(|error| error.to_string())
+    }
+
     pub(crate) fn block_automation_release(
         &mut self,
         firing_id: Uuid,
@@ -1417,6 +1477,14 @@ impl Registry {
         {
             return Ok(());
         }
+        // That the run was cut off, with its agent maybe still at work, is why
+        // its chat stays open, and what there is to see to.
+        if firing.state == FiringState::Interrupted
+            && automation.blocked.is_some()
+            && !automation.enabled
+        {
+            return Ok(());
+        }
         let mut diagnostic = diagnostic;
         crate::agent_execution::truncate(
             &mut diagnostic,
@@ -1425,9 +1493,9 @@ impl Registry {
         if automation.blocked.as_ref() == Some(&diagnostic) && !automation.enabled {
             return Ok(());
         }
-        // One blocked already, by a run nobody knows the outcome of or by this
-        // in other words, has told the reader.
-        let told = automation.blocked.replace(diagnostic).is_some();
+        automation.blocked = Some(diagnostic);
+        // One off already, by this in other words or by its owner, stays so.
+        let was_enabled = automation.enabled;
         automation.enabled = false;
         automation.next = None;
         automation.updated_ms = now_ms;
@@ -1438,7 +1506,7 @@ impl Registry {
             LifecycleCause::ReleaseBlocked,
             Some(firing.id),
         )?;
-        if !told {
+        if was_enabled {
             automation_notifications::queue(
                 &tx,
                 &automation,
@@ -1527,6 +1595,9 @@ impl Registry {
             automation.release(firing.id);
             automation.updated_ms = now_ms;
             write_firing(tx, &firing)?;
+            if accepted.run.started_ms.is_none() {
+                super::steward_queue::give_back(tx, firing.id, diagnostic)?;
+            }
             write_automation(tx, &automation)?;
             tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
                 .map_err(|error| error.to_string())?;
@@ -1767,12 +1838,20 @@ impl Registry {
             skipped_occurrences: None,
             account: None,
             said: None,
+            stopped_by: None,
         };
         insert_firing(&tx, &firing, &key, None)?;
         if automation.definition.precheck.is_some() {
             history::record_never_launched(&tx, &firing)?;
         }
-        refuse_start(&tx, &mut automation, &mut firing, diagnostic, true, now_ms)?;
+        refuse_start(
+            &tx,
+            &mut automation,
+            &mut firing,
+            diagnostic,
+            Some(StartProblem::Schedule),
+            now_ms,
+        )?;
         tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
             .map_err(|error| error.to_string())?;
         history::prune(
@@ -1839,7 +1918,12 @@ impl Registry {
                 SkipReason::MissedDeadline
             }),
             diagnostic: Some(format!(
-                "Skipped every time from {} up to its next, {} ({}).",
+                "{}Skipped every time from {} up to its next, {} ({}).",
+                if overlaps && waits_for_answer(&tx, &automation)? {
+                    format!("{WAITED_FOR_ANSWER} ")
+                } else {
+                    String::new()
+                },
                 expected.local.replacen('T', " ", 1),
                 next.local.replacen('T', " ", 1),
                 automation
@@ -1851,6 +1935,7 @@ impl Registry {
             skipped_occurrences: None,
             account: None,
             said: None,
+            stopped_by: None,
         };
         insert_firing(
             &tx,
@@ -1940,16 +2025,8 @@ impl Registry {
             .result
             .diagnostic
             .or_else(|| waited.then(|| SLOT_WAITED.to_owned()));
-        // What a run answering prompts did needs no looking into: it only
-        // reads, and nothing it says is used once it ended this way. One of
-        // the steward queue leaves that to its item, which then needs the
-        // person and holds nobody else up. The agent of either is closed
-        // instead, and the automation goes on.
-        let interrupted_owned = state == FiringState::Interrupted
-            && !automation_chat_detached(&tx, run.agent)?
-            && !read_definition(&tx, automation.id, firing.revision)?
-                .when
-                .outlives_interruption();
+        let interrupted_owned =
+            state == FiringState::Interrupted && interruption_pauses(&tx, &firing)?;
         if interrupted_owned {
             automation.blocked = Some("Its last run was cut off, and its agent may still be at work. End its agent, then enable the automation again.".into());
             automation.enabled = false;
@@ -1991,6 +2068,28 @@ impl Registry {
         read_automation(&self.db, id)
     }
 
+    /// Adds to `automation`, read for a reply, why the system paused it.
+    pub(crate) fn explain_pause(&self, automation: &mut Automation) {
+        automation.paused_because = if automation.enabled {
+            None
+        } else {
+            self.why_paused(
+                automation.id,
+                automation.blocked.is_some(),
+                automation.active_firing.is_some(),
+            )
+        };
+    }
+
+    /// As [`automation_audit::why_paused`]. A receipt that can't be read leaves
+    /// the reason out, and hides neither the automation nor those listed with it.
+    fn why_paused(&self, id: Uuid, blocked: bool, held: bool) -> Option<String> {
+        automation_audit::why_paused(&self.db, id, blocked, held).unwrap_or_else(|error| {
+            tracing::warn!(%id, %error, "cannot tell why an automation is paused");
+            None
+        })
+    }
+
     pub(crate) fn automation_for_start(
         &self,
         id: Uuid,
@@ -2024,15 +2123,23 @@ impl Registry {
             .collect()
     }
 
-    /// The summary saved as `record`, with what its active run waits for.
+    /// The summary saved as `record`, with how the run it tells of stands now
+    /// and why the system paused it.
     fn listed(&self, record: &str) -> Result<Summary, String> {
         let mut summary: Summary = decode(record)?;
-        if summary.last_state == Some(FiringState::Accepted)
-            && let Some(active) = summary.active_firing
-        {
-            summary.waiting = read_firing(&self.db, active)?
-                .waits_for()
-                .map(str::to_owned);
+        if summary.active_firing.is_some() {
+            let automation = read_automation(&self.db, summary.id)?;
+            if let Some(firing) = told_of(&self.db, &automation)? {
+                summary.waiting = firing.waits_for().map(str::to_owned);
+                summary.last_state = Some(firing.state);
+            }
+        }
+        if !summary.enabled {
+            summary.paused_because = self.why_paused(
+                summary.id,
+                summary.blocked.is_some(),
+                summary.active_firing.is_some(),
+            );
         }
         Ok(summary)
     }
@@ -2452,7 +2559,7 @@ impl Registry {
         let more = firings.len() > limit;
         firings.truncate(limit);
         for firing in &mut firings {
-            firing.said = self.run_said(firing)?;
+            firing.said = run_said(&self.db, firing)?;
         }
         let next = more
             .then(|| {
@@ -2464,26 +2571,29 @@ impl Registry {
             .flatten();
         Ok(HistoryPage { firings, next })
     }
+}
 
-    /// How what the run of a finished `firing` said reads on a line, if it
-    /// said anything.
-    fn run_said(&self, firing: &Firing) -> Result<Option<String>, String> {
-        let Some(run) = firing.run.filter(|_| !firing.state.is_active()) else {
-            return Ok(None);
-        };
-        // A preview looks at no more than this many bytes of it.
-        let text: Option<String> = self
-            .db
-            .prepare_cached(
-                "SELECT substr(json_extract(record,'$.result.text'),1,8192) FROM agent_runs WHERE id=?1",
-            )
-            .and_then(|mut query| query.query_row([run.to_string()], |row| row.get(0)).optional())
-            .map_err(|error| error.to_string())?
-            .flatten();
-        Ok(text
-            .map(|text| crate::notifications::presentation::result_line(&text))
-            .filter(|said| !said.is_empty()))
-    }
+/// How what the run of a finished `firing` said reads on a line, if it said
+/// anything.
+pub(super) fn run_said(db: &Connection, firing: &Firing) -> Result<Option<String>, String> {
+    let Some(run) = firing.run.filter(|_| !firing.state.is_active()) else {
+        return Ok(None);
+    };
+    // A preview looks at no more than this many bytes of it.
+    let text: Option<String> = db
+        .prepare_cached(
+            "SELECT substr(json_extract(record,'$.result.text'),1,8192) FROM agent_runs WHERE id=?1",
+        )
+        .and_then(|mut query| {
+            query
+                .query_row([run.to_string()], |row| row.get(0))
+                .optional()
+        })
+        .map_err(|error| error.to_string())?
+        .flatten();
+    Ok(text
+        .map(|text| crate::notifications::presentation::result_line(&text))
+        .filter(|said| !said.is_empty()))
 }
 
 /// The proposal receipt and activation use the same transaction as creation.
@@ -2607,6 +2717,7 @@ pub(super) fn create_automation_with_id(
         blocked: None,
         requested_by,
         also_active: Vec::new(),
+        paused_because: None,
     };
     require_one_builtin(tx, &automation)?;
     tx.execute(
@@ -2674,13 +2785,45 @@ fn write_automation_alone(tx: &Connection, automation: &Automation) -> Result<()
     Ok(())
 }
 
-/// How the run the list tells of stands: the newest under way, or else the
-/// newest there was. A time skipped because a run was under way says nothing
-/// that run doesn't, and would hide how it ends.
-fn last_state(tx: &Connection, automation: &Automation) -> Result<Option<FiringState>, String> {
+/// The run the automation holds that the list tells of: one that needs the
+/// person, or else one kept from going on, or else the newest under way, before
+/// one that is over and only has its chat to close.
+fn told_of(db: &Connection, automation: &Automation) -> Result<Option<Firing>, String> {
     let held = encode(&automation.held().collect::<Vec<_>>())?;
+    let records: Vec<String> = db
+        .prepare_cached(
+            "SELECT record FROM automation_firings
+             WHERE id IN (SELECT value FROM json_each(?1)) AND automation=?2",
+        )
+        .and_then(|mut query| {
+            query
+                .query_map([held, automation.id.to_string()], |row| row.get(0))?
+                .collect()
+        })
+        .map_err(|error| error.to_string())?;
+    let held: Vec<Firing> = records
+        .iter()
+        .map(|record| decode(record))
+        .collect::<Result<_, _>>()?;
+    Ok(held.into_iter().max_by_key(|firing| {
+        (
+            firing.state == FiringState::Waiting,
+            firing.waits_for().is_some(),
+            firing.state.is_active(),
+            firing.created_ms,
+            firing.id,
+        )
+    }))
+}
+
+/// How the run the list tells of stands: one under way, or else the newest
+/// there was. A time skipped because a run was under way says nothing that run
+/// doesn't, and would hide how it ends.
+fn last_state(tx: &Connection, automation: &Automation) -> Result<Option<FiringState>, String> {
+    if let Some(firing) = told_of(tx, automation)? {
+        return Ok(Some(firing.state));
+    }
     for which in [
-        "id IN (SELECT value FROM json_each(?2))",
         "json_extract(record,'$.skip') IS NOT 'overlap'",
         // Only the times skipped for a run are left once that is pruned.
         "1",
@@ -2688,11 +2831,11 @@ fn last_state(tx: &Connection, automation: &Automation) -> Result<Option<FiringS
         let record: Option<String> = tx
             .prepare_cached(&format!(
                 "SELECT record FROM automation_firings WHERE automation=?1 AND {which}
-                 AND ?2 IS NOT NULL ORDER BY created_ms DESC,id DESC LIMIT 1"
+                 ORDER BY created_ms DESC,id DESC LIMIT 1"
             ))
             .and_then(|mut query| {
                 query
-                    .query_row(params![automation.id.to_string(), held], |row| row.get(0))
+                    .query_row([automation.id.to_string()], |row| row.get(0))
                     .optional()
             })
             .map_err(|error| error.to_string())?;
@@ -3118,8 +3261,10 @@ impl Registry {
             skipped_occurrences: None,
             account: None,
             said: None,
+            stopped_by: None,
         };
         let definition = automation.definition.clone();
+        let was_enabled = automation.enabled;
         if !project_open {
             firing.state = FiringState::Failed;
             firing.finished_ms = Some(now_ms);
@@ -3134,6 +3279,8 @@ impl Registry {
             firing.state = FiringState::Skipped;
             firing.skip = Some(SkipReason::Overlap);
             firing.finished_ms = Some(now_ms);
+            firing.diagnostic =
+                waits_for_answer(&tx, &automation)?.then(|| WAITED_FOR_ANSWER.into());
         } else {
             automation.hold(firing.id);
         }
@@ -3191,12 +3338,14 @@ impl Registry {
                 LifecycleCause::ProjectUnavailable,
                 Some(firing.id),
             )?;
-            automation_notifications::queue(
-                &tx,
-                &automation,
-                LifecycleCause::ProjectUnavailable,
-                Some(firing.id),
-            )?;
+            if was_enabled {
+                automation_notifications::queue(
+                    &tx,
+                    &automation,
+                    LifecycleCause::ProjectUnavailable,
+                    Some(firing.id),
+                )?;
+            }
         }
         history::prune(
             &tx,
@@ -3312,6 +3461,7 @@ impl Registry {
                 limits,
             )?
         };
+        let was_enabled = automation.enabled;
         if !firing.state.is_active() {
             firing.finished_ms = Some(now_ms);
             automation.release(firing.id);
@@ -3331,12 +3481,14 @@ impl Registry {
                 LifecycleCause::PrecheckPaused,
                 Some(firing.id),
             )?;
-            automation_notifications::queue(
-                &tx,
-                &automation,
-                LifecycleCause::PrecheckPaused,
-                Some(firing.id),
-            )?;
+            if was_enabled {
+                automation_notifications::queue(
+                    &tx,
+                    &automation,
+                    LifecycleCause::PrecheckPaused,
+                    Some(firing.id),
+                )?;
+            }
         }
         history::prune(
             &tx,
@@ -3487,7 +3639,7 @@ pub(crate) enum AccountRoute {
     Wait { wait: AccountWait, refusal: String },
     /// Its directory or its account is not what it was saved with. The firing
     /// fails before anything is created for it.
-    Refused(String),
+    Refused(String, StartProblem),
 }
 
 /// What a firing's work waits for.
@@ -3612,7 +3764,7 @@ fn accept_firing(
     {
         Ok(target) => target.flatten(),
         Err(gone) => {
-            refuse_start(tx, automation, firing, gone, false, now_ms)?;
+            refuse_start(tx, automation, firing, gone, None, now_ms)?;
             return Ok(None);
         }
     };
@@ -3638,13 +3790,20 @@ fn accept_firing(
     // A definition that can never start, whichever agent it would use, pauses
     // the automation rather than failing again at every occurrence.
     if let Err(diagnostic) = definition.startable() {
-        refuse_start(tx, automation, firing, diagnostic, true, now_ms)?;
+        refuse_start(
+            tx,
+            automation,
+            firing,
+            diagnostic,
+            Some(StartProblem::Permission),
+            now_ms,
+        )?;
         return Ok(None);
     }
-    if let AccountRoute::Refused(why) = route {
+    if let AccountRoute::Refused(why, problem) = route {
         // One answering prompts tries again at the next instead: the cause
         // may pass, and off it would leave every later prompt waiting.
-        let pause = !definition.when.answers_prompts();
+        let pause = (!definition.when.answers_prompts()).then_some(*problem);
         refuse_start(tx, automation, firing, why.clone(), pause, now_ms)?;
         return Ok(None);
     }
@@ -3653,7 +3812,7 @@ fn accept_firing(
         if definition.when.answers_prompts() {
             // An agent is stopped until its prompt is answered, and a person
             // may answer it instead.
-            refuse_start(tx, automation, firing, refusal.clone(), false, now_ms)?;
+            refuse_start(tx, automation, firing, refusal.clone(), None, now_ms)?;
             return Ok(None);
         }
         // As when no agent slot is free: nothing was started, and the
@@ -3695,7 +3854,8 @@ fn accept_firing(
     if let Err(why) = request.validate() {
         // Nor does what one item of the steward queue adds keep the next from
         // its run.
-        let pause = !definition.when.answers_prompts() && work.is_none();
+        let pause =
+            (!definition.when.answers_prompts() && work.is_none()).then_some(StartProblem::Request);
         refuse_start(tx, automation, firing, why, pause, now_ms)?;
         return Ok(None);
     }
@@ -3953,7 +4113,7 @@ fn refuse_start(
     automation: &mut Automation,
     firing: &mut Firing,
     mut diagnostic: String,
-    pause: bool,
+    pause: Option<StartProblem>,
     now_ms: u64,
 ) -> Result<(), String> {
     crate::agent_execution::truncate(
@@ -3963,8 +4123,10 @@ fn refuse_start(
     firing.state = FiringState::Failed;
     firing.finished_ms = Some(now_ms);
     firing.diagnostic = Some(diagnostic);
+    firing.stopped_by =
+        pause.filter(|_| automation.enabled && automation.execution_revision == firing.revision);
     automation.release(firing.id);
-    if pause && automation.execution_revision == firing.revision {
+    if firing.stopped_by.is_some() {
         automation.enabled = false;
         automation.next = None;
         automation.updated_ms = now_ms;
@@ -3982,6 +4144,16 @@ fn refuse_start(
         )?;
     }
     Ok(())
+}
+
+/// Whether a run `automation` holds waits for the person's answer.
+fn waits_for_answer(tx: &Transaction<'_>, automation: &Automation) -> Result<bool, String> {
+    for held in automation.held() {
+        if read_firing(tx, held)?.state == FiringState::Waiting {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn occurrence_key(revision: u64, trigger: &crate::automations::Trigger) -> String {
