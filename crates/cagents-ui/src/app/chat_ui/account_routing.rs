@@ -129,10 +129,7 @@ impl Cagents {
                 runtime.is_draft()
                     || (capabilities.model_selection && !runtime.snapshot.models.is_empty())
             }
-            GlobalShortcut::ChatPermissions => {
-                !capabilities.permission_modes.is_empty()
-                    && !runtime.permission_change_waits_for_turn()
-            }
+            GlobalShortcut::ChatPermissions => !capabilities.permission_modes.is_empty(),
             _ => false,
         }
     }
@@ -210,12 +207,7 @@ impl Cagents {
                 return Task::none();
             }
             GlobalShortcut::ChatPermissions => {
-                let note = if runtime.snapshot.capabilities.permission_modes.is_empty() {
-                    format!("{provider} offers no permissions here.")
-                } else {
-                    runtime.permission_change_turn_refusal()
-                };
-                self.say_in_chat(card, note);
+                self.say_in_chat(card, format!("{provider} offers no permissions here."));
                 return Task::none();
             }
             _ => return Task::none(),

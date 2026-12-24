@@ -1015,7 +1015,7 @@ impl Runtime {
                     },
                     |mode| chat::permission_mode::label(provider, mode),
                 );
-            if transitioning || self.permission_change_waits_for_turn() {
+            if transitioning {
                 controls.push(footer_cell(design::caption(label)));
             } else {
                 let open = self.permission_picker;
