@@ -1489,7 +1489,8 @@ mod action_tests {
         drop(app.update(Message::OpenPageWindow {
             opener: page,
             url: Url::parse("https://accounts.example.test/").unwrap(),
-            window: crate::browser::PageWindow::fixture(),
+            background: false,
+            window: Some(crate::browser::PageWindow::fixture()),
         }));
         let window = app.workspace.focused().unwrap();
         assert_ne!(window, page);

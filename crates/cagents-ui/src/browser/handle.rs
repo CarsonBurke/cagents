@@ -43,6 +43,8 @@ pub(crate) enum Command {
     Back,
     Forward,
     Reload,
+    /// See [`BrowserHandle::reload_past_cache`].
+    ReloadPastCache,
     /// See [`BrowserHandle::reload_fresh`].
     FreshReload,
     Stop,
@@ -757,6 +759,12 @@ impl BrowserHandle {
 
     pub fn reload(&self) -> Result<(), BrowserError> {
         self.mailbox.send(Command::Reload)
+    }
+
+    /// Reloads the page and all it loads from their servers, for a cached
+    /// copy that is out of date.
+    pub fn reload_past_cache(&self) -> Result<(), BrowserError> {
+        self.mailbox.send(Command::ReloadPastCache)
     }
 
     /// Reloads a page an agent ran scripts in, forgetting the service
