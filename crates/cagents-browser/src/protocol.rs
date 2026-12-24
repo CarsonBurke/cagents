@@ -500,6 +500,12 @@ pub enum Request {
         y: f32,
         action: Touch,
     },
+    /// The person is dragging files from outside the pane over it, at physical
+    /// pixels from its top left, or no longer is.
+    DragFiles {
+        pane: PaneId,
+        at: Option<(f32, f32)>,
+    },
     /// The person dropped files from outside the pane at `x`, `y` physical
     /// pixels from its top left. `paths` are absolute, with a NUL between
     /// each; empty with a memfd attached when longer than

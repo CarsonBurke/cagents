@@ -510,7 +510,9 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                 state.cursor_inside = false;
                 self.send(BrowserInput::MouseLeave, shell);
             }
-            state.file_drag = None;
+            if state.file_drag.take().is_some_and(|drag| !drag.dropped) {
+                self.send(BrowserInput::DragFiles { at: None }, shell);
+            }
             return;
         }
 
@@ -531,14 +533,20 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                 id,
                 OfferEvent::Enter { x, y, .. } | OfferEvent::Motion { x, y },
             )) if mine(id) => {
-                state.file_drag = Some(FileDrag {
-                    at: dragged_to(*x, *y),
-                    dropped: false,
-                });
+                let at = dragged_to(*x, *y);
+                state.file_drag = Some(FileDrag { at, dropped: false });
+                self.send(
+                    BrowserInput::DragFiles {
+                        at: Some(self.device_point(bounds, at)),
+                    },
+                    shell,
+                );
                 shell.capture_event();
             }
             Event::Dnd(DndEvent::Offer(_, OfferEvent::Leave | OfferEvent::LeaveDestination)) => {
-                state.file_drag.take_if(|drag| !drag.dropped);
+                if state.file_drag.take_if(|drag| !drag.dropped).is_some() {
+                    self.send(BrowserInput::DragFiles { at: None }, shell);
+                }
             }
             Event::Dnd(DndEvent::Offer(id, OfferEvent::Drop)) if mine(id) => {
                 if let Some(drag) = &mut state.file_drag {
@@ -553,6 +561,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                 };
                 let paths = crate::file_drop::Payload::new(mime_type.clone(), data.clone()).files();
                 if paths.is_empty() {
+                    self.send(BrowserInput::DragFiles { at: None }, shell);
                     return;
                 }
                 // A drop is aimed the way a click is, so what is typed next
@@ -1188,20 +1197,27 @@ mod tests {
                     &clip,
                 );
             }
-            std::iter::from_fn(|| handle.mailbox.try_recv())
+            let sent = std::iter::from_fn(|| handle.mailbox.try_recv())
                 .filter_map(|command| match command {
                     super::super::handle::Command::Input(input) => Some(input),
                     _ => None,
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            // Only the last of the moves waiting is told, and before the drop.
+            let moved = handle.mailbox.drain_coalesced().pointer_motion;
+            moved.into_iter().chain(sent).collect::<Vec<_>>()
         };
         assert_eq!(drop_on(true), []);
+        let point = super::super::DevicePoint { x: 100.0, y: 80.0 };
         assert_eq!(
             drop_on(false),
-            [BrowserInput::DropFiles {
-                point: super::super::DevicePoint { x: 100.0, y: 80.0 },
-                paths: vec!["/tmp/a b.txt".into()],
-            }]
+            [
+                BrowserInput::DragFiles { at: Some(point) },
+                BrowserInput::DropFiles {
+                    point,
+                    paths: vec!["/tmp/a b.txt".into()],
+                }
+            ]
         );
         assert_eq!(messages, ["focus"]);
     }

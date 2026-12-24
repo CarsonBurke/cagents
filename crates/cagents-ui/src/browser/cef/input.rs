@@ -60,6 +60,10 @@ pub(super) fn request(pane: PaneId, input: BrowserInput) -> Option<Request> {
                 TouchState::Cancel => wire::Touch::Cancel,
             },
         },
+        BrowserInput::DragFiles { at } => Request::DragFiles {
+            pane,
+            at: at.map(|point| (point.x as f32, point.y as f32)),
+        },
         BrowserInput::DropFiles { point, paths } => {
             // Chromium names files in Unicode, so it can't open one whose
             // name isn't.

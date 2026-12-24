@@ -698,6 +698,24 @@ wrap_request_handler! {
     }
 
     impl RequestHandler {
+        // What would open in a tab of its own, before any page is asked
+        // whether it may be left.
+        fn on_open_urlfrom_tab(
+            &self,
+            browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            target_url: Option<&CefString>,
+            _target_disposition: WindowOpenDisposition,
+            _user_gesture: ::std::os::raw::c_int,
+        ) -> ::std::os::raw::c_int {
+            let page = browser
+                .and_then(|browser| browser.main_frame())
+                .map(|frame| CefString::from(&frame.url()).to_string())
+                .unwrap_or_default();
+            let url = target_url.map(CefString::to_string).unwrap_or_default();
+            i32::from(!self.pane.1 && host::opened_by_drop(self.pane.0, &url, &page))
+        }
+
         // Every navigation of every frame passes here before it starts: the
         // address bar's, a link's, a script's, and each redirect. An
         // agent's page goes nowhere but web pages and local files. The
@@ -720,10 +738,7 @@ wrap_request_handler! {
                 return i32::from(url != "about:blank");
             }
             if !self.pane.1 {
-                let url = request
-                    .map(|request| CefString::from(&request.url()).to_string())
-                    .unwrap_or_default();
-                return i32::from(host::replaced_by_drop(self.pane.0, &url));
+                return 0;
             }
             let main = frame.as_ref().is_none_or(|frame| frame.is_main() == 1);
             let parent = frame
