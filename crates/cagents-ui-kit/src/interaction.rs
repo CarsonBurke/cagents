@@ -3349,6 +3349,8 @@ struct State {
     tip_suppressed: Option<PressSuppression>,
     /// Keyboard focus on the control, and the tip that follows it.
     focus: FocusTracker,
+    /// Whether focus belongs to this tip or one inside it, open or on its way.
+    follows_focus: bool,
     /// The tips opened when this one last opened: see [`TIPS_OPENED`].
     tips_seen: TipsOpened,
     /// Where the pointer rested when this tip stepped aside for one that
@@ -3374,6 +3376,7 @@ impl Default for State {
             tip_pointer: None,
             tip_suppressed: None,
             focus: FocusTracker::default(),
+            follows_focus: false,
             tips_seen: TipsOpened::default(),
             tip_yielded: None,
             inspect_control: true,
@@ -3382,6 +3385,29 @@ impl Default for State {
             focused: true,
             now: Instant::now(),
             faded: RefCell::new(None),
+        }
+    }
+}
+
+/// What the tooltips inside another one's control answer to now.
+#[derive(Default)]
+struct NestedTips {
+    /// The pointer is on a control with a tip of its own.
+    pointed: bool,
+    /// The keyboard is on one.
+    focused: bool,
+}
+
+impl NestedTips {
+    /// Reads them from `tree`, whose widgets have already had the event.
+    fn find(&mut self, tree: &Tree) {
+        if tree.tag == tree::Tag::of::<TooltipTag>() {
+            let state = tree.state.downcast_ref::<State>();
+            self.pointed |= state.hover.value();
+            self.focused |= state.follows_focus;
+        }
+        for child in &tree.children {
+            self.find(child);
         }
     }
 }
@@ -4235,6 +4261,15 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             shell.request_redraw();
         }
 
+        // A tip inside this one says more about what is under the pointer, or
+        // about the control with the keyboard, so this one leaves it the
+        // place. A press above still puts both away.
+        let mut within = NestedTips::default();
+        if matches!(self.kind, Kind::Tooltip) && (inside || state.focus.opens_at().is_some()) {
+            within.find(&tree.children[0]);
+            inside &= !within.pointed;
+        }
+
         if state.hover.value() != inside {
             state.hover.go_mut(inside, now);
             state.entered = inside.then_some(now);
@@ -4269,12 +4304,15 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 // disabled, whatever brought focus there. A tip whose
                 // control scrolled out of view waits until it is back.
                 let mut focused = false;
-                if let Some(deadline) = state.focus.opens_at().filter(|_| {
+                let follows = state.focus.opens_at().filter(|_| {
                     state.focused
                         && has_tip
+                        && !within.focused
                         && layout.bounds().intersects(viewport)
                         && (explains_disabled || !state.disabled)
-                }) {
+                });
+                state.follows_focus = follows.is_some() || within.focused;
+                if let Some(deadline) = follows {
                     focused = now >= deadline;
                     if !focused {
                         shell.request_redraw_at(deadline);
