@@ -489,21 +489,9 @@ impl Cagents {
         order
     }
 
-    /// Collects open current-host chat cards by project, then channel, then
-    /// the panes outside channels, with a deterministic fallback to remaining
-    /// open cards in `durable.cards` order.
-    fn ordered_open_current_host_chat_cards(&self) -> Vec<(CardId, TerminalId)> {
-        self.ordered_open_current_host_cards()
-            .into_iter()
-            .filter_map(|card| match &card.kind {
-                CardKind::Chat(session) => Some((card.id, session.id)),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// Every open current-host card, project by project. Which comes next is
-    /// decided by [`Self::cards_in_sidebar_order`].
+    /// Every open current-host card: by project, then channel, then the panes
+    /// outside channels, then any others in `durable.cards` order. Which comes
+    /// next is decided by [`Self::cards_in_sidebar_order`].
     fn ordered_open_current_host_cards(&self) -> Vec<&CardState> {
         let mut seen_cards: HashSet<CardId> = HashSet::new();
         let mut ordered: Vec<&CardState> = Vec::new();
@@ -535,8 +523,11 @@ impl Cagents {
                 push_card(pane.id);
             }
         }
+        // A long-lived workspace holds far more closed cards than open ones.
         for card in &self.durable.cards {
-            push_card(card.id);
+            if card.existence.is_open() {
+                push_card(card.id);
+            }
         }
         ordered
     }
@@ -545,12 +536,17 @@ impl Cagents {
     /// structured decision, preserving Attention/workspace order and
     /// deduplicating mirrored panes by conversation (`TerminalId`).
     pub(super) fn decision_queue(&self) -> DecisionQueue {
+        self.decision_queue_of(&self.ordered_open_current_host_cards())
+    }
+
+    /// [`Self::decision_queue`] of the cards
+    /// [`Self::ordered_open_current_host_cards`] lists.
+    fn decision_queue_of(&self, open: &[&CardState]) -> DecisionQueue {
         let focused = self.workspace.focused();
         let mut order: Vec<TerminalId> = Vec::new();
         let mut mirrors: HashMap<TerminalId, Vec<CardId>> = HashMap::new();
-        let open = self.ordered_open_current_host_cards();
 
-        for card in &open {
+        for card in open {
             let CardKind::Chat(session) = &card.kind else {
                 continue;
             };
@@ -802,14 +798,18 @@ impl Cagents {
 
     /// Synchronizes cached decision queue and sidebar decision counts.
     pub(super) fn sync_decision_inbox_summary(&mut self) {
-        let open_sessions: HashSet<TerminalId> = self
-            .ordered_open_current_host_chat_cards()
-            .into_iter()
-            .map(|(_, session)| session)
+        let open = self.ordered_open_current_host_cards();
+        let open_sessions: HashSet<TerminalId> = open
+            .iter()
+            .filter_map(|card| match &card.kind {
+                CardKind::Chat(session) => Some(session.id),
+                _ => None,
+            })
             .collect();
+        // It reads only what open conversations left, so what is pruned
+        // after it was never in it.
+        let queue = self.decision_queue_of(&open);
         self.decision_inbox.prune_open(&open_sessions);
-
-        let queue = self.decision_queue();
         self.sidebar_state.set_decisions(queue.summary());
         // One that goes on and then asks again is one to stop at again.
         if let Some(mut pass) = self.decision_inbox.pass.take() {
