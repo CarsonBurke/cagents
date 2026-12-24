@@ -2282,6 +2282,33 @@ fn late_input_notice_cannot_replace_a_fatal_or_completed_original() {
 }
 
 #[test]
+fn a_program_that_leaves_a_process_running_keeps_its_output_on_screen() {
+    let (mut app, card, mut peer) = fixture();
+    let generation = peer.publish(Some(WireTerminalEvent::Error {
+        operation: "wait for processes left running".into(),
+        message: "Terminal process cleanup remains unconfirmed".into(),
+    }));
+    drop(app.update(Message::TerminalWake { card, generation }));
+    assert!(matches!(
+        app.cards.get(&card),
+        Some(CardRuntime::Terminal(_))
+    ));
+    assert!(app.notices.entries.iter().any(|entry| {
+        entry.notice.severity == NoticeSeverity::Warning
+            && entry.notice.message.contains("may still be running")
+    }));
+
+    // The end is reported once the process is gone.
+    let generation = peer.publish(Some(WireTerminalEvent::Completed {
+        exit_code: 0,
+        signal: None,
+        intentional: false,
+    }));
+    drop(app.update(Message::TerminalWake { card, generation }));
+    assert!(app.ended_terminal(card).is_some());
+}
+
+#[test]
 fn local_relaunch_retires_old_unread_without_acknowledging_it_or_same_session_reattach() {
     use crate::agent::{Activity, ActivityState, Provider};
 

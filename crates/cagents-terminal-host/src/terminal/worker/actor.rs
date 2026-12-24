@@ -1103,7 +1103,17 @@ impl Worker {
                 match cleanup {
                     Ok(()) => true,
                     Err(error) => {
-                        self.error("wait for child", error);
+                        // The program is done and its output is complete; only
+                        // the release of the terminal waits. After a close that
+                        // failed, its completion never comes.
+                        self.error(
+                            if natural_census && !self.checked_close_started {
+                                "wait for processes left running"
+                            } else {
+                                "wait for child"
+                            },
+                            error,
+                        );
                         false
                     }
                 }
