@@ -212,14 +212,7 @@ impl Article {
             iced::Task::stream(iced::stream::channel(1, async move |mut output| {
                 let document =
                     Document::read_aside(text.clone(), repository.clone(), pictures.clone()).await;
-                let named = |document: &Document, pictures: &Pictures| -> Pictures {
-                    pictures
-                        .iter()
-                        .filter(|(address, _)| document.pictures.contains(address))
-                        .map(|(address, picture)| (address.clone(), picture.clone()))
-                        .collect()
-                };
-                pictures = named(&document, &pictures);
+                pictures.retain(|address, _| document.pictures.contains(address));
                 let missing: Vec<_> = match &read_picture {
                     Some(_) => document
                         .pictures
