@@ -20,9 +20,10 @@
 //! user saw the plan. Changes inside a collapsed ignored directory are not
 //! bound, nor are those inside the repository of a submodule that is no longer
 //! checked out, which is bound by name. Removal also drops the worktree's admin
-//! directory: its HEAD reflog, so commits reachable only from it, such as those
-//! a `reset --hard` left behind, are not judged; and its `config.worktree` and
-//! sparse-checkout patterns.
+//! directory: its `config.worktree` and sparse-checkout patterns; and its HEAD
+//! reflog. Commits reachable only from that, such as those a `reset --hard` left
+//! behind, are not judged: a removal that doesn't discard them keeps them in a
+//! snapshot.
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -170,7 +171,9 @@ pub const SNAPSHOT_REFS: &str = "refs/cagents/snapshots/";
 
 /// A stash-shaped commit holding a worktree's uncommitted content: its tree is
 /// `W`, and its parents are HEAD, the index and, when there are any, the
-/// untracked files. `git stash apply --index <refname>` restores it. A Git
+/// untracked files. The index's commit has as further parents the commits that
+/// only the worktree's HEAD reflog still reached.
+/// `git stash apply --index <refname>` restores it. A Git
 /// LFS file is kept as its pointer; `git lfs prune` may delete an object only
 /// a snapshot refers to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

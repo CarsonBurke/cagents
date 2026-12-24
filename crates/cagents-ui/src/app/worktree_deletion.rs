@@ -234,7 +234,7 @@ pub(super) enum BranchOutcome {
 /// Where a finished deletion saved a worktree's unsaved work, and what it was.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Saved {
-    /// Commits no branch holds, which the snapshot's first parent keeps.
+    /// Commits no branch holds, which the snapshot's parents keep.
     commits: bool,
     /// `None` when the answer that named it was lost.
     pub(super) refname: Option<String>,
@@ -242,14 +242,20 @@ pub(super) struct Saved {
 
 impl Saved {
     pub(super) fn from_review(review: &Review, refname: Option<String>) -> Option<Self> {
-        let inspection = review.inspection()?;
-        let Verdict::Unsaved { unreachable, .. } = inspection.verdict else {
-            return None;
-        };
-        let files = inspection.staged + inspection.modified + inspection.untracked > 0;
-        (files || unreachable).then_some(Self {
-            commits: unreachable,
-            refname,
+        if let Some(inspection) = review.inspection()
+            && let Verdict::Unsaved { unreachable, .. } = inspection.verdict
+        {
+            let files = inspection.staged + inspection.modified + inspection.untracked > 0;
+            return (files || unreachable).then_some(Self {
+                commits: unreachable,
+                refname,
+            });
+        }
+        // No review names the commits the worktree had moved away from, which
+        // are all that is saved here.
+        refname.map(|refname| Self {
+            commits: true,
+            refname: Some(refname),
         })
     }
 }

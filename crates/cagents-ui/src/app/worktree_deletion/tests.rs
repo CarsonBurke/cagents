@@ -498,6 +498,11 @@ fn the_notice_says_how_to_get_back_what_was_saved() {
         inspection.nested = vec!["vendor/".into()];
     });
     assert_eq!(saved(discarded), None);
+
+    // Nothing in it was unsaved, but commits it had moved away from are kept.
+    let landed = inspected(|_, inspection| inspection.verdict = Verdict::Landed);
+    assert_eq!(Saved::from_review(&landed, None), None);
+    assert!(details(saved(landed).unwrap()).contains("work restore snapshot"));
     assert!(!stays(report(&[], &BranchOutcome::Kept)));
 }
 

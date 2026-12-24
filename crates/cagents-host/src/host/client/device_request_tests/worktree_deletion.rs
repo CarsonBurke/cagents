@@ -141,6 +141,97 @@ fn unsaved_work_is_restorable_after_the_deletion() {
     });
 }
 
+/// Makes a commit in the worktree and names it.
+fn commit(fixture: &Fixture, message: &str) -> String {
+    let arguments = ["commit", "-q", "--allow-empty", "-m", message];
+    git(&fixture.worktree, &arguments);
+    git(&fixture.worktree, &["rev-parse", "HEAD"])
+}
+
+/// Drops all that no ref holds, as Git does in time.
+fn forget(fixture: &Fixture) {
+    git(
+        &fixture.root,
+        &["reflog", "expire", "--expire=now", "--all"],
+    );
+    git(&fixture.root, &["gc", "-q", "--prune=now"]);
+}
+
+#[test]
+fn commits_left_on_a_detached_head_survive_the_deletion() {
+    isolated(|fixture| {
+        git(&fixture.worktree, &["checkout", "-q", "--detach"]);
+        let left = commit(&fixture, "left behind");
+        git(&fixture.worktree, &["checkout", "-q", "feature"]);
+
+        let review = fixture.review();
+        assert_eq!(review.inspection().unwrap().verdict, Verdict::Landed);
+        let deleted = fixture.deleted(&fixture.confirm(&review));
+        assert!(deleted.snapshot.is_some());
+        forget(&fixture);
+        git(&fixture.root, &["cat-file", "-e", &left]);
+    });
+}
+
+/// A branch keeps what it moved away from in its own log, which goes with it.
+#[test]
+fn commits_left_by_a_reset_are_saved_once_the_branch_goes_too() {
+    isolated(|fixture| {
+        for delete_branch in [false, true] {
+            let left = commit(&fixture, "left behind");
+            git(&fixture.worktree, &["reset", "-q", "--hard", "main"]);
+            let mut confirmed = fixture.confirm(&fixture.review());
+            confirmed.delete_branch = delete_branch;
+            let deleted = fixture.deleted(&confirmed);
+            assert_eq!(deleted.branch_error, None);
+            assert_eq!(deleted.snapshot.is_some(), delete_branch);
+            if delete_branch {
+                forget(&fixture);
+            } else {
+                git(
+                    &fixture.root,
+                    &["worktree", "add", "-q", ".worktrees/feature", "feature"],
+                );
+            }
+            git(&fixture.root, &["cat-file", "-e", &left]);
+        }
+    });
+}
+
+#[test]
+fn commits_a_missing_worktree_moved_away_from_are_saved() {
+    isolated(|fixture| {
+        git(&fixture.worktree, &["checkout", "-q", "--detach"]);
+        let left = commit(&fixture, "left behind");
+        git(&fixture.worktree, &["checkout", "-q", "feature"]);
+        std::fs::remove_dir_all(&fixture.worktree).unwrap();
+
+        let deleted = fixture.deleted(&fixture.confirm(&fixture.review()));
+        assert!(!fixture.registered());
+        forget(&fixture);
+        let refname = deleted.snapshot.unwrap().refname;
+        let kept = git(&fixture.root, &["rev-parse", &format!("{refname}^2^@")]);
+        assert!(kept.lines().any(|commit| commit == left), "{kept}");
+        assert_eq!(
+            git(&fixture.root, &["diff", "--stat", "feature", &refname]),
+            ""
+        );
+    });
+}
+
+#[test]
+fn a_log_that_cannot_be_read_keeps_the_worktree() {
+    isolated(|fixture| {
+        let admin = git(&fixture.worktree, &["rev-parse", "--absolute-git-dir"]);
+        std::fs::write(Path::new(&admin).join("logs/HEAD"), "damaged\n").unwrap();
+        let error = fixture
+            .delete(&fixture.confirm(&fixture.review()))
+            .unwrap_err();
+        assert!(error.contains("Nothing was deleted"), "{error}");
+        assert!(fixture.worktree.exists() && fixture.registered());
+    });
+}
+
 #[test]
 fn a_file_written_after_the_review_asks_again_and_closes_nothing() {
     isolated(|fixture| {

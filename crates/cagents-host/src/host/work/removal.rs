@@ -126,12 +126,21 @@ impl Handle {
                 // and holds off a daemon upgrade or shutdown until it is over.
                 reservation.read_undisturbed(|| {
                     checked = Ok(survey(&request.path)?);
-                    let save = keep == Keep::Snapshot;
-                    confirm_content(request, &removal.token, save, &mut snapshot, cancellation)
-                        .map_err(|error| match error {
-                            ContentError::Changed => CHANGED.into(),
-                            error => error.to_string(),
-                        })
+                    confirm_content(
+                        request,
+                        &removal.token,
+                        keep,
+                        !removal.delete_branch,
+                        &mut snapshot,
+                        cancellation,
+                    )
+                    .map_err(|error| match error {
+                        ContentError::Changed => CHANGED.into(),
+                        ContentError::Abandoned(_) if matches!(care, Care::Accepted) => {
+                            format!("{error}. --discard removes the worktree without them")
+                        }
+                        error => error.to_string(),
+                    })
                 })?;
                 // From here it goes on to the end, so this is the last moment
                 // to stop it.
@@ -306,24 +315,46 @@ impl Handle {
 }
 
 /// Confirms under the removal's locks that the worktree still matches
-/// `token`, saving its unsaved content in `taken` as it does when `save` asks,
+/// `token`, saving its unsaved content in `taken` as it does when `keep` asks,
 /// unless this removal already has: a snapshot holds what `token` binds.
+/// Commits only the worktree's own log still reaches are saved too, unless
+/// they are to be discarded, since no plan names them.
 fn confirm_content(
     request: &worktree_content::Request,
     token: &str,
-    save: bool,
+    keep: Keep,
+    branch_stays: bool,
     taken: &mut Option<worktree_content::Snapshot>,
     cancellation: &CancellationToken,
 ) -> Result<(), ContentError> {
-    if save && taken.is_none() {
-        *taken = Some(analysis::snapshot(request, token, cancellation)?);
-        return Ok(());
+    if taken.is_none() && keep != Keep::Discard {
+        let abandoned = abandoned_in(&request.path, branch_stays, cancellation)?;
+        if keep == Keep::Snapshot || !abandoned.is_empty() {
+            *taken = Some(analysis::snapshot(
+                request,
+                token,
+                &abandoned,
+                cancellation,
+            )?);
+            return Ok(());
+        }
     }
     let inspection = analysis::inspect_again(request, taken.as_ref(), cancellation)?;
     if inspection.token.as_deref() != Some(token) {
         return Err(ContentError::Changed);
     }
     Ok(())
+}
+
+/// [`analysis::abandoned`] for the worktree at `path`.
+fn abandoned_in(
+    path: &Path,
+    branch_stays: bool,
+    cancellation: &CancellationToken,
+) -> Result<Vec<String>, ContentError> {
+    let git = crate::project_location::git_directories(path)
+        .ok_or_else(|| ContentError::Abandoned("its Git directory can't be read".into()))?;
+    analysis::abandoned(path, &git.common, &git.private, branch_stays, cancellation)
 }
 
 fn compact_removed_view(host: &SharedHost, repository: &Path, path: &Path) -> Result<(), String> {

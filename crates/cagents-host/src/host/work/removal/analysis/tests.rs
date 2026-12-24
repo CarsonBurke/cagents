@@ -703,7 +703,13 @@ fn a_removals_own_snapshot_holds_nothing_for_it() {
     let request = fixture.request();
     let cancellation = CancellationToken::new();
     let first = fixture.inspect();
-    let taken = snapshot(&request, first.token.as_deref().unwrap(), &cancellation).unwrap();
+    let taken = snapshot(
+        &request,
+        first.token.as_deref().unwrap(),
+        &[],
+        &cancellation,
+    )
+    .unwrap();
 
     let again = inspect_again(&request, Some(&taken), &cancellation).unwrap();
     assert_eq!((again.verdict, again.token), (first.verdict, first.token));
@@ -949,13 +955,14 @@ fn a_snapshot_restores_index_worktree_and_untracked_files() {
     assert_eq!(inspection.verdict, UNSAVED);
     let cancellation = CancellationToken::new();
     assert!(matches!(
-        snapshot(&request, "stale", &cancellation),
+        snapshot(&request, "stale", &[], &cancellation),
         Err(ContentError::Changed)
     ));
 
     let saved = snapshot(
         &request,
         inspection.token.as_deref().unwrap(),
+        &[],
         &cancellation,
     )
     .unwrap();
@@ -1008,6 +1015,48 @@ fn a_snapshot_restores_index_worktree_and_untracked_files() {
     );
 }
 
+/// What a branch moved away from stays in its own log, until it goes too.
+#[test]
+fn only_the_last_commits_that_nothing_else_reaches_are_abandoned() {
+    let fixture = Fixture::new();
+    let abandoned = |stays| {
+        let common = fixture.repository.join(".git");
+        let cancellation = CancellationToken::new();
+        let admin = fixture.admin();
+        let found = abandoned(&fixture.worktree, &common, &admin, stays, &cancellation);
+        found.map_err(|error| error.to_string())
+    };
+    let empty = |message: &str| {
+        let arguments = ["commit", "-q", "--allow-empty", "-m", message];
+        git(&fixture.worktree, &arguments);
+        fixture.head()
+    };
+    assert_eq!(abandoned(false), Ok(Vec::new()));
+
+    empty("one");
+    let two = empty("two");
+    git(&fixture.worktree, &["reset", "-q", "--hard", "main"]);
+    assert_eq!(abandoned(true), Ok(Vec::new()));
+    assert_eq!(abandoned(false), Ok(vec![two]));
+
+    git(&fixture.worktree, &["checkout", "-q", "--detach"]);
+    let detached = empty("detached");
+    // HEAD's own commits are for the inspection to judge.
+    assert!(!abandoned(true).unwrap().contains(&detached));
+    git(&fixture.worktree, &["checkout", "-q", "feature"]);
+    assert_eq!(abandoned(true), Ok(vec![detached.clone()]));
+    let kept = format!("{SNAPSHOT_REFS}1-abc");
+    git(&fixture.worktree, &["update-ref", &kept, &detached]);
+    assert_eq!(abandoned(true), Ok(Vec::new()));
+
+    let log = fixture.admin().join("logs/HEAD");
+    std::fs::write(&log, "damaged\n").unwrap();
+    let error = abandoned(true).unwrap_err();
+    assert!(error.contains("can't be kept"), "{error}");
+    std::fs::remove_file(&log).unwrap();
+    assert_eq!(abandoned(true), Ok(Vec::new()));
+}
+
 #[test]
 fn a_snapshot_of_a_blocked_worktree_is_refused() {
     let fixture = Fixture::new();
@@ -1017,7 +1066,7 @@ fn a_snapshot_of_a_blocked_worktree_is_refused() {
     );
 
     assert!(matches!(
-        snapshot(&fixture.request(), "any", &CancellationToken::new()),
+        snapshot(&fixture.request(), "any", &[], &CancellationToken::new()),
         Err(ContentError::Blocked(Blocker::WorktreeRefs(_)))
     ));
 }

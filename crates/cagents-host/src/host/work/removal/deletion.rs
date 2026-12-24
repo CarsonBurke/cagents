@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::{CancellationToken, ContentError, analysis, branch};
+use super::{CancellationToken, ContentError, abandoned_in, analysis, branch};
 use crate::{
     host::{
         client::{close_worktree_sessions, worktree_sessions},
@@ -140,12 +140,12 @@ fn judged_against(
 }
 
 /// Refuses to retire the record of a missing worktree while the record holds
-/// work of its own.
+/// work of its own. Returns the repository's Git directory and the worktree's.
 fn refuse_losing_record(
     repository: &Path,
     path: &Path,
     cancellation: &CancellationToken,
-) -> Result<(), String> {
+) -> Result<(PathBuf, PathBuf), String> {
     use crate::process::ProcessExecutor;
     let command = branch::git_read_command(repository)
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
@@ -158,7 +158,7 @@ fn refuse_losing_record(
     let admin = crate::workspace_model::registered_linked_worktree(common, path)
         .ok_or("Git's record of this worktree could not be read. Nothing was deleted.")?;
     match analysis::record_loss(&admin, cancellation).map_err(|error| error.to_string())? {
-        None => Ok(()),
+        None => Ok((common.to_owned(), admin)),
         Some(work) => Err(format!(
             "This worktree's folder is gone, but Git still keeps {work} for it. If the folder \
              moved, run git worktree repair in it. To discard {work}, run git worktree remove \
@@ -389,8 +389,27 @@ pub(in crate::host) fn delete(
         || {
             reservation.read_undisturbed_beside(&windows, || {
                 checked = Ok(survey(&folder)?);
-                let inspection = analysis::inspect_again(&request, snapshot.as_ref(), cancellation)
-                    .map_err(|error| error.to_string())?;
+                // One already taken holds these too.
+                let abandoned = match snapshot {
+                    Some(_) => Vec::new(),
+                    None => abandoned_in(&folder, !confirmed.delete_branch, cancellation).map_err(
+                        |error| {
+                            format!(
+                                "{error}. Nothing was deleted. In a terminal, cagents work rm \
+                                 --discard removes the worktree without them."
+                            )
+                        },
+                    )?,
+                };
+                // They need a snapshot whatever else is there, so reading the
+                // worktree once is enough.
+                let (inspection, content) = if abandoned.is_empty() {
+                    analysis::inspect_again(&request, snapshot.as_ref(), cancellation)
+                        .map(|inspection| (inspection, None))
+                } else {
+                    analysis::inspect_to_store(&request, cancellation)
+                }
+                .map_err(|error| error.to_string())?;
                 if inspection.token.as_deref() != Some(confirmed.token.as_str()) {
                     content_changed = true;
                     return Err(CONTENT_CHANGED.into());
@@ -399,17 +418,17 @@ pub(in crate::host) fn delete(
                     return Err(UNCONFIRMED_LOSS.into());
                 }
                 // One already taken holds this same content.
-                if let Verdict::Unsaved { .. } = inspection.verdict
-                    && snapshot.is_none()
-                {
-                    snapshot = Some(
-                        analysis::snapshot(&request, &confirmed.token, cancellation).map_err(
-                            |error| {
-                                content_changed = matches!(error, ContentError::Changed);
-                                format!("Its unsaved work couldn't be saved first: {error}")
-                            },
-                        )?,
-                    );
+                let saved = match content {
+                    Some(content) => Some(content.store(inspection.branch.as_deref(), &abandoned)),
+                    None => (snapshot.is_none()
+                        && matches!(inspection.verdict, Verdict::Unsaved { .. }))
+                    .then(|| analysis::snapshot(&request, &confirmed.token, &[], cancellation)),
+                };
+                if let Some(saved) = saved {
+                    snapshot = Some(saved.map_err(|error| {
+                        content_changed = matches!(error, ContentError::Changed);
+                        format!("Its unsaved work couldn't be saved first: {error}")
+                    })?);
                 }
                 landed = inspection.verdict == Verdict::Landed;
                 head = inspection.head;
@@ -515,10 +534,16 @@ fn delete_missing(
         };
     }
     // The sessions had until now to stage something in Git's record.
-    refuse_losing_record(repository, path, cancellation)?;
+    let (common, admin) = refuse_losing_record(repository, path, cancellation)?;
     if !still_missing() {
         return Ok(changed(WORKTREE_CHANGED));
     }
+    let snapshot =
+        keep_abandoned(repository, &common, &admin, record, cancellation).map_err(|error| {
+            format!(
+                "{error}. Nothing was deleted. To discard them, run git worktree remove --force."
+            )
+        })?;
     // Without `--force`, Git keeps a folder that comes back with changes
     // or untracked files.
     let command = branch::git_command(repository)
@@ -533,18 +558,55 @@ fn delete_missing(
             .list_worktrees(repository, cancellation)
             .map_err(|_| error.reported_detail())?;
         if records.iter().any(|record| record.path == path) {
-            return Err(error.reported_detail());
+            let error = error.reported_detail();
+            return Err(match &snapshot {
+                Some(snapshot) => format!(
+                    "{}. Commits it had moved away from are also saved in {}",
+                    error.trim_end_matches('.'),
+                    snapshot.refname
+                ),
+                None => error,
+            });
         }
     }
     settle(host, repository, path);
     Ok(Reply::Deleted(Box::new(Deleted {
         worktree: None,
-        snapshot: None,
+        snapshot,
         deleted_branch: None,
         branch_error: confirmed
             .delete_branch
             .then(|| "its folder was gone, so its commits weren't checked".into()),
     })))
+}
+
+/// Saves the commits that only the log of a missing worktree still reaches, if
+/// there are any. Its branch always stays.
+fn keep_abandoned(
+    repository: &Path,
+    common: &Path,
+    admin: &Path,
+    record: &WorktreeRecord,
+    cancellation: &CancellationToken,
+) -> Result<Option<worktree_content::Snapshot>, ContentError> {
+    let abandoned = analysis::abandoned(repository, common, admin, true, cancellation)?;
+    if abandoned.is_empty() {
+        return Ok(None);
+    }
+    let head = record
+        .head_oid
+        .as_deref()
+        .ok_or_else(|| ContentError::Abandoned("its branch has no commits".into()))?;
+    analysis::snapshot_missing(
+        repository,
+        common,
+        &record.path,
+        head,
+        short_branch(record),
+        &abandoned,
+        cancellation,
+    )
+    .map(Some)
 }
 
 /// Tells the rest of the daemon that the worktree is gone.
