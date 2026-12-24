@@ -386,7 +386,6 @@ fn a_github_refusal_stands_until_github_answers_again() {
             CancellationToken::new(),
             true,
             Some(ProjectKind::Folder),
-            |_| None,
         )
         .unwrap();
         let missing = GitHubAvailability::MissingCli.refusal();
