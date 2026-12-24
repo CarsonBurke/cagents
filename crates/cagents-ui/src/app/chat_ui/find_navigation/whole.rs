@@ -184,6 +184,8 @@ pub(in crate::app::chat_ui) struct Whole {
     /// the match they have stepped to since. `None` inside where the screen
     /// told nothing.
     origin: Option<Option<(u64, u64)>>,
+    /// Where the reader was before the search first moved them.
+    left: Option<u64>,
     /// Where the window is brought for a match outside it, and how often it
     /// has been asked for.
     arriving: Option<(u64, u8)>,
@@ -226,6 +228,7 @@ impl Whole {
         *self = Self {
             want: Some(Want::First),
             origin: self.origin,
+            left: self.left,
             known: self.known.take(),
             asked: self.asked,
             said_only: self.said_only,
@@ -395,6 +398,7 @@ impl Whole {
         *self = Self {
             want: self.want,
             origin: self.origin,
+            left: self.left,
             known: self.known.take(),
             asked: self.asked,
             current: current.as_ref().map(|(at, _)| *at),
@@ -428,6 +432,7 @@ impl Whole {
         *self = Self {
             want: self.want.filter(|_| again.current.is_none()),
             origin: self.origin,
+            left: self.left,
             asked: self.asked,
             again: Some(again),
             last,
@@ -463,8 +468,12 @@ impl Whole {
         }
         self.again = None;
     }
+    /// Forgets the matches. Where a reader it moved was is still kept up to
+    /// date, until [`Self::leave`] forgets that as well.
     pub(in crate::app::chat_ui) fn clear(&mut self) {
         *self = Self {
+            left: self.left,
+            known: self.known.take().filter(|_| self.left.is_some()),
             asked: self.asked,
             listing: self.listing + 1,
             ..Self::default()
@@ -479,6 +488,14 @@ impl Whole {
         if let Some(again) = &mut self.again {
             again.want = None;
         }
+    }
+    /// Takes the place of the item the reader was at before the search first
+    /// moved them.
+    pub(super) fn leave(&mut self, at: Option<u64>) {
+        self.left = at;
+    }
+    pub(super) fn left(&self) -> Option<u64> {
+        self.left
     }
     pub(super) fn needs_origin(&self) -> bool {
         self.origin.is_none()
@@ -616,6 +633,11 @@ impl Whole {
     pub(super) fn known(&self) -> Option<&str> {
         self.known.as_ref().map(|(item, _)| item.as_str())
     }
+    /// That item and its place, by which other places can be told once more
+    /// messages arrive before them.
+    pub(super) fn known_place(&self) -> Option<&(String, u64)> {
+        self.known.as_ref()
+    }
     /// Takes the first item that has one of `places`, the window's, as known,
     /// and says how far those are behind.
     pub(super) fn know(&mut self, places: &HashMap<String, u64>) -> u64 {
@@ -646,6 +668,7 @@ impl Whole {
         }
         self.current = self.current.map(move_);
         self.top = self.top.map(move_);
+        self.left = self.left.map(move_);
         // What was asked for before is not where the match is now.
         self.arriving = self.arriving.map(|(at, _)| (move_(at), 0));
         self.searched = self.searched.map(move_);

@@ -4941,6 +4941,7 @@ fn a_reader_brought_back_sees_the_rows_they_saw() {
         id: "b".into(),
         index: 7,
         at: -100.0,
+        known: None,
     });
     let away = rows(&[("x", 0.0, 2_000.0), ("y", 2_000.0, 2_000.0)]);
     settle(&memory, &away, Some(500.0), None);

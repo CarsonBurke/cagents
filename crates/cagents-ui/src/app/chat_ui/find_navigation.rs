@@ -592,7 +592,15 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
-        let left = runtime.find_navigation.left.take();
+        let mut left = runtime.find_navigation.left.take();
+        // More may have arrived before it since.
+        if let Some(item) = left.as_mut().and_then(|left| left.item.as_mut()) {
+            let (_, places) = find_places(runtime);
+            let whole = &mut runtime.find_navigation.whole;
+            whole.know(&places);
+            item.index = whole.left().unwrap_or(item.index);
+            item.known = whole.known_place().cloned();
+        }
         runtime.close_find();
         let Some(left) =
             left.filter(|left| left.subagent() == runtime.selected_subagent.as_deref())
@@ -1676,9 +1684,10 @@ impl Runtime {
     pub(super) fn close_find(&mut self) {
         self.find_navigation.cancel_all();
         self.cancel_find_jump();
+        self.find_navigation.left = None;
+        self.find_navigation.whole.leave(None);
         self.find_navigation.whole.clear();
         self.mark_ticks();
-        self.find_navigation.left = None;
         self.find_navigation.list = List::Away;
         self.find_navigation.covers = 0;
         self.restore_find_disclosures();
@@ -1696,22 +1705,35 @@ impl Runtime {
             return;
         }
         let mut left = self.scroll_memory.reading(context);
+        let mut place = None;
         if let Some(left) = &mut left
             && context.is_none()
             && !left.at_end
         {
             let (_, places) = find_places(self);
+            let behind = self.find_navigation.whole.align(&places);
             let item = left.rows().find_map(|(row, at)| {
                 let id = canonical(row);
                 Some(scroll::ReadItem {
                     id: id.to_owned(),
-                    index: *places.get(id)?,
+                    index: *places.get(id)? + behind,
                     at,
+                    known: None,
                 })
             });
+            place = item.as_ref().map(|item| item.index);
             left.item = item;
         }
         self.find_navigation.left = left;
+        self.find_navigation.whole.leave(place);
+    }
+    /// The place a reader who closed Find is on the way back to, with what
+    /// has arrived before it since, and how far below the top it was.
+    pub(super) fn find_return(&self) -> Option<(u64, f32)> {
+        self.scroll_memory.returning()?;
+        let (_, places) = find_places(self);
+        self.scroll_memory.place_returning(&places);
+        self.scroll_memory.returning()
     }
     /// Leaves the reader where they are, though the window may already be on
     /// its way to a match.

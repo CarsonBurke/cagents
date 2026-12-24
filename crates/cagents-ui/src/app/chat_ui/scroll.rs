@@ -232,6 +232,21 @@ impl Memory {
         let item = anchor.returning.as_ref()?.item.as_ref()?;
         Some((item.index, item.at))
     }
+    /// Moves the item the reader is on the way back to by as many as arrived
+    /// before it, which the loaded items' `places` tell.
+    pub(super) fn place_returning(&self, places: &HashMap<String, u64>) {
+        let mut anchor = self.0.borrow_mut();
+        let Some(item) = (anchor.returning.as_mut()).and_then(|reading| reading.item.as_mut())
+        else {
+            return;
+        };
+        if let Some((id, was)) = &mut item.known
+            && let Some(now) = places.get(id)
+        {
+            item.index += now.saturating_sub(*was);
+            *was = (*was).max(*now);
+        }
+    }
     /// Let the main transcript's reader go from `edge`, if they are held
     /// there.
     pub(super) fn release(&self, edge: Edge) {
@@ -1463,6 +1478,9 @@ pub(super) struct ReadItem {
     pub(super) index: u64,
     /// How far below the viewport's top it was.
     pub(super) at: f32,
+    /// An item loaded when `index` was given, and its place then. Earlier
+    /// messages that arrive move both alike.
+    pub(super) known: Option<(String, u64)>,
 }
 impl Reading {
     pub(super) fn subagent(&self) -> Option<&str> {
