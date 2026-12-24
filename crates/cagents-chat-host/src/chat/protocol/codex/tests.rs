@@ -3960,7 +3960,7 @@ fn an_error_s_code_tells_its_kind_where_its_words_do_not() {
         // The words say it better than the code, or it says nothing certain.
         (
             json!("usageLimitExceeded"),
-            "To use Codex with your ChatGPT plan, upgrade to Plus: https://chatgpt.com/explore/plus.",
+            "To use Codex with your ChatGPT plan, upgrade to Plus: https://example.com/plus.",
             None,
         ),
         (
