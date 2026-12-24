@@ -2692,6 +2692,8 @@ fn push_validates_the_remote_branch_name_with_git() {
             OsString::from("--no-optional-locks"),
             OsString::from("-c"),
             OsString::from("diff.autoRefreshIndex=false"),
+            OsString::from("-c"),
+            OsString::from("safe.bareRepository=explicit"),
             OsString::from("check-ref-format"),
             OsString::from("refs/heads/feature"),
         ]
@@ -2926,6 +2928,8 @@ fn an_uncertain_push_whose_remote_matches_is_reconciled_as_pushed() {
             OsString::from("--no-optional-locks"),
             OsString::from("-c"),
             OsString::from("diff.autoRefreshIndex=false"),
+            OsString::from("-c"),
+            OsString::from("safe.bareRepository=explicit"),
             OsString::from("ls-remote"),
             OsString::from("--refs"),
             OsString::from("--exit-code"),
@@ -3815,6 +3819,8 @@ fn a_head_to_index_diff_uses_the_rename_source_for_the_old_side() {
             OsString::from("--no-optional-locks"),
             OsString::from("-c"),
             OsString::from("diff.autoRefreshIndex=false"),
+            OsString::from("-c"),
+            OsString::from("safe.bareRepository=explicit"),
             OsString::from("ls-tree"),
             OsString::from("-z"),
             OsString::from(oid(9).as_str()),
@@ -4413,4 +4419,217 @@ fn a_cancelled_git_command_is_not_logged_as_a_failure() {
     });
 
     assert!(logs.is_empty(), "{logs}");
+}
+
+/// Runs Git and keeps the global options of each command, up to its
+/// subcommand.
+#[derive(Default)]
+struct GlobalOptions(Mutex<Vec<Vec<String>>>);
+
+impl ProcessExecutor for GlobalOptions {
+    fn execute(
+        &self,
+        command: &CommandSpec,
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, ProcessFailure> {
+        self.0.lock().unwrap().push(global_options(command));
+        super::test_fixture::git::IsolatedExecutor.execute(command, cancellation)
+    }
+}
+
+fn global_options(command: &CommandSpec) -> Vec<String> {
+    let mut options = Vec::new();
+    let mut arguments = command
+        .arguments
+        .iter()
+        .map(|argument| argument.to_string_lossy());
+    while let Some(option) = arguments
+        .next()
+        .filter(|argument| argument.starts_with('-'))
+    {
+        let value = matches!(&*option, "-c" | "-C").then(|| arguments.next().unwrap());
+        options.push(value.unwrap_or(option).into_owned());
+    }
+    options
+}
+
+/// The value Git uses for `setting`: the last one given.
+fn effective<'a>(options: &'a [String], setting: &str) -> Option<&'a str> {
+    options
+        .iter()
+        .rev()
+        .find_map(|option| option.strip_prefix(setting)?.strip_prefix('='))
+}
+
+#[test]
+fn reads_carry_the_conservative_settings_and_changes_keep_their_own() {
+    let service = fake_service(vec![exit(0, b"")]);
+    let worktree = Path::new("/repo");
+    assert!(
+        !service
+            .has_staged_changes(worktree, &CancellationToken::new())
+            .unwrap()
+    );
+    let staged = service.executor.commands.lock().unwrap().pop().unwrap();
+    let (old, new) = (oid(1), oid(2));
+    let diffs = [
+        staged,
+        service.numstat_command(worktree, false),
+        service.numstat_command(worktree, true),
+        service.range_diff_command(worktree, Some(&old), &new, "--numstat"),
+        service.range_diff_command(worktree, None, &new, "--name-status"),
+    ];
+    for diff in &diffs {
+        for flag in git_read::PLAIN_DIFF {
+            assert!(
+                diff.arguments.contains(&OsString::from(flag)),
+                "{:?}",
+                diff.arguments
+            );
+        }
+    }
+    let mut reads = service.discovery_commands(worktree);
+    reads.extend(diffs);
+    reads.extend([
+        service.worktree_root_command(worktree),
+        service.worktree_list_command(worktree),
+        service.status_command(worktree),
+        service.working_files_command(worktree),
+        service.remotes_command(worktree),
+        service.refs_command(worktree),
+        service.check_ref_format_command(worktree, "main"),
+        service.git_literal_read(worktree, ["show", "HEAD:file"]),
+        service.git_read_anywhere(worktree, ["ls-files"]),
+    ]);
+    for read in reads {
+        let options = global_options(&read);
+        assert_eq!(
+            effective(&options, "safe.bareRepository"),
+            Some("explicit"),
+            "{options:?}"
+        );
+        assert_eq!(
+            effective(&options, "core.fsmonitor"),
+            Some("false"),
+            "{options:?}"
+        );
+        assert!(
+            options.iter().any(|option| option == "--no-optional-locks"),
+            "{options:?}"
+        );
+    }
+
+    for change in [
+        service.git_mutation(worktree, ["commit"]),
+        service.git_literal_mutation(worktree, ["add", "file"]),
+    ] {
+        let options = global_options(&change);
+        assert_eq!(
+            effective(&options, "safe.bareRepository"),
+            None,
+            "{options:?}"
+        );
+        assert_eq!(
+            effective(&options, "core.fsmonitor"),
+            Some("false"),
+            "{options:?}"
+        );
+    }
+}
+
+#[test]
+fn a_bare_project_with_worktrees_reads_as_it_was_opened() {
+    use super::test_fixture::git::{git, git_output};
+    let directory = crate::test_fixture::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    git(&root, &["init", "-b", "main", "source"]);
+    let source = root.join("source");
+    fs::write(source.join("file"), "one\n").unwrap();
+    git(&source, &["add", "file"]);
+    git(&source, &["commit", "-m", "initial"]);
+    git(&root, &["clone", "--bare", "source", "project.git"]);
+    let project = root.join("project.git");
+    git(&project, &["worktree", "add", "-b", "topic", "../topic"]);
+    let topic = root.join("topic");
+    fs::create_dir(topic.join("folder")).unwrap();
+    fs::write(topic.join("file"), "one\ntwo\n").unwrap();
+    fs::write(topic.join("folder/new"), "new\n").unwrap();
+
+    let service = RepositoryService::new("git", Arc::new(GlobalOptions::default()));
+    let cancellation = CancellationToken::new();
+    let opened = service.discover(&project, &cancellation).unwrap();
+    assert!(opened.is_bare);
+    assert_eq!(opened.common_dir, project);
+    let checkout = service.discover(&topic, &cancellation).unwrap();
+    assert_eq!(checkout.id, opened.id);
+    assert_eq!(checkout.common_dir, project);
+    assert_eq!(checkout.worktree_root.as_deref(), Some(topic.as_path()));
+    assert_eq!(
+        service
+            .list_worktrees(&project, &cancellation)
+            .unwrap()
+            .into_iter()
+            .map(|worktree| worktree.path)
+            .collect::<Vec<_>>(),
+        [project.clone(), topic.clone()]
+    );
+    let refs = service
+        .run_checked(&service.refs_command(&project), &cancellation)
+        .unwrap();
+    assert!(String::from_utf8_lossy(&refs.stdout).contains("refs/heads/topic"));
+    let numstat = service
+        .run_checked(&service.numstat_command(&topic, false), &cancellation)
+        .unwrap();
+    assert_eq!(numstat.stdout, b"1\t0\tfile\0");
+    let status = service
+        .run_checked(&service.status_command(&topic), &cancellation)
+        .unwrap();
+    assert!(String::from_utf8_lossy(&status.stdout).contains("folder/new"));
+    assert_eq!(
+        git_output(&topic, &["rev-parse", "HEAD"]),
+        git_output(&source, &["rev-parse", "HEAD"])
+    );
+
+    // Only the project itself, which the person named, is accepted bare.
+    for options in service.executor.0.lock().unwrap().iter() {
+        let expected = if options.iter().any(|option| Path::new(option) == topic) {
+            "explicit"
+        } else {
+            "all"
+        };
+        assert_eq!(
+            effective(options, "safe.bareRepository"),
+            Some(expected),
+            "{options:?}"
+        );
+    }
+}
+
+#[test]
+fn an_opened_file_belongs_to_its_checkout_but_not_to_a_bare_repository() {
+    use super::test_fixture::git::{git, service};
+    let directory = crate::test_fixture::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    git(&root, &["init", "-b", "main", "checkout"]);
+    let checkout = root.join("checkout");
+    git(&checkout, &["commit", "--allow-empty", "-m", "initial"]);
+    git(&checkout, &["worktree", "add", "-b", "linked", "../linked"]);
+    git(&checkout, &["init", "--bare", "-b", "main", "stored.git"]);
+    let (linked, stored) = (root.join("linked"), checkout.join("stored.git"));
+    fs::create_dir(linked.join("folder")).unwrap();
+
+    let service = service();
+    let cancellation = CancellationToken::new();
+    let root_of = |folder: &Path| {
+        service
+            .discover_file_worktree_root(folder, &cancellation)
+            .ok()
+            .flatten()
+    };
+    assert_eq!(root_of(&checkout), Some(checkout.clone()));
+    assert_eq!(root_of(&linked.join("folder")), Some(linked));
+    assert_eq!(root_of(&checkout.join(".git")), Some(checkout.clone()));
+    assert_eq!(root_of(&stored), None);
+    // Opened itself, it is still a project.
+    assert!(service.discover(&stored, &cancellation).unwrap().is_bare);
 }

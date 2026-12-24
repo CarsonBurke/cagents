@@ -149,6 +149,7 @@ impl Worker {
         if config.adoption.is_none() {
             apply_commit_credit(&mut command, &execution, crate::agent::coauthor::enabled);
             apply_subagent_cache(&mut command, &execution);
+            create_default_codex_home(&command, &execution);
         }
         for name in [
             reports::REPORTER_ENV,
