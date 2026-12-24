@@ -28,6 +28,7 @@ use cagents::{
 };
 
 mod census;
+mod configuration;
 mod index;
 mod link_probe;
 
@@ -36,6 +37,7 @@ use census::{
     WorktreeMetadata, directory_identity,
 };
 pub use census::{Interest, StatusRead, Worktree, checkout_removed};
+use configuration::{Moved, Settings};
 #[cfg(test)]
 use link_probe::{
     FIRST_LINK_CHECK, LINK_PROBE_TIMEOUT, LinkProbe, LinkProbeUnavailable, MAX_LINK_CHECK_INTERVAL,
@@ -498,7 +500,9 @@ impl Project {
             .collect()
     }
 
-    fn change(&self, event: &Event) -> Option<Change> {
+    /// What `event` changed. `moved` compares the shared configuration with
+    /// what it last held; it is asked only about an event that touched it.
+    fn changed_by(&self, event: &Event, mut moved: impl FnMut() -> Moved) -> Option<Change> {
         if matches!(event.kind, EventKind::Access(_)) {
             return None;
         }
@@ -543,12 +547,32 @@ impl Project {
             }) {
                 change.references = true;
                 if common == Some(Path::new("config")) {
-                    change.configuration = true;
-                    // Shared settings such as core.fileMode can change status
-                    // in every checkout without touching its HEAD or index.
-                    change
-                        .worktrees
-                        .extend(self.worktrees.iter().map(|tree| tree.id));
+                    match moved() {
+                        // Shared settings such as core.fileMode can change
+                        // status in every checkout without touching its HEAD
+                        // or index.
+                        Moved::Shared => {
+                            change.configuration = true;
+                            change
+                                .worktrees
+                                .extend(self.worktrees.iter().map(|tree| tree.id));
+                        }
+                        // Every branch created or pushed with an upstream
+                        // rewrites the file, but its settings say only what
+                        // that branch is compared with.
+                        Moved::Branches(branches) if !branches.is_empty() => {
+                            change.worktrees.extend(
+                                self.worktrees
+                                    .iter()
+                                    .filter(|tree| {
+                                        configuration::checked_out(&tree.git_dir)
+                                            .is_none_or(|branch| branches.contains(&branch))
+                                    })
+                                    .map(|tree| tree.id),
+                            );
+                        }
+                        Moved::Branches(_) => {}
+                    }
                 }
                 change.membership |= common == Some(Path::new("refs"));
                 continue;
@@ -682,9 +706,10 @@ pub struct Change {
     /// worktree's comparison may have moved, but its status only where its
     /// own `HEAD` did, which a consumer can tell from the refs.
     pub references: bool,
-    /// The shared configuration changed, so what a branch resolves to
-    /// through it — its remote and that remote's URLs — may have moved even
-    /// where no ref did.
+    /// The shared configuration changed beyond single branches' settings, so
+    /// what any branch resolves to through it — its remote's URLs, say — may
+    /// have moved even where no ref did. Where only a branch's own settings
+    /// changed, the worktrees it is checked out in are named instead.
     pub configuration: bool,
     /// Metadata events may have been lost. Compare the index and configuration
     /// with the last status read as well as the freshly listed branches and heads.
@@ -778,6 +803,8 @@ struct Pending {
     roots: BTreeMap<PathBuf, BTreeSet<ProjectId>>,
     watched_files: BTreeMap<ProjectId, BTreeSet<WorktreeId>>,
     changes: BTreeMap<ProjectId, Change>,
+    /// Each project's shared configuration as its last event left it.
+    settings: BTreeMap<ProjectId, Settings>,
     faulted: bool,
     // Only desired recursive roots are retained, never an unbounded list of
     // failed descendants. A quota error no recursive root accounts for leaves
@@ -881,6 +908,7 @@ impl Pending {
         roots: OwnersByPath,
     ) -> (BTreeMap<ProjectId, Arc<Project>>, OwnersByPath) {
         self.changes.retain(|id, _| projects.contains_key(id));
+        self.settings.retain(|id, _| projects.contains_key(id));
         self.watched_files.retain(|id, _| projects.contains_key(id));
         (
             std::mem::replace(&mut self.projects, projects),
@@ -967,8 +995,13 @@ impl Pending {
             let change = if let Ok(event) = &event
                 && !event.need_rescan()
             {
-                project.change(event)
+                project.changed_by(event, || {
+                    Settings::moved(&project.common_dir, self.settings.entry(id))
+                })
             } else {
+                // Writes it doesn't know of may lie between what the
+                // configuration was and what the next event finds.
+                self.settings.remove(&id);
                 let mut change =
                     Change::recovering(self.watched_files.get(&id).cloned().unwrap_or_default());
                 if let Err(error) = &event {

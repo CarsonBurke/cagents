@@ -28,7 +28,7 @@ Existing system and linked homes are left unchanged.
 cagents account list
 cagents account info --json
 cagents account info --provider codex --json
-cagents account info --account codex/system --refresh --json
+cagents account info codex/system --refresh --json
 ```
 
 `account list` gives one row per account with its plan, what is left of the
@@ -137,13 +137,15 @@ reaching a limit. A reset with no recognized limits reads "can't be used from
 cagents".
 If cagents couldn't read a reset, it reads "couldn't be checked", with the
 reason. It may still be usable: select **Check again** in the app, or run
-`cagents account info --account ACCOUNT --refresh`. cagents checks again
+`cagents account info ACCOUNT --refresh`. cagents checks again
 before spending and never spends a reset it couldn't read.
 Spending a reset cannot be undone.
 A hosted agent may spend a reset when you ask it to, using the full account
 ID and `--yes`. It must select the scope if the available grants differ. The
 daemon records the authenticated agent lineage and, when local, its session
-with the reset attempt. Account linking, default changes, and removal require
+with the reset attempt. A provider can take a few minutes to show a refill it
+has confirmed; the result then says so, with the command that reads the account
+again. Account linking, default changes, and removal require
 your own system terminal.
 
 Each attempt has an idempotency key. If the result is uncertain, cagents reads

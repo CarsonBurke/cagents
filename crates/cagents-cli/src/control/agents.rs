@@ -91,7 +91,8 @@ fn read(prompt: PromptArgs) -> Result<String, AppError> {
     )
 }
 
-/// Text given as an argument, in a file, or, for a lone `-`, on standard input.
+/// Text given as an argument, in a file, or, for a lone `-` as either, on
+/// standard input.
 pub(super) fn read_text(
     text: Option<String>,
     file: Option<PathBuf>,
@@ -106,6 +107,9 @@ pub(super) fn read_text(
         (Some(text), _) => {
             check_text_length(text.len(), code, limit)?;
             Ok(text)
+        }
+        (None, Some(path)) if standard_input(&path) => {
+            read_bounded_text(io::stdin().lock(), code, limit)
         }
         (None, Some(path)) => {
             let file = std::fs::File::open(&path)
@@ -894,7 +898,10 @@ fn resolve(summaries: &[Summary], handle: &str) -> Result<Option<Handle>, AppErr
             Ok(_) => Ok(None),
             Err(_) => Err(AppError::new(
                 "handle",
-                format!("No agent or run of yours starts with {handle}; see agent list"),
+                format!(
+                    "No open agent or run of yours is named or starts with {handle}; `{} agent list` lists them",
+                    super::format::program()
+                ),
             )),
         },
         candidates => Err(AppError::new(
@@ -1080,6 +1087,30 @@ impl Session {
                     AppError::new("handle", format!("{handle} is not one of your agents"))
                 }),
         }
+    }
+
+    /// The interrupted run of `agent` that `given`, a run ID or the start of
+    /// one, names. A whole ID is the daemon's to judge: it may name a run
+    /// acknowledged already, whose submission is being retried.
+    fn interrupted_run(&mut self, agent: AgentId, given: &str) -> Result<RunId, AppError> {
+        if let Ok(run) = given.parse() {
+            return Ok(run);
+        }
+        self.summaries()?
+            .iter()
+            .filter(|summary| summary.agent.id == agent)
+            .filter(|summary| summary.state == cagents::agent_execution::State::Interrupted)
+            .map(|summary| summary.run)
+            .find(|run| run.to_string().starts_with(given))
+            .ok_or_else(|| {
+                AppError::new(
+                    "handle",
+                    format!(
+                        "This agent has no interrupted run to acknowledge that starts with {given}; `{} agent list` shows where it stands",
+                        super::format::program()
+                    ),
+                )
+            })
     }
 
     /// Pin the agent's standing run at resolution while continuing to observe
@@ -1276,8 +1307,10 @@ pub(super) fn execute_with_context(
                         AppError::new(
                             "target",
                             format!(
-                                "No open project contains {}; open it in cagents or pass --project",
-                                here.display()
+                                "No open project contains {}. Open it with `{} project open {}`, or pass --project",
+                                here.display(),
+                                super::format::program(),
+                                super::format::shell_word(&here.to_string_lossy())
                             ),
                         )
                     })?;
@@ -1452,6 +1485,9 @@ pub(super) fn execute_with_context(
         } => {
             let prompt = read(prompt)?;
             let agent = session.agent(&agent)?;
+            let acknowledge_interrupted = acknowledge_interrupted
+                .map(|run| session.interrupted_run(agent, &run))
+                .transpose()?;
             // Before the prompt, so it runs under them; a refusal sends
             // nothing.
             let applied = match settings.settings() {
@@ -1945,17 +1981,21 @@ fn limits(
     } else {
         concurrency::load().map_err(unreadable)?
     };
+    let runs = match limits.per_caller {
+        1 => "1 agent run".to_owned(),
+        many => format!("{many} agent runs"),
+    };
     Ok(CommandOutput {
         command: "agent.limits",
         human: if changed {
             format!(
-                "Each chat, terminal or automation may now have {} agent runs at once; all runs together, yours included, may be {}. The background service applies this at its next submission.",
-                limits.per_caller, limits.total
+                "Each chat, terminal or automation may now have {} at once; all runs together, yours included, may be {}. The background service applies this at its next submission.",
+                runs, limits.total
             )
         } else {
             format!(
-                "Each chat, terminal or automation may have {} agent runs at once; all runs together, yours included, may be {} ({}).",
-                limits.per_caller,
+                "Each chat, terminal or automation may have {} at once; all runs together, yours included, may be {} ({}).",
+                runs,
                 limits.total,
                 path.display()
             )
@@ -2067,7 +2107,7 @@ fn limit_message(
         .any(|holder| holder.state == State::Interrupted)
     {
         text.push_str(&format!(
-            " Use `{program} agent close --interrupted` to close your interrupted agents, or inspect a chat and transfer its slot to a new run with `{program} agent send --acknowledge-interrupted`."
+            " Use `{program} agent close --interrupted` to close your interrupted agents, or inspect a chat and transfer its slot to a new run with `{program} agent send AGENT --acknowledge-interrupted RUN PROMPT`."
         ));
     }
     text
@@ -2086,12 +2126,23 @@ fn with_retry_key(mut error: AppError, key: &str) -> AppError {
         with_detail(&mut error, "run", json!(run));
         return error;
     }
-    error.message = format!(
-        "{}; retry with --idempotency-key {key} to avoid starting the work twice",
-        error.message.trim_end_matches('.')
-    );
+    if !refused(&error) {
+        error.message = format!(
+            "{}; retry with --idempotency-key {key} to avoid starting the work twice",
+            error.message.trim_end_matches('.')
+        );
+    }
     with_detail(&mut error, "idempotency_key", json!(key));
     error
+}
+
+/// Whether the daemon judged the request and turned it down, as for a name in
+/// use or a closed agent. One it had accepted, whose run still waits, says so.
+fn refused(error: &AppError) -> bool {
+    let detail = |name| error.details.as_ref().and_then(|details| details.get(name));
+    detail("code") == Some(&json!(ProtocolErrorCode::InvalidRequest))
+        && detail("retryable") == Some(&json!(false))
+        && !error.message.contains(" has not started: ")
 }
 
 fn with_detail(error: &mut AppError, name: &str, value: Value) {

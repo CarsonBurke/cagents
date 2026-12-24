@@ -100,7 +100,7 @@ pub(super) fn elsewhere(message: &mut String, devices: &[String]) {
         "No recipient matches ",
         "No session or agent matches ",
         cagents::agent_execution::transcript::NO_SESSION,
-        "No agent or run of yours starts with ",
+        "No open agent or run of yours is named or starts with ",
     ];
     let Some(first) = devices.first() else {
         return;

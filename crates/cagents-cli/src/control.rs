@@ -736,8 +736,8 @@ where
     } = &cli.command
     {
         let result = match (command, local) {
-            (AccountCommand::LoginHistory { account }, true) => {
-                accounts::login_history(account.as_ref())
+            (AccountCommand::LoginHistory { named, account }, true) => {
+                accounts::login_history(named.as_ref().or(account.as_ref()).cloned())
             }
             (AccountCommand::LoginHistory { .. }, false) => Err(AppError::new(
                 "login_history_local_only",
@@ -3646,7 +3646,7 @@ fn project_directory(path: Option<PathBuf>) -> Result<PathBuf, AppError> {
     }
     let canonical = from
         .canonicalize()
-        .map_err(|error| AppError::new("repository", error))?;
+        .map_err(|error| AppError::new("repository", format!("{}: {error}", from.display())))?;
     if !canonical.is_dir() {
         return Err(AppError::new(
             "repository",
@@ -3919,12 +3919,23 @@ const LAUNCH_RECIPE_FIELDS: [&str; 4] =
 fn emit_success(json_output: bool, mut output: CommandOutput) {
     if json_output {
         withhold_launch_environments(&mut output.data);
-        println!(
-            "{}",
-            json!({ "ok": true, "command": output.command, "data": output.data })
+        print_line(
+            &json!({ "ok": true, "command": output.command, "data": output.data }).to_string(),
         );
     } else if !output.human.is_empty() {
-        println!("{}", output.human);
+        print_line(&output.human);
+    }
+}
+
+/// Prints a command's result. A reader that has closed the pipe, such as
+/// `head`, has what it wanted; output lost any other way fails the command.
+fn print_line(text: &str) {
+    let mut stdout = io::stdout().lock();
+    if let Err(error) = writeln!(stdout, "{text}").and_then(|()| stdout.flush())
+        && error.kind() != io::ErrorKind::BrokenPipe
+    {
+        eprintln!("cagents: The result couldn't be written: {error}");
+        std::process::exit(1);
     }
 }
 

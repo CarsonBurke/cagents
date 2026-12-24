@@ -537,15 +537,21 @@ fn update_device(device: &str, mut progress: impl FnMut(String)) -> Result<Succe
 }
 
 /// Splits what the update wrote to stderr into its latest lines, each also
-/// passed to `progress`, and the JSON a failure ends with.
+/// passed to `progress`, and the JSON a failure ends with. A window shows one
+/// line, so what a line names beneath it is passed along with it.
 fn read_progress(
     lines: impl Iterator<Item = String>,
     mut progress: impl FnMut(String),
 ) -> (Vec<String>, Option<String>) {
     let mut report = std::collections::VecDeque::with_capacity(REPORT_LINES);
     let mut failed = None;
+    let mut list = String::new();
     for line in lines {
-        let line = line.trim_end();
+        // The device writes for a terminal, and a window has no such key.
+        let line = line
+            .find("Ctrl-C cancels")
+            .map_or(line.as_str(), |hint| &line[..hint])
+            .trim_end();
         if line.is_empty() {
             continue;
         }
@@ -557,7 +563,20 @@ fn read_progress(
             report.pop_front();
         }
         report.push_back(line.to_owned());
-        progress(line.to_owned());
+        match line.strip_prefix("  ") {
+            Some(name) if !list.is_empty() => {
+                list.push_str(if list.ends_with(':') { " " } else { ", " });
+                list.push_str(name.trim_start());
+                progress(list.clone());
+            }
+            _ => {
+                list.clear();
+                if line.ends_with(':') {
+                    list.push_str(line);
+                }
+                progress(line.to_owned());
+            }
+        }
     }
     (report.into(), failed)
 }

@@ -150,6 +150,32 @@ fn a_stopping_daemons_refusal_shows_only_its_sentence() {
     );
 }
 
+/// A command prints what the daemon said of its request, and keeps the code
+/// for scripts.
+#[test]
+fn a_refused_request_is_answered_in_the_daemons_words() {
+    use cagents::terminal_ipc::ProtocolErrorCode;
+    let refused = |code| {
+        protocol_error(ControlError::Remote {
+            code,
+            message: "No card on the board is named nothing".into(),
+            retryable: false,
+        })
+    };
+    for code in [
+        ProtocolErrorCode::InvalidRequest,
+        ProtocolErrorCode::Internal,
+    ] {
+        let error = refused(code);
+        assert_eq!(error.message, "No card on the board is named nothing");
+        assert_eq!(error.kind, "protocol");
+        assert_eq!(
+            error.details,
+            Some(json!({ "code": code, "retryable": false }))
+        );
+    }
+}
+
 /// Every caller that formats a refusal (CLI, tray, stop dialog, update)
 /// shows a busy daemon as busy, not as a rejected request with an
 /// internal-error code. Any other failure reads in the daemon's own words too.
