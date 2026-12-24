@@ -214,7 +214,10 @@ impl Cagents {
             *offscreen_keyboard = None;
             self.handoff_pane_keyboard(card, widget::Id::new(TOOLBAR_FOCUS_ID))
         } else {
-            iced::widget::operation::focus(self.card_keyboard_focus(card)).map(cosmic::Action::App)
+            let control = self
+                .candidates_row_for_keys(card)
+                .unwrap_or_else(|| self.card_keyboard_focus(card));
+            iced::widget::operation::focus(control).map(cosmic::Action::App)
         };
         Task::batch([claim, focus])
     }
@@ -680,6 +683,7 @@ impl Cagents {
                 key,
                 physical_key,
                 modifiers,
+                repeat,
                 ..
             } = &event
             && settings::primary_alone(modifiers.control(), modifiers.alt(), modifiers.logo())
@@ -689,6 +693,16 @@ impl Cagents {
             && !self.pane_content_inputs_blocked(card)
             && let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card)
         {
+            // A diff's header offers the file's staging, and the chord does
+            // what that button does.
+            // Held down it would go on through files nobody has read, and
+            // where the header offers nothing there is nothing to do.
+            if runtime.shows_diff() {
+                if *repeat || !self.finishes_file(card) {
+                    return (Task::none(), Projection::Unchanged);
+                }
+                return (self.finish_review_file(card), Projection::Full);
+            }
             let stage = runtime.selected_staging_selection(true).is_some();
             if stage || runtime.selected_staging_selection(false).is_some() {
                 return (

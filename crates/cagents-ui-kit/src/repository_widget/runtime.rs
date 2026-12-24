@@ -42,6 +42,7 @@ impl RepositoryRuntime {
             directory_only: descriptor.selected_file.is_some(),
             descriptor,
             review_origin: None,
+            kept_comparison: None,
             host: FileHost::for_this_window(),
             original_editor_root: None,
             original_read_attested: false,
@@ -160,6 +161,7 @@ impl RepositoryRuntime {
             restored_navigation: None,
             pending_editor_navigation: None,
             pending_line: None,
+            trail: trail::Trail::default(),
             pending_editor_focus: None,
             next_save_ticket: 0,
             lsp_document: None,
@@ -1078,8 +1080,12 @@ impl RepositoryRuntime {
         {
             return Task::none();
         }
+        let elsewhere = self.descriptor.worktree != view.worktree;
+        if elsewhere {
+            self.leave_place();
+        }
         let protection = self.protect_editor_worktree(&view.worktree);
-        if self.descriptor.worktree != view.worktree {
+        if elsewhere {
             self.original_editor_root = None;
             self.original_read_attested = false;
             self.file_histories.clear();
@@ -1266,7 +1272,12 @@ impl RepositoryRuntime {
         let Some(subject) = self.subject_file() else {
             return Task::none();
         };
-        if !self.file_has_basis(&subject, &self.diff_basis) && self.basis_resolution.is_none() {
+        let emptied =
+            !self.file_has_basis(&subject, &self.diff_basis) && self.basis_resolution.is_none();
+        if emptied && self.keeps_comparison() {
+            // The rows it had aren't changes any more.
+            self.stale_diff = None;
+        } else if emptied {
             self.diff_basis = if subject.unstaged {
                 DiffBasis::IndexToWorktree
             } else {
@@ -1660,6 +1671,19 @@ impl RepositoryRuntime {
         line: usize,
         column: Option<usize>,
     ) -> Option<Task<RepositoryAction>> {
+        let from = self.place();
+        let task = self.place_on_line(card, line, column)?;
+        self.left(from);
+        Some(task)
+    }
+
+    /// [`Self::go_to_line`], where opening the file was the jump.
+    pub(super) fn place_on_line(
+        &mut self,
+        card: CardId,
+        line: usize,
+        column: Option<usize>,
+    ) -> Option<Task<RepositoryAction>> {
         let shown = self.show_buffer_for_jump(card).ok()?;
         let DocumentState::Editable(document) = &mut self.document else {
             return None;
@@ -1695,6 +1719,19 @@ impl RepositoryRuntime {
     /// moved there would land where nobody can see it, and the keystrokes
     /// that follow would go nowhere. Nothing changes when it is refused.
     pub fn reveal_position(
+        &mut self,
+        card: CardId,
+        at: LspPosition,
+    ) -> Result<Task<RepositoryAction>, RevealRefusal> {
+        let from = self.place();
+        let task = self.arrive_at(card, at)?;
+        self.left(from);
+        Ok(task)
+    }
+
+    /// [`Self::reveal_position`], where opening the file was the jump and
+    /// this is only its landing.
+    pub fn arrive_at(
         &mut self,
         card: CardId,
         at: LspPosition,
@@ -3362,6 +3399,14 @@ impl RepositoryRuntime {
             self.pending_fragment = Some(fragment.to_owned());
             return Task::none();
         }
+        let from = self.place();
+        let task = self.show_fragment(card, fragment);
+        self.left(from);
+        task
+    }
+
+    /// Shows the line or heading `fragment` names in the open file.
+    pub(super) fn show_fragment(&mut self, card: CardId, fragment: &str) -> Task<RepositoryAction> {
         if let Some(coordinates) = fragment.strip_prefix('L') {
             let (line, column) = coordinates
                 .split_once(':')
@@ -3478,14 +3523,90 @@ impl RepositoryRuntime {
         &self,
         stage: bool,
     ) -> Option<crate::repository::PathSelection> {
-        use crate::repository::{PathSelection, RepoPath};
-        let file = self.subject_file()?;
         if self.mutation_refresh_pending
             || self.blocks_navigation()
-            || !(if stage { file.unstaged } else { file.staged })
+            || !self.subject_has_changes(!stage)
         {
             return None;
         }
+        self.subject_selection(stage)
+    }
+
+    /// Whether the open file's comparison is on screen as the file is now, or
+    /// why there is none: not one on its way, one kept on screen until its
+    /// successor is read, or one that has yet to be chosen. Behind what is
+    /// being typed it lags for a moment, which the person wrote themselves.
+    pub fn shows_comparison(&self) -> bool {
+        // The file has changed on disk, and is being read.
+        let behind = self.document_reading
+            || self.document_reload_pending
+                && (self.document_watch.is_some() || !self.host.is_local());
+        self.shows_diff()
+            && !behind
+            && self.basis_resolution.is_none()
+            && (self.working_diff_failure().is_some()
+                || matches!(
+                    self.diff_state(&self.diff_basis),
+                    Some(DiffState::Ready(..))
+                ) && (!self.editable_working_diff()
+                    || self.is_dirty()
+                    || self.working_model_current()))
+    }
+
+    /// Whether the person has yet to choose what to compare with, or that
+    /// comparison is not to be had.
+    pub fn resolves_comparison(&self) -> bool {
+        self.basis_resolution.is_some()
+    }
+
+    /// Keeps the open file on the comparison it shows once staging leaves
+    /// nothing in it. Going over to the other one would put the opposite
+    /// action where the person has just pressed.
+    pub fn keep_comparison(&mut self) {
+        self.kept_comparison = self
+            .selected
+            .as_ref()
+            .map(|file| (file.path.clone(), self.diff_basis.clone()));
+    }
+
+    /// Whether the comparison on screen is the one kept for this file, which
+    /// still has changes on the other side of the index.
+    fn keeps_comparison(&self) -> bool {
+        self.subject_file().is_some_and(|file| file.changed())
+            && self
+                .kept_comparison
+                .as_ref()
+                .zip(self.selected.as_ref())
+                .is_some_and(|((path, basis), file)| {
+                    *path == file.path && *basis == self.diff_basis
+                })
+    }
+
+    /// How many other files have changes that aren't staged.
+    pub(super) fn others_unstaged(&self) -> usize {
+        let FileListState::Ready(files) = &self.files else {
+            return 0;
+        };
+        let open = self.selected.as_ref().map(|file| &file.path);
+        files
+            .iter()
+            .filter(|file| file.unstaged && Some(&file.path) != open)
+            .count()
+    }
+
+    /// Whether the file the buffer is has staged (`staged`) or unstaged
+    /// changes, whatever is keeping them from being staged just now.
+    pub fn subject_has_changes(&self, staged: bool) -> bool {
+        self.subject_file()
+            .is_some_and(|file| if staged { file.staged } else { file.unstaged })
+    }
+
+    /// What staging (`stage`) or unstaging the file the buffer is names,
+    /// whether or not it can be staged just now: for a save that is about to
+    /// give the file the changes it stages.
+    pub fn subject_selection(&self, stage: bool) -> Option<crate::repository::PathSelection> {
+        use crate::repository::{PathSelection, RepoPath};
+        let file = self.subject_file()?;
         let old_path = if stage {
             &file.unstaged_old_path
         } else {
@@ -4340,7 +4461,9 @@ impl RepositoryRuntime {
         !self.is_saving()
             && !self.directory_only
             && self.subject_file().is_some_and(|file| {
-                self.file_has_basis(&file, &self.diff_basis) || self.basis_resolution.is_some()
+                self.file_has_basis(&file, &self.diff_basis)
+                    || self.basis_resolution.is_some()
+                    || self.keeps_comparison()
             })
     }
 

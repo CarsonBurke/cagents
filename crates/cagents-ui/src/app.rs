@@ -82,6 +82,7 @@ mod card_helpers;
 mod card_runtime;
 mod card_views;
 mod chat_activity;
+mod file_navigation;
 mod file_ui;
 #[cfg(any(debug_assertions, feature = "development"))]
 mod fixture_seed;
@@ -648,6 +649,10 @@ pub struct Cagents {
     /// list and performed when the list arrives. One slot: the last press is
     /// the one the user is waiting on.
     pending_panel_open: Option<PendingPanelOpen>,
+    /// Diff panes whose "Save and stage" is waiting on its save.
+    stage_after_save: HashMap<CardId, branch_ui::StageAfterSave>,
+    /// When a diff's header last staged a file and went on to the next.
+    review_advanced: Option<Instant>,
     deferred_navigation: VecDeque<Message>,
     /// What the messages dispatched since the last projection owe it; see
     /// [`Cagents::dispatch`].
@@ -782,6 +787,40 @@ impl Cagents {
         let focus = self.focus_workspace_card(id);
         let read = self.note_chosen(id);
         Task::batch([focus, read])
+    }
+
+    /// Brings `card` into view as [`Self::choose_workspace_card`] does, and
+    /// leaves the keyboard in `list`, where it was opened from, unless that
+    /// takes some of `list` out of view.
+    fn show_beside(&mut self, card: CardId, list: CardId) -> Task<Message> {
+        if self.closes_out_of_sight(card) {
+            return Task::none();
+        }
+        let back = self.bring_back(card);
+        let opened = self.open_in_slot(card).unwrap_or_else(Task::none);
+        let update = match self.workspace.focus(card) {
+            Ok(update) => update,
+            Err(error) => {
+                self.report_strip_error(StripAttempt::Focus, Some(card), &error);
+                return Task::batch([back, opened]);
+            }
+        };
+        // The list has the focus again before the panes hear of the move, so
+        // the keyboard never leaves it.
+        let kept = self
+            .workspace
+            .rests_in_view(list)
+            .then(|| self.workspace.focus_without_scrolling(list).ok())
+            .flatten();
+        let shown = self.apply_viewport(update, true, DurableChange::None);
+        let kept = match kept {
+            Some(update) => Task::batch([
+                self.apply_viewport(update, false, DurableChange::None),
+                self.note_chosen(list),
+            ]),
+            None => self.note_chosen(card),
+        };
+        Task::batch([back, opened, shown, kept])
     }
 
     /// Whether the wheel over `id` reads or chooses anything, so only those
@@ -1755,6 +1794,8 @@ impl Application for Cagents {
             preparing_pr_checkouts: HashMap::new(),
             tab_moves_focus: false,
             pending_panel_open: None,
+            stage_after_save: HashMap::new(),
+            review_advanced: None,
             deferred_navigation: VecDeque::new(),
             owed_projection: None,
             attention_scope_changed: false,
@@ -2101,6 +2142,21 @@ impl Application for Cagents {
                 iced::Event::Window(event) => window_geometry_message(&event, event_window),
                 event @ iced::Event::PlatformSpecific(_) => {
                     window_edge_message(&event, event_window)
+                }
+                // What shows the event first may take it, as a page in the
+                // browser does.
+                iced::Event::Mouse(iced::mouse::Event::ButtonPressed(button))
+                    if status == event::Status::Ignored =>
+                {
+                    match button {
+                        iced::mouse::Button::Back => {
+                            Some(Message::Travel(repository_widget::Travel::Back))
+                        }
+                        iced::mouse::Button::Forward => {
+                            Some(Message::Travel(repository_widget::Travel::Forward))
+                        }
+                        _ => None,
+                    }
                 }
                 _ => None,
             }),
