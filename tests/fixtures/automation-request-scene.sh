@@ -103,6 +103,10 @@ print("{},{}".format(round(r["x"] + r["width"] / 2), round(r["y"] + r["height"] 
 show() {
     local tries=0 point
     until point=$(sidebar_row "$1"); do
+        # A project can start folded, which hides its channels.
+        if visible 'Expand project project'; then
+            evidence drive click 'Expand project project' >/dev/null || :
+        fi
         tries=$((tries + 1))
         [ "$tries" -lt 10 ] || break
         sleep 2
