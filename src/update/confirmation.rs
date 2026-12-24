@@ -762,7 +762,8 @@ impl Review {
     /// while what it reports stays [covered](impact::Preview::covers) by
     /// that answer, as every later step checks, or adds only a
     /// [turn to wait for](impact::Preview::waiting_again) to a wait for turns
-    /// to finish; until then, any change it does not [preserve](impact::Preview::preserves_consent) is asked again.
+    /// to finish; until then, any change it does not
+    /// [preserve](impact::Preview::preserves_consent) is asked again.
     fn observe(&mut self, current: impact::Preview) {
         let (kept, current) = match self.approval {
             Approval::Granted => {
