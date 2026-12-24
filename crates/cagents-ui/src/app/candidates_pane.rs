@@ -500,6 +500,7 @@ impl Cagents {
             filed: Vec::new(),
         };
         pane.read = Some(now);
+        self.candidates_ui.take_read(&read);
         remember_read(read).discard()
     }
 

@@ -1367,7 +1367,7 @@ impl State {
         self.list_request.loading
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    /// Whether what is shown of the open pull request is being read again.
     pub fn review_is_refreshing(&self) -> bool {
         self.refreshing
     }
