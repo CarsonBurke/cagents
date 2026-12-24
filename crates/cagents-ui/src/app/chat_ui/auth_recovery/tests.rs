@@ -298,6 +298,10 @@ fn open_sign_in(app: &mut Cagents, target: Target, id: &account::AccountId) -> C
 
 /// Ends the terminal `sign_in` runs in, and what the window then does.
 fn end_sign_in(app: &mut Cagents, sign_in: CardId, code: u32) {
+    // It started before it ended. A close still waiting for the start would
+    // begin over instead of taking the tab.
+    drop(app.finish_terminal_start(sign_in));
+    assert!(!app.pending_terminal_spawn(sign_in));
     app.retire_ended_terminal(sign_in, code, None, false);
     let taken_up = app.sync_sign_ins().units();
     assert_eq!(
@@ -513,6 +517,7 @@ fn a_second_sign_in_is_read_at_once() {
         released(&mut app, sign_in, Ok(()));
         // Its tab is gone before the next one opens.
         drop(app.update(Message::CommitClose(sign_in)));
+        assert!(!is_open(&app, sign_in));
         read(&mut app, &id, UsageStatus::NeedsLogin);
     }
 }
