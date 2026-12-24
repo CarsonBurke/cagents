@@ -5,6 +5,9 @@ use super::*;
 pub struct CheckoutHead {
     pub repository: GitHubRepoKey,
     pub branch: String,
+    /// The branch is gone from GitHub, as many repositories delete one once
+    /// it is merged. Its commits are still served.
+    pub branch_deleted: bool,
     pub oid: String,
     pub clone_url: String,
     pub ssh_url: String,
@@ -19,7 +22,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
     ) -> Result<CheckoutHead, GitHubError> {
         key.validate()?;
         let data = self.graphql(&key.repository,
-            "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){viewerPermission pullRequest(number:$number){headRefName headRefOid maintainerCanModify headRepository{name url sshUrl viewerPermission owner{login}}}}}",
+            "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){viewerPermission pullRequest(number:$number){headRefName headRefOid maintainerCanModify headRef{name} headRepository{name url sshUrl viewerPermission owner{login}}}}}",
             Self::pull_request_variables(key), cancellation)?;
         let pr = data
             .pointer("/repository/pullRequest")
@@ -68,6 +71,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         Ok(CheckoutHead {
             repository,
             branch,
+            branch_deleted: pr.get("headRef").is_some_and(serde_json::Value::is_null),
             oid: text(pr, "headRefOid")?,
             clone_url: format!("{}.git", text(head, "url")?.trim_end_matches('/')),
             ssh_url: text(head, "sshUrl")?,

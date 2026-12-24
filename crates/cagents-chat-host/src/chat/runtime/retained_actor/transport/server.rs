@@ -387,6 +387,7 @@ impl Server {
         let turn_generation = state.turn_generation;
         let scheduled_turn = state.scheduled_turn;
         let parent_turn = super::super::super::active_parent_turn(&state).is_some();
+        let ended_turn = state.ended_turn;
         let exited = state.exited;
         let session_id = state.session_id.clone();
         let title = state.title.clone();
@@ -411,6 +412,7 @@ impl Server {
         let work_hold = state.work_hold();
         let background_tasks = state.background_tasks;
         let background_commands = state.background_commands.clone();
+        let background_ends = state.background_ends.clone();
         let worked_at_exit = state.worked_at_exit;
         let latest = state.latest.clone();
         let schedule_pending_until = state.schedule.pending_until();
@@ -505,6 +507,7 @@ impl Server {
             interrupt_stops_background,
             background_tasks: Some(background_tasks),
             background_commands,
+            background_ends,
             worked_at_exit,
             latest,
             schedule_pending_until,
@@ -512,6 +515,7 @@ impl Server {
             stops_schedule,
             scheduled_turn: Some(scheduled_turn),
             parent_turn: Some(parent_turn),
+            ended_turn,
             work_hold: Some(work_hold),
             account_reports,
             side_answers,

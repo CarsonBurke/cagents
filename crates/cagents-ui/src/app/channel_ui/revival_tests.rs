@@ -1607,7 +1607,11 @@ fn a_channel_deleted_elsewhere_is_not_revived() {
         .workspace_model
         .views
         .retain(|view| view.scope != Scope::Channel(channel));
-    drop(fixture.app.retire_peer_channel(channel));
+    drop(
+        fixture
+            .app
+            .retire_peer_channel(channel, Vec::new(), Removal::Elsewhere),
+    );
     assert!(fixture.app.durable.channels.is_empty());
     let cards = fixture.app.durable.cards.len();
 

@@ -7891,10 +7891,11 @@ fn find_request(client: &ClientHandle) -> crate::chat::find::Request {
     }
 }
 
-/// Shakes hands as a daemon that finds text, or as one that predates it.
+/// Shakes hands as a daemon that finds text and takes a Stop for one turn,
+/// or as one that predates both.
 fn finding_handshake(server: &mut UnixStream, codec: &mut FrameCodec, finds: bool) {
     use ipc::capabilities::Hello;
-    use ipc::named::{ChatFind, ResolveExistingChat};
+    use ipc::named::{ChatFind, ChatStop, ResolveExistingChat};
 
     server
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -7903,16 +7904,14 @@ fn finding_handshake(server: &mut UnixStream, codec: &mut FrameCodec, finds: boo
         .read_decoding(server, Hello::<ClientEnvelope>::decode)
         .unwrap()
         .unwrap();
-    assert!(
-        connect
-            .capabilities
-            .unwrap()
-            .unwrap()
-            .contains(ChatFind::CAPABILITY)
-    );
+    let offered = connect.capabilities.unwrap().unwrap();
+    assert!(offered.contains(ChatFind::CAPABILITY));
+    assert!(offered.contains(ChatStop::CAPABILITY));
     let mut answered = Capabilities::only(ResolveExistingChat::CAPABILITY);
     if finds {
-        answered = answered.with(ChatFind::CAPABILITY);
+        answered = answered
+            .with(ChatFind::CAPABILITY)
+            .with(ChatStop::CAPABILITY);
     }
     ipc::write_frame(
         server,
@@ -8045,6 +8044,117 @@ fn find_is_answered_on_the_chats_own_connection() {
 }
 
 #[test]
+fn a_search_asked_before_the_daemon_hears_the_chat_is_shown_goes_out_behind_that() {
+    use ipc::named::{ChatFind, Frame};
+
+    let (client, peer) = attached_for_find(true, |server, codec| {
+        let mut next = || {
+            codec
+                .read_decoding(server, Frame::<ClientEnvelope>::decode)
+                .unwrap()
+                .expect("a request")
+        };
+        // The frame that shows the chat comes first, and the search once.
+        let Frame::Baseline(shown) = next() else {
+            panic!("the daemon would refuse a search of a hidden chat");
+        };
+        assert!(matches!(
+            shown.request,
+            ClientRequest::ChatVisibility { visible: true, .. }
+        ));
+        let find = loop {
+            match next() {
+                Frame::Named(find) => break find,
+                Frame::Baseline(read) => {
+                    assert!(matches!(read.request, ClientRequest::ChatRead { .. }));
+                }
+            }
+        };
+        assert_eq!(find.capability(), Some(ChatFind::CAPABILITY));
+        handoff_reply(
+            server,
+            codec,
+            Some(find.request_id),
+            &handoff_proof(),
+            ServerMessage::Error(ipc::ProtocolError::new(
+                ipc::ProtocolErrorCode::TerminalUnavailable,
+                "The transcript could not be read",
+                false,
+            )),
+        );
+    });
+    // The window shows the chat while its worker has yet to say so.
+    client.inner.visible.store(true, Ordering::Release);
+    let asked = client.ask_find(&find_request(&client)).unwrap().unwrap();
+    assert_eq!(client.inner.wire.lock().unwrap().waiting_finds.len(), 1);
+    transmit(
+        &client.inner.wire,
+        &client.inner.proof,
+        client.inner.next.fetch_add(1, Ordering::Relaxed),
+        ClientRequest::ChatVisibility {
+            chat_id: client.inner.id,
+            visible: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        asked.wait(),
+        Err("The transcript could not be read".to_owned())
+    );
+    assert!(client.inner.wire.lock().unwrap().waiting_finds.is_empty());
+    peer.join().unwrap();
+}
+
+/// A search that waits for the chat to be shown ends when the chat is hidden
+/// instead, or nobody waits for it, and is never sent.
+#[test]
+fn a_search_that_waits_ends_with_the_chat_hidden_or_nobody_waiting() {
+    let (client, peer) = attached_for_find(true, |server, codec| {
+        while let Ok(Some(frame)) =
+            codec.read_decoding(server, ipc::named::Frame::<ClientEnvelope>::decode)
+        {
+            assert!(
+                matches!(frame, ipc::named::Frame::Baseline(_)),
+                "no search is sent"
+            );
+        }
+    });
+    let waiting = || client.inner.wire.lock().unwrap().waiting_finds.len();
+    let show = |visible: bool| {
+        transmit(
+            &client.inner.wire,
+            &client.inner.proof,
+            client.inner.next.fetch_add(1, Ordering::Relaxed),
+            ClientRequest::ChatVisibility {
+                chat_id: client.inner.id,
+                visible,
+            },
+        )
+        .unwrap();
+    };
+    client.inner.visible.store(true, Ordering::Release);
+    let request = find_request(&client);
+
+    let asked = client.ask_find(&request).unwrap().unwrap();
+    assert_eq!(waiting(), 1);
+    show(false);
+    assert_eq!(waiting(), 0);
+    let ended = asked.answer.try_recv().expect("it ends at once");
+    assert!(ended.is_err());
+    drop(asked);
+
+    let asked = client.ask_find(&request).unwrap().unwrap();
+    assert_eq!(waiting(), 1);
+    drop(asked);
+    assert_eq!(waiting(), 0);
+    assert!(client.inner.find_pending.lock().unwrap().is_empty());
+    show(true);
+
+    drop(client);
+    peer.join().unwrap();
+}
+
+#[test]
 fn an_older_daemon_is_not_asked_to_find() {
     let (stop, stopped) = crossbeam_channel::bounded::<()>(1);
     let (client, peer) = attached_for_find(false, move |_, _| {
@@ -8052,6 +8162,84 @@ fn an_older_daemon_is_not_asked_to_find() {
     });
     assert!(client.find(&find_request(&client)).unwrap().is_none());
     stop.send(()).unwrap();
+    peer.join().unwrap();
+}
+
+#[test]
+fn a_stop_says_what_was_on_screen() {
+    use ipc::named::{ChatStop, ChatStopReply, Frame, NamedEnvelope};
+
+    let (client, peer) = attached_for_find(true, move |server, codec| {
+        let ask = |server: &mut UnixStream, codec: &mut FrameCodec| {
+            let Some(Frame::Named(frame)) = codec
+                .read_decoding(server, Frame::<ClientEnvelope>::decode)
+                .unwrap()
+            else {
+                panic!("a named request expected");
+            };
+            assert_eq!(frame.capability(), Some(ChatStop::CAPABILITY));
+            (
+                frame.request_id,
+                frame.decode_payload::<ChatStop>().unwrap().seen,
+            )
+        };
+        for (shown, late) in [(6, false), (7, true)] {
+            let (taken, seen) = ask(server, codec);
+            assert_eq!(seen, shown);
+            let reply = NamedEnvelope::new(
+                PROTOCOL_VERSION,
+                taken,
+                handoff_proof(),
+                ChatStop::CAPABILITY,
+                ChatStopReply { late },
+            )
+            .unwrap();
+            ipc::write_frame(server, &reply.wire()).unwrap();
+        }
+        let (refused, seen) = ask(server, codec);
+        assert_eq!(seen, 8);
+        handoff_reply(
+            server,
+            codec,
+            Some(refused),
+            &handoff_proof(),
+            ServerMessage::Error(ipc::ProtocolError::new(
+                ipc::ProtocolErrorCode::TerminalUnavailable,
+                "The agent can't be stopped",
+                false,
+            )),
+        );
+    });
+    assert_eq!(client.stop_from(client.place(), 6), Ok(false));
+    assert_eq!(client.stop_from(client.place(), 7), Ok(true));
+    let refused = client.stop_from(client.place(), 8).unwrap_err();
+    assert_eq!(refused.message, "The agent can't be stopped");
+    assert!(client.inner.pending.lock().unwrap().is_empty());
+    peer.join().unwrap();
+}
+
+#[test]
+fn an_older_daemon_is_sent_the_plain_stop() {
+    let (client, peer) = attached_for_find(false, move |server, codec| {
+        let request: ClientEnvelope = codec.read(server).unwrap().unwrap();
+        assert!(matches!(
+            request.request,
+            ClientRequest::ChatCommand {
+                command: Command::Interrupt,
+                ..
+            }
+        ));
+        handoff_reply(
+            server,
+            codec,
+            Some(request.request_id),
+            &handoff_proof(),
+            ServerMessage::Response {
+                response: ServerResponse::Accepted,
+            },
+        );
+    });
+    assert_eq!(client.stop_from(client.place(), 7), Ok(false));
     peer.join().unwrap();
 }
 
@@ -8267,6 +8455,7 @@ fn text_copy_expired_deadline_does_not_wait_for_writer_or_send_a_frame() {
         body_requested: Arc::new(AtomicBool::new(true)),
         announced: false,
         hidings: 0,
+        waiting_finds: Vec::new(),
     });
     let _held = wire.lock().unwrap();
     let error = transmit_text_copy(
@@ -9814,7 +10003,7 @@ fn starting_a_chat_connects_to_the_daemon_once() {
 fn a_local_chat_handshake_offers_the_identity_only_once_asked() {
     use crate::device::{DeviceEndpoint, DeviceId};
     use ipc::capabilities::{Capabilities, Capability, read_hello};
-    use ipc::named::{ChatFind, ResolveExistingChat};
+    use ipc::named::{ChatFind, ChatStop, ResolveExistingChat};
 
     const CHILD: &str = "CAGENTS_TEST_LOCAL_CHAT_IDENTITY";
     if std::env::var_os(CHILD).is_none() {
@@ -9875,7 +10064,9 @@ fn a_local_chat_handshake_offers_the_identity_only_once_asked() {
         std::fs::remove_file(path).unwrap();
         daemon.join().unwrap()
     };
-    let today = Capabilities::only(ResolveExistingChat::CAPABILITY).with(ChatFind::CAPABILITY);
+    let today = Capabilities::only(ResolveExistingChat::CAPABILITY)
+        .with(ChatFind::CAPABILITY)
+        .with(ChatStop::CAPABILITY);
 
     assert_eq!(handshake(&socket), (today, None));
     assert_eq!(DeviceEndpoint::LOCAL.device_id(), None);

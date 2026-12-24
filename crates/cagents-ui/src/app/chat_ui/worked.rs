@@ -78,7 +78,7 @@ impl Runtime {
             let changes = span
                 .iter()
                 .any(|turn| was(turn).is_some_and(|old| fold_shape(old) != fold_shape(turn)));
-            if !changes || !keeps_folds(span, was) {
+            if !changes || !keeps_folds(span, was, &self.turns) {
                 continue;
             }
             let reading = reading.get_or_insert_with(|| self.scroll_memory.reading_rows(None));
@@ -216,19 +216,28 @@ fn fold_shape(turn: &turn::Turn) -> Option<(bool, Option<usize>)> {
 /// fit: a fold keeps its line, which opens it, and what stays in view. Every
 /// step folds, so those can come and go, as a plan's do with its card. So can
 /// the words between them, which join the group above when such a step goes,
-/// where the answer is still known to be elsewhere: in its own group, or in
-/// none of the folded ones.
+/// where the answers, among the groups `before`, are still known to be
+/// elsewhere: each in its own group, or in none of the folded ones.
 fn keeps_folds<'t>(
     span: &[turn::Turn],
     was: impl Fn(&turn::Turn) -> Option<&'t turn::Turn>,
+    before: &[turn::Turn],
 ) -> bool {
     let folded = |turn| was(turn).and_then(|old| Some((old, old.fold.as_ref()?)));
-    let answer_stays = |key: &str| {
-        span.iter().any(|turn| {
-            folded(turn).is_some_and(|(old, fold)| {
-                fold.key == key && fold.answer.is_some() && old.prose.len() == turn.prose.len()
+    let answers_stay = |key: &str| {
+        let mut answers = before
+            .iter()
+            .filter(|old| {
+                old.fold
+                    .as_ref()
+                    .is_some_and(|fold| fold.key == key && fold.answer.is_some())
             })
-        })
+            .peekable();
+        answers.peek().is_some()
+            && answers.all(|old| {
+                span.iter()
+                    .any(|turn| turn.key == old.key && turn.prose.len() == old.prose.len())
+            })
     };
     let mut lined = false;
     span.iter().all(|turn| {
@@ -238,7 +247,7 @@ fn keeps_folds<'t>(
         lined |= fold.line.is_some();
         let work_alone = || {
             fold.answer.is_none()
-                && (answer_stays(&fold.key)
+                && (answers_stay(&fold.key)
                     || turn.fold.as_ref().is_some_and(|now| now.answer.is_none()))
         };
         lined
@@ -247,8 +256,8 @@ fn keeps_folds<'t>(
     })
 }
 
-/// The items of `turn` drawn above its exchange's answer: the prompt and the
-/// work `fold` takes, whose folding or opening the reader would see.
+/// The items of `turn` drawn above an answer of its exchange: the prompt and
+/// the work `fold` takes, whose folding or opening the reader would see.
 fn above_answer<'t>(fold: &turn::Fold, turn: &'t turn::Turn) -> impl Iterator<Item = usize> + 't {
     let answer = fold
         .answer
@@ -264,7 +273,7 @@ fn above_answer<'t>(fold: &turn::Fold, turn: &'t turn::Turn) -> impl Iterator<It
 
 /// Whether the item at `index` of `turn` goes out of view while `fold`, the
 /// fold `turn` belongs to, is closed: anything but what the reader said and
-/// the answer.
+/// an answer.
 fn hidden_by(fold: &turn::Fold, turn: &turn::Turn, index: usize) -> bool {
     // What the reader said stays, and what other agents sent folds.
     if turn.prompt.contains(&index) {

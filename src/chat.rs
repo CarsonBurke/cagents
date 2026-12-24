@@ -598,6 +598,28 @@ impl Attachment {
     }
 }
 
+/// `text` naming every image of `attachments`. An image is sent where the text
+/// names it, and text that leaves one unnamed is refused; whoever wrote it may
+/// not have known the number the image store gave it. Each is named after the
+/// text, unless the text already does.
+pub fn naming_images(mut text: String, attachments: &[Attachment]) -> String {
+    for reference in attachments
+        .iter()
+        .filter_map(|attachment| attachment.reference.as_ref())
+    {
+        let token = reference.token();
+        if text.contains(&token) {
+            continue;
+        }
+        if !text.is_empty() && !text.ends_with(char::is_whitespace) {
+            // On a line of its own, it cannot fall on a closing code fence.
+            text.push(if text.contains('\n') { '\n' } else { ' ' });
+        }
+        text.push_str(&token);
+    }
+    text
+}
+
 pub mod attachment_assets;
 
 /// The file extensions every provider's image input recognises.
@@ -1137,6 +1159,28 @@ impl PromptSuggestion {
     }
 }
 
+/// A turn its provider said it started, and then that it ended.
+#[cfg(feature = "host")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndedTurn {
+    /// Its [`Snapshot::turn_generation`].
+    pub turn: u64,
+    /// The last [`Snapshot::generation`] published before it ended. What was
+    /// on screen at or before it shows that turn or an earlier one.
+    pub generation: u64,
+}
+
+#[cfg(feature = "host")]
+impl EndedTurn {
+    /// Whether a Stop given at the publication `seen` was for a turn that is
+    /// over, while something later would be stopped by it: `current`, a turn
+    /// that has started since, or a prompt that waits to be given, where
+    /// `next_waiting` says that there is one.
+    pub fn stop_came_late(self, seen: u64, current: u64, next_waiting: bool) -> bool {
+        seen <= self.generation && (current > self.turn || (next_waiting && current == self.turn))
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self")]
 pub struct Snapshot {
@@ -1165,6 +1209,16 @@ pub struct Snapshot {
     #[serde(skip)]
     #[doc(hidden)]
     pub parent_turn_active: bool,
+    /// Whether the provider has confirmed that this generation started.
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub turn_confirmed: bool,
+    /// The last confirmed turn known to have ended.
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub ended_turn: Option<EndedTurn>,
     /// How the provider said the parent's last turn ended, until the next
     /// one starts. A conversation at rest says it in its `detail`, whatever
     /// the provider's own idle status reads; see [`TURN_OUTCOME_UNKNOWN`].
@@ -1284,6 +1338,12 @@ pub struct Snapshot {
     /// client wire for the same reason as the count.
     #[serde(skip)]
     pub background_commands: Vec<String>,
+    /// What the agent left running that ended without the agent hearing of
+    /// it, for a provider that does not wake its agent then: Codex alone. An
+    /// end stays until a turn has told the agent of it. Off the client wire
+    /// for the same reason as the count.
+    #[serde(skip)]
+    pub background_ends: Vec<crate::agent::background::End>,
     /// Whether the conversation was at work, or waiting on the user, when
     /// its provider ended: `None` while it runs. Recorded before the actor
     /// takes anything down, since closing a run clears what it was doing.
@@ -2968,6 +3028,13 @@ impl DeliveryKind {
 /// "Stopped" just above it nor reads as the agent giving up.
 pub const STOPPED_NOTICE: &str = "You stopped this turn";
 
+/// The summary of that notice where a cagents update stopped the turn.
+pub const STOPPED_BY_UPDATE_NOTICE: &str = "cagents stopped this turn to update";
+
+/// The summary of that notice where the turn ended with its process, because
+/// cagents or the computer stopped.
+pub const CUT_OFF_NOTICE: &str = "This turn was cut off";
+
 /// The status detail of a conversation whose last turn was stopped before it
 /// finished, whichever provider ran it.
 pub const TURN_INTERRUPTED: &str = "Turn interrupted";
@@ -3144,13 +3211,60 @@ pub fn recognize_internal_prompt(item: &mut Item) -> bool {
     }
 }
 
-/// Whether `content` is the marker [`stopped_notice`] makes.
+/// Whether `content` is the marker [`stopped_notice`] makes, whoever it says
+/// stopped the turn.
 pub fn is_stopped_notice(content: &ItemContent) -> bool {
     matches!(
         content,
         ItemContent::Delivery { kind: DeliveryKind::Notice, from, sender, summary, body }
-            if summary == STOPPED_NOTICE && body.is_empty() && from.is_empty() && sender.is_empty()
+            if matches!(
+                summary.as_str(),
+                STOPPED_NOTICE | STOPPED_BY_UPDATE_NOTICE | CUT_OFF_NOTICE
+            ) && body.is_empty() && from.is_empty() && sender.is_empty()
     )
+}
+
+/// What the marker of a stopped turn says when `next` is what the
+/// conversation was asked after it.
+///
+/// A provider records only that a turn was interrupted, so its marker reads
+/// as the person's own stop. The prompt with which cagents carries on a turn
+/// that an update stopped, or that was cut off, stays in the conversation
+/// right after the marker and tells those stops from theirs.
+pub fn stop_explained_by(next: &Item) -> Option<&'static str> {
+    if next.role != Role::User {
+        return None;
+    }
+    let recognized = internal_prompt(next);
+    match recognized.as_ref().unwrap_or(&next.content) {
+        ItemContent::Delivery {
+            kind: DeliveryKind::Notice,
+            from,
+            sender,
+            summary,
+            ..
+        } if from.is_empty() && sender.is_empty() => match summary.as_str() {
+            CONTINUED_AFTER_UPDATE_NOTICE => Some(STOPPED_BY_UPDATE_NOTICE),
+            CONTINUED_AFTER_CUT_NOTICE => Some(CUT_OFF_NOTICE),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Has `item` say `notice` if it is the marker of a stopped turn. Whether
+/// that changed it.
+pub fn explain_stop(item: &mut Item, notice: &str) -> bool {
+    if !is_stopped_notice(&item.content) {
+        return false;
+    }
+    match &mut item.content {
+        ItemContent::Delivery { summary, .. } if summary != notice => {
+            *summary = notice.into();
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Who sent a delivery, as one phrase: its name, or failing that its
@@ -4244,6 +4358,9 @@ pub enum Event {
     /// The commands the provider now reports running in the background; see
     /// [`Snapshot::background_commands`].
     BackgroundCommands(Vec<String>),
+    /// What ended in the background that the agent has not heard of,
+    /// replacing the last; see [`Snapshot::background_ends`].
+    BackgroundEnds(Vec<crate::agent::background::End>),
     /// The plan the provider is now working to, replacing any earlier one.
     ///
     /// A plan is republished whole on every revision, so the newest event is

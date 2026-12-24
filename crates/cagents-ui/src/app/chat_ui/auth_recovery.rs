@@ -467,7 +467,7 @@ pub(super) fn view(
         .failure_ui
         .incidents
         .iter()
-        .find(|incident| incident.active_recovery);
+        .find(|incident| incident.active_recovery && !incident.limits());
     let card = runtime.failure_card(
         if unread {
             crate::ui_controls::tinted_icon(

@@ -1592,10 +1592,10 @@ impl Cagents {
             crate::design::title("Paste multiple lines?").into(),
             notice_body("This program does not use bracketed paste. Each newline may run a command immediately."),
             widget::text(format!("{} lines · {} characters", text.lines().count(), text.chars().count())).into(),
-        ]).spacing(space::M), widget::row::with_children(vec![
+        ]).spacing(space::M), dialog_ui::confirmation_actions(
             crate::ui_controls::button::secondary("Cancel").id(widget::Id::from(PASTE_CANCEL))
-                .on_press(Message::TerminalFind(Action::ConfirmPaste(card, false))).into(),
-            crate::ui_controls::button::primary("Paste").id(widget::Id::from(PASTE_CONFIRM)).on_press(Message::TerminalFind(Action::ConfirmPaste(card, true))).into(),
-        ]).spacing(space::S), 480.0), Some(Message::TerminalFind(Action::ConfirmPaste(card, false))), 1.0))
+                .on_press(Message::TerminalFind(Action::ConfirmPaste(card, false))),
+            crate::ui_controls::button::primary("Paste").id(widget::Id::from(PASTE_CONFIRM)).on_press(Message::TerminalFind(Action::ConfirmPaste(card, true))),
+        ), 480.0), Some(Message::TerminalFind(Action::ConfirmPaste(card, false))), 1.0))
     }
 }

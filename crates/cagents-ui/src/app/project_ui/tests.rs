@@ -2458,11 +2458,31 @@ fn deletion_records_its_tombstone_without_waiting_for_the_catalog() {
             branch: Some("feature".into()),
             existence: Existence::Open,
         }]);
+    let written = |path: &Path| {
+        let commit = crate::model::UnsentCommit {
+            message: "Fix startup".into(),
+            amend: false,
+            amends: None,
+            prepared: None,
+        };
+        (path.to_owned(), commit)
+    };
+    app.sidebar_state
+        .restore_unsent_commits([written(&primary.path), written(&linked.path)].into());
+    app.device_ui
+        .restore_unsent_commits(vec![crate::model::UnsentDeviceCommit {
+            device: None,
+            directory: linked.path.join("src"),
+            message: "Fix startup".into(),
+        }]);
     let _ = app.handle_project_action(Action::Deleted {
         capture: Box::new(app.capture_worktree_removal(&target)),
         target,
         result: Ok(Box::default()),
     });
+    let unsent = app.unsent_text();
+    assert_eq!(unsent.commits, [written(&primary.path)].into());
+    assert!(unsent.device_commits.is_empty());
     assert!(app.project_ui.deletions.is_empty());
     assert!(
         !app.sidebar_model.projects[0]

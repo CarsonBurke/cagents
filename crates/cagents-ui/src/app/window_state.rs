@@ -423,6 +423,8 @@ pub(super) enum DirtyCloseIntent {
     /// A confirmed channel deletion, which continues once its editors are
     /// saved or discarded.
     Channel(crate::model::ChannelId),
+    /// The same for the channels selected together in the sidebar.
+    SelectedChannels,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

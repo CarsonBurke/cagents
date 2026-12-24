@@ -33,7 +33,10 @@ fn tracked_codex_turn_matches_saved_page_after_the_bound_turn_completes() {
     let writes = live.start_run(run, FIRST_PROMPT);
     let request = request(&writes, "method", "turn/start");
     assert_eq!(request["params"]["input"][0]["text"], FIRST_PROMPT);
-    let key = format!("codex-request:{}", request["id"].as_str().unwrap());
+    let key = format!(
+        "codex:{}",
+        request["params"]["clientUserMessageId"].as_str().unwrap()
+    );
     const TURN: &str = "fixture-turn";
     let announced = json!({"id":TURN, "status":"inProgress", "items":[]});
     live.receive(reply(request, json!({"turn":announced})));

@@ -571,6 +571,7 @@ mod tests {
         DiffSide::Text {
             text: "x".repeat(bytes),
             bytes: bytes as u64,
+            executable: false,
         }
     }
 

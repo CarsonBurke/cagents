@@ -247,6 +247,20 @@ pub(super) fn terminal_relaunch_recipe(
     terminal_relaunch(session, saved).map(|(recipe, _)| recipe)
 }
 
+/// What bringing back a closed terminal's agent starts: its own conversation,
+/// or its picker when cagents can't tell which that was. `None` when the
+/// terminal ran no agent, or one with neither. Its command, run again, would
+/// begin another conversation.
+pub(super) fn reopened_agent(session: &TerminalSession) -> Option<(LaunchRecipe, Option<String>)> {
+    match crate::upgrade::recovery_plan(session).ok()? {
+        (recipe, crate::upgrade::RecoveryKind::Exact) => {
+            Some((recipe, session.resume_hint.clone()))
+        }
+        (recipe, crate::upgrade::RecoveryKind::Picker) => Some((recipe, None)),
+        (_, crate::upgrade::RecoveryKind::Shell) => None,
+    }
+}
+
 /// What relaunching this terminal starts, or why it starts nothing.
 pub(crate) fn terminal_relaunch_plan(session: &TerminalSession) -> Result<Relaunch, String> {
     terminal_relaunch(session, &saved_relaunch(session).0).map(|(_, relaunch)| relaunch)

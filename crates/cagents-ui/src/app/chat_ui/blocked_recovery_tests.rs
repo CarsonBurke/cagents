@@ -907,7 +907,7 @@ fn a_superseded_start_carries_update_held_work_without_sending_it_or_restoring_t
         vec![crate::model::UpdateHeldPrompt {
             text: "Old update-held prompt".into(),
             attachments: vec![attachment.clone()],
-            anchor: None,
+            ..Default::default()
         }],
     );
     let request = uuid::Uuid::new_v4();
