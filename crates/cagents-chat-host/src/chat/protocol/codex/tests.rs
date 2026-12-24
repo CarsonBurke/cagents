@@ -12079,7 +12079,7 @@ fn a_file_change_without_a_line_to_show_says_so() {
         {"path":"/work/a.rs","kind":{"type":"update"},"diff":""}]});
     assert_eq!(
         file_change_asked(&mut codex, "thread-exact", &item, json!({})),
-        "/work/a.rs\n\n```diff\n/work/a.rs: its patch shows no line that changes\n```"
+        "/work/a.rs\n\n```diff\n/work/a.rs: its change can\u{2019}t be shown as lines\n```"
     );
 }
 

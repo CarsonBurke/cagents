@@ -20,10 +20,15 @@ pub(super) const LINE_BREAKS_UNSEEN: &str =
 /// Whether making `before` into `after` changes how lines end. A patch is made
 /// of lines, so it doesn't show that; see [`LINE_BREAKS_UNSEEN`].
 pub(super) fn unseen_line_breaks(before: &str, after: &str) -> bool {
+    let unix = |text: &str| {
+        text.match_indices('\n')
+            .any(|(at, _)| !text[..at].ends_with('\r'))
+    };
     !before.is_empty()
         && !after.is_empty()
         && (before.ends_with('\n') != after.ends_with('\n')
-            || before.contains('\r') != after.contains('\r'))
+            || before.contains('\r') != after.contains('\r')
+            || (before.contains('\n') && after.contains('\n') && unix(before) != unix(after)))
 }
 
 /// What a file change approval asks, in the shape every surface reads a
@@ -66,7 +71,7 @@ pub(super) fn file_change_description(
             patch.push_str(&heading);
             patch.push_str(match undrawn {
                 Some(Undrawn::TooLarge) => ": its patch is too large to show here",
-                Some(Undrawn::NothingToShow) => ": its patch shows no line that changes",
+                Some(Undrawn::NothingToShow) => ": its change can\u{2019}t be shown as lines",
                 None => "",
             });
             patch.push('\n');

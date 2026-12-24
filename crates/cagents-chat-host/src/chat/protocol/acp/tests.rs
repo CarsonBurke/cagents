@@ -6577,7 +6577,14 @@ fn an_approval_says_what_the_agent_left_out() {
     );
     assert!(!main);
     // A patch is made of lines, so it doesn't show how they end.
-    for (before, after, notes) in [("a\n", "b\n", 0), ("a\n", "b", 1), ("a\r\n", "b\n", 1)] {
+    for (before, after, notes) in [
+        ("a\n", "b\n", 0),
+        ("a\n", "b", 1),
+        ("a\r\n", "b\n", 1),
+        ("a\r\nb\r\n", "a\r\nb\n", 1),
+        ("a\r\n", "a\r\nb\r\n", 0),
+        ("a", "a\nb", 0),
+    ] {
         let (edit, _) = asked(
             json!({"toolCallId": "ends", "kind": "edit", "title": "Edit",
             "status": "pending", "content": [{"type": "diff", "path": "/work/a",
