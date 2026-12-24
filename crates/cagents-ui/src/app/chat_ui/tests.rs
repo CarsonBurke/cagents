@@ -34779,6 +34779,16 @@ fn auth_recovery_panel_reads_latest_verification_detail_from_current_snapshot() 
         !said.contains("Sign in, then"),
         "one thing to do next, not two: {said}"
     );
+    republish(&handle, |snapshot| snapshot.exited = true);
+    app.chat_runtime_mut(target).unwrap().refresh();
+    let said = visible_text(&app, card).join("\n");
+    assert!(said.contains("Sign in, then"), "{said}");
+    assert!(
+        !said.contains("Different login"),
+        "a stopped agent's check no longer holds: {said}"
+    );
+    republish(&handle, |snapshot| snapshot.exited = false);
+    app.chat_runtime_mut(target).unwrap().refresh();
     app.chat_runtime_mut(target).unwrap().error = Some(chat::sign_in_verification_failure(
         original,
         "older verification detail",
