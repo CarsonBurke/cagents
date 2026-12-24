@@ -1151,7 +1151,7 @@ mod tests {
     fn a_full_disk_is_said_once_until_it_has_room() {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         app.settings.delete_finished_worktrees = false;
-        let mut read = |app: &mut Cagents, disk| {
+        let read = |app: &mut Cagents, disk| {
             drop(app.update(Message::DeviceLoad(reading(35, 40, disk))));
             app.notice_stands(NoticeKey::DiskFull)
         };
