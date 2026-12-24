@@ -1324,11 +1324,16 @@ hour, day, weekday or week, or on a cron expression. A time can be typed as `9`,
 city or region searches the known ones. The form shows when the schedule as
 entered runs next, in its timezone and, if that differs, in yours.
 
-**Show more settings** has the agent, its account, model, effort and
-permissions, the name, how runs are started and shown, and a command to run
-first. A saved automation's name is at the top of its form instead. Left empty,
-the name is made from how the instructions begin. These settings open by
-themselves when one of them was chosen or still has to be.
+**Permissions** lists what the chosen agent can be allowed, and says what
+becomes of a run that has to ask: nobody may be there, so it stops until you
+answer it, and later scheduled runs are skipped until then. Changing the agent
+sets it back to that agent's default.
+
+**Show more settings** has the agent, its account, model and effort, the name,
+how runs are started and shown, and a command to run first. A saved automation's
+name is at the top of its form instead. Left empty, the name is made from how
+the instructions begin. These settings open by themselves when one of them was
+chosen or still has to be.
 
 The account starts as **Auto**: cagents picks each run's account by the usage
 each has left. Your default account, if you set one, comes first until it is out
@@ -1341,8 +1346,8 @@ while that one can't take it, and on any other account it waits. A line under
 the account says so where runs may move; choose Auto, or choose the account
 again to keep every run on it.
 
-New automations are paused. **Enable…** and **Run now…** show the exact saved
-launch settings before confirmation; changing those settings or the schedule
+New automations are paused. **Enable…** and **Run now…** show what the
+automation will do, with the settings it was saved with, before confirmation; changing those settings or the schedule
 pauses future runs until you confirm again. Renaming preserves the existing
 execution settings.
 
@@ -1512,13 +1517,13 @@ cagents automation audit AUTOMATION_ID --limit 50
 cagents automation run FIRING_ID
 ```
 
-**Lifecycle** in the native automation details (**Show lifecycle receipts**,
+**Changes** in the native automation details (**Show changes**,
 which stay current while shown), or `automation audit`, lists committed
 management changes and system pause, block and recovery receipts.
 Each receipt identifies its exact revision, time, cause and actor class; these
 classes describe an admitted user management request or a system operation,
 not a person's identity. Run outcomes remain in **Run history**. Audit reads do
-not launch providers or change a schedule. The last 256 lifecycle receipts per
+not launch providers or change a schedule. The last 256 receipts per
 automation are retained, including after removal; pages contain at most 100.
 Use the audit page's `next` value as `--before SEQUENCE` for an older page.
 Earlier unrecorded or expired events remain explicitly unavailable: their actor
@@ -1784,7 +1789,7 @@ or run on the account whose usage resets soonest.
 
 **New command…** and **Manage commands** in the palette open the **Commands**
 view of the Automations pane. There you write a command's name, instructions
-and what it runs on, and choose its providers in order of preference, each
+and what it runs on, and choose its agents in order of preference, each
 with its own model, reasoning effort and permissions. **Automatic**
 accounts lets the daemon pick the account with the most usage to spare for
 the time left in its window; you can pin it to chosen accounts instead.
@@ -1964,7 +1969,8 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   the affected text. They stay visible while you edit and follow inserted or
   removed lines until the server publishes a new set. **F8** / **Shift+F8**
   move to the next or previous diagnostic and show its message; the command
-  palette offers the same actions. **Ctrl+Space** requests completion; arrow keys choose a
+  palette offers the same actions. **Ctrl+Space** requests completion, on a Mac too
+  unless macOS uses it to switch input sources; arrow keys choose a
   result and **Tab** or **Enter** applies it. Hover over a symbol for details,
   use **Ctrl+click** or **F12** for its definition, and **Shift+F12** for references.
 - **Alt+Left**, or the mouse's back button, returns to where you were before a
@@ -2079,7 +2085,8 @@ conversation from disk. Missing ownership evidence within the same boot keeps
 the conversation available and explains the refusal without starting a writer.
 
 A Claude or Codex chat that isn't connected, as after the computer restarts,
-still shows its saved conversation. Send a message to continue it: the chat
+still shows its saved conversation, as does one you open once its agent has
+ended, such as a finished automation run. Send a message to continue it: the chat
 connects first, then the message goes, once. If it can't connect, the message
 stays in the composer and a card says why. Conversations with other agents
 appear once they connect.

@@ -10,11 +10,16 @@
 //! the socket; a second thread only reads frames into the same queue the
 //! phone's commands arrive on, so requests and their replies stay in order.
 //!
+//! A conversation whose idle provider the daemon let go is followed like any
+//! other. What needs the provider back asks the daemon to resume it first,
+//! and the watch goes on with the conversation the daemon answers with.
+//!
 //! Every request the phone sends a watch is answered, including those the
 //! watch couldn't finish before it ended.
 
 use std::{
     collections::HashMap,
+    net::Shutdown,
     os::unix::net::UnixStream,
     path::PathBuf,
     sync::{
@@ -34,7 +39,7 @@ use super::{
 use cagents::{
     agent::Provider,
     chat,
-    control::ControlClient,
+    control::{ControlClient, ControlError},
     model::{HostSessionProof, TerminalId},
     terminal::ipc::{
         ClientEnvelope, ClientRequest, FrameError, MobileWatch, PROTOCOL_VERSION, ProtocolError,
@@ -144,6 +149,10 @@ impl Current {
     }
 }
 
+/// Connects to the daemon and finds the conversation, resumed first where the
+/// flag says so.
+type Open = dyn FnMut(TerminalId, bool) -> Result<Opening, Failure> + Send;
+
 struct Opening {
     session: chat::Session,
     notice: Option<uuid::Uuid>,
@@ -169,7 +178,7 @@ impl Watch {
             chat_id,
             outbox,
             detail,
-            move |stop| {
+            move |stop, chat_id, resume| {
                 let mut control = ControlClient::connect_observing_socket(&socket, |stream| {
                     stop.register(stream)
                 })
@@ -179,17 +188,17 @@ impl Watch {
                         "The computer's cagents background service was replaced.".into(),
                     ));
                 }
-                let session = control
-                    .list_chats()
-                    .map_err(daemon_lost)?
-                    .into_iter()
-                    .find(|session| session.id == chat_id)
-                    .ok_or_else(|| {
-                        Failure::Refused(api_error(
-                            api::ErrorCode::NotWatchable,
-                            "Only a running chat can be followed from the phone.",
-                        ))
-                    })?;
+                let session = if resume {
+                    control.hosted_chat(chat_id, true).map_err(daemon_lost)?
+                } else {
+                    hosted(&mut control, chat_id).map_err(daemon_lost)?
+                }
+                .ok_or_else(|| {
+                    Failure::Refused(api_error(
+                        api::ErrorCode::NotWatchable,
+                        "Only a running chat can be followed from the phone.",
+                    ))
+                })?;
                 // Capture the exact old notice before attaching and reading
                 // the snapshot the phone will display. Later notices keep
                 // their own identities, even for this same conversation.
@@ -215,7 +224,9 @@ impl Watch {
         chat_id: TerminalId,
         outbox: Outbox,
         detail: Arc<details::Shared>,
-        open: impl FnOnce(&WatchSocket) -> Result<Opening, Failure> + Send + 'static,
+        mut open: impl FnMut(&WatchSocket, TerminalId, bool) -> Result<Opening, Failure>
+        + Send
+        + 'static,
         ended: impl FnOnce(TerminalId, Option<String>) + Send + 'static,
     ) -> std::io::Result<Self> {
         let stop = WatchSocket::default();
@@ -227,13 +238,16 @@ impl Watch {
         thread::Builder::new()
             .name("mobile-conversation".into())
             .spawn(move || {
+                let opening = worker_stop.clone();
+                let mut open: Box<Open> =
+                    Box::new(move |chat_id, resume| open(&opening, chat_id, resume));
                 let Opening {
                     session,
                     notice,
                     stream,
                     proof,
                     next_request_id,
-                } = match open(&worker_stop) {
+                } = match open(chat_id, false) {
                     Ok(opening) => opening,
                     Err(failure) => {
                         let failure = if speaking.active() {
@@ -263,11 +277,15 @@ impl Watch {
                     outbox,
                     current: speaking,
                     detail,
+                    open,
+                    socket: worker_stop.clone(),
+                    link: 0,
+                    feed,
                     inputs,
                     pending: HashMap::new(),
                     read_checkpoint_ready: None,
                 };
-                let end = connection.run(id, session, notice, feed);
+                let end = connection.run(id, session, notice);
                 worker_stop.stop();
                 // Only a live watch can report an unexpected daemon loss.
                 // An unwatch also shuts down this stream to interrupt setup.
@@ -318,7 +336,8 @@ enum End {
 }
 
 enum Input {
-    Frame(Box<Result<Option<ServerEnvelope>, FrameError>>),
+    /// What arrived on the daemon connection numbered first.
+    Frame(u64, Box<Result<Option<ServerEnvelope>, FrameError>>),
     Command(Command),
 }
 
@@ -341,6 +360,9 @@ enum Pending {
         /// Whether it changes something, so that losing its answer leaves
         /// open whether it did.
         changes: bool,
+        /// The request, while it may still be made once more of the
+        /// conversation the daemon resumes in this one's place.
+        again: Option<Box<ClientRequest>>,
     },
     Detail {
         id: u64,
@@ -370,6 +392,13 @@ struct Connection {
     outbox: Outbox,
     current: Current,
     detail: Arc<details::Shared>,
+    open: Box<Open>,
+    /// Lets the phone interrupt the connection in use.
+    socket: WatchSocket,
+    /// Which daemon connection this is, counted so that what an earlier one
+    /// still delivers is told apart.
+    link: u64,
+    feed: Sender<Input>,
     inputs: Receiver<Input>,
     /// What each daemon request in flight was for.
     pending: HashMap<u64, Pending>,
@@ -400,13 +429,7 @@ struct Followed {
 impl Connection {
     /// Follow the chat until the phone, the conversation or the daemon ends
     /// the watch.
-    fn run(
-        &mut self,
-        id: u64,
-        session: chat::Session,
-        notice: Option<uuid::Uuid>,
-        feed: Sender<Input>,
-    ) -> End {
+    fn run(&mut self, id: u64, session: chat::Session, notice: Option<uuid::Uuid>) -> End {
         let provider = session.launch.provider;
         let place = translate::Place::local(session.launch.recipe.working_directory.clone());
         let snapshot = match self.attach(session) {
@@ -459,30 +482,9 @@ impl Connection {
             self.outbox.error(Some(id), stopped_during_attach());
             return End::Phone;
         }
-        // From here on the reader thread waits for frames for as long as the
-        // conversation is followed.
-        let reader = self
-            .stream
-            .set_read_timeout(None)
-            .and_then(|()| self.stream.try_clone());
-        let mut reader = match reader {
-            Ok(stream) => stream,
-            Err(error) => {
-                return End::Conversation(format!("Could not follow the chat: {error}"));
-            }
-        };
-        thread::Builder::new()
-            .name("mobile-conversation-read".into())
-            .spawn(move || {
-                loop {
-                    let frame = read_frame::<ServerEnvelope>(&mut reader);
-                    let last = !matches!(frame, Ok(Some(_)));
-                    if feed.send(Input::Frame(Box::new(frame))).is_err() || last {
-                        return;
-                    }
-                }
-            })
-            .expect("spawn mobile conversation reader");
+        if let Err(error) = self.read_frames() {
+            return End::Conversation(format!("Could not follow the chat: {error}"));
+        }
         loop {
             // A phone that is behind gets the conversation as it stands once
             // it catches up, rather than every publication on the way.
@@ -559,7 +561,8 @@ impl Connection {
                 Ok(Input::Command(Command::Read { id, checkpoint })) => {
                     self.acknowledge_view(&mut followed, id, checkpoint)
                 }
-                Ok(Input::Frame(frame)) => match *frame {
+                Ok(Input::Frame(link, _)) if link != self.link => Ok(()),
+                Ok(Input::Frame(_, frame)) => match *frame {
                     Ok(Some(envelope)) => self.envelope(&mut followed, envelope),
                     Ok(None) => Err(End::Daemon(
                         "The computer's cagents background service stopped.".into(),
@@ -571,6 +574,157 @@ impl Connection {
                 return end;
             }
         }
+    }
+
+    /// Have a thread read this connection's frames for as long as it lasts.
+    fn read_frames(&mut self) -> std::io::Result<()> {
+        self.stream.set_read_timeout(None)?;
+        let mut reader = self.stream.try_clone()?;
+        let feed = self.feed.clone();
+        let link = self.link + 1;
+        thread::Builder::new()
+            .name("mobile-conversation-read".into())
+            .spawn(move || {
+                loop {
+                    let frame = read_frame::<ServerEnvelope>(&mut reader);
+                    let last = !matches!(frame, Ok(Some(_)));
+                    if feed.send(Input::Frame(link, Box::new(frame))).is_err() || last {
+                        return;
+                    }
+                }
+            })?;
+        self.link = link;
+        Ok(())
+    }
+
+    /// Go on with the conversation as the daemon hosts it now, resumed first
+    /// where `resume` says so, on a connection of its own. The phone keeps the
+    /// watch it opened: it hears only what differs from what it has. On an
+    /// error everything stays as it was.
+    ///
+    /// What the previous connection was asked is left for [`Self::ask_again`].
+    fn reopen(&mut self, followed: &mut Followed, resume: bool) -> Result<(), api::Error> {
+        let attached = (self.open)(self.chat_id, resume)
+            .map_err(|failure| match failure {
+                Failure::Refused(error) => error,
+                Failure::DaemonLost(message) => api_error(api::ErrorCode::Unavailable, &message),
+            })
+            .and_then(|opening| {
+                let previous = (
+                    std::mem::replace(&mut self.stream, opening.stream),
+                    std::mem::replace(&mut self.chat_id, opening.session.id),
+                );
+                // Numbered on, so no answer is taken for an earlier one's.
+                self.next_request_id = self.next_request_id.max(opening.next_request_id);
+                let attached = self.attach(opening.session).and_then(|snapshot| {
+                    self.read_frames().map_err(|error| unavailable(&error))?;
+                    Ok(snapshot)
+                });
+                match attached {
+                    Ok(snapshot) => {
+                        let _ = previous.0.shutdown(Shutdown::Both);
+                        Ok(snapshot)
+                    }
+                    Err(error) => {
+                        (self.stream, self.chat_id) = previous;
+                        Err(error)
+                    }
+                }
+            });
+        match attached {
+            Ok(snapshot) => {
+                followed.snapshot = snapshot;
+                followed.changed = true;
+                followed.reading = false;
+                followed.ending = false;
+                self.publish(followed, None);
+                Ok(())
+            }
+            Err(error) => {
+                // Stopped meanwhile, which only reached the other connection.
+                if self.socket.register(&self.stream).is_err() {
+                    let _ = self.stream.shutdown(Shutdown::Both);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Settle what the connection before this one was asked and can't answer
+    /// any more. `refused` says which request the daemon turned down only
+    /// because the conversation was paused.
+    fn ask_again(&mut self, followed: &mut Followed, refused: Option<u64>) -> Result<(), End> {
+        let mut unanswered: Vec<_> = std::mem::take(&mut self.pending).into_iter().collect();
+        unanswered.sort_unstable_by_key(|(request_id, _)| *request_id);
+        let mut unanswered = unanswered.into_iter();
+        while let Some((request_id, pending)) = unanswered.next() {
+            let asked = match pending {
+                Pending::Chat {
+                    id,
+                    attached,
+                    changes,
+                    again: Some(request),
+                } if refused == Some(request_id)
+                    // Taken once, however often it is delivered.
+                    || matches!(*request, ClientRequest::ChatDeliver { .. }) =>
+                {
+                    let request = readdressed(*request, self.chat_id);
+                    match self.request(request) {
+                        Ok(request_id) => {
+                            self.pending.insert(
+                                request_id,
+                                Pending::Chat {
+                                    id,
+                                    attached,
+                                    changes,
+                                    again: None,
+                                },
+                            );
+                            Ok(())
+                        }
+                        Err(error) => {
+                            self.outbox.error(Some(id), unavailable(&error));
+                            Err(End::Daemon(lost(&error)))
+                        }
+                    }
+                }
+                Pending::Chat {
+                    id, changes: true, ..
+                } => {
+                    self.outbox.error(Some(id), outcome_unknown());
+                    Ok(())
+                }
+                Pending::Read { refresh, .. } => {
+                    if let Some(refresh) = refresh {
+                        if self.read_checkpoint_ready.is_none() {
+                            self.read_checkpoint_ready = Some(refresh);
+                        } else {
+                            self.outbox.ok(refresh.id);
+                        }
+                    }
+                    Ok(())
+                }
+                Pending::ReadCheckpoint { id } => self.refresh_read_checkpoint(followed, id),
+                Pending::Chat { id, .. }
+                | Pending::AcknowledgeChat { id, .. }
+                | Pending::Detail { id, .. } => {
+                    self.outbox.error(
+                        Some(id),
+                        api_error(
+                            api::ErrorCode::Unavailable,
+                            "The chat was resuming. Try again.",
+                        ),
+                    );
+                    Ok(())
+                }
+            };
+            if let Err(end) = asked {
+                // Answered with everything else the watch leaves open.
+                self.pending.extend(unanswered);
+                return Err(end);
+            }
+        }
+        Ok(())
     }
 
     /// Send the phone what changed since it was last sent anything.
@@ -699,8 +853,26 @@ impl Connection {
         key: Option<chat::DeliveryKey>,
         attached: Option<Attached>,
     ) -> Result<(), End> {
-        let command = match admissible(&followed.snapshot, followed.provider, command) {
-            Ok(command) => command,
+        let admitted =
+            admissible(&followed.snapshot, followed.provider, command).and_then(|command| {
+                let resumed = translate::parked(&followed.snapshot) && command.resumes_parked();
+                if resumed {
+                    self.reopen(followed, true)?;
+                }
+                Ok((command, resumed))
+            });
+        let command = match admitted {
+            Ok((command, resumed)) => {
+                if resumed && let Err(end) = self.ask_again(followed, None) {
+                    if let Some(attached) = attached {
+                        attached.files.refused();
+                    }
+                    self.outbox
+                        .error(Some(id), unavailable(&"the connection closed"));
+                    return Err(end);
+                }
+                command
+            }
             Err(error) => {
                 if let Some(attached) = attached {
                     attached.files.refused();
@@ -719,14 +891,15 @@ impl Connection {
             },
             None => ClientRequest::ChatCommand { chat_id, command },
         };
-        match self.request(request) {
-            Ok(request_id) => {
+        match self.send(request) {
+            Ok((request_id, request)) => {
                 self.pending.insert(
                     request_id,
                     Pending::Chat {
                         id,
                         attached,
                         changes,
+                        again: Some(Box::new(request)),
                     },
                 );
                 Ok(())
@@ -821,6 +994,12 @@ impl Connection {
                 ServerMessage::MobileChanged {
                     topic: MobileWatch::Conversation(chat_id),
                 } if chat_id == self.chat_id => {
+                    // A paused conversation may have been resumed elsewhere
+                    // under the same identity.
+                    if translate::parked(&followed.snapshot) && self.reopen(followed, false).is_ok()
+                    {
+                        return self.ask_again(followed, None);
+                    }
                     followed.ending = true;
                     followed.changed = true;
                     Ok(())
@@ -985,6 +1164,7 @@ impl Connection {
                                         id,
                                         attached: None,
                                         changes: false,
+                                        again: None,
                                     },
                                 );
                             }
@@ -1003,6 +1183,37 @@ impl Connection {
                     internal("The background service answered a read unexpectedly."),
                 ),
             },
+            // The provider paused before the message reached it.
+            Some(Pending::Chat {
+                id,
+                attached,
+                changes,
+                again: Some(request),
+            }) if matches!(
+                &envelope.message,
+                ServerMessage::Error(error)
+                    if error.code == ProtocolErrorCode::NotAdmitted
+                        && error.message == chat::failure::PARKED_BEFORE_INPUT
+            ) =>
+            {
+                if let Err(error) = self.reopen(followed, true) {
+                    if let Some(attached) = attached {
+                        attached.files.refused();
+                    }
+                    self.outbox.error(Some(id), error);
+                    return Ok(());
+                }
+                self.pending.insert(
+                    request_id,
+                    Pending::Chat {
+                        id,
+                        attached,
+                        changes,
+                        again: Some(request),
+                    },
+                );
+                return self.ask_again(followed, Some(request_id));
+            }
             Some(Pending::Chat { id, attached, .. }) => match envelope.message {
                 ServerMessage::Response { .. } => {
                     if let Some(attached) = attached {
@@ -1115,18 +1326,60 @@ impl Connection {
     }
 
     fn request(&mut self, request: ClientRequest) -> Result<u64, FrameError> {
+        self.send(request).map(|(request_id, _)| request_id)
+    }
+
+    /// As [`Self::request`], handing the request back.
+    fn send(&mut self, request: ClientRequest) -> Result<(u64, ClientRequest), FrameError> {
         let request_id = self.next_request_id;
         self.next_request_id += 1;
-        write_frame(
-            &mut self.stream,
-            &ClientEnvelope {
-                version: PROTOCOL_VERSION,
-                request_id,
-                proof: Some(self.proof.clone()),
-                request,
-            },
-        )?;
-        Ok(request_id)
+        let envelope = ClientEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id,
+            proof: Some(self.proof.clone()),
+            request,
+        };
+        write_frame(&mut self.stream, &envelope)?;
+        Ok((request_id, envelope.request))
+    }
+}
+
+/// The conversation as the daemon hosts it, also one whose idle provider it
+/// let go, or `None` once it ended.
+fn hosted(
+    control: &mut ControlClient,
+    chat_id: TerminalId,
+) -> Result<Option<chat::Session>, ControlError> {
+    let running = control
+        .list_chats()?
+        .into_iter()
+        .find(|session| session.id == chat_id);
+    if running.is_some() {
+        return Ok(running);
+    }
+    match control.hosted_chat(chat_id, false) {
+        Err(ControlError::Remote {
+            code: ProtocolErrorCode::TerminalNotFound,
+            ..
+        }) => Ok(None),
+        found => found,
+    }
+}
+
+/// `request` made of the conversation `chat_id` instead.
+fn readdressed(request: ClientRequest, chat_id: TerminalId) -> ClientRequest {
+    match request {
+        ClientRequest::ChatDeliver {
+            command, delivery, ..
+        } => ClientRequest::ChatDeliver {
+            chat_id,
+            command,
+            delivery,
+        },
+        ClientRequest::ChatCommand { command, .. } => {
+            ClientRequest::ChatCommand { chat_id, command }
+        }
+        request => request,
     }
 }
 
@@ -1192,7 +1445,10 @@ pub(super) fn admissible(
             | Command::SetFastMode { .. }
             | Command::Compact
     );
-    if settles && (snapshot.exited || snapshot.read_only_reason.is_some()) {
+    if settles
+        && ((snapshot.exited && !translate::parked(snapshot))
+            || snapshot.read_only_reason.is_some())
+    {
         return refuse("This chat is read-only.");
     }
     match command {

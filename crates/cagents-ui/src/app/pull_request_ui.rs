@@ -588,9 +588,7 @@ impl Cagents {
             Action::OpenFolder(path) if crate::device::is_remote() => {
                 self.browse_device_folder(path)
             }
-            Action::OpenFolder(path) => {
-                project_ui::launch_task(PathBuf::from(file_manager::FOLDER_OPENER), path, false)
-            }
+            Action::OpenFolder(path) => self.open_folder(path),
             Action::OpenCandidate(id) => self.open_candidates(Some(id)),
             Action::Merge(asked) => self.ask_merge(asked),
             Action::OpenCheck(url) | Action::OpenInBrowser(url) => self.open_clicked_link(url),

@@ -639,7 +639,11 @@ class SmokeBoundary(unittest.TestCase):
     def test_an_interrupted_renewal_is_finished_by_the_next_build(self):
         cache = self.earlier_builder_cache()
         stopped = self.initialize_builder_cache(
-            cache, "--renew", prelude='mv() { printf partial > "$CACHE/.cagents-release-cache.pending"; exit 7; }')
+            cache, "--renew", prelude="""
+                mv() {
+                    [[ $3 == *.pending ]] || { command mv "$@"; return; }
+                    printf partial > "$CACHE/.cagents-release-cache.pending"; exit 7
+                }""")
         self.assertEqual(stopped.returncode, 7, stopped.stderr)
         self.assertEqual((cache / ".cagents-release-cache").read_text(), EARLIER_BUILD_CACHE_ID)
         result = self.initialize_builder_cache(cache, "--renew")
@@ -681,7 +685,9 @@ class SmokeBoundary(unittest.TestCase):
         outside = self.directory / "outside"
         (cache / "target").rename(outside)
         (cache / "target").symlink_to(outside)
+        before = {path.name for path in cache.iterdir()}
         self.initialize_builder_cache(cache, "--renew")
+        self.assertEqual({path.name for path in cache.iterdir()}, before | {".lock"}, "a refusal removed something")
         self.assertTrue((cache / "target").is_symlink())
         self.assertEqual((outside / "object").read_text(), "earlier")
 
@@ -691,8 +697,12 @@ class SmokeBoundary(unittest.TestCase):
         failed = self.initialize_builder_cache(cache, "--renew", prelude="find() { return 1; }")
         self.assertNotEqual(failed.returncode, 0)
         self.assertIn("could not remove the other builder's", failed.stderr)
-        self.assertTrue((cache / "rootfs/usr/packaged").exists())
+        # Its own builder, which goes by the marker, must not find half of an entry.
+        self.assertFalse((cache / "rootfs").exists())
+        self.assertTrue((cache / ".discarded-rootfs/usr/packaged").exists())
         self.assertEqual((cache / ".cagents-release-cache").read_text(), EARLIER_BUILD_CACHE_ID)
+        # It may have built in the cache since.
+        (cache / "rootfs").mkdir()
         result = self.initialize_builder_cache(cache, "--renew")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_renewed(cache)

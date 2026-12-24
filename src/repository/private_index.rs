@@ -539,6 +539,112 @@ mod tests {
         assert_eq!(fs::metadata(&real).unwrap().modified().unwrap(), checkout);
     }
 
+    /// A repository names programs in every setting a read could follow, and
+    /// none of them runs.
+    #[test]
+    fn reads_run_nothing_that_the_repository_configures() {
+        use crate::{
+            process::CancellationToken,
+            repository::{HistoryRequest, HistoryRevision, RepositoryService},
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let repository = repository();
+        let root = repository.path();
+        let outside = tempfile::tempdir().unwrap();
+        let ran = outside.path().join("ran");
+        let program = |path: &Path| {
+            // Signs too, so that history has a signature to check.
+            let script = format!(
+                "#!/bin/sh\necho \"$0\" >> '{}'\ncat >/dev/null\necho '[GNUPG:] SIG_CREATED ' >&2\n\
+                 printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nx\\n-----END PGP SIGNATURE-----\\n'\n",
+                ran.display()
+            );
+            fs::write(path, script).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let tool = outside.path().join("tool");
+        program(&tool);
+        let hooks = outside.path().join("hooks");
+        fs::create_dir(&hooks).unwrap();
+        program(&hooks.join("post-index-change"));
+        let tool = tool.to_str().unwrap();
+
+        fs::write(root.join(".gitattributes"), "tracked diff=shown\n").unwrap();
+        git(root, &["add", ".gitattributes"]);
+        git(
+            root,
+            &[
+                "-c",
+                &format!("gpg.program={tool}"),
+                "commit",
+                "-qS",
+                "-m",
+                "signed",
+            ],
+        );
+        for (setting, value) in [
+            ("core.hooksPath", hooks.to_str().unwrap()),
+            ("core.fsmonitor", tool),
+            ("diff.external", tool),
+            ("diff.shown.textconv", tool),
+            ("gpg.program", tool),
+            ("log.showSignature", "true"),
+        ] {
+            git(root, &["config", setting, value]);
+        }
+        fs::write(root.join("tracked"), "one\ntwo\n").unwrap();
+        // Older than the files it records, so that Git refreshes the copy.
+        let index = fs::File::options()
+            .write(true)
+            .open(root.join(".git/index"))
+            .unwrap();
+        index
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
+            .unwrap();
+        drop(index);
+        // The settings do run programs where nothing holds them back.
+        git(root, &["log", "-1"]);
+        assert!(ran.exists());
+        fs::remove_file(&ran).unwrap();
+
+        let cache = tempfile::tempdir().unwrap();
+        let indexes = Arc::new(PrivateIndexes::at(cache.path()).unwrap());
+        let service = RepositoryService::system("git").with_private_indexes(indexes.clone());
+        let cancellation = CancellationToken::new();
+        let before = |copy: &IndexCopy| fs::metadata(copy.path()).unwrap().modified().unwrap();
+        assert!(indexes.copy(root).is_none());
+        let copied = before(&indexes.copy(root).unwrap());
+        for _ in 0..3 {
+            let status = service
+                .status_with_untracked(root, true, &cancellation)
+                .unwrap();
+            assert_eq!(status.entries.len(), 1, "{:?}", status.entries);
+        }
+        assert!(
+            before(&indexes.copy(root).unwrap()) > copied,
+            "Git rewrote the copy, which is when it runs the hook"
+        );
+        service.snapshot(root, &cancellation).unwrap();
+        let history = service
+            .history(
+                &HistoryRequest {
+                    worktree: root.to_owned(),
+                    revision: HistoryRevision::Head,
+                    page: 0,
+                    path: None,
+                },
+                &cancellation,
+            )
+            .unwrap();
+        assert_eq!(history.len(), 2);
+        assert!(
+            !ran.exists(),
+            "ran {}",
+            fs::read_to_string(&ran).unwrap_or_default()
+        );
+    }
+
     #[test]
     fn status_never_refreshes_a_nested_repositorys_real_index() {
         // A submodule, and a clone added as a bare gitlink with no

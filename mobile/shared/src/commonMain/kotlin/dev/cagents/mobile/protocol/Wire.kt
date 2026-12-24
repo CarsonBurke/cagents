@@ -697,11 +697,15 @@ sealed class Call(val op: String) {
         }
     }
 
-    /** What a new agent in [project], or in its worktree [worktree], can start on, and the project's worktrees. */
-    data class ReadWorkOptions(val project: String, val worktree: String? = null) : Call("work.options") {
+    /**
+     * What a new agent in [project], or in its worktree [worktree], can start on, and the project's worktrees.
+     * [fresh] has the computer first read again the models its list is old of, which can take most of a minute.
+     */
+    data class ReadWorkOptions(val project: String, val worktree: String? = null, val fresh: Boolean = false) : Call("work.options") {
         override fun params() = buildJsonObject {
             put("project", project)
             worktree?.let { put("worktree", it) }
+            if (fresh) put("fresh", true)
         }
     }
 

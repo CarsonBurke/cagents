@@ -2457,6 +2457,7 @@ fn first_model_read_uses_moved_native_pane_instead_of_stale_managed_placement() 
             skip: None,
             skipped_occurrences: None,
             account: None,
+            said: None,
             diagnostic: None,
         },
         agent: Some(automated),
