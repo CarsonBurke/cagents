@@ -1668,6 +1668,9 @@ struct Claude {
     compaction_failed: bool,
     /// Why Claude Code makes its request again, until that is answered.
     trying_again: Option<String>,
+    /// How much of the running compaction's summary is written, as Claude Code
+    /// last said.
+    compacted: Option<u64>,
     /// The running main turn received content this version cannot show.
     turn_unsupported_content: bool,
     /// The running main turn produced something the transcript can show.

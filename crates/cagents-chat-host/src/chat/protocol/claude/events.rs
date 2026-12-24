@@ -420,6 +420,7 @@ impl Claude {
                 compaction_summary_due,
                 compaction_failed,
                 trying_again,
+                compacted,
                 turn_unsupported_content,
                 turn_visible_content,
                 login,

@@ -1033,7 +1033,8 @@ impl Claude {
     }
     /// Claude Code's request failed and it makes it again by itself, which it
     /// does for minutes when the network is gone. A first time that is soon
-    /// over says nothing. One of a subagent comes as its tool's progress.
+    /// over says nothing. One of a subagent mostly comes as its tool's
+    /// progress instead.
     pub(super) fn try_again(&mut self, frame: &Value, step: &mut Step) {
         if frame["parent_tool_use_id"]
             .as_str()
@@ -1086,11 +1087,17 @@ impl Claude {
         }
         match frame["status"].as_str() {
             Some("compacting") => {
+                let written = frame["compact_output_chars"].as_u64();
                 if self.activity.is_compacting() {
-                    // Claude Code repeats it while the compaction runs.
-                    self.answered(step);
+                    // Claude Code repeats it while the compaction runs. Only
+                    // more of the summary shows that Claude answers.
+                    if written > self.compacted {
+                        self.compacted = written;
+                        self.answered(step);
+                    }
                     return;
                 }
+                self.compacted = written;
                 // Claude Code compacts only within a turn. One that it
                 // started by itself, such as for a background task's notice,
                 // or the one that takes the messages a Send now made way for,

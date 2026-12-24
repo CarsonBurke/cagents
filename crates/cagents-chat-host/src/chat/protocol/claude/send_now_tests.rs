@@ -1026,11 +1026,15 @@ fn a_request_claude_code_makes_again_says_why_until_it_is_answered() {
     assert_eq!(shown(&answer), Some((true, WORKING)));
 
     // A compaction makes requests too.
-    let status = |status: Option<&str>| json!({"type":"system","subtype":"status","status":status});
-    adapter.receive(status(Some("compacting"))).unwrap();
+    adapter.receive(compacting(10)).unwrap();
     let held = adapter.receive(retry(3, None)).unwrap();
     assert_eq!(shown(&held), Some((true, lost)));
-    let over = adapter.receive(status(None)).unwrap();
+    // It says that it runs whether or not it is answered.
+    assert!(adapter.receive(compacting(10)).unwrap().events.is_empty());
+    let more = adapter.receive(compacting(20)).unwrap();
+    assert_eq!(shown(&more), Some((true, COMPACTING)));
+    adapter.receive(retry(3, None)).unwrap();
+    let over = adapter.receive(compacted("success")).unwrap();
     assert_eq!(shown(&over), Some((true, WORKING)));
 
     // One that gives up ends the turn.
