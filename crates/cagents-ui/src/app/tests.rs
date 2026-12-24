@@ -19532,6 +19532,77 @@ fn staging_shortcut_works_on_a_non_latin_layout() {
 }
 
 #[test]
+fn a_diffs_stage_acts_on_its_own_worktree_whatever_the_panel_shows() {
+    let sibling = Path::new("/repo/fix-sidebar");
+    let staged = |act: &dyn Fn(CardId, &RepositoryRuntime) -> RepositoryAction, worktree: &Path| {
+        let mut app = context_inspector_test_app(true);
+        let shown = install_panel(&mut app);
+        let card = app.workspace.focused().unwrap();
+        let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
+        runtime.descriptor.worktree = worktree.to_path_buf();
+        drop(runtime.working_diff_task(card));
+        let action = act(card, &runtime);
+        app.cards
+            .insert(card, CardRuntime::Repository(Box::new(runtime)));
+        assert!(app.source_control_is_bound(&shown));
+        drop(app.update(Message::Repository(action)));
+        assert!(
+            !app.source_control_mutations
+                .contains_key(&shown.canonical_path)
+        );
+        (
+            app.source_control_mutations
+                .get(worktree)
+                .map(|mutation| mutation.kind),
+            app.status.is_some(),
+        )
+    };
+    let hunk = |card, runtime: &RepositoryRuntime| RepositoryAction::StageHunk {
+        card,
+        hunk: runtime.shown_hunk(0).unwrap(),
+        stage: true,
+    };
+    let file = |card, _: &RepositoryRuntime| RepositoryAction::StageSelected { card, stage: true };
+    assert_eq!(staged(&hunk, sibling), (Some(MutationKind::Stage), false));
+    assert_eq!(staged(&file, sibling), (Some(MutationKind::Stage), false));
+    // No open project lists this one, and the press is answered.
+    assert_eq!(staged(&hunk, Path::new("/gone")), (None, true));
+}
+
+#[test]
+fn undo_in_a_diff_brings_back_the_change_reverted_there() {
+    let mut app = context_inspector_test_app(true);
+    install_panel(&mut app);
+    let card = app.workspace.focused().unwrap();
+    let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
+    drop(runtime.working_diff_task(card));
+    let hunk = runtime.shown_hunk(0).unwrap();
+    app.cards
+        .insert(card, CardRuntime::Repository(Box::new(runtime)));
+    let text = |app: &Cagents| match &app.cards[&card] {
+        CardRuntime::Repository(runtime) => runtime.editor_text().unwrap(),
+        _ => panic!("the diff's pane"),
+    };
+    drop(
+        app.update(Message::Repository(RepositoryAction::RevertHunk {
+            card,
+            hunk,
+        })),
+    );
+    assert_eq!(text(&app), "removed\nkept\n");
+    let undo = || {
+        KeyPress::character("z")
+            .code(keyboard::key::Code::KeyZ)
+            .modifiers(keyboard::Modifiers::COMMAND)
+    };
+    // A field that took the chord keeps it.
+    drop(app.update(undo().message(true)));
+    assert_eq!(text(&app), "removed\nkept\n");
+    drop(app.update(undo().message(false)));
+    assert_eq!(text(&app), "added\nkept\n");
+}
+
+#[test]
 fn configured_command_takes_priority_over_the_editor_staging_shortcut() {
     let mut app = context_inspector_test_app(true);
     let worktree = install_panel(&mut app);

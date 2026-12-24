@@ -192,6 +192,7 @@ pub(super) struct State {
     /// they come back by themselves within seconds of the connection.
     pub(super) disconnected: HashSet<ProjectId>,
     pub(super) probe: LostProbe,
+    pub(super) statuses: super::device_statuses::State,
     /// What the device has said about the worktrees it is creating.
     pub(super) creations: worktree_operations::DeviceCreations,
 }
@@ -274,6 +275,7 @@ impl State {
         self.disconnected.remove(&project);
         self.probe.forget(project);
         self.probe.retain(&self.disconnected);
+        self.statuses.forget(project);
     }
 }
 
@@ -663,6 +665,7 @@ impl Default for State {
             repositories_read: HashSet::new(),
             disconnected: HashSet::new(),
             probe: LostProbe::default(),
+            statuses: super::device_statuses::State::default(),
             creations: worktree_operations::DeviceCreations::default(),
         }
     }
@@ -1250,9 +1253,26 @@ impl Cagents {
                 existence: Existence::Open,
             }));
         }
+        // A row keeps the changes and commits last read for it until they
+        // are read again.
+        let mut shown = std::mem::take(&mut project.worktrees)
+            .into_iter()
+            .map(|row| (row.id, row))
+            .collect::<HashMap<_, _>>();
+        // One that appeared or changed branch is read without a rest.
+        let mut unread = false;
         project.worktrees = records
             .iter()
-            .map(|record| SidebarWorktree::from_repository(record, None))
+            .map(|record| {
+                let Some(mut row) = shown.remove(&record.id) else {
+                    unread = true;
+                    return SidebarWorktree::from_repository(record, None);
+                };
+                let was_on = row.branch.clone();
+                row.apply_repository(record, None, None);
+                unread |= row.branch != was_on;
+                row
+            })
             .collect();
         project.unreachable = None;
         let asked = std::mem::take(&mut project.reloading);
@@ -1288,6 +1308,10 @@ impl Cagents {
         // is removed: the device's Git records, not this computer's, say.
         self.remember_worktree_branches(project_id);
         let github = self.device_checkouts_listed(project_id, records, asked);
+        if unread {
+            self.device_ui.statuses.wake(project_id);
+        }
+        let statuses = self.read_device_statuses(project_id, asked);
         let pull_requests = if was_disconnected {
             // Reconnecting lifts transient transport backoff for this device
             // without touching any active GitHub rate-limit cooldown.
@@ -1308,6 +1332,7 @@ impl Cagents {
             reconciled,
             creations,
             github,
+            statuses,
             pull_requests,
             self.enter_chosen_device_project(),
         ])

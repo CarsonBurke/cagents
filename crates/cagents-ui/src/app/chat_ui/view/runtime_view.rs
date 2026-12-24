@@ -3873,7 +3873,7 @@ impl Runtime {
         // be toggled in Settings or from the bar's context menu.
         let fit = FooterFit::for_width(content_width);
         let mut status: Vec<Element<'_, Message>> = Vec::new();
-        // Where a pane shown in another project's channel works, at every
+        // Where a pane shown in another project works, at every
         // width: it says which files the conversation edits.
         if let Some(works_in) = &place.works_in {
             status.push(crate::interaction::tooltip_above(
@@ -3887,9 +3887,7 @@ impl Runtime {
                     .spacing(step::GAP_XS)
                     .align_y(Alignment::Center),
                 ),
-                format!(
-                    "{works_in}\nShown in this channel; its files and branch stay where it works"
-                ),
+                format!("{works_in}\nOnly shown here; its files and branch stay where it works"),
             ));
         } else if status_bar.branch
             && fit != FooterFit::Tight
