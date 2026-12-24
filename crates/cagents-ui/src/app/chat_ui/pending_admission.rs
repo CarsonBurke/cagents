@@ -1223,6 +1223,15 @@ impl Cagents {
         }
     }
 
+    /// Whether the chat `card`, which awaits admission, is on its way: not a
+    /// copy, not fenced, and not waiting for the reader to try again.
+    pub(in crate::app) fn chat_opens_by_itself(&self, card: CardId) -> bool {
+        matches!(
+            self.pending_pane(card),
+            PendingPane::Waiting { retry: false, .. }
+        )
+    }
+
     /// Stashes what the chat `card` shows and takes away its runtime, so the
     /// pane reopens as `session` with the same draft, attachments, queued
     /// prompts and model, and with its caret and selection where they were.

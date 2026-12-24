@@ -18422,6 +18422,15 @@ fn a_chat_awaiting_admission_still_reads_its_work() {
         app.card_agent(app.card_state(card).unwrap()),
         Some((Provider::Codex, crate::agent::standing::Standing::Starting))
     );
+    // One held back until the reader acts isn't on its way.
+    app.shared_views.quarantined.insert(card);
+    assert_eq!(
+        app.card_agent(app.card_state(card).unwrap()),
+        Some((
+            Provider::Codex,
+            crate::agent::standing::Standing::NotConnected
+        ))
+    );
 }
 
 /// A chat labels the pull requests its conversation named from what was
