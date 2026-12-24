@@ -21,6 +21,10 @@ pub enum ValidationError {
     InvalidBranch(String),
     #[error("base revision is invalid: {0}")]
     InvalidBase(String),
+    #[error(
+        "This repository has no commits yet. Commit something first, then create the worktree."
+    )]
+    NoCommits,
     #[error("tracking requires a local or remote branch base")]
     TrackingRequiresBranch,
     #[error("destination root is not a directory")]

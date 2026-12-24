@@ -929,6 +929,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_repository_without_commits_says_what_a_worktree_needs() {
+        let Some(_git_fixture) = isolated_git_test(concat!(
+            module_path!(),
+            "::a_repository_without_commits_says_what_a_worktree_needs"
+        )) else {
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        git(&root, &["init", "-b", "main"]);
+        let refused = RepositoryService::system("git")
+            .resolve_worktree_request(
+                &WorktreeInput {
+                    repository: root.clone(),
+                    input: "first".into(),
+                    base: String::new(),
+                    managed_directory: String::new(),
+                    destination: String::new(),
+                    operation_id: OperationId::new(),
+                },
+                &CancellationToken::new(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                RepositoryError::Validation(ValidationError::NoCommits)
+            ),
+            "{refused}"
+        );
+    }
+
     #[cfg(feature = "ui")]
     #[test]
     fn journaled_creation_refuses_effectively_unignored_destination() {
