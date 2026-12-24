@@ -401,6 +401,10 @@ impl State {
         };
         self.discussion.summary = text_editor::Content::with_text(&drafts.summary);
         self.discussion.comment = text_editor::Content::with_text(&drafts.comment);
+        // What is written next goes on from it.
+        for draft in [&mut self.discussion.summary, &mut self.discussion.comment] {
+            draft.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+        }
         self.discussion.event = drafts.event;
         self.discussion.unknown = drafts.unknown;
         self.discussion.sent = drafts.sent;

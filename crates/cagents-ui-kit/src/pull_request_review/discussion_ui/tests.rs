@@ -1706,6 +1706,15 @@ fn write_comment(state: &mut State, text: &str) {
     );
 }
 
+#[test]
+fn a_kept_comment_goes_on_from_its_end() {
+    let (state, _) = commented("Rename this");
+    let mut restored = ready_unselected();
+    restored.restore_drafts(state.local_drafts(), None);
+    write_comment(&mut restored, ", please");
+    assert_eq!(restored.answer_text().trim_end(), "Rename this, please");
+}
+
 /// What pressing `name` in the comment box asks for, unfenced, if it can be pressed.
 fn press_in_box(state: &State, name: &str) -> Option<Action> {
     let pressed = crate::pull_request_review::tests::press_named(

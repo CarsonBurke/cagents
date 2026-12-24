@@ -484,15 +484,16 @@ progress and links to GitHub. To open one that has merged or closed, search for
 its number, such as `#123`, and choose **Open #123**.
 
 A pull request opens on its description. Its start is shown whole, and so is a
-section of a few lines. A longer one is a single line, the heading and the first
+section of a few lines of text. A longer one is a single line, the heading and the first
 sentence, which opens in place when you press it. **Expand all sections**, above the description, opens
 them all, and descriptions you read later start the way you left it. Choosing a
 file shows its diff instead; **Description**, above the files, leads back.
 Pictures are links, and a description with parts written in HTML, which aren't
 shown, says so and links to GitHub.
 
-The box beneath a description takes a comment, or what an agent should do. Typing
-while the pane is focused goes into it, so nothing needs pressing first. **Ask an
+The box beneath a description takes a comment, or what an agent should do. Once
+the pull request has loaded, typing while the pane is focused goes into it, so
+nothing needs pressing first. **Ask an
 agent** puts the text in a chat, where you send it, and **Comment on GitHub**
 posts it.
 

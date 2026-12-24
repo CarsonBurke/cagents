@@ -1105,9 +1105,10 @@ impl Cagents {
     }
 
     /// The same for a pull request pane on a description: what is typed there
-    /// goes into the box beneath, which answers it.
+    /// goes into the box beneath, which answers it. A space alone begins
+    /// nothing.
     pub(super) fn type_into_answer(&mut self, event: &keyboard::Event) -> Option<Task<Message>> {
-        let text = typed(event)?;
+        let text = typed(event).filter(|text| !text.trim().is_empty())?;
         let card = self.workspace.focused()?;
         if !self.card_holds_keyboard(card) {
             return None;
