@@ -72,7 +72,7 @@ impl Connection {
         automation: uuid::Uuid,
         agent: crate::model::AgentId,
     ) -> Result<bool, crate::control::ControlError> {
-        use crate::{agent_execution::Surface, automations::Visibility};
+        use crate::automations::Visibility;
         let Response::Automation(automation) =
             self.request_with_visibility(Request::Show { id: automation })?
         else {
@@ -88,10 +88,7 @@ impl Connection {
         Ok(detail.definition.visibility == Some(Visibility::Headless)
             && !detail.chat_detached
             && (detail.firing.state.is_active() || detail.firing.release_pending)
-            && detail
-                .agent
-                .as_ref()
-                .is_some_and(|run| run.id == agent && run.spec.surface == Surface::Chat))
+            && detail.agent.as_ref().is_some_and(|run| run.id == agent))
     }
 
     pub(in crate::app) fn read_workspace_model(

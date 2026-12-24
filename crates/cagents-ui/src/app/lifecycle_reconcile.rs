@@ -241,6 +241,7 @@ impl Cagents {
             // unload it while it was away no longer matters.
             if transition.to == VisibilityClass::Visible {
                 self.resolve_notice(NoticeKey::PaneUnload(transition.id));
+                tasks.push(self.look_at_automation_pane(transition.id));
             }
             // Whether an unreachable agent still runs can change while its
             // card is out of sight, so it is asked again whenever it is shown.

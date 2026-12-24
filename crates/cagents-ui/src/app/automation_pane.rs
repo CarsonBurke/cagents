@@ -2,7 +2,7 @@
 //!
 //! A background run is shown only because it waits for the person, so reading
 //! and answering it leave the conversation with its automation. Its pane then
-//! stays for as long as it is read, whatever the shared view says, and goes
+//! stays for as long as it is in view, whatever the shared view says, and goes
 //! once the person has left it.
 
 use super::automation_ui::transport;
@@ -15,7 +15,7 @@ use crate::model::ChannelId;
 pub(super) struct State {
     pending: HashMap<CardId, Pending>,
     opened: HashSet<CardId>,
-    /// The background runs' panes being read, which their automations keep.
+    /// The background runs' panes in view, which their automations keep.
     reading: HashSet<CardId>,
     pub(super) offscreen_keyboard: Option<CardId>,
 }
@@ -183,19 +183,6 @@ impl Cagents {
             })
     }
 
-    /// The automation whose run `card` shows.
-    fn automation_of_pane(&self, card: CardId) -> Option<uuid::Uuid> {
-        self.workspace_model
-            .agents
-            .iter()
-            .find(|agent| agent.id.as_uuid() == card.as_uuid())
-            .or_else(|| self.withdrawn_automation_agent(card))
-            .and_then(|agent| match agent.origin {
-                Origin::Automation { id } => Some(id),
-                _ => None,
-            })
-    }
-
     pub(super) fn automation_history_matches(
         &self,
         card: CardId,
@@ -232,14 +219,74 @@ impl Cagents {
     }
 
     /// Whether `card` stays here though the shared view no longer lists it:
-    /// it is the person's, or on its way to them, or they are reading it.
+    /// it is the person's, or on its way to them, or they can be reading it.
     pub(super) fn holds_automation_pane(&self, card: CardId) -> bool {
         let state = &self.shared_views.automation_interaction;
         state.protects(card) || state.reading.contains(&card) && self.automation_pane_in_view(card)
     }
 
+    /// Asks whether the automation keeps the run in `card`, which came into
+    /// view, so that it stays there for as long as it is, focused or not.
+    /// Unlike [`Self::claim_automation_pane`], this never makes it the
+    /// person's.
+    pub(super) fn look_at_automation_pane(&self, card: CardId) -> Task<Message> {
+        let registry = self.workspace_model.identity;
+        let state = &self.shared_views.automation_interaction;
+        if registry == crate::workspace_model::NO_REGISTRY
+            || state.protects(card)
+            || state.reading.contains(&card)
+            || !matches!(
+                self.automation_pane_source(card),
+                Some(HostedSession::Chat(_))
+            )
+        {
+            return Task::none();
+        }
+        let Some(automation) = self.automation_for_card(card) else {
+            return Task::none();
+        };
+        let context = transport::Context::capture();
+        iced::Task::future(async move {
+            let kept = tokio::task::spawn_blocking(move || {
+                let mut client = context
+                    .connect_existing_for(Activity::ViewAutomations)
+                    .ok()?;
+                if client.workspace_registry_identity().ok()? != registry {
+                    return None;
+                }
+                let agent = crate::model::AgentId::from_uuid(card.as_uuid());
+                client.background_run_keeps(automation, agent).ok()
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+            Message::AutomationPaneSeen {
+                card,
+                registry,
+                kept,
+            }
+        })
+        .map(cosmic::Action::App)
+    }
+
+    /// Holds a pane still in view that its automation keeps.
+    pub(super) fn automation_pane_seen(&mut self, card: CardId, registry: uuid::Uuid, kept: bool) {
+        if kept
+            && self.workspace_model.identity == registry
+            && self.automation_pane_in_view(card)
+            && self.automation_pane_source(card).is_some()
+            && !self.shared_views.automation_interaction.protects(card)
+        {
+            self.shared_views
+                .automation_interaction
+                .reading
+                .insert(card);
+        }
+    }
+
     /// Stops holding the panes the person has left. One whose run ended while
-    /// they read it goes now.
+    /// it was in view goes now.
     pub(super) fn leave_automation_panes(&mut self) -> Task<Message> {
         if self.shared_views.automation_interaction.reading.is_empty() {
             return Task::none();
@@ -316,8 +363,10 @@ impl Cagents {
         {
             return None;
         }
-        let read_of = if reads {
-            self.automation_of_pane(card)
+        // Only a conversation tells reading from writing: what is typed in a
+        // terminal goes straight to its program.
+        let read_of = if reads && matches!(source, HostedSession::Chat(_)) {
+            self.automation_for_card(card)
         } else {
             None
         };

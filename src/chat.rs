@@ -2190,6 +2190,53 @@ impl Command {
         }
     }
 
+    /// Whether a person who sends this directs the agent from then on, rather
+    /// than only reading its conversation.
+    pub fn directs_agent(&self) -> bool {
+        match self {
+            Self::ResumeAfterLogin { .. }
+            | Self::Prompt { .. }
+            | Self::Interrupt
+            | Self::StopSubagent { .. }
+            | Self::Answer { .. }
+            | Self::RevisePlan { .. }
+            | Self::SetModel { .. }
+            | Self::SetFastMode { .. }
+            | Self::SetPermissionMode { .. }
+            | Self::UpdatePermissionSettings { .. }
+            | Self::DismissPermissionDenial { .. }
+            | Self::Compact
+            | Self::Slash { .. }
+            | Self::RemoveQueued { .. }
+            | Self::StartQueued { .. }
+            | Self::SetInterruptMode { .. }
+            | Self::Branch { .. }
+            | Self::SendQueuedNow => true,
+            // Showing another part of the conversation, or reading what is
+            // known about it.
+            Self::Refresh
+            | Self::LoadEarlier
+            | Self::LoadLater
+            | Self::Seek { .. }
+            | Self::LoadFileChanges { .. }
+            | Self::LoadFileChangePatches { .. }
+            | Self::ReadTextCopy { .. }
+            | Self::ListBranches
+            | Self::RefreshPermissions => false,
+            // A side question reads the conversation without joining it, so
+            // asking one takes no agent over from its owner.
+            Self::SideQuestion(_) => false,
+            // Stopping a scheduled run, or running one the agent missed now,
+            // leaves who directs the agent as it is. Only the daemon shows or
+            // runs a schedule, so a person's request for either is refused
+            // without taking anything over.
+            Self::StopScheduled(_)
+            | Self::RunMissed(_)
+            | Self::ShowSchedule(_)
+            | Self::RunScheduled { .. } => false,
+        }
+    }
+
     /// Whether files go to the provider with this command.
     pub fn carries_attachments(&self) -> bool {
         matches!(

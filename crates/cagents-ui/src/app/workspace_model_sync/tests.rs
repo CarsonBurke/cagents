@@ -5411,6 +5411,74 @@ fn a_background_run_stays_while_it_is_read_and_goes_once_left() {
 }
 
 #[test]
+fn a_background_run_in_view_stays_without_being_focused() {
+    for kept in [false, true] {
+        let (mut app, mut model, pane, _) = mounted_automation_chat();
+        assert_eq!(
+            app.workspace.visibility(pane.id),
+            Some(VisibilityClass::Visible)
+        );
+        assert_ne!(app.look_at_automation_pane(pane.id).units(), 0);
+        drop(app.update(Message::AutomationPaneSeen {
+            card: pane.id,
+            registry: model.identity,
+            kept,
+        }));
+        assert!(!app.shared_views.automation_interaction.protects(pane.id));
+
+        model.sequence += 1;
+        model.views[0].revision += 1;
+        model.views[0].panes.clear();
+        let elsewhere = model.agents[0].spec.target.channel().unwrap();
+        drop(app.apply_workspace_model_update(ModelUpdate::Read(model)));
+        assert_eq!(app.card_state(pane.id).is_some(), kept);
+
+        drop(app.navigate_to_channel(elsewhere));
+        drop(app.update(Message::AutomationPaneLeft));
+        assert!(app.card_state(pane.id).is_none());
+    }
+}
+
+/// The next run of a reused conversation can wait while the person still has
+/// the last one's pane in view.
+#[test]
+fn a_run_that_waits_while_the_last_ones_pane_is_held_goes_on_in_it() {
+    let (mut app, mut model, pane, _) = mounted_automation_chat();
+    let elsewhere = model.agents[0].spec.target.channel().unwrap();
+    drop(app.update(Message::FocusCard(pane.id)));
+    keep_background_run(&mut app, pane.id);
+    let published = intercept_publishes(&mut app);
+    let mut list = |app: &mut Cagents, listed: bool| {
+        model.sequence += 1;
+        model.views[0].revision += 1;
+        model.views[0].panes = if listed {
+            vec![pane.clone()]
+        } else {
+            Vec::new()
+        };
+        drop(app.apply_workspace_model_update(ModelUpdate::Read(model.clone())));
+        let panes = app.workspace.order().filter(|id| *id == pane.id).count();
+        assert_eq!(panes, 1);
+        assert!(app.cards.contains_key(&pane.id));
+        assert!(!app.shared_views.automation_interaction.protects(pane.id));
+    };
+
+    list(&mut app, false);
+    list(&mut app, true);
+    assert!(app.shared_views.attached.contains(&pane.id));
+    // It ends too, still in view.
+    list(&mut app, false);
+    assert!(drain(&published).iter().all(|edit| !matches!(
+        edit,
+        ModelEdit::ChangeView { change, .. } if change.pane_id() == pane.id
+    )));
+
+    drop(app.navigate_to_channel(elsewhere));
+    drop(app.update(Message::AutomationPaneLeft));
+    assert!(app.card_state(pane.id).is_none());
+}
+
+#[test]
 fn answering_a_background_run_leaves_it_and_typing_claims_it() {
     use super::super::chat_ui::Action;
 
@@ -5429,6 +5497,15 @@ fn answering_a_background_run_leaves_it_and_typing_claims_it() {
     assert!(claim(&app).is_none());
     drop(app.handle_chat_ui(Action::CloseDenialNote(target, "request".into())));
     assert!(claim(&app).is_none(), "an answer claims nothing");
+    for command in [
+        crate::chat::Command::Seek { index: 0 },
+        crate::chat::Command::LoadLater,
+        crate::chat::Command::LoadEarlier,
+    ] {
+        let read = format!("{command:?}");
+        drop(app.handle_chat_ui(Action::Command(target, command)));
+        assert!(claim(&app).is_none(), "{read} claims nothing");
+    }
 
     let draft = "Something else";
     drop(app.handle_chat_ui(Action::Composer(

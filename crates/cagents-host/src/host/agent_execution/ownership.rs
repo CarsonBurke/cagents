@@ -186,22 +186,7 @@ pub(in crate::host) fn interactive_unless<R: From<ServerResponse>>(
 }
 
 fn chat_command_takes_control(host: &SharedHost, command: &Command) -> bool {
-    // A side question reads the conversation without joining it, so asking
-    // one takes no agent over from its owner.
-    !matches!(
-        command,
-        Command::Refresh
-            | Command::LoadEarlier
-            | Command::SideQuestion(_)
-            // Stopping a scheduled run, or running one the agent missed now,
-            // leaves who directs the agent as it is. Only the daemon shows or
-            // runs a schedule, so a person's request for either is refused
-            // without taking anything over.
-            | Command::StopScheduled(_)
-            | Command::RunMissed(_)
-            | Command::ShowSchedule(_)
-            | Command::RunScheduled { .. }
-    ) && !stops_for_update(host, command)
+    command.directs_agent() && !stops_for_update(host, command)
 }
 
 fn answers_request(request: &ClientRequest) -> bool {
