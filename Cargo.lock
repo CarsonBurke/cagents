@@ -1045,6 +1045,7 @@ dependencies = [
  "image",
  "jiff",
  "libc",
+ "memchr",
  "percent-encoding",
  "postcard",
  "rusqlite",
