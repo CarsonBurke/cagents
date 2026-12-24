@@ -109,16 +109,17 @@ impl<Editor> History<Editor> {
     }
 
     /// Makes the recalled prompt the draft, as editing it does. The draft it
-    /// replaces joins those that wait; one recalled from among them waits no
-    /// longer.
+    /// replaces joins those that wait. One recalled from among them, or from
+    /// the recoverable submissions, waits no longer.
     pub fn adopt_recalled(&mut self, text: impl FnOnce(&Editor) -> String) {
         let Some(Browse { index, draft }) = self.browse.take() else {
             return;
         };
-        if let Some(waiting) = index
-            .checked_sub(self.entries.len())
-            .filter(|waiting| *waiting < self.set_aside.len())
-        {
+        if let Some(recovered) = index.checked_sub(self.first_recoverable()) {
+            if let Some(prompts) = self.recoverable.get_mut(&self.recovery_source) {
+                prompts.remove(recovered);
+            }
+        } else if let Some(waiting) = index.checked_sub(self.entries.len()) {
             self.set_aside.remove(waiting);
         }
         let prompt = Prompt {
@@ -204,6 +205,37 @@ impl<Editor> History<Editor> {
             index: self.first_recoverable() + index,
             draft,
         });
+    }
+
+    /// Whether a walk not yet begun would meet `text` among the recoverable
+    /// submissions.
+    pub fn waits_to_be_recalled(&self, text: &str) -> bool {
+        !self.is_browsing()
+            && self
+                .current_recoverable()
+                .iter()
+                .any(|prompt| prompt.text == text && prompt.attachments.is_empty())
+    }
+
+    /// Takes back a recoverable submission of just `text`, which needs no
+    /// sending again. One changed since stays. Returns the parked draft when
+    /// it was the one shown.
+    pub fn withdraw_recoverable(&mut self, text: &str) -> Option<Draft<Editor>> {
+        let first = self.first_recoverable();
+        let prompts = self.recoverable.get_mut(&self.recovery_source)?;
+        let withdrawn = prompts
+            .iter()
+            .position(|prompt| prompt.text == text && prompt.attachments.is_empty())?;
+        prompts.remove(withdrawn);
+        let withdrawn = first + withdrawn;
+        let browse = self.browse.as_mut()?;
+        if browse.index == withdrawn {
+            return self.take_draft();
+        }
+        if browse.index > withdrawn {
+            browse.index -= 1;
+        }
+        None
     }
 
     pub fn recovery_source(&self) -> &RecoverySource {
@@ -773,6 +805,51 @@ mod tests {
             ("second", 0)
         );
         assert!(history.take_set_aside().is_none());
+    }
+
+    #[test]
+    fn a_withdrawn_submission_leaves_the_walk_where_it_was() {
+        let shown = |history: &mut History<String>, older| match history.step(older, || Draft {
+            editor: "draft".to_owned(),
+            attachments: Vec::new(),
+        }) {
+            Step::Recall { text, .. } => text.to_owned(),
+            Step::Restore(draft) => draft.editor,
+            Step::Unchanged => panic!("something to show"),
+        };
+        let fixture = || {
+            let mut history = History::<String>::default();
+            history.remember("sent".into(), Vec::new());
+            for text in ["first", "second", "third"] {
+                history.remember_recoverable(text.into(), Vec::new());
+            }
+            history
+        };
+
+        // One before the one shown, then the one shown itself.
+        let mut history = fixture();
+        assert!(history.waits_to_be_recalled("second"));
+        assert_eq!(shown(&mut history, true), "third");
+        assert_eq!(shown(&mut history, true), "second");
+        assert!(!history.waits_to_be_recalled("second"));
+        assert!(history.withdraw_recoverable("first").is_none());
+        assert_eq!(shown(&mut history, false), "third");
+        assert_eq!(shown(&mut history, true), "second");
+        assert!(history.withdraw_recoverable("unknown").is_none());
+        let draft = history.withdraw_recoverable("second").expect("it is shown");
+        assert_eq!(draft.editor, "draft");
+        assert!(!history.is_browsing());
+        assert_eq!(shown(&mut history, true), "third");
+        assert_eq!(shown(&mut history, true), "sent");
+
+        // One edited in place of the draft is recoverable no longer, and the
+        // draft waits.
+        let mut history = fixture();
+        assert_eq!(shown(&mut history, true), "third");
+        history.adopt_recalled(String::clone);
+        assert!(!history.waits_to_be_recalled("third"));
+        assert!(history.waits_to_be_recalled("second"));
+        assert_eq!(history.set_aside()[0].text, "draft");
     }
 
     #[test]

@@ -48,19 +48,26 @@ impl Runtime {
         }
     }
 
+    /// Whether the composer shows a submission that is saved apart from the
+    /// draft, edits included. Only the prompts OMP refused are: another
+    /// provider's side question is saved once editing makes it the draft.
+    fn recalling_saved_submission(&self) -> bool {
+        self.session.launch.provider == Provider::Omp && self.history.recalling_recoverable()
+    }
+
     /// Editing a recalled prompt makes it the draft, and the draft it
-    /// replaces waits in the history until that prompt is sent. A recovered
+    /// replaces waits in the history until that prompt is sent. A saved
     /// submission is separate, so its edits leave the walk and the parked
     /// draft as they are.
     pub(super) fn adopt_recalled_prompt(&mut self) {
-        if !self.history.recalling_recoverable() {
+        if !self.recalling_saved_submission() {
             self.history.adopt_recalled(|editor| editor.composer.text());
         }
     }
 
     /// Ends a walk whose parked draft is in the composer again, or is given up.
     pub(super) fn end_history_walk(&mut self) {
-        if !self.history.recalling_recoverable() {
+        if !self.recalling_saved_submission() {
             drop(self.history.take_draft());
         }
     }
@@ -142,6 +149,41 @@ impl Runtime {
         );
         self.replace_attachments(attachments);
         self.replace_draft(composer);
+    }
+
+    /// Gives back what was sent as `text` and came to nothing: to an empty
+    /// composer at once, and otherwise by Up, so it never takes the place of
+    /// what is being written.
+    pub(super) fn give_back(&mut self, text: String) {
+        if self.has_unsent_words_or_attachments()
+            || self.history.is_browsing()
+            || self.composer_awaits_insertion()
+        {
+            self.history.remember_recoverable(text, Vec::new());
+        } else {
+            self.show_refused_prompt(text, Vec::new());
+        }
+    }
+
+    /// Withdraws what [`Self::give_back`] gave back once it needs no sending
+    /// again. One the reader has changed, or is adding to, stays.
+    pub(super) fn withdraw_given_back(&mut self, text: &str) {
+        if self.history.recalling_recoverable() && self.composer_awaits_insertion() {
+            return;
+        }
+        self.keep_recalled_submission();
+        if let Some(draft) = self.history.withdraw_recoverable(text) {
+            self.restore_history_draft(draft);
+        }
+    }
+
+    /// Whether files or spoken words are still on their way into the composer.
+    fn composer_awaits_insertion(&self) -> bool {
+        self.attachment_inserts.count() > 0
+            || self
+                .dictation
+                .as_ref()
+                .is_some_and(dictation::Pane::is_session)
     }
 
     /// Replaces the unsent draft, including any draft set aside during recall.
